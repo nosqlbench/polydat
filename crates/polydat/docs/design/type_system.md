@@ -307,7 +307,7 @@ never in the adapter catalog (§3).
   record rendered by a packaged vernacular, is a `Str` and nothing
   else, so the two are never told apart by inspecting a value.
   A program says which forms a `Fragment` output can depend on before
-  any cycle (`PolydatProgram::dataset_sources`).
+  any cycle, on a kernel of any engine (`Kernel::dataset_sources`).
 
 <a id="source-string-resolution"></a>
 **Source-string resolution.** A function may declare a default

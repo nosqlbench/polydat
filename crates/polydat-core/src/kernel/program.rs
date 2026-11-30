@@ -315,6 +315,117 @@ pub fn program_count(program: &PolydatProgram) -> usize {
         .sum::<usize>()
 }
 
+/// The dataset forms the output of node `start` can depend on, in a
+/// graph of `nodes` wired by `wiring` over `input_defs`: the walk
+/// behind [`PolydatProgram::dataset_sources`], over the graph itself so
+/// that the assembler answers it for a compiled kernel from the same
+/// graph it compiles.
+///
+/// A `forms` node is constant when everything it reads is: a node that
+/// reads nothing, or one whose inputs all come from constant nodes. An
+/// interpreter's program has already folded such a node into a literal;
+/// the graph a compiled engine is built from has not, so the constant
+/// is computed here by evaluating that sub-graph, which is what the
+/// kernel's own initialization does. A dataset is opened once and
+/// shared, so the forms this hands out are the ones the kernel holds.
+/// A node that is not pure, or one that fails, is not a constant.
+pub(crate) fn dataset_sources_of(
+    nodes: &[Box<dyn PolydatNode>],
+    wiring: &[Vec<WireSource>],
+    input_defs: &[InputDef],
+    start: usize,
+) -> DatasetSources {
+    /// The outputs of node `i` when it is a constant, memoized.
+    fn constant(
+        i: usize,
+        nodes: &[Box<dyn PolydatNode>],
+        wiring: &[Vec<WireSource>],
+        memo: &mut [Option<Option<Vec<Value>>>],
+    ) -> Option<Vec<Value>> {
+        if let Some(known) = &memo[i] {
+            return known.clone();
+        }
+        let node = &nodes[i];
+        let outputs = (|| {
+            if !matches!(node.purity(), crate::ast::Purity::Pure) {
+                return None;
+            }
+            let mut inputs = Vec::with_capacity(wiring[i].len());
+            for source in &wiring[i] {
+                match source {
+                    WireSource::NodeOutput(j, port) => {
+                        inputs.push(constant(*j, nodes, wiring, memo)?.get(*port)?.clone());
+                    }
+                    WireSource::Input(_) => return None,
+                }
+            }
+            let mut outputs = vec![Value::None; node.meta().outs.len()];
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                node.eval(&inputs, &mut outputs);
+            }))
+            .ok()?;
+            Some(outputs)
+        })();
+        memo[i] = Some(outputs.clone());
+        outputs
+    }
+
+    let is_dataset_port = |typ: PortType| matches!(typ, PortType::Forms | PortType::Fragment);
+    let mut sources = DatasetSources::default();
+    let mut memo: Vec<Option<Option<Vec<Value>>>> = vec![None; nodes.len()];
+    let mut seen_nodes = vec![false; nodes.len()];
+    let mut seen_inputs = vec![false; input_defs.len()];
+    let mut pending = vec![start];
+    while let Some(i) = pending.pop() {
+        if std::mem::replace(&mut seen_nodes[i], true) {
+            continue;
+        }
+        let node = &nodes[i];
+        if node
+            .meta()
+            .outs
+            .iter()
+            .any(|port| port.typ == PortType::Forms)
+        {
+            let forms: Vec<_> = constant(i, nodes, wiring, &mut memo)
+                .into_iter()
+                .flatten()
+                .filter_map(|value| match value {
+                    Value::Dataset(forms) => Some(forms),
+                    _ => None,
+                })
+                .collect();
+            if forms.is_empty() {
+                sources.computed.push(node.meta().name.clone());
+            } else {
+                for value in forms {
+                    if !sources.constants.contains(&value) {
+                        sources.constants.push(value);
+                    }
+                }
+                // A constant's own inputs are constants too, and
+                // nothing behind them can supply other forms.
+                continue;
+            }
+        }
+        for source in &wiring[i] {
+            match source {
+                WireSource::NodeOutput(j, _) => pending.push(*j),
+                WireSource::Input(j) => {
+                    if !std::mem::replace(&mut seen_inputs[*j], true)
+                        && is_dataset_port(input_defs[*j].port_type)
+                    {
+                        sources.inputs.push(input_defs[*j].name.clone());
+                    }
+                }
+            }
+        }
+    }
+    sources.inputs.sort();
+    sources.computed.sort();
+    sources
+}
+
 /// The dataset forms an output can depend on
 /// ([`PolydatProgram::dataset_sources`]).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1312,6 +1423,10 @@ impl PolydatProgram {
     /// statements for one set of forms per wire accepts an output with
     /// exactly one source and refuses any other.
     ///
+    /// Every engine's kernel answers the same question with the same
+    /// answer ([`Kernel::dataset_sources`](super::Kernel::dataset_sources)),
+    /// so a host holding a compiled kernel asks that.
+    ///
     /// A source is one of three things
     /// ([`DatasetSources`]): a `forms` value fixed when the program
     /// was built, which is here to be read; a `forms` or `fragment`
@@ -1320,52 +1435,12 @@ impl PolydatProgram {
     /// not constant, whose forms cannot be known before a cycle.
     pub fn dataset_sources(&self, name: &str) -> Option<DatasetSources> {
         let (start, _) = self.resolve_output(name)?;
-        let is_dataset_port = |typ: PortType| matches!(typ, PortType::Forms | PortType::Fragment);
-        let mut sources = DatasetSources::default();
-        let mut seen_nodes = vec![false; self.nodes.len()];
-        let mut seen_inputs = vec![false; self.input_defs.len()];
-        let mut pending = vec![start];
-        while let Some(i) = pending.pop() {
-            if std::mem::replace(&mut seen_nodes[i], true) {
-                continue;
-            }
-            let node = &self.nodes[i];
-            let outs = &node.meta().outs;
-            let yields_forms = outs.iter().any(|port| port.typ == PortType::Forms);
-            if yields_forms && self.wiring[i].is_empty() {
-                // A constant: the fold pass left the value in a node
-                // that reads nothing, and evaluating that node hands
-                // the value back.
-                let mut values = vec![Value::None; outs.len()];
-                node.eval(&[], &mut values);
-                for value in values {
-                    if let Value::Dataset(forms) = value
-                        && !sources.constants.contains(&forms)
-                    {
-                        sources.constants.push(forms);
-                    }
-                }
-                continue;
-            }
-            if yields_forms {
-                sources.computed.push(node.meta().name.clone());
-            }
-            for source in &self.wiring[i] {
-                match source {
-                    WireSource::NodeOutput(j, _) => pending.push(*j),
-                    WireSource::Input(j) => {
-                        if !std::mem::replace(&mut seen_inputs[*j], true)
-                            && is_dataset_port(self.input_defs[*j].port_type)
-                        {
-                            sources.inputs.push(self.input_defs[*j].name.clone());
-                        }
-                    }
-                }
-            }
-        }
-        sources.inputs.sort();
-        sources.computed.sort();
-        Some(sources)
+        Some(dataset_sources_of(
+            &self.nodes,
+            &self.wiring,
+            &self.input_defs,
+            start,
+        ))
     }
 
     /// Resolve an output index to its (node_index, port_index).

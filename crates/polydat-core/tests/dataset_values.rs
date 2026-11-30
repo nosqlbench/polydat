@@ -267,84 +267,103 @@ fn a_fragment_node_takes_the_forms_of_its_own_kind() {
     );
 }
 
-/// Before any cycle, a program says which forms a fragment output can
-/// depend on. Forms made from a constant source are in the program,
-/// each once, whichever fragment is asked about; forms that arrive as
-/// an input are named for the enclosing scope to resolve; forms
-/// computed from a source that is itself an input cannot be known and
-/// are named as computed.
+/// Before any cycle, a kernel of any engine says which forms a
+/// fragment output can depend on, and every engine gives the answer
+/// the interpreter's program gives. Forms made from a constant source
+/// are there to be read, each once, whichever fragment is asked about;
+/// forms that arrive as an input are named for the enclosing scope to
+/// resolve; forms computed from a source that is itself an input
+/// cannot be known and are named as computed.
 #[test]
-fn a_program_names_the_forms_a_fragment_can_depend_on() {
+fn a_kernel_names_the_forms_a_fragment_can_depend_on() {
     let source = dataset();
-
-    // Constant forms: surveyed at build, held by the program.
-    let k = compile_polydat_interpreter(&format!(
+    let constant = format!(
         "input cycle: u64\n\
          forms := predicate_forms(\"{source}\")\n\
          filter := predicate_at(forms, cycle)\n\
+         inline := predicate_at(predicate_forms(\"{source}\"), cycle)\n\
          layout := record_forms(\"{source}\")\n\
          row := record_at(layout, cycle)\n\
          n := vector_count(\"{source}\")\n"
-    ))
-    .expect("builds");
-    let program = k.program();
-    let filter = program.dataset_sources("filter").expect("an output");
-    assert!(
-        filter.inputs.is_empty() && filter.computed.is_empty(),
-        "{filter:?}"
     );
-    let [DatasetValue::PredicateForms(forms)] = filter.constants.as_slice() else {
-        panic!("filter depends on one predicate facet's forms: {filter:?}");
-    };
-    assert!(forms.census.count() > 0);
-    let row = program.dataset_sources("row").expect("an output");
-    assert!(
-        matches!(row.constants.as_slice(), [DatasetValue::RecordForms(_)])
-            && row.inputs.is_empty()
-            && row.computed.is_empty(),
-        "{row:?}"
-    );
-    // The forms wire itself, and an output that reads no forms.
-    assert_eq!(
-        program
-            .dataset_sources("forms")
-            .expect("an output")
-            .constants,
-        filter.constants
-    );
-    let n = program.dataset_sources("n").expect("an output");
-    assert!(
-        n.constants.is_empty() && n.inputs.is_empty() && n.computed.is_empty(),
-        "{n:?}"
-    );
-    assert!(program.dataset_sources("no_such_output").is_none());
+    let supplied = "input cycle: u64\nextern outer: forms\nfilter := predicate_at(outer, cycle)\n";
+    let computed = "input cycle: u64\n\
+                    extern source: str\n\
+                    forms := predicate_forms(source)\n\
+                    filter := predicate_at(forms, cycle)\n";
 
-    // Forms supplied by an enclosing scope: an input of type forms.
-    let k = compile_polydat_interpreter(
-        "input cycle: u64\nextern outer: forms\nfilter := predicate_at(outer, cycle)\n",
-    )
-    .expect("builds");
-    let filter = k.program().dataset_sources("filter").expect("an output");
-    assert!(
-        filter.constants.is_empty() && filter.computed.is_empty(),
-        "{filter:?}"
-    );
-    assert_eq!(filter.inputs, ["outer"]);
+    // The interpreter's program is the reference.
+    let reference = compile_polydat_interpreter(&constant).expect("builds");
+    let program = reference.program();
 
-    // Forms of a source that is not known when the program is built.
-    let k = compile_polydat_interpreter(
-        "input cycle: u64\n\
-         extern source: str\n\
-         forms := predicate_forms(source)\n\
-         filter := predicate_at(forms, cycle)\n",
-    )
-    .expect("builds");
-    let filter = k.program().dataset_sources("filter").expect("an output");
-    assert!(
-        filter.constants.is_empty() && filter.inputs.is_empty(),
-        "{filter:?}"
-    );
-    assert_eq!(filter.computed, ["predicate_forms"]);
+    for engine in engines() {
+        // Constant forms: held by the kernel, read before any cycle.
+        let k = kernel_on(engine, &constant);
+        let filter = k.dataset_sources("filter").expect("an output");
+        assert!(
+            filter.inputs.is_empty() && filter.computed.is_empty(),
+            "{engine}: {filter:?}"
+        );
+        let [DatasetValue::PredicateForms(forms)] = filter.constants.as_slice() else {
+            panic!("{engine}: filter depends on one predicate facet's forms: {filter:?}");
+        };
+        assert!(forms.census.count() > 0, "{engine}");
+        for output in ["forms", "filter", "inline", "layout", "row", "n"] {
+            assert_eq!(
+                k.dataset_sources(output),
+                program.dataset_sources(output),
+                "{engine}: {output}"
+            );
+        }
+        // Forms written inline are the same forms as the named wire's:
+        // a facet is surveyed once and shared.
+        assert_eq!(
+            k.dataset_sources("inline").expect("an output").constants,
+            filter.constants,
+            "{engine}"
+        );
+        let row = k.dataset_sources("row").expect("an output");
+        assert!(
+            matches!(row.constants.as_slice(), [DatasetValue::RecordForms(_)])
+                && row.inputs.is_empty()
+                && row.computed.is_empty(),
+            "{engine}: {row:?}"
+        );
+        // An output that reads no forms, and a name that is no output.
+        assert_eq!(k.dataset_sources("n"), Some(Default::default()), "{engine}");
+        assert!(k.dataset_sources("no_such_output").is_none(), "{engine}");
+
+        // The forms a fragment carries at run time are the ones the
+        // kernel named before the first cycle.
+        let mut k = k;
+        k.set_inputs(&[0]);
+        let Value::Dataset(DatasetValue::Predicate(fragment)) = k.pull("filter") else {
+            panic!("{engine}: filter is not a predicate fragment");
+        };
+        assert!(
+            Arc::ptr_eq(&fragment.forms, forms),
+            "{engine}: the fragment's forms are the forms named at construction"
+        );
+
+        // Forms supplied by an enclosing scope: an input of type forms.
+        let k = kernel_on(engine, supplied);
+        let filter = k.dataset_sources("filter").expect("an output");
+        assert!(
+            filter.constants.is_empty() && filter.computed.is_empty(),
+            "{engine}: {filter:?}"
+        );
+        assert_eq!(filter.inputs, ["outer"], "{engine}");
+
+        // Forms of a source that is not known when the program is
+        // built.
+        let k = kernel_on(engine, computed);
+        let filter = k.dataset_sources("filter").expect("an output");
+        assert!(
+            filter.constants.is_empty() && filter.inputs.is_empty(),
+            "{engine}: {filter:?}"
+        );
+        assert_eq!(filter.computed, ["predicate_forms"], "{engine}");
+    }
 }
 
 /// The text pathway is a different type from the structural one: a

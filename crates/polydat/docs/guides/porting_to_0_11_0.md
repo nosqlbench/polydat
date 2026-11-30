@@ -74,8 +74,8 @@ use polydat::ast::Value;
 use polydat::dataset_value::DatasetValue;
 
 // At construction: the forms a fragment wire can carry, from the
-// program, before any cycle.
-let sources = kernel.program().dataset_sources("filter").unwrap();
+// kernel, before any cycle.
+let sources = kernel.dataset_sources("filter").unwrap();
 let [DatasetValue::PredicateForms(forms)] = sources.constants.as_slice() else {
     panic!("one predicate facet's forms");
 };
@@ -115,8 +115,11 @@ a breaking release of polydat. The node enums (`MValue`, `OpType`,
 `Comparand`) are exhaustive on purpose, so a host's `match` stops
 compiling when vectordata adds a kind.
 
-`PolydatProgram::dataset_sources(output)` answers, from the program's
-wiring, every source of forms an output can depend on: `constants`
+`Kernel::dataset_sources(output)` (0.11.1) answers, on a kernel of
+any engine, every source of forms an output can depend on, from the
+program's wiring. Under 0.11.0 only the interpreter's
+`PolydatProgram::dataset_sources` answered, which a host holding a
+compiled kernel could not reach. It lists `constants`
 (forms fixed when the program was built, each once), `inputs` (the
 `forms` and `fragment` inputs an enclosing scope supplies) and
 `computed` (nodes that make forms from something not constant, whose

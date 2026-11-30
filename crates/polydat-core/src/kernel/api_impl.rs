@@ -179,6 +179,9 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn output_type(&self, name: &str) -> Option<PortType> {
         Metadata::output_port_type(self, name)
     }
+    fn dataset_sources(&self, name: &str) -> Option<crate::kernel::DatasetSources> {
+        self.program().dataset_sources(name)
+    }
     fn externs(&self) -> Vec<(String, PortType)> {
         let program = self.program();
         Metadata::input_names(self)

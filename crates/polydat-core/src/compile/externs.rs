@@ -202,6 +202,10 @@ pub(crate) struct Externs {
     /// Every named output in declaration order, as the interpreter
     /// program lists them.
     output_names: Vec<String>,
+    /// The dataset forms each named output can depend on. Shared: it
+    /// is the same for every kernel of a program.
+    dataset_sources:
+        std::sync::Arc<std::collections::HashMap<String, crate::kernel::DatasetSources>>,
     /// The cursors the program declares (engines.md §3.5):
     /// each is an `Ext` extern plus six scalar ones, and its schema
     /// carries the partitions the compiler resolved at build.
@@ -254,6 +258,7 @@ impl Clone for Externs {
             unset_read: self.unset_read,
             by_index: self.by_index.clone(),
             output_names: self.output_names.clone(),
+            dataset_sources: self.dataset_sources.clone(),
             cursors: self.cursors.clone(),
             scope: Box::new(ScopeCells {
                 output_modifiers: self.scope.output_modifiers.clone(),
@@ -333,6 +338,7 @@ impl Externs {
             unset_read: 0,
             by_index,
             output_names: Vec::new(),
+            dataset_sources: Default::default(),
             cursors: cursors.to_vec(),
             intent: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             next_bit: std::sync::atomic::AtomicU8::new(0),
@@ -670,6 +676,26 @@ impl Externs {
     /// Record the named outputs in declaration order.
     pub(crate) fn set_output_names(&mut self, names: &[String]) {
         self.output_names = names.to_vec();
+    }
+
+    /// Record the dataset forms each named output can depend on, as
+    /// the assembler found them in the graph.
+    pub(crate) fn set_dataset_sources(
+        &mut self,
+        sources: std::collections::HashMap<String, crate::kernel::DatasetSources>,
+    ) {
+        self.dataset_sources = std::sync::Arc::new(sources);
+    }
+
+    /// The dataset forms the output `name` can depend on; `None` for
+    /// a name that is not an output.
+    pub(crate) fn dataset_sources(&self, name: &str) -> Option<crate::kernel::DatasetSources> {
+        if let Some(found) = self.dataset_sources.get(name) {
+            return Some(found.clone());
+        }
+        // Dotted names follow the field-access wire convention, as
+        // `PolydatProgram::resolve_output` reads them.
+        self.dataset_sources.get(&name.replace('.', "__")).cloned()
     }
 
     /// The binding modifiers of the named outputs, as the assembler

@@ -390,6 +390,14 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// The externs by name and declared type.
     fn externs(&self) -> Vec<(String, PortType)>;
 
+    /// The dataset forms the output `name` can depend on, through any
+    /// path of the program: which forms a `fragment` output's values
+    /// can belong to, known before the first cycle. `None` when the
+    /// program has no such output. The same answer on every engine
+    /// ([`PolydatProgram::dataset_sources`](crate::kernel::PolydatProgram::dataset_sources)
+    /// says how it is found and what it lists).
+    fn dataset_sources(&self, name: &str) -> Option<crate::kernel::DatasetSources>;
+
     /// The cursors the program declares, with the partitions the
     /// compiler resolved where it could.
     fn cursor_schemas(&self) -> &[crate::iteration::source::SourceSchema];

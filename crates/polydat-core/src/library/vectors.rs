@@ -2355,7 +2355,7 @@ fn record_bytes_at(field: Arc<dyn std::any::Any + Send + Sync>, index: u64) -> V
 // by its form's index and its ordinal: it reads no record and
 // allocates nothing. A host learns which forms a fragment wire can
 // carry, before any cycle, from the program
-// (`PolydatProgram::dataset_sources`).
+// (`Kernel::dataset_sources`).
 
 /// The predicate records of the handle `h`, for the node `who`.
 /// Refuses a predicate facet that holds one scalar per query.

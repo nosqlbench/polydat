@@ -252,6 +252,42 @@ impl std::fmt::Display for AssemblyError {
 
 impl std::error::Error for AssemblyError {}
 
+/// The dataset forms every named output of `resolved` can depend on
+/// ([`crate::kernel::PolydatProgram::dataset_sources`]), for a compiled
+/// kernel to answer as the interpreter does. A program with no `forms`
+/// or `fragment` wire has nothing to find and is not walked.
+fn dataset_sources_of_outputs(
+    resolved: &ResolvedDag,
+) -> HashMap<String, crate::kernel::DatasetSources> {
+    let carries_datasets = |typ: PortType| matches!(typ, PortType::Forms | PortType::Fragment);
+    let any = resolved.nodes.iter().any(|node| {
+        node.meta()
+            .outs
+            .iter()
+            .any(|port| carries_datasets(port.typ))
+    }) || resolved
+        .input_defs
+        .iter()
+        .any(|input| carries_datasets(input.port_type));
+    resolved
+        .output_map
+        .iter()
+        .map(|(name, (node, _))| {
+            let sources = if any {
+                crate::kernel::dataset_sources_of(
+                    &resolved.nodes,
+                    &resolved.wiring,
+                    &resolved.input_defs,
+                    *node,
+                )
+            } else {
+                Default::default()
+            };
+            (name.clone(), sources)
+        })
+        .collect()
+}
+
 /// Validated, topologically sorted intermediate form.
 pub(crate) struct ResolvedDag {
     /// Nodes in topological order.
@@ -1371,6 +1407,9 @@ impl PolydatAssembler {
         extras.externs.set_output_names(&resolved.output_order);
         extras
             .externs
+            .set_dataset_sources(dataset_sources_of_outputs(resolved));
+        extras
+            .externs
             .set_output_modifiers(&resolved.output_modifiers);
         extras.externs.set_const_inits(&resolved.const_inits);
         extras.externs.set_fixed_outputs(fixed_outputs(resolved));
@@ -1610,6 +1649,7 @@ impl PolydatAssembler {
         externs.set_resources(resolved.resources.clone());
         externs.set_graph_identity(resolved.graph_identity());
         externs.set_output_names(&resolved.output_order);
+        externs.set_dataset_sources(dataset_sources_of_outputs(resolved));
         externs.set_output_modifiers(&resolved.output_modifiers);
         externs.set_const_inits(&resolved.const_inits);
         externs.set_fixed_outputs(fixed_outputs(resolved));

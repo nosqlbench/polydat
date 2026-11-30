@@ -564,6 +564,11 @@ macro_rules! impl_kernel_trait {
             fn output_type(&self, name: &str) -> Option<crate::ast::PortType> {
                 self.core.output_types.get(name).copied()
             }
+            /// As the assembler found them in the graph this kernel
+            /// was compiled from.
+            fn dataset_sources(&self, name: &str) -> Option<crate::kernel::DatasetSources> {
+                self.core.externs.dataset_sources(name)
+            }
             fn externs(&self) -> Vec<(String, crate::ast::PortType)> {
                 self.core
                     .externs
