@@ -51,6 +51,12 @@ How the parts work and how to use them from a host program.
   version, the porting guide every minor release ships, and the steps
   of a release, including raising the internal dependency requirements so a host's
   lockfile picks up every crate the release publishes.
+- [Porting to 0.11.0](guides/porting_to_0_11_0.md): every change a host
+  sees from 0.10 to 0.11.0: the dataset port types `forms`, `fragment`
+  and `admitted_rows` and the `Value::Dataset` variant that carries
+  `vectordata`'s types, record metadata and predicates as structure and
+  as text, ground truth read through vectordata 5, and datasets named
+  by path.
 - [Porting to 0.10.0](guides/porting_to_0_10_0.md): every change a host
   sees from 0.9 to 0.10.0: the capitalised type spellings `String`,
   `Str`, `Json` and `Ext` refused, with the keyword to write instead,

@@ -566,6 +566,9 @@ impl TileLowering {
             wire,
             PortType::Ext
                 | PortType::Handle
+                | PortType::Forms
+                | PortType::Fragment
+                | PortType::AdmittedRows
                 | PortType::Reg128
                 | PortType::RegI8x16
                 | PortType::RegI16x8

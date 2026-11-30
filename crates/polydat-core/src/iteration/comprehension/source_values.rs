@@ -54,6 +54,8 @@ pub fn iteration_interior(v: &crate::ast::Value) -> Option<Vec<crate::ast::Value
         // Ext carrying a PartitionList peels into its partitions
         // (cursor_partitions.md §7.1). Other Ext values are opaque
         // scalars.
+        // A dataset value is not a list to iterate.
+        Value::Dataset(_) => None,
         Value::Ext(_) => v.as_partition_list().map(|list| {
             list.as_slice()
                 .iter()

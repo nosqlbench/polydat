@@ -154,7 +154,11 @@ fn exactly_one_value(body: Value) -> String {
 
         // Other carriers pass through (already collapsed).
         // Register words render via their view's display form.
-        Value::Bytes(_) | Value::Ext(_) | Value::Handle(_) | Value::Reg128(_, _) => body.clone(),
+        Value::Bytes(_)
+        | Value::Ext(_)
+        | Value::Handle(_)
+        | Value::Dataset(_)
+        | Value::Reg128(_, _) => body.clone(),
     };
     // Render to String for the declared Str output port. Non-Str
     // leaves render via the Value display form (Bool → "true"/"false",

@@ -16,6 +16,8 @@
           "neighbor_distances": "neighbor_distances.fvec",
           "prefiltered_neighbor_indices": "prefiltered_neighbor_indices.ivec",
           "prefiltered_neighbor_distances": "prefiltered_neighbor_distances.fvec",
+          "postfiltered_neighbor_indices": "postfiltered_neighbor_indices.ivec",
+          "postfiltered_neighbor_distances": "postfiltered_neighbor_distances.fvec",
           "metadata_content": "metadata_content.u8",
           "metadata_predicates": "metadata_predicates.i64",
           "metadata_results": "metadata_results.ivvec"

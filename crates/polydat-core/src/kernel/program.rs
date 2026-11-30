@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::engines::{EngineCore, PolydatState, ProvScanState};
 use super::{InputDef, WireSource};
-use crate::ast::{PolydatNode, Value};
+use crate::ast::{PolydatNode, PortType, Value};
 use crate::dsl::ast::{PolydatFile, Statement};
 
 /// Evaluation lifecycle classification used by the const-binding
@@ -313,6 +313,23 @@ pub fn program_count(program: &PolydatProgram) -> usize {
         .iter()
         .map(|t| program_count(&t.program))
         .sum::<usize>()
+}
+
+/// The dataset forms an output can depend on
+/// ([`PolydatProgram::dataset_sources`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct DatasetSources {
+    /// The `forms` values fixed when the program was built that the
+    /// output can depend on, each once.
+    pub constants: Vec<crate::dataset_value::DatasetValue>,
+    /// The names of the `forms` and `fragment` inputs the output can
+    /// depend on: values an enclosing scope supplies.
+    pub inputs: Vec<String>,
+    /// The names of the nodes that compute `forms` from something not
+    /// fixed when the program was built, such as a source string that
+    /// arrives as an input. Their forms cannot be known before a cycle.
+    pub computed: Vec<String>,
 }
 
 /// A compiled program: the nodes in topological order, their wiring,
@@ -1280,6 +1297,75 @@ impl PolydatProgram {
             return self.output_map.get(&name.replace('.', "__")).copied();
         }
         None
+    }
+
+    /// The dataset forms the output `name` can depend on, through any
+    /// path of the program: what a host needs, before the first cycle,
+    /// to know which forms a `fragment` wire's values can belong to.
+    /// `None` when the program has no such output.
+    ///
+    /// The answer comes from the program's wiring and is conservative:
+    /// every input of every node the output can read is followed, so a
+    /// node that selects between two wires contributes both, and a
+    /// source the output never reads at run time may be listed, while
+    /// one it does read never is missed. A host that prepares
+    /// statements for one set of forms per wire accepts an output with
+    /// exactly one source and refuses any other.
+    ///
+    /// A source is one of three things
+    /// ([`DatasetSources`]): a `forms` value fixed when the program
+    /// was built, which is here to be read; a `forms` or `fragment`
+    /// input, which an enclosing scope supplies and the host resolves
+    /// there; or a node that computes `forms` from something that is
+    /// not constant, whose forms cannot be known before a cycle.
+    pub fn dataset_sources(&self, name: &str) -> Option<DatasetSources> {
+        let (start, _) = self.resolve_output(name)?;
+        let is_dataset_port = |typ: PortType| matches!(typ, PortType::Forms | PortType::Fragment);
+        let mut sources = DatasetSources::default();
+        let mut seen_nodes = vec![false; self.nodes.len()];
+        let mut seen_inputs = vec![false; self.input_defs.len()];
+        let mut pending = vec![start];
+        while let Some(i) = pending.pop() {
+            if std::mem::replace(&mut seen_nodes[i], true) {
+                continue;
+            }
+            let node = &self.nodes[i];
+            let outs = &node.meta().outs;
+            let yields_forms = outs.iter().any(|port| port.typ == PortType::Forms);
+            if yields_forms && self.wiring[i].is_empty() {
+                // A constant: the fold pass left the value in a node
+                // that reads nothing, and evaluating that node hands
+                // the value back.
+                let mut values = vec![Value::None; outs.len()];
+                node.eval(&[], &mut values);
+                for value in values {
+                    if let Value::Dataset(forms) = value
+                        && !sources.constants.contains(&forms)
+                    {
+                        sources.constants.push(forms);
+                    }
+                }
+                continue;
+            }
+            if yields_forms {
+                sources.computed.push(node.meta().name.clone());
+            }
+            for source in &self.wiring[i] {
+                match source {
+                    WireSource::NodeOutput(j, _) => pending.push(*j),
+                    WireSource::Input(j) => {
+                        if !std::mem::replace(&mut seen_inputs[*j], true)
+                            && is_dataset_port(self.input_defs[*j].port_type)
+                        {
+                            sources.inputs.push(self.input_defs[*j].name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        sources.inputs.sort();
+        sources.computed.sort();
+        Some(sources)
     }
 
     /// Resolve an output index to its (node_index, port_index).
@@ -2472,6 +2558,15 @@ impl PolydatProgram {
                     ));
                     Box::new(ConstExt::new(b.clone()))
                 }
+                // A dataset value fixed at build, such as the forms of
+                // a facet, is surveyed once here and not by each fiber.
+                #[cfg(feature = "vectordata")]
+                Value::Dataset(d) => {
+                    Box::new(crate::library::identity::ConstDataset::new(d.clone()))
+                }
+                // No dataset value exists without the feature.
+                #[cfg(not(feature = "vectordata"))]
+                Value::Dataset(d) => match *d {},
                 _ => continue,
             };
 

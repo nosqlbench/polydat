@@ -47,7 +47,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Shortest round-trip float digits for tile holes
 # (`library::support::float_text`).
 ryu = "1"
-vectordata = { version = "4.3.3", optional = true }
+vectordata = { version = "5.0.0", optional = true }
 cranelift-jit = { version = "0.116", optional = true }
 cranelift-module = { version = "0.116", optional = true }
 cranelift-codegen = { version = "0.116", optional = true }
@@ -69,6 +69,12 @@ half = "2"
 [features]
 default = ["jit"]
 vectordata = ["dep:vectordata", "dep:tokio"]
+# The small predicated dataset vectordata embeds for tests
+# (`vectordata::fixtures`), re-exported as
+# `library::vectors::fixtures` so a host that reaches vectordata only
+# through polydat tests against the same copy. Off by default: it
+# embeds about half a megabyte.
+vectordata-fixtures = ["vectordata", "vectordata/fixtures"]
 jit = ["dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-native"]
 # The typed tier constructors, for measurement. `compile_slots` picks an
 # engine from a runtime value and so must box; a benchmark knows its tier

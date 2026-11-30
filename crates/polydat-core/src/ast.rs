@@ -359,6 +359,13 @@ pub enum Value {
     /// by reader nodes that downcast to the concrete type. See
     /// type_system.md §1.8 for the canonical use case.
     Handle(Arc<dyn std::any::Any + Send + Sync>),
+    /// A value of a dataset port type (`forms`, `fragment`,
+    /// `admitted_rows`): what a vector dataset publishes about its
+    /// predicates and records, as the types `vectordata` defines. A
+    /// host matches the [`DatasetValue`](crate::dataset_value::DatasetValue)
+    /// inside; there is nothing to downcast. Made only by the dataset
+    /// nodes of the `vectordata` feature.
+    Dataset(crate::dataset_value::DatasetValue),
     /// Typed `f32` vector carrier. Flows from vector accessors to
     /// native-binding adapters without string formatting or byte
     /// serialization on the cycle path. Cloning is one `Arc::clone`,
@@ -422,6 +429,7 @@ impl PartialEq for Value {
                 a.type_name() == b.type_name() && a.display() == b.display()
             }
             (Value::Handle(a), Value::Handle(b)) => Arc::ptr_eq(a, b),
+            (Value::Dataset(a), Value::Dataset(b)) => a == b,
             (Value::VecF32(a), Value::VecF32(b)) => a == b,
             (Value::VecI32(a), Value::VecI32(b)) => a == b,
             (Value::VecF64(a), Value::VecF64(b)) => a == b,
@@ -634,6 +642,7 @@ impl Value {
             Value::Json(_) => PortType::Json,
             Value::Ext(_) => PortType::Ext,
             Value::Handle(_) => PortType::Handle,
+            Value::Dataset(d) => d.port_type(),
             Value::VecF32(_) => PortType::VecF32,
             Value::VecI32(_) => PortType::VecI32,
             Value::VecF64(_) => PortType::VecF64,
@@ -855,6 +864,7 @@ impl Value {
             Value::Json(v) => v.to_string(),
             Value::Ext(v) => v.display(),
             Value::Handle(arc) => format!("<handle:{:?}>", arc.type_id()),
+            Value::Dataset(d) => d.display(),
             Value::VecF32(arc) => {
                 // JSON-array text. Per-element format-write into a
                 // pre-sized String avoids the intermediate Vec<String>.
@@ -1065,6 +1075,9 @@ impl Value {
             Value::Json(v) => (**v).clone(),
             Value::Ext(v) => v.to_json_value(),
             Value::Handle(_) => serde_json::Value::Null,
+            // A dataset value is structure for a host to bind, not
+            // data to serialize: its description, as a handle has none.
+            Value::Dataset(d) => serde_json::Value::String(d.display()),
             Value::VecF32(arc) => {
                 serde_json::Value::Array(arc.iter().map(|f| serde_json::json!(*f)).collect())
             }
@@ -1150,6 +1163,9 @@ impl SlotShape for PortType {
             | Self::Json
             | Self::Ext
             | Self::Handle
+            | Self::Forms
+            | Self::Fragment
+            | Self::AdmittedRows
             | Self::Dyn => SlotColor::Ref2,
             // Everything else (incl. all narrow widths riding
             // their 64-bit carriers): one slot of immediate data.
@@ -1169,7 +1185,13 @@ impl SlotShape for PortType {
             Self::VecI64 => ScratchElem::I64,
             Self::Str => ScratchElem::Str,
             Self::Bytes => ScratchElem::Bytes,
-            Self::Json | Self::Ext | Self::Handle | Self::Dyn => ScratchElem::Value,
+            Self::Json
+            | Self::Ext
+            | Self::Handle
+            | Self::Forms
+            | Self::Fragment
+            | Self::AdmittedRows
+            | Self::Dyn => ScratchElem::Value,
             _ => return None,
         })
     }

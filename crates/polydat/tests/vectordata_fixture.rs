@@ -10,7 +10,9 @@
 //! predicates facet with one value per query, the ground truth of
 //! each query (its two nearest base vectors and their squared
 //! Euclidean distances, and its nearest base vector among those whose
-//! metadata value is the query's predicate), and the variable-length
+//! metadata value is the query's predicate, and its two nearest with
+//! those of another metadata value removed and the row padded with the
+//! `-1` sentinel), and the variable-length
 //! `ivvec` metadata results naming, per query, every base vector whose
 //! metadata value is its predicate. The tests point the vectordata
 //! client configuration at a per-process copy of that catalog and open
@@ -86,6 +88,18 @@ const FILTERED_NEIGHBORS: [[i32; 1]; 3] = [[0], [3], [2]];
 /// The squared Euclidean distance from each query to its
 /// [`FILTERED_NEIGHBORS`].
 const FILTERED_DISTANCES: [[f32; 1]; 3] = [[0.5625], [15.5625], [4.5625]];
+/// Each query's [`NEIGHBORS`] with those whose metadata value is not
+/// the query's predicate removed, in rank order, and padded to depth
+/// with the `-1` sentinel: one survivor, none, and one.
+const POSTFILTERED_NEIGHBORS: [[i32; 2]; 3] = [[0, -1], [-1, -1], [2, -1]];
+/// The squared Euclidean distance from each query to each of its
+/// [`POSTFILTERED_NEIGHBORS`], with infinity beside a sentinel, as the
+/// vectordata writer pads a distance row.
+const POSTFILTERED_DISTANCES: [[f32; 2]; 3] = [
+    [0.5625, f32::INFINITY],
+    [f32::INFINITY, f32::INFINITY],
+    [4.5625, f32::INFINITY],
+];
 /// The base vectors whose metadata value is each query's predicate.
 const METADATA_RESULTS: [&[i32]; 3] = [&[0, 2, 4], &[3], &[0, 2, 4]];
 
@@ -119,15 +133,18 @@ fn xvec<T: Copy, R: AsRef<[T]>>(
     out
 }
 
+/// The six base vectors as an `fvec` file: the base facet of the
+/// fixture.
+fn base_file() -> Vec<u8> {
+    xvec((0..METADATA.len()).map(base_vector), f32::to_le_bytes)
+}
+
 /// The fixture's binary facets, by file name under `tiny/`. A scalar
 /// facet is its values back to back, little-endian, with the element
 /// type named by the extension.
 fn facet_files() -> Vec<(&'static str, Vec<u8>)> {
     vec![
-        (
-            "base_vectors.fvec",
-            xvec((0..METADATA.len()).map(base_vector), f32::to_le_bytes),
-        ),
+        (BASE_FILE, base_file()),
         (
             "query_vectors.fvec",
             xvec((0..PREDICATES.len()).map(query_vector), f32::to_le_bytes),
@@ -149,6 +166,14 @@ fn facet_files() -> Vec<(&'static str, Vec<u8>)> {
         (
             "prefiltered_neighbor_distances.fvec",
             xvec(FILTERED_DISTANCES, f32::to_le_bytes),
+        ),
+        (
+            "postfiltered_neighbor_indices.ivec",
+            xvec(POSTFILTERED_NEIGHBORS, i32::to_le_bytes),
+        ),
+        (
+            "postfiltered_neighbor_distances.fvec",
+            xvec(POSTFILTERED_DISTANCES, f32::to_le_bytes),
         ),
         (
             "metadata_results.ivvec",
@@ -201,12 +226,28 @@ fn the_ground_truth_is_the_true_nearest_neighbors() {
             .map(|i| i as i32)
             .collect();
         assert_eq!(results, METADATA_RESULTS[q], "query {q}");
+
+        let mut survivors: Vec<(f32, i32)> = top
+            .iter()
+            .copied()
+            .filter(|(_, i)| matching(*i as usize))
+            .collect();
+        survivors.resize(top.len(), (f32::INFINITY, -1));
+        let post: Vec<(f32, i32)> = POSTFILTERED_DISTANCES[q]
+            .iter()
+            .copied()
+            .zip(POSTFILTERED_NEIGHBORS[q])
+            .collect();
+        assert_eq!(survivors, post, "query {q}: postfiltered");
     }
 }
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vectordata")
 }
+
+/// The base file of the fixture, by name.
+const BASE_FILE: &str = "base_vectors.fvec";
 
 /// Copy the directory tree at `from` to `to`.
 fn copy_tree(from: &Path, to: &Path) {
@@ -716,13 +757,17 @@ fn metadata_ordinals_of_maps_a_local_row_to_its_global_ordinal() {
 
 /// The facets the fixture's profile declares: every facet a dataset
 /// node reads.
-const FIXTURE_FACETS: [&str; 9] = [
+const FIXTURE_FACETS: [&str; 13] = [
     "base",
     "query",
     "neighbor_indices",
     "neighbor_distances",
     "filtered_neighbor_indices",
     "filtered_neighbor_distances",
+    "prefiltered_neighbor_indices",
+    "prefiltered_neighbor_distances",
+    "postfiltered_neighbor_indices",
+    "postfiltered_neighbor_distances",
     "metadata_results",
     "metadata_content",
     "metadata_predicates",
@@ -730,7 +775,7 @@ const FIXTURE_FACETS: [&str; 9] = [
 
 /// Every facet accessor: its name, the facet it resolves, and the
 /// arguments after the handle.
-const ACCESSORS: [(&str, &str, &str); 20] = [
+const ACCESSORS: [(&str, &str, &str); 40] = [
     ("vector_at", "base", ", cycle"),
     ("vector_count", "base", ""),
     ("vector_dim", "base", ""),
@@ -749,9 +794,85 @@ const ACCESSORS: [(&str, &str, &str); 20] = [
         "filtered_neighbor_distances",
         ", cycle",
     ),
+    (
+        "prefiltered_neighbor_indices_at",
+        "prefiltered_neighbor_indices",
+        ", cycle",
+    ),
+    (
+        "prefiltered_neighbor_distances_at",
+        "prefiltered_neighbor_distances",
+        ", cycle",
+    ),
+    (
+        "postfiltered_neighbor_indices_at",
+        "postfiltered_neighbor_indices",
+        ", cycle",
+    ),
+    (
+        "postfiltered_neighbor_distances_at",
+        "postfiltered_neighbor_distances",
+        ", cycle",
+    ),
+    ("neighbor_live_indices_at", "neighbor_indices", ", cycle"),
+    ("neighbor_live_depth_at", "neighbor_indices", ", cycle"),
+    ("neighbor_full_rows", "neighbor_indices", ", 1"),
+    ("neighbor_empty_rows", "neighbor_indices", ", 1"),
+    ("neighbor_recall_ceiling", "neighbor_indices", ", 1"),
+    (
+        "prefiltered_neighbor_live_indices_at",
+        "prefiltered_neighbor_indices",
+        ", cycle",
+    ),
+    (
+        "prefiltered_neighbor_live_depth_at",
+        "prefiltered_neighbor_indices",
+        ", cycle",
+    ),
+    (
+        "prefiltered_neighbor_full_rows",
+        "prefiltered_neighbor_indices",
+        ", 1",
+    ),
+    (
+        "prefiltered_neighbor_empty_rows",
+        "prefiltered_neighbor_indices",
+        ", 1",
+    ),
+    (
+        "prefiltered_neighbor_recall_ceiling",
+        "prefiltered_neighbor_indices",
+        ", 1",
+    ),
+    (
+        "postfiltered_neighbor_live_indices_at",
+        "postfiltered_neighbor_indices",
+        ", cycle",
+    ),
+    (
+        "postfiltered_neighbor_live_depth_at",
+        "postfiltered_neighbor_indices",
+        ", cycle",
+    ),
+    (
+        "postfiltered_neighbor_full_rows",
+        "postfiltered_neighbor_indices",
+        ", 1",
+    ),
+    (
+        "postfiltered_neighbor_empty_rows",
+        "postfiltered_neighbor_indices",
+        ", 1",
+    ),
+    (
+        "postfiltered_neighbor_recall_ceiling",
+        "postfiltered_neighbor_indices",
+        ", 1",
+    ),
     ("metadata_results_at", "metadata_results", ", cycle"),
     ("metadata_results_len_at", "metadata_results", ", cycle"),
     ("metadata_results_count", "metadata_results", ""),
+    ("admitted_rows_at", "metadata_results", ", cycle"),
     ("metadata_value_at", "metadata_content", ", cycle"),
     ("metadata_content_count", "metadata_content", ""),
     ("metadata_count_of", "metadata_content", ", to_i64(cycle)"),
@@ -773,6 +894,31 @@ const ACCESSORS: [(&str, &str, &str); 20] = [
     ),
 ];
 
+/// The accessors that read `metadata_content` or `metadata_predicates`
+/// as records, with the arguments after the handle. This fixture
+/// publishes both facets as one scalar per base vector or query, which
+/// they refuse, so they are checked against vectordata's record
+/// fixture instead (`polydat-core/tests/dataset_values.rs` and
+/// `record_fields.rs`).
+const RECORD_ACCESSORS: [(&str, &str); 16] = [
+    ("record_field_str", ", \"anything\""),
+    ("record_field_bool", ", \"anything\""),
+    ("record_field_i64", ", \"anything\""),
+    ("record_field_f64", ", \"anything\""),
+    ("record_field_bytes", ", \"anything\""),
+    ("record_forms", ""),
+    ("record_field_names", ""),
+    ("record_text_at", ", \"json\", 0"),
+    ("record_layout_text", ", \"json\""),
+    ("predicate_forms", ""),
+    ("predicate_field_names", ""),
+    ("predicate_families", ""),
+    ("predicate_bands", ""),
+    ("predicate_family_at", ", 0"),
+    ("predicate_band_at", ", 0"),
+    ("predicate_text_at", ", \"json\", 0"),
+];
+
 /// Every group accessor: its name and the arguments after the handle.
 const GROUP_ACCESSORS: [(&str, &str); 10] = [
     ("dataset_distance_function", ""),
@@ -788,14 +934,16 @@ const GROUP_ACCESSORS: [(&str, &str); 10] = [
 ];
 
 /// Every registered node that resolves a source string to a facet is
-/// in [`ACCESSORS`] with that facet, the facet is one the fixture
-/// declares, and every node that resolves one to the dataset group is
+/// in [`ACCESSORS`] with that facet, or in [`RECORD_ACCESSORS`], the
+/// facet is one the fixture declares, and every node that resolves one to the dataset group is
 /// in [`GROUP_ACCESSORS`], so the parity check below covers an
 /// accessor as soon as it is registered.
 #[test]
 fn every_dataset_accessor_is_checked() {
     for sig in polydat::dsl::registry::registry() {
         match sig.default_resolver {
+            Some(DefaultResolver::Facet(_))
+                if RECORD_ACCESSORS.iter().any(|(name, _)| *name == sig.name) => {}
             Some(DefaultResolver::Facet(facet)) => {
                 assert!(
                     FIXTURE_FACETS.contains(&facet),
@@ -1199,8 +1347,10 @@ fn ground_truth_answer(out: &str, c: u64) -> String {
         "nn" => i32s(&NEIGHBORS[q]),
         "nd" => f32s(&DISTANCES[q]),
         "k" => NEIGHBORS[0].len().to_string(),
-        "fnn" => i32s(&FILTERED_NEIGHBORS[q]),
-        "fnd" => f32s(&FILTERED_DISTANCES[q]),
+        "fnn" | "pre_nn" => i32s(&FILTERED_NEIGHBORS[q]),
+        "fnd" | "pre_nd" => f32s(&FILTERED_DISTANCES[q]),
+        "post_nn" => i32s(&POSTFILTERED_NEIGHBORS[q]),
+        "post_nd" => f32s(&POSTFILTERED_DISTANCES[q]),
         "results" => i32s(METADATA_RESULTS[q]),
         "results_len" => METADATA_RESULTS[q].len().to_string(),
         "results_n" => METADATA_RESULTS.len().to_string(),
@@ -1208,12 +1358,16 @@ fn ground_truth_answer(out: &str, c: u64) -> String {
     }
 }
 
-const GROUND_TRUTH_OUTPUTS: [&str; 8] = [
+const GROUND_TRUTH_OUTPUTS: [&str; 12] = [
     "nn",
     "nd",
     "k",
     "fnn",
     "fnd",
+    "pre_nn",
+    "pre_nd",
+    "post_nn",
+    "post_nd",
     "results",
     "results_len",
     "results_n",
@@ -1231,6 +1385,10 @@ fn ground_truth_accessors_read_the_fixture() {
          k := neighbor_count(\"{SOURCE}\")\n\
          fnn := filtered_neighbor_indices_at(\"{SOURCE}\", cycle)\n\
          fnd := filtered_neighbor_distances_at(\"{SOURCE}\", cycle)\n\
+         pre_nn := prefiltered_neighbor_indices_at(\"{SOURCE}\", cycle)\n\
+         pre_nd := prefiltered_neighbor_distances_at(\"{SOURCE}\", cycle)\n\
+         post_nn := postfiltered_neighbor_indices_at(\"{SOURCE}\", cycle)\n\
+         post_nd := postfiltered_neighbor_distances_at(\"{SOURCE}\", cycle)\n\
          results := metadata_results_at(\"{SOURCE}\", cycle)\n\
          results_len := metadata_results_len_at(\"{SOURCE}\", cycle)\n\
          results_n := metadata_results_count(\"{SOURCE}\")\n"
@@ -1257,8 +1415,32 @@ fn ground_truth_accessors_read_the_fixture() {
             "mr",
             format!("dataset_open(\"{SOURCE}\", \"metadata_results\")"),
         ),
+        (
+            "pre_i",
+            format!("dataset_open(\"{SOURCE}\", \"prefiltered_neighbor_indices\")"),
+        ),
+        (
+            "pre_d",
+            format!("dataset_open(\"{SOURCE}\", \"prefiltered_neighbor_distances\")"),
+        ),
+        (
+            "post_i",
+            format!("dataset_open(\"{SOURCE}\", \"postfiltered_neighbor_indices\")"),
+        ),
+        (
+            "post_d",
+            format!("dataset_open(\"{SOURCE}\", \"postfiltered_neighbor_distances\")"),
+        ),
     ]);
     let src = "input cycle: u64\n\
+               extern pre_i: handle\n\
+               extern pre_d: handle\n\
+               extern post_i: handle\n\
+               extern post_d: handle\n\
+               pre_nn := prefiltered_neighbor_indices_at(pre_i, cycle)\n\
+               pre_nd := prefiltered_neighbor_distances_at(pre_d, cycle)\n\
+               post_nn := postfiltered_neighbor_indices_at(post_i, cycle)\n\
+               post_nd := postfiltered_neighbor_distances_at(post_d, cycle)\n\
                extern ni: handle\n\
                extern nd_h: handle\n\
                extern fni: handle\n\
@@ -1273,6 +1455,195 @@ fn ground_truth_accessors_read_the_fixture() {
                results_len := metadata_results_len_at(mr, cycle)\n\
                results_n := metadata_results_count(mr)\n";
     check_on_every_engine(src, &externs, &GROUND_TRUTH_OUTPUTS, 6, ground_truth_answer);
+}
+
+/// What vectordata's coverage says of each ground-truth facet of the
+/// fixture at each depth it holds, as `(facet prefix, k, full rows,
+/// empty rows, live entries)`. The unfiltered rows have two neighbors
+/// each and the prefiltered rows one; the postfiltered rows are
+/// `[0, -1]`, `[-1, -1]` and `[2, -1]`, so one query has no neighbor
+/// and none has two.
+const COVERAGE: [(&str, u64, u64, u64, u64); 5] = [
+    ("neighbor", 1, 3, 0, 3),
+    ("neighbor", 2, 3, 0, 6),
+    ("prefiltered_neighbor", 1, 3, 0, 3),
+    ("postfiltered_neighbor", 1, 2, 1, 2),
+    ("postfiltered_neighbor", 2, 0, 1, 2),
+];
+
+/// The coverage nodes answer vectordata's coverage of each
+/// ground-truth facet, on every engine: a padded row counts its live
+/// neighbors only. The ceiling is the live entries over the entries a
+/// full facet would hold at that depth.
+#[test]
+fn ground_truth_coverage_is_what_vectordata_counts() {
+    let queries = PREDICATES.len() as u64;
+    let mut src = String::from("input cycle: u64\n");
+    let mut expected: Vec<(String, String)> = Vec::new();
+    for (i, (facet, k, full, empty, live)) in COVERAGE.iter().enumerate() {
+        src.push_str(&format!(
+            "full_{i} := {facet}_full_rows(\"{SOURCE}\", {k})\n\
+             empty_{i} := {facet}_empty_rows(\"{SOURCE}\", {k})\n\
+             ceiling_{i} := {facet}_recall_ceiling(\"{SOURCE}\", {k})\n"
+        ));
+        let ceiling = *live as f64 / (queries * k) as f64;
+        expected.push((format!("full_{i}"), full.to_string()));
+        expected.push((format!("empty_{i}"), empty.to_string()));
+        expected.push((
+            format!("ceiling_{i}"),
+            Value::F64(ceiling).to_display_string(),
+        ));
+    }
+    let outputs: Vec<&str> = expected.iter().map(|(name, _)| name.as_str()).collect();
+    check_on_every_engine(&src, &[], &outputs, 2, |out, _| {
+        expected
+            .iter()
+            .find(|(name, _)| name == out)
+            .map(|(_, answer)| answer.clone())
+            .unwrap_or_else(|| panic!("no answer for {out}"))
+    });
+}
+
+/// A depth vectordata's coverage cannot answer for, zero or deeper
+/// than the facet, is refused with its reason and the node's name, not
+/// answered.
+#[test]
+fn ground_truth_coverage_refuses_a_depth_the_facet_does_not_hold() {
+    use_fixture_catalog();
+    for k in [0, 3] {
+        let src = format!("ceiling := neighbor_recall_ceiling(\"{SOURCE}\", {k})\n");
+        let refusal = std::panic::catch_unwind(|| {
+            let mut kernel = compile_polydat_interpreter(&src)?;
+            Ok::<_, polydat::KernelError>(kernel.pull("ceiling").to_display_string())
+        });
+        let message = match refusal {
+            Ok(Ok(answer)) => panic!("depth {k} answered {answer}"),
+            Ok(Err(e)) => e.to_string(),
+            Err(panic) => panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        assert!(
+            message.contains("neighbor_recall_ceiling")
+                && message.contains(&format!("cannot say how it covers depth {k}")),
+            "depth {k}: {message}"
+        );
+    }
+}
+
+/// The live neighbors of each query are its row without the padding,
+/// and its live depth their number, on every engine: the unfiltered
+/// and prefiltered rows of the fixture are whole, and the postfiltered
+/// rows have one, none and one.
+#[test]
+fn live_neighbors_are_a_row_without_its_padding() {
+    let live = |row: &[i32]| -> Vec<i64> {
+        row.iter()
+            .take_while(|n| **n >= 0)
+            .map(|n| i64::from(*n))
+            .collect()
+    };
+    let src = format!(
+        "input cycle: u64\n\
+         nn := neighbor_live_indices_at(\"{SOURCE}\", cycle)\n\
+         nn_n := neighbor_live_depth_at(\"{SOURCE}\", cycle)\n\
+         pre := prefiltered_neighbor_live_indices_at(\"{SOURCE}\", cycle)\n\
+         pre_n := prefiltered_neighbor_live_depth_at(\"{SOURCE}\", cycle)\n\
+         post := postfiltered_neighbor_live_indices_at(\"{SOURCE}\", cycle)\n\
+         post_n := postfiltered_neighbor_live_depth_at(\"{SOURCE}\", cycle)\n"
+    );
+    assert_eq!(
+        POSTFILTERED_NEIGHBORS.map(|row| live(&row)),
+        [vec![0], vec![], vec![2]],
+        "the postfiltered rows hold one, no and one live neighbor"
+    );
+    check_on_every_engine(
+        &src,
+        &[],
+        &["nn", "nn_n", "pre", "pre_n", "post", "post_n"],
+        6,
+        |out, c| {
+            let q = c as usize % PREDICATES.len();
+            let row = match out {
+                "nn" | "nn_n" => live(&NEIGHBORS[q]),
+                "pre" | "pre_n" => live(&FILTERED_NEIGHBORS[q]),
+                "post" | "post_n" => live(&POSTFILTERED_NEIGHBORS[q]),
+                other => panic!("no answer for {other}"),
+            };
+            if out.ends_with("_n") {
+                row.len().to_string()
+            } else {
+                Value::VecI64(SliceArc::from_vec(row)).to_display_string()
+            }
+        },
+    );
+}
+
+/// The admitted rows of each query hold exactly the base vectors its
+/// predicate admits, on every engine: a set made fresh each cycle
+/// answers membership and length through the nodes, and a host that
+/// pulls it and keeps it reads the same positions from it. The host
+/// reads vectordata's set by matching the value; nothing is downcast.
+#[test]
+fn the_admitted_rows_hold_what_the_predicate_admits() {
+    use polydat::dataset_value::DatasetValue;
+    let src = format!(
+        "input cycle: u64\n\
+         rows := admitted_rows_at(\"{SOURCE}\", cycle)\n\
+         n := admitted_rows_len(rows)\n\
+         has := admitted_rows_contain(rows, cycle)\n"
+    );
+    use_fixture_catalog();
+    let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    assert_eq!(
+        asm.output_type("rows"),
+        Some(polydat::ast::PortType::AdmittedRows),
+        "the wire's type says what it carries"
+    );
+    for engine in engines() {
+        let mut k = kernel_on(engine, &src, &[]);
+        let mut kept: Vec<(usize, Value)> = Vec::new();
+        for c in 0..(2 * METADATA.len() as u64) {
+            k.set_inputs(&[c]);
+            let q = c as usize % PREDICATES.len();
+            let admitted = METADATA_RESULTS[q];
+            assert_eq!(
+                k.pull("n").to_display_string(),
+                admitted.len().to_string(),
+                "{engine}: n at cycle {c}"
+            );
+            assert_eq!(
+                k.pull("has").to_display_string(),
+                admitted.contains(&(c as i32)).to_string(),
+                "{engine}: has at cycle {c}"
+            );
+            kept.push((q, k.pull("rows")));
+        }
+        // Held past the cycle that made them, as a host holds a set
+        // across the operation it checks.
+        for (q, value) in &kept {
+            let Value::Dataset(DatasetValue::AdmittedRows(set)) = value else {
+                panic!("{engine}: rows is {value:?}");
+            };
+            let admitted: Vec<u64> = METADATA_RESULTS[*q].iter().map(|i| *i as u64).collect();
+            assert_eq!(
+                set.iter().collect::<Vec<u64>>(),
+                admitted,
+                "{engine}: query {q}"
+            );
+            assert_eq!(set.len(), admitted.len(), "{engine}: query {q}");
+            assert_eq!(set.is_empty(), admitted.is_empty(), "{engine}: query {q}");
+            for base in 0..METADATA.len() as u64 {
+                assert_eq!(
+                    set.contains(base),
+                    admitted.contains(&base),
+                    "{engine}: query {q}, base {base}"
+                );
+            }
+        }
+    }
 }
 
 /// The group answers the fixture's one profile determines, by output
@@ -1349,5 +1720,29 @@ fn write_the_fixture() {
     std::fs::create_dir_all(&dir).expect("create the fixture directory");
     for (name, bytes) in facet_files() {
         std::fs::write(dir.join(name), bytes).unwrap_or_else(|e| panic!("write {name}: {e}"));
+    }
+}
+
+/// A node that reads records, on this fixture's scalar metadata and
+/// scalar predicates, is refused when the program is built, naming the
+/// node that reads a scalar facet.
+#[test]
+fn a_record_accessor_of_a_scalar_facet_is_refused() {
+    use_fixture_catalog();
+    for (name, rest) in RECORD_ACCESSORS {
+        let src = format!("out := {name}(\"{SOURCE}\"{rest})\n");
+        let message = match compile_polydat_interpreter(&src) {
+            Ok(_) => panic!("{name} read a scalar facet as records"),
+            Err(e) => e.to_string(),
+        };
+        let (holds, scalar_node) = if name.starts_with("predicate") {
+            ("holds one scalar per query", "predicate_value_at")
+        } else {
+            ("holds one scalar per base vector", "metadata_value_at")
+        };
+        assert!(
+            message.contains(name) && message.contains(holds) && message.contains(scalar_node),
+            "{name}: {message}"
+        );
     }
 }

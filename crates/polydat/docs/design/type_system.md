@@ -289,6 +289,26 @@ never in the adapter catalog (§3).
   `Value::as_handle::<T>()`. Each evaluation that reads it costs one
   `Arc::clone` and no allocation.
 
+- **`Forms`**, **`Fragment`**, **`AdmittedRows`** — the dataset
+  types, carried as `Value::Dataset(DatasetValue)`. Where a `Handle` is
+  opaque and its consumer downcasts, a dataset wire states in its port
+  type what it carries, and a host reads the value by matching
+  `DatasetValue`, whose variants hold `vectordata`'s own types
+  (`polydat::dataset_value`). `Forms` is a constant: the forms of a
+  facet's records, fixed when the program is built (a predicate facet's
+  census with its layout, or a record facet's layout). `Fragment` names
+  one record among those forms for a cycle, by its form's index and its
+  ordinal, so making one reads nothing and allocates nothing.
+  `AdmittedRows` is the set of base positions a query's predicate
+  admits, which is not read until it is asked. The variants exist only
+  with the `vectordata` feature; without it the three are still type
+  names and no value of them can be made. They are the structural
+  pathway from a dataset to a host. The text pathway beside it, a
+  record rendered by a packaged vernacular, is a `Str` and nothing
+  else, so the two are never told apart by inspecting a value.
+  A program says which forms a `Fragment` output can depend on before
+  any cycle (`PolydatProgram::dataset_sources`).
+
 <a id="source-string-resolution"></a>
 **Source-string resolution.** A function may declare a default
 resolver for its `Handle` ports (`FuncSig.default_resolver`, set by a
@@ -311,8 +331,11 @@ v := metadata_value_at(dataset_open("testdata:default", "metadata_content"), i)
 and a group resolver compiles the string into
 `dataset_group_open(<string>)`. The rewrite applies only to this
 pairing. Any other `Str` wire into a `Handle` port is a type error
-(`type mismatch: cannot connect String output to handle input`),
-because the adapter catalog has no conversion into `Handle` (§3). The
+(`type mismatch: cannot connect str output to handle input`),
+because the adapter catalog has no conversion into `Handle` (§3). A source
+string names a dataset in a catalog, or a dataset on disk by its path
+(a path that exists is a path, as in vectordata's own specs), with the
+profile after a colon. The
 resolvers are the dataset openers of the `vectordata` feature, so a
 build without that feature refuses the program with
 `input '<port>' of '<function>' needs the <resolver> source-string

@@ -185,6 +185,54 @@ impl PolydatNode for ConstHandle {
     }
 }
 
+/// Leaf const for a [`Value::Dataset`] value: the forms of a dataset
+/// facet, or any other dataset value a program fixes when it is built.
+///
+/// The fold pass puts one in place of a node whose inputs are all
+/// constants and whose output is a dataset value, as it does
+/// [`ConstExt`] for an extension value, so the facet is surveyed once
+/// when the program is built and not again by every fiber. Its output
+/// has the value's own port type, and a host reads the value from the
+/// program before any cycle
+/// ([`PolydatProgram::dataset_sources`](crate::kernel::PolydatProgram::dataset_sources)).
+/// It exists with the `vectordata` feature, as dataset values do.
+#[cfg(feature = "vectordata")]
+pub struct ConstDataset {
+    meta: NodeMeta,
+    value: crate::dataset_value::DatasetValue,
+}
+
+#[cfg(feature = "vectordata")]
+impl ConstDataset {
+    /// A constant node holding a dataset value.
+    pub fn new(value: crate::dataset_value::DatasetValue) -> Self {
+        Self {
+            meta: NodeMeta {
+                name: "const_dataset".into(),
+                outs: vec![Port::new("output", value.port_type())],
+                ins: vec![],
+            },
+            value,
+        }
+    }
+
+    /// The value this node holds.
+    pub fn value(&self) -> &crate::dataset_value::DatasetValue {
+        &self.value
+    }
+}
+
+#[cfg(feature = "vectordata")]
+impl PolydatNode for ConstDataset {
+    fn meta(&self) -> &NodeMeta {
+        &self.meta
+    }
+
+    fn eval(&self, _inputs: &[Value], outputs: &mut [Value]) {
+        outputs[0] = Value::Dataset(self.value.clone());
+    }
+}
+
 /// Leaf const for [`Value::Ext`]-typed values
 /// (Partition, PartitionSpec, PartitionList, …).
 ///

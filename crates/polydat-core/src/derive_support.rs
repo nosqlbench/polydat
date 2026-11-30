@@ -102,6 +102,20 @@ pub fn extract_mismatch(wire: &str, expected: PortType, got: &Value) -> ! {
     )
 }
 
+/// Whether a value of port type `port`, reaching a compiled node
+/// through its own [`Wire`] impl, rides whole in a scratch entry: a
+/// handle, and the dataset values (`forms`, `fragment`,
+/// `admitted_rows`), each of which is one shared value with nothing to
+/// lay out in slots. The node macro asks this of a wire type it has no
+/// structural form for, and builds no compiled form over any other
+/// port.
+pub fn rides_whole(port: PortType) -> bool {
+    matches!(
+        port,
+        PortType::Handle | PortType::Forms | PortType::Fragment | PortType::AdmittedRows
+    )
+}
+
 // ── Scalar primitives ─────────────────────────────────────────
 
 impl Wire for u64 {
@@ -1062,8 +1076,31 @@ mod tests {
 
     /// A value of every port type, as its producer's `Wire` impl would
     /// carry it. The match has no wildcard, so a type added to the
-    /// language does not compile here until it has one.
-    fn sample(ty: PortType) -> Value {
+    /// language does not compile here until it has an arm. `None` for
+    /// a dataset type that has no value to make here: `forms` and
+    /// `fragment` values exist only over a dataset's records, and no
+    /// dataset value exists at all without the `vectordata` feature.
+    /// Those are read back on every engine against real datasets
+    /// (`tests/dataset_values.rs`).
+    fn sample(ty: PortType) -> Option<Value> {
+        Some(match ty {
+            PortType::Forms | PortType::Fragment => return None,
+            #[cfg(feature = "vectordata")]
+            PortType::AdmittedRows => {
+                use crate::derive_support::Wire;
+                crate::dataset_value::Shared(Arc::new(
+                    vectordata::ground_truth::OrdinalSet::from_ordinals(&[1, 4, 9]),
+                ))
+                .inject()
+            }
+            #[cfg(not(feature = "vectordata"))]
+            PortType::AdmittedRows => return None,
+            other => plain_sample(other),
+        })
+    }
+
+    /// A value of a port type whose values need no dataset.
+    fn plain_sample(ty: PortType) -> Value {
         use crate::ast::{Bits128, RegLanes};
         let limbs = Bits128([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
         let reg = |lanes| Value::Reg128(limbs, lanes);
@@ -1098,6 +1135,9 @@ mod tests {
             PortType::VecI8 => Value::VecI8(SliceArc::from_vec(vec![-8i8, 8])),
             // A `Dyn` port carries a value of any type, as written.
             PortType::Dyn => Value::Str("any".into()),
+            PortType::Forms | PortType::Fragment | PortType::AdmittedRows => {
+                unreachable!("{ty}: a dataset type, sampled by `sample`")
+            }
         }
     }
 
@@ -1112,7 +1152,7 @@ mod tests {
     #[test]
     fn every_port_type_reads_back_what_was_written() {
         for &ty in PortType::ALL {
-            let v = sample(ty);
+            let Some(v) = sample(ty) else { continue };
             // A `Dyn` port carries a value of any type, as written.
             if ty != PortType::Dyn {
                 assert_eq!(

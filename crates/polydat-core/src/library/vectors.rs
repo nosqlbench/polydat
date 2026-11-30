@@ -38,8 +38,28 @@ use std::sync::{Arc, LazyLock};
 
 use crate::library::support::cache::OnceCache;
 
+/// The small predicated dataset vectordata embeds for tests: 190 base
+/// vectors and 10 queries with record metadata, a layout that types
+/// every field, a mixed predicate set, the rows each predicate admits
+/// and all three ground truths. [`predicated`](fixtures::predicated)
+/// writes it to a directory, which a source string then names by path.
+/// It is regenerated from the dataset pipeline, so a test asserts
+/// properties of it and not particular rows.
+#[cfg(feature = "vectordata-fixtures")]
+pub mod fixtures {
+    pub use vectordata::fixtures::{PREDICATED_DEPTH, PREDICATED_PROFILES, predicated};
+}
+
+use vectordata::binding::{BindType, Binder, Layout, Nullability};
 use vectordata::catalog::{Catalog, CatalogSources};
+use vectordata::dataset::facet::FacetShape;
 use vectordata::fetch::{FetchRequest, LogMeter};
+use vectordata::ground_truth::{AdmittedRows, GroundTruth, OrdinalSet, TruthKind};
+use vectordata::predicate_forms::FormCensus;
+
+// By path, not by name: the node macro names each node's type after
+// its function, and `predicate_forms` and `record_forms` are nodes.
+use crate::dataset_value as dv;
 use vectordata::{TestDataGroup, TestDataView, TestDataViewExt, VectorReader, VvecReader};
 
 /// Global cache for loaded dataset groups keyed by source string.
@@ -75,20 +95,40 @@ static PREBUFFER_CACHE: LazyLock<OnceCache<String, Arc<DatasetHandle>>> =
 // Dataset resolution — catalog-aware, cache-aware
 // =================================================================
 
-/// Parse a source specifier into (dataset_name, profile_name).
+/// Parse a source specifier into (dataset, profile_name).
 ///
 /// Supports `"dataset:profile"` syntax. If no colon is present,
-/// the profile defaults to `"default"`.
+/// the profile defaults to `"default"`. The dataset is a catalog name
+/// or a path to a dataset on disk (its directory or its
+/// `dataset.yaml`): a path that exists is a path, whatever punctuation
+/// it holds, which is the rule vectordata's own specs follow. So a
+/// source that exists is the dataset with the default profile, and
+/// otherwise a source whose text before its last colon exists is that
+/// dataset with the profile after it.
 fn parse_source_specifier(source: &str) -> (&str, &str) {
     // Don't split on colon in URLs
     if source.starts_with("http://") || source.starts_with("https://") {
         return (source, "default");
+    }
+    if is_dataset_path(source) {
+        return (source, "default");
+    }
+    if let Some(pos) = source.rfind(':')
+        && is_dataset_path(&source[..pos])
+    {
+        return (&source[..pos], &source[pos + 1..]);
     }
     if let Some(pos) = source.find(':') {
         (&source[..pos], &source[pos + 1..])
     } else {
         (source, "default")
     }
+}
+
+/// Whether `dataset` names a dataset on disk rather than in a catalog:
+/// a path that exists.
+fn is_dataset_path(dataset: &str) -> bool {
+    !dataset.is_empty() && std::path::Path::new(dataset).exists()
 }
 
 /// Run a synchronous body that may internally drive
@@ -114,10 +154,11 @@ fn run_blocking_io<R>(body: impl FnOnce() -> R) -> R {
     body()
 }
 
-/// Load a dataset group by name.
+/// Load a dataset group by catalog name or by path.
 ///
-/// Uses the vectordata catalog API: `catalog.open(name)` handles
-/// catalog discovery, cache resolution, and download transparently.
+/// A name goes through the vectordata catalog API: `catalog.open(name)`
+/// handles catalog discovery, cache resolution, and download
+/// transparently. A path that exists is opened where it is.
 pub(crate) fn load_dataset_group(source: &str) -> Result<Arc<TestDataGroup>, String> {
     let (dataset_name, _profile) = parse_source_specifier(source);
     // Both keys (dataset name and full source spec) point at the
@@ -125,9 +166,12 @@ pub(crate) fn load_dataset_group(source: &str) -> Result<Arc<TestDataGroup>, Str
     // primed by the other on first hit.
     DATASET_CACHE.get_or_init(dataset_name.to_string(), || {
         run_blocking_io(|| {
-            let catalog = Catalog::of(&CatalogSources::new().configure_default());
-            catalog
-                .open(dataset_name)
+            let opened = if is_dataset_path(dataset_name) {
+                TestDataGroup::load(dataset_name)
+            } else {
+                Catalog::of(&CatalogSources::new().configure_default()).open(dataset_name)
+            };
+            opened
                 .map(Arc::new)
                 .map_err(|e| format!("failed to load dataset '{dataset_name}': {e}"))
         })
@@ -145,6 +189,11 @@ pub(crate) struct UniformDataset<T: Send + Sync + 'static> {
     reader: Arc<dyn VectorReader<T>>,
     count: usize,
     dim: usize,
+    /// The facet read as ground truth, when it is a neighbor-indices
+    /// facet: vectordata's reader of a row's live neighbors and of the
+    /// facet's coverage, or the reason it refuses the profile. `None`
+    /// for every other facet.
+    truth: Option<Result<GroundTruth, String>>,
 }
 
 /// Cache-aware loader for uniform vector facets.
@@ -158,6 +207,7 @@ fn load_uniform_facet<T: Send + Sync + 'static>(
     open_fn: impl FnOnce(
         &dyn TestDataView,
     ) -> std::result::Result<Arc<dyn VectorReader<T>>, vectordata::Error>,
+    truth: Option<TruthKind>,
 ) -> Result<Arc<UniformDataset<T>>, String> {
     let key = (source.to_string(), profile.to_string(), facet.to_string());
     let any = FACET_CACHE.get_or_init(key, || {
@@ -180,7 +230,18 @@ fn load_uniform_facet<T: Send + Sync + 'static>(
             .map_err(|e| format!("failed to access {facet} from '{source}': {e}"))?;
         let count = reader.count();
         let dim = reader.dim();
-        let arc: Arc<UniformDataset<T>> = Arc::new(UniformDataset { reader, count, dim });
+        // A profile vectordata refuses as ground truth still reads as
+        // fixed-width rows, so the refusal is kept for the nodes that
+        // ask for live neighbors or coverage, and reported by them.
+        let truth = truth.map(|kind| {
+            run_blocking_io(|| GroundTruth::open(view.as_ref(), kind)).map_err(|e| e.to_string())
+        });
+        let arc: Arc<UniformDataset<T>> = Arc::new(UniformDataset {
+            reader,
+            count,
+            dim,
+            truth,
+        });
         Ok(arc as Arc<dyn std::any::Any + Send + Sync>)
     })?;
     any.downcast::<UniformDataset<T>>().map_err(|_| {
@@ -198,32 +259,49 @@ type I32Dataset = UniformDataset<i32>;
 impl F32Dataset {
     fn load(source: &str, profile: &str, facet: &str) -> Result<Arc<Self>, String> {
         let facet_name = facet.to_string();
-        load_uniform_facet(source, profile, facet, move |view| {
-            match facet_name.as_str() {
+        load_uniform_facet(
+            source,
+            profile,
+            facet,
+            move |view| match facet_name.as_str() {
                 "base" => view.base_vectors_as(),
                 "query" => view.query_vectors_as(),
                 "neighbor_distances" => view.neighbor_distances_as(),
-                "filtered_neighbor_distances" => view.prefiltered_neighbor_distances_as(),
+                "filtered_neighbor_distances" | "prefiltered_neighbor_distances" => {
+                    view.prefiltered_neighbor_distances_as()
+                }
+                "postfiltered_neighbor_distances" => view.postfiltered_neighbor_distances_as(),
                 other => Err(vectordata::Error::MissingFacet(format!(
                     "unknown f32 facet: '{other}'"
                 ))),
-            }
-        })
+            },
+            None,
+        )
     }
 }
 
 impl I32Dataset {
     fn load(source: &str, profile: &str, facet: &str) -> Result<Arc<Self>, String> {
         let facet_name = facet.to_string();
-        load_uniform_facet(source, profile, facet, move |view| {
-            match facet_name.as_str() {
-                "neighbor_indices" => view.neighbor_indices_as(),
-                "filtered_neighbor_indices" => view.prefiltered_neighbor_indices_as(),
-                other => Err(vectordata::Error::MissingFacet(format!(
-                    "unknown i32 facet: '{other}'"
-                ))),
+        let truth = match facet {
+            "neighbor_indices" => Some(TruthKind::Unfiltered),
+            "filtered_neighbor_indices" | "prefiltered_neighbor_indices" => {
+                Some(TruthKind::Prefiltered)
             }
-        })
+            "postfiltered_neighbor_indices" => Some(TruthKind::Postfiltered),
+            _ => None,
+        };
+        let open = move |view: &dyn TestDataView| match facet_name.as_str() {
+            "neighbor_indices" => view.neighbor_indices_as(),
+            "filtered_neighbor_indices" | "prefiltered_neighbor_indices" => {
+                view.prefiltered_neighbor_indices_as()
+            }
+            "postfiltered_neighbor_indices" => view.postfiltered_neighbor_indices_as(),
+            other => Err(vectordata::Error::MissingFacet(format!(
+                "unknown i32 facet: '{other}'"
+            ))),
+        };
+        load_uniform_facet(source, profile, facet, open, truth)
     }
 }
 
@@ -253,15 +331,24 @@ impl I32Dataset {
 #[derive(Clone)]
 pub(crate) enum DatasetHandle {
     /// Uniform `f32` vector facet (base, query, neighbor_distances,
-    /// filtered_neighbor_distances).
+    /// and the filtered, prefiltered and postfiltered neighbor
+    /// distances).
     F32(Arc<F32Dataset>),
-    /// Uniform `i32` vector facet (neighbor_indices, filtered_neighbor_indices).
+    /// Uniform `i32` vector facet (neighbor_indices, and the filtered,
+    /// prefiltered and postfiltered neighbor indices).
     I32(Arc<I32Dataset>),
     /// Variable-length `i32` facet (metadata_results).
     Ivvec32(Arc<Ivvec32Dataset>),
     /// Type-erased generic-typed scalar facet (metadata_content,
     /// metadata_predicates, ...).
     Generic(Arc<GenericFacetDataset>),
+    /// The `metadata_content` facet of a dataset that publishes it as
+    /// records: one record of named, typed fields per base vector, with
+    /// the layout that types them.
+    Records(Arc<RecordDataset>),
+    /// The `metadata_predicates` facet of a dataset that publishes it
+    /// as records: one predicate per query, with the forms they take.
+    Predicates(Arc<dv::PredicateForms>),
     /// Dataset-group handle — used by group-level metadata
     /// accessors (`dataset_profile_count`, `dataset_facets`,
     /// `dataset_distance_function`, ...) that operate on the
@@ -290,15 +377,36 @@ impl DatasetHandle {
     fn open(source: &str, facet: &str) -> Result<Self, String> {
         let (_, profile) = parse_source_specifier(source);
         match facet {
-            "base" | "query" | "neighbor_distances" | "filtered_neighbor_distances" => {
+            "base"
+            | "query"
+            | "neighbor_distances"
+            | "filtered_neighbor_distances"
+            | "prefiltered_neighbor_distances"
+            | "postfiltered_neighbor_distances" => {
                 F32Dataset::load(source, profile, facet).map(DatasetHandle::F32)
             }
-            "neighbor_indices" | "filtered_neighbor_indices" => {
+            "neighbor_indices"
+            | "filtered_neighbor_indices"
+            | "prefiltered_neighbor_indices"
+            | "postfiltered_neighbor_indices" => {
                 I32Dataset::load(source, profile, facet).map(DatasetHandle::I32)
             }
             "metadata_results" => Ivvec32Dataset::load(source, profile).map(DatasetHandle::Ivvec32),
+            // A dataset publishes its metadata either as one scalar per
+            // base vector or as a record of fields per base vector;
+            // the profile says which, and each has its own reader.
+            MetadataContentFacet::FACET
+                if facet_shape(source, profile, facet) == Some(FacetShape::Records) =>
+            {
+                RecordDataset::load(source, profile).map(DatasetHandle::Records)
+            }
+            MetadataPredicatesFacet::FACET
+                if facet_shape(source, profile, facet) == Some(FacetShape::Records) =>
+            {
+                load_predicate_forms(source, profile).map(DatasetHandle::Predicates)
+            }
             // Anything else routes through GenericFacetDataset (typed
-            // scalar reader), which covers metadata_content,
+            // scalar reader), which covers a scalar metadata_content,
             // metadata_predicates, and any future scalar facet.
             _ => GenericFacetDataset::load(source, profile, facet).map(DatasetHandle::Generic),
         }
@@ -445,6 +553,22 @@ facet_kind!(
     FilteredNeighborDistancesFacet,
     "filtered_neighbor_distances"
 );
+facet_kind!(
+    PrefilteredNeighborIndicesFacet,
+    "prefiltered_neighbor_indices"
+);
+facet_kind!(
+    PrefilteredNeighborDistancesFacet,
+    "prefiltered_neighbor_distances"
+);
+facet_kind!(
+    PostfilteredNeighborIndicesFacet,
+    "postfiltered_neighbor_indices"
+);
+facet_kind!(
+    PostfilteredNeighborDistancesFacet,
+    "postfiltered_neighbor_distances"
+);
 facet_kind!(MetadataResultsFacet, "metadata_results");
 facet_kind!(MetadataContentFacet, "metadata_content");
 facet_kind!(MetadataPredicatesFacet, "metadata_predicates");
@@ -465,6 +589,8 @@ fn facet_record_count(h: &DatasetHandle, who: &str, facet: &str) -> u64 {
         DatasetHandle::I32(d) => d.count as u64,
         DatasetHandle::Ivvec32(d) => d.count as u64,
         DatasetHandle::Generic(d) => d.count as u64,
+        DatasetHandle::Records(d) => d.count,
+        DatasetHandle::Predicates(d) => d.census.count(),
         other => panic!(
             "{who}: expected a facet handle, got {}",
             dataset_handle_kind(other)
@@ -504,7 +630,26 @@ fn ivvec32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i3
             if d.count == 0 {
                 return crate::ast::SliceArc::from_vec(Vec::<i32>::new());
             }
-            let v = d.reader.get(index % d.count).unwrap_or_default();
+            let query = index % d.count;
+            let v = match &d.reader {
+                Some(reader) => reader.get(query).unwrap_or_default(),
+                // The slab encoding has no list reader: the list is
+                // the admitted rows, read out in order.
+                None => d
+                    .admitted_rows("metadata_results_at")
+                    .get(query)
+                    .unwrap_or_else(|e| panic!("metadata_results_at: {e}"))
+                    .iter()
+                    .map(|ordinal| {
+                        i32::try_from(ordinal).unwrap_or_else(|_| {
+                            panic!(
+                                "metadata_results_at: base position {ordinal} is outside the \
+                                 i32 range; read the rows with `admitted_rows_at`"
+                            )
+                        })
+                    })
+                    .collect(),
+            };
             crate::ast::SliceArc::from_vec(v)
         }
         other => panic!(
@@ -561,6 +706,8 @@ fn dataset_handle_kind(h: &DatasetHandle) -> &'static str {
         DatasetHandle::I32(_) => "I32",
         DatasetHandle::Ivvec32(_) => "Ivvec32",
         DatasetHandle::Generic(_) => "Generic",
+        DatasetHandle::Records(_) => "Records",
+        DatasetHandle::Predicates(_) => "Predicates",
         DatasetHandle::Group(_) => "Group",
         DatasetHandle::Prebuffered { .. } => "Prebuffered",
     }
@@ -622,7 +769,12 @@ fn neighbor_distances_at(
     )
 }
 
-/// Access filtered ground-truth neighbor indices. Expects an I32 handle.
+/// Access filtered ground-truth neighbor indices. Expects an I32
+/// handle. `filtered_neighbor_indices` is the legacy name of the
+/// prefiltered facet, so this reads what
+/// `prefiltered_neighbor_indices_at` reads.
+///
+/// Signature: `filtered_neighbor_indices_at(handle, index: u64) -> VecI32`
 #[crate::polydat_node(category = RealData)]
 fn filtered_neighbor_indices_at(
     handle: Facet<FilteredNeighborIndicesFacet>,
@@ -636,7 +788,12 @@ fn filtered_neighbor_indices_at(
     )
 }
 
-/// Access filtered ground-truth neighbor distances. Expects an F32 handle.
+/// Access filtered ground-truth neighbor distances. Expects an F32
+/// handle. `filtered_neighbor_distances` is the legacy name of the
+/// prefiltered facet, so this reads what
+/// `prefiltered_neighbor_distances_at` reads.
+///
+/// Signature: `filtered_neighbor_distances_at(handle, index: u64) -> VecF32`
 #[crate::polydat_node(category = RealData)]
 fn filtered_neighbor_distances_at(
     handle: Facet<FilteredNeighborDistancesFacet>,
@@ -648,6 +805,252 @@ fn filtered_neighbor_distances_at(
             .as_ref(),
         index as usize,
     )
+}
+
+/// Access the prefiltered ground-truth neighbor indices of a query:
+/// its nearest neighbors among the base vectors its predicate admits,
+/// nearest first. A row with fewer admitted vectors than the facet's
+/// depth is padded with `-1`. Expects an I32 handle.
+///
+/// Signature: `prefiltered_neighbor_indices_at(handle, index: u64) -> VecI32`
+#[crate::polydat_node(category = RealData)]
+fn prefiltered_neighbor_indices_at(
+    handle: Facet<PrefilteredNeighborIndicesFacet>,
+    index: u64,
+) -> crate::ast::SliceArc<i32> {
+    i32_vec_typed(
+        handle
+            .resolve_facet(PrefilteredNeighborIndicesFacet::FACET)
+            .as_ref(),
+        index as usize,
+    )
+}
+
+/// Access the distances of a query's prefiltered ground-truth
+/// neighbors, in the order of `prefiltered_neighbor_indices_at`.
+/// Expects an F32 handle.
+///
+/// Signature: `prefiltered_neighbor_distances_at(handle, index: u64) -> VecF32`
+#[crate::polydat_node(category = RealData)]
+fn prefiltered_neighbor_distances_at(
+    handle: Facet<PrefilteredNeighborDistancesFacet>,
+    index: u64,
+) -> crate::ast::SliceArc<f32> {
+    f32_vec_typed(
+        handle
+            .resolve_facet(PrefilteredNeighborDistancesFacet::FACET)
+            .as_ref(),
+        index as usize,
+    )
+}
+
+/// Access the postfiltered ground-truth neighbor indices of a query:
+/// its unfiltered nearest neighbors with those its predicate does not
+/// admit removed, in rank order. A row with fewer survivors than the
+/// facet's depth is padded with `-1`. Expects an I32 handle.
+///
+/// Signature: `postfiltered_neighbor_indices_at(handle, index: u64) -> VecI32`
+#[crate::polydat_node(category = RealData)]
+fn postfiltered_neighbor_indices_at(
+    handle: Facet<PostfilteredNeighborIndicesFacet>,
+    index: u64,
+) -> crate::ast::SliceArc<i32> {
+    i32_vec_typed(
+        handle
+            .resolve_facet(PostfilteredNeighborIndicesFacet::FACET)
+            .as_ref(),
+        index as usize,
+    )
+}
+
+/// Access the distances of a query's postfiltered ground-truth
+/// neighbors, in the order of `postfiltered_neighbor_indices_at`.
+/// Expects an F32 handle.
+///
+/// Signature: `postfiltered_neighbor_distances_at(handle, index: u64) -> VecF32`
+#[crate::polydat_node(category = RealData)]
+fn postfiltered_neighbor_distances_at(
+    handle: Facet<PostfilteredNeighborDistancesFacet>,
+    index: u64,
+) -> crate::ast::SliceArc<f32> {
+    f32_vec_typed(
+        handle
+            .resolve_facet(PostfilteredNeighborDistancesFacet::FACET)
+            .as_ref(),
+        index as usize,
+    )
+}
+
+// =================================================================
+// Ground truth as vectordata reads it: live neighbors and coverage
+// =================================================================
+//
+// What a ground-truth row means is vectordata's definition
+// (`vectordata::ground_truth`): a row's live neighbors are its entries
+// before the first negative one, and the rest is padding. These nodes
+// hand on what vectordata's reader answers and decide nothing
+// themselves. That a dataset's rows meet the definition is verified
+// where the dataset is published, so nothing is checked per read.
+//
+// The coverage answers are properties of the facet and the depth, so
+// each is computed once per scope, replays, and agrees on every engine
+// and every fiber, as `metadata_count_of` does.
+
+/// vectordata's ground-truth reader for the neighbor-indices handle
+/// `h`. `who` names the calling node in the diagnostics. A profile
+/// vectordata refuses as ground truth, such as one whose base window
+/// does not start at zero under a filtered facet, is refused here with
+/// vectordata's reason.
+fn ground_truth<'a>(h: &'a DatasetHandle, who: &str) -> &'a GroundTruth {
+    let DatasetHandle::I32(d) = h else {
+        panic!(
+            "{who}: expected a neighbor-indices handle, got {}",
+            dataset_handle_kind(h)
+        );
+    };
+    match &d.truth {
+        Some(Ok(truth)) => truth,
+        Some(Err(e)) => panic!("{who}: {e}"),
+        None => panic!("{who}: the handle is not of a ground-truth facet"),
+    }
+}
+
+/// The live neighbors of query `index` in `truth`, nearest first. The
+/// query index wraps modulo the facet's rows, as the fixed-width
+/// accessors' does.
+fn live_neighbors(truth: &GroundTruth, index: u64, who: &str) -> crate::ast::SliceArc<i64> {
+    let queries = truth.queries();
+    if queries == 0 {
+        return crate::ast::SliceArc::from_vec(Vec::new());
+    }
+    let neighbors = truth
+        .neighbors(index as usize % queries)
+        .unwrap_or_else(|e| panic!("{who}: {e}"));
+    crate::ast::SliceArc::from_vec(neighbors.into_iter().map(|n| n as i64).collect())
+}
+
+/// The number of live neighbors of query `index` in `truth`.
+fn live_depth(truth: &GroundTruth, index: u64, who: &str) -> u64 {
+    let queries = truth.queries();
+    if queries == 0 {
+        return 0;
+    }
+    truth
+        .depth(index as usize % queries)
+        .unwrap_or_else(|e| panic!("{who}: {e}")) as u64
+}
+
+/// vectordata's coverage of `truth` at depth `k`. A depth vectordata
+/// cannot answer for, zero or deeper than the facet, is its error.
+fn coverage(truth: &GroundTruth, k: u64, who: &str) -> vectordata::ground_truth::Coverage {
+    let depth = usize::try_from(k).unwrap_or(usize::MAX);
+    run_blocking_io(|| truth.coverage(depth, &mut vectordata::NoProgress))
+        .unwrap_or_else(|e| panic!("{who}: {e}"))
+}
+
+/// Generate the live-neighbor and coverage nodes of one ground-truth
+/// facet. Each is a registered node of its own, so its documentation
+/// and its facet are stated where it is declared.
+macro_rules! ground_truth_nodes {
+    (
+        facet: $facet:ident,
+        truth: $truth:literal,
+        live_indices: $live_indices:ident,
+        live_depth: $live_depth:ident,
+        full_rows: $full_rows:ident,
+        empty_rows: $empty_rows:ident,
+        recall_ceiling: $recall_ceiling:ident $(,)?
+    ) => {
+        /// The live neighbors of a query in the
+        #[doc = $truth]
+        /// ground truth: the base positions its row names, nearest
+        /// first, without the padding a row carries when it has fewer
+        /// neighbors than the facet is deep. As long as the row's live
+        /// depth, so shorter than the facet's width for a padded row
+        /// and empty for a query with no neighbor.
+        #[crate::polydat_node(category = RealData)]
+        fn $live_indices(handle: Facet<$facet>, index: u64) -> crate::ast::SliceArc<i64> {
+            let h = handle.resolve_facet($facet::FACET);
+            let who = stringify!($live_indices);
+            live_neighbors(ground_truth(h.as_ref(), who), index, who)
+        }
+
+        /// How many live neighbors a query has in the
+        #[doc = $truth]
+        /// ground truth: the length of its row before the padding.
+        #[crate::polydat_node(category = RealData)]
+        fn $live_depth(handle: Facet<$facet>, index: u64) -> u64 {
+            let h = handle.resolve_facet($facet::FACET);
+            let who = stringify!($live_depth);
+            live_depth(ground_truth(h.as_ref(), who), index, who)
+        }
+
+        /// How many queries have at least `k` live neighbors in the
+        #[doc = $truth]
+        /// ground truth, as vectordata counts its coverage. A depth of
+        /// zero, or deeper than the facet, is refused.
+        #[crate::polydat_node(category = RealData)]
+        fn $full_rows(handle: Facet<$facet>, k: u64) -> u64 {
+            let h = handle.resolve_facet($facet::FACET);
+            let who = stringify!($full_rows);
+            coverage(ground_truth(h.as_ref(), who), k, who).full
+        }
+
+        /// How many queries have no live neighbor in the
+        #[doc = $truth]
+        /// ground truth, as vectordata counts its coverage. A depth of
+        /// zero, or deeper than the facet, is refused.
+        #[crate::polydat_node(category = RealData)]
+        fn $empty_rows(handle: Facet<$facet>, k: u64) -> u64 {
+            let h = handle.resolve_facet($facet::FACET);
+            let who = stringify!($empty_rows);
+            coverage(ground_truth(h.as_ref(), who), k, who).empty
+        }
+
+        /// The recall at `k` a perfect search would score against the
+        #[doc = $truth]
+        /// ground truth when every query is scored out of `k`:
+        /// vectordata's coverage ceiling. 1.0 when every query has `k`
+        /// neighbors, and less by the share of slots no neighbor
+        /// exists for. A depth of zero, or deeper than the facet, is
+        /// refused.
+        #[crate::polydat_node(category = RealData)]
+        fn $recall_ceiling(handle: Facet<$facet>, k: u64) -> f64 {
+            let h = handle.resolve_facet($facet::FACET);
+            let who = stringify!($recall_ceiling);
+            coverage(ground_truth(h.as_ref(), who), k, who).ceiling()
+        }
+    };
+}
+
+ground_truth_nodes! {
+    facet: NeighborIndicesFacet,
+    truth: "unfiltered (`neighbor_indices`)",
+    live_indices: neighbor_live_indices_at,
+    live_depth: neighbor_live_depth_at,
+    full_rows: neighbor_full_rows,
+    empty_rows: neighbor_empty_rows,
+    recall_ceiling: neighbor_recall_ceiling,
+}
+
+ground_truth_nodes! {
+    facet: PrefilteredNeighborIndicesFacet,
+    truth: "prefiltered (`prefiltered_neighbor_indices`)",
+    live_indices: prefiltered_neighbor_live_indices_at,
+    live_depth: prefiltered_neighbor_live_depth_at,
+    full_rows: prefiltered_neighbor_full_rows,
+    empty_rows: prefiltered_neighbor_empty_rows,
+    recall_ceiling: prefiltered_neighbor_recall_ceiling,
+}
+
+ground_truth_nodes! {
+    facet: PostfilteredNeighborIndicesFacet,
+    truth: "postfiltered (`postfiltered_neighbor_indices`)",
+    live_indices: postfiltered_neighbor_live_indices_at,
+    live_depth: postfiltered_neighbor_live_depth_at,
+    full_rows: postfiltered_neighbor_full_rows,
+    empty_rows: postfiltered_neighbor_empty_rows,
+    recall_ceiling: postfiltered_neighbor_recall_ceiling,
 }
 
 // =================================================================
@@ -743,13 +1146,29 @@ fn dataset_distance_function(group: Group) -> String {
 // Metadata facet nodes
 // =================================================================
 
-/// Handle to a loaded variable-length i32 facet (metadata_results).
+/// Handle to the `metadata_results` facet: the base positions each
+/// query's predicate admits. A dataset publishes it as variable-length
+/// `i32` lists or as a slab of records, and both are read here.
 pub(crate) struct Ivvec32Dataset {
-    reader: Arc<dyn VvecReader<i32>>,
+    /// The list reader, for the variable-length encoding; `None` for a
+    /// slab of records, which is read through `admitted`.
+    reader: Option<Arc<dyn VvecReader<i32>>>,
     count: usize,
+    /// The facet read as the rows each query's predicate admits:
+    /// vectordata's reader of a row as a set that is not read until it
+    /// is asked, or the reason it refuses the profile.
+    admitted: Result<AdmittedRows, String>,
 }
 
 impl Ivvec32Dataset {
+    /// vectordata's reader of the admitted rows, for the node `who`,
+    /// or its reason for refusing the profile.
+    fn admitted_rows(&self, who: &str) -> &AdmittedRows {
+        self.admitted
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{who}: {e}"))
+    }
+
     fn load(source: &str, profile: &str) -> Result<Arc<Self>, String> {
         let key = (
             source.to_string(),
@@ -771,12 +1190,37 @@ impl Ivvec32Dataset {
             // `IDXFOR__` offset index can only be opened from every
             // byte; the fetching open downloads it whole, with progress,
             // where a plain open refuses.
-            let reader = run_blocking_io(|| {
-                view.metadata_results_fetching_as(&mut fetch_meter(&format!("open {source}")))
-            })
-            .map_err(|e| format!("failed to access metadata_results from '{source}': {e}"))?;
-            let count = reader.count();
-            let arc: Arc<Self> = Arc::new(Self { reader, count });
+            let failed =
+                |e: String| format!("failed to access metadata_results from '{source}': {e}");
+            let records = view.facet_shape("metadata_results").ok() == Some(FacetShape::Records);
+            let reader = if records {
+                None
+            } else {
+                Some(
+                    run_blocking_io(|| {
+                        view.metadata_results_fetching_as(&mut fetch_meter(&format!(
+                            "open {source}"
+                        )))
+                    })
+                    .map_err(|e| failed(e.to_string()))?,
+                )
+            };
+            // A profile vectordata refuses for the set still reads as
+            // lists, so the refusal is kept for the node that asks for
+            // the set, and reported by it. A slab has no other reader,
+            // so there the refusal is the facet's.
+            let admitted =
+                run_blocking_io(|| AdmittedRows::open(view.as_ref())).map_err(|e| e.to_string());
+            let count = match (&reader, &admitted) {
+                (Some(reader), _) => reader.count(),
+                (None, Ok(admitted)) => admitted.queries(),
+                (None, Err(e)) => return Err(failed(e.clone())),
+            };
+            let arc: Arc<Self> = Arc::new(Self {
+                reader,
+                count,
+                admitted,
+            });
             Ok(arc as Arc<dyn std::any::Any + Send + Sync>)
         })?;
         any.downcast::<Self>().map_err(|_| {
@@ -809,10 +1253,73 @@ fn metadata_results_at(
 fn metadata_results_len_at(handle: Facet<MetadataResultsFacet>, index: u64) -> u64 {
     match handle.resolve_facet(MetadataResultsFacet::FACET).as_ref() {
         DatasetHandle::Ivvec32(d) if d.count > 0 => {
-            d.reader.dim_at(index as usize % d.count).unwrap_or(0) as u64
+            let query = index as usize % d.count;
+            match &d.reader {
+                Some(reader) => reader.dim_at(query).unwrap_or(0) as u64,
+                None => d
+                    .admitted_rows("metadata_results_len_at")
+                    .count_at(query)
+                    .unwrap_or_else(|e| panic!("metadata_results_len_at: {e}"))
+                    as u64,
+            }
         }
         _ => 0,
     }
+}
+
+/// The base positions the predicate of query `index` admits, as a set:
+/// vectordata's admitted-row set over the query's `metadata_results`
+/// record, on an `admitted_rows` wire. Where `metadata_results_at`
+/// puts the whole list on a wire, this is a handle to the record that
+/// reads nothing until it is asked, by `admitted_rows_contain`, by
+/// `admitted_rows_len`, or by a host that keeps the value and asks it
+/// directly (`Value::Dataset(DatasetValue::AdmittedRows(set))`, where
+/// `set` is vectordata's `OrdinalSet`). Holding one keeps the record's
+/// storage open. The query index wraps modulo the facet's rows. A
+/// profile whose base window does not start at zero is refused with
+/// vectordata's reason.
+///
+/// That a record's positions are ascending and within the base is the
+/// dataset's guarantee, verified where it is published; nothing is
+/// checked here.
+///
+/// Signature: `admitted_rows_at(handle, index: u64) -> (admitted_rows)`
+#[crate::polydat_node(category = RealData)]
+fn admitted_rows_at(handle: Facet<MetadataResultsFacet>, index: u64) -> dv::Shared<OrdinalSet> {
+    let who = "admitted_rows_at";
+    let h = handle.resolve_facet(MetadataResultsFacet::FACET);
+    let DatasetHandle::Ivvec32(d) = h.as_ref() else {
+        panic!(
+            "{who}: expected a metadata_results handle, got {}",
+            dataset_handle_kind(h.as_ref())
+        );
+    };
+    let admitted = d.admitted_rows(who);
+    let queries = admitted.queries();
+    assert!(queries > 0, "{who}: the facet has no rows");
+    let set = admitted
+        .get(index as usize % queries)
+        .unwrap_or_else(|e| panic!("{who}: {e}"));
+    dv::Shared(Arc::new(set))
+}
+
+/// Whether the admitted rows `rows`, from `admitted_rows_at`, hold the
+/// base position `ordinal`: whether the query's predicate admits that
+/// base vector.
+///
+/// Signature: `admitted_rows_contain(rows: admitted_rows, ordinal: u64) -> (bool)`
+#[crate::polydat_node(category = RealData)]
+fn admitted_rows_contain(rows: dv::Shared<OrdinalSet>, ordinal: u64) -> bool {
+    rows.contains(ordinal)
+}
+
+/// How many base positions the admitted rows `rows`, from
+/// `admitted_rows_at`, hold.
+///
+/// Signature: `admitted_rows_len(rows: admitted_rows) -> (u64)`
+#[crate::polydat_node(category = RealData)]
+fn admitted_rows_len(rows: dv::Shared<OrdinalSet>) -> u64 {
+    rows.len() as u64
 }
 
 /// Return the metadata indices count (number of predicate result
@@ -1380,8 +1887,775 @@ impl GenericFacetDataset {
 fn generic_str_typed(h: &DatasetHandle, idx: usize) -> String {
     match h {
         DatasetHandle::Generic(d) => d.format_scalar(idx),
+        DatasetHandle::Records(_) => panic!("{}", RECORDS_NOT_SCALARS),
+        DatasetHandle::Predicates(_) => panic!("{}", PREDICATES_NOT_SCALARS),
         _ => String::new(),
     }
+}
+
+// =================================================================
+// Record metadata: one named, typed field of a record per base vector
+// =================================================================
+//
+// A dataset may publish `metadata_content` as records. A field of a
+// record is read in two steps, so that everything about the field is
+// settled once, before the first cycle:
+//
+//   age_field := record_field_i64(source, "age")   // a constant
+//   age := record_i64_at(age_field, row)           // per cycle
+//
+// The first resolves the name to a position in the layout and refuses
+// a field the layout lacks, one of another type, and one the dataset
+// declares may be null. It has only constant inputs, so it runs when
+// the program is built and its refusal is a build error. The second
+// reads that position of the record at an ordinal and checks nothing:
+// that every record carries the layout's fields at the layout's types
+// is the dataset's guarantee, verified where it is published.
+
+/// What a scalar node says of a predicate facet that holds records.
+const PREDICATES_NOT_SCALARS: &str = "the metadata_predicates facet of this profile holds one \
+     predicate record per query, not one scalar; read it as structure with `predicate_forms` and \
+     `predicate_at`, or as text with `predicate_text_at`";
+
+/// What a scalar node says of a facet that holds records.
+const RECORDS_NOT_SCALARS: &str = "the metadata_content facet of this profile holds records, not \
+     one scalar per base vector; read a field of a record with a `record_field_*` node and its \
+     `record_*_at` accessor";
+
+/// Whether `facet` of `source`'s profile holds records or fixed-width
+/// elements, as the profile declares it; `None` when the dataset, the
+/// profile or the facet cannot be found, which the reader that is then
+/// tried reports in its own words.
+fn facet_shape(source: &str, profile: &str, facet: &str) -> Option<FacetShape> {
+    let group = load_dataset_group(source).ok()?;
+    let view = group.profile(profile)?;
+    view.facet_shape(facet).ok()
+}
+
+/// The `metadata_content` facet of a profile that publishes it as
+/// records: the facet's forms (its layout, the binder over every field
+/// and the records), and how many records there are.
+pub(crate) struct RecordDataset {
+    forms: Arc<dv::RecordForms>,
+    count: u64,
+}
+
+/// What opening a record facet of `source`'s profile needs: the
+/// profile's view, and the name the diagnostics give the dataset.
+fn record_view(source: &str, profile: &str) -> Result<(Arc<dyn TestDataView>, String), String> {
+    let group = load_dataset_group(source)?;
+    let view = group
+        .profile(profile)
+        .ok_or_else(|| format!("profile '{profile}' not found in '{source}'"))?;
+    Ok((
+        view,
+        format!("{}:{profile}", parse_source_specifier(source).0),
+    ))
+}
+
+/// The layout of a profile's metadata records, with a warning when the
+/// dataset declares none and it is learned from the first record.
+fn resolve_layout(view: &dyn TestDataView, origin: &str) -> Result<Layout, String> {
+    let layout = Layout::resolve(view).map_err(|e| e.to_string())?;
+    if !layout.source().is_declared() {
+        crate::library::support::audit::warn(&format!(
+            "metadata_content of '{origin}' declares no layout; its fields are typed from {}, \
+             which cannot type a field that is null there or a container that is empty there",
+            layout.source()
+        ));
+    }
+    Ok(layout)
+}
+
+impl RecordDataset {
+    fn load(source: &str, profile: &str) -> Result<Arc<Self>, String> {
+        let facet_name = MetadataContentFacet::FACET;
+        let key = (
+            source.to_string(),
+            profile.to_string(),
+            format!("records:{facet_name}"),
+        );
+        let any = FACET_CACHE.get_or_init(key, || {
+            let (view, origin) = record_view(source, profile)?;
+            crate::library::support::audit::record_opened(
+                parse_source_specifier(source).0,
+                profile,
+                facet_name,
+                "records",
+            );
+            let (records, layout, count) = run_blocking_io(|| {
+                let records = view
+                    .open_facet_records(facet_name)
+                    .map_err(|e| e.to_string())?;
+                let layout = resolve_layout(view.as_ref(), &origin)?;
+                let count = records.count().map_err(|e| e.to_string())?;
+                Ok::<_, String>((records, layout, count))
+            })
+            .map_err(|e| format!("failed to open {facet_name} from '{origin}': {e}"))?;
+            let arc: Arc<Self> = Arc::new(Self {
+                forms: Arc::new(dv::RecordForms::new(layout, records, origin)),
+                count,
+            });
+            Ok(arc as Arc<dyn std::any::Any + Send + Sync>)
+        })?;
+        any.downcast::<Self>().map_err(|_| {
+            format!("facet cache type mismatch for '{source}:{profile}/records:{facet_name}'")
+        })
+    }
+}
+
+/// The forms of a profile's `metadata_predicates` records: every
+/// predicate read once, each distinct form recorded with its template
+/// and count, beside the layout its conditions bind against. Surveyed
+/// once per source and profile and shared by every fiber.
+fn load_predicate_forms(source: &str, profile: &str) -> Result<Arc<dv::PredicateForms>, String> {
+    let facet_name = MetadataPredicatesFacet::FACET;
+    let key = (
+        source.to_string(),
+        profile.to_string(),
+        format!("records:{facet_name}"),
+    );
+    let any = FACET_CACHE.get_or_init(key, || {
+        let (view, origin) = record_view(source, profile)?;
+        crate::library::support::audit::record_opened(
+            parse_source_specifier(source).0,
+            profile,
+            facet_name,
+            "records",
+        );
+        let (predicates, layout, census) = run_blocking_io(|| {
+            let predicates = view
+                .open_facet_records(facet_name)
+                .map_err(|e| e.to_string())?;
+            let layout = resolve_layout(view.as_ref(), &origin)?;
+            let census = FormCensus::of_facet(&predicates, &mut vectordata::NoProgress)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((predicates, layout, census))
+        })
+        .map_err(|e| format!("failed to open {facet_name} from '{origin}': {e}"))?;
+        let arc = Arc::new(dv::PredicateForms::new(census, layout, predicates, origin));
+        Ok(arc as Arc<dyn std::any::Any + Send + Sync>)
+    })?;
+    any.downcast::<dv::PredicateForms>().map_err(|_| {
+        format!("facet cache type mismatch for '{source}:{profile}/records:{facet_name}'")
+    })
+}
+
+/// The wire type a record field is read as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldWire {
+    Str,
+    Bool,
+    I64,
+    F64,
+    Bytes,
+}
+
+impl FieldWire {
+    /// The port type keyword, for diagnostics.
+    fn keyword(self) -> &'static str {
+        match self {
+            FieldWire::Str => "str",
+            FieldWire::Bool => "bool",
+            FieldWire::I64 => "i64",
+            FieldWire::F64 => "f64",
+            FieldWire::Bytes => "bytes",
+        }
+    }
+
+    /// Whether a field the layout types as `bind` reads as this wire
+    /// type: the type itself or a lossless widening of it. A type with
+    /// a meaning of its own, such as a timestamp or an identifier, is
+    /// not the integer, text or bytes it is stored as.
+    fn carries(self, bind: &BindType) -> bool {
+        match self {
+            FieldWire::Str => matches!(bind, BindType::Text | BindType::Ascii),
+            FieldWire::Bool => matches!(bind, BindType::Bool),
+            FieldWire::I64 => {
+                matches!(bind, BindType::Int16 | BindType::Int32 | BindType::Int64)
+            }
+            FieldWire::F64 => {
+                matches!(
+                    bind,
+                    BindType::Float16 | BindType::Float32 | BindType::Float64
+                )
+            }
+            FieldWire::Bytes => matches!(bind, BindType::Blob),
+        }
+    }
+}
+
+/// One field of a record facet, resolved: where it sits in a record
+/// and the wire type it reads as. What a `record_field_*` node yields
+/// and a `record_*_at` node reads through.
+pub(crate) struct RecordField {
+    records: Arc<RecordDataset>,
+    /// Picks the field out of a record by its position.
+    binder: Binder,
+    name: String,
+    wire: FieldWire,
+}
+
+/// Resolve `field` of the record facet `h` as `wire`, for the node
+/// `who`. Refuses a facet that does not hold records, a field the
+/// layout lacks, one whose type is not `wire`'s, one whose type the
+/// layout does not establish, and one the dataset declares may be
+/// null.
+fn resolve_record_field(
+    h: &DatasetHandle,
+    field: &str,
+    wire: FieldWire,
+    who: &str,
+) -> Arc<dyn std::any::Any + Send + Sync> {
+    let records = match h {
+        DatasetHandle::Records(d) => d.clone(),
+        DatasetHandle::Generic(_) => panic!(
+            "{who}: the metadata_content facet of this profile holds one scalar per base vector, \
+             not records with named fields; read it with `metadata_value_at`"
+        ),
+        other => panic!(
+            "{who}: expected a metadata_content handle, got {}",
+            dataset_handle_kind(other)
+        ),
+    };
+    let layout = &records.forms.layout;
+    let origin = &records.forms.origin;
+    let Some(position) = layout.position_of(field) else {
+        panic!(
+            "{who}: the records of '{origin}' have no field `{field}`; they have {}",
+            layout.names().join(", ")
+        );
+    };
+    let bind = &layout.types()[position];
+    if layout.unproven().contains(&field) {
+        panic!(
+            "{who}: the layout of '{origin}', learned from {}, does not establish the type of \
+             `{field}`",
+            layout.source()
+        );
+    }
+    if !wire.carries(bind) {
+        panic!(
+            "{who}: field `{field}` of '{origin}' is {bind:?}, which does not read as {}",
+            wire.keyword()
+        );
+    }
+    if layout.nullability()[position] == Nullability::Nullable {
+        panic!(
+            "{who}: field `{field}` of '{origin}' is declared nullable, and a {} wire has no \
+             null; a nullable field is not read as a scalar",
+            wire.keyword()
+        );
+    }
+    let binder = Binder::select(layout, &[field]).unwrap_or_else(|e| panic!("{who}: {e}"));
+    Arc::new(RecordField {
+        records,
+        binder,
+        name: field.to_string(),
+        wire,
+    })
+}
+
+/// Read the resolved field `handle` of the record at `index`, for the
+/// node `who`, which reads fields resolved as `wire`. The record index
+/// wraps modulo the record count, as the other accessors' does.
+/// Nothing about the record is checked: `get` reads the field as its
+/// declared type.
+fn read_record_field<R>(
+    handle: &Arc<dyn std::any::Any + Send + Sync>,
+    index: u64,
+    wire: FieldWire,
+    who: &str,
+    get: impl Fn(&vectordata::formats::mnode::scan::Field<'_>) -> Option<R>,
+) -> R {
+    let Some(field) = handle.downcast_ref::<RecordField>() else {
+        panic!("{who}: expected a field resolved by a `record_field_*` node");
+    };
+    assert!(
+        field.wire == wire,
+        "{who}: field `{}` was resolved as {}, and this node reads {}",
+        field.name,
+        field.wire.keyword(),
+        wire.keyword()
+    );
+    let records = &field.records;
+    let origin = &records.forms.origin;
+    assert!(records.count > 0, "{who}: '{origin}' has no records");
+    let ordinal = index % records.count;
+    let record = records
+        .forms
+        .records
+        .record_bytes(ordinal)
+        .unwrap_or_else(|e| panic!("{who}: record {ordinal} of '{origin}': {e}"));
+    let mut value = None;
+    field
+        .binder
+        .bind_each(&record, |_, f| value = get(&f))
+        .unwrap_or_else(|e| panic!("{who}: record {ordinal} of '{origin}': {e}"));
+    value.unwrap_or_else(|| {
+        panic!(
+            "{who}: record {ordinal} of '{origin}' does not hold `{}` as the {} its layout \
+             declares",
+            field.name,
+            wire.keyword()
+        )
+    })
+}
+
+/// Resolve a text field of a dataset's metadata records, for
+/// `record_str_at` to read. The name is resolved to its position in
+/// the layout here, once. Refused when the records have no such field,
+/// when the field is not text, and when the dataset declares it may be
+/// null. Expects the metadata_content facet of a profile that
+/// publishes records.
+///
+/// Signature: `record_field_str(handle, field: str) -> (handle)`
+#[crate::polydat_node(category = RealData)]
+fn record_field_str(
+    handle: Facet<MetadataContentFacet>,
+    field: &str,
+) -> Arc<dyn std::any::Any + Send + Sync> {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    resolve_record_field(h.as_ref(), field, FieldWire::Str, "record_field_str")
+}
+
+/// Resolve a boolean field of a dataset's metadata records, for
+/// `record_bool_at` to read. Refused when the records have no such
+/// field, when the field is not a boolean, and when the dataset
+/// declares it may be null.
+///
+/// Signature: `record_field_bool(handle, field: str) -> (handle)`
+#[crate::polydat_node(category = RealData)]
+fn record_field_bool(
+    handle: Facet<MetadataContentFacet>,
+    field: &str,
+) -> Arc<dyn std::any::Any + Send + Sync> {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    resolve_record_field(h.as_ref(), field, FieldWire::Bool, "record_field_bool")
+}
+
+/// Resolve an integer field of a dataset's metadata records, for
+/// `record_i64_at` to read. A 16-bit or 32-bit field reads as `i64`
+/// without loss. Refused when the records have no such field, when the
+/// field is not an integer, and when the dataset declares it may be
+/// null.
+///
+/// Signature: `record_field_i64(handle, field: str) -> (handle)`
+#[crate::polydat_node(category = RealData)]
+fn record_field_i64(
+    handle: Facet<MetadataContentFacet>,
+    field: &str,
+) -> Arc<dyn std::any::Any + Send + Sync> {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    resolve_record_field(h.as_ref(), field, FieldWire::I64, "record_field_i64")
+}
+
+/// Resolve a floating-point field of a dataset's metadata records, for
+/// `record_f64_at` to read. A 16-bit or 32-bit field reads as `f64`
+/// without loss. Refused when the records have no such field, when the
+/// field is not a float, and when the dataset declares it may be null.
+///
+/// Signature: `record_field_f64(handle, field: str) -> (handle)`
+#[crate::polydat_node(category = RealData)]
+fn record_field_f64(
+    handle: Facet<MetadataContentFacet>,
+    field: &str,
+) -> Arc<dyn std::any::Any + Send + Sync> {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    resolve_record_field(h.as_ref(), field, FieldWire::F64, "record_field_f64")
+}
+
+/// Resolve a bytes field of a dataset's metadata records, for
+/// `record_bytes_at` to read. Refused when the records have no such
+/// field, when the field is not a blob, and when the dataset declares
+/// it may be null.
+///
+/// Signature: `record_field_bytes(handle, field: str) -> (handle)`
+#[crate::polydat_node(category = RealData)]
+fn record_field_bytes(
+    handle: Facet<MetadataContentFacet>,
+    field: &str,
+) -> Arc<dyn std::any::Any + Send + Sync> {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    resolve_record_field(h.as_ref(), field, FieldWire::Bytes, "record_field_bytes")
+}
+
+/// The text field `field`, resolved by `record_field_str`, of the
+/// metadata record at `index`. Nothing is checked per record.
+///
+/// Signature: `record_str_at(field: handle, index: u64) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn record_str_at(field: Arc<dyn std::any::Any + Send + Sync>, index: u64) -> String {
+    read_record_field(&field, index, FieldWire::Str, "record_str_at", |f| {
+        f.as_str().map(str::to_string)
+    })
+}
+
+/// The boolean field `field`, resolved by `record_field_bool`, of the
+/// metadata record at `index`. Nothing is checked per record.
+///
+/// Signature: `record_bool_at(field: handle, index: u64) -> (bool)`
+#[crate::polydat_node(category = RealData)]
+fn record_bool_at(field: Arc<dyn std::any::Any + Send + Sync>, index: u64) -> bool {
+    read_record_field(&field, index, FieldWire::Bool, "record_bool_at", |f| {
+        f.as_bool()
+    })
+}
+
+/// The integer field `field`, resolved by `record_field_i64`, of the
+/// metadata record at `index`. Nothing is checked per record.
+///
+/// Signature: `record_i64_at(field: handle, index: u64) -> (i64)`
+#[crate::polydat_node(category = RealData)]
+fn record_i64_at(field: Arc<dyn std::any::Any + Send + Sync>, index: u64) -> i64 {
+    read_record_field(&field, index, FieldWire::I64, "record_i64_at", |f| {
+        f.as_i64()
+    })
+}
+
+/// The floating-point field `field`, resolved by `record_field_f64`,
+/// of the metadata record at `index`. Nothing is checked per record.
+///
+/// Signature: `record_f64_at(field: handle, index: u64) -> (f64)`
+#[crate::polydat_node(category = RealData)]
+fn record_f64_at(field: Arc<dyn std::any::Any + Send + Sync>, index: u64) -> f64 {
+    read_record_field(&field, index, FieldWire::F64, "record_f64_at", |f| {
+        f.as_f64()
+    })
+}
+
+/// The bytes field `field`, resolved by `record_field_bytes`, of the
+/// metadata record at `index`. Nothing is checked per record.
+///
+/// Signature: `record_bytes_at(field: handle, index: u64) -> (bytes)`
+#[crate::polydat_node(category = RealData)]
+fn record_bytes_at(field: Arc<dyn std::any::Any + Send + Sync>, index: u64) -> Vec<u8> {
+    read_record_field(&field, index, FieldWire::Bytes, "record_bytes_at", |f| {
+        f.as_bytes().map(<[u8]>::to_vec)
+    })
+}
+
+// =================================================================
+// Dataset records as structure: forms and fragments
+// =================================================================
+//
+// A dataset's predicates and metadata records reach a host by one of
+// two pathways, which are distinct in the type system. As structure,
+// here: a `forms` constant and a `fragment` per cycle, carrying
+// vectordata's own types, for a host that prepares a statement per
+// form and binds records to it without parsing text. As text, in the
+// next section: a `str` rendered by a packaged vernacular the program
+// names.
+//
+//   forms := predicate_forms(source)        // a constant, type forms
+//   filter := predicate_at(forms, query)    // per cycle, type fragment
+//
+// The first has only constant inputs, so the facet is surveyed when
+// the program is built and never again. The second names a predicate
+// by its form's index and its ordinal: it reads no record and
+// allocates nothing. A host learns which forms a fragment wire can
+// carry, before any cycle, from the program
+// (`PolydatProgram::dataset_sources`).
+
+/// The predicate records of the handle `h`, for the node `who`.
+/// Refuses a predicate facet that holds one scalar per query.
+fn predicate_records<'a>(h: &'a DatasetHandle, who: &str) -> &'a Arc<dv::PredicateForms> {
+    match h {
+        DatasetHandle::Predicates(forms) => forms,
+        DatasetHandle::Generic(_) => panic!(
+            "{who}: the metadata_predicates facet of this profile holds one scalar per query, \
+             not predicate records; read it with `predicate_value_at`"
+        ),
+        other => panic!(
+            "{who}: expected a metadata_predicates handle, got {}",
+            dataset_handle_kind(other)
+        ),
+    }
+}
+
+/// The metadata records of the handle `h`, for the node `who`. Refuses
+/// a metadata facet that holds one scalar per base vector.
+fn metadata_records<'a>(h: &'a DatasetHandle, who: &str) -> &'a Arc<RecordDataset> {
+    match h {
+        DatasetHandle::Records(records) => records,
+        DatasetHandle::Generic(_) => panic!(
+            "{who}: the metadata_content facet of this profile holds one scalar per base vector, \
+             not records with named fields; read it with `metadata_value_at`"
+        ),
+        other => panic!(
+            "{who}: expected a metadata_content handle, got {}",
+            dataset_handle_kind(other)
+        ),
+    }
+}
+
+/// The forms of a dataset's predicates: every distinct form its
+/// `metadata_predicates` records take, with the form's template and
+/// count, the form of the predicate at each ordinal, the strata the
+/// facet publishes, and the layout of the metadata records the
+/// conditions bind against. A constant: the facet is read once, when
+/// the program is built.
+///
+/// A form the layout cannot bind is not refused here. It is in the
+/// forms with its count, and a host that compiles each form's binder
+/// (`form.binder(&forms.layout)`) gets its reason, so it can report
+/// every such form together with those its own dialect cannot express.
+///
+/// Signature: `predicate_forms(handle) -> (forms)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_forms(handle: Facet<MetadataPredicatesFacet>) -> dv::Shared<dv::PredicateForms> {
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    dv::Shared(predicate_records(h.as_ref(), "predicate_forms").clone())
+}
+
+/// The predicate of query `index`, as structure: which of `forms` it
+/// takes, and its ordinal. A host selects the statement it prepared
+/// for that form and binds the predicate's record through the form's
+/// binder. Nothing is read and nothing is allocated here. The query
+/// index wraps modulo the facet's predicates.
+///
+/// Signature: `predicate_at(forms: forms, index: u64) -> (fragment)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_at(forms: dv::Shared<dv::PredicateForms>, index: u64) -> dv::PredicateFragment {
+    let count = forms.census.count();
+    assert!(
+        count > 0,
+        "predicate_at: '{}' has no predicates",
+        forms.origin
+    );
+    let ordinal = index % count;
+    let form = forms
+        .census
+        .form_at(ordinal)
+        .expect("an ordinal below the census's count has a form");
+    dv::PredicateFragment::new(forms.0, form as u32, ordinal)
+}
+
+/// The form of a dataset's metadata records: the layout that names and
+/// types a record's fields, with the binder that reads every field in
+/// layout order. A record facet has this one form. A constant.
+///
+/// Signature: `record_forms(handle) -> (forms)`
+#[crate::polydat_node(category = RealData)]
+fn record_forms(handle: Facet<MetadataContentFacet>) -> dv::Shared<dv::RecordForms> {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    dv::Shared(metadata_records(h.as_ref(), "record_forms").forms.clone())
+}
+
+/// The metadata record of base vector `index`, as structure: its
+/// ordinal among the records `forms` describes. A host binds the
+/// record's fields through `forms.binder` to the statement it prepared
+/// from the layout. Nothing is read and nothing is allocated here. The
+/// index wraps modulo the record count.
+///
+/// Signature: `record_at(forms: forms, index: u64) -> (fragment)`
+#[crate::polydat_node(category = RealData)]
+fn record_at(forms: dv::Shared<dv::RecordForms>, index: u64) -> dv::RecordFragment {
+    let count = forms
+        .records
+        .count()
+        .unwrap_or_else(|e| panic!("record_at: '{}': {e}", forms.origin));
+    assert!(count > 0, "record_at: '{}' has no records", forms.origin);
+    dv::RecordFragment::new(forms.0, index % count)
+}
+
+/// The names of the fields of a dataset's metadata records, in layout
+/// order, comma-joined: what a column list or an iteration over the
+/// fields takes. A constant.
+///
+/// Signature: `record_field_names(handle) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn record_field_names(handle: Facet<MetadataContentFacet>) -> String {
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    metadata_records(h.as_ref(), "record_field_names")
+        .forms
+        .layout
+        .names()
+        .join(",")
+}
+
+/// The metadata fields a dataset's predicates constrain, sorted and
+/// comma-joined: the fields a target indexes to serve them. A
+/// constant.
+///
+/// Signature: `predicate_field_names(handle) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_field_names(handle: Facet<MetadataPredicatesFacet>) -> String {
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    let forms = predicate_records(h.as_ref(), "predicate_field_names");
+    forms
+        .census
+        .fields()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The strata of a predicate facet, for the node `who`; refused when
+/// the facet publishes none.
+fn predicate_strata<'a>(
+    forms: &'a dv::PredicateForms,
+    who: &str,
+) -> &'a vectordata::predicate_forms::PredicateStrata {
+    forms.census.strata().unwrap_or_else(|| {
+        panic!(
+            "{who}: the predicates of '{}' publish no family or selectivity",
+            forms.origin
+        )
+    })
+}
+
+/// The distinct families of a dataset's predicates, sorted and
+/// comma-joined, or empty when the facet publishes none. A constant.
+///
+/// Signature: `predicate_families(handle) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_families(handle: Facet<MetadataPredicatesFacet>) -> String {
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    let forms = predicate_records(h.as_ref(), "predicate_families");
+    forms
+        .census
+        .strata()
+        .map_or_else(String::new, |strata| strata.families().join(","))
+}
+
+/// The distinct selectivity bands of a dataset's predicates, widest
+/// first and comma-joined, or empty when the facet publishes none. A
+/// constant.
+///
+/// Signature: `predicate_bands(handle) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_bands(handle: Facet<MetadataPredicatesFacet>) -> String {
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    let forms = predicate_records(h.as_ref(), "predicate_bands");
+    forms
+        .census
+        .strata()
+        .map_or_else(String::new, |strata| strata.bands().join(","))
+}
+
+/// The family of the predicate of query `index`, one of
+/// `predicate_families`. Refused when the facet publishes no strata.
+/// The query index wraps modulo the facet's predicates.
+///
+/// Signature: `predicate_family_at(handle, index: u64) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_family_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> String {
+    let who = "predicate_family_at";
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    let forms = predicate_records(h.as_ref(), who);
+    let ordinal = index % forms.census.count().max(1);
+    predicate_strata(forms, who)
+        .family_at(ordinal)
+        .unwrap_or_else(|| panic!("{who}: '{}' has no predicate {ordinal}", forms.origin))
+        .to_string()
+}
+
+/// The selectivity band of the predicate of query `index`, one of
+/// `predicate_bands`, or empty for a predicate whose recorded
+/// selectivity no band is read from. Refused when the facet publishes
+/// no strata. The query index wraps modulo the facet's predicates.
+///
+/// Signature: `predicate_band_at(handle, index: u64) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_band_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> String {
+    let who = "predicate_band_at";
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    let forms = predicate_records(h.as_ref(), who);
+    let ordinal = index % forms.census.count().max(1);
+    predicate_strata(forms, who)
+        .band_at(ordinal)
+        .unwrap_or_default()
+        .to_string()
+}
+
+// =================================================================
+// Dataset records as text, in a packaged vernacular
+// =================================================================
+//
+// The other pathway: a record or a predicate rendered as text by one
+// of the vernaculars vectordata packages, named by the program. The
+// result is a `str` like any other. It is the form for a statement
+// that is not prepared and for display, and it carries no structure.
+
+/// The packaged renderer `vernacular`, for the node `who`; an unknown
+/// name is refused with the names that exist.
+fn vernacular_codec(
+    vernacular: &str,
+    who: &str,
+) -> Box<dyn vectordata::records::RecordCodec<Out = String>> {
+    vectordata::records::codec_by_name(vernacular).unwrap_or_else(|| {
+        panic!(
+            "{who}: no packaged vernacular is named `{vernacular}`; the names are {}",
+            vectordata::records::codec_names().join(", ")
+        )
+    })
+}
+
+/// The metadata record of base vector `index`, rendered as text by the
+/// packaged vernacular `vernacular`. An unknown vernacular is refused
+/// with the names that exist. The index wraps modulo the record count.
+///
+/// Signature: `record_text_at(handle, vernacular: str, index: u64) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn record_text_at(handle: Facet<MetadataContentFacet>, vernacular: &str, index: u64) -> String {
+    let who = "record_text_at";
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    let records = metadata_records(h.as_ref(), who);
+    let origin = &records.forms.origin;
+    assert!(records.count > 0, "{who}: '{origin}' has no records");
+    let ordinal = index % records.count;
+    records
+        .forms
+        .records
+        .decode(vernacular_codec(vernacular, who))
+        .get(ordinal)
+        .unwrap_or_else(|e| panic!("{who}: record {ordinal} of '{origin}': {e}"))
+}
+
+/// The predicate of query `index`, rendered as text by the packaged
+/// vernacular `vernacular`, comparands inline. An unknown vernacular is
+/// refused with the names that exist. The query index wraps modulo the
+/// facet's predicates.
+///
+/// Signature: `predicate_text_at(handle, vernacular: str, index: u64) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_text_at(
+    handle: Facet<MetadataPredicatesFacet>,
+    vernacular: &str,
+    index: u64,
+) -> String {
+    let who = "predicate_text_at";
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    let forms = predicate_records(h.as_ref(), who);
+    let origin = &forms.origin;
+    let count = forms.census.count();
+    assert!(count > 0, "{who}: '{origin}' has no predicates");
+    let ordinal = index % count;
+    forms
+        .predicates
+        .decode(vernacular_codec(vernacular, who))
+        .get(ordinal)
+        .unwrap_or_else(|e| panic!("{who}: predicate {ordinal} of '{origin}': {e}"))
+}
+
+/// The layout of a dataset's metadata records, rendered as text by the
+/// packaged vernacular `vernacular`: the text one record stands for,
+/// such as a schema's column definitions, before any record is read. A
+/// constant. An unknown vernacular is refused with the names that
+/// exist.
+///
+/// Signature: `record_layout_text(handle, vernacular: str) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn record_layout_text(handle: Facet<MetadataContentFacet>, vernacular: &str) -> String {
+    use vectordata::records::RecordCodec;
+    let who = "record_layout_text";
+    let h = handle.resolve_facet(MetadataContentFacet::FACET);
+    let records = metadata_records(h.as_ref(), who);
+    let exemplar = vectordata::formats::anode::encode(&records.forms.layout.exemplar());
+    vernacular_codec(vernacular, who)
+        .decode(&exemplar)
+        .unwrap_or_else(|e| panic!("{who}: the layout of '{}': {e}", records.forms.origin))
 }
 
 /// Access a metadata value per base ordinal. Expects a Generic
@@ -1417,6 +2691,7 @@ fn predicate_value_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> Str
 fn metadata_content_count(handle: Facet<MetadataContentFacet>) -> u64 {
     match handle.resolve_facet(MetadataContentFacet::FACET).as_ref() {
         DatasetHandle::Generic(d) => d.count as u64,
+        DatasetHandle::Records(d) => d.count,
         _ => 0,
     }
 }
@@ -1436,6 +2711,8 @@ fn generic_count_typed(h: &DatasetHandle, value: i64) -> u64 {
         DatasetHandle::Generic(d) => {
             (0..d.count).filter(|i| d.get_scalar(*i) == value).count() as u64
         }
+        DatasetHandle::Records(_) => panic!("{}", RECORDS_NOT_SCALARS),
+        DatasetHandle::Predicates(_) => panic!("{}", PREDICATES_NOT_SCALARS),
         _ => 0,
     }
 }
@@ -1494,6 +2771,8 @@ fn generic_ordinals_typed(node: &str, h: &DatasetHandle, value: i64) -> Vec<i32>
                     .unwrap_or_else(|_| panic!("{node}: ordinal {i} is outside the i32 range"))
             })
             .collect(),
+        DatasetHandle::Records(_) => panic!("{node}: {RECORDS_NOT_SCALARS}"),
+        DatasetHandle::Predicates(_) => panic!("{node}: {PREDICATES_NOT_SCALARS}"),
         _ => Vec::new(),
     }
 }

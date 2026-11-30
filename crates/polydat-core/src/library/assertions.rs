@@ -85,6 +85,9 @@ impl AssertType {
             PortType::VecF16 => "assert_vec_f16",
             PortType::VecI16 => "assert_vec_i16",
             PortType::VecI8 => "assert_vec_i8",
+            PortType::Forms => "assert_forms",
+            PortType::Fragment => "assert_fragment",
+            PortType::AdmittedRows => "assert_admitted_rows",
             PortType::Dyn => "assert_dyn",
         };
         Self {
@@ -182,6 +185,10 @@ fn value_matches(v: &Value, typ: PortType) -> bool {
         ) => true,
         // Ext is opaque; we accept any concrete reflection.
         (Value::Ext(_), PortType::Ext) => true,
+        // A dataset value states its own port type.
+        (Value::Dataset(d), PortType::Forms | PortType::Fragment | PortType::AdmittedRows) => {
+            d.port_type() == typ
+        }
         _ => false,
     }
 }

@@ -28,7 +28,9 @@ pub(crate) fn borrow_pair(v: &Value) -> Option<(u64, u64)> {
     Some(match v {
         Value::Str(s) => (s.as_ptr() as usize as u64, s.len() as u64),
         Value::Bytes(b) => (b.as_ptr() as usize as u64, b.len() as u64),
-        Value::Json(_) | Value::Ext(_) | Value::Handle(_) => (v as *const Value as usize as u64, 1),
+        Value::Json(_) | Value::Ext(_) | Value::Handle(_) | Value::Dataset(_) => {
+            (v as *const Value as usize as u64, 1)
+        }
         Value::VecF32(v) => slice_pair(v.as_slice()),
         Value::VecF64(v) => slice_pair(v.as_slice()),
         Value::VecF16(v) => slice_pair(v.as_slice()),
@@ -105,7 +107,13 @@ pub(crate) unsafe fn decode_pair(ty: PortType, ptr: u64, len: u64) -> Value {
                 p as *const u8,
                 n,
             ))),
-            PortType::Json | PortType::Ext | PortType::Handle | PortType::Dyn => {
+            PortType::Json
+            | PortType::Ext
+            | PortType::Handle
+            | PortType::Forms
+            | PortType::Fragment
+            | PortType::AdmittedRows
+            | PortType::Dyn => {
                 if n == 0 {
                     Value::None
                 } else {
@@ -240,7 +248,13 @@ pub unsafe fn arg_ref<'a>(ty: PortType, slots: &'a [u64]) -> crate::ast::ValueRe
                 std::slice::from_raw_parts(p as *const u8, n),
             )),
             PortType::Bytes => ValueRef::Bytes(std::slice::from_raw_parts(p as *const u8, n)),
-            PortType::Json | PortType::Ext | PortType::Handle | PortType::Dyn => {
+            PortType::Json
+            | PortType::Ext
+            | PortType::Handle
+            | PortType::Forms
+            | PortType::Fragment
+            | PortType::AdmittedRows
+            | PortType::Dyn => {
                 if n == 0 {
                     ValueRef::None
                 } else {

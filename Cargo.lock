@@ -2271,9 +2271,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slabtastic"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18ee4a87de6d79fb00c5226f77244db6bffadc1cac912c9ebbc2c163651d5e5c"
+checksum = "7b0a7d3243033df4dd1e13691d8a66f3900409364b652a32d27511d6c22fd97a"
 dependencies = [
  "csv",
  "memmap2",
@@ -2765,9 +2765,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "vectordata"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5d60653fb096bc4a1a667145b2049abb52c18d947ac1a533972edd0ac7d22e"
+checksum = "16dc3629052b8f54ea953603bdbe7e369391051b177de1119055d6e1ac6ba9f5"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -2796,6 +2796,7 @@ dependencies = [
  "url",
  "veks-anode",
  "veks-apicore",
+ "veks-cluster",
  "veks-completion",
  "veks-completion-derive",
  "veks-datatypes",
@@ -2806,9 +2807,9 @@ dependencies = [
 
 [[package]]
 name = "veks-anode"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccc33e0d27afc4253b7a155dc4bd75e73d1435336062c788690a0adf51530908"
+checksum = "b2c2105fe3a9e81ff7d53f7c2d2ca0c8acd0528ceedfe92e73210f5360960c2d"
 dependencies = [
  "byteorder",
  "indexmap",
@@ -2817,9 +2818,9 @@ dependencies = [
 
 [[package]]
 name = "veks-apicore"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d2e8d2bd4211164e24c498c679dd3b7fa894171cdfb061e6491eff9fb953552"
+checksum = "92e2e3aa872ce907117915d255f35a2fcf8c7716edf5c5d406056d87f7f45096"
 dependencies = [
  "indexmap",
  "log",
@@ -2833,16 +2834,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "veks-completion"
-version = "4.4.0"
+name = "veks-cluster"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56867dbd78970a2b21891bb870dea43b3522d1caca7ca6add2f570e0c1520b68"
+checksum = "09b6330f61acc159516a58be58bb464882b7c2fa2983cd3275285d40561233ba"
+dependencies = [
+ "rand 0.9.5",
+ "rand_xoshiro",
+ "rayon",
+ "veks-simd",
+]
+
+[[package]]
+name = "veks-completion"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7a351fe9ab19c730725703c023c26d6e0d2b89960418c98d1f567978958e4b3"
 
 [[package]]
 name = "veks-completion-derive"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "862b6ba000e4b13c620d2960f7e8e6d4cdba68426b42343020e8b3de0de6bf85"
+checksum = "e94f2ccbdde092879d3747f1daabcf7e043d94bbf5256ef67022ae9d8e218f1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2851,18 +2864,18 @@ dependencies = [
 
 [[package]]
 name = "veks-datatypes"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1330455e71eaf7377a64ec4383fd42b68ff15cf2dca7be5258fd1f5de9840e19"
+checksum = "e17264f809ae8a037d30755a09f2aae16cb97288894a1a2ced545b6dd214536d"
 dependencies = [
  "half",
 ]
 
 [[package]]
 name = "veks-io"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5a242935f543eb17f7f3bb6e7d928284628999fc3e6b29f6659a954502219c2"
+checksum = "3322ae4791b03016424a40f631ff2b5026d7c4ddcdb90ab92899b80fbe98b065"
 dependencies = [
  "byteorder",
  "half",
@@ -2877,9 +2890,9 @@ dependencies = [
 
 [[package]]
 name = "veks-simd"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e9ffd24f4ee6e1d95eaacd5a16a19eef14a63a3bca3d2f8632b506cfb31c63f"
+checksum = "94126b1e473bd5c7141dddadebf2ca960d39c38f3853c66930746c6ac3c5e5de"
 dependencies = [
  "fearless_simd",
  "fearless_simd_macros",
@@ -2889,9 +2902,9 @@ dependencies = [
 
 [[package]]
 name = "veks-transport"
-version = "4.4.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224170d1742275aa94f8f72aaa6539e30405c43de84ab4cfbcf42a8317cd1f7e"
+checksum = "45495111a1982292d443acb887d29ad8f69e78abcda64725a8cceba0ec4fe9f1"
 dependencies = [
  "byteorder",
  "filetime",

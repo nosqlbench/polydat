@@ -147,6 +147,21 @@ pub enum PortType {
     /// Typed `i8` vector slice (`Arc<[i8]>`). Completes the
     /// cranelift lane family; CQL `vector<tinyint, N>`.
     VecI8,
+    /// The forms of a dataset facet's records, fixed when a program is
+    /// built: the inventory a [`PortType::Fragment`] wire's values
+    /// index. For a predicate facet, every distinct predicate form with
+    /// its template and count, and the layout its conditions bind
+    /// against; for a record facet, the layout, which is its one form.
+    /// A constant.
+    Forms,
+    /// One record of a dataset facet as structure, for a host to bind
+    /// without parsing text: the [`PortType::Forms`] it belongs to, the
+    /// index of its form there, and the record's ordinal. What a host
+    /// prepares once per form and binds per cycle.
+    Fragment,
+    /// The base positions a query's predicate admits, as a set that
+    /// answers membership and is not read until it is asked.
+    AdmittedRows,
     /// Any value, as written: the slot of an input whose type may vary
     /// over a kernel's lifetime (input_variance.md). Only a converter
     /// node reads it, turning the value into the type its consumers
@@ -276,6 +291,9 @@ impl PortType {
         PortType::VecF16,
         PortType::VecI16,
         PortType::VecI8,
+        PortType::Forms,
+        PortType::Fragment,
+        PortType::AdmittedRows,
         PortType::Dyn,
     ];
 
@@ -319,6 +337,9 @@ impl PortType {
             | PortType::VecF16
             | PortType::VecI16
             | PortType::VecI8
+            | PortType::Forms
+            | PortType::Fragment
+            | PortType::AdmittedRows
             | PortType::Dyn => Self::ALL.contains(&self),
         }
     }
@@ -375,6 +396,9 @@ impl PortType {
             | Self::VecF16
             | Self::VecI16
             | Self::VecI8
+            | Self::Forms
+            | Self::Fragment
+            | Self::AdmittedRows
             | Self::Dyn => return None,
         })
     }
@@ -427,6 +451,9 @@ impl PortType {
             Self::VecF16 => "vec_f16",
             Self::VecI16 => "vec_i16",
             Self::VecI8 => "vec_i8",
+            Self::Forms => "forms",
+            Self::Fragment => "fragment",
+            Self::AdmittedRows => "admitted_rows",
             Self::Dyn => "dyn",
         }
     }
@@ -479,6 +506,9 @@ impl PortType {
             "vec_f16" => Some(Self::VecF16),
             "vec_i16" => Some(Self::VecI16),
             "vec_i8" => Some(Self::VecI8),
+            "forms" => Some(Self::Forms),
+            "fragment" => Some(Self::Fragment),
+            "admitted_rows" => Some(Self::AdmittedRows),
             "dyn" => Some(Self::Dyn),
             _ => None,
         }
@@ -519,14 +549,15 @@ impl PortType {
 
     /// Workload-author-facing parser for the `{name:<keyword>}`
     /// lvalue-spec surface. Strict subset of [`Self::from_keyword`]
-    /// — `handle` and `ext` are rejected because they're
-    /// internal-only types a workload author should never assert.
+    /// — `handle`, `ext` and the dataset types `forms`, `fragment`
+    /// and `admitted_rows` are rejected because they're internal-only
+    /// types a workload author should never assert.
     ///
     /// Returns `None` for any unrecognized name; the caller
     /// surfaces the unknown spec as a workload-shape diagnostic.
     pub fn from_workload_name(name: &str) -> Option<Self> {
         match Self::from_keyword(name)? {
-            Self::Handle | Self::Ext => None,
+            Self::Handle | Self::Ext | Self::Forms | Self::Fragment | Self::AdmittedRows => None,
             pt => Some(pt),
         }
     }

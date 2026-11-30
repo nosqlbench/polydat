@@ -54,6 +54,8 @@ toml = { version = "0.8", optional = true }
 default = ["jit", "cli"]
 cli = ["dep:clap", "dep:serde", "dep:toml"]
 vectordata = ["polydat-core/vectordata"]
+# Passthrough for vectordata's embedded test dataset; see polydat-core.
+vectordata-fixtures = ["vectordata", "polydat-core/vectordata-fixtures"]
 jit = ["polydat-core/jit", "polydat-nodes/jit"]
 # Passthrough for the typed tier constructors; see polydat-core.
 bench-tiers = ["polydat-core/bench-tiers"]

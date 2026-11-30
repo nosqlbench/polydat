@@ -143,7 +143,9 @@ fn canonical(v: &Value) -> String {
         Value::VecI16(v) => format!("vec_i16:{:?}", v.as_slice()),
         Value::VecI32(v) => format!("vec_i32:{:?}", v.as_slice()),
         Value::VecI64(v) => format!("vec_i64:{:?}", v.as_slice()),
-        Value::Ext(_) | Value::Handle(_) => format!("{}:{}", v.port_type(), v.to_display_string()),
+        Value::Ext(_) | Value::Handle(_) | Value::Dataset(_) => {
+            format!("{}:{}", v.port_type(), v.to_display_string())
+        }
         Value::None => "none".into(),
     }
 }

@@ -3630,10 +3630,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     };
     // A `HandleWire` element is admitted by its `Wire` port, which is a
     // constant of the type the macro cannot read: the kit checks it
-    // when it is built and declines a port other than `Handle`.
+    // when it is built and declines a port whose value does not ride
+    // whole in a scratch entry, as a handle and the dataset values do
+    // (`derive_support::rides_whole`).
     let handle_port_check = |ty: &Type| -> TokenStream2 {
         quote! {
-            if <#ty as polydat::derive_support::Wire>::PORT != polydat::ast::PortType::Handle {
+            if !polydat::derive_support::rides_whole(
+                <#ty as polydat::derive_support::Wire>::PORT,
+            ) {
                 return None;
             }
         }

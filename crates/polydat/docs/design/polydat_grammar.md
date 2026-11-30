@@ -1059,7 +1059,18 @@ json
 ext
 handle
 vec_f32 vec_i32 vec_f64 vec_i64 vec_f16 vec_i16 vec_i8
+forms fragment admitted_rows
 ```
+
+The last three are the **dataset types**: what a vector dataset
+publishes about its predicates and records, carried as the types
+`vectordata` defines ([type_system.md](type_system.md) §1.8). A `forms`
+wire is a constant holding the forms of a facet's records, a `fragment`
+wire names one record among them for a cycle, and an `admitted_rows`
+wire is the set of base positions a query's predicate admits. Only the
+dataset nodes of the `vectordata` feature make their values, and a
+program names the types where it passes one between scopes
+(`extern outer: forms`).
 
 > **Spelling gotchas.** Vector keywords are **underscored**: `vec_f32`,
 > not `vecf32`. Register-lane keywords are `reg_i8x16` … `reg_f64x2` plus
