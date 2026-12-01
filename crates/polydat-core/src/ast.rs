@@ -363,7 +363,10 @@ pub enum Value {
     /// `admitted_rows`): what a vector dataset publishes about its
     /// predicates and records, as the types `vectordata` defines. A
     /// host matches the [`DatasetValue`](crate::dataset_value::DatasetValue)
-    /// inside; there is nothing to downcast. Made only by the dataset
+    /// inside; there is nothing to downcast. A `forms` value is a
+    /// constant and crosses a scope boundary as one (`extern f: forms`);
+    /// a `fragment` is made per cycle, in the scope that binds it. Made
+    /// only by the dataset
     /// nodes of the `vectordata` feature.
     Dataset(crate::dataset_value::DatasetValue),
     /// Typed `f32` vector carrier. Flows from vector accessors to

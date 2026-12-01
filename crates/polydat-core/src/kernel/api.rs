@@ -396,6 +396,12 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// program has no such output. The same answer on every engine
     /// ([`PolydatProgram::dataset_sources`](crate::kernel::PolydatProgram::dataset_sources)
     /// says how it is found and what it lists).
+    ///
+    /// The answer is about this kernel's own program. An input it
+    /// names is read here, with [`Self::input_value`]: a `forms` input
+    /// already holds the enclosing scope's forms when this kernel was
+    /// bound under it, and a `fragment` input holds nothing before a
+    /// cycle. A host never walks scopes to answer this.
     fn dataset_sources(&self, name: &str) -> Option<crate::kernel::DatasetSources>;
 
     /// The cursors the program declares, with the partitions the

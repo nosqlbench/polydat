@@ -38,6 +38,11 @@ link in the documentation resolves.
 
 How the parts work and how to use them from a host program.
 
+- [Questions a host asks](guides/host_questions.md): how a constant
+  and how a per-cycle value reach a child scope, what a kernel knows
+  before its first cycle, and what to carry across a scope boundary,
+  each answered by running two programs. Read it before concluding
+  that polydat lacks a way to carry something between scopes.
 - [Embedding Polydat](guides/embedding.md): what a host owns and what
   Polydat owns, the APIs for compiling, driving, sharing, and extending
   a kernel, and the extension points, each with a running example.

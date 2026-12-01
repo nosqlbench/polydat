@@ -321,6 +321,11 @@ fn embedding_guide_quotes_its_example() {
 }
 
 #[test]
+fn host_questions_guide_quotes_its_example() {
+    check("docs/guides/host_questions.md", Some("host_questions"));
+}
+
+#[test]
 fn polytile_tutorial_quotes_its_example() {
     check(
         "docs/tutorials/polytile_tutorial.md",

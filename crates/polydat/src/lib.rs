@@ -57,9 +57,26 @@
 //!
 //! # Documentation
 //!
-//! The rustdoc covers the API. The narrative documentation lives in the
-//! repository under `crates/polydat/docs/`, organized by the
+//! The rustdoc covers the API. The narrative documentation is the
+//! `docs/` directory of this crate's package, so it is on disk beside
+//! this source wherever the crate is, and in the repository under
+//! `crates/polydat/docs/`, organized by the
 //! [documentation index](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/README.md).
+//!
+//! The grammar, the scope model and the node library are how a host
+//! shapes data and carries it between scopes. Before concluding polydat
+//! cannot do something, look it up:
+//!
+//! - [Questions a host asks](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/guides/host_questions.md)
+//!   (`docs/guides/host_questions.md`): how a constant and how a
+//!   per-cycle value reach a child scope, and what a kernel knows before
+//!   its first cycle, each answered by running two programs.
+//! - [The grammar](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/design/polydat_grammar.md)
+//!   (`docs/design/polydat_grammar.md`) and
+//!   [the node reference](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/reference/nodes.md)
+//!   (`docs/reference/nodes.md`).
+//! - `AGENTS.md`, beside `docs/`, routes a question to the document that
+//!   answers it and says what a request for a new capability contains.
 
 #![warn(missing_docs)]
 

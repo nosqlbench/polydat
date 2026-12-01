@@ -142,6 +142,14 @@
 //!   the host resource bridge, and the log sink.
 //! - [`viz`]: AST and graph visualization, re-exported from the grammar.
 //!
+//! How a value crosses a scope boundary, and what a kernel knows before
+//! its first cycle, is answered with running programs in
+//! [Questions a host asks](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/guides/host_questions.md);
+//! read it before concluding the runtime lacks a way to carry something
+//! between scopes. The `polydat` crate's package holds the documentation
+//! under `docs/`, and an `AGENTS.md` that routes a question to the
+//! document that answers it.
+//!
 //! The narrative documentation lives in the repository under
 //! `crates/polydat/docs/`, organized by the
 //! [documentation index](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/README.md);

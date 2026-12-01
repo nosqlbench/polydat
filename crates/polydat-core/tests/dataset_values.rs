@@ -366,6 +366,100 @@ fn a_kernel_names_the_forms_a_fragment_can_depend_on() {
     }
 }
 
+/// A scope that must know a fragment's forms when it is built takes
+/// the forms across the scope boundary, not the fragment, and the
+/// scope model already carries them: on every engine, a child bound
+/// under a parent holds the parent's `forms` constant in its own input
+/// before any cycle, as the same shared value, and makes fragments of
+/// those forms itself. A child that declares the same forms again from
+/// the same source has them as a constant of its own, and they are the
+/// same value, since a facet is surveyed once. A child that takes the
+/// fragment holds nothing at construction, because a fragment is made
+/// per cycle.
+#[test]
+fn a_child_scope_holds_its_parents_forms_at_construction() {
+    use polydat_core::kernel::bind_under;
+
+    let source = dataset();
+    let parent_src = format!(
+        "input cycle: u64\n\
+         const forms := predicate_forms(\"{source}\")\n\
+         filter := predicate_at(forms, cycle)\n"
+    );
+    let takes_forms =
+        "input cycle: u64\nextern forms: forms\nfilter := predicate_at(forms, cycle)\n";
+    let declares_forms = format!(
+        "input cycle: u64\n\
+         const forms := predicate_forms(\"{source}\")\n\
+         filter := predicate_at(forms, cycle)\n"
+    );
+    let takes_fragment = "input cycle: u64\nextern filter: fragment\nbound := filter\n";
+
+    for engine in engines() {
+        let parent = kernel_on(engine, &parent_src);
+        let constants = parent
+            .dataset_sources("filter")
+            .expect("an output")
+            .constants;
+        let [DatasetValue::PredicateForms(forms)] = constants.as_slice() else {
+            panic!("{engine}: the parent has one predicate facet's forms");
+        };
+        let bind = |src: &str| {
+            bind_under(parent.as_ref(), kernel_on(engine, src).into_program(), &[])
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
+        };
+
+        // The constant crosses the boundary: named as an input, typed
+        // as forms, and held before any cycle.
+        let mut child = bind(takes_forms);
+        let sources = child.dataset_sources("filter").expect("an output");
+        assert!(
+            sources.constants.is_empty() && sources.computed.is_empty(),
+            "{engine}: {sources:?}"
+        );
+        assert_eq!(sources.inputs, ["forms"], "{engine}");
+        assert_eq!(
+            child.input_port_type("forms"),
+            Some(PortType::Forms),
+            "{engine}"
+        );
+        let Some(Value::Dataset(DatasetValue::PredicateForms(held))) = child.input_value("forms")
+        else {
+            panic!("{engine}: the child holds no forms at construction");
+        };
+        assert!(
+            Arc::ptr_eq(&held, forms),
+            "{engine}: the child holds its parent's forms"
+        );
+        // And the fragments it makes are of those forms.
+        child.set_inputs(&[1]);
+        let Value::Dataset(DatasetValue::Predicate(fragment)) = child.pull("filter") else {
+            panic!("{engine}: the child's filter is not a predicate fragment");
+        };
+        assert!(Arc::ptr_eq(&fragment.forms, forms), "{engine}");
+
+        // Declared again in the child: a constant of its own, and the
+        // same forms.
+        let child = bind(&declares_forms);
+        let sources = child.dataset_sources("filter").expect("an output");
+        let [DatasetValue::PredicateForms(own)] = sources.constants.as_slice() else {
+            panic!("{engine}: the child has one predicate facet's forms: {sources:?}");
+        };
+        assert!(Arc::ptr_eq(own, forms), "{engine}: one survey, one value");
+        assert!(sources.inputs.is_empty(), "{engine}: {sources:?}");
+
+        // The fragment itself: named as an input, and nothing held.
+        let child = bind(takes_fragment);
+        let sources = child.dataset_sources("bound").expect("an output");
+        assert!(sources.constants.is_empty(), "{engine}: {sources:?}");
+        assert_eq!(sources.inputs, ["filter"], "{engine}");
+        assert!(
+            matches!(child.input_value("filter"), None | Some(Value::None)),
+            "{engine}: a fragment input holds nothing before a cycle"
+        );
+    }
+}
+
 /// The text pathway is a different type from the structural one: a
 /// record or a predicate rendered by a packaged vernacular is a `str`,
 /// equal to what vectordata's renderer of that name gives, on every

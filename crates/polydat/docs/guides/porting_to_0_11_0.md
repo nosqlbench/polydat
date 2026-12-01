@@ -121,10 +121,20 @@ program's wiring. Under 0.11.0 only the interpreter's
 `PolydatProgram::dataset_sources` answered, which a host holding a
 compiled kernel could not reach. It lists `constants`
 (forms fixed when the program was built, each once), `inputs` (the
-`forms` and `fragment` inputs an enclosing scope supplies) and
+`forms` and `fragment` inputs the output can depend on) and
 `computed` (nodes that make forms from something not constant, whose
 forms cannot be known before a cycle). It is conservative: both
 branches of a selection are followed.
+
+An input is read on the kernel that names it, and no host walks scopes
+to resolve one. A `forms` input is a constant of the enclosing scope,
+copied in when the kernel was bound, so `Kernel::input_value(name)`
+hands back the forms before any cycle. A `fragment` input is a
+per-cycle value and holds nothing at construction. So an op with a
+scope of its own, which must know the forms when it is built, declares
+`extern forms: forms` and makes the fragment itself with
+`predicate_at(forms, q)`; it does not take the fragment across the
+boundary. [Questions a host asks](host_questions.md) runs both.
 
 ### Nodes
 

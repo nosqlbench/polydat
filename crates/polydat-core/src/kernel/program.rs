@@ -435,7 +435,10 @@ pub struct DatasetSources {
     /// output can depend on, each once.
     pub constants: Vec<crate::dataset_value::DatasetValue>,
     /// The names of the `forms` and `fragment` inputs the output can
-    /// depend on: values an enclosing scope supplies.
+    /// depend on. A `forms` input holds its value from the moment the
+    /// kernel is bound under the scope that declares it
+    /// ([`Kernel::input_value`](super::Kernel::input_value)); a
+    /// `fragment` input holds nothing until a cycle.
     pub inputs: Vec<String>,
     /// The names of the nodes that compute `forms` from something not
     /// fixed when the program was built, such as a source string that
@@ -1427,12 +1430,24 @@ impl PolydatProgram {
     /// answer ([`Kernel::dataset_sources`](super::Kernel::dataset_sources)),
     /// so a host holding a compiled kernel asks that.
     ///
-    /// A source is one of three things
-    /// ([`DatasetSources`]): a `forms` value fixed when the program
-    /// was built, which is here to be read; a `forms` or `fragment`
-    /// input, which an enclosing scope supplies and the host resolves
-    /// there; or a node that computes `forms` from something that is
-    /// not constant, whose forms cannot be known before a cycle.
+    /// A source is one of three things ([`DatasetSources`]): a `forms`
+    /// value fixed when the program was built, which is here to be
+    /// read; a `forms` or `fragment` input; or a node that computes
+    /// `forms` from something that is not constant, whose forms cannot
+    /// be known before a cycle.
+    ///
+    /// An input is read on the kernel that has it, with no other scope
+    /// consulted. A `forms` input is a constant of the enclosing scope,
+    /// copied into this kernel when it was bound, so
+    /// [`Kernel::input_value`](super::Kernel::input_value) hands back
+    /// the forms before any cycle. A `fragment` input is a per-cycle
+    /// value and holds nothing until its scope computes one, so nothing
+    /// is known of it at construction: a scope that must know its forms
+    /// then takes the `forms` and makes the fragment itself
+    /// (`extern forms: forms`, then `predicate_at(forms, q)`). The
+    /// [host questions guide] shows both with running programs.
+    ///
+    /// [host questions guide]: https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/guides/host_questions.md
     pub fn dataset_sources(&self, name: &str) -> Option<DatasetSources> {
         let (start, _) = self.resolve_output(name)?;
         Some(dataset_sources_of(

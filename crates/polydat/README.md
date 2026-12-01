@@ -15,6 +15,28 @@ Polydat powers the variates subsystem for
 [nmbrs](https://github.com/nosqlbench/nmbrs), the successor to
 NoSQLBench, and is built to embed in any host.
 
+## Start here
+
+The grammar, the scope model and the node library are how a host shapes
+data and carries it between scopes, and each is documented. Before
+concluding polydat cannot do something, look it up:
+
+- [Questions a host asks](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/guides/host_questions.md):
+  how a constant, and how a per-cycle value, reaches a child scope, and
+  what a kernel knows before its first cycle, each answered by running
+  two programs.
+- [The grammar](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/design/polydat_grammar.md) and
+  [the node reference](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/reference/nodes.md): what a
+  program can say and what it can call.
+- [Embedding Polydat](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/guides/embedding.md): what a host
+  owns and what polydat owns.
+- [The documentation index](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/docs/README.md): everything
+  else, by section.
+
+An agent starts at [AGENTS.md](https://github.com/nosqlbench/polydat/blob/main/crates/polydat/AGENTS.md), which routes a
+question to the document that answers it. The documentation ships
+inside this crate's package, under `docs/`.
+
 ## Quick start
 
 ```toml

@@ -2,6 +2,7 @@
 
 * [Compilation Levels](compilation.md) - The interpreter, the closure tier, the hybrid kernel, and native code: features and trade-offs.
 * [Embedding Polydat](embedding.md) - What a host owns and what polydat owns, the APIs for compiling, driving, sharing, and extending a kernel, and the extension points.
+* [Questions a host asks](host_questions.md) - How values cross a scope boundary, answered by running a parent scope and a child bound under it: what a constant does, what a per-cycle value does, what a child holds when it is constructed, and what to carry across a boundary when a host needs a fact before the first cycle.
 * [Engine-ladder performance](performance.md) - One typed graph and one tile measured on all four engines, with the measurement contract, correctness gate, and benchmark commands.
 * [Porting to 0.10.0](porting_to_0_10_0.md) - The 0.10.0 release notes as a host reads them, covering every change since 0.9.0: what stops compiling and its fix, the behavior that changes quietly, the new capabilities, and the known issues.
 * [Porting to 0.11.0](porting_to_0_11_0.md) - The 0.11.0 release notes as a host reads them, covering every change since 0.10.0: what stops compiling and its fix, the behavior that changes quietly, the new capabilities, and the known issues.

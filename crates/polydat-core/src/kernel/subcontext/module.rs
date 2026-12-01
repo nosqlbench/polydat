@@ -239,6 +239,12 @@ impl<M> ScopeModule<M> {
     /// parent's cells attached, its values copied in, and
     /// `iter_bindings` written before either.
     ///
+    /// What the instance holds when this returns is what its scope
+    /// knows at construction: the parent's constants, by value, in its
+    /// inputs of the same names, and nothing yet for a value the parent
+    /// computes per cycle ([`crate::kernel::bind_under`] says which
+    /// to declare an `extern` for).
+    ///
     /// The image is shared; the instance is a state. Calling this a
     /// second time with different coordinates or different input
     /// values compiles nothing.
