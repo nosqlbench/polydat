@@ -340,7 +340,7 @@ fn discretize(
 
 /// Format a u64 as a string with a specific radix (2, 8, 10, 16).
 ///
-/// Signature: `format_u64(input: u64, radix: u32) -> (str)`
+/// Signature: `format_u64(input: u64, radix: u64) -> (str)`
 ///
 /// Explicit formatting node for producing human-readable or
 /// protocol-specific numeric strings. Includes standard prefixes:
@@ -348,17 +348,24 @@ fn discretize(
 /// decimal. Use `FormatU64::hex()` for addresses, `::binary()` for
 /// bitmask display, or `::decimal()` for plain numeric strings.
 ///
+/// The radix is one of 2, 8, 10 and 16; any other is refused when the
+/// program is built, so a second argument meant as a width
+/// (`zero_pad_u64` takes one) is not read as a radix.
+///
 /// JIT level: P1 (String output; no compiled_u64 path).
 #[crate::polydat_node(category = Conversions)]
 fn format_u64(
     input: u64,
-    #[poly_default(10u64)] radix: crate::derive_support::Const<u64>,
+    #[poly_default(10u64)]
+    #[constraint(AllowedU64(&[2, 8, 10, 16]))]
+    radix: crate::derive_support::Const<u64>,
 ) -> String {
     match *radix {
         2 => format!("0b{input:b}"),
         8 => format!("0o{input:o}"),
         16 => format!("0x{input:x}"),
-        _ => input.to_string(),
+        10 => input.to_string(),
+        other => unreachable!("format_u64: radix {other} passed its constraint"),
     }
 }
 

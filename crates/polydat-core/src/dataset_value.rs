@@ -169,6 +169,9 @@ mod types {
         pub predicates: RecordFacet,
         /// The dataset and profile, for diagnostics.
         pub origin: String,
+        /// The first form with no key, as its rendered form and the
+        /// reason vectordata gives, or `None` when every form has one.
+        unkeyed: Option<(String, String)>,
     }
 
     impl PredicateForms {
@@ -178,11 +181,161 @@ mod types {
             predicates: RecordFacet,
             origin: String,
         ) -> Self {
+            let unkeyed = first_unkeyed(&census);
             Self {
                 census,
                 layout,
                 predicates,
                 origin,
+                unkeyed,
+            }
+        }
+
+        /// The key of the form the predicate at `ordinal` takes: the
+        /// identifier the dataset publishes for the form, stable across
+        /// releases and usable as a metric label, such as
+        /// `citation_percentile.range_topic_l3.eq`.
+        ///
+        /// `Err` with the reason when any form of the facet has no key
+        /// (it holds a disjunction, or addresses a field by index),
+        /// whichever form `ordinal` takes, so a facet either labels
+        /// every predicate or none. `Err` also for an ordinal the facet
+        /// does not hold.
+        pub fn form_key_at(&self, ordinal: u64) -> Result<&str, String> {
+            form_key_at(&self.census, self.unkeyed.as_ref(), &self.origin, ordinal)
+        }
+
+        /// The distinct keys of the facet's forms, sorted: every value
+        /// [`Self::form_key_at`] can give. `Err` with the reason when
+        /// any form has no key, as `form_key_at` is.
+        pub fn form_keys(&self) -> Result<Vec<&str>, String> {
+            form_keys(&self.census, self.unkeyed.as_ref(), &self.origin)
+        }
+    }
+
+    /// The first form of `census` with no key, as its rendered form and
+    /// the reason vectordata gives.
+    fn first_unkeyed(census: &FormCensus) -> Option<(String, String)> {
+        census.forms().iter().find_map(|form| {
+            form.unkeyed()
+                .map(|reason| (form.form().to_string(), reason.to_string()))
+        })
+    }
+
+    /// The refusal for a facet that holds the unkeyed form `unkeyed`.
+    fn keyed(unkeyed: Option<&(String, String)>, origin: &str) -> Result<(), String> {
+        match unkeyed {
+            Some((form, reason)) => Err(format!(
+                "the predicates of '{origin}' hold a form with no key, `{form}`: {reason}"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// [`PredicateForms::form_keys`], over its parts.
+    fn form_keys<'a>(
+        census: &'a FormCensus,
+        unkeyed: Option<&(String, String)>,
+        origin: &str,
+    ) -> Result<Vec<&'a str>, String> {
+        keyed(unkeyed, origin)?;
+        let keys: std::collections::BTreeSet<&str> = census
+            .forms()
+            .iter()
+            .filter_map(|form| form.key())
+            .collect();
+        Ok(keys.into_iter().collect())
+    }
+
+    /// [`PredicateForms::form_key_at`], over its parts.
+    fn form_key_at<'a>(
+        census: &'a FormCensus,
+        unkeyed: Option<&(String, String)>,
+        origin: &str,
+        ordinal: u64,
+    ) -> Result<&'a str, String> {
+        keyed(unkeyed, origin)?;
+        census
+            .form_at(ordinal)
+            .and_then(|form| census.forms()[form].key())
+            .ok_or_else(|| format!("'{origin}' has no predicate {ordinal}"))
+    }
+
+    #[cfg(test)]
+    mod form_key_tests {
+        use super::{first_unkeyed, form_key_at, form_keys};
+        use vectordata::formats::pnode::{
+            Comparand, ConjugateNode, ConjugateType, FieldRef, OpType, PNode, PredicateNode,
+        };
+        use vectordata::predicate_forms::FormCensus;
+
+        fn leaf(field: &str, op: OpType) -> PNode {
+            PNode::Predicate(PredicateNode {
+                field: FieldRef::Named(field.into()),
+                op,
+                comparands: vec![Comparand::Int(1)],
+            })
+        }
+
+        fn junction(conjugate_type: ConjugateType, children: Vec<PNode>) -> PNode {
+            PNode::Conjugate(ConjugateNode {
+                conjugate_type,
+                children,
+            })
+        }
+
+        /// Every predicate of a facet whose forms all have keys is
+        /// labelled with its own form's key, and an ordinal past the
+        /// facet's predicates has none.
+        #[test]
+        fn a_keyed_facet_gives_each_predicate_its_forms_key() {
+            let mut census = FormCensus::new();
+            let both = junction(
+                ConjugateType::And,
+                vec![leaf("topic", OpType::Eq), leaf("rank", OpType::Ge)],
+            );
+            census.record(&leaf("topic", OpType::Eq), None, None);
+            census.record(&both, None, None);
+            census.record(&leaf("topic", OpType::Eq), None, None);
+            let unkeyed = first_unkeyed(&census);
+            assert_eq!(unkeyed, None);
+            let key = |ordinal| form_key_at(&census, unkeyed.as_ref(), "ds:p", ordinal);
+            assert_eq!(key(0), Ok("topic.eq"));
+            assert_eq!(key(1), Ok("rank.range_topic.eq"));
+            assert_eq!(key(2), Ok("topic.eq"));
+            assert_eq!(key(3), Err("'ds:p' has no predicate 3".to_string()));
+            assert_eq!(
+                form_keys(&census, unkeyed.as_ref(), "ds:p"),
+                Ok(vec!["rank.range_topic.eq", "topic.eq"])
+            );
+        }
+
+        /// One form with no key refuses the key of every predicate of
+        /// the facet, keyed ones included, naming the form and why.
+        #[test]
+        fn a_facet_holding_an_unkeyed_form_gives_no_keys() {
+            let mut census = FormCensus::new();
+            let either = junction(
+                ConjugateType::Or,
+                vec![leaf("a", OpType::Eq), leaf("b", OpType::Eq)],
+            );
+            census.record(&leaf("topic", OpType::Eq), None, None);
+            census.record(&either, None, None);
+            let unkeyed = first_unkeyed(&census);
+            let refusals = (0..2)
+                .map(|ordinal| {
+                    form_key_at(&census, unkeyed.as_ref(), "ds:p", ordinal)
+                        .expect_err("a facet with an unkeyed form has no keys")
+                })
+                .chain([form_keys(&census, unkeyed.as_ref(), "ds:p")
+                    .expect_err("a facet with an unkeyed form lists no keys")]);
+            for err in refusals {
+                assert!(
+                    err.starts_with(
+                        "the predicates of 'ds:p' hold a form with no key, `(a = ? OR b = ?)`: "
+                    ) && err.contains("disjunction"),
+                    "{err}"
+                );
             }
         }
     }

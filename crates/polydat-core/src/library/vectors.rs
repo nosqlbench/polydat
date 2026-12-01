@@ -2431,6 +2431,49 @@ fn predicate_at(forms: dv::Shared<dv::PredicateForms>, index: u64) -> dv::Predic
     dv::PredicateFragment::new(forms.0, form as u32, ordinal)
 }
 
+/// The distinct keys of the forms a dataset's predicates take, sorted
+/// and comma-joined: every value `predicate_form_at` gives. A constant,
+/// so it is read when the program is built.
+///
+/// Refused when any form of the facet has no key (it holds a
+/// disjunction, or addresses a field by index), with the form and the
+/// reason. A program that labels by form declares this constant to be
+/// refused when it is built, before any cycle, where
+/// `predicate_form_at` alone is refused at its first evaluation.
+///
+/// Signature: `predicate_form_keys(handle) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_form_keys(handle: Facet<MetadataPredicatesFacet>) -> String {
+    let who = "predicate_form_keys";
+    let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
+    predicate_records(h.as_ref(), who)
+        .form_keys()
+        .unwrap_or_else(|reason| panic!("{who}: {reason}"))
+        .join(",")
+}
+
+/// The key of the form the predicate of query `index` takes, such as
+/// `citation_percentile.range_topic_l3.eq`: the identifier the dataset
+/// publishes for the form, the same for every query of the form, so it
+/// labels a series. Read from `forms`; no facet is read and the query
+/// index wraps modulo the facet's predicates.
+///
+/// Refused when any form of the facet has no key (it holds a
+/// disjunction, or addresses a field by index), whichever form the
+/// query takes, with the form and the reason, at the first
+/// evaluation; `predicate_form_keys` is refused for the same facet
+/// when the program is built.
+///
+/// Signature: `predicate_form_at(forms: forms, index: u64) -> (str)`
+#[crate::polydat_node(category = RealData)]
+fn predicate_form_at(forms: dv::Shared<dv::PredicateForms>, index: u64) -> String {
+    let ordinal = index % forms.census.count().max(1);
+    forms
+        .form_key_at(ordinal)
+        .unwrap_or_else(|reason| panic!("predicate_form_at: {reason}"))
+        .to_string()
+}
+
 /// The form of a dataset's metadata records: the layout that names and
 /// types a record's fields, with the binder that reads every field in
 /// layout order. A record facet has this one form. A constant.

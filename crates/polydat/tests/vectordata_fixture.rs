@@ -900,7 +900,7 @@ const ACCESSORS: [(&str, &str, &str); 40] = [
 /// they refuse, so they are checked against vectordata's record
 /// fixture instead (`polydat-core/tests/dataset_values.rs` and
 /// `record_fields.rs`).
-const RECORD_ACCESSORS: [(&str, &str); 16] = [
+const RECORD_ACCESSORS: [(&str, &str); 17] = [
     ("record_field_str", ", \"anything\""),
     ("record_field_bool", ", \"anything\""),
     ("record_field_i64", ", \"anything\""),
@@ -914,6 +914,7 @@ const RECORD_ACCESSORS: [(&str, &str); 16] = [
     ("predicate_field_names", ""),
     ("predicate_families", ""),
     ("predicate_bands", ""),
+    ("predicate_form_keys", ""),
     ("predicate_family_at", ", 0"),
     ("predicate_band_at", ", 0"),
     ("predicate_text_at", ", \"json\", 0"),

@@ -397,6 +397,37 @@ fn format_u64_hex() {
     assert!(s.contains("ff"), "expected hex containing 'ff', got '{s}'");
 }
 
+/// A radix outside 2, 8, 10 and 16 is refused when the program is
+/// built, on the build that feeds every engine: before, it was
+/// formatted as decimal, so a width written as the second argument
+/// compiled.
+#[test]
+fn format_u64_refuses_a_radix_it_does_not_format() {
+    for radix in [0u64, 1, 12, 36] {
+        let src = format!("input cycle: u64\nout := format_u64(cycle, {radix})\n");
+        let err = compile_polydat_interpreter(&src)
+            .err()
+            .unwrap_or_else(|| panic!("radix {radix} must be refused"))
+            .to_string();
+        assert!(
+            err.contains(&format!("radix must be one of [2, 8, 10, 16], got {radix}")),
+            "radix {radix}: {err}"
+        );
+        assert!(compile_polydat_to_assembler(&src).is_err(), "radix {radix}");
+    }
+    for (radix, text) in [
+        (2u64, "0b11111110"),
+        (8, "0o376"),
+        (10, "254"),
+        (16, "0xfe"),
+    ] {
+        let mut k = polydat(&format!("out := format_u64(cycle, {radix})"));
+        assert_eq!(eval_str(&mut k, 254), text);
+    }
+    let mut k = polydat("out := format_u64(cycle)");
+    assert_eq!(eval_str(&mut k, 254), "254");
+}
+
 #[test]
 fn format_f64_precision() {
     let mut k = polydat("f := scale_range(hash(cycle), 0.0, 100.0)\nout := format_f64(f, 2)");

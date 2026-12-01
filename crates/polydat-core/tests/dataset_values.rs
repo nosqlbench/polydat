@@ -512,6 +512,82 @@ fn the_projections_and_strata_are_what_the_dataset_declares() {
     }
 }
 
+/// The form key of each query's predicate is the key vectordata gives
+/// the form that predicate takes, as a `str` wire, on every engine,
+/// with the query index wrapping; it is the key of the form the
+/// fragment of the same query carries; and the constant
+/// `predicate_form_keys` is the distinct keys, sorted.
+#[test]
+fn a_predicates_form_key_is_the_key_of_the_form_it_takes() {
+    let predicates = view("default")
+        .open_facet_records("metadata_predicates")
+        .expect("predicate records");
+    let census = FormCensus::of_facet(&predicates, &mut NoProgress).expect("a census");
+    let queries = census.count();
+    let key_of = |q: u64| {
+        let form = census.form_at(q).expect("a form");
+        (
+            form,
+            census.forms()[form]
+                .key()
+                .expect("the fixture's forms have keys")
+                .to_string(),
+        )
+    };
+    assert!(
+        (0..queries)
+            .map(|q| key_of(q).1)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            > 1,
+        "the fixture's predicates take more than one form"
+    );
+
+    let all_keys = census
+        .forms()
+        .iter()
+        .map(|form| form.key().expect("the fixture's forms have keys"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let src = format!(
+        "input cycle: u64\n\
+         const forms := predicate_forms(\"{0}\")\n\
+         const keys := predicate_form_keys(\"{0}\")\n\
+         predicate := predicate_at(forms, cycle)\n\
+         form := predicate_form_at(forms, cycle)\n",
+        dataset()
+    );
+    let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    assert_eq!(asm.output_type("form"), Some(PortType::Str));
+    assert_eq!(asm.output_type("keys"), Some(PortType::Str));
+    for engine in engines() {
+        let mut k = kernel_on(engine, &src);
+        for c in 0..queries + 1 {
+            k.set_inputs(&[c]);
+            assert_eq!(
+                k.pull("keys"),
+                Value::Str(all_keys.clone().into()),
+                "{engine}"
+            );
+            let (form, key) = key_of(c % queries);
+            assert_eq!(
+                k.pull("form"),
+                Value::Str(key.into()),
+                "{engine}: query {c}"
+            );
+            match k.pull("predicate") {
+                Value::Dataset(DatasetValue::Predicate(fragment)) => {
+                    assert_eq!(fragment.form as usize, form, "{engine}: query {c}");
+                }
+                other => panic!("{engine}: expected a predicate fragment, got {other:?}"),
+            }
+        }
+    }
+}
+
 /// On a dataset whose rows vectordata's pipeline computed: the
 /// admitted rows, the live neighbors and the coverage the nodes give
 /// are what vectordata's readers give, for every profile that has the
