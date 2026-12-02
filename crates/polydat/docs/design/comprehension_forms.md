@@ -403,9 +403,11 @@ A whole operand whose body is not a name, such as a format
 specifier, and one whose name nothing binds, are read by the text
 rule, so an unbound name is reported as an unresolved placeholder and
 reads None (§5 V3) as before. Synthesis-time pre-evaluation
-(`pre_evaluate_clause`) reads a whole-source placeholder by the same
-rule, so the type it infers for an element is the type the run time
-binds.
+(`pre_evaluate_clause`) reads a whole source and each element of a
+bracketed list by the same rules, this one and §3.1.4's, against the
+prior elements' probes, the parent kernel and the workload params in
+that order, so the type it infers for an element is the type the run
+time binds.
 
 ### 3.2 `cartesian(c1, c2, ..., cN)` — dependent product combinator
 

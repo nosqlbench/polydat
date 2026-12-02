@@ -619,52 +619,45 @@ pub fn pre_evaluate_clause(
     if let Some(values) = try_eval_all_cursor(spec_text, parent_kernel)? {
         return Ok(values);
     }
-    // A bare identifier source is a direct reference
-    // (comprehension_forms.md §3.1.4). At synthesis it resolves
-    // against a prior iter-var probe, then the parent kernel, then
-    // the workload params, so a dependent clause (e.g. `limit in
+    // A reference, at synthesis, resolves against a prior iter-var
+    // probe, then the parent kernel, then the workload params
+    // ([`SynthesisScope`]), so a dependent clause (e.g. `limit in
     // {k_{k}_limits}`) sees the *typed* prior value and infers the
     // right extern type, rather than the literal name typed as a
     // string.
-    // What a reference to `name` reads at synthesis.
-    let reference = |name: &str| -> Option<Vec<Value>> {
-        if let Some(pv) = probes.get(name) {
-            return Some(crate::iteration::comprehension::source_values::strip_string_tokens(pv));
-        }
-        if let Some(v) = parent_kernel.lookup(name) {
-            return Some(peel_or_wrap(v));
-        }
-        workload_params
-            .get(name)
-            .map(|s| crate::iteration::comprehension::source_values::strip_string_tokens(s))
+    let scope = SynthesisScope {
+        probes,
+        parent_kernel,
+        workload_params,
     };
-    // A placeholder that is the whole source is the same reference
-    // (§3.1.5), once a composed name's leaves are substituted, so the
-    // type inferred here is the type the runtime path binds. One that
-    // does not resolve falls through and is reported as unresolved.
-    if let Some(body) = whole_placeholder(spec_text)
-        && let Ok(composed) = interpolate_with_lookup(body, |name| {
-            probes
-                .get(name)
-                .cloned()
-                .or_else(|| parent_kernel.lookup(name).map(|v| v.to_display_string()))
-                .or_else(|| workload_params.get(name).cloned())
-        })
-        && is_name_path(composed.trim())
-        && let Some(values) = reference(composed.trim())
-    {
-        return Ok(values);
+    // A placeholder that is the whole source is a reference (§3.1.5),
+    // once a composed name's leaves are substituted, so the type
+    // inferred here is the type the runtime path binds. One that does
+    // not resolve falls through and is reported as unresolved.
+    if let Ok(Some(value)) = read_whole_placeholder(spec_text, &scope) {
+        return Ok(peel_or_wrap(value));
     }
+    // A bare identifier source is the same reference
+    // (comprehension_forms.md §3.1.4).
     if is_single_bare_ident(spec_text) {
         let name = spec_text.trim();
-        if let Some(values) = reference(name) {
-            return Ok(values);
+        if let Some(value) = scope.lookup(name) {
+            return Ok(peel_or_wrap(value));
         }
         return Err(format!(
             "comprehension source `{name}` did not resolve to a value — no wire, \
              const, param, or outer iter-var by that name is in scope here. \
              If you meant the literal string \"{name}\", quote it: `\"{name}\"`."
         ));
+    }
+    // A bracketed list is read element by element, as the runtime path
+    // reads it: an element that is a bare name or a whole placeholder
+    // is the value it refers to, whole (§3.1.4, §3.1.5), so each
+    // element's inferred type is the type the traversal binds. A list
+    // that cannot be read that way here, because a name it reads is not
+    // installed yet, falls through to the text path below.
+    if let Ok(Some(values)) = try_eval_bracket_list(spec_text, &scope, true) {
+        return Ok(values);
     }
     let mut text = spec_text.to_string();
     for (var, probe_value) in probes {
@@ -743,6 +736,48 @@ pub fn pre_evaluate_clause(
             }
         };
     Ok(parse_list_with_types(&value_str))
+}
+
+/// What a name refers to at synthesis ([`pre_evaluate_clause`]): a
+/// prior clause's probe, then the parent kernel, then a workload param.
+///
+/// A probe and a workload param are text. Text that is one token is
+/// that token's value, typed as a literal-list element is, so a prior
+/// element probed as `5` is the integer; any other text is the string,
+/// whose iteration interior is its tokens. Either way a whole source
+/// yields the text's tokens, and a list element is the value whole.
+struct SynthesisScope<'a> {
+    probes: &'a HashMap<String, String>,
+    parent_kernel: &'a dyn Lookup,
+    workload_params: &'a HashMap<String, String>,
+}
+
+impl SynthesisScope<'_> {
+    fn text_value(text: &str) -> Value {
+        let mut tokens = crate::iteration::comprehension::source_values::strip_string_tokens(text);
+        if tokens.len() == 1 {
+            tokens.remove(0)
+        } else {
+            Value::Str(text.into())
+        }
+    }
+}
+
+impl Lookup for SynthesisScope<'_> {
+    fn lookup(&self, name: &str) -> Option<Value> {
+        if let Some(probe) = self.probes.get(name) {
+            return Some(Self::text_value(probe));
+        }
+        self.parent_kernel.lookup(name).or_else(|| {
+            self.workload_params
+                .get(name)
+                .map(|param| Self::text_value(param))
+        })
+    }
+
+    fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
+        self.parent_kernel.ledger()
+    }
 }
 
 /// Parse a comma-separated text list, detecting each element's
@@ -2632,6 +2667,73 @@ mod tests {
         // A name nothing binds is still reported as unresolved.
         let err = pre_evaluate_clause("{nope}", &kernel, &none, &none).unwrap_err();
         assert!(err.contains("unresolved placeholder '{nope}'"), "{err}");
+    }
+
+    /// Pre-evaluation reads each element of a bracketed list as the
+    /// traversal does, so the type it infers for the element is the type
+    /// the traversal binds: a bare name and a whole placeholder are the
+    /// values they refer to, whole, from the kernel, a probe or a param.
+    #[test]
+    fn pre_evaluation_reads_list_elements_as_the_traversal_does() {
+        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+            "extern load_timeout_1m: str = \"30m\"\nextern size: str = \"1m\"\n\
+             extern pair: str = \"1, 2\"\nextern count: u64 = 5\n",
+        )
+        .unwrap();
+        let none = HashMap::new();
+        for source in [
+            "{load_timeout_1m}",
+            "{load_timeout_{size}}",
+            "[{count}]",
+            "[{load_timeout_1m}]",
+            "[{load_timeout_{size}}]",
+            "[count]",
+            "[load_timeout_1m]",
+            "[{pair}]",
+            "[pair]",
+            "[{pair}…, count]",
+            "[pair..., {count}, \"x\", 7]",
+            "[\"t_{size}\", {load_timeout_1m}]",
+        ] {
+            assert_eq!(
+                pre_evaluate_clause(source, &kernel, &none, &none).unwrap(),
+                evaluate_spec(source, &kernel).unwrap(),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            pre_evaluate_clause("[{load_timeout_1m}]", &kernel, &none, &none).unwrap(),
+            vec![Value::Str("30m".into())]
+        );
+        assert_eq!(
+            pre_evaluate_clause("[count]", &kernel, &none, &none).unwrap(),
+            vec![Value::U64(5)]
+        );
+        // A prior element's probe and a workload param are text: one
+        // token is its typed value, and a composed name reads through it.
+        let probes: HashMap<String, String> = [
+            ("k".to_string(), "7".to_string()),
+            ("size".to_string(), "1m".to_string()),
+        ]
+        .into();
+        let params: HashMap<String, String> = [("label".to_string(), "a, b".to_string())].into();
+        assert_eq!(
+            pre_evaluate_clause("[k, {k}, {load_timeout_{size}}]", &kernel, &params, &probes)
+                .unwrap(),
+            vec![Value::U64(7), Value::U64(7), Value::Str("30m".into())]
+        );
+        assert_eq!(
+            pre_evaluate_clause("[label]", &kernel, &params, &probes).unwrap(),
+            vec![Value::Str("a, b".into())]
+        );
+        assert_eq!(
+            pre_evaluate_clause("[label…]", &kernel, &params, &probes).unwrap(),
+            vec![Value::Str("a".into()), Value::Str("b".into())]
+        );
+        assert_eq!(
+            pre_evaluate_clause("label", &kernel, &params, &probes).unwrap(),
+            pre_evaluate_clause("{label}", &kernel, &params, &probes).unwrap(),
+        );
     }
 
     #[test]
