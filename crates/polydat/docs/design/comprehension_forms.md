@@ -238,7 +238,12 @@ identically.
 both quote kinds in both positions, so interpolate-and-atomic
 (`t in 'table_{region}'`) and interpolate-then-strip
 (`t in "a_{x}, b_{x}"`) both work. Quote-kind selects *only* the
-iteration interior of a source-position string.
+iteration interior of a source-position string. The parser hands a
+quoted source that holds a placeholder to the run time
+(`Source::Generator`), which substitutes inside the quotes and then
+applies the quote kind; a quoted source that holds none is a literal
+baked at parse time. An escaped brace (`\{`, `\}`) is written as the
+brace: `'a_\{b\}'` is the string `a_{b}`.
 
 **Named generators.** A *named generator* is a call in source
 position that expands its arguments into a finite list of values
@@ -324,7 +329,7 @@ list-element dialect. Consequently, a **bare identifier in source
 position is a wire/param/const reference**, not a string literal,
 and a bare word is never coerced to a string. `mnc in mnc_values`
 resolves `mnc_values` against the kernel exactly as
-`mnc in {mnc_values}` would, then peels/wraps via
+`mnc in {mnc_values}` would (§3.1.5), then peels/wraps via
 `iteration_interior`. The only string literal is a quoted string.
 
 A single bare-identifier source that resolves to no
@@ -357,6 +362,47 @@ a `Generator` spec both the grammar-parsed free identifiers
 (`concat(foo)` → `foo`) and `{name}` interpolation placeholders —
 so the workload validator's declared-but-unreferenced check sees a
 bare source reference exactly as the kernel compiler resolves it.
+
+#### 3.1.5 A placeholder that is a whole operand reads a value
+
+A `{name}` placeholder is read in one of two ways, decided by where
+it stands:
+
+- **A whole operand reads the value.** When the placeholder is the
+  entire operand, it reads the value its name is bound to, with its
+  type, exactly as the bare name does (§3.1.4). The operands are a
+  whole source (`x in {name}`), a whole list element (`[{name}]`,
+  `[{name}…]`), and a whole operand of a predicate's expression, such
+  as a call argument (`regex_match({size}, "^1m$")`, §10.9.1). A `str`
+  bound to `30m` is the string `30m` in each; it is not written into
+  the source and read back as the number 0.03.
+- **Anything else substitutes text.** A placeholder that is part of a
+  larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
+  string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's
+  text into the source, which is then read.
+
+A **composed name** (`{load_timeout_{size}}`) composes its text from
+its leaves, which is text substitution, and the composed name is then
+read as a reference. It is the only way to write a reference whose
+name is computed, since a bare name has no composed form, and it
+keeps the value's type like any other whole operand.
+
+So `x in {name}` and `x in name` are the same source, and `[{name}]`
+and `[name]` the same list. A source value is peeled or wrapped by
+`iteration_interior` (§3.1.2) either way, so a string still yields its
+tokens as a source and stays whole as a list element. A value that
+holds source syntax is not expanded: with `spec` bound to the string
+`0..10`, `x in {spec}` yields the one token `0..10`, as `x in spec`
+does. A source computed from a value is written with the placeholder
+as part of the source (`x in fib({n})`), not as all of it.
+
+A whole operand whose body is not a name, such as a format
+specifier, and one whose name nothing binds, are read by the text
+rule, so an unbound name is reported as an unresolved placeholder and
+reads None (§5 V3) as before. Synthesis-time pre-evaluation
+(`pre_evaluate_clause`) reads a whole-source placeholder by the same
+rule, so the type it infers for an element is the type the run time
+binds.
 
 ### 3.2 `cartesian(c1, c2, ..., cN)` — dependent product combinator
 
@@ -3090,6 +3136,12 @@ same way (`predicate::CompiledPredicate`), per tuple:
   diagnostic says a string in a predicate is quoted, as in `"us"`. At
   run time the bare word reads None, and so does the expression that
   reads it.
+- **Whole operands.** In an expression the evaluator interpolates
+  (arithmetic, a call, a cast), a placeholder that is a whole operand
+  is written as the value it reads, so a string argument is a string
+  (§3.1.5): `regex_match({size}, "^1m$")` tests the string `size` is
+  bound to, the same as `regex_match("{size}", "^1m$")`. A placeholder
+  inside a quoted string, or part of a larger token, substitutes text.
 - **None.** None propagates ([None Semantics](none_semantics.md)
   Rule 1). A comparison, a membership test, a negation, arithmetic, a
   call, or a cast that reads None is None; an expression the evaluator

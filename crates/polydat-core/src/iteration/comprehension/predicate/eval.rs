@@ -13,7 +13,12 @@
 //! `{name}` the tuple does not bind resolves in the scope the tuple was
 //! drawn in. Any other expression (arithmetic, a function call, a cast)
 //! is interpolated against the tuple over that scope and evaluated as a
-//! Polydat expression, charged to the scope's ledger.
+//! Polydat expression, charged to the scope's ledger. In it a
+//! placeholder that is a whole operand, such as a call argument, reads
+//! its value with its type, so `regex_match({size}, "^1m$")` tests the
+//! string `size` is bound to; a placeholder that is part of a larger
+//! token or inside a quoted string substitutes text
+//! (comprehension_forms.md §3.1.5).
 //!
 //! Values compare as scalars: integers and floats compare numerically
 //! with each other, strings and booleans with their own kind, and a
@@ -37,7 +42,7 @@ use crate::dsl::compile::eval_const_expr_for;
 use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::runtime::{RuntimeError, RuntimeTuple};
 use crate::iteration::comprehension::source::{LiteralValue, Source};
-use crate::kernel::interp::{Layered, Lookup, interpolate_with_lookup};
+use crate::kernel::interp::{Layered, Lookup, interpolate_operands};
 use polydat_grammar::comprehension::predicate::{
     Comparison, Predicate, PredicateKind, PredicateLiteral, parse_predicate, predicate_reads,
 };
@@ -190,14 +195,16 @@ impl CompiledPredicate {
                 };
                 // Interpolating None yields None (Rule 1).
                 let none = std::cell::Cell::new(false);
-                let interpolated =
-                    interpolate_with_lookup(text, |name| match layered.lookup(name) {
-                        None | Some(Value::None) => {
-                            none.set(true);
-                            None
-                        }
-                        Some(value) => Some(value.to_display_string()),
-                    });
+                // A placeholder that is a whole operand, such as a call
+                // argument, is written as the value it reads, so a
+                // string stays a string (comprehension_forms.md §3.1.5).
+                let interpolated = interpolate_operands(text, |name| match layered.lookup(name) {
+                    None | Some(Value::None) => {
+                        none.set(true);
+                        None
+                    }
+                    Some(value) => Some(value),
+                });
                 if none.get() {
                     return Ok(None);
                 }

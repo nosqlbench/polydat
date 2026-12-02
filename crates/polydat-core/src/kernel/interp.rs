@@ -19,6 +19,11 @@
 //!   from. Used by callers that compose their own lookup over
 //!   the kernel plus workload params plus synthesis-time
 //!   probes.
+//! - [`interpolate_operands`] — for an expression: a placeholder
+//!   that is a whole operand reads its value with its type, and
+//!   every other placeholder substitutes text.
+//! - [`whole_placeholder`] — whether a text is one placeholder
+//!   and nothing else.
 //! - [`collect_string_interp_refs`] — extracts the placeholder
 //!   names from a text without doing substitution.
 //!
@@ -283,6 +288,209 @@ where
     Ok(unescape(&s))
 }
 
+/// The body of `text` when it is one placeholder and nothing else:
+/// `{name}` gives `name`, and `{a_{b}}` gives `a_{b}`. `None` for text
+/// with anything beside the placeholder (`x_{name}`, `{a}{b}`), for an
+/// escaped brace, and for an empty body.
+///
+/// A placeholder that is a whole operand reads the value its name is
+/// bound to, with its type, as the bare name does
+/// (comprehension_forms.md §3.1.5); any other placeholder substitutes
+/// text.
+pub fn whole_placeholder(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let bytes = t.as_bytes();
+    let n = bytes.len();
+    if n < 3 || bytes[0] != b'{' || bytes[n - 1] != b'}' {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}') {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && i != n - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let body = &t[1..n - 1];
+    (depth == 0 && !body.trim().is_empty()).then_some(body)
+}
+
+/// Whether a placeholder body is a name: an identifier, or a dotted
+/// path (`q.cursor.idx`, or `t_0.5_vals` composed from a float), and
+/// not an expression or a format specifier.
+pub(crate) fn is_name_path(body: &str) -> bool {
+    let mut chars = body.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Interpolate an expression's placeholders, reading each placeholder
+/// that is a whole operand as the value its name is bound to
+/// (comprehension_forms.md §3.1.5).
+///
+/// A placeholder is a whole operand when it stands outside a quoted
+/// string and no character of a larger token touches it: in
+/// `f({size}, 1)` and `{n} + 1` it is one, and in `x_{size}`,
+/// `{a}.{b}` and `"{size}"` it is not. A whole operand whose name
+/// (composed from its leaves first, for `{a_{b}}`) is bound is written
+/// as a literal the language reads back as that value: a string is
+/// quoted, and every other value is written as it displays. Every
+/// other placeholder substitutes text, as [`interpolate_with_lookup`]
+/// does, and a whole operand whose name is not bound is left to that
+/// rule, so an unresolved name is reported the same way.
+pub fn interpolate_operands<F>(text: &str, lookup: F) -> Result<String, String>
+where
+    F: Fn(&str) -> Option<Value>,
+{
+    let as_text = |name: &str| lookup(name).map(|v| v.to_display_string());
+    let spans = operand_spans(text);
+    if spans.is_empty() {
+        return interpolate_with_lookup(text, as_text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    // A piece that fails is reported as the whole text's failure, which
+    // names the text the author wrote.
+    let whole_text_error = || match interpolate_with_lookup(text, as_text) {
+        Err(message) => message,
+        Ok(_) => format!("interpolation: '{text}' could not be read"),
+    };
+    for span in spans {
+        out.push_str(
+            &interpolate_with_lookup(&text[at..span.start], as_text)
+                .map_err(|_| whole_text_error())?,
+        );
+        let placeholder = &text[span.clone()];
+        let body = &placeholder[1..placeholder.len() - 1];
+        let value = interpolate_with_lookup(body, as_text)
+            .ok()
+            .filter(|name| is_name_path(name.trim()))
+            .and_then(|name| lookup(name.trim()));
+        match value {
+            Some(value) => out.push_str(&operand_literal(&value)),
+            None => out.push_str(
+                &interpolate_with_lookup(placeholder, as_text).map_err(|_| whole_text_error())?,
+            ),
+        }
+        at = span.end;
+    }
+    out.push_str(&interpolate_with_lookup(&text[at..], as_text).map_err(|_| whole_text_error())?);
+    Ok(out)
+}
+
+/// `value` as a literal of the language that reads back as `value`: a
+/// string quoted, with its quotes, backslashes and braces escaped, and
+/// any other value as it displays.
+fn operand_literal(value: &Value) -> String {
+    let Value::Str(s) = value else {
+        return value.to_display_string();
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The byte ranges of the placeholders of `text` that are whole
+/// operands ([`interpolate_operands`]), in order.
+fn operand_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    // A character that makes a placeholder beside it part of a larger
+    // token: a name or number, a path, another placeholder, a quote.
+    let joins =
+        |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '{' | '}' | '\'' | '"' | '\\');
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let escaped_brace =
+        |i: usize| bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}');
+    let mut spans = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < n {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped_brace(i) {
+            i += 2;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c != b'{' {
+            i += 1;
+            continue;
+        }
+        // The brace that closes this one.
+        let mut depth = 0usize;
+        let mut j = i;
+        let mut close = None;
+        while j < n {
+            if escaped_brace(j) {
+                j += 2;
+                continue;
+            }
+            match bytes[j] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(close) = close else {
+            break;
+        };
+        let before = text[..i].chars().next_back();
+        let after = text[close + 1..].chars().next();
+        if !before.is_some_and(joins) && !after.is_some_and(joins) && close > i + 1 {
+            spans.push(i..close + 1);
+        }
+        i = close + 1;
+    }
+    spans
+}
+
 /// Extract every leaf `{name}` placeholder mentioned inside
 /// string-literal contexts in `src` into `refs`.
 ///
@@ -493,6 +701,70 @@ fn unescape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_whole_placeholder_is_one_placeholder_and_nothing_else() {
+        use super::whole_placeholder;
+        assert_eq!(whole_placeholder("{name}"), Some("name"));
+        assert_eq!(whole_placeholder("  {name} "), Some("name"));
+        assert_eq!(whole_placeholder("{a_{b}}"), Some("a_{b}"));
+        assert_eq!(whole_placeholder("{a_{b}_{c}}"), Some("a_{b}_{c}"));
+        for not_whole in [
+            "name", "x_{name}", "{name}_x", "{a}{b}", "{a}, {b}", "{}", "{ }", "{", "}", "{a",
+            "\\{a\\}", "{a\\}", "[{a}]", "'{a}'",
+        ] {
+            assert_eq!(whole_placeholder(not_whole), None, "{not_whole}");
+        }
+    }
+
+    #[test]
+    fn operands_read_values_and_everything_else_substitutes_text() {
+        use super::{Value, interpolate_operands};
+        let lookup = |name: &str| match name {
+            "size" => Some(Value::Str("1m".into())),
+            "n" => Some(Value::U64(2)),
+            "f" => Some(Value::F64(3.0)),
+            "quoted" => Some(Value::Str("a\"b\\c{d}".into())),
+            "lt_1m" => Some(Value::Str("30m".into())),
+            _ => None,
+        };
+        for (text, expected) in [
+            // A whole operand: a string is quoted, a number is itself.
+            ("f({size}, 1)", "f(\"1m\", 1)"),
+            ("f( {size} )", "f( \"1m\" )"),
+            ("{size}", "\"1m\""),
+            ("u64_add({n}, 1)", "u64_add(2, 1)"),
+            ("{n} + {f}", "2 + 3.0"),
+            ("-{n}", "-2"),
+            ("f({lt_{size}})", "f(\"30m\")"),
+            ("f({quoted})", "f(\"a\\\"b\\\\c{{d}}\")"),
+            // Part of a larger token, or inside quotes: text.
+            ("x_{size}", "x_1m"),
+            ("{size}_x", "1m_x"),
+            ("{n}.{n}", "2.2"),
+            ("{n}k", "2k"),
+            ("{size}{n}", "1m2"),
+            ("f(\"{size}\", '{size}')", "f(\"1m\", '1m')"),
+            ("f(\"a {size} b\", {size})", "f(\"a 1m b\", \"1m\")"),
+            // No placeholder, and an escaped brace.
+            ("f(1)", "f(1)"),
+            ("f(\\{size\\})", "f({size})"),
+        ] {
+            assert_eq!(
+                interpolate_operands(text, lookup).as_deref(),
+                Ok(expected),
+                "{text}"
+            );
+        }
+        // An unbound whole operand is reported as the text rule does.
+        let err = interpolate_operands("f({nope}, {size})", lookup).unwrap_err();
+        assert!(
+            err.starts_with(
+                "interpolation: unresolved placeholder '{nope}' in 'f({nope}, {size})'"
+            ),
+            "{err}"
+        );
+    }
+
     use super::*;
     use std::collections::HashMap;
 

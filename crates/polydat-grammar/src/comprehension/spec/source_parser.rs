@@ -63,6 +63,17 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     // (Outside the source slot a quoted token is a plain string
     // literal; this branch only runs because we're parsing a
     // comprehension source.)
+    // A quoted string that holds a placeholder is read at run time,
+    // where the placeholder substitutes text inside the quotes before
+    // the quote kind is applied (§3.1.3): `'table_{region}'`. So is
+    // one that holds an escaped brace, which is written there as the
+    // brace: `'a_\{b\}'` is the string `a_{b}`.
+    if quoted_with_placeholder(trimmed) {
+        return Ok(Source::Generator {
+            expr: trimmed.to_string(),
+            cardinality_hint: None,
+        });
+    }
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let values = super::super::source::split_string_comprehension(inner)
@@ -148,6 +159,27 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     Ok(Source::Generator {
         expr: trimmed.to_string(),
         cardinality_hint: None,
+    })
+}
+
+/// Whether `text` is one wholly quoted string, of either quote kind,
+/// that holds an unescaped `{`, a placeholder to substitute, or an
+/// escaped brace (`\{`, `\}`), which the run time writes as the brace.
+fn quoted_with_placeholder(text: &str) -> bool {
+    let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    if text.len() < 2 || !text.ends_with(quote) {
+        return false;
+    }
+    let inner = &text[1..text.len() - 1];
+    if inner.contains(quote) {
+        return false;
+    }
+    let bytes = inner.as_bytes();
+    (0..bytes.len()).any(|i| {
+        let escaped = i > 0 && bytes[i - 1] == b'\\';
+        (bytes[i] == b'{' && !escaped) || (matches!(bytes[i], b'{' | b'}') && escaped)
     })
 }
 

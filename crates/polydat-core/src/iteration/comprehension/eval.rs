@@ -14,6 +14,14 @@
 //!
 //! ## Pipeline
 //!
+//! A source that is one reference, written bare (`name`) or as a
+//! placeholder that is the whole source (`{name}`, `{a_{b}}`), reads
+//! the value the name is bound to, with its type, and that value is
+//! peeled or wrapped. So does each element of a bracketed list that is
+//! such a reference (comprehension_forms.md §3.1.5). Any other text
+//! goes through the pipeline below, in which a placeholder substitutes
+//! text:
+//!
 //! ```text
 //!   spec_text
 //!       │
@@ -43,10 +51,13 @@ use crate::ast::Value;
 use crate::iteration::comprehension::eval_source::NoneRead;
 use crate::kernel::interp::Lookup;
 use crate::kernel::interp::interpolate_with_lookup;
+use crate::kernel::interp::{is_name_path, whole_placeholder};
 
 /// Evaluate a comprehension clause's spec text against a `Lookup` scope.
 ///
-/// Steps:
+/// A source that is a reference, bare or a whole placeholder, and a
+/// bracketed list's elements that are, read their values first
+/// (comprehension_forms.md §3.1.5). For any other text:
 ///  1. [`interpolate_via_kernel`](crate::kernel::interp::interpolate_via_kernel) resolves `{name}` placeholders
 ///     against the kernel's in-scope name space (own outputs +
 ///     inherited extern values).
@@ -187,15 +198,63 @@ fn interpolate_reading(text: &str, kernel: &dyn Lookup) -> Result<String, SpecEr
     })
 }
 
-/// Whether a placeholder body is a name — an identifier, or a dotted
-/// path (`q.cursor.idx`, or `t_0.5_vals` composed from a float) — rather
-/// than an expression or a format specifier.
-fn is_name_path(body: &str) -> bool {
-    let mut chars = body.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+/// The value a placeholder that is a whole operand reads
+/// (comprehension_forms.md §3.1.5): `text` is one placeholder and
+/// nothing else, its body composes, from its leaves, to a name, and the
+/// value is what `kernel` binds that name to, with its type, as the bare
+/// name reads it. `None` when `text` is not such a placeholder, so the
+/// caller substitutes text. A name nothing binds, or one bound to None,
+/// reads None ([`SpecError::ReadsNone`]).
+fn read_whole_placeholder(text: &str, kernel: &dyn Lookup) -> Result<Option<Value>, SpecError> {
+    let Some(body) = whole_placeholder(text) else {
+        return Ok(None);
+    };
+    let composed = interpolate_reading(body, kernel)?;
+    let name = composed.trim();
+    if !is_name_path(name) {
+        return Ok(None);
+    }
+    read_name(kernel, name, || {
+        format!(
+            "interpolation: unresolved placeholder '{{{name}}}' in '{text}' — \
+             not bound by any outer for_each var or workload param. \
+             Use \\{{ \\}} to write literal braces."
+        )
+    })
+    .map(Some)
+}
+
+/// A resolved source value as the values it iterates: its iteration
+/// interior when it has one, itself alone otherwise
+/// (comprehension_forms.md §3.1.2).
+fn peel_or_wrap(v: Value) -> Vec<Value> {
+    match crate::iteration::comprehension::source_values::iteration_interior(&v) {
+        Some(interior) => interior,
+        None => vec![v],
+    }
+}
+
+/// The values of a wholly quoted source (comprehension_forms.md
+/// §3.1.3), `None` when `text` is not one. Placeholders inside the
+/// quotes substitute text; then a double-quoted string strips into its
+/// tokens and a single-quoted one is one whole-string element.
+fn try_eval_quoted(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>, SpecError> {
+    let t = text.trim();
+    let quote = match t.chars().next() {
+        Some(q @ ('"' | '\'')) if t.len() >= 2 && t.ends_with(q) => q,
+        _ => return Ok(None),
+    };
+    let inner = &t[1..t.len() - 1];
+    // One string, not two quoted strings with something between them.
+    if inner.contains(quote) {
+        return Ok(None);
+    }
+    let inner = interpolate_reading(inner, kernel)?;
+    Ok(Some(if quote == '"' {
+        crate::iteration::comprehension::source_values::strip_string_tokens(&inner)
+    } else {
+        vec![Value::Str(inner.into())]
+    }))
 }
 
 /// The names `text` reads as free identifiers of the language that
@@ -245,12 +304,25 @@ pub(crate) fn evaluate_spec_internal(
                  `\"{src}\"`."
             )
         })?;
-        return Ok(
-            match crate::iteration::comprehension::source_values::iteration_interior(&v) {
-                Some(interior) => interior,
-                None => vec![v],
-            },
-        );
+        return Ok(peel_or_wrap(v));
+    }
+    // A placeholder that is the whole source reads the value its name
+    // is bound to, with its type, exactly as the bare name above does
+    // (comprehension_forms.md §3.1.5). A composed name (`{a_{b}}`) has
+    // no bare form, and this is how it is read.
+    if let Some(v) = read_whole_placeholder(spec_text, kernel)? {
+        return Ok(peel_or_wrap(v));
+    }
+    // A wholly quoted source interpolates inside its quotes and then
+    // strips or stays whole by its quote kind.
+    if let Some(values) = try_eval_quoted(spec_text, kernel)? {
+        return Ok(values);
+    }
+    // A bracketed list is read element by element before any text is
+    // substituted, so an element that is a whole placeholder reads its
+    // value and an element holding one substitutes text.
+    if let Some(values) = try_eval_bracket_list(spec_text, kernel, true)? {
+        return Ok(values);
     }
     let interpolated = interpolate_reading(spec_text, kernel)?;
     // What the interpolated text evaluates to. A failure that reads a
@@ -269,7 +341,7 @@ fn evaluate_interpolated(interpolated: &str, kernel: &dyn Lookup) -> Result<Vec<
     // (comprehension_forms.md §3.1.3). Resolved after interpolation so `{name}` placeholders inside
     // elements expand first; before the const-eval fallthrough so
     // bracket structure isn't misparsed as an array-literal expr.
-    if let Some(values) = try_eval_bracket_list(interpolated, kernel)? {
+    if let Some(values) = try_eval_bracket_list(interpolated, kernel, false)? {
         return Ok(values);
     }
     // Range operator (`a..b`, `a..=b`, `a..b..s`, `a..=b..s`;
@@ -369,7 +441,17 @@ fn evaluate_interpolated(interpolated: &str, kernel: &dyn Lookup) -> Result<Vec<
 /// kernel), a quoted token is a string, numbers/bools are
 /// literals. Returns `Ok(None)` when `text` is not a bracketed
 /// list (so the caller falls through to the other source forms).
-fn try_eval_bracket_list(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>, SpecError> {
+///
+/// With `placeholders`, `text` is the source as written: an element
+/// that is a whole placeholder reads the value its name is bound to
+/// (comprehension_forms.md §3.1.5), and any other element substitutes
+/// its placeholders as text before it is read. Without it, `text` has
+/// been interpolated already.
+fn try_eval_bracket_list(
+    text: &str,
+    kernel: &dyn Lookup,
+    placeholders: bool,
+) -> Result<Option<Vec<Value>>, SpecError> {
     let t = text.trim();
     if !(t.starts_with('[') && t.ends_with(']') && t.len() >= 2) {
         return Ok(None);
@@ -394,7 +476,13 @@ fn try_eval_bracket_list(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<V
                 .to_string()
                 .into());
         }
-        let value = eval_element_value(expr, kernel)?;
+        let value = if !placeholders {
+            eval_element_value(expr, kernel)?
+        } else if let Some(value) = read_whole_placeholder(expr, kernel)? {
+            value
+        } else {
+            eval_element_value(&interpolate_reading(expr, kernel)?, kernel)?
+        };
         if spread {
             match crate::iteration::comprehension::source_values::iteration_interior(&value) {
                 Some(interior) => out.extend(interior),
@@ -538,21 +626,39 @@ pub fn pre_evaluate_clause(
     // {k_{k}_limits}`) sees the *typed* prior value and infers the
     // right extern type, rather than the literal name typed as a
     // string.
-    if is_single_bare_ident(spec_text) {
-        let name = spec_text.trim();
+    // What a reference to `name` reads at synthesis.
+    let reference = |name: &str| -> Option<Vec<Value>> {
         if let Some(pv) = probes.get(name) {
-            return Ok(crate::iteration::comprehension::source_values::strip_string_tokens(pv));
+            return Some(crate::iteration::comprehension::source_values::strip_string_tokens(pv));
         }
         if let Some(v) = parent_kernel.lookup(name) {
-            return Ok(
-                match crate::iteration::comprehension::source_values::iteration_interior(&v) {
-                    Some(interior) => interior,
-                    None => vec![v],
-                },
-            );
+            return Some(peel_or_wrap(v));
         }
-        if let Some(s) = workload_params.get(name) {
-            return Ok(crate::iteration::comprehension::source_values::strip_string_tokens(s));
+        workload_params
+            .get(name)
+            .map(|s| crate::iteration::comprehension::source_values::strip_string_tokens(s))
+    };
+    // A placeholder that is the whole source is the same reference
+    // (§3.1.5), once a composed name's leaves are substituted, so the
+    // type inferred here is the type the runtime path binds. One that
+    // does not resolve falls through and is reported as unresolved.
+    if let Some(body) = whole_placeholder(spec_text)
+        && let Ok(composed) = interpolate_with_lookup(body, |name| {
+            probes
+                .get(name)
+                .cloned()
+                .or_else(|| parent_kernel.lookup(name).map(|v| v.to_display_string()))
+                .or_else(|| workload_params.get(name).cloned())
+        })
+        && is_name_path(composed.trim())
+        && let Some(values) = reference(composed.trim())
+    {
+        return Ok(values);
+    }
+    if is_single_bare_ident(spec_text) {
+        let name = spec_text.trim();
+        if let Some(values) = reference(name) {
+            return Ok(values);
         }
         return Err(format!(
             "comprehension source `{name}` did not resolve to a value — no wire, \
@@ -2491,6 +2597,41 @@ mod tests {
                 .unwrap();
         let v = evaluate_spec("{k_values}", &kernel).unwrap();
         assert_eq!(v, vec![Value::U64(1), Value::U64(10), Value::U64(100)]);
+    }
+
+    /// Pre-evaluation reads a whole-source placeholder as the runtime
+    /// path does, so the type it infers is the type the runtime binds:
+    /// a string whose text reads as a number stays a string, from the
+    /// kernel and through a composed name.
+    #[test]
+    fn pre_evaluation_reads_a_whole_placeholder_as_the_reference() {
+        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+            "extern load_timeout_1m: str = \"30m\"\nextern count: u64 = 4\n",
+        )
+        .unwrap();
+        let none = HashMap::new();
+        let probes: HashMap<String, String> = [("size".to_string(), "1m".to_string())].into();
+        for (text, expected) in [
+            ("{load_timeout_1m}", Value::Str("30m".into())),
+            ("load_timeout_1m", Value::Str("30m".into())),
+            ("{load_timeout_{size}}", Value::Str("30m".into())),
+            ("{count}", Value::U64(4)),
+        ] {
+            assert_eq!(
+                pre_evaluate_clause(text, &kernel, &none, &probes).unwrap(),
+                vec![expected],
+                "{text}"
+            );
+        }
+        // A workload param is text, read as the bare name reads it.
+        let params: HashMap<String, String> = [("lt".to_string(), "30m".to_string())].into();
+        assert_eq!(
+            pre_evaluate_clause("{lt}", &kernel, &params, &none).unwrap(),
+            pre_evaluate_clause("lt", &kernel, &params, &none).unwrap(),
+        );
+        // A name nothing binds is still reported as unresolved.
+        let err = pre_evaluate_clause("{nope}", &kernel, &none, &none).unwrap_err();
+        assert!(err.contains("unresolved placeholder '{nope}'"), "{err}");
     }
 
     #[test]

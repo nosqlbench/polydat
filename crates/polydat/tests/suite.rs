@@ -117,6 +117,8 @@ mod nodes_reference;
 mod none_source_reads;
 #[path = "optimizer_worked_examples.rs"]
 mod optimizer_worked_examples;
+#[path = "placeholder_operands.rs"]
+mod placeholder_operands;
 #[path = "polydat_examples_test.rs"]
 mod polydat_examples_test;
 #[path = "polydat_files_test.rs"]
