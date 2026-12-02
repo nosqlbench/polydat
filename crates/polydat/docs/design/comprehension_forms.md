@@ -243,7 +243,10 @@ quoted source that holds a placeholder to the run time
 (`Source::Generator`), which substitutes inside the quotes and then
 applies the quote kind; a quoted source that holds none is a literal
 baked at parse time. An escaped brace (`\{`, `\}`) is written as the
-brace: `'a_\{b\}'` is the string `a_{b}`.
+brace: `'a_\{b\}'` is the string `a_{b}`. A quoted source that holds a
+placeholder reads the names in it like any other source: V3 checks
+them (§5), and a coordinate stream refuses one that reads an earlier
+element or a name of the enclosing scope (§9.5.2).
 
 **Named generators.** A *named generator* is a call in source
 position that expands its arguments into a finite list of values
