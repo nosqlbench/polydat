@@ -1,7 +1,7 @@
 ---
 type: guide
 title: Releasing polydat
-description: How a release chooses its version, the porting guide every minor release ships, and the steps of a release, including raising the internal dependency requirements so a host's lockfile picks up every crate the release publishes.
+description: How a release chooses its version, the porting guide every minor release ships, the release gate that `cargo ws-check` and `cargo ws-release` run, and the steps of a release, including raising the internal dependency requirements so a host's lockfile picks up every crate the release publishes.
 tags: [release]
 ---
 
@@ -43,6 +43,59 @@ old runtime, without the fixes that the release carried in the
 runtime. A requirement that names the newest published version of its
 crate makes Cargo move the host's lockfile to that version.
 
+## The release gate
+
+Two cargo aliases (`.cargo/config.toml`) run the `xtask` crate at the
+workspace root, and `xtask/src/main.rs` holds the list of checks:
+
+```sh
+cargo ws-check              # the checks alone, against the tree as it stands
+cargo ws-check --quick      # the same, without building the packed crates
+cargo ws-release            # clean main -> checks -> version, tag, publish
+```
+
+`cargo ws-check` runs the gate on whatever is on disk, committed or
+not, and versions and publishes nothing, so it is how to find out
+whether work in progress is releasable. `cargo ws-release` first
+requires that the branch is `main` and that nothing is uncommitted, so
+what was checked is exactly what is tagged, and it always runs the full
+gate. Both run the same checks, in this order, and stop at the first
+that fails. A check whose tool is missing (`cargo-nextest`) fails by
+name; nothing is skipped.
+
+1. **rustfmt**: `cargo fmt --all --check`.
+2. **clippy**: `cargo clippy --workspace --all-targets -- -D warnings`,
+   with default features, `--no-default-features` and `--all-features`.
+3. **rustdoc**: `cargo doc --workspace --no-deps` with
+   `RUSTDOCFLAGS=-D warnings`, with the same three feature sets.
+4. **tests**: `cargo nextest run --workspace --profile ci` with the
+   same three feature sets, which includes the node reference and the
+   engine matrix checked against the whole library.
+5. **doc examples**: `cargo test --doc --workspace --all-features`, the
+   rustdoc examples, which nextest does not run.
+6. **release build**:
+   `cargo check --release --workspace --all-features --all-targets`.
+7. **node attribute diagnostics**: the `ui::` tests, run with
+   `--run-ignored ignored-only`.
+8. **packaging**: `cargo package --workspace --exclude xtask`. Each
+   published crate is packed as crates.io will receive it and built
+   from that package alone, with its own default features. This is the
+   only check that catches a file missing from a package (the
+   documentation and `AGENTS.md` ship in `polydat`'s), a feature that
+   compiles only because another workspace member turned it on, and a
+   requirement that does not resolve. It builds in a directory of its
+   own, `target/packaging-gate`, and leaves the ordinary build cache
+   alone.
+
+`cargo ws-check --quick` runs every check but shortens the last: it
+packs the crates, which still checks each manifest, each package's
+file list and that every requirement resolves, and does not build them
+from their packages. That build shares nothing with the other checks,
+so it is the slowest of them.
+
+CI (`.github/workflows/test.yml`) runs checks 1 to 7 on every push, on
+five platforms. It does not run the packaging check.
+
 ## Steps
 
 1. **Write the porting guide** (a minor release only). Write
@@ -57,41 +110,29 @@ crate makes Cargo move the host's lockfile to that version.
    native, or pure-native evaluation loops, against a same-hour
    baseline ([Engine-ladder performance](performance.md)). The release
    gate does not run it.
-3. **Release.** From a clean `main`, run `cargo ws-release`. Once the
-   gate passes it asks for the version, offering the next patch, minor
-   and major versions: the minor version for a release with a breaking
-   change, the patch version otherwise. `cargo ws-release minor`,
-   `patch` or `custom X.Y.Z` names it instead; add `--dry-run` to
-   rehearse it. The alias runs `xtask release`, which:
-   - **gates the tree** on every check CI runs, and stops before
-     versioning anything at the first that fails:
-     - `cargo fmt --all --check`;
-     - `cargo clippy --workspace --all-targets -- -D warnings`, and
-       `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D warnings`,
-       each with default features, `--no-default-features` and
-       `--all-features`;
-     - `cargo nextest run --workspace --profile ci` with the same three
-       feature sets, which includes the node reference and the engine
-       matrix checked against the whole library;
-     - `cargo test --doc --workspace --all-features`, the rustdoc
-       examples, which nextest does not run;
-     - `cargo check --release --workspace --all-features --all-targets`;
-     - the node attribute diagnostics (`ui::`, run with
-       `--run-ignored ignored-only`);
-   - then runs `cargo ws publish --force '*' --all --exact
-     --allow-branch main` with the options given. It versions every
-     crate together, at the version the workspace inherits; raises
-     every internal requirement under `[workspace.dependencies]` to
-     that version, exactly (`--exact`); commits `Release <version>`,
-     tags it, and pushes both; and publishes the crates in dependency order: `polydat-derive`,
-     `polydat-grammar`, `polydat-core`, `polydat-nodes`, `polydat`.
-     `xtask` is versioned with them and never published.
-4. **If a publish stops** on a crate whose dependency crates.io does
+3. **Check.** `cargo ws-check` runs the release gate on the tree as
+   it stands, before anything is committed for the release.
+4. **Release.** From a clean `main`, run `cargo ws-release`. It refuses
+   any other branch and an uncommitted change before it checks
+   anything. Once the gate passes it asks for the version, offering the
+   next patch, minor and major versions: the minor version for a
+   release with a breaking change, the patch version otherwise.
+   `cargo ws-release minor`, `patch` or `custom X.Y.Z` names it
+   instead; add `--dry-run` to rehearse it. After the gate it runs
+   `cargo ws publish --force '*' --all --exact --allow-branch main`
+   with the options given. That versions every crate together, at the
+   version the workspace inherits; raises every internal requirement
+   under `[workspace.dependencies]` to that version, exactly
+   (`--exact`); commits `Release <version>`, tags it, and pushes both;
+   and publishes the crates in dependency order: `polydat-derive`,
+   `polydat-grammar`, `polydat-core`, `polydat-nodes`, `polydat`.
+   `xtask` is versioned with them and never published.
+5. **If a publish stops** on a crate whose dependency crates.io does
    not list yet (`failed to select a version for the requirement`),
    the index has not caught up with the crate published just before
    it; wait a minute and publish the rest with `cargo publish -p
    <crate>`, in the same order.
-5. **Verify from a host's side.** In a project that already depends on
+6. **Verify from a host's side.** In a project that already depends on
    polydat, run `cargo update -p polydat` and then `cargo tree -i
    polydat-core`; every internal crate must resolve to the version this
    release published or, for a crate it did not publish, to that

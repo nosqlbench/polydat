@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # `xtask` — repository tasks, run through cargo aliases in
-# .cargo/config.toml. `cargo ws-release` runs `xtask release`, which
-# gates a release on the checks CI runs before it publishes
-# (crates/polydat/docs/guides/releasing.md). Never published.
+# .cargo/config.toml. `cargo ws-check` runs `xtask gate`, the checks a
+# release must pass, against the tree as it stands; `cargo ws-release`
+# runs `xtask release`, which requires a clean main, runs the same gate,
+# and then publishes (crates/polydat/docs/guides/releasing.md). Never
+# published.
 
 [package]
 name = "xtask"

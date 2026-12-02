@@ -4,9 +4,15 @@
 //! Repository tasks, run through the cargo aliases in
 //! `.cargo/config.toml`.
 //!
+//! `cargo ws-check` runs `xtask gate`: every check a release must pass,
+//! against the tree as it stands, committed or not. Nothing is
+//! versioned or published. `cargo ws-check --quick` runs the same
+//! checks but packs the crates without building them from their
+//! packages, which is the slowest check.
+//!
 //! `cargo ws-release [bump] [cargo-workspaces options]` runs
-//! `xtask release`: every check CI runs, and the rustdoc examples, and
-//! then, only when all of them pass, `cargo ws publish` with the
+//! `xtask release`: it requires a clean `main`, runs the same gate, and
+//! then, only when every check passes, runs `cargo ws publish` with the
 //! release's fixed options and the ones given
 //! (`crates/polydat/docs/guides/releasing.md`). With no bump,
 //! `cargo ws publish` asks for the version, offering the next patch,
@@ -23,6 +29,12 @@ struct Check {
     args: &'static [&'static str],
     /// Set `RUSTDOCFLAGS=-D warnings`, as CI's rustdoc steps do.
     rustdoc_warnings_are_errors: bool,
+    /// The check packs each crate and then builds it from its package.
+    /// It refuses an uncommitted tree unless told otherwise, so
+    /// `cargo ws-check` adds `--allow-dirty` and `cargo ws-release`
+    /// does not; it builds in [`PACKAGING_TARGET_DIR`]; and
+    /// [`Depth::Quick`] packs without building (`--no-verify`).
+    packs_crates: bool,
 }
 
 const fn check(name: &'static str, args: &'static [&'static str]) -> Check {
@@ -30,6 +42,7 @@ const fn check(name: &'static str, args: &'static [&'static str]) -> Check {
         name,
         args,
         rustdoc_warnings_are_errors: false,
+        packs_crates: false,
     }
 }
 
@@ -38,12 +51,23 @@ const fn rustdoc(name: &'static str, args: &'static [&'static str]) -> Check {
         name,
         args,
         rustdoc_warnings_are_errors: true,
+        packs_crates: false,
+    }
+}
+
+const fn packaging(name: &'static str, args: &'static [&'static str]) -> Check {
+    Check {
+        name,
+        args,
+        rustdoc_warnings_are_errors: false,
+        packs_crates: true,
     }
 }
 
 /// The release gate: the steps of `.github/workflows/test.yml`, for
-/// the three feature sets CI covers, and the rustdoc examples. Kept in
-/// the order a failure is cheapest to find.
+/// the three feature sets CI covers, the rustdoc examples, and the
+/// packaging of every published crate. Kept in the order a failure is
+/// cheapest to find.
 const GATE: &[Check] = &[
     check("rustfmt", &["fmt", "--all", "--check"]),
     check(
@@ -148,7 +172,35 @@ const GATE: &[Check] = &[
             "ui::",
         ],
     ),
+    // Each published crate, packed as crates.io will receive it and
+    // built from that package alone with its own default features: the
+    // one check that catches a file missing from a package (the
+    // documentation and `AGENTS.md` ship in `polydat`'s), a feature
+    // that compiles only because another member turned it on, and a
+    // requirement that does not resolve. The build shares nothing with
+    // the checks above, so it is the slowest; `Depth::Quick` keeps the
+    // packing and leaves the build to the full gate.
+    packaging(
+        "packaging",
+        &["package", "--workspace", "--exclude", "xtask"],
+    ),
 ];
+
+/// The crates a release publishes, in dependency order: the members
+/// the packaging check packs.
+const PUBLISHED: &[&str] = &[
+    "polydat-derive",
+    "polydat-grammar",
+    "polydat-core",
+    "polydat-nodes",
+    "polydat",
+];
+
+/// Where the packaging check builds, relative to the workspace root: a
+/// build directory of its own, so that building the crates from their
+/// packages, where each is a registry dependency of the next, leaves
+/// the ordinary build cache as it was.
+const PACKAGING_TARGET_DIR: &str = "target/packaging-gate";
 
 /// The options every release passes to `cargo ws publish`: version
 /// every crate together (`--force '*'`, `--all`), pin the internal
@@ -162,27 +214,62 @@ const PUBLISH: &[&str] = &[
     "--all",
     "--exact",
     "--allow-branch",
-    "main",
+    RELEASE_BRANCH,
 ];
+
+/// The only branch a release is made from.
+const RELEASE_BRANCH: &str = "main";
+
+const USAGE: &str = "usage:
+  cargo ws-check [--quick]
+      run the release gate against the tree as it stands; --quick packs
+      the crates without building them from their packages
+  cargo ws-release [patch|minor|major|custom X.Y.Z] [cargo-workspaces options]
+      require a clean main, run the release gate, then publish";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.split_first() {
-        Some((task, rest)) if task == "release" => release(rest),
-        _ => {
-            eprintln!(
-                "usage: cargo ws-release [patch|minor|major|custom X.Y.Z] [cargo-workspaces options]"
-            );
-            ExitCode::FAILURE
+    let root = workspace_root();
+    let passed = match args.split_first() {
+        Some((task, [])) if task == "gate" => gate(&root, Tree::AsItStands, Depth::Full),
+        Some((task, [flag])) if task == "gate" && flag == "--quick" => {
+            gate(&root, Tree::AsItStands, Depth::Quick)
         }
+        Some((task, rest)) if task == "release" => release(&root, rest),
+        _ => {
+            eprintln!("{USAGE}");
+            false
+        }
+    };
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
-/// Run the gate, then publish with `publish_args` after the fixed
-/// options. With no `publish_args`, `cargo ws publish` prompts for the
-/// version on the terminal this task inherits.
-fn release(publish_args: &[String]) -> ExitCode {
-    let root = workspace_root();
+/// What the gate may assume about the working tree.
+#[derive(Clone, Copy, PartialEq)]
+enum Tree {
+    /// `cargo ws-check`: whatever is on disk, committed or not.
+    AsItStands,
+    /// `cargo ws-release`: already verified clean.
+    Clean,
+}
+
+/// How much of the gate runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Depth {
+    /// Everything; the only depth a release is cut at.
+    Full,
+    /// `cargo ws-check --quick`: every check, but the crates are packed
+    /// without being built from their packages.
+    Quick,
+}
+
+/// Run every check of [`GATE`] in order and stop at the first that
+/// fails. Returns whether all of them passed.
+fn gate(root: &Path, tree: Tree, depth: Depth) -> bool {
     for (index, check) in GATE.iter().enumerate() {
         eprintln!(
             "\n==> release gate {}/{}: {}",
@@ -190,30 +277,150 @@ fn release(publish_args: &[String]) -> ExitCode {
             GATE.len(),
             check.name
         );
-        let mut command = cargo(&root);
+        let mut command = cargo(root);
         command.args(check.args);
+        if check.packs_crates {
+            if tree == Tree::AsItStands {
+                command.arg("--allow-dirty");
+            }
+            match depth {
+                Depth::Quick => {
+                    command.arg("--no-verify");
+                }
+                Depth::Full => {
+                    if !discard_packed_member_builds(root) {
+                        eprintln!("\nthe release gate failed at: {}", check.name);
+                        return false;
+                    }
+                    command
+                        .arg("--target-dir")
+                        .arg(root.join(PACKAGING_TARGET_DIR));
+                }
+            }
+        }
         if check.rustdoc_warnings_are_errors {
             command.env("RUSTDOCFLAGS", "-D warnings");
         }
         if !succeeds(&mut command) {
-            eprintln!(
-                "\ncargo ws-release: the release gate failed at {}; nothing was versioned or published",
-                check.name
-            );
-            return ExitCode::FAILURE;
+            eprintln!("\nthe release gate failed at: {}", check.name);
+            return false;
         }
     }
-    eprintln!(
-        "\n==> release gate passed; running cargo ws publish {}",
-        publish_args.join(" ")
-    );
-    let mut command = cargo(&root);
-    command.args(PUBLISH).args(publish_args);
-    if succeeds(&mut command) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match depth {
+        Depth::Full => eprintln!("\n==> release gate passed ({} checks)", GATE.len()),
+        Depth::Quick => eprintln!(
+            "\n==> release gate passed ({} checks; quick: the packed crates were not built)",
+            GATE.len()
+        ),
     }
+    true
+}
+
+/// The cache directory tag (<https://bford.info/cachedir/>) cargo
+/// writes into its own target directories and requires before it
+/// cleans one.
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by polydat's xtask, for cargo.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// Have cargo remove what an earlier packaging check built of this
+/// workspace's own crates, so this one builds them from the packages it
+/// has just made. Returns whether cargo did.
+///
+/// The check compiles each packed crate against the other packed crates
+/// as registry dependencies, and cargo takes a registry crate of a
+/// given version to be immutable: once `polydat-core 0.12.0` is built
+/// in [`PACKAGING_TARGET_DIR`], it is not rebuilt however its source
+/// has changed since. Between releases the version does not move while
+/// the source does, so a crate that uses something new in a sibling
+/// would be checked against the sibling as it was at the first check
+/// after the last version bump. Third-party dependencies are left:
+/// their versions do identify them.
+fn discard_packed_member_builds(root: &Path) -> bool {
+    let target = root.join(PACKAGING_TARGET_DIR);
+    if !target.is_dir() {
+        return true;
+    }
+    // `cargo clean` removes nothing from a directory that is not
+    // tagged as a cache, and `cargo package --target-dir` builds into
+    // one without tagging it.
+    let tag = target.join("CACHEDIR.TAG");
+    if !tag.is_file()
+        && let Err(e) = std::fs::write(&tag, CACHEDIR_TAG)
+    {
+        eprintln!("could not write {}: {e}", tag.display());
+        return false;
+    }
+    let mut command = cargo(root);
+    command.arg("clean").arg("--target-dir").arg(&target);
+    for name in PUBLISHED {
+        command.arg("-p").arg(name);
+    }
+    succeeds(&mut command)
+}
+
+/// Require a clean `main`, run the gate, then publish with
+/// `publish_args` after the fixed options. With no `publish_args`,
+/// `cargo ws publish` prompts for the version on the terminal this task
+/// inherits.
+fn release(root: &Path, publish_args: &[String]) -> bool {
+    // `cargo ws publish` refuses a dirty tree and any branch but main
+    // itself; asking first means the refusal comes before the gate has
+    // run, not after it.
+    if let Err(reason) = releasable_tree(root) {
+        eprintln!("cargo ws-release: {reason}; nothing was checked, versioned or published");
+        return false;
+    }
+    if !gate(root, Tree::Clean, Depth::Full) {
+        eprintln!("cargo ws-release: nothing was versioned or published");
+        return false;
+    }
+    eprintln!("\n==> running cargo ws publish {}", publish_args.join(" "));
+    let mut command = cargo(root);
+    command.args(PUBLISH).args(publish_args);
+    succeeds(&mut command)
+}
+
+/// Whether the working tree is one a release can be cut from: on
+/// [`RELEASE_BRANCH`] with nothing uncommitted. The error says which of
+/// the two it is not.
+fn releasable_tree(root: &Path) -> Result<(), String> {
+    let branch = git(root, &["branch", "--show-current"])?;
+    if branch != RELEASE_BRANCH {
+        return Err(format!(
+            "a release is cut from {RELEASE_BRANCH}, and this is {}",
+            if branch.is_empty() {
+                "a detached HEAD"
+            } else {
+                branch.as_str()
+            }
+        ));
+    }
+    let uncommitted = git(root, &["status", "--porcelain"])?;
+    if !uncommitted.is_empty() {
+        return Err(format!(
+            "the working tree has uncommitted changes:\n{uncommitted}\ncommit them first \
+             (`cargo ws-check` runs the gate without this requirement)"
+        ));
+    }
+    Ok(())
+}
+
+/// The trimmed standard output of a read-only `git` query in `root`.
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run git {}: {e}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// The cargo that runs this task, so the gate builds with the same
@@ -231,7 +438,7 @@ fn succeeds(command: &mut Command) -> bool {
     match command.status() {
         Ok(status) => status.success(),
         Err(e) => {
-            eprintln!("cargo ws-release: could not run {command:?}: {e}");
+            eprintln!("could not run {command:?}: {e}");
             false
         }
     }

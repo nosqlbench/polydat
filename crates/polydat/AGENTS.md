@@ -76,5 +76,6 @@ their own answer.
   output is real output (`tests/guide_output.rs`), the node reference
   is generated from the registry, and a change to either fails until
   the document is regenerated or corrected.
-- `docs/guides/releasing.md` is how a release is made, and
-  `cargo ws-release` runs every check CI runs before it publishes.
+- `docs/guides/releasing.md` is how a release is made. `cargo ws-check`
+  runs every check a release must pass against the tree as it stands,
+  and `cargo ws-release` runs the same checks before it publishes.
