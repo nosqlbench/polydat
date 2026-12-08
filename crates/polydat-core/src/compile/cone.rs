@@ -784,10 +784,18 @@ mod jit_impl {
                 }
             }
         }
-        for (j, p) in dag.output_map.values() {
-            if is_member(*j) {
-                note_out(*j, *p);
-            }
+        // The named outputs the members produce, in node and port
+        // order: the map's own order differs from one compile to the
+        // next, and the cone's port numbers must not.
+        let mut named: Vec<(usize, usize)> = dag
+            .output_map
+            .values()
+            .copied()
+            .filter(|(j, _)| is_member(*j))
+            .collect();
+        named.sort_unstable();
+        for (j, p) in named {
+            note_out(j, p);
         }
         if boundary_out.is_empty() {
             // Dead subgraph (no observable outputs) — DCE

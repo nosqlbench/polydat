@@ -33,6 +33,8 @@ mod binary_perf;
 mod binary_run;
 #[path = "body_carrier.rs"]
 mod body_carrier;
+#[path = "compile_determinism.rs"]
+mod compile_determinism;
 #[path = "compile_events.rs"]
 mod compile_events;
 #[path = "const_init.rs"]

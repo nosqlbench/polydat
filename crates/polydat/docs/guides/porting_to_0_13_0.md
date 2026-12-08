@@ -10,7 +10,7 @@ tags: [release, host]
 
 This guide covers porting a host from polydat 0.12 to 0.13.0. It lists
 every change a host sees between 0.12.0 and 0.13.0, and the
-correction 0.13.1 makes. The changes in 0.12.0 are in
+corrections 0.13.1 and 0.13.2 make. The changes in 0.12.0 are in
 [Porting to 0.12.0](porting_to_0_12_0.md).
 
 The release makes one thing true that a host builds on:
@@ -47,6 +47,15 @@ read as source, so a value could change type or be read as syntax.
 | A quoted source that holds a placeholder reads a name, so it is checked and refused as any source that reads one is. The name check (V3, `unresolved_names`) reports a name it reads that nothing binds: refused under `Mode::Strict`, and otherwise a warning with the source yielding nothing. A coordinate stream refuses one that reads an earlier element (`t in 'x_{size}'`) or a name only the enclosing scope has, with `ValidationError::ContextRequired`, since only a traversal binds those. 0.12 compiled all of these as the literal text, braces included | a host that compiles such a comprehension to a stream (`CompiledComprehension`), or runs the name check on it | traverse it with `for`, which binds the names, or escape the braces if the literal text was meant |
 | `pre_evaluate_clause` reads a whole-source placeholder by the same rule, from the probes, the parent kernel and the workload params in that order | a host that infers an element's type at synthesis from it: the type now matches what the run time binds | nothing |
 | Under 0.13.0 only, `pre_evaluate_clause` reads a bracketed list as text, so it infers another type than the traversal binds for a list element that is a whole placeholder (`[{load_timeout_1m}]` infers the number 0.03 where the traversal binds the string `30m`), and takes a bare element for its own name (`[count]` infers the string `count`). 0.13.1 corrects this: it reads each element as the traversal does, a bare name (§3.1.4) and a whole placeholder (§3.1.5) as the value they refer to, whole. The bare-name case predates 0.13.0 | a host that declares an element's slot from the inferred type, for a clause whose source is a bracketed list with such an element: under 0.13.0 the write at run time is refused with a type mismatch | update to 0.13.1 |
+
+0.13.2 makes one more correction, outside comprehensions. A native
+cone numbered its output ports in an order that differed from one
+compile to the next, so `PolydatProgram::resolve_output` gave the same
+output of the same cone a different port in each compile, as
+`polydat explain … outputs` showed. The ports are now numbered in node
+and port order, the same every time. A pull by name was never
+affected; a host that kept a `(node, port)` pair from one compile and
+used it against another was.
 
 Unchanged: a placeholder that is part of a larger token (`pre_{size}`,
 `{n}k`, `{a}.{b}`), a placeholder inside a quoted string anywhere, a
