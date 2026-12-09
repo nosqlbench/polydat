@@ -637,13 +637,16 @@ macro_rules! impl_kernel_trait {
             fn pull_at(&mut self, index: usize) -> crate::ast::Value {
                 self.pull_value_at(index)
             }
-            fn traverse(&mut self, index: usize) -> Result<crate::kernel::TraversalStream, String> {
-                let traversal = self.core.traversals.get(index).cloned().ok_or_else(|| {
-                    format!(
-                        "no traversal at index {index}; the program declares {}",
-                        self.core.traversals.len()
-                    )
-                })?;
+            fn traverse(
+                &mut self,
+                index: usize,
+            ) -> Result<crate::kernel::TraversalStream, crate::kernel::TraverseError> {
+                let traversal = self.core.traversals.get(index).cloned().ok_or(
+                    crate::kernel::TraverseError::NoTraversal {
+                        index,
+                        declared: self.core.traversals.len(),
+                    },
+                )?;
                 crate::kernel::activation::open_traversal(self, traversal)
             }
             fn invalidate_all(&mut self) {
@@ -681,7 +684,7 @@ macro_rules! impl_kernel_trait {
                 &mut self,
                 name: &str,
                 cell: crate::kernel::SharedCell,
-            ) -> Result<(), String> {
+            ) -> Result<(), crate::kernel::SharedCellError> {
                 self.core.attach_cell(name, cell)
             }
             fn into_program(
@@ -772,7 +775,7 @@ macro_rules! impl_kernel_trait {
                     }));
                 }
             }
-            fn commit_write_throughs(&mut self) -> Result<(), String> {
+            fn commit_write_throughs(&mut self) -> Result<(), crate::kernel::WriteThroughError> {
                 let pairs = self.core.externs.write_throughs().to_vec();
                 let mut pending = Vec::with_capacity(pairs.len());
                 for (export, source) in &pairs {
@@ -785,8 +788,12 @@ macro_rules! impl_kernel_trait {
                     pending.push((export.clone(), value));
                 }
                 for (export, value) in pending {
-                    crate::kernel::Kernel::set_input(self, &export, value)
-                        .map_err(|e| format!("write-through into `{export}`: {e}"))?;
+                    crate::kernel::Kernel::set_input(self, &export, value).map_err(|error| {
+                        crate::kernel::WriteThroughError::Write {
+                            cell: export.clone(),
+                            error,
+                        }
+                    })?;
                 }
                 Ok(())
             }
@@ -936,7 +943,7 @@ macro_rules! shared_core_methods {
             &mut self,
             name: &str,
             cell: crate::kernel::SharedCell,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::kernel::SharedCellError> {
             let slot = self.externs.attach_cell(name, cell)?;
             self.dirty_input(slot);
             self.drive.stale = true;

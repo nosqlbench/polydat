@@ -233,7 +233,10 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn regions(&self) -> crate::EngineRegions {
         self.program().engine_regions()
     }
-    fn traverse(&mut self, index: usize) -> Result<crate::kernel::TraversalStream, String> {
+    fn traverse(
+        &mut self,
+        index: usize,
+    ) -> Result<crate::kernel::TraversalStream, crate::kernel::TraverseError> {
         PolydatKernel::traverse(self, index)
     }
     fn invalidate_all(&mut self) {
@@ -281,14 +284,21 @@ impl crate::kernel::Kernel for PolydatKernel {
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::kernel::SharedCellError> {
         let program = self.program().clone();
         let shared = program.shared_outputs();
         let idx = program.find_input(name).filter(|_| shared.contains(&name));
         let Some(idx) = idx else {
-            return Err(format!(
-                "no `shared` binding named '{name}'; this kernel's shared bindings are {shared:?}"
-            ));
+            return Err(if program.find_input(name).is_some() {
+                crate::kernel::SharedCellError::NotACell {
+                    name: name.to_string(),
+                }
+            } else {
+                crate::kernel::SharedCellError::NotShared {
+                    name: name.to_string(),
+                    shared: shared.iter().map(|s| s.to_string()).collect(),
+                }
+            });
         };
         self.state().attach_shared_cell(idx, cell);
         Ok(())
@@ -328,7 +338,7 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn publish_broadcasts(&mut self) {
         self.advance_broadcasts();
     }
-    fn commit_write_throughs(&mut self) -> Result<(), String> {
+    fn commit_write_throughs(&mut self) -> Result<(), crate::kernel::WriteThroughError> {
         PolydatKernel::commit_write_throughs(self)
     }
     fn program_id(&self) -> crate::kernel::ProgramId {

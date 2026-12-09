@@ -65,7 +65,8 @@ pub use bind::{bind_under, propagate_inputs};
 pub(crate) use api::SharedKernel;
 pub(crate) use api::internals::KernelInternals;
 pub use api::{
-    Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, WireKey, WriteError,
+    Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, SharedCellError,
+    TraverseError, WireKey, WriteError, WriteThroughError,
 };
 pub use engines::*;
 pub use intern::{StaticInterner, static_pair};

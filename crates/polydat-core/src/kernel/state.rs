@@ -241,7 +241,7 @@ pub(crate) fn check_write_through_type(
     source_output: &str,
     slot_type: crate::ast::PortType,
     value: Value,
-) -> Result<Value, String> {
+) -> Result<Value, crate::kernel::WriteThroughError> {
     use crate::ast::PortType as P;
     let got = value.port_type();
     if got == slot_type || matches!(value, Value::None) {
@@ -275,16 +275,13 @@ pub(crate) fn check_write_through_type(
         adapter.eval(&inputs, &mut outputs);
         return Ok(outputs.remove(0));
     }
-    Err(format!(
-        "type-stable cell violation: shared cell `{export_name}` is \
-         declared {slot_type:?}, but the result binding \
-         `{export_name} := …` (via `{source_output}`) produced a \
-         {got:?} value ({val}). A cell keeps ONE type for life — \
-         declare the cell with a matching initializer (e.g. \
-         `shared {export_name} := 1.0` for f64), or narrow \
-         explicitly with `trunc_u64(...)` / `round_u64(...)`.",
-        val = value.to_display_string(),
-    ))
+    Err(crate::kernel::WriteThroughError::CellType {
+        cell: export_name.to_string(),
+        source: source_output.to_string(),
+        declared: slot_type,
+        got,
+        value: value.to_display_string(),
+    })
 }
 
 impl std::fmt::Debug for PolydatKernel {
@@ -529,7 +526,7 @@ impl PolydatKernel {
     /// `trunc_u64(...)` / `round_u64(...)`.
     ///
     /// No-op when the kernel carries no write-throughs.
-    pub fn commit_write_throughs(&mut self) -> Result<(), String> {
+    pub fn commit_write_throughs(&mut self) -> Result<(), crate::kernel::WriteThroughError> {
         let debug = crate::library::debug_nodes_enabled();
         if self.write_throughs.is_empty() {
             if debug {
@@ -1684,6 +1681,18 @@ mod type_stability_tests {
             Value::F64(900.0),
         )
         .expect_err("f64→u64 narrowing must be rejected");
+        // The error holds the facts, and its text carries them.
+        assert_eq!(
+            err,
+            crate::kernel::WriteThroughError::CellType {
+                cell: "measured".into(),
+                source: "__write_measured".into(),
+                declared: PortType::U64,
+                got: PortType::F64,
+                value: Value::F64(900.0).to_display_string(),
+            }
+        );
+        let err = err.to_string();
         assert!(err.contains("measured"), "names the cell: {err}");
         assert!(
             err.contains("U64") && err.contains("F64"),

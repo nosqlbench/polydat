@@ -233,19 +233,21 @@ Element types are determined at compile time from the source:
 | `partitions(...)`, `subdivide(...)`, `<name>.partitions` | `Ext` carrying `Partition` |
 | A named generator call ([comprehension_forms.md](comprehension_forms.md) §3.1.3) | `u64` for `fib`, `fib_until`, `pow2`, `pow2_until`, and `binomial`; `f64` for the others |
 | A range with computed bounds, `0..{n}` or `1..(2 * {k})` | `f64` when a bound or the step is a float, else `u64` |
-| One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's |
-| A composed name (`{a_{b}}`), a name the scope does not have, and a string wire under a placeholder | `str` |
+| One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `dyn` for a string wire |
+| A composed name (`{a_{b}}`) and a name the scope does not have | `dyn` |
 | A generator node call | The node's declared return type |
 | A generator expression naming a `Streamer` wire | `Ext` (the probe's type) |
 
 An integer among floats widens the element to `f64`, and the integer is
 bound as a float; a list that mixes numbers and strings is a compile
-error. A string wire is the one reference whose element type is not its
-wire's: its tokens are typed as they are read (comprehension_forms.md
-§3.1.3), so a string of numbers under a placeholder, which is typed
-`str`, is refused when the traversal opens, and so is a string of words
-under a bare name, which is typed `u64`. Write a list whose type is
-known when the program is built for either. A named generator call is typed
+error. A string wire yields its tokens, each typed as it is read, a
+number as a number and a word as a string (comprehension_forms.md
+§3.1.3), so no one type holds them when the program is built. Its
+element is `dyn` ([input_variance.md](input_variance.md)): the slot
+takes whatever a token is, and a reader of another type converts, so
+`add(s, 1)` adds to a token that is a number and `"<{s}>"` writes any
+token. A composed name and a name the scope does not have yet are read
+when the traversal opens, and are `dyn` for the same reason. A named generator call is typed
 by its generator, whatever its arguments reference, so a call over a
 wire (`fib({n})`) types as a call over constants does. Any other
 generator call is typed by compiling a one-binding probe program, `__probe := <expr>`, with the

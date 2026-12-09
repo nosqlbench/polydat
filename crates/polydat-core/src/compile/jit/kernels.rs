@@ -602,7 +602,11 @@ impl JitCore {
 
     /// Bind a `shared` binding to `cell` (engines.md §3.6). The
     /// next pull or evaluation reads it.
-    fn attach_cell(&mut self, name: &str, cell: crate::kernel::SharedCell) -> Result<(), String> {
+    fn attach_cell(
+        &mut self,
+        name: &str,
+        cell: crate::kernel::SharedCell,
+    ) -> Result<(), crate::kernel::SharedCellError> {
         self.externs.attach_cell(name, cell)?;
         self.drive.stale = true;
         Ok(())

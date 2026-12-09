@@ -115,7 +115,18 @@ fn a_shared_write_is_type_stable_and_a_non_shared_name_takes_no_cell() {
             "{engine}: a cell keeps one type"
         );
         let cell = k.shared_cells()[0].cell.clone();
+        // `out` is an output, not a `shared` binding: the refusal names
+        // it and lists the bindings that do take a cell.
         let err = k.attach_shared_cell("out", cell).unwrap_err();
-        assert!(err.contains("shared"), "{engine}: {err}");
+        assert!(
+            matches!(&err, polydat::kernel::SharedCellError::NotShared { name, shared }
+                if name == "out" && shared.iter().any(|s| s == "counter")),
+            "{engine}: {err:?}"
+        );
+        assert!(err.to_string().contains("shared"), "{engine}: {err}");
+        assert!(matches!(
+            k.traverse(99).err(),
+            Some(polydat::kernel::TraverseError::NoTraversal { index: 99, .. })
+        ));
     }
 }

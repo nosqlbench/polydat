@@ -340,13 +340,14 @@ fn a_call_over_an_input_is_checked_when_it_opens() {
         }
         assert_eq!((n, last), (93, 12_200_160_415_121_876_738), "{src}");
         kernel.set_inputs(&[0, 94]);
-        let err = kernel
-            .traverse(0)
-            .and_then(|mut s| {
-                while s.advance().map_err(|e| e.to_string())?.is_some() {}
-                Ok(())
-            })
-            .expect_err("fib(94) opened");
+        // The refusal is the traversal's own error, holding what the
+        // evaluator reported for the comprehension.
+        let err = kernel.traverse(0).err().expect("fib(94) opened");
+        assert!(
+            matches!(&err, polydat::kernel::TraverseError::Comprehension { .. }),
+            "{src}\n{err:?}"
+        );
+        let err = err.to_string();
         assert!(
             err.contains("fib(94): term 94 is past u64::MAX; fib.n is at most 93"),
             "{src}\n{err}"
@@ -365,11 +366,9 @@ fn a_call_over_an_extern_is_checked_when_it_opens() {
     kernel.set_inputs(&[0]);
     let err = kernel
         .traverse(0)
-        .and_then(|mut s| {
-            while s.advance().map_err(|e| e.to_string())?.is_some() {}
-            Ok(())
-        })
-        .expect_err("fib(94) opened");
+        .err()
+        .expect("fib(94) opened")
+        .to_string();
     assert!(
         err.contains("fib(94): term 94 is past u64::MAX; fib.n is at most 93"),
         "{err}"

@@ -154,15 +154,21 @@ none. `add_tiles` adds tiles a host built from its own configuration,
 `assign_values` fixes an extern, and a host that wants both applies both to
 one tree and compiles once.
 
-**A write's failure is structured.** A write that cannot be made returns
+**Every failure on the trait is structured.** No method on `Kernel`
+reports a failure as a `String`. A write that cannot be made returns
 `WriteError`, which names what went wrong and holds the facts rather
 than a sentence: the wire was not found (with the names that would have
 resolved), the value did not satisfy the slot's declared type (with both
 types), the slot is a coordinate and is written through `set_inputs`
 instead, the slot is a `const` and is not written at all, or the value
 was one a binder copied from a parent (with the parent as its source).
-Four methods still report a failure as a `String`: `traverse`,
-`traverse_all`, `attach_shared_cell` and `commit_write_throughs`. A caller can branch on the variant, and a test can
+A traversal that does not open returns `TraverseError` (no traversal at
+that index, or the comprehension's own `RuntimeError` with the `for` it
+came from); a cell that is not attached, `SharedCellError` (no such
+`shared` binding, with the ones there are, or a name that is not one);
+and a write-through that is not committed, `WriteThroughError` (a value
+of another type than the cell keeps, with both types, or the refused
+write). Each prints the sentence it used to be. A caller can branch on the variant, and a test can
 assert the variant rather than match message text, so "all four engines
 refuse alike" can be checked as equality of values.
 

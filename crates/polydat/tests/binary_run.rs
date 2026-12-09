@@ -440,6 +440,13 @@ fn a_for_over_a_reference_types_its_element_from_the_wire() {
         ("extern b: bool = true", "{b}", "z=true"),
         ("extern b: bool = true", "b", "z=true"),
         ("extern v: str = \"abc\"", "{v}", "z=abc"),
+        // A string yields its tokens, typed as they are read, so its
+        // element is `dyn`: words and numbers both bind, under either
+        // form.
+        ("extern v: str = \"abc\"", "v", "z=abc"),
+        ("extern v: str = \"1, 2\"", "{v}", "z=2"),
+        ("extern v: str = \"1, 2\"", "v", "z=2"),
+        ("extern v: str = \"a, 2, 1.5\"", "v", "z=1.5"),
     ] {
         let path = write_temp(
             "reference",
@@ -453,4 +460,18 @@ fn a_for_over_a_reference_types_its_element_from_the_wire() {
             "{declaration}; for s in {source}: {all}"
         );
     }
+}
+
+/// A `dyn` element is read at the type its reader needs: a token that
+/// is a number is added to.
+#[test]
+fn a_dyn_element_converts_for_its_reader() {
+    let path = write_temp(
+        "dyn_element",
+        "input cycle: u64\nextern v: str = \"1, 2\"\nfor s in v {\n  z := add(s, 1)\n}\n",
+    );
+    let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+    let all = format!("{stdout}{stderr}");
+    assert!(ok && !all.contains("type mismatch"), "{all}");
+    assert!(all.contains("z=2") && all.contains("z=3"), "{all}");
 }

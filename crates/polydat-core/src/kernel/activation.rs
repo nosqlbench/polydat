@@ -349,14 +349,17 @@ impl PolydatKernel {
     /// Comprehension sources that reference this kernel's wires see the
     /// values currently set on it. Cascade externs are snapshotted from
     /// this kernel now and bound into every activation.
-    pub fn traverse(&mut self, index: usize) -> Result<TraversalStream, String> {
+    pub fn traverse(
+        &mut self,
+        index: usize,
+    ) -> Result<TraversalStream, crate::kernel::TraverseError> {
         let program = self.program().clone();
-        let traversal = program.traversals().get(index).cloned().ok_or_else(|| {
-            format!(
-                "no traversal at index {index}; the program declares {}",
-                program.traversals().len()
-            )
-        })?;
+        let traversal = program.traversals().get(index).cloned().ok_or(
+            crate::kernel::TraverseError::NoTraversal {
+                index,
+                declared: program.traversals().len(),
+            },
+        )?;
         open_traversal(self, traversal)
     }
 }
@@ -378,7 +381,7 @@ pub fn program_identity(kernel: &PolydatKernel) -> *const PolydatProgram {
 pub fn open_traversal(
     parent: &mut dyn Kernel,
     traversal: Traversal,
-) -> Result<TraversalStream, String> {
+) -> Result<TraversalStream, crate::kernel::TraverseError> {
     let mut cascade = Vec::with_capacity(traversal.cascade.len());
     for (name, _) in &traversal.cascade {
         let value = if parent.output_type(name).is_some() {
@@ -431,11 +434,13 @@ pub fn open_traversal(
         prefix: &captured,
         inner: &cascaded,
     };
-    let tuples = evaluate_indexed(&traversal.comprehension, &scope).map_err(|e| {
-        format!(
-            "`for {}` at line {}, col {}: {e}",
-            traversal.source_text, traversal.span.line, traversal.span.col
-        )
+    let tuples = evaluate_indexed(&traversal.comprehension, &scope).map_err(|error| {
+        crate::kernel::TraverseError::Comprehension {
+            source: traversal.source_text.clone(),
+            line: traversal.span.line,
+            col: traversal.span.col,
+            error,
+        }
     })?;
     Ok(TraversalStream {
         traversal,

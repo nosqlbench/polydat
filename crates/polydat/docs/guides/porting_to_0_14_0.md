@@ -33,10 +33,14 @@ The release makes one thing true that a host builds on:
 
 ### In Rust
 
-Nothing that compiled under 0.13 stops compiling. `Kernel` gains a
-method, and a host cannot implement `Kernel`, so no host is asked to
-provide it. `FormatU64::with_radix` now panics on a radix other than 2,
-8, 10 or 16, where it built a node that failed when evaluated.
+| Change | What breaks | Fix |
+|---|---|---|
+| `Kernel::traverse` and `traverse_all` return `TraverseError`, `attach_shared_cell` returns `SharedCellError`, and `commit_write_throughs` (on `Kernel`, `PolydatKernel` and `ScopeKernel`) returns `WriteThroughError`, where each returned a `String` ([engines.md](../design/engines.md) §3.5). All three are in `polydat::kernel` | code that used the error as text: `err.contains(…)`, or a function that returns one of these calls' results as `Result<_, String>` without `?` | `err.to_string()` gives the sentence the `String` was. `?` into a `Result<_, String>` still compiles, since each converts to a `String`. To act on the cause, match the variant: `TraverseError::NoTraversal { index, declared }` or `Comprehension { source, line, col, error }`; `SharedCellError::NotShared { name, shared }` or `NotACell { name }`; `WriteThroughError::CellType { cell, source, declared, got, value }` or `Write { cell, error }` |
+
+`Kernel` gains a method, `regions`, and a host cannot implement
+`Kernel`, so no host is asked to provide it. `FormatU64::with_radix`
+now panics on a radix other than 2, 8, 10 or 16, where it built a node
+that failed when evaluated.
 
 ## Part 2: what changes quietly
 
@@ -110,7 +114,12 @@ provide it. `FormatU64::with_radix` now panics on a radix other than 2,
   vector, type the element from the wire. Under 0.13 a placeholder
   typed it `str` and a bare name `u64`, whatever the wire, so
   `for s in {n}` over an integer and `for x in f` over a float failed
-  when the traversal opened.
+  when the traversal opened. A string wire, whose tokens are typed as
+  they are read, has a `dyn` element, so a string of numbers and a
+  string of words both traverse under either form and a reader gets the
+  type it needs; a composed name (`{a_{b}}`) is `dyn` too. Under 0.13 a
+  string of numbers failed under a placeholder and a string of words
+  under a bare name.
 - **`check_dispensable(&comprehension)`**, the V8 check a consumer makes
   before it dispenses, for a host that evaluates comprehensions itself.
 - **`PolydatProgram::engine_regions()`**, the same description for the
@@ -118,16 +127,6 @@ provide it. `FormatU64::with_radix` now panics on a radix other than 2,
   kernel.
 
 ## Part 4: known issues
-
-- **A `for` over a string wire has one element type and tokens of
-  several.** A string source's tokens are typed as they are read, a
-  number as a number, while the element's type is fixed when the
-  program is built: `str` under a placeholder (`{v}`) and `u64` under a
-  bare name (`v`). So `for s in {v}` works for a string of words and
-  fails for a string of numbers, and `for s in v` the reverse, each
-  with a type mismatch when the traversal opens. Evaluating the
-  comprehension as a host does (`evaluate_for_iteration`) is
-  unaffected.
 
 - **A region is not timed.** The description says where a node runs and
   why, not what the region costs. A host that measures an output's cost

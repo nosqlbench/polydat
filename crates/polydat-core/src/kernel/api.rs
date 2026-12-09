@@ -183,6 +183,161 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// Why a traversal did not open ([`Kernel::traverse`]).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum TraverseError {
+    /// The program declares no traversal at the index asked for.
+    NoTraversal {
+        /// The index asked for.
+        index: usize,
+        /// How many traversals the program declares.
+        declared: usize,
+    },
+    /// The traversal's comprehension could not be evaluated against the
+    /// kernel's current values.
+    Comprehension {
+        /// The comprehension as written after `for`.
+        source: String,
+        /// The line of the `for` statement, from 1.
+        line: usize,
+        /// Its column, from 1.
+        col: usize,
+        /// What the evaluator reported.
+        error: crate::iteration::comprehension::runtime::RuntimeError,
+    },
+}
+
+impl std::fmt::Display for TraverseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TraverseError::NoTraversal { index, declared } => write!(
+                f,
+                "no traversal at index {index}; the program declares {declared}"
+            ),
+            TraverseError::Comprehension {
+                source,
+                line,
+                col,
+                error,
+            } => write!(f, "`for {source}` at line {line}, col {col}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TraverseError {}
+
+impl From<TraverseError> for String {
+    fn from(e: TraverseError) -> Self {
+        e.to_string()
+    }
+}
+
+/// Why a cell was not attached ([`Kernel::attach_shared_cell`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedCellError {
+    /// The kernel has no `shared` binding of that name.
+    NotShared {
+        /// The name asked for.
+        name: String,
+        /// The kernel's `shared` bindings.
+        shared: Vec<String>,
+    },
+    /// The name is an extern that is not a `shared` binding; only a
+    /// `shared` binding takes a cell.
+    NotACell {
+        /// The name asked for.
+        name: String,
+    },
+}
+
+impl std::fmt::Display for SharedCellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SharedCellError::NotShared { name, shared } => write!(
+                f,
+                "no `shared` binding named '{name}'; this kernel's shared bindings are {shared:?}"
+            ),
+            SharedCellError::NotACell { name } => write!(
+                f,
+                "'{name}' is an extern, not a `shared` binding; only a `shared` binding takes a cell"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SharedCellError {}
+
+impl From<SharedCellError> for String {
+    fn from(e: SharedCellError) -> Self {
+        e.to_string()
+    }
+}
+
+/// Why a write-through was not committed
+/// ([`Kernel::commit_write_throughs`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum WriteThroughError {
+    /// A `shared` cell keeps one type for life (scope_model.md §6.1),
+    /// and the value its result binding produced is of another type
+    /// that no lossless widening reaches.
+    CellType {
+        /// The cell written to.
+        cell: String,
+        /// The output the value was pulled from.
+        source: String,
+        /// The cell's declared type.
+        declared: crate::ast::PortType,
+        /// The type of the value produced.
+        got: crate::ast::PortType,
+        /// The value produced, as text.
+        value: String,
+    },
+    /// The write into the cell's input was refused.
+    Write {
+        /// The cell written to.
+        cell: String,
+        /// Why the write was refused.
+        error: WriteError,
+    },
+}
+
+impl std::fmt::Display for WriteThroughError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteThroughError::CellType {
+                cell,
+                source,
+                declared,
+                got,
+                value,
+            } => write!(
+                f,
+                "type-stable cell violation: shared cell `{cell}` is \
+                 declared {declared:?}, but the result binding \
+                 `{cell} := …` (via `{source}`) produced a \
+                 {got:?} value ({value}). A cell keeps ONE type for life — \
+                 declare the cell with a matching initializer (e.g. \
+                 `shared {cell} := 1.0` for f64), or narrow \
+                 explicitly with `trunc_u64(...)` / `round_u64(...)`."
+            ),
+            WriteThroughError::Write { cell, error } => {
+                write!(f, "write-through into `{cell}`: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WriteThroughError {}
+
+impl From<WriteThroughError> for String {
+    fn from(e: WriteThroughError) -> Self {
+        e.to_string()
+    }
+}
+
 /// A wire reference — either a pre-resolved index (fast path)
 /// or a name (resolved against the context's input map).
 ///
@@ -545,10 +700,10 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// the wires they reference as this kernel holds them now, and the
     /// cascaded wires are snapshotted into every activation. Every
     /// engine opens traversals (engines.md §3.6).
-    fn traverse(&mut self, index: usize) -> Result<crate::kernel::TraversalStream, String>;
+    fn traverse(&mut self, index: usize) -> Result<crate::kernel::TraversalStream, TraverseError>;
 
     /// Open every traversal, in document order.
-    fn traverse_all(&mut self) -> Result<Vec<crate::kernel::TraversalStream>, String> {
+    fn traverse_all(&mut self) -> Result<Vec<crate::kernel::TraversalStream>, TraverseError> {
         (0..self.traversals().len())
             .map(|i| self.traverse(i))
             .collect()
@@ -647,7 +802,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// a write on any of them is what the others read next, and a
     /// dependent output is recomputed. A name that is not a `shared`
     /// binding is an error naming the ones that are.
-    fn attach_shared_cell(&mut self, name: &str, cell: SharedCell) -> Result<(), String>;
+    fn attach_shared_cell(&mut self, name: &str, cell: SharedCell) -> Result<(), SharedCellError>;
 
     /// The program this kernel runs, shareable across threads: each
     /// thread creates its own kernel from it with
@@ -770,7 +925,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// Commit the Rule 2 write-throughs: pull each synthetic
     /// `__write_<name>` output and write it through the cell of the
     /// shared binding it exports to. No-op for a kernel without them.
-    fn commit_write_throughs(&mut self) -> Result<(), String>;
+    fn commit_write_throughs(&mut self) -> Result<(), WriteThroughError>;
 
     /// How input `name`'s type was established: written by the author,
     /// or inferred by the compiler and so open to

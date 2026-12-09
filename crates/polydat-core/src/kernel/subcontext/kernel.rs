@@ -348,7 +348,7 @@ impl<M> ScopeKernel<M> {
     /// value passes the boundary of [`Kernel::commit_write_throughs`]:
     /// matching types pass, catalog adapters heal (widening), and an
     /// unhealable mismatch is an `Err` at the write site.
-    pub fn commit_write_throughs(&self) -> Result<(), String> {
+    pub fn commit_write_throughs(&self) -> Result<(), crate::kernel::WriteThroughError> {
         if self.write_throughs.is_empty() {
             return Ok(());
         }

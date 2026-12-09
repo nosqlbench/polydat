@@ -556,23 +556,23 @@ impl Externs {
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, crate::kernel::SharedCellError> {
         let Some(&i) = self.by_name.get(name) else {
-            let known: Vec<&str> = self
-                .slots
-                .iter()
-                .filter(|s| s.cell.is_some())
-                .map(|s| s.name.as_str())
-                .collect();
-            return Err(format!(
-                "no `shared` binding named '{name}'; this kernel's shared bindings are {known:?}"
-            ));
+            return Err(crate::kernel::SharedCellError::NotShared {
+                name: name.to_string(),
+                shared: self
+                    .slots
+                    .iter()
+                    .filter(|s| s.cell.is_some())
+                    .map(|s| s.name.clone())
+                    .collect(),
+            });
         };
         let s = &mut self.slots[i];
         if s.cell.is_none() {
-            return Err(format!(
-                "'{name}' is an extern, not a `shared` binding; only a `shared` binding takes a cell"
-            ));
+            return Err(crate::kernel::SharedCellError::NotACell {
+                name: name.to_string(),
+            });
         }
         s.cell = Some(cell);
         s.seen = None;

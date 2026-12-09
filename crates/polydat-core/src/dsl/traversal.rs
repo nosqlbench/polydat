@@ -444,9 +444,11 @@ pub fn element_types(
 /// The type of each value a source yields when the source is a
 /// reference to a wire of type `ty` (comprehension_forms.md §3.1.2): a
 /// scalar is itself, a float vector's lanes are `f64`, and an integer
-/// vector's are `i64`. `None` for a type whose values are not typed by
-/// the wire: a string yields tokens typed as they are read, and the
-/// other types keep the probe's answer.
+/// vector's are `i64`. A string yields its tokens, each typed as it is
+/// read, a number as a number and a word as a string, so its element
+/// is `dyn` ([input_variance.md]): the slot takes whatever a token is,
+/// and a reader of another type converts. `None` for the other types,
+/// which keep the probe's answer.
 pub fn reference_element(ty: PortType) -> Option<PortType> {
     match ty {
         PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool => Some(ty),
@@ -454,6 +456,7 @@ pub fn reference_element(ty: PortType) -> Option<PortType> {
         PortType::VecI8 | PortType::VecI16 | PortType::VecI32 | PortType::VecI64 => {
             Some(PortType::I64)
         }
+        PortType::Str => Some(PortType::Dyn),
         _ => None,
     }
 }
@@ -538,13 +541,14 @@ fn source_type(
         Source::ContinuousInterval { .. } | Source::Distribution { .. } => Ok(PortType::F64),
         // A placeholder that is the whole source reads what the bare
         // name reads (comprehension_forms.md §3.1.5), so it has the
-        // type the name's wire gives its values. A composed name, a
-        // name the scope does not have yet, and a string, whose tokens
-        // are typed as they are read, are text until then.
+        // type the name's wire gives its values. A composed name and a
+        // name the scope does not have yet are read when the traversal
+        // opens, so their values' types are not known here: the
+        // element is `dyn`, as a string's is.
         Source::WorkloadParamList { name: source, .. } => Ok(Some(source.trim())
             .filter(|n| is_plain_name(n))
             .and_then(reference)
-            .unwrap_or(PortType::Str)),
+            .unwrap_or(PortType::Dyn)),
         Source::Generator { expr, .. } => {
             let head = expr.trim();
             if head.starts_with("partitions(")
