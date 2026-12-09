@@ -84,7 +84,9 @@ struct CompileArgs {
     #[arg(long, value_enum, default_value_t = ProvenanceArg::Auto)]
     provenance: ProvenanceArg,
     /// Native cones in the interpreter's program: the one `--engine
-    /// interpreter` runs and the one `explain` and `--stats` describe.
+    /// interpreter` runs and the one `explain` describes. `--stats`
+    /// reports the run engine's placement, and the program's size is
+    /// the same whatever the cones.
     #[arg(long, value_enum, default_value_t = Cones::Auto)]
     cones: Cones,
     /// Keep only these outputs and what they depend on. Repeatable.
@@ -386,8 +388,9 @@ fn main() {
 /// Everything a compile produced: the program on the run engine, its
 /// event log, and the audit lines the compiler wrote while it ran.
 struct Compiled {
-    /// The interpreter's program: what `explain` and `--stats` describe
-    /// node by node. The run's own when the run engine is the
+    /// The interpreter's program: what `explain` describes node by
+    /// node, and where `--stats` reads the program's outputs, cursors
+    /// and traversals. The run's own when the run engine is the
     /// interpreter; otherwise compiled by [`describe`] on demand, since
     /// a run needs nothing from it.
     program: Option<Arc<PolydatProgram>>,
@@ -1304,29 +1307,83 @@ fn modifier_suffix(m: &polydat::dsl::ast::BindingModifier) -> String {
     }
 }
 
-/// A fused native cone appears in the program as one node whose name
-/// carries its member list. It hosts P3 code even though the node
-/// itself is dispatched by the interpreter.
-fn is_cone(name: &str) -> bool {
-    name.starts_with("jit_cone[")
-}
-
-/// Node counts by engine: (interpreter nodes, closure nodes, native
-/// cones).
-fn level_counts(program: &PolydatProgram) -> (usize, usize, usize) {
-    let mut c = (0, 0, 0);
+/// The size of the program's graph: its nodes and its wires, counted
+/// through the interpreter's cones, so the answer is the program's and
+/// not a fact about how much of it one engine fused.
+fn graph_size(program: &PolydatProgram) -> (usize, usize) {
+    let (mut nodes, mut wires) = (0, 0);
     for i in 0..program.node_count() {
-        if is_cone(&program.node_meta(i).name) {
-            c.2 += 1;
-            continue;
-        }
-        match program.node_compile_level(i) {
-            polydat::ast::CompileLevel::Phase1 => c.0 += 1,
-            polydat::ast::CompileLevel::Phase2 => c.1 += 1,
-            polydat::ast::CompileLevel::Phase3 => c.2 += 1,
+        match program.node_ref(i).fusion_subgraph() {
+            Some(cone) => {
+                nodes += cone.members.len();
+                wires += cone.wiring.iter().map(Vec::len).sum::<usize>();
+            }
+            None => {
+                nodes += 1;
+                wires += program.node_wiring(i).len();
+            }
         }
     }
-    c
+    (nodes, wires)
+}
+
+/// Where the run engine placed the program's nodes: how many are in
+/// native segments, in closure steps and interpreted, and, for the
+/// nodes outside native code, how many have each reason, most first.
+struct Placement {
+    native: usize,
+    closure: usize,
+    interpreted: usize,
+    not_native: Vec<(String, usize)>,
+}
+
+impl Placement {
+    fn of(regions: &polydat::EngineRegions) -> Self {
+        let mut placement = Placement {
+            native: 0,
+            closure: 0,
+            interpreted: 0,
+            not_native: Vec::new(),
+        };
+        let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+        for region in &regions.regions {
+            let count = match region.kind {
+                polydat::RegionKind::NativeSegment => &mut placement.native,
+                polydat::RegionKind::ClosureStep => &mut placement.closure,
+                _ => &mut placement.interpreted,
+            };
+            *count += region.nodes.len();
+            for node in &region.nodes {
+                if let Some(why) = &node.not_native {
+                    *reasons.entry(why.to_string()).or_default() += 1;
+                }
+            }
+        }
+        placement.not_native = reasons.into_iter().collect();
+        placement
+            .not_native
+            .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        placement
+    }
+
+    /// The non-zero counts: `6 node(s) in native segments, 1 node(s)
+    /// interpreted`.
+    fn summary(&self) -> String {
+        let parts: Vec<String> = [
+            (self.native, "in native segments"),
+            (self.closure, "in closure steps"),
+            (self.interpreted, "interpreted"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, place)| format!("{count} node(s) {place}"))
+        .collect();
+        if parts.is_empty() {
+            "no nodes".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
 }
 
 /// Print a kernel's regions, one per line: its index, its kind, and
@@ -1351,11 +1408,19 @@ fn print_regions(regions: &polydat::EngineRegions) {
 }
 
 fn print_stats(program: &PolydatProgram, compiled: &Compiled, _report: Report) {
-    let (p1, p2, p3) = level_counts(program);
+    let (nodes, wires) = graph_size(program);
+    let placement = Placement::of(&compiled.run_regions);
     println!();
-    println!("nodes         {}", program.node_count());
-    println!("wires         {}", program.wire_count());
-    println!("avg degree    {:.2}", program.avg_degree());
+    println!("nodes         {nodes}");
+    println!("wires         {wires}");
+    println!(
+        "avg degree    {:.2}",
+        if nodes == 0 {
+            0.0
+        } else {
+            wires as f64 / nodes as f64
+        }
+    );
     println!("inputs        {}", program.input_names().len());
     println!(
         "outputs       {}  (const {}, shared {}, side-effect {})",
@@ -1364,12 +1429,15 @@ fn print_stats(program: &PolydatProgram, compiled: &Compiled, _report: Report) {
         program.shared_outputs().len(),
         program.outputs_with_side_effects().len()
     );
-    println!("engines       P1 nodes {p1}  P2 nodes {p2}  P3 cones {p3}");
     println!(
         "run engine    {}: {}",
         compiled.root.engine(),
         compiled.run_plan
     );
+    println!("placement     {}", placement.summary());
+    for (why, count) in &placement.not_native {
+        println!("not native    {count} {why}");
+    }
     println!("deterministic {}", program.is_deterministic());
     println!("cursors       {}", program.cursor_schemas().len());
     println!(
@@ -1391,17 +1459,28 @@ fn print_stats(program: &PolydatProgram, compiled: &Compiled, _report: Report) {
 }
 
 fn stats_json(program: &PolydatProgram, compiled: &Compiled) -> serde_json::Value {
-    let (p1, p2, p3) = level_counts(program);
+    let (nodes, wires) = graph_size(program);
+    let placement = Placement::of(&compiled.run_regions);
+    let not_native: serde_json::Map<String, serde_json::Value> = placement
+        .not_native
+        .iter()
+        .map(|(why, count)| (why.clone(), serde_json::json!(count)))
+        .collect();
     serde_json::json!({
-        "nodes": program.node_count(),
-        "wires": program.wire_count(),
-        "avg_degree": program.avg_degree(),
+        "nodes": nodes,
+        "wires": wires,
+        "avg_degree": if nodes == 0 { 0.0 } else { wires as f64 / nodes as f64 },
         "inputs": program.input_names().len(),
         "outputs": program.output_count(),
         "const_outputs": program.const_outputs().len(),
         "shared_outputs": program.shared_outputs().len(),
         "side_effect_outputs": program.outputs_with_side_effects().len(),
-        "engine_nodes": {"p1": p1, "p2": p2, "p3": p3},
+        "placement": {
+            "native_nodes": placement.native,
+            "closure_nodes": placement.closure,
+            "interpreted_nodes": placement.interpreted,
+            "not_native": not_native,
+        },
         "run_engine": compiled.root.engine().to_string(),
         "run_plan": {
             "native_segments": compiled.run_plan.native_segments,
@@ -1748,7 +1827,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                 if !runs_the_interpreter {
                     let interpreter = program.engine_regions();
                     println!(
-                        "For comparison, the {} engine places the same program as {}. That program is what the other phases and --stats describe; a run does not use it.",
+                        "For comparison, the {} engine places the same program as {}. That program is what the other phases describe; a run does not use it.",
                         KernelEngine::Interpreter(program.cone_mode()),
                         interpreter.plan()
                     );

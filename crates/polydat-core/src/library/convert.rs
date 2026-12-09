@@ -386,8 +386,17 @@ impl FormatU64 {
     pub fn binary() -> Self {
         Self::new(2)
     }
-    /// The given radix; anything but 2, 8, or 16 formats as base 10.
+    /// The given radix, which is 2, 8, 10 or 16, as a program's
+    /// `format_u64(x, radix)` requires.
+    ///
+    /// # Panics
+    ///
+    /// On any other radix: the node has no rendering for it.
     pub fn with_radix(radix: u32) -> Self {
+        assert!(
+            matches!(radix, 2 | 8 | 10 | 16),
+            "format_u64: radix must be one of [2, 8, 10, 16], got {radix}"
+        );
         Self::new(radix as u64)
     }
 }

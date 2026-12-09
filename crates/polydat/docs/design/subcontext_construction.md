@@ -115,6 +115,7 @@ required_outputs
 context_label
 cursor_limit
 kernel_opt
+input_variance
 ```
 
 Every option set compiles through the ordinary Polydat compiler:
@@ -193,7 +194,7 @@ compiler validation and cannot silently update one shared cell.
 write-through path. It has these additional rules:
 
 - empty source is a no-op;
-- `body: Json`, `count: u64`, and `ok: bool` externs are injected only when
+- `body: json`, `count: u64`, and `ok: bool` externs are injected only when
   referenced under release optimization;
 - diagnostic optimization retains all three slots;
 - assignments to `body`, `count`, or `ok` are rejected because those names are

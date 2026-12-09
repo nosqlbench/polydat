@@ -161,8 +161,8 @@ the node returns the matching value.
     (all N booleans false); workload author guarantees one of
     {b0, …, bN-1} is true at this point."
   - Two or more true → eval-time error: "pick: multiple
-    selectors matched (b1, b3, …); selectors must be mutually
-    exclusive."
+    selectors matched (positions b1, b3, …); selectors must be
+    mutually exclusive", followed by the same hint.
 - Errors are reported through the failure contract, so the operator
   sees the function name, the result-wire context, and the
   inputs, on all four engines (the interpreter, the closure tier,
@@ -181,11 +181,12 @@ than the interleaved form's "value missing in last pair".
 
 - All `bi` MUST be `Bool` at compile time. A non-bool slot is
   rejected by the parameter validator.
-- All `vi` MUST share a common type at compile time
-  (`Str`+`Str`, `U64`+`U64`, etc. — no implicit promotion). The
-  output type is that common type.
-- Mixing types in the value slots is a compile-time error
-  pointing at the first mismatched index.
+- All `vi` MUST share a common type (`Str`+`Str`, `U64`+`U64`,
+  etc. — no implicit promotion). The output type is the type of the
+  first value wire.
+- Mixing types in the value slots is an eval-time error naming the
+  first mismatched index and both types: "pick: value v2 has type …
+  but v0 has type …; all value inputs must share a common type".
 
 **Variadic registration.** Registers through the macro's
 split-halves variadic shape (two `&[T]` arguments,
@@ -542,8 +543,8 @@ fn r#mod(input: u64, modulus: Const<u64>) -> u64 {
 ```
 
 The macro reads everything from the function signature. Per-argument
-metadata comes from the `Wire` trait's consts (`PORT`, `JIT`,
-`RESOLVER`, `WIRE_COST`), so a carrier argument needs no attribute;
+metadata comes from the `Wire` trait's consts (`PORT`, `RESOLVER`,
+`WIRE_COST`), so a carrier argument needs no attribute;
 marker wrappers and borrow shapes cover every other kind. Cross-crate
 registration works identically: a host crate declares
 `#[polydat_node]` functions in its own source and its nodes appear in
@@ -620,7 +621,7 @@ argument, and each refusal has a case under `tests/ui/fail/`.
    never reaches. Its message names the argument's Rust type, the port
    type, and the type received, and the engine's failure report adds
    the node's name ([Engines](engines.md) §3.4), as in
-   ``Wire<String>::extract: expected String, got u64; … ↳ in node
+   ``Wire<String>::extract: expected str, got u64; … ↳ in node
    `<node>` ``.
 7. **Build context at setup.** A setup whose `from` list names `ctx`
    first receives the node's `&BuildContext` (see "Host-registered
@@ -723,18 +724,20 @@ order:
 - **The slot kit** (`compiled_slot(wire_types)`) covers every other
   node whose shape it can read: carriers of one or two slots, typed
   slices, `&str` or owned strings, `&[u8]` or owned byte strings, JSON
-  ports, `Ext<T>`, `Value`, variadics (split included), `Option<T>`
-  over a carrier, `Config<T>` over a carrier or an owned string or
-  byte string, consts, const lists, and setups; a return of a carrier,
-  a vector, a string, a byte string, JSON, `Ext`, `Value`, or a tuple
-  of these. It declares one scratch entry per by-reference output, and
+  ports, `Ext<T>`, an `Arc<T>` on a `Handle` port and any other value
+  that rides whole (a handle, a dataset value), `Value`, variadics
+  (split included), `Option<T>` over a carrier, `Config<T>` over a
+  carrier or an owned string or byte string, consts, const lists, and
+  setups; a return of a carrier, a vector, a string, a byte string,
+  JSON, `Ext`, a handle or dataset value, `Value`, or a tuple of
+  these. It declares one scratch entry per by-reference output, and
   its bodies hold the `Ref2` dereferences the S-axioms of [JIT
   Boundary](jit_boundary.md) govern; its contracts with the kernel are
   in [Compiled By-Reference Slots](compiled_handles.md) §5.
 - **A fallible body** runs once at construction; the kit its return
   shape names replays the cached value every run.
-- **Outside every kit:** `DynamicOutputs<T>` and a node
-  that downcasts a `Handle`. Such a node runs on the interpreter only.
+- **Outside every kit:** `DynamicOutputs<T>`. Such a node runs on the
+  interpreter only.
 
 **Overrides.** `compiled_u64 = <path>` makes the macro emit
 `compiled_u64(&self)` as `Some(<path>(self))`, with `<path>:

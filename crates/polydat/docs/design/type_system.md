@@ -76,6 +76,8 @@ exists for the pair (§6.1).
 | `Handle`  | type-erased Arc  | `Value::Handle(Arc<dyn Any + Send + Sync>)` | Datasets, prepared stmts |
 | `VecF32`/`VecF64`/`VecF16` | float lanes | `Value::Vec*(SliceArc<T>)` | Typed slices; native CQL vector binding |
 | `VecI8`/`VecI16`/`VecI32`/`VecI64` | int lanes | `Value::Vec*(SliceArc<T>)` | Complete cranelift lane family (alignment §4) |
+| `Forms`/`Fragment`/`AdmittedRows` | dataset values | `Value::Dataset(DatasetValue)` | What a vector dataset publishes, as `vectordata`'s types (§1.8); keywords `forms`, `fragment`, `admitted_rows` |
+| `Dyn`     | any type         | the value as it is | An input whose type may vary; a converter in front of its readers applies the catalog ([input_variance.md](input_variance.md)) |
 
 The scalar-width set is the full cranelift scalar vocabulary
 (every integer width in both signednesses, f16/f32/f64) minus
@@ -294,9 +296,13 @@ never in the adapter catalog (§3).
   opaque and its consumer downcasts, a dataset wire states in its port
   type what it carries, and a host reads the value by matching
   `DatasetValue`, whose variants hold `vectordata`'s own types
-  (`polydat::dataset_value`). `Forms` is a constant: the forms of a
-  facet's records, fixed when the program is built (a predicate facet's
-  census with its layout, or a record facet's layout). `Fragment` names
+  (`polydat::dataset_value`). `Forms` is the forms of a facet's
+  records (a predicate facet's census with its layout, or a record
+  facet's layout). It is a constant when its source is fixed at build,
+  which is the usual case; it can also arrive as an input from the
+  enclosing scope, held from the moment the kernel is bound, or be
+  computed from a source that is not constant, and is then not known
+  before a cycle. `Fragment` names
   one record among those forms for a cycle, by its form's index and its
   ordinal, so making one reads nothing and allocates nothing.
   `AdmittedRows` is the set of base positions a query's predicate
@@ -307,7 +313,9 @@ never in the adapter catalog (§3).
   record rendered by a packaged vernacular, is a `Str` and nothing
   else, so the two are never told apart by inspecting a value.
   A program says which forms a `Fragment` output can depend on before
-  any cycle, on a kernel of any engine (`Kernel::dataset_sources`).
+  any cycle, on a kernel of any engine (`Kernel::dataset_sources`): the
+  constant forms, the `forms` and `fragment` inputs, and the nodes that
+  compute forms at run time.
 
 <a id="source-string-resolution"></a>
 **Source-string resolution.** A function may declare a default
@@ -363,6 +371,7 @@ pub enum Value {
     Json(Arc<serde_json::Value>),
     Ext(Box<dyn ReflectedValue>),
     Handle(Arc<dyn Any + Send + Sync>),
+    Dataset(DatasetValue),             // Forms, Fragment, AdmittedRows (§1.8)
     VecF32(SliceArc<f32>), VecF64(SliceArc<f64>), VecF16(SliceArc<half::f16>),
     VecI8(SliceArc<i8>), VecI16(SliceArc<i16>),
     VecI32(SliceArc<i32>), VecI64(SliceArc<i64>),
@@ -449,8 +458,8 @@ and returns the adapter node that converts a `from` value to `to`, or
   conversion can lose information.
 
 When either function returns `Some(node)`, that adapter node is
-inserted into the wire chain. When it returns `None`, the boundary
-returns `WriteError::TypeMismatch`, or at compile time the assembler
+inserted into the wire chain. When it returns `None`, a bind fails
+with `WriteError::FromParent`, or at compile time the assembler
 returns an error, with `from` and `to` in the diagnostic.
 
 The matrix below is **generated from the two catalog
@@ -767,7 +776,7 @@ Defined in `polydat-core/src/library/convert.rs`:
 | `floor_to_u64` | `(f64) → u64` | Truncate down |
 | `ceil_to_u64` | `(f64) → u64` | Round up |
 | `discretize` | `(input, range, buckets) → u64` | Bin a continuous f64 into `buckets` equal-width buckets over `[0, range)`; clamps out-of-range |
-| `format_u64` | `(u64, base) → str` | Hex / binary / decimal rendering with prefix |
+| `format_u64` | `(u64, radix) → str` | Binary, octal, decimal or hex rendering with its prefix; the radix is 2, 8, 10 or 16 |
 | `format_f64` | `(f64, precision) → str` | Fixed-precision decimal |
 
 The principle: **if the user has to choose a rounding
@@ -816,10 +825,9 @@ engines.
 `polydat-core/src/kernel/state.rs::adapt_boundary_value(slot_name,
 slot_type, value)` converts a value arriving at runtime into an input
 slot whose type the assembler could not check against it. It is
-called for outer-scope values copied into inner kernels by the `set:`
-/ `bindings:` lowering (the scope binder's copies) and for host writes
-through the deprecated `Dataflow::set_wire_idx`. It returns the value
-to store:
+called for an outer-scope value copied into an inner kernel by the
+scope binder, when the inner input's type was inferred and the value
+does not already satisfy it. It returns the value to store:
 
 1. It compares the incoming `Value`'s `port_type()` to the
    slot's declared `PortType`.
@@ -830,9 +838,10 @@ to store:
    adapter's `eval` on the value, and returns
    the result.
 4. If the catalog has no entry, it returns the value unchanged
-   and logs a one-line audit warning. `set_wire_idx` then detects the
-   residual type mismatch and returns `WriteError::TypeMismatch`
-   to the host.
+   and logs a one-line audit warning. The binder's write then finds
+   the residual type mismatch, and the bind fails with
+   `WriteError::FromParent`, naming the input, both types, and the
+   parent as the value's source.
 
 `adapt_boundary_value` is not the conversion rule for inputs. Under
 [input_variance.md](input_variance.md), a write is never converted:
@@ -842,8 +851,7 @@ reported at the level `CompileOptions::input_variance` names. The
 host-side form is `polydat::convert::to_port(value, to)`, which
 applies the same catalog and returns a `ConvertError` where this
 helper logs a warning and returns the value unconverted. Only the
-deprecated `Dataflow::set_wire_idx` and the scope binder's copies use
-this helper (input_variance.md §7, §8, §11).
+scope binder's copies use this helper (input_variance.md §7, §8, §11).
 
 ---
 

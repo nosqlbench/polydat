@@ -8,8 +8,9 @@ tags: [engines, native, types]
 
 # Compiled By-Reference Slots
 
-This document specifies how the five by-reference types (`Str`,
-`Bytes`, `Json`, `Ext`, and `Handle`) are represented in the slots of
+This document specifies how the by-reference types that are not
+vectors (`Str`, `Bytes`, `Json`, `Ext`, `Handle`, the dataset types
+`Forms`, `Fragment` and `AdmittedRows`, and `Dyn`) are represented in the slots of
 the compiled tiers: the closure tier P2, the native tier P3, and the
 pure native tier. The compiled tiers run over a flat buffer of `u64`
 slots, and a value of these types does not fit one slot. The document
@@ -127,7 +128,7 @@ them (S1):
 |---|---:|---|---|
 | `Imm1` | 1 | scalars | Immediate data; never an address. |
 | `Imm2` | 2 | `U128/I128`, `Reg128` views | Two immediate limbs; never an address. |
-| `Ref2` | 2 | all `Vec*` types, `Str`, `Bytes`, `Json`, `Ext`, `Handle` | Engine-internal `(ptr, len)` with a proven owner. |
+| `Ref2` | 2 | all `Vec*` types, `Str`, `Bytes`, `Json`, `Ext`, `Handle`, `Forms`, `Fragment`, `AdmittedRows`, `Dyn` | Engine-internal `(ptr, len)` with a proven owner. |
 
 For a string or byte string the pair is the bytes: `ptr` to the first
 byte, `len` the byte count, the same view a `&str` or `&[u8]` is. For
@@ -231,8 +232,9 @@ converting its arguments to `Value`s. The `#[polydat_node]` macro
 emits one of two kits for a node. The `compiled_u64` kit serves a node
 whose ports all hold their value directly in the slots (`Imm1` or
 `Imm2`). The `compiled_slot` kit serves every other node:
-`compiled_slot(wire_types) -> CompiledSlotKit` takes the types of the
-wires connected to the node's ports and returns a kit that reads those
+`compiled_slot(wire_types, engine) -> Option<CompiledSlotKit>` takes the
+types of the wires connected to the node's ports and the engine the kit
+is built for, and returns a kit that reads those
 wires from the slot buffer, writes by-reference results into the
 step's scratch entries, which the kernel passes in, and publishes
 their pairs. The kit's rules are these:
@@ -289,7 +291,7 @@ their pairs. The kit's rules are these:
   its kits never see one ([engines.md](engines.md) §3.3).
 
 A node that supplies its own closure names it with
-`compiled_slot = <path>` (`fn(&Node, &[PortType]) -> CompiledSlotKit`);
+`compiled_slot = <path>` (`fn(&Node, &[PortType], Engine) -> CompiledSlotKit`);
 a node that keeps state per evaluating kernel names it with
 `state = <path>` (a module with `layout(&Node) -> Vec<ScratchElem>` and
 `eval(&Node, &mut [ScratchBuf], &[Value], &mut [Value])`). The tile
@@ -321,7 +323,9 @@ such a step (a *slot call*) the generated code does three things:
 §3 therefore holds unchanged: the owner of every pair that native code
 produces is the entry the builder placed for that step in the state
 that runs it. Every native function takes the state's scratch beside
-its slot buffer (`fn(coords, buffer, scratch)`), and every site that
+its slot buffer (`fn(coords, buffer, scratch)`, and after them the
+units to run and their clean flags on the pure native tier's dispatched
+entry), and every site that
 runs native code passes its own: a hybrid kernel its scratch vector, a
 pure native kernel its own, and a native cone node the entries its
 `scratch_layout` declares after its slot buffer.
@@ -345,7 +349,7 @@ twice between the slots and the sink.
 
 The classifier lowers a pure node this way whenever it has no named
 native lowering and a kit exists (`JitOp::SlotCall`), whatever the
-colors of its ports, so the twelve `Ref2` types and every immediate
+colors of its ports, so the sixteen `Ref2` types and every immediate
 shape a kit accepts join segments and cones alike; a variadic or
 polymorphic node's kit is built for the types of its wires, so inside a
 cone its wires are read as the graph typed them, not as its ports

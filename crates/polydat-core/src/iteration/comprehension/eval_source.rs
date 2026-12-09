@@ -334,7 +334,25 @@ fn evaluate_spec_source(
 fn evaluate_static(source: &Source) -> EvaluatedSource {
     match source {
         Source::Literal { values } => {
-            let vals: Vec<Value> = values.iter().map(literal_to_value).collect();
+            // An element has one type, so an integer among floats is a
+            // float (for_traversal.md §3.3): the `for` lowering types
+            // the element `f64`, and the value bound must be one.
+            let numeric = |v: &LiteralValue| {
+                matches!(
+                    v,
+                    LiteralValue::Int(_) | LiteralValue::UInt(_) | LiteralValue::Float(_)
+                )
+            };
+            let widen = values.iter().all(numeric)
+                && values.iter().any(|v| matches!(v, LiteralValue::Float(_)));
+            let vals: Vec<Value> = values
+                .iter()
+                .map(|v| match v {
+                    LiteralValue::Int(n) if widen => Value::F64(*n as f64),
+                    LiteralValue::UInt(n) if widen => Value::F64(*n as f64),
+                    other => literal_to_value(other),
+                })
+                .collect();
             let n = vals.len() as u64;
             EvaluatedSource {
                 values: vals,
@@ -428,6 +446,40 @@ mod tests {
     use super::*;
     use crate::iteration::comprehension::cardinality::{Interval, MeasureName, ProductMeasure};
     use crate::iteration::comprehension::source::LiteralValue;
+
+    /// An integer in a list of floats is bound as a float, so every
+    /// value of the element has the type the `for` lowering gives it;
+    /// a list of integers, and a list that is not all numbers, are
+    /// bound as written.
+    #[test]
+    fn an_integer_among_floats_is_bound_as_a_float() {
+        let values = |list: Vec<LiteralValue>| {
+            Source::Literal { values: list }
+                .evaluate(None)
+                .expect("a literal evaluates")
+                .values
+        };
+        assert_eq!(
+            values(vec![
+                LiteralValue::UInt(1),
+                LiteralValue::Float(2.5),
+                LiteralValue::Int(3)
+            ]),
+            vec![Value::F64(1.0), Value::F64(2.5), Value::F64(3.0)]
+        );
+        assert_eq!(
+            values(vec![LiteralValue::UInt(1), LiteralValue::UInt(2)]),
+            vec![Value::U64(1), Value::U64(2)]
+        );
+        assert_eq!(
+            values(vec![
+                LiteralValue::UInt(1),
+                LiteralValue::Float(2.5),
+                LiteralValue::String("x".into())
+            ]),
+            vec![Value::U64(1), Value::F64(2.5), Value::Str("x".into())]
+        );
+    }
 
     #[test]
     fn literal_evaluates_without_context() {

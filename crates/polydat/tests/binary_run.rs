@@ -263,6 +263,58 @@ fn stats_and_timing_name_the_run_engine() {
     assert!(ok);
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert!(report["stats"]["run_engine"].is_string(), "{report}");
+    // Where the run engine placed the nodes: every node is counted in
+    // one place, and the graph's size is the program's on any engine.
+    let stats = &report["stats"];
+    let placed = ["native_nodes", "closure_nodes", "interpreted_nodes"]
+        .iter()
+        .map(|k| {
+            stats["placement"][k]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{report}"))
+        })
+        .sum::<u64>();
+    assert_eq!(Some(placed), stats["nodes"].as_u64(), "{report}");
+    assert!(stats["placement"]["not_native"].is_object(), "{report}");
+    assert!(stats.get("engine_nodes").is_none(), "{report}");
+    let sizes = |args: &[&str]| {
+        let mut all = vec![
+            "check",
+            path.to_str().unwrap(),
+            "--stats",
+            "--format",
+            "json",
+        ];
+        all.extend_from_slice(args);
+        let (ok, stdout, stderr) = run_binary(&all);
+        assert!(ok, "{args:?}: {stderr}");
+        let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        (
+            report["stats"]["nodes"].as_u64(),
+            report["stats"]["wires"].as_u64(),
+        )
+    };
+    let reference = sizes(&["--engine", "interpreter", "--cones", "off"]);
+    assert!(reference.0.is_some() && reference.1.is_some());
+    for engine in ["interpreter", "closures", "native"] {
+        assert_eq!(sizes(&["--engine", engine]), reference, "{engine}");
+    }
+    // The text form says the same, and no longer counts nodes by the
+    // form they could compile to.
+    let (ok, stdout, _) = run_binary(&[
+        "check",
+        path.to_str().unwrap(),
+        "--stats",
+        "--engine",
+        "closures",
+    ]);
+    assert!(ok);
+    assert!(
+        stdout.contains("in closure steps")
+            && stdout.contains("the engine builds no native code")
+            && !stdout.contains("P1 nodes"),
+        "{stdout}"
+    );
 }
 
 /// `explain … engines` describes the engine a run drives: its own
@@ -356,4 +408,20 @@ fn explain_engines_describes_the_run_engine() {
             assert!(kind.starts_with("native segment"), "{line}");
         }
     }
+}
+
+/// A `for` over a list that mixes an integer with floats activates for
+/// every value: the element is `f64` and the integer is bound as one
+/// (for_traversal.md §3.3).
+#[test]
+fn a_for_over_an_integer_among_floats_activates_for_each() {
+    let path = write_temp(
+        "widen",
+        "input cycle: u64\nfor k in [1, 2.5] {\n  z := k\n}\n",
+    );
+    let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+    assert!(ok, "{stderr}");
+    let all = format!("{stdout}{stderr}");
+    assert!(!all.contains("type mismatch"), "{all}");
+    assert!(all.contains("z=1.0") && all.contains("z=2.5"), "{all}");
 }

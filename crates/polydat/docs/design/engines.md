@@ -154,26 +154,34 @@ none. `add_tiles` adds tiles a host built from its own configuration,
 `assign_values` fixes an extern, and a host that wants both applies both to
 one tree and compiles once.
 
-**Every failure on the trait is structured.** No method on `Kernel`
-reports a failure as a `String`. A write that cannot be made returns
-`WriteError`, which names which of three things went wrong and holds the
-facts rather than a sentence: the wire was not found (with the names that
-would have resolved), the value did not satisfy the slot's declared type
-(with both types), or the slot is a coordinate and is written through
-`set_inputs` instead. A caller can branch on the variant, and a test can
+**A write's failure is structured.** A write that cannot be made returns
+`WriteError`, which names what went wrong and holds the facts rather
+than a sentence: the wire was not found (with the names that would have
+resolved), the value did not satisfy the slot's declared type (with both
+types), the slot is a coordinate and is written through `set_inputs`
+instead, the slot is a `const` and is not written at all, or the value
+was one a binder copied from a parent (with the parent as its source).
+Four methods still report a failure as a `String`: `traverse`,
+`traverse_all`, `attach_shared_cell` and `commit_write_throughs`. A caller can branch on the variant, and a test can
 assert the variant rather than match message text, so "all four engines
 refuse alike" can be checked as equality of values.
 
 **A failed build returns an error, never a kernel.** Every construction path
-returns `KernelError` on failure, which distinguishes the four ways a build
+returns `KernelError` on failure, which distinguishes the ways a build
 fails:
 
 - `Source`: the source did not parse or compile;
 - `Assembly`: the graph did not assemble;
 - `Refused`: the graph assembled, but this engine cannot run some node in it
-  (naming the node and the engine); and
+  (naming the node and the engine);
 - `ConstantFold`: a value the program computes at build could not be computed
-  (§3.1); all four engines report it alike, because no engine can compute it.
+  (§3.1); all four engines report it alike, because no engine can compute it;
+- `ConstInit`: a `const` binding could not be computed when the kernel was
+  initialized, which a build does;
+- `Write`: a value written into the kernel while building it, an iteration
+  binding or a value a binder copied from a parent, was refused; and
+- `Resources`: binding a child under a parent could not join their resource
+  scopes.
 
 Rationale: a kernel returned for a failed build, such as an empty one with no
 nodes, inputs, or outputs, looks like a working program that computes nothing
@@ -671,8 +679,9 @@ static `SlotColor` maps each port type to one of three layouts:
 - `Imm2` — two immediate slots for 128-bit integers and register words; and
 - `Ref2` — a `(ptr, len)` pair referencing storage with a proven owner: a
   typed vector, a string, or a byte string as a slice of its elements, and a
-  `Json`, `Ext`, or `Handle` value as a one-element slice holding the
-  `Value`, per [Compiled By-Reference Slots](compiled_handles.md).
+  `Json`, `Ext`, `Handle`, dataset (`Forms`, `Fragment`, `AdmittedRows`) or
+  `Dyn` value as a one-element slice holding the `Value`, per
+  [Compiled By-Reference Slots](compiled_handles.md).
 
 Narrow integers and `f16`/`f32` use defined bit-stuffing rules inside `Imm1`.
 Signedness and exact width remain properties of `PortType`; sharing one
@@ -813,7 +822,10 @@ inside an engine, not refusals:
   where one reads another's output. (Convex means no path leaves the group and comes
   back into it.) The rule has these consequences:
   - Two chains that share nothing are two segments however their statements
-    interleave, so a pull runs only its own.
+    interleave, so a pull runs only its own. Compile-constant nodes are the
+    exception: they are folded once at build and never run by cone, so the
+    native ones with the same extern dependencies are one segment whether
+    or not a wire connects them, which saves a function per group.
   - A group that is not convex, because a path leaves it through a closure
     step and comes back, is split where that path returns and nowhere else:
     each member is staged by how many times a path to it has left the group
@@ -825,8 +837,8 @@ inside an engine, not refusals:
     run at every read and rerun them with it. Units are split at the
     fulcrum, the most upstream volatile node on a path, so every step
     upstream of it stays cached (runtime_model.md, R1.v). The same split
-    holds for pure native's units (the class bits of `compile/hybrid.rs`)
-    and for the interpreter's native cones (`compile/cone.rs` passes the
+    holds for pure native's units (planned in `compile/jit/codegen.rs` from
+    the volatile steps) and for the interpreter's native cones (`compile/cone.rs` passes the
     volatile class to `fusion_units::components`).
   - Nodes join only when they depend, directly or through their producers,
     on the same set of externs a host can clear (`refine_by_externs` in
@@ -837,9 +849,11 @@ inside an engine, not refusals:
     answers for exactly its dependents (§3.3). A program with
     no such externs forms the same units as without the rule.
   - A side channel never shares a fusion unit with another node, so it fires
-    under its own currency on all four engines: on native it runs as a
-    closure step (`fusible` in `compile/hybrid.rs` excludes it), and on pure
-    native as a unit of its own (`side_channels` in `compile/assembly.rs`).
+    under its own currency on all four engines: on native it is a step of
+    its own (`fusible` in `compile/hybrid.rs` keeps it from joining another
+    node), a one-node native segment when it has a native form and a closure
+    step otherwise, and on pure native a unit of its own (`side_channels` in
+    `compile/assembly.rs`).
   - A leaf that reads only kernel inputs and that nothing reads, such as the
     copy exposing an input as an output, joins the first segment that reads
     one of the same inputs rather than being a native call of its own for one

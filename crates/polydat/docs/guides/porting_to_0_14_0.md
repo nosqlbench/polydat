@@ -36,10 +36,9 @@ so no host is asked to provide it.
 | `polydat explain … engines` prints the regions of the engine a run drives, each with its kind, its nodes as `names = function`, and the reason a node is outside a native segment; then the region that produces each output. When the run engine is not the interpreter, the interpreter's placement follows as a named comparison. Under 0.13 the listing was the interpreter's program under every `--engine`, with each node labelled by the most compiled form it has (`P3 native`) and not by where it ran, and a count line `P1 nodes … P2 nodes … P3 cones …` | anything that reads that phase's text: the phase's heading is now `engines: where each node runs`, the count line and the `P1`/`P2`/`P3` labels are gone, and the `selected native` lines are under a heading that says they are the node's form on any engine | read the new lines; a program should read `Kernel::regions` and not this text |
 | A native cone numbers its output ports in the same order on every compile, the order of its members' nodes and ports. Through 0.13.1 the order differed from one compile to the next, so `PolydatProgram::resolve_output` gave the same output of the same cone a different port in each, as `polydat explain … outputs` showed. A pull by name was never affected | a host that kept a `(node, port)` pair of the interpreter's program from one compile and used it against another | nothing |
 
-`polydat explain`'s other phases, `check --stats` and the timing report
-are unchanged. `--stats` still counts each node by the most compiled
-form it has, which is not where the run engine places it; `explain …
-engines` says where.
+| `check --stats` reports where the run engine placed the nodes: a `placement` line, `4 node(s) in native segments, 3 node(s) interpreted`, and a `not native` line per reason with its count. Its `nodes`, `wires` and `avg degree` are the program's, counted through the interpreter's cones, so they are the same under every `--engine` and `--cones`. Under 0.13 an `engines` line counted nodes by the most compiled form each has (`P1 nodes … P2 nodes … P3 cones …`), and the three sizes were of the interpreter's program with each cone counted as one node | anything that reads `--stats`: the `engines` line is gone, and in `--format json` the `engine_nodes` object is replaced by `placement` (`native_nodes`, `closure_nodes`, `interpreted_nodes`, and `not_native`, a count per reason); `nodes`, `wires` and `avg_degree` are larger for a program with cones | read `placement`; the engine's own region counts are still `run_plan` |
+
+`polydat explain`'s other phases and the timing report are unchanged.
 
 ## Part 3: new capabilities
 
@@ -87,9 +86,6 @@ engines` says where.
 - **A region is not timed.** The description says where a node runs and
   why, not what the region costs. A host that measures an output's cost
   has the region to attribute it to.
-- **`check --stats` counts nodes by the form they could compile to,**
-  not by where the run engine placed them, as it did before. Its `run
-  engine` line carries the engine's own counts.
 - **Only the root program is described.** A `for` body is a program of
   its own, with a kernel per activation; `regions` on that kernel
   describes it, and `explain … engines` narrates the root.

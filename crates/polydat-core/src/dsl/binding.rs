@@ -974,7 +974,7 @@ impl Compiler {
                             ("str", _) => {
                                 return Err(format!(
                                     "comparison operator `{symbol}` is not supported for \
-                                 String operands; only `==` and `!=` are defined on \
+                                 `str` operands; only `==` and `!=` are defined on \
                                  strings. Compare string values for equality, or \
                                  convert to a numeric type for ordering comparisons.",
                                 ));

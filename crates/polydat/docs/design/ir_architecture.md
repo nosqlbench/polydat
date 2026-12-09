@@ -31,7 +31,7 @@ The IR is interpreted by a **stack machine** whose operands are
 - The **operands on the stack** are **streams**, not raw
   values. Each operand is a lazy producer of tuples — a
   `Box<dyn TupleStream>` whose `advance()` method yields one
-  tuple at a time or `None` when exhausted.
+  tuple at a time, `None` when exhausted, or a `RuntimeError`.
 
 The full name of the model, per spec §9.1, is
 **"stack-machine interpreter that maintains a stream stack."**
@@ -55,7 +55,7 @@ for op in program.ops() {
         Union { n }                      => stack.push(UnionStream::new(pop_n(n)))
         Filter { predicate }             => stack.push(FilterStream::new(pop(), pred))
         OrderStreaming { kind, trunc }   => stack.push(OrderStreamingStream::new(pop(), kind, trunc))
-        OrderMaterialize { strategy, .. }=> stack.push(OrderMaterializeStream::new(pop(), ...))
+        OrderMaterialize { strategy, input, .. } => stack.push(OrderMaterializeStream::new(input, ...))
         Dispense                         => /* no-op; top of stack is result */
     }
 }
@@ -140,12 +140,15 @@ never rewrites the AST for them; the IR compiler
 
 - `order(Lex, _)` → `Op::OrderStreaming` (R1).
 - `order(non-Lex, Some(n))` over index-addressable input →
-  `Op::OrderMaterialize { indexed: true }` (R2; the
+  `Op::OrderMaterialize` with `input_index_fn: Some(…)` (R2; the
   interpreter's `OrderMaterializeStream` uses the strategy's
   closed-form indexed lookup over the input's `IndexFn`).
 - `order(non-Lex, Some(n))` over non-addressable input →
-  `Op::OrderMaterialize { indexed: false }` (pull the full
+  `Op::OrderMaterialize` with `input_index_fn: None` (pull the full
   input, apply the strategy, emit).
+
+  The op holds the comprehension it orders (`input`), and no IR is
+  emitted for that input: the op pops nothing and pushes one stream.
 
 The AST shape is the same for R1/R2; only the chosen IR opcode
 differs. The reducibility catalog (spec §10.10.3) records R1 and
@@ -181,7 +184,7 @@ opcode:
 | `Union { n }` | n | 1 |
 | `Filter` | 1 | 1 |
 | `OrderStreaming` | 1 | 1 |
-| `OrderMaterialize` | 1 | 1 |
+| `OrderMaterialize` | 0 | 1 |
 | `Dispense` | 1 | 0 |
 
 A well-formed program has exactly one stream on the stack

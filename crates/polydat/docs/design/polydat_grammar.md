@@ -148,7 +148,9 @@ postfix keyword*: it is a cast only in `<expr> as <type>` position and is
 otherwise an ordinary identifier (it is also the conventional module
 parameter name). `if` is a soft keyword: `if(` is the call form of the
 intrinsic and `if <cond> {` its block form (§[7.1](#sec-if-block)), and
-a wire may still be named `if` where no block can follow.
+a binding may still be named `if` (`if := …`). An expression cannot
+read it by that name, since `if` in expression position opens the
+intrinsic.
 
 <a id="sec-operators"></a>
 ### 1.3 Operator and punctuation tokens
@@ -496,8 +498,8 @@ Loosest to tightest; all left-associative except `**`:
 + -
 * / %
 **                     (RIGHT-associative)
-unary - !              (- = arithmetic negate; ! = bitwise NOT)
-postfix  as <type>     (tightest; binds to the atom; chains left-to-right)
+postfix  as <type>     (binds to the operand it follows; chains left-to-right)
+unary - !              (tightest; - = arithmetic negate; ! = bitwise NOT)
 ```
 
 So `a > b && c > d` parses as `(a > b) && (c > d)`; `a + b < c * d` as
@@ -509,17 +511,18 @@ as `2 ** (3 ** 2)` (right-associative).
 
 `+ - * / %` choose `u64_*` when **both** operands are `u64`, otherwise
 the `f64_*` form with the `u64` side widened by an inserted `to_f64`
-adapter. `**` is always `pow` (`f64`). Bitwise/shift operators
+adapter. `+` with a `str` operand on either side is concatenation
+(`str_concat`), and a chain of them is one call. `**` is always `pow` (`f64`). Bitwise/shift operators
 (`& | ^ << >>`) and prefix `!` are `u64` unconditionally: they desugar
 to the `u64_*` node whatever the operand type, so an `f64` operand is
 wired to a `u64` port and the wire fails to resolve — a compile error
 naming both types, never a silent reinterpretation of the float's bits.
 
-Widening is the only implicit numeric conversion, and it is always
-logged. The inserted `to_f64` is logged at advisory level (`widening
-u64 → f64 in operator *`), so an author reviewing a module can find
-every place the compiler chose the float variant rather than the
-integer one. The reverse direction is never implicit: narrowing an
+Widening is the only implicit numeric conversion. An adapter the
+assembler inserts between a wire and a port of another type is logged
+at advisory level (`TypeWidening`), so an author reviewing a module can
+find those; the `to_f64` an arithmetic operator inserts for its own
+`u64` operand is part of the operator's desugaring and is not logged. The reverse direction is never implicit: narrowing an
 `f64` to a `u64` takes a named cast function, because the rounding is
 the author's choice to make (§[10](#sec-casts)).
 
@@ -716,8 +719,10 @@ adapter that gets it there. The rule, in order:
   types.
 
 Casts may chain (`x as u64 as f64`). A hole's declared type in a tile
-(`${x: u64}`, §[17](#sec-tiles)) follows the same rule, so a tile hole
-can use every catalog adapter a binding can.
+(`${x: u64}`, §[17](#sec-tiles)) converts through the adapters the
+assembler inserts on its own, which leaves out the parsing ones a cast
+has: a `str` wire under `${x: u64}` is refused, and the hole writes the
+conversion in its expression ([polytile.md](polytile.md) §3).
 
 ```polydat compile
 input cycle: u64
@@ -1565,6 +1570,7 @@ T-Call-OverloadResolve:
 T-BinOp:       a : U64, b : U64   ⊢  a + b  ≡  u64_add(a, b)  :  U64
                a : F64, b : F64   ⊢  a + b  ≡  f64_add(a, b)  :  F64
                a : U64, b : F64   ⊢  a + b  ≡  f64_add(to_f64(a), b) : F64
+               a : Str or b : Str ⊢  a + b  ≡  str_concat(a, b)  :  Str
 
 T-FieldAccess: source declared with type S, S projecting "field" : T
                ⊢  source.field  :  T
@@ -1793,7 +1799,9 @@ The parser/compiler reject, with diagnostics:
   cardinality (§[17](#sec-tiles)).
 - A bare expression that is not a complete statement (every top-level
   construct must be a statement).
-- Undefined wire / unknown function / forward reference (at validate).
+- Undefined wire / unknown function (at validate). A forward reference
+  is not rejected: statement order is free (§21), and the checked
+  compile reports one as a warning.
 
 > There is **no** “reserved word used as a name” error beyond the seven
 > hard-unusable keywords, and **no** “chained dot rejected” error —
@@ -1855,7 +1863,7 @@ input_decl     ::= "input" ident (":" type)?
 extern_port    ::= "extern" ident ":" type ("=" expr)?
 
 binding        ::= modifier* ident ":=" expr
-                |  modifier* "(" ident ("," ident)* ")" ":=" expr
+                |  "(" ident ("," ident)* ")" ":=" expr
 modifier       ::= "const" | "shared" | "volatile"
 
 module_def     ::= ident "(" typed_param_list ")"

@@ -121,7 +121,7 @@ engines: the host sees named, typed slots.
 
 Each `InputDef` declares one slot's identity (name), its type
 (`PortType`), and its origin (`InputKind`: `Coordinate`,
-`IterationExtern`, `ExternalWrite`). `ExternalWrite` is the
+`IterationExtern`, `ExternalWrite`, `Const`). `ExternalWrite` is the
 polydat surface that hosts use for runtime injection; hosts
 give those injection patterns their own names.
 
@@ -234,9 +234,7 @@ value must satisfy the slot's declared `PortType` or be `None`,
 which clears the slot to unset; nothing converts a value at the
 write. An input whose type may vary is converted by a converter
 node that the compiler places in front of its readers, and only
-when the host requests it (input_variance.md). The interpreter's
-`Dataflow::set_wire` / `set_wire_idx`, which run the boundary
-adapter catalog at the write, are deprecated. Two other write
+when the host requests it (input_variance.md). Two write
 sites consult the catalog until they are retired
 (input_variance.md §11): the binder's value copies into a
 child's declared inputs, and the write-through commit's
@@ -393,7 +391,9 @@ and at write boundaries.
 **Every entry in `input_defs` has a declared `PortType`
 (U64, F64, Bool, Str, VecF32, VecI32, Bytes, Json, …). Every
 node output port has a declared `PortType`. No slot, input or
-output, is untyped. There is no "any" type at the slot tier.**
+output, is untyped. An input whose type may vary declares that too,
+as `Dyn`, and a converter in front of its readers gives each reader
+its own type (input_variance.md).**
 
 The `InputDef` and `Port` types hold the declaration, and the
 [Type System](type_system.md) defines the types. On the three
@@ -411,8 +411,7 @@ front of an input whose type may vary; and
 conversion (input_variance.md). Until they are retired, it is
 also used by the binder's value copies (`adapt_boundary_value`)
 and by the write-through commit's type-stability check on a
-shared cell. The deprecated `set_wire_idx` also uses the
-boundary copy. The catalog is the single source of truth for
+shared cell. The catalog is the single source of truth for
 all of these sites.
 
 **The assembly pass validates every wire's source `PortType`

@@ -508,7 +508,7 @@ extern slot. A wire that changes on the parent after that does not change
 inside the activations already opened, and re-opening the traversal sees
 the new value. This holds for a `shared` wire as for any other: the body
 receives the cell's value at open, not the cell. Cells the body's own
-`shared` bindings create follow [Scope Model](scope_model.md) §8 within
+`shared` bindings create follow [Scope Model](scope_model.md) §6 within
 the activation.
 
 **A state of its own.** An activation is a kernel state like any other,

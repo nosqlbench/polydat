@@ -199,8 +199,9 @@ iteration scalar, wrap as a singleton.
 | `U64` / `I64` / `U128` / `I128` / `F64` / `Bool` / `Bytes` / `Handle` / `None` / non-array `Json` / opaque `Ext` / `Reg128` with the `Raw` view | none (scalar) |
 
 **String position is resolved at parse, not in the predicate.**
-The parser resolves quote-kind at the **source-text layer**: it
-turns a single-quoted source into a one-element literal, so a bare
+Quote-kind is resolved at the **source-text layer**: the parser
+turns a single-quoted source into a one-element literal, and the run
+time does the same for one that holds a placeholder (§3.1.3), so a bare
 `Value::Str` passed to `iteration_interior` is always meant to be
 iterated, and the predicate is a pure function of the value. A
 whole-string binding is written with the no-peel form `x in [s]` or a
@@ -336,9 +337,11 @@ resolves `mnc_values` against the kernel exactly as
 `iteration_interior`. The only string literal is a quoted string.
 
 A single bare-identifier source that resolves to no
-wire/const/param/outer-iter-var is a **hard error** with a quoting
+wire/const/param/outer-iter-var is never bound as its own name. In a
+comprehension it reads None and yields nothing, and V3 reports the
+name (§5); the standalone `evaluate_spec` refuses it with a quoting
 hint (`… did not resolve … if you meant the literal string "X",
-quote it: "X"`), not a silent self-name binding. The compatibility
+quote it: "X"`). The compatibility
 rule for an unbracketed bare *label list* `a, b, c` retains
 string-token striping. The exact parser acceptance boundary is a
 tested contract of the source parser: a change to what it accepts is
@@ -350,8 +353,9 @@ splits the `[…]` form into two compilation paths:
 - A **pure-literal** bracket list (numbers / bools / quoted
   strings, no spread, no bare reference) bakes to `Source::Literal`
   at parse time with a static cardinality.
-- Any bracket list with a **bare-identifier reference** element or
-  a `…` / `...` **spread** defers to `Source::Generator`, which
+- Any other bracket list, with a **bare-identifier reference**, a
+  **placeholder**, an expression, or a `…` / `...` **spread**, defers
+  to `Source::Generator`, which
   holds the bracket text verbatim. The runtime evaluator
   (`eval::try_eval_bracket_list`) resolves each element against the
   kernel and applies one-level spread peeling. Deferral lets a
@@ -1010,8 +1014,8 @@ discrete inputs).** `order` with a materializing strategy
 `Truncate` mode require their discrete input to have known
 finite cardinality (`Bounded(n)` or `BoundedAtMost(n)`).
 Applying these to an `Unbounded` discrete comprehension is
-invalid; the parser rejects with a clear "cannot
-reorder/zip an unbounded stream" message. *Reason:*
+invalid; validation rejects it with "V6: `<operator>` cannot
+materialize a <cardinality> stream". *Reason:*
 materialization assumes the stream fits in memory, and the
 validator rejects a form that would exhaust memory at runtime.
 
@@ -1369,7 +1373,7 @@ came from. The right form is preserved by canonicalization if
 the predicates differ per sub-space.
 
 The distribution is unconditionally safe because **Axiom V2
-requires identical tuple shape across union children** (§5.2):
+requires identical tuple shape across union children** (§5):
 every name `p` could reference is bound by every child, so
 "this predicate makes sense against child a but not child b"
 is structurally impossible. V2 therefore lets the optimizer fire
@@ -2676,10 +2680,10 @@ enum IndexFn {                            // closed-form addressing schemes only
   Lattice       { axis_sizes: Vec<u64> },             // cartesian (discrete)
   Lockstep      { length: u64 },                      // zip(Strict|Truncate)
   Modular       { axis_sizes: Vec<u64> },             // zip(Cycle)
-  Concatenation { segment_sizes: Vec<usize> },        // union
+  Concatenation { segment_sizes: Vec<u64> },          // union
   Continuous    { intervals: Vec<Interval>,           // cartesian-of-continuous (K-D box)
                   measure: ProductMeasure },          //   1-D scalar range when intervals.len() == 1
-  Hybrid        { discrete_axes: Vec<usize>,          // mixed discrete × continuous cartesian
+  Hybrid        { discrete_axes: Vec<u64>,            // mixed discrete × continuous cartesian
                   continuous_axes: Vec<Interval>,
                   measure: ProductMeasure },
 }
@@ -2787,7 +2791,7 @@ construction, not in a guard predicate.
 - cardinality: per §6.1 — note that `order(Continuous, sampling-strategy, Some(n))` produces `Bounded(n)` (V8's discharge mechanism: sampling materializes a continuous measure into n discrete points)
 - index_addressable: `Some(Lattice { axis_sizes: [m] })` for `m` the order's count, or its bound when the count is at most `m`: the output is addressed through the order's selection, position `i` being the input's tuple at the `i`-th selected position (§3.6). A parent order selects from that one axis, and a parent cartesian, zip, or union addresses it as any other operand.
 - natural_order: `Strategy(strategy_name)`
-- materialization: over an addressable input, `BoundedBarrier { working_set_size: strategy.working_set_for(c.index_addressable, t) }` per §6.3's strategy-specific sizing: `n` for Halton, Sobol, Shuffle, ReverseLex, Diagonal, and Antidiagonal; `n · dim` for Lhs; the whole index space for Extrema and Shells, which rank it while selecting. Over an inner order, the addressable input is the inner order's one axis, so the outer order holds its own selection over it. For Continuous input + sampling strategy + `Some(n)`, the working set is O(n) — the n drawn sample points, not the (uncountable) input measure. Over an input with no `IndexFn` the order buffers its input: `BoundedBarrier { working_set_size: |c| }` when `c` has a bound, else `UnboundedBarrier`. Over a filter that bound is the filter's, the most survivors there can be (§5 V5).
+- materialization: over an addressable input, `BoundedBarrier { working_set_size: strategy_working_set(…) }` per §6.3's strategy-specific sizing: `n` for Halton, Sobol, Shuffle, ReverseLex, Diagonal, and Antidiagonal; `n · dim` for Lhs; the whole index space for Extrema and Shells, which rank it while selecting. Over an inner order, the addressable input is the inner order's one axis, so the outer order holds its own selection over it. For Continuous input + sampling strategy + `Some(n)`, the working set is O(n) — the n drawn sample points, not the (uncountable) input measure. Over an input with no `IndexFn` the order buffers its input: `BoundedBarrier { working_set_size: |c| }` when `c` has a bound, else `UnboundedBarrier`. Over a filter that bound is the filter's, the most survivors there can be (§5 V5).
 
 **Counting by kind.** A count is one of three kinds: **exact**
 (`Bounded(n)`), **at most** (`BoundedAtMost(n)`), or **unknown**
@@ -4087,11 +4091,12 @@ This specification guarantees the following properties:
 
 - `polydat_grammar::comprehension::ast::Comprehension` is the
   canonical six-variant operator tree. The grammar crate's
-  comprehension modules (`ast`, `parse`, `spec`, `metadata`,
+  comprehension modules (`ast`, `spec`, `metadata`,
   `cardinality`, `strategy`, `source`) are re-exported under
   `polydat_core::iteration::comprehension` at the same names.
-- The text front end (`polydat_grammar::comprehension::parse::parse_comprehension_text`,
-  reached from the `for` token) produces a flat
+- The text front end (the grammar crate's internal `parse` module,
+  reached from the `for` token, and for a host
+  `spec::parse_comprehension_algebra`) produces a flat
   clause/predicate/order form that `spec::clauses_to_algebra`
   converts into that tree before validation or retention; the flat
   form is the parser's intermediate, never a retained
@@ -4229,7 +4234,7 @@ with an error naming it (§9.5.2), never dispensed empty.
 this section records the rule that holds there.
 
 The traversal surface is random access by contract
-(for_traversal.md §7: `len`, `seek`, `activation(index)`, fibers
+(for_traversal.md §3.6 and §5.4: `len`, `seek`, `activation(index)`, fibers
 partitioned by index), so a traversal cannot consume its tuples as a
 one-pass stream. Instead, opening a traversal evaluates every source,
 so every source error surfaces at open, and holds the comprehension's

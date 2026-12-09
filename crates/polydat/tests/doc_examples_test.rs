@@ -407,8 +407,8 @@ fn build_module() -> PolydatFile {
 
 fn comprehension(text: &str) -> ForSource {
     let algebra = parse_comprehension_algebra(text).expect("comprehension text");
-    // The source takes its text from the tree, so the two halves cannot
-    // disagree; the `for` lowering refuses one where they do.
+    // The source renders its text from the tree, so there is no second
+    // copy of it that could disagree.
     ForSource::comprehension(algebra, sp()).expect("the text writes this tree")
 }
 

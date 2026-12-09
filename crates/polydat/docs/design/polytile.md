@@ -451,8 +451,9 @@ body references, is passed into the body as an extern input (a
 **cascade** extern, as in [The `for` Construct](for_traversal.md) §3.2).
 Render-node inputs are bound into the body as typed values, not display
 text. A filter predicate sees the comprehension's
-elements; a `{name}` that names a wire outside it is a compile error, as
-in `for`. A continuous source has no finite tuple set of its own; it
+elements; a `{name}` that names a wire outside it is a compile error. (A
+`for` predicate differs: a name its tuple does not bind resolves in the
+scope the traversal opens in.) A continuous source has no finite tuple set of its own; it
 projects when its order names a sampling strategy (`halton`, `sobol`,
 `lhs`, `shuffle`) with a count, which samples that many points from its
 intervals, or `extrema` with a strata count, which takes the box's corners

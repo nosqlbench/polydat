@@ -30,14 +30,17 @@ memoization model native code preserves across the boundary).
 Native code compiles to a function over the slot buffer and the
 evaluating kernel's scratch: the storage entries into which steps
 write by-reference values such as strings and vectors
-(compiled_handles.md §3, §6). The provenance variant also takes the
-steps' clean flags:
+(compiled_handles.md §3, §6). The dispatched variant, which the pure
+native tier enters, also takes the units to run, in order, and the
+units' clean flags:
 
 ```text
 fn(coords: *const u64, buffer: *mut u64,
-   scratch: *mut ScratchBuf)                    // raw
+   scratch: *mut ScratchBuf)                    // NativeFn
 fn(coords: *const u64, buffer: *mut u64,
-   scratch: *mut ScratchBuf, clean: *mut u8)    // provenance variant
+   scratch: *mut ScratchBuf,
+   units: *const u32, unit_count: u64,
+   clean: *mut u8)                              // NativeDispatchFn
 ```
 
 The Rust side owns the buffer and the scratch and calls the function
@@ -54,7 +57,7 @@ the generated code is a few arithmetic instructions.
 | Site | What runs natively | Where |
 |---|---|---|
 | An embedded cone | A fused subgraph of an interpreter kernel, one native function per cone, over a slot buffer and the members' scratch entries, which the evaluating state owns as the cone node's scratch | `compile/cone.rs`, the cone node's `eval_in` |
-| A segment of the P3 kernel | A fusion unit: a connected, convex group of native-eligible nodes of one lifecycle, one volatility, and one set of extern dependencies, with a side channel never in a segment (it runs as a closure step), one native function per segment, all of a kernel's segments in one compiled module, over the kernel's own buffer and scratch; the nodes outside segments run as closure steps | `compile/fusion_units.rs`, `compile/hybrid.rs`, the step runner |
+| A segment of the P3 kernel | A fusion unit: a connected, convex group of native-eligible nodes of one lifecycle, one volatility, and one set of extern dependencies, with a side channel never sharing a segment (it is a step of its own, native when it has a native form), one native function per segment, all of a kernel's segments in one compiled module, over the kernel's own buffer and scratch; the nodes outside segments run as closure steps | `compile/fusion_units.rs`, `compile/hybrid.rs`, the step runner |
 | The pure native tier | The whole program as one native function over the kernel's buffer and scratch, built of the same fusion units, one block each, and entered with a cone order of units and their clean flags, which the code tests itself, running the stale units and marking each current as it ends | `compile/jit/kernels.rs`, `JitCore::run_units` |
 
 The pure native tier is the differential reference for native
@@ -62,7 +65,8 @@ lowering and the carrier of the Tier-1 register kernel
 ([SIMD ISA Selection](simd_isa_autopromotion.md)); a host ordinarily
 runs native code through the P3 kernel. No direct `(code_fn)(...)`
 invocation exists outside the three sites; a search for that pattern
-finds only them, each inside the wrapper.
+finds only them, each inside the wrapper when the code can fail and
+bare when it cannot.
 
 ---
 
@@ -606,10 +610,10 @@ names storage that outlives the kernel (a string constant interned
 for the process) or a boundary value borrowed for one call; a copy
 step never forwards a pair.
 
-**By-reference values.** `Str`, `Bytes`, `Json`, `Ext`, and `Handle`
-are `Ref2` (S1): a string or byte string as the pair of its bytes, a
-JSON, extension, or handle value as a one-element slice holding the
-`Value`. The producing step owns the scratch entry the pair names (S3),
+**By-reference values.** `Str`, `Bytes`, `Json`, `Ext`, `Handle`, the
+dataset types and `Dyn` are `Ref2` (S1): a string or byte string as the
+pair of its bytes, and a JSON, extension, handle, dataset or `Dyn` value
+as a one-element slice holding the `Value`. The producing step owns the scratch entry the pair names (S3),
 the pair is valid until that step runs again (S4), the closure or the
 boundary decode makes the one dereference (S7), raw readers refuse the
 slot (S2), and every read that leaves the compiled tier copies out.

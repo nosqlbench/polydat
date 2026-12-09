@@ -292,11 +292,12 @@ text that did not stabilise.
 values through. It has two methods: `lookup`, which returns the value
 bound to a name, and `ledger`, which returns the compile ledger that
 any compilation triggered by the lookup (a comprehension source or
-predicate) is charged to. Three types implement it: the interpreter
-kernel itself; `KernelLookup`, which wraps a kernel of any of the four
-engines (the interpreter, the closure tier, native, and pure native);
-and `Layered`, which places a tuple's bindings in front of another
-lookup and forwards both methods to it. The typed kernel-bound
+predicate) is charged to. Four public types implement it: the
+interpreter kernel itself; `KernelLookup`, which wraps a kernel of any
+of the four engines (the interpreter, the closure tier, native, and
+pure native); `Layered`, which places a tuple's bindings in front of
+another lookup and forwards both methods to it; and `NoScope`, the
+empty scope, in which every name is unbound. The typed kernel-bound
 surfaces, `eval_kernel_bound_typed::<T>(text, &dyn Lookup)` and its
 `_strict` variant (§5.3), perform interpolation followed by the typed
 const fold over any of these, so a host holding a `Box<dyn Kernel>`
@@ -471,7 +472,9 @@ pub fn compile_polydat_with(source: &str, engine: Engine)
 pub fn compile_polydat_kernel(source: &str)
     -> Result<Box<dyn Kernel>, KernelError>;   // on Engine::default()
 pub fn compile_polydat(source: &str)
-    -> Result<PolydatKernel, String>;          // the interpreter's kernel
+    -> Result<Box<dyn Kernel>, KernelError>;   // the same call
+pub fn compile_polydat_interpreter(source: &str)
+    -> Result<PolydatKernel, KernelError>;     // the interpreter's kernel
 ```
 
 Purpose: compile text into a kernel that the host keeps and evaluates
@@ -483,10 +486,11 @@ names the engine to compile for.
 Return: `compile_polydat_with` returns a kernel on the named engine,
 used through the `Kernel` trait; `compile_polydat_kernel` does the same
 on `Engine::default()`, which is native code where the build has it
-and the closure tier otherwise; `compile_polydat` returns the
-interpreter's concrete `PolydatKernel`, which is what the kernel-bound
-typed surfaces take. The three surfaces of §3.1–§3.3 are built on
-these entry points.
+and the closure tier otherwise, and `compile_polydat` is that call
+under its shorter name; `compile_polydat_interpreter` returns the
+interpreter's concrete `PolydatKernel`. The kernel-bound typed surfaces
+take a `&dyn Lookup`, which a kernel of any engine provides (§3.2.2).
+The three surfaces of §3.1–§3.3 are built on these entry points.
 
 Use case: host crates that compile an expression once and evaluate it
 many times. `Kernel::into_program` turns a kernel into a shareable
@@ -665,7 +669,7 @@ The minimum a host must do to use the surfaces:
 | Obligation | Required surface |
 |---|---|
 | Self-contained text | A `&str` submitted to one of §3's surfaces |
-| Context (when needed) | A `Lookup` (the interpreter kernel, or a layered view) for kernel-bound evaluation |
+| Context (when needed) | A `Lookup` (a kernel of any engine, or a layered view) for kernel-bound evaluation |
 | Registry contributions (when needed) | Node registrations linked before evaluation |
 
 A host at the baseline calls a surface, receives a `Value` (or
@@ -852,9 +856,9 @@ consumer's input `PortType`, and:
 
 The second is **input binding**: the scope-init
 materializer (`materialize_subscope`, driving
-`materialize_wiring_from_outer`) and the typed host writes
-(`Dataflow::set_wire`) pass every value written into a
-slot through `adapt_boundary_value`, which consults
+`materialize_wiring_from_outer`) passes a value copied from the
+enclosing scope into an input whose type was inferred through
+`adapt_boundary_value`, which consults
 `boundary_adapter` — `auto_adapter` plus the boundary-only
 parsers ([type_system.md](type_system.md) §6.2). When the
 host's context kernel has a binding `k: F64` and the
@@ -1068,8 +1072,8 @@ an externally written wire must be evaluated *after* the host has
 written the value into the slot. The host pattern:
 
 ```rust
-// host writes the value through the typed dataflow boundary
-kernel.set_wire("recall_at_k", recall_value)?;
+// host writes the value into the declared input
+kernel.set_input("recall_at_k", recall_value)?;
 
 // NOW the expression sees the written value
 let ok: bool = eval_kernel_bound_typed::<bool>("{recall_at_k} >= 0.8", &kernel)?;
@@ -1256,7 +1260,8 @@ The two-step composition has these properties:
 This pattern gives the host the full expressive range of the grammar
 without weakening the deterministic-evaluation guarantee.
 `eval_kernel_bound_typed::<bool>` is this pattern with the typed
-return conversion of §5.3, on the interpreter's kernel.
+return conversion of §5.3, over any `Lookup`: a kernel of any engine,
+a layered view, or the empty scope.
 
 ---
 

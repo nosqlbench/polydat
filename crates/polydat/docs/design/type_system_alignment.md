@@ -166,7 +166,7 @@ built alone or in a larger workspace.
 |---|---:|---|---|
 | `Imm1` | 1 | scalars | Immediate data; never interpreted as an address or a name. |
 | `Imm2` | 2 | `U128/I128`, all `Reg128` views | Two limbs of immediate data; never interpreted as an address. |
-| `Ref2` | 2 | all `Vec*` types, `Str`, `Bytes`, `Json`, `Ext`, `Handle` | Engine-internal `(ptr, len)` pair with a proven owner ([Compiled By-Reference Slots](compiled_handles.md)). |
+| `Ref2` | 2 | all `Vec*` types, `Str`, `Bytes`, `Json`, `Ext`, `Handle`, `Forms`, `Fragment`, `AdmittedRows`, `Dyn` | Engine-internal `(ptr, len)` pair with a proven owner ([Compiled By-Reference Slots](compiled_handles.md)). |
 
 `PortType::scratch_elem()` names the scratch entry a `Ref2` port's
 producer owns: an element type for a vector, `Str` or `Bytes` for a
@@ -199,9 +199,10 @@ Type support and engine eligibility are separate:
   pure native) that cannot run a program refuses it at construction
   with a reason naming the node or construct; it never runs it
   differently.
-- P2 is total: every node has a closure form, derived from its
-  signature by the `#[polydat_node]` macro (or supplied by a
-  hand-written override), whatever the slot colors of its
+- P2 is total over the library: every library node has a closure form,
+  derived from its signature by the `#[polydat_node]` macro (or supplied
+  by a hand-written override), and a host node that has none is refused
+  by name ([engines.md](engines.md) §8), whatever the slot colors of its
   ports — one-slot scalars, two-slot immediates, and `Ref2`
   pairs over the step's own scratch, vectors and by-reference
   values alike ([Compiled By-Reference Slots](compiled_handles.md)

@@ -153,7 +153,11 @@ that consults the outer's own const first and falls through to
 its wired-in input when the const is `None`
 ([none_semantics.md](none_semantics.md)). The copy passes
 through `adapt_boundary_value` (the boundary adapter catalog of
-[type_system.md](type_system.md) §6.2). No cell is used. A
+[type_system.md](type_system.md) §6.2) when the child input's type
+was inferred and the value does not already satisfy it; a declared
+input takes the value as it is, or the bind fails with
+`WriteError::FromParent`. Forms 4 and 5 copy by the same rule. No
+cell is used. A
 `const` is evaluated once, at the outer kernel's initialization,
 and does not change for that kernel's life, so a copy is
 semantically equivalent to a cell and costs no cell traffic.
@@ -183,14 +187,14 @@ visible across scope boundaries and is not `shared`.
 ### 4. Plain value copy
 
 Otherwise, when the outer lookup yields a value but no cell
-exists, the value is copied once, through `adapt_boundary_value`.
+exists, the value is copied once, by the rule of form 2.
 
 ### 5. The registered extern resolver
 
 When no scope in the outer chain binds the name, the host's
 resolver (`dsl::factories::register_extern_resolver`) is
-consulted, and a value it returns is copied through
-`adapt_boundary_value`. A slot that no form fills keeps its
+consulted, and a value it returns is copied by the rule of form 2.
+A slot that no form fills keeps its
 declared default (`None` when it has none).
 
 After these steps, the inner kernel is initialized: every `const`

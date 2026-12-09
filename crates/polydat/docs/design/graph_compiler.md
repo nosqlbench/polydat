@@ -161,7 +161,7 @@ system:
 - **Lifecycle is recorded on the input, not on the wire.**
   There is no third `WireSource` variant for a lifecycle class.
   Each input's lifecycle is `InputDef::kind` (`Coordinate`,
-  `IterationExtern`, or `ExternalWrite`). A consumer's wiring
+  `IterationExtern`, `ExternalWrite`, or `Const`). A consumer's wiring
   records where a value comes from, and the input definition
   records how often it changes, so hoisting (§3) classifies
   lifecycle without rewriting any wiring.

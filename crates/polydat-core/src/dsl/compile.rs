@@ -32,8 +32,8 @@ use super::modules::ResolvedModule;
 ///
 /// The embedding surfaces (`eval_const_expr*`, the typed surfaces,
 /// `interpolate_via_kernel`) return this type; the `compile_polydat*`
-/// entry points return `String` errors, and `From<EmbeddingError>
-/// for String` bridges the two.
+/// entry points return [`KernelError`](crate::KernelError), and
+/// `From<EmbeddingError> for String` gives the message alone.
 #[derive(Debug, Clone)]
 pub enum EmbeddingError {
     /// Text could not be parsed as polydat expression source.

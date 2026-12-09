@@ -232,15 +232,15 @@ fn build_module() -> PolydatFile {
 ## 8. A `for` traversal, a producer, and nesting
 
 Mirrors [spec §16 "The `for` construct"](polydat_grammar.md#sec-for).
-The comprehension text after `for` is one token, so a `ForSource` holds
-both the text and its parsed form, a tree of the comprehension algebra.
+The comprehension text after `for` is one token. A `ForSource` holds its
+parsed form, a tree of the comprehension algebra, and renders the text
+from it; the text is never stored beside the tree.
 
 - `ForSource::comprehension(tree, span)` builds an inline source from a
   parsed tree. It writes the text from the tree's canonical text
   ([Comprehension Forms](comprehension_forms.md#sec-canonical-text)), so
   the text and the tree cannot disagree, and it returns `None` when the
-  tree has no text that parses back to the same tree. The `for` lowering
-  rejects any source whose text and tree disagree.
+  tree has no text that parses back to the same tree.
 - `ForSource::producer(name, span)` builds a source that names a
   producer bound earlier in the program.
 
@@ -268,8 +268,8 @@ use polydat::iteration::comprehension::spec::parse_comprehension_algebra;
 
 fn comprehension(text: &str) -> ForSource {
     let algebra = parse_comprehension_algebra(text).expect("comprehension text");
-    // The source takes its text from the tree, so the two halves cannot
-    // disagree; the `for` lowering refuses one where they do.
+    // The source renders its text from the tree, so there is no second
+    // copy of it that could disagree.
     ForSource::comprehension(algebra, sp()).expect("the text writes this tree")
 }
 
