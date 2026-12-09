@@ -97,7 +97,7 @@ pub use source::Source;
 pub use strategy::{StrategyName, ZipMode};
 pub use validate::{
     Mode, NameRead, ReadSite, Surface, ValidationError, ValidationReport, ValidationWarning,
-    check_names, outer_reads, unresolved_names, validate,
+    check_dispensable, check_names, outer_reads, unresolved_names, validate,
 };
 
 // --- Parse-pipeline support re-exports. These are evaluator

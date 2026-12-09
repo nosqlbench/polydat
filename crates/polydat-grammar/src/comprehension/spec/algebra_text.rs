@@ -2,17 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The comprehension text as the algebra reads it (comprehension_forms.md
-//! §8.1, §8.2): a flat clause list with its trailing `where` and `order`
-//! goes through the clause parser and [`clauses_to_algebra`]; a bracketed
-//! union, `[ for <member>, for <member>, … ]`, lowers each member by the
-//! same rule, so any position that takes a comprehension takes every
-//! form, and the union's own trailing `where` and `order` apply to the
-//! whole.
+//! §8.1, §8.2): a flat clause list goes through the clause parser and
+//! [`clauses_to_algebra`]; a bracketed union,
+//! `[ for <member>, for <member>, … ]`, lowers each member by the same
+//! rule, so any position that takes a comprehension takes every form.
+//! The trailing `where` and `order` modifiers of either apply to the
+//! whole, in the order they are written, each wrapping what precedes
+//! it; a `where` directly after a `where` joins it (§7.2 F1).
 
 use crate::comprehension::ast::Comprehension;
-use crate::comprehension::parse::{
-    parse_comprehension_text, parse_order_spec, split_at_order, split_at_where,
-};
+use crate::comprehension::parse::{parse_comprehension_text, parse_order_spec};
 
 use super::from_clauses::{clauses_to_algebra, convert_order};
 
@@ -23,8 +22,10 @@ use super::from_clauses::{clauses_to_algebra, convert_order};
 pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> {
     let trimmed = text.trim();
     let Some(inside_and_tail) = trimmed.strip_prefix('[') else {
-        let clauses = parse_comprehension_text(trimmed)?;
-        return clauses_to_algebra(&clauses).map_err(|e| e.to_string());
+        let (head, modifiers) = split_modifiers(trimmed);
+        let clauses = parse_comprehension_text(&head)?;
+        let body = clauses_to_algebra(&clauses).map_err(|e| e.to_string())?;
+        return apply_modifiers(body, modifiers);
     };
     let close = matching_close(inside_and_tail)
         .ok_or_else(|| "union: missing the `]` that closes `[`".to_string())?;
@@ -39,25 +40,112 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
         .iter()
         .map(|m| parse_comprehension_algebra(m))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut comp = Comprehension::union(members);
+    let comp = Comprehension::union(members);
 
-    // The union's own modifiers, after `]`, in the same order as on a
-    // clause list: `where` binds tighter than `order`.
-    let (head, order_text) = split_at_order(tail);
-    let (rest, filter) = split_at_where(&head);
+    // The union's own modifiers, after `]`.
+    let (rest, modifiers) = split_modifiers(tail);
     if !rest.trim().is_empty() {
         return Err(format!(
             "union: unexpected text after `]`: `{}`",
             rest.trim()
         ));
     }
-    if let Some(predicate) = filter {
-        comp = Comprehension::filter(comp, predicate);
+    apply_modifiers(comp, modifiers)
+}
+
+/// A trailing modifier of a comprehension, with its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Modifier {
+    /// `where <predicate>`.
+    Where(String),
+    /// `order <strategy>`.
+    Order(String),
+}
+
+/// Split `text` into the comprehension before its first trailing
+/// modifier and the modifiers after it, in source order. A modifier
+/// begins at a ` where ` or ` order ` keyword that stands outside
+/// every bracket and every quoted string, and runs to the next one.
+fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
+    /// What turns a modifier's text into the modifier.
+    type Make = fn(String) -> Modifier;
+    const KEYWORDS: [(&str, Make); 2] =
+        [(" where ", Modifier::Where), (" order ", Modifier::Order)];
+    // Each keyword found: where it starts, where its text starts, and
+    // which modifier it opens.
+    let mut found: Vec<(usize, usize, Make)> = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut skip_to = 0usize;
+    for (i, c) in text.char_indices() {
+        if i < skip_to {
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ' ' if depth == 0 => {
+                    for (keyword, make) in KEYWORDS {
+                        if text[i..].starts_with(keyword) {
+                            found.push((i, i + keyword.len(), make));
+                            // The keyword's last space may open the
+                            // next keyword only if text follows it.
+                            skip_to = i + keyword.len() - 1;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
     }
-    if let Some(spec) = order_text {
-        let order = parse_order_spec(&spec)?;
-        let (strategy, truncation, seed) = convert_order(&order).map_err(|e| e.to_string())?;
-        comp = Comprehension::order_seeded(comp, strategy, truncation, seed);
+    let head_end = found.first().map_or(text.len(), |(start, _, _)| *start);
+    let modifiers = found
+        .iter()
+        .enumerate()
+        .map(|(n, (_, body_start, make))| {
+            let body_end = found.get(n + 1).map_or(text.len(), |(start, _, _)| *start);
+            make(text[*body_start..body_end].trim().to_string())
+        })
+        .collect();
+    (text[..head_end].to_string(), modifiers)
+}
+
+/// Wrap `comp` in its modifiers, in the order they were written. A
+/// `where` directly on a filter joins its predicate to the filter's
+/// (§7.2 F1: `filter(filter(c, p), q)` is `filter(c, p && q)`).
+fn apply_modifiers(
+    mut comp: Comprehension,
+    modifiers: Vec<Modifier>,
+) -> Result<Comprehension, String> {
+    for modifier in modifiers {
+        comp = match modifier {
+            Modifier::Where(predicate) => {
+                if predicate.is_empty() {
+                    return Err("`where` with no predicate after it".into());
+                }
+                match comp {
+                    Comprehension::Filter {
+                        child,
+                        predicate: first,
+                    } => Comprehension::filter(*child, format!("({first}) && ({predicate})")),
+                    other => Comprehension::filter(other, predicate),
+                }
+            }
+            Modifier::Order(spec) => {
+                let order = parse_order_spec(&spec)?;
+                let (strategy, truncation, seed) =
+                    convert_order(&order).map_err(|e| e.to_string())?;
+                Comprehension::order_seeded(comp, strategy, truncation, seed)
+            }
+        };
     }
     Ok(comp)
 }
@@ -194,6 +282,44 @@ mod tests {
             panic!("expected a filter under the order");
         };
         assert!(matches!(*child, Comprehension::Union { .. }));
+    }
+
+    /// The trailing modifiers apply in the order they are written,
+    /// each to everything before it; a `where` directly after a `where`
+    /// joins it. The text of each tree parses back to the tree.
+    #[test]
+    fn modifiers_chain_in_source_order() {
+        let c = parse_comprehension_algebra("k in 1..9 where {k} > 2 where {k} < 5").unwrap();
+        let Comprehension::Filter { child, predicate } = &c else {
+            panic!("expected one filter, got {c:?}");
+        };
+        assert_eq!(predicate, "({k} > 2) && ({k} < 5)");
+        assert!(matches!(**child, Comprehension::Clause { .. }));
+        assert_eq!(
+            parse_comprehension_algebra(&c.to_text().unwrap()).unwrap(),
+            c
+        );
+
+        for text in [
+            "k in 1..9 order shuffle order lex/2",
+            "k in 1..9 order halton/5 where {k} > 2",
+            "k in 1..9 where {k} > 2 order halton/5 where {k} < 8 order lex/1",
+            "[ for k in 1..3, for k in 10..12 ] order halton/4 where {k} > 2",
+        ] {
+            let c = parse_comprehension_algebra(text).unwrap();
+            assert_eq!(c.to_text().as_deref(), Some(text));
+        }
+        let c = parse_comprehension_algebra("k in 1..9 order halton/5 where {k} > 2").unwrap();
+        let Comprehension::Filter { child, .. } = c else {
+            panic!("the where is outermost");
+        };
+        assert!(matches!(*child, Comprehension::Order { .. }));
+
+        // A keyword inside brackets or a quoted string is not one.
+        let c = parse_comprehension_algebra("k in 1..9 where {k} == \" order x\"").unwrap();
+        assert!(matches!(c, Comprehension::Filter { .. }));
+        let err = parse_comprehension_algebra("k in 1..9 order nosuch").unwrap_err();
+        assert!(err.contains("nosuch"), "{err}");
     }
 
     #[test]

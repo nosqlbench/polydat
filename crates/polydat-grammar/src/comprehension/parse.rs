@@ -264,11 +264,7 @@ pub fn parse_comprehension_text(text: &str) -> Result<Comprehension, String> {
     let (head, order_text) = split_at_order(text);
     let (clause_text, filter) = split_at_where(&head);
     let clauses = parse_clause_list(&clause_text)?;
-    // String form: each clause is its own sub-space so the
-    // detection rule (repeated names ⇒ Union) sees per-clause
-    // boundaries. Same convention `nbrs-workload` uses.
-    let subspaces: Vec<Vec<Clause>> = clauses.into_iter().map(|c| vec![c]).collect();
-    let mut comp = comprehension_from_subspaces(subspaces);
+    let mut comp = comprehension_from_subspaces(subspaces_by_repeat(clauses));
     if let Some(predicate) = filter {
         comp = comp.with_filter(predicate);
     }
@@ -608,6 +604,32 @@ pub fn parse_clause_list(text: &str) -> Result<Vec<Clause>, String> {
         out.push(parse_clause(trimmed)?);
     }
     Ok(out)
+}
+
+/// Group a flat clause list into sub-spaces for the inferred union
+/// (comprehension_forms.md §8.4): a clause that binds a name the
+/// current sub-space already binds starts the next one. So
+/// `k in 10, limit in 1..3, k in 100, limit in 5..7` is two sub-spaces
+/// of `k` and `limit`, a union of two cartesians, and `k in 10, k in
+/// 100` is two of `k` alone. A list with no repeated name is one
+/// sub-space.
+fn subspaces_by_repeat(clauses: Vec<Clause>) -> Vec<Vec<Clause>> {
+    let mut subspaces: Vec<Vec<Clause>> = Vec::new();
+    for clause in clauses {
+        let repeats = subspaces.last().is_none_or(|current| {
+            current
+                .iter()
+                .any(|bound| bound.vars.iter().any(|v| clause.vars.contains(v)))
+        });
+        if repeats {
+            subspaces.push(Vec::new());
+        }
+        subspaces
+            .last_mut()
+            .expect("a sub-space was just opened")
+            .push(clause);
+    }
+    subspaces
 }
 
 /// Build a [`Comprehension`] from a list of pre-parsed

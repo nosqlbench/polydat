@@ -553,6 +553,31 @@ pub fn check_names(c: &Comprehension, surface: Surface<'_>) -> Result<(), Valida
 /// accumulate into the returned [`ValidationReport`]. In
 /// `Strict` mode, the first warning is promoted to an error.
 pub fn validate(c: &Comprehension, mode: Mode) -> Result<ValidationReport, ValidationError> {
+    validate_tree(c, mode)
+}
+
+/// V8, at the point of dispense (comprehension_forms.md §5): a
+/// comprehension whose cardinality is continuous, or mixes continuous
+/// axes with discrete ones, has no tuples to hand out until an
+/// enclosing sampling order draws them, so a consumer that dispenses it
+/// refuses it. [`validate`] does not make this check, because a
+/// continuous comprehension is a valid thing to bind and then sample
+/// in a derivation (§8.3); the `for` statement and the stream surface
+/// do.
+pub fn check_dispensable(c: &Comprehension) -> Result<(), ValidationError> {
+    match c.metadata().cardinality {
+        CardinalityClass::Continuous { .. }
+        | CardinalityClass::ContinuousAtMost { .. }
+        | CardinalityClass::Hybrid(_) => Err(ValidationError::V8ContinuousRequirement {
+            reason: "it has no tuples to dispense until it is sampled; \
+                     end it with a sampling order and a count, such as `order halton/16`"
+                .to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn validate_tree(c: &Comprehension, mode: Mode) -> Result<ValidationReport, ValidationError> {
     let mut report = ValidationReport {
         warnings: Vec::new(),
     };
@@ -992,8 +1017,19 @@ fn contains_continuous_source(c: &Comprehension) -> bool {
         Comprehension::Cartesian { children }
         | Comprehension::Zip { children, .. }
         | Comprehension::Union { children } => children.iter().any(contains_continuous_source),
-        Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
+        Comprehension::Filter { child, .. } => contains_continuous_source(child),
+        // A sampling order over a continuous space yields the samples
+        // it drew, which are discrete: what is under it is no longer a
+        // continuous source to whatever is above it (§5 V7 form (a),
+        // V9).
+        Comprehension::Order { child, .. } => {
             contains_continuous_source(child)
+                && matches!(
+                    c.metadata().cardinality,
+                    CardinalityClass::Continuous { .. }
+                        | CardinalityClass::ContinuousAtMost { .. }
+                        | CardinalityClass::Hybrid(_)
+                )
         }
     }
 }
@@ -1199,6 +1235,41 @@ mod tests {
         assert!(matches!(
             validate(&bad, Mode::Permissive),
             Err(ValidationError::V7ZipCardinality { .. })
+        ));
+    }
+
+    /// A continuous comprehension is valid to hold and is refused at
+    /// the point of dispense until a sampling order draws from it; a
+    /// discrete one, and a sampled continuous one, are dispensable.
+    #[test]
+    fn a_continuous_comprehension_is_not_dispensable_until_sampled() {
+        let bare = continuous_clause("theta");
+        assert!(validate(&bare, Mode::Permissive).is_ok());
+        let err = check_dispensable(&bare).unwrap_err();
+        assert!(
+            matches!(err, ValidationError::V8ContinuousRequirement { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("order halton/16"), "{err}");
+        let sampled = Comprehension::order(bare, StrategyName::Halton, Some(8));
+        assert!(check_dispensable(&sampled).is_ok());
+    }
+
+    /// A union and a zip take sampled continuous spaces, whose outputs
+    /// are discrete, and still refuse a continuous one (V7, V9).
+    #[test]
+    fn a_union_and_a_zip_take_sampled_continuous_spaces() {
+        let sampled = |name: &str| {
+            Comprehension::order(continuous_clause(name), StrategyName::Halton, Some(3))
+        };
+        let union = Comprehension::union(vec![sampled("a"), sampled("a")]);
+        assert!(validate(&union, Mode::Permissive).is_ok());
+        let zip = Comprehension::zip(vec![sampled("a"), sampled("b")], ZipMode::Strict);
+        assert!(validate(&zip, Mode::Permissive).is_ok());
+        let bad = Comprehension::union(vec![sampled("a"), continuous_clause("a")]);
+        assert!(matches!(
+            validate(&bad, Mode::Permissive),
+            Err(ValidationError::V9UnionClassMismatch { .. })
         ));
     }
 

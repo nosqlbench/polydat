@@ -121,7 +121,19 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
 
     // Range: contains `..` and starts with a number-ish.
     if let Some(idx) = find_top_level(trimmed, "..") {
-        return parse_range(trimmed, idx);
+        return match parse_range(trimmed, idx) {
+            // A range whose bounds are not numeric literals, such as
+            // `1..(2 * {k})` or `0..{n}`, is evaluated at run time,
+            // when what its bounds read is bound (§3.1). A range with
+            // an endpoint missing is not a range.
+            Err(SourceParseError::InvalidRange(_)) if range_has_both_ends(trimmed, idx) => {
+                Ok(Source::Generator {
+                    expr: trimmed.to_string(),
+                    cardinality_hint: None,
+                })
+            }
+            other => other,
+        };
     }
 
     // Function-call shape: `ident(...)` → Generator
@@ -414,6 +426,14 @@ fn parse_range_text(text: &str) -> Result<Source, SourceParseError> {
         Some(idx) => parse_range(text, idx),
         None => Err(SourceParseError::InvalidRange(text.to_string())),
     }
+}
+
+/// Whether the range text has something on both sides of its first
+/// `..`, the `=` of an inclusive end aside.
+fn range_has_both_ends(text: &str, dotdot_idx: usize) -> bool {
+    let after = &text[dotdot_idx + 2..];
+    let after = after.strip_prefix('=').unwrap_or(after);
+    !text[..dotdot_idx].trim().is_empty() && !after.trim().is_empty()
 }
 
 fn parse_range(text: &str, dotdot_idx: usize) -> Result<Source, SourceParseError> {

@@ -25,9 +25,18 @@ The release makes one thing true that a host builds on:
 
 ## Part 1: what stops compiling
 
-Nothing that compiled under 0.13 stops compiling, in Rust or in a
-program. `Kernel` gains a method, and a host cannot implement `Kernel`,
-so no host is asked to provide it.
+### In programs
+
+| Change | What breaks | Fix |
+|---|---|---|
+| A `for` statement over a comprehension that is continuous, or mixes continuous axes with discrete ones, and has no sampling order is refused when the program is built: `V8: continuous source: it has no tuples to dispense until it is sampled` ([comprehension_forms.md](../design/comprehension_forms.md) §5 V8). The stream surface (`CompiledComprehension`) refuses it the same way | `for x in 0.0..1.0 { … }`, which 0.13 compiled and ran with no activations and no diagnostic | end the comprehension with a sampling order and a count, `for x in 0.0..1.0 order halton/16`. A continuous producer that a derivation samples (`base := for x in 0.0..1.0`, then `for base order halton/16`) is unaffected |
+
+### In Rust
+
+Nothing that compiled under 0.13 stops compiling. `Kernel` gains a
+method, and a host cannot implement `Kernel`, so no host is asked to
+provide it. `FormatU64::with_radix` now panics on a radix other than 2,
+8, 10 or 16, where it built a node that failed when evaluated.
 
 ## Part 2: what changes quietly
 
@@ -37,6 +46,9 @@ so no host is asked to provide it.
 | A native cone numbers its output ports in the same order on every compile, the order of its members' nodes and ports. Through 0.13.1 the order differed from one compile to the next, so `PolydatProgram::resolve_output` gave the same output of the same cone a different port in each, as `polydat explain … outputs` showed. A pull by name was never affected | a host that kept a `(node, port)` pair of the interpreter's program from one compile and used it against another | nothing |
 
 | `check --stats` reports where the run engine placed the nodes: a `placement` line, `4 node(s) in native segments, 3 node(s) interpreted`, and a `not native` line per reason with its count. Its `nodes`, `wires` and `avg degree` are the program's, counted through the interpreter's cones, so they are the same under every `--engine` and `--cones`. Under 0.13 an `engines` line counted nodes by the most compiled form each has (`P1 nodes … P2 nodes … P3 cones …`), and the three sizes were of the interpreter's program with each cone counted as one node | anything that reads `--stats`: the `engines` line is gone, and in `--format json` the `engine_nodes` object is replaced by `placement` (`native_nodes`, `closure_nodes`, `interpreted_nodes`, and `not_native`, a count per reason); `nodes`, `wires` and `avg_degree` are larger for a program with cones | read `placement`; the engine's own region counts are still `run_plan` |
+
+| In a literal list that mixes integers with floats, an integer is bound as a float: `k in [1, 2.5]` yields `1.0` and `2.5`. 0.13 typed the element `f64` and bound the `1` as an integer, so a `for` over such a list failed on that activation with a type mismatch, and a host evaluating the comprehension got a `U64` among `F64`s | a host that reads the values of a mixed numeric list | nothing; every value of the element now has one type |
+| Repeated names in a flat clause list group into sub-spaces: a clause that binds a name the current sub-space already binds starts the next one, so `k in 10, limit in 1..3, k in 100, limit in 5..7` is a union of two cartesians (§8.4). 0.13 made every clause its own sub-space, which for that text was a tuple-shape error. A list that repeats one name alone (`k in 10, k in 100`) is the same union as before | a host relying on the error | nothing |
 
 `polydat explain`'s other phases and the timing report are unchanged.
 
@@ -77,6 +89,24 @@ so no host is asked to provide it.
   `EvaluatedOnce`, `ConsumesNone`, `ReadsUnsetExtern`, `TooSmall`,
   `TooManyInputs` and `SegmentNotBuilt`. The types are
   `#[non_exhaustive]`: an engine may gain a reason or a kind.
+- **Trailing modifiers chain.** `where` and `order` after a
+  comprehension apply in the order they are written, each to everything
+  before it, so a filter can follow an order and an order an order:
+  `k in 1..9 order halton/5 where {k} > 2`. A `where` directly after a
+  `where` joins it into one predicate (§7.2 F1). Under 0.13 a second
+  `where` or `order` was a parse error.
+- **A range with computed bounds.** A range whose bounds or step are
+  not numeric literals, such as `1..(2 * {k})` or `0..{n}`, is
+  evaluated when the comprehension runs, with what its bounds read
+  bound. Its element is `f64` when a bound or the step is, and `u64`
+  otherwise. Under 0.13 it was `invalid range expression`.
+- **A union or a zip of sampled continuous spaces.** A sampling order
+  over a continuous space yields discrete samples, so a union takes
+  several of them (`for [ for a in 0.0..1.0 order halton/8, for a in
+  2.0..3.0 order halton/8 ]`), and a zip built through the algebra
+  takes them as children. 0.13 refused both as continuous.
+- **`check_dispensable(&comprehension)`**, the V8 check a consumer makes
+  before it dispenses, for a host that evaluates comprehensions itself.
 - **`PolydatProgram::engine_regions()`**, the same description for the
   interpreter's program, for a host that holds the program and not a
   kernel.

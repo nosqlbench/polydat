@@ -523,10 +523,71 @@ fn source_type(
                     PortType::F64
                 });
             }
+            // A range with computed bounds is evaluated at run time,
+            // where any float bound or step makes every value a float
+            // and the values are integers otherwise.
+            if let Some(parts) = range_parts(head) {
+                for part in parts {
+                    // A placeholder that is a whole bound reads the
+                    // name, which the probe types as a reference.
+                    let bound = part.replace(['{', '}'], "");
+                    let ty = probe(bound.trim()).map_err(|e| {
+                        format!("element '{name}': cannot type the range bound `{part}`: {e}")
+                    })?;
+                    if matches!(ty, PortType::F64 | PortType::F32 | PortType::F16) {
+                        return Ok(PortType::F64);
+                    }
+                }
+                return Ok(PortType::U64);
+            }
             probe(head)
                 .map_err(|e| format!("element '{name}': cannot type generator `{head}`: {e}"))
         }
     }
+}
+
+/// The bounds and step of a range source, `a..b`, `a..=b`, `a..b..s`,
+/// when `text` is one: the parts between its `..` operators that stand
+/// outside every bracket and quoted string. `None` for text with no
+/// such operator.
+fn range_parts(text: &str) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b'.' if depth == 0 && bytes.get(i + 1) == Some(&b'.') => {
+                    parts.push(text[start..i].trim());
+                    i += 2;
+                    if bytes.get(i) == Some(&b'=') {
+                        i += 1;
+                    }
+                    start = i;
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(text[start..].trim());
+    Some(parts)
 }
 
 /// Names a body declares itself, so they are not cascaded from the

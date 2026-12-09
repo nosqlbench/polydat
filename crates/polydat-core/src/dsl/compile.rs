@@ -2032,6 +2032,15 @@ impl Compiler {
             let warnings =
                 self.check_statement_names(&format!("for {}", f.source.to_text()), f.span, reads)?;
             self.pending_events.extend(warnings);
+            // A `for` statement dispenses its comprehension (V8).
+            crate::iteration::comprehension::check_dispensable(&comprehension).map_err(|e| {
+                format!(
+                    "`for {}` at line {}, col {}: {e}",
+                    f.source.to_text(),
+                    f.span.line,
+                    f.span.col
+                )
+            })?;
             let mut probe = |expr: &str| self.probe_element_type(expr);
             let elements = element_types(&comprehension, &mut probe).map_err(|e| {
                 format!(

@@ -117,6 +117,8 @@ impl CompiledComprehension {
             return Err(ValidationError::SourceFailed { name, message });
         }
         let mut report = validate(&ast, mode)?;
+        // A stream dispenses, so what it compiles has tuples to dispense.
+        crate::iteration::comprehension::check_dispensable(&ast)?;
         if !unresolved.is_empty() {
             report
                 .warnings

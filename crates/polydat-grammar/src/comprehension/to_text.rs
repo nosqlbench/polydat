@@ -169,34 +169,48 @@ impl Comprehension {
     /// Parsing the text this returns yields a tree equal to this one,
     /// and rendering that tree returns the same text.
     pub fn to_text(&self) -> Option<String> {
-        match self {
-            Comprehension::Order {
-                child,
-                strategy,
-                truncation,
-                seed,
-            } => {
-                let head = match &**child {
-                    Comprehension::Filter { child, predicate } => {
-                        format!("{} where {predicate}", child.body_text()?)
+        // The trailing modifiers, outermost first: each wraps what is
+        // written before it, so the text carries them innermost first.
+        let mut modifiers: Vec<String> = Vec::new();
+        let mut node = self;
+        loop {
+            match node {
+                Comprehension::Order {
+                    child,
+                    strategy,
+                    truncation,
+                    seed,
+                } => {
+                    modifiers.push(format!(
+                        "order {}",
+                        order_text(*strategy, *truncation, *seed)
+                    ));
+                    node = child;
+                }
+                Comprehension::Filter { child, predicate } => {
+                    // A filter directly on a filter is written as one
+                    // (§7.2 F1), so two of them have no text that
+                    // parses back to two.
+                    if matches!(**child, Comprehension::Filter { .. }) {
+                        return None;
                     }
-                    other => other.body_text()?,
-                };
-                Some(format!(
-                    "{head} order {}",
-                    order_text(*strategy, *truncation, *seed)
-                ))
+                    modifiers.push(format!("where {predicate}"));
+                    node = child;
+                }
+                _ => break,
             }
-            Comprehension::Filter { child, predicate } => {
-                Some(format!("{} where {predicate}", child.body_text()?))
-            }
-            other => other.body_text(),
         }
+        let mut text = node.body_text()?;
+        for modifier in modifiers.iter().rev() {
+            text.push(' ');
+            text.push_str(modifier);
+        }
+        Some(text)
     }
 
     /// The text of a comprehension's body: the clause list or the
-    /// bracketed union, without a `where` or an `order`, which only
-    /// the outermost level carries.
+    /// bracketed union, without the trailing `where` and `order`
+    /// modifiers, which only the outermost level carries.
     fn body_text(&self) -> Option<String> {
         match self {
             Comprehension::Clause { .. } | Comprehension::Zip { .. } => self.clause_text(),
@@ -212,8 +226,8 @@ impl Comprehension {
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!("[ {} ]", members.join(", ")))
             }
-            // A filter or an order inside a body: the text carries each
-            // once, at the end, so there is no place to write it.
+            // A filter or an order inside a body: the text carries
+            // modifiers at the end, so there is no place to write it.
             Comprehension::Filter { .. } | Comprehension::Order { .. } => None,
         }
     }

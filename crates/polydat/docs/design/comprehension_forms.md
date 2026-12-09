@@ -1029,10 +1029,12 @@ stream that is input to a barrier; V8 rejects a continuous measure
 at the outermost dispense that has no enclosing sampling order.
 
 **Axiom V7 (zip cardinality contract).** A `zip` under `Strict`
-mode requires all children's cardinalities equal. Mismatch is
-a load-time validation error (catches some via static analysis)
-or a runtime error at the first cardinality measurement (covers
-the cases where cardinality is data-dependent). Additionally,
+mode requires all children's cardinalities equal. A mismatch is a
+runtime error, found where the shorter child ends: the zip delivers
+the tuples before that point and then fails with `zip strict: child
+lengths differ`, on every surface. It is not checked when the
+comprehension is validated, whether or not the lengths are known
+then. Additionally,
 **all children of a `zip` (under any mode) must be discrete**
 (`Bounded`, `BoundedAtMost`, or `Unbounded`). Continuous or
 mixed-class children are rejected at parse time. *Reason:*
@@ -1207,9 +1209,9 @@ Each constructor's cardinality is a function of its inputs:
 
 | Constructor | Cardinality |
 |---|---|
-| `clause(_, source)` | `source.cardinality()` (any of the five classes) |
+| `clause(_, source)` | `source.cardinality()` (any of the six classes) |
 | `cartesian(c1, ..., cN)` | When **independent** (no cross-references between clause sources): discrete × discrete = product (Unbounded if any Unbounded); all-Continuous = `Continuous { intervals: [...K-D...], measure: Product([...]) }`; mixed discrete + Continuous = `Hybrid { discrete_axes, continuous_axes, measure }`. When **dependent** (any clause source references a prior clause's variable): cardinality is a dependent sum `Σ_{outer} |C_inner(outer)|` rather than a product. The independence pass (§3.2) determines which rule applies. |
-| `zip(c1, ..., cN, Strict)` | common cardinality (load-error if mismatch). All children must be discrete; continuous or mixed-class children rejected by V7. |
+| `zip(c1, ..., cN, Strict)` | common cardinality (a runtime error where a mismatch is found, V7). All children must be discrete; continuous or mixed-class children rejected by V7. |
 | `zip(c1, ..., cN, Truncate)` | `min` of children's cardinalities. All children must be discrete (V7). |
 | `zip(c1, ..., cN, Cycle)` | `max` of children's cardinalities (Unbounded if any are); `Bounded(0)` when any child is empty (§3.3); `BoundedAtMost(max)` when a child's count is only an upper bound. All children must be discrete (V7). |
 | `union(c1, ..., cN)` | sum for discrete (Unbounded if any Unbounded). Continuous or mixed-class children rejected by V9. |
@@ -1530,9 +1532,9 @@ for [
 ```
 
 The strings-as-sub-spaces shorthand (`for ["k in 10, ..."]`)
-remains valid as a parsing convenience — each string is parsed
-as a comprehension expression. The bracketed-comprehension form
-and the bracketed-string form are equivalent at the AST level.
+is not part of the text grammar: every member of a bracketed union is
+introduced by `for`, and a member written as a quoted string is
+refused ("union: members are introduced by `for`").
 
 <a id="sec-canonical-text"></a>
 ### 8.2.1 Canonical text
@@ -1643,8 +1645,10 @@ canonical Comprehension AST
 
 Each stage returns a well-formed value for the next or a typed error
 (§9.7). A later stage never repairs an earlier one's invalid
-representation. `from_ast` and the `for` lowering both run the whole
-sequence.
+representation. `from_ast`, the stream surface, runs the whole
+sequence. The `for` lowering flattens static sources and validates,
+and its traversal evaluates the tree as written: it does not run the
+§10 optimizer, whose rewrites change cost and never the tuples (§10.1).
 
 ### 9.1 Operator IR
 
@@ -2081,8 +2085,9 @@ sections above:
   bundle; a node the propagator cannot describe is rejected, not
   passed through with a partial bundle.
 - **Bounds before execution.** IR compilation preserves each opcode's
-  declared stack effect, and the resource-bound pass (§9.3) runs
-  before a program is dispensed.
+  declared stack effect. The resource-bound pass (§9.3,
+  `ir::bounds::check_bounds`) is implemented and tested, and no surface
+  calls it yet.
 - **One scope resolution.** A source or predicate resolves names
   through the kernel lookup (`kernel::interp`) and nowhere else, and
   a child scope over a tuple is built by the traversal activation
@@ -3039,8 +3044,11 @@ strategy emits; it reads no tuple, and it is deterministic in its
 arguments. `apply` is that selection looked up against an
 `EvaluatedInput { tuples, cardinality, index_fn }` that holds its
 tuples. An input with no `IndexFn` is selected as one axis of its
-observed length, and a zip or a union is one axis of its own
-enumeration for every strategy.
+observed length. A zip or a union is one axis of its own enumeration
+for the strategies that select by position (Lex, ReverseLex, Halton,
+Sobol, Lhs, Shuffle). The strategies that read a lattice's geometry
+(Extrema, Shells, Diagonal, Antidiagonal) require a cartesian input
+and refuse a union ("requires a cartesian input; got union").
 
 **§V4 enforcement timing.** V4 ("non-`Lex` strategies require
 the input's `IndexFn` to be non-`None`") is decided by the compile
@@ -3651,10 +3659,10 @@ notable properties (cardinality, footprint, validity hits).
 ### 11.1 Single Cartesian
 
 ```text
-for k in 1..10, profile in {profiles}
+for k in 1..=10, profile in {profiles}
 ```
 
-AST: `cartesian(clause(k, 1..10), clause(profile, {profiles}))`
+AST: `cartesian(clause(k, 1..=10), clause(profile, {profiles}))`
 
 - Cardinality: `Bounded(10 × len(profiles))`.
 - Footprint: O(1) per cursor (sources stream per §3.1); the
@@ -3705,14 +3713,15 @@ AST: `order(filter(cartesian(clause(k, 1..100), clause(limit, 1..100)), "{k} * {
 
 ```text
 for [
-    for k in 10, limit in 1..50 where {limit} > 10,
-    for k in 100, limit in 1..500 order halton/20,
+    for k in 10, limit in 1..=50 where {limit} > 10,
+    for k in 100, limit in 1..=500 order halton/20,
 ]
 ```
 
-AST: `union(filter(cartesian(clause(k, 10), clause(limit, 1..50)), "{limit} > 10"), order(cartesian(clause(k, 100), clause(limit, 1..500)), Halton, Some(20)))`
+AST: `union(filter(cartesian(clause(k, 10), clause(limit, 1..=50)), "{limit} > 10"), order(cartesian(clause(k, 100), clause(limit, 1..=500)), Halton, Some(20)))`
 
-- Cardinality: `BoundedAtMost(40 + 20)` = up to 60 tuples.
+- Cardinality: `BoundedAtMost(50 + 20)`: a filter's bound is its
+  input's count, so up to 70 tuples, of which 40 + 20 are dispensed.
 - Validity: per-sub-space `where` and `order` are independent
   operators inside the union's children. V4 passes for the
   inner Halton — Halton accepts any non-`None` `IndexFn` and
@@ -3724,27 +3733,29 @@ AST: `union(filter(cartesian(clause(k, 10), clause(limit, 1..50)), "{limit} > 10
   cartesian tuples in the naïve form.
 - Footprint (post-R2): Halton over a 2-axis Lattice has a
   closed-form push-down. The inner halton/20 emits 20 Halton
-  draws over the `[0, 100) × [0, 500)` index space, looking
+  draws over the `1 × 500` index space (`k in 100` is one value), looking
   each up against the cartesian's enumeration. Working set:
   20 indices + per-axis cursors. The union activates one
   sub-space at a time, so the first sub-space's state is
   released before the second begins.
 - IR (after R2): `PUSH_CLAUSE k` (=10) + `PUSH_CLAUSE limit`
-  (1..50) + `CARTESIAN(2)` + `FILTER("{limit} > 10")` + sub-
+  (1..=50) + `CARTESIAN(2)` + `FILTER("{limit} > 10")` + sub-
   space-A end → `PUSH_CLAUSE k` (=100) + `PUSH_CLAUSE limit`
-  (1..500) + `CARTESIAN(2)` + `ORDER_MATERIALIZE(IndexedHalton,
-  20)` + sub-space-B end → `UNION(2)` + `DISPENSE`.
+  (1..=500) + `CARTESIAN(2)` + `ORDER_MATERIALIZE(Halton, 20)` +
+  sub-space-B end → `UNION(2)` + `DISPENSE`. (The op holds the
+  comprehension it orders, §9.1, so no IR is emitted for that
+  subtree; the pushes are shown for what the order draws from.)
 
 ### 11.4 Union with outer reordering
 
 ```text
 for [
-    for k in 10, limit in 1..50,
-    for k in 100, limit in 1..50,
+    for k in 10, limit in 1..=50,
+    for k in 100, limit in 1..=50,
 ] order lex/30
 ```
 
-AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..50)), cartesian(clause(k, 100), clause(limit, 1..50))), Lex, Some(30))`
+AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..=50)), cartesian(clause(k, 100), clause(limit, 1..=50))), Lex, Some(30))`
 
 - Cardinality: `Bounded(min(100, 30))` = 30.
 - Validity: `Lex` accepts any input including unions per §3.6;
@@ -3760,12 +3771,12 @@ AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..50)), cartesian(clau
 
 ```text
 for [
-    for k in 10, limit in 1..50,
-    for k in 100, limit in 1..50,
+    for k in 10, limit in 1..=50,
+    for k in 100, limit in 1..=50,
 ] order halton/30
 ```
 
-AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..50)), cartesian(clause(k, 100), clause(limit, 1..50))), Halton, Some(30))`
+AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..=50)), cartesian(clause(k, 100), clause(limit, 1..=50))), Halton, Some(30))`
 
 - Validity: V4 passes. Halton accepts any non-`None` `IndexFn`
   per §3.6; the union's metadata publishes `IndexFn::Concatenation
@@ -3791,8 +3802,8 @@ AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..50)), cartesian(clau
 
 ```text
 for [
-    for k in 10, limit in 1..50 order halton/15,
-    for k in 100, limit in 1..50 order halton/15,
+    for k in 10, limit in 1..=50 order halton/15,
+    for k in 100, limit in 1..=50 order halton/15,
 ]
 ```
 
@@ -3800,11 +3811,11 @@ for [
 
 ```text
 // Form A — order, then filter
-fast_corner := for k in 1..10, limit in 1..10 order extrema/1
+fast_corner := for k in 1..=10, limit in 1..=10 order extrema/1
 filtered    := for fast_corner where {k} * {limit} > 50 && {k} * {limit} < 80
 
 // Form B — filter, then order
-mid_product   := for k in 1..10, limit in 1..10 where {k} * {limit} > 50 && {k} * {limit} < 80
+mid_product   := for k in 1..=10, limit in 1..=10 where {k} * {limit} > 50 && {k} * {limit} < 80
 corner_of_mid := for mid_product order extrema/1
 ```
 
@@ -3826,10 +3837,10 @@ AST B: `order(filter(cartesian(...), "{k} * {limit} > 50 && {k} * {limit} < 80")
 ### 11.7 Bounded zip
 
 ```text
-for (x, y) in (1..10, 100..200..10)
+for (x, y) in (1..=10, 100..200..10)
 ```
 
-AST: `zip([clause(x, 1..10), clause(y, 100..200..10)], Strict)`
+AST: `zip([clause(x, 1..=10), clause(y, 100..200..10)], Strict)`
 
 - Cardinality: `Bounded(10)` (both children cardinality 10, V7
   passes).
@@ -3947,13 +3958,21 @@ externally-determined ordering of i) cannot use direct
 `zip(continuous_a, continuous_b)` — V7 (§5) rejects continuous
 zip because lockstep needs an integer "i-th element" and
 continuous sources have none. The valid form is
-sample-each-first then zip the discrete outputs:
+sample-each-first then zip the discrete outputs. The text grammar's
+tuple form zips clause sources, not comprehensions, so this tree is
+built through the programmatic algebra:
 
-```text
-samples_alpha := for alpha in 0.0..1.0 order halton/100
-samples_beta  := for beta in 0.0..1.0 order halton/100
-paired        := for (alpha, beta) in (samples_alpha, samples_beta)
+```rust
+let samples = |name: &str| {
+    Comprehension::order(clause(name, 0.0..1.0), StrategyName::Halton, Some(100))
+};
+let paired = Comprehension::zip(vec![samples("alpha"), samples("beta")], ZipMode::Strict);
 ```
+
+In text, two sampled spaces combine as a union
+(`for [ for a in 0.0..1.0 order halton/100, for a in 2.0..3.0 order
+halton/100 ]`), and two continuous axes are sampled jointly as §11.10
+does.
 
 ASTs:
 - `samples_alpha`: `order(clause(alpha, 0.0..1.0), Halton, Some(100))` → cardinality `Bounded(100)`
