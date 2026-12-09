@@ -320,6 +320,9 @@ pub(crate) struct ResolvedDag {
     /// The resource scope of the tree every program built from this
     /// graph belongs to.
     pub(crate) resources: crate::resource::ResourceScope,
+    /// Per node, why the cone extractor left it out of a native cone;
+    /// `None` for a cone. Empty until the extractor has run.
+    pub(crate) not_native: Vec<Option<crate::NotNative>>,
 }
 
 impl ResolvedDag {
@@ -1281,6 +1284,7 @@ impl PolydatAssembler {
         let _coord_names = resolved.input_names();
         let modifiers = resolved.output_modifiers.clone();
         let cursors = std::mem::take(&mut resolved.cursor_schemas);
+        let not_native = std::mem::take(&mut resolved.not_native);
         let mut kernel = PolydatKernel::new_with_inputs(
             resolved.nodes,
             resolved.wiring,
@@ -1302,6 +1306,7 @@ impl PolydatAssembler {
             kernel.set_cursor_schemas(cursors);
         }
         kernel.set_cone_mode(jit_mode);
+        kernel.set_not_native(not_native);
         kernel.set_const_inits(resolved.const_inits);
         Self::log_summary(log, node_total, output_total);
         if template {
@@ -1436,6 +1441,16 @@ impl PolydatAssembler {
         );
         extras.input_dependents = layout.expand_dependents(resolved, &per_input);
         extras.attribution = std::sync::Arc::new(Self::attribution_of(resolved));
+        // Every node is a closure step, in node order.
+        let count = resolved.nodes.len();
+        extras.externs.set_regions(crate::EngineRegions::assemble(
+            &Self::region_nodes(resolved),
+            &(0..count)
+                .map(|node| (crate::RegionKind::ClosureStep, vec![node]))
+                .collect::<Vec<_>>(),
+            &vec![Some(crate::NotNative::EngineBuildsNoNativeCode); count],
+            Self::output_nodes(resolved),
+        ));
 
         let mut steps = Vec::with_capacity(resolved.nodes.len());
         for (node_idx, (op, scratch)) in compiled_ops.into_iter().enumerate() {
@@ -1560,7 +1575,7 @@ impl PolydatAssembler {
                 resolved.input_defs.len(),
             ),
         );
-        let externs = Self::externs_of(&resolved).map_err(Self::refused_by_pure_native)?;
+        let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
         let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
         let alone = Self::side_channels(&resolved);
@@ -1630,6 +1645,53 @@ impl PolydatAssembler {
             .iter()
             .map(|n| matches!(n.purity(), crate::ast::Purity::SideChannel { .. }))
             .collect()
+    }
+
+    /// The nodes of a resolved graph as a region description names
+    /// them: each node's function and the sorted names of its outputs.
+    pub(crate) fn region_nodes(resolved: &ResolvedDag) -> Vec<(String, Vec<String>)> {
+        let mut names: Vec<Vec<String>> = vec![Vec::new(); resolved.nodes.len()];
+        for (name, (node, _)) in &resolved.output_map {
+            names[*node].push(name.clone());
+        }
+        resolved
+            .nodes
+            .iter()
+            .zip(names)
+            .map(|(node, mut names)| {
+                names.sort();
+                (node.meta().name.clone(), names)
+            })
+            .collect()
+    }
+
+    /// The node that produces each named output of a resolved graph.
+    pub(crate) fn output_nodes(resolved: &ResolvedDag) -> Vec<(String, usize)> {
+        resolved
+            .output_map
+            .iter()
+            .map(|(name, (node, _))| (name.clone(), *node))
+            .collect()
+    }
+
+    /// [`Self::externs_of`] for the pure native engine, described as it
+    /// places every program: one native function is the program, and
+    /// every node is in it.
+    #[cfg(feature = "jit")]
+    fn pure_native_externs(
+        resolved: &ResolvedDag,
+    ) -> Result<crate::compile::externs::Externs, KernelError> {
+        let mut externs = Self::externs_of(resolved).map_err(Self::refused_by_pure_native)?;
+        externs.set_regions(crate::EngineRegions::assemble(
+            &Self::region_nodes(resolved),
+            &[(
+                crate::RegionKind::NativeSegment,
+                (0..resolved.nodes.len()).collect(),
+            )],
+            &[],
+            Self::output_nodes(resolved),
+        ));
+        Ok(externs)
     }
 
     /// The extern inputs of a resolved graph, at the slots the layout
@@ -1778,7 +1840,7 @@ impl PolydatAssembler {
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
             Self::build_jit_layout(&resolved).map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
-        let externs = Self::externs_of(&resolved).map_err(Self::refused_by_pure_native)?;
+        let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
         let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
         let alone = Self::side_channels(&resolved);
@@ -2625,6 +2687,7 @@ impl PolydatAssembler {
                 cursor_schemas: self.cursor_schemas,
                 ledger: self.ledger,
                 resources: self.resources,
+                not_native: Vec::new(),
             };
             Self::log_forms(&resolved_view, log);
             return Ok(resolved_view);
@@ -2644,6 +2707,7 @@ impl PolydatAssembler {
             cursor_schemas: self.cursor_schemas,
             ledger: self.ledger,
             resources: self.resources,
+            not_native: Vec::new(),
         })
     }
 }

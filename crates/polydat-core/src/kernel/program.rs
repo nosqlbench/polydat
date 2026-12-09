@@ -510,6 +510,9 @@ pub struct PolydatProgram {
     /// How much of the graph was fused into native cones when the
     /// program was built: what its kernels report as their engine.
     cone_mode: crate::compile::cone::JitMode,
+    /// Per node, why the cone extractor left it out of a native cone;
+    /// `None` for a cone. Empty when no extractor ran.
+    not_native: Vec<Option<crate::NotNative>>,
     /// Compiled `for` traversals declared at this program's top level,
     /// in document order (for_traversal.md). Each carries its child program.
     traversals: Vec<crate::dsl::traversal::Traversal>,
@@ -609,6 +612,7 @@ impl PolydatProgram {
             cursor_schemas: Vec::new(),
             const_inits: Vec::new(),
             cone_mode: crate::compile::cone::JitMode::Off,
+            not_native: Vec::new(),
             traversals: Vec::new(),
             producers: Vec::new(),
             const_outputs: std::collections::HashSet::new(),
@@ -948,6 +952,10 @@ impl PolydatProgram {
 
     pub(crate) fn set_cone_mode(&mut self, mode: crate::compile::cone::JitMode) {
         self.cone_mode = mode;
+    }
+
+    pub(crate) fn set_not_native(&mut self, not_native: Vec<Option<crate::NotNative>>) {
+        self.not_native = not_native;
     }
 
     /// The `for` traversals declared at this program's top level, each
@@ -2166,6 +2174,69 @@ impl PolydatProgram {
             }
         }
         plan
+    }
+
+    /// How the interpreter places this program
+    /// ([`Kernel::regions`](crate::Kernel::regions)): each native cone
+    /// is a native segment holding the nodes it fused, and every other
+    /// node is interpreted, with the reason the cone extractor left it
+    /// out. The regions are the program's nodes, in order.
+    pub fn engine_regions(&self) -> crate::EngineRegions {
+        use crate::{NotNative, Region, RegionKind, RegionNode};
+        // The names of each node's outputs, by port.
+        let mut named: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.node_count()];
+        let mut outputs = std::collections::HashMap::new();
+        for name in self.output_names() {
+            if let Some((node, port)) = self.resolve_output(name) {
+                named[node].push((port, name.to_string()));
+                outputs.insert(name.to_string(), node);
+            }
+        }
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        let regions = (0..self.node_count())
+            .map(|i| {
+                let node = self.node_ref(i);
+                let Some(cone) = node.fusion_subgraph() else {
+                    // A program no extractor ran over, or one built
+                    // without native code, has no reason recorded.
+                    let reason = self
+                        .not_native
+                        .get(i)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or(NotNative::EngineBuildsNoNativeCode);
+                    return Region::new(
+                        RegionKind::InterpretedNode,
+                        vec![RegionNode::new(
+                            self.node_meta(i).name.clone(),
+                            sorted(named[i].iter().map(|(_, n)| n.clone()).collect()),
+                            Some(reason),
+                        )],
+                    );
+                };
+                // A cone's port is the output of one of its members.
+                let members = cone
+                    .members
+                    .iter()
+                    .enumerate()
+                    .map(|(member, fused)| {
+                        let names = named[i]
+                            .iter()
+                            .filter(|(port, _)| {
+                                cone.out_ports.get(*port).is_some_and(|(m, _)| *m == member)
+                            })
+                            .map(|(_, name)| name.clone())
+                            .collect();
+                        RegionNode::new(fused.meta().name.clone(), sorted(names), None)
+                    })
+                    .collect();
+                Region::new(RegionKind::NativeSegment, members)
+            })
+            .collect();
+        crate::EngineRegions::new(regions, outputs)
     }
 
     /// Probe the compile level of the last node.

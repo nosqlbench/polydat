@@ -440,11 +440,26 @@ fn section_engines() {
             Err(e) => println!("{e}"),
         }
     }
-    // The default engine's kernel and its plan, the one planning detail
-    // a kernel exposes.
+    // The default engine's kernel, its plan, and where that engine
+    // runs the node behind an output: a kernel describes its own
+    // engine's placement, so a slow output is traced on the engine the
+    // run uses.
     let p3 = compile_polydat_kernel(src).expect("default");
     println!("Engine::default() is {}", p3.engine());
     println!("P3 plan: {}", p3.plan());
+    let regions = p3.regions();
+    let (index, region) = regions.region_of_output("j").expect("an output");
+    let node = region
+        .nodes
+        .iter()
+        .find(|node| node.names.iter().any(|name| name == "j"))
+        .expect("the node named j");
+    println!(
+        "`{node}` runs in region {index} of {}, a {} of {} nodes",
+        regions.regions.len(),
+        region.kind,
+        region.nodes.len()
+    );
     // The interpreter is the oracle; every engine that accepted the
     // program computes the same values through the same calls.
     let mut p1 = compile_polydat_with(src, Engine::Interpreter(JitMode::Auto)).unwrap();

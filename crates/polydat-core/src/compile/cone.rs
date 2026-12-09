@@ -240,10 +240,37 @@ mod jit_impl {
     /// A planned-but-rejected cone is diagnosable state, never
     /// silent (audit channel, Debug level — rejections are normal
     /// cost-model outcomes, not user-facing failures).
-    fn audit_skip(member_count: usize, reason: &str) {
+    ///
+    /// Returns the reason, which the caller records for each member
+    /// ([`Kernel::regions`](crate::Kernel::regions)).
+    fn audit_skip(member_count: usize, reason: &str) -> String {
         crate::library::support::audit::debug(&format!(
             "jit cone: leaving a {member_count}-member component on the interpreter: {reason}"
         ));
+        reason.to_string()
+    }
+
+    /// Why a node that is not eligible is not: the first of the
+    /// conditions of [`node_eligible`] it fails.
+    fn ineligible_reason(node: &dyn PolydatNode, wire_types: &[PortType]) -> crate::NotNative {
+        if !matches!(node.purity(), Purity::Pure) {
+            return crate::NotNative::NotPure;
+        }
+        if matches!(classify_node_typed(node, wire_types), JitOp::Fallback) {
+            return crate::NotNative::NoNativeForm;
+        }
+        let meta = node.meta();
+        let unmarshalable = meta
+            .outs
+            .iter()
+            .map(|p| p.typ)
+            .chain(wire_types.iter().copied())
+            .chain(meta.wire_inputs().iter().map(|p| p.typ))
+            .find(|t| !scalar_ok(*t));
+        match unmarshalable {
+            Some(ty) => crate::NotNative::BoundaryType(ty),
+            None => crate::NotNative::NoNativeForm,
+        }
     }
 
     /// Marshalable boundary types: every one-slot immediate, encoded
@@ -335,12 +362,15 @@ mod jit_impl {
         dag: &mut ResolvedDag,
         mode: JitMode,
     ) -> Result<(), AssemblyError> {
+        let n = dag.nodes.len();
         let min_members = match mode {
-            JitMode::Off => return Ok(()),
+            JitMode::Off => {
+                dag.not_native = vec![Some(crate::NotNative::EngineBuildsNoNativeCode); n];
+                return Ok(());
+            }
             JitMode::Auto => 2,
             JitMode::Force => 1,
         };
-        let n = dag.nodes.len();
         if n == 0 {
             return Ok(());
         }
@@ -355,12 +385,20 @@ mod jit_impl {
         // wire from an eligible node, where no None can arrive. Every
         // other node is guarded the same way fused or not.
         let mut eligible: Vec<bool> = vec![false; n];
+        // Why each node is not in a cone, for the nodes that end in
+        // none ([`Kernel::regions`](crate::Kernel::regions)). An
+        // eligible node is too small a segment alone until a cone
+        // takes it or a more specific reason is found.
+        let mut why: Vec<Option<crate::NotNative>> = vec![None; n];
         for i in 0..n {
             if lifecycles[i] != crate::kernel::EvalLifecycle::Dynamic {
+                why[i] = Some(crate::NotNative::EvaluatedOnce);
                 continue;
             }
             let nd = dag.nodes[i].as_ref();
-            if !node_eligible(nd, &crate::compile::assembly::wire_types_of(dag, i)) {
+            let wire_types = crate::compile::assembly::wire_types_of(dag, i);
+            if !node_eligible(nd, &wire_types) {
+                why[i] = Some(ineligible_reason(nd, &wire_types));
                 continue;
             }
             if !crate::compile::none_rule_admits(
@@ -368,9 +406,11 @@ mod jit_impl {
                 &dag.wiring[i],
                 &eligible,
             ) {
+                why[i] = Some(crate::NotNative::ConsumesNone);
                 continue;
             }
             eligible[i] = true;
+            why[i] = Some(crate::NotNative::TooSmall);
         }
 
         // Connected components over eligible-to-eligible wires, by the
@@ -466,6 +506,10 @@ mod jit_impl {
             }
             let split = split_by_inputs(dag, members, &preds);
             for (node, inputs) in split.over_bound {
+                why[node] = Some(crate::NotNative::TooManyInputs {
+                    inputs,
+                    bound: MAX_CONE_INPUTS,
+                });
                 record_fallback(
                     dag,
                     &[node],
@@ -482,13 +526,22 @@ mod jit_impl {
                 if piece.len() < min_members {
                     continue;
                 }
-                let Some(plan) = plan_cone(dag, piece, &nodes_opt, &out_types) else {
+                let plan = match plan_cone(dag, piece, &nodes_opt, &out_types) {
+                    Ok(plan) => plan,
                     // plan_cone audit-logs its own rejection reason;
                     // the piece stays on the interpreter.
-                    continue;
+                    Err(reason) => {
+                        for &m in piece {
+                            why[m] = Some(crate::NotNative::SegmentNotBuilt(reason.clone()));
+                        }
+                        continue;
+                    }
                 };
                 match build_cone(dag, &plan, &mut nodes_opt) {
                     Ok(cone) => {
+                        for &m in &plan.members {
+                            why[m] = None;
+                        }
                         // Formation is diagnosable state too: cone-aware
                         // bench reporting keys on this line to verify
                         // extraction actually ran.
@@ -515,6 +568,9 @@ mod jit_impl {
                                 reason: e,
                             });
                         }
+                        for &m in &plan.members {
+                            why[m] = Some(crate::NotNative::SegmentNotBuilt(e.clone()));
+                        }
                         record_fallback(
                             dag,
                             &plan.members,
@@ -530,9 +586,10 @@ mod jit_impl {
 
         if cones.is_empty() {
             dag.nodes = nodes_opt.into_iter().map(Option::unwrap).collect();
+            dag.not_native = why;
             return Ok(());
         }
-        rebuild(dag, nodes_opt, cones);
+        rebuild(dag, nodes_opt, cones, why);
         Ok(())
     }
 
@@ -665,9 +722,9 @@ mod jit_impl {
         InputSplit { pieces, over_bound }
     }
 
-    /// Compute the cone's boundaries; `None` rejects the piece (dead
+    /// Compute the cone's boundaries; `Err` rejects the piece (dead
     /// outputs, a mistyped or None-tolerant boundary, an unmarshalable
-    /// edge type).
+    /// edge type) with the reason.
     /// `out_types` are every node's output types, the graph's before any
     /// cone took its members.
     fn plan_cone(
@@ -675,14 +732,16 @@ mod jit_impl {
         members: &[usize],
         nodes: &[Option<Box<dyn PolydatNode>>],
         out_types: &[Vec<PortType>],
-    ) -> Option<ConePlan> {
+    ) -> Result<ConePlan, String> {
         let is_member = |j: usize| members.binary_search(&j).is_ok();
 
         let mut boundary_in: Vec<WireSource> = Vec::new();
         let mut in_types: Vec<PortType> = Vec::new();
         let mut seen_in: HashMap<(u8, usize, usize), usize> = HashMap::new();
         for &m in members {
-            let member = nodes[m].as_ref()?;
+            let member = nodes[m]
+                .as_ref()
+                .ok_or_else(|| "a member is already in another segment".to_string())?;
             let member_ports: Vec<PortType> =
                 member.meta().wire_inputs().iter().map(|p| p.typ).collect();
             let wire_types: Vec<PortType> = dag.wiring[m]
@@ -708,28 +767,26 @@ mod jit_impl {
                     && let Some(expected) = member_ports.get(k)
                     && *expected != ty
                 {
-                    audit_skip(
+                    return Err(audit_skip(
                         members.len(),
                         &format!(
                             "input [{k}] of `{}` is a {ty:?} wire on a {expected:?} port",
                             member.meta().name
                         ),
-                    );
-                    return None;
+                    ));
                 }
                 let intra = matches!(src, WireSource::NodeOutput(j, _) if is_member(*j));
                 // engines.md §3.3: a None-tolerant member must not sit on the
                 // boundary, where a None could reach it (see the
                 // eligibility pass); a component split can put it there.
                 if !intra && member.accepts_none_inputs() {
-                    audit_skip(
+                    return Err(audit_skip(
                         members.len(),
                         &format!(
                             "`{}` tolerates None inputs and input [{k}] is a boundary wire",
                             member.meta().name
                         ),
-                    );
-                    return None;
+                    ));
                 }
                 if intra {
                     continue;
@@ -739,11 +796,10 @@ mod jit_impl {
                     continue;
                 }
                 if !scalar_ok(ty) {
-                    audit_skip(
+                    return Err(audit_skip(
                         members.len(),
                         &format!("boundary input of type {ty:?} is not marshalable"),
-                    );
-                    return None;
+                    ));
                 }
                 seen_in.insert(key, boundary_in.len());
                 boundary_in.push(src.clone());
@@ -761,7 +817,7 @@ mod jit_impl {
         if boundary_in.is_empty() {
             // Normal outcome for const subgraphs — the fold passes
             // own them; not worth an audit line.
-            return None;
+            return Err("it reads no input, so the constant fold owns it".to_string());
         }
 
         let mut boundary_out: Vec<(usize, usize)> = Vec::new();
@@ -800,18 +856,20 @@ mod jit_impl {
         if boundary_out.is_empty() {
             // Dead subgraph (no observable outputs) — DCE
             // territory, not worth an audit line.
-            return None;
+            return Err("no output of it is read".to_string());
         }
         let out_types: Vec<PortType> = boundary_out
             .iter()
             .map(|(j, p)| out_types[*j][*p])
             .collect();
         if out_types.iter().any(|t| !scalar_ok(*t)) {
-            audit_skip(members.len(), "a boundary output type is not marshalable");
-            return None;
+            return Err(audit_skip(
+                members.len(),
+                "a boundary output type is not marshalable",
+            ));
         }
 
-        Some(ConePlan {
+        Ok(ConePlan {
             members: members.to_vec(),
             boundary_in,
             in_types,
@@ -921,6 +979,7 @@ mod jit_impl {
             // kernel is recorded nowhere.
             ledger: crate::kernel::CompileLedger::new(),
             resources: dag.resources.clone(),
+            not_native: Vec::new(),
         };
 
         let restore = |sub_nodes: Vec<Box<dyn PolydatNode>>,
@@ -1066,6 +1125,7 @@ mod jit_impl {
         dag: &mut ResolvedDag,
         nodes_opt: Vec<Option<Box<dyn PolydatNode>>>,
         cones: Vec<(ConePlan, JitConeNode)>,
+        mut why: Vec<Option<crate::NotNative>>,
     ) {
         let old_n = nodes_opt.len();
         // (old_idx, port) → (cone_ordinal, cone_out_port)
@@ -1164,6 +1224,13 @@ mod jit_impl {
         for (new_idx, &i) in order.iter().enumerate() {
             pos[i] = new_idx;
         }
+
+        // Each kept node's reason moves with it; a cone has none.
+        let mut placed: Vec<Option<crate::NotNative>> = vec![None; m];
+        for (&old, &new) in &kept_map {
+            placed[new] = why[old].take();
+        }
+        dag.not_native = order.iter().map(|&i| placed[i].take()).collect();
 
         let mut sorted_nodes: Vec<Option<Box<dyn PolydatNode>>> =
             new_nodes.into_iter().map(Some).collect();

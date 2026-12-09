@@ -40,6 +40,7 @@ not having read how polydat already does X.
 | How do I read a vector dataset, its records and its predicates? | `docs/design/type_system.md` §1.8, `docs/guides/porting_to_0_11_0.md` Part 3 |
 | What changed in a release? | `docs/guides/porting_to_*.md`, newest first in `docs/README.md` |
 | Which engine runs what, and why do they agree? | `docs/design/engines.md`, `docs/guides/compilation.md` |
+| Where does a node of my program run on the engine I use, and why is it not native? | `Kernel::regions` (`docs/design/engines.md` §3.5), or `polydat explain <file> engines` |
 
 `docs/README.md` is the full index.
 

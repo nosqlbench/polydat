@@ -56,6 +56,10 @@ How the parts work and how to use them from a host program.
   version, the porting guide every minor release ships, and the steps
   of a release, including raising the internal dependency requirements so a host's
   lockfile picks up every crate the release publishes.
+- [Porting to 0.14.0](guides/porting_to_0_14_0.md): every change a host
+  sees from 0.13 to 0.14.0: `Kernel::regions`, a kernel's description
+  of how its own engine placed the program, and `polydat explain …
+  engines` narrating the engine that ran.
 - [Porting to 0.13.0](guides/porting_to_0_13_0.md): every change a host
   sees from 0.12 to 0.13.0: in a comprehension, a `{name}` placeholder
   that is a whole source, list element or predicate operand reads its

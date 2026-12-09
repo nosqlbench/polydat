@@ -243,8 +243,14 @@ it, and each piece is then planned as a cone of its own, subject to the input
 bound (§2.2), the mode's minimum size, and the code generation fallback
 (§2.1). For example, in `a := hash(x)`, `c := add(a, 1)`,
 `s := default_or(c, 9)`, `b := hash(c + s)`, the path from `c` through
-`default_or`, which has no native form, re-enters the group at the addition,
-so `a` and `c` form one cone and the addition and `b` form another.
+`default_or` re-enters the group at the addition, so `a` and `c` form one cone
+and the addition and `b` form another. `default_or` is in neither: it handles
+a `None` input itself, and one of its inputs is the constant `9`, which is
+evaluated once and is in no cone, so a `None` could reach it across a cone's
+boundary (§3.3). The native engine places the same program differently: its
+segment holds the constant's consumers with `default_or`, so every input of
+`default_or` is inside the segment and it joins. `Kernel::regions` reports
+either placement (§3.5).
 
 An extracted cone is replaced by a synthetic fusion node whose `eval` invokes
 the compiled native segment. Unsupported nodes, boundary types, lifecycle
@@ -535,8 +541,28 @@ The `Kernel` trait has the same meaning on all four engines:
 - `cursor_schemas` reports every cursor with the partitions and extent the
   compiler resolved, including an extent computed from constants.
 - `plan` reports what the engine decided for the program, as an
-  `EnginePlan` of native segments, closure steps, and interpreted nodes, so
-  a node's placement can be observed rather than inferred.
+  `EnginePlan`: how many native segments, closure steps, and interpreted
+  nodes it runs.
+- `regions` reports where each node is, as an `EngineRegions`, so a node's
+  placement is observed on the engine that runs it and not inferred from
+  another engine's program. It lists every execution region in the order
+  the engine runs them, each with its kind (a native segment, a closure
+  step, an interpreted node) and the nodes in it; for a node outside a
+  native segment, why (`NotNative`); and, by name, the region that produces
+  each output. A node is named by the function it calls and by the names
+  the program gave its outputs, and the nodes the compiler adds (a constant,
+  an input's port, a type adapter) are listed with the rest. The counts by
+  kind are `plan`'s. The interpreter's regions are its program's nodes, a
+  cone being a native segment of the nodes it fused; the closures engine's
+  are one closure step per node; the native engine's are its segments and
+  closure steps; pure native code is one segment. The reasons are each
+  engine's own: the interpreter leaves out a node that is evaluated once,
+  is not pure, has no native form or a port a boundary cannot carry,
+  handles `None` itself where one could reach it, or would be a segment
+  alone; the native engine runs as a closure a node with no native form,
+  one that handles `None` itself where one could reach it, and one that
+  reads an extern with no value. `polydat explain … engines` prints the
+  run engine's regions, and the interpreter's beside them for comparison.
 - The compile event log is the same on all four engines: assembly events,
   tile events, `ConstantFolded` for every folded node, `ExternWithoutDefault`
   for every extern without a default, and the assertion counts strict mode

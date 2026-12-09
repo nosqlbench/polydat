@@ -398,6 +398,27 @@ impl HybridCore {
     }
 }
 
+/// The region description of a kernel whose steps are `groups`, in step
+/// order, over the nodes `attribution` names, with `not_native` saying
+/// per node why it runs as a closure.
+fn described(
+    attribution: &crate::compile::Attribution,
+    groups: &[(crate::RegionKind, Vec<usize>)],
+    not_native: &[Option<crate::NotNative>],
+) -> crate::EngineRegions {
+    let nodes: Vec<(String, Vec<String>)> = attribution
+        .sites
+        .iter()
+        .map(|site| (site.name.clone(), site.outputs.clone()))
+        .collect();
+    let outputs = attribution
+        .sites
+        .iter()
+        .enumerate()
+        .flat_map(|(node, site)| site.outputs.iter().map(move |name| (name.clone(), node)));
+    crate::EngineRegions::assemble(&nodes, groups, not_native, outputs)
+}
+
 /// Everything the evaluation loops once did, kept for the raw kernel's
 /// `eval`, which evaluates every step in a new round.
 #[inline]
@@ -800,7 +821,7 @@ pub(crate) fn build_hybrid(
     output_map: HashMap<String, usize>,
     ref_slots: Vec<bool>,
     input_types: &[crate::ast::PortType],
-    externs: crate::compile::externs::Externs,
+    mut externs: crate::compile::externs::Externs,
     constant: Vec<bool>,
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
@@ -867,8 +888,12 @@ pub(crate) fn build_hybrid(
     // planner makes the same exclusion for the same reason.
     let mut classifications = classifications;
     let mut eligible = vec![false; nodes.len()];
+    // Why each node that runs as a closure does
+    // ([`Kernel::regions`](crate::Kernel::regions)).
+    let mut not_native: Vec<Option<crate::NotNative>> = vec![None; nodes.len()];
     for (node_idx, node) in nodes.iter().enumerate() {
         if matches!(classifications[node_idx].0, JitOp::Fallback) {
+            not_native[node_idx] = Some(crate::NotNative::NoNativeForm);
             continue;
         }
         if !crate::compile::none_rule_admits(
@@ -877,6 +902,7 @@ pub(crate) fn build_hybrid(
             &eligible,
         ) {
             classifications[node_idx].0 = JitOp::Fallback;
+            not_native[node_idx] = Some(crate::NotNative::ConsumesNone);
             continue;
         }
         eligible[node_idx] = true;
@@ -894,6 +920,9 @@ pub(crate) fn build_hybrid(
                 WireSource::NodeOutput(j, _) => tainted[*j],
             });
             if tainted[node_idx] {
+                if !matches!(classifications[node_idx].0, JitOp::Fallback) {
+                    not_native[node_idx] = Some(crate::NotNative::ReadsUnsetExtern);
+                }
                 classifications[node_idx].0 = JitOp::Fallback;
             }
         }
@@ -975,8 +1004,18 @@ pub(crate) fn build_hybrid(
         &rank,
         &|c| c & 1 == 1,
     );
+    // The regions, in step order.
+    let mut groups: Vec<(crate::RegionKind, Vec<usize>)> = Vec::new();
     for members in plan.units {
         let i = members[0];
+        groups.push((
+            if matches!(classifications[i].0, JitOp::Fallback) {
+                crate::RegionKind::ClosureStep
+            } else {
+                crate::RegionKind::NativeSegment
+            },
+            members.clone(),
+        ));
         if matches!(classifications[i].0, JitOp::Fallback) {
             // This node needs a closure — scalar u64 op preferred,
             // slot op for slice-bearing nodes (type_system_alignment.md
@@ -1049,6 +1088,7 @@ pub(crate) fn build_hybrid(
             });
         }
     }
+    externs.set_regions(described(&attribution, &groups, &not_native));
     // Every segment is a function of one module, so the code of a
     // kernel whose pulls run many segments lies together rather than a
     // module, and its pages, apart per segment.
@@ -1145,7 +1185,7 @@ pub(crate) fn build_hybrid(
     output_map: HashMap<String, usize>,
     ref_slots: Vec<bool>,
     input_types: &[crate::ast::PortType],
-    externs: crate::compile::externs::Externs,
+    mut externs: crate::compile::externs::Externs,
     constant: Vec<bool>,
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
@@ -1187,6 +1227,14 @@ pub(crate) fn build_hybrid(
         steps.push(HybridStep::Closure(step));
     }
     let node_step: Vec<usize> = (0..nodes.len()).collect();
+    // Without native code every node is a closure step.
+    externs.set_regions(described(
+        &attribution,
+        &(0..nodes.len())
+            .map(|node| (crate::RegionKind::ClosureStep, vec![node]))
+            .collect::<Vec<_>>(),
+        &vec![Some(crate::NotNative::EngineBuildsNoNativeCode); nodes.len()],
+    ));
 
     let output_types = output_types_of(nodes, port_offsets, input_starts, input_types, &output_map);
     build_pushpull_from_steps(

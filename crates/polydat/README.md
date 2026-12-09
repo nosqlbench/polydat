@@ -41,7 +41,7 @@ inside this crate's package, under `docs/`.
 
 ```toml
 [dependencies]
-polydat = "0.13"
+polydat = "0.14"
 ```
 
 Compile a graph from source and pull named results:
@@ -109,7 +109,7 @@ binary:
 
 ```toml
 [dependencies]
-polydat = { version = "0.13", default-features = false }
+polydat = { version = "0.14", default-features = false }
 ```
 
 ## Why one subsystem

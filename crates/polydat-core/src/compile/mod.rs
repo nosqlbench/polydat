@@ -604,6 +604,9 @@ macro_rules! impl_kernel_trait {
             fn plan(&self) -> crate::EnginePlan {
                 self.core.plan()
             }
+            fn regions(&self) -> crate::EngineRegions {
+                self.core.externs.regions()
+            }
             fn input_index(&self, name: &str) -> Option<usize> {
                 self.core
                     .externs

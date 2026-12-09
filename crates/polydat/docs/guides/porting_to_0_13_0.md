@@ -10,7 +10,7 @@ tags: [release, host]
 
 This guide covers porting a host from polydat 0.12 to 0.13.0. It lists
 every change a host sees between 0.12.0 and 0.13.0, and the
-corrections 0.13.1 and 0.13.2 make. The changes in 0.12.0 are in
+correction 0.13.1 makes. The changes in 0.12.0 are in
 [Porting to 0.12.0](porting_to_0_12_0.md).
 
 The release makes one thing true that a host builds on:
@@ -48,7 +48,8 @@ read as source, so a value could change type or be read as syntax.
 | `pre_evaluate_clause` reads a whole-source placeholder by the same rule, from the probes, the parent kernel and the workload params in that order | a host that infers an element's type at synthesis from it: the type now matches what the run time binds | nothing |
 | Under 0.13.0 only, `pre_evaluate_clause` reads a bracketed list as text, so it infers another type than the traversal binds for a list element that is a whole placeholder (`[{load_timeout_1m}]` infers the number 0.03 where the traversal binds the string `30m`), and takes a bare element for its own name (`[count]` infers the string `count`). 0.13.1 corrects this: it reads each element as the traversal does, a bare name (§3.1.4) and a whole placeholder (§3.1.5) as the value they refer to, whole. The bare-name case predates 0.13.0 | a host that declares an element's slot from the inferred type, for a clause whose source is a bracketed list with such an element: under 0.13.0 the write at run time is refused with a type mismatch | update to 0.13.1 |
 
-0.13.2 makes one more correction, outside comprehensions. A native
+One more correction, outside comprehensions, is in 0.14.0
+([Porting to 0.14.0](porting_to_0_14_0.md)). Through 0.13.1 a native
 cone numbered its output ports in an order that differed from one
 compile to the next, so `PolydatProgram::resolve_output` gave the same
 output of the same cone a different port in each compile, as

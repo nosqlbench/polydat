@@ -55,6 +55,8 @@ mod end_to_end;
 mod engine_ladder_equivalence;
 #[path = "engine_parity.rs"]
 mod engine_parity;
+#[path = "engine_regions.rs"]
+mod engine_regions;
 #[path = "entry_points.rs"]
 mod entry_points;
 #[path = "equivalence_corners.rs"]

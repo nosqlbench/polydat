@@ -230,6 +230,9 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn plan(&self) -> crate::EnginePlan {
         self.program().engine_plan()
     }
+    fn regions(&self) -> crate::EngineRegions {
+        self.program().engine_regions()
+    }
     fn traverse(&mut self, index: usize) -> Result<crate::kernel::TraversalStream, String> {
         PolydatKernel::traverse(self, index)
     }

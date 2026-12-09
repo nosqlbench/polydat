@@ -264,3 +264,96 @@ fn stats_and_timing_name_the_run_engine() {
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert!(report["stats"]["run_engine"].is_string(), "{report}");
 }
+
+/// `explain … engines` describes the engine a run drives: its own
+/// regions, in its own terms, and the region that produces each
+/// output. The interpreter's placement follows as a named comparison
+/// when the run engine is another, and is absent when it is the
+/// interpreter.
+#[test]
+fn explain_engines_describes_the_run_engine() {
+    let path = write_temp(
+        "regions",
+        "input x: u64\na := hash(x)\nc := add(a, 1)\ns := default_or(c, 9)\nb := hash(c + s)\n",
+    );
+    let explain = |engine: &str| {
+        let (ok, stdout, stderr) = run_binary(&[
+            "explain",
+            path.to_str().unwrap(),
+            "--engine",
+            engine,
+            "engines",
+        ]);
+        assert!(ok, "{engine}: {stderr}");
+        stdout
+    };
+    // The lines of the run engine's own listing: from the line that
+    // names it to the line that starts the outputs.
+    let own = |stdout: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .skip_while(|l| !l.starts_with("A run drives"))
+            .skip(1)
+            .take_while(|l| l.starts_with("  ["))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let closures = explain("closures");
+    assert!(
+        closures.contains("A run drives the closures (") && closures.contains("7 closure step(s)"),
+        "{closures}"
+    );
+    let regions = own(&closures);
+    assert_eq!(regions.len(), 7, "{closures}");
+    for line in &regions {
+        assert!(
+            line.contains("closure step") && line.contains("the engine builds no native code"),
+            "{line}"
+        );
+    }
+    assert!(
+        regions.iter().any(|l| l.contains("s = default_or")),
+        "{closures}"
+    );
+    assert!(
+        closures.contains("For comparison, the interpreter"),
+        "{closures}"
+    );
+    // Each output is given the region of the run engine.
+    let outputs: Vec<&str> = closures
+        .lines()
+        .skip_while(|l| !l.starts_with("The region that produces each output"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  ") && !l.starts_with("  ["))
+        .collect();
+    assert_eq!(outputs.len(), 6, "{closures}");
+    assert!(
+        outputs.iter().all(|l| l.ends_with("closure step")),
+        "{closures}"
+    );
+
+    let interpreter = explain("interpreter");
+    assert!(
+        interpreter.contains("A run drives the interpreter"),
+        "{interpreter}"
+    );
+    assert!(!interpreter.contains("For comparison"), "{interpreter}");
+    let regions = own(&interpreter);
+    // The kind is the column after the region's index.
+    let kind = |line: &str| {
+        line.split_once("] ")
+            .map_or("", |(_, rest)| rest)
+            .to_string()
+    };
+    assert!(!regions.is_empty(), "{interpreter}");
+    for line in &regions {
+        let kind = kind(line);
+        if kind.starts_with("interpreted node") {
+            // Every node outside a native segment says why.
+            assert!(line.trim_end().ends_with(')'), "{line}");
+        } else {
+            assert!(kind.starts_with("native segment"), "{line}");
+        }
+    }
+}

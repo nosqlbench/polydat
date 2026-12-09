@@ -626,6 +626,14 @@ impl PolydatKernel {
             .set_cone_mode(mode);
     }
 
+    /// Record why the cone extractor left each node out of a native
+    /// cone, before the program is shared.
+    pub(crate) fn set_not_native(&mut self, not_native: Vec<Option<crate::NotNative>>) {
+        Arc::get_mut(&mut self.program)
+            .expect("set_not_native must be called before program is shared")
+            .set_not_native(not_native);
+    }
+
     /// Attach the parsed AST as live program metadata. Called by
     /// every DSL compile entry point immediately after the
     /// assembler produces the kernel, while the program Arc is

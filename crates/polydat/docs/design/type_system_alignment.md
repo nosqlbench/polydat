@@ -234,7 +234,9 @@ An engine's execution decisions are reported, not inferred: on all
 four engines `Kernel::plan` returns an `EnginePlan` stating how many
 runs of nodes run as native segments (on the interpreter, its native
 cones), how many nodes run their closure, and how many the
-interpreter dispatches itself.
+interpreter dispatches itself, and `Kernel::regions` returns an
+`EngineRegions` naming the nodes in each of those regions and, for a
+node outside native code, the reason ([Engines](engines.md) §3.5).
 
 No compiler may coerce a value merely to make a higher engine
 tier available. Engine selection follows the typed graph; it

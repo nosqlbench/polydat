@@ -410,8 +410,18 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     /// What this kernel's engine decided for the program: how much of
     /// it runs as native segments, as closure steps, and on the
-    /// interpreter. The one planning detail a kernel exposes.
+    /// interpreter. [`Self::regions`] says which node is where.
     fn plan(&self) -> crate::EnginePlan;
+
+    /// How this kernel's engine placed the program: every execution
+    /// region with its kind and the nodes in it, why each node outside
+    /// a native segment is outside one, and the region that produces a
+    /// named output ([`EngineRegions`](crate::EngineRegions)). It
+    /// describes the engine this kernel runs, so a slow output can be
+    /// traced to the region that produces it here, without reading
+    /// another engine's program. Its counts by kind are
+    /// [`Self::plan`]'s.
+    fn regions(&self) -> crate::EngineRegions;
 
     /// The value of a named input as the kernel holds it now, an extern
     /// or a coordinate; `None` for a name that is not an input.

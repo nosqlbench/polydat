@@ -824,6 +824,19 @@ for engine in [
 let p3 = compile_polydat_kernel(src)?;
 println!("Engine::default() is {}", p3.engine());
 println!("P3 plan: {}", p3.plan());
+let regions = p3.regions();
+let (index, region) = regions.region_of_output("j").expect("an output");
+let node = region
+    .nodes
+    .iter()
+    .find(|node| node.names.iter().any(|name| name == "j"))
+    .expect("the node named j");
+println!(
+    "`{node}` runs in region {index} of {}, a {} of {} nodes",
+    regions.regions.len(),
+    region.kind,
+    region.nodes.len()
+);
 let mut p1 = compile_polydat_with(src, Engine::Interpreter(JitMode::Auto))?;
 for cycle in [0u64, 1] {
     p1.set_inputs(&[cycle]);
@@ -840,6 +853,7 @@ for cycle in [0u64, 1] {
 ```text
 Engine::default() is native (Pull)
 P3 plan: 2 native segment(s)
+`j = tile_render` runs in region 1 of 2, a native segment of 14 nodes
 cycle 0: j={"h": 16294208416658607535, "name": "user-16294208416658607535", "tag": "job-7535", "cell": "L4:10:13"}
   closures (Pull) agrees: true
   native (Pull) agrees: true
@@ -860,10 +874,13 @@ calls the kit where it would otherwise emit an instruction, with the
 extension value passed between two of them as a reference pair.
 
 `plan()` returns a short description of how the kernel runs the
-program, such as the number of native segments; it is the only
-planning detail a kernel exposes, and all four engines provide it, so a
-host can see whether a program is mostly native before deciding whether
-that matters. An engine that cannot run a program at all returns an
+program, the number of native segments, closure steps and interpreted
+nodes, so a host can see whether a program is mostly native before
+deciding whether that matters. `regions()` says which node is where: it
+lists the engine's regions with the nodes in each, the reason a node is
+outside native code, and the region that produces a named output, which
+is how the example finds where `j` runs (§13). All four engines provide
+both. An engine that cannot run a program at all returns an
 error that names the engine and the port; for example, either compiled
 engine refuses an extern of a 128-bit integer or register word type. A
 `shared` binding runs on all four engines with the interpreter's cell:
@@ -1011,6 +1028,15 @@ it; a host gets the same events through the log parameter of
 fills the same log while building the interpreter's program. That
 program's metadata (node count, node names, determinism) covers what a
 host usually needs to know at run time.
+
+What the log does not say is where each node runs, because that is the
+engine's decision and differs from one engine to the next. A kernel
+answers it for its own engine: `kernel.regions()` lists every execution
+region in run order, with its kind, the nodes in it by function and by
+the names the program gave them, why a node is outside native code, and,
+through `region_of_output(name)`, the region that produces an output
+([Engines](../design/engines.md) §3.5). To find why an output is slow on
+the engine a run uses, ask that kernel, not the interpreter's program.
 
 ```rust
 let mut log = CompileEventLog::new();

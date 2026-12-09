@@ -243,9 +243,9 @@ impl std::fmt::Display for Engine {
 }
 
 /// What a kernel's engine decided for its program: how much of it runs
-/// as native segments, as closure steps, and on the interpreter. The one
-/// planning detail a kernel exposes, on every engine
-/// ([`Kernel::plan`](crate::Kernel::plan)).
+/// as native segments, as closure steps, and on the interpreter, on
+/// every engine ([`Kernel::plan`](crate::Kernel::plan)). These are the
+/// counts of [`EngineRegions`], which says which node is where.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnginePlan {
     /// Runs of nodes compiled to one native function each; on the
@@ -275,6 +275,240 @@ impl std::fmt::Display for EnginePlan {
             write!(f, "nothing")
         } else {
             write!(f, "{}", parts.join(", "))
+        }
+    }
+}
+
+/// How a kernel's engine placed its program: every execution region,
+/// the nodes in each, and why a node is not in native code
+/// ([`Kernel::regions`](crate::Kernel::regions), engines.md §3.5).
+///
+/// The regions are in the order the engine runs them, and every node of
+/// the program the engine built is in exactly one. The counts by kind
+/// are [`Kernel::plan`](crate::Kernel::plan)'s.
+///
+/// The nodes are the program's as the engine received it, so they
+/// include the ones the compiler adds, which have no name of their own:
+/// a constant (`const_u64`), an input's port (`__port_x`), a type
+/// adapter. A node is identified by the function it calls and by the
+/// names the program gave its outputs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineRegions {
+    /// The regions, in the order the engine runs them.
+    pub regions: Vec<Region>,
+    /// The region that produces each named output, by index into
+    /// [`regions`](Self::regions).
+    outputs: std::collections::HashMap<String, usize>,
+}
+
+impl EngineRegions {
+    pub(crate) fn new(
+        regions: Vec<Region>,
+        outputs: std::collections::HashMap<String, usize>,
+    ) -> Self {
+        Self { regions, outputs }
+    }
+
+    /// The description of a program whose node `i` is `nodes[i]`, a
+    /// function and the sorted names of its outputs: `groups` are the
+    /// regions in run order, each a kind and the nodes in it, `reasons`
+    /// says per node why it is not native, and `outputs` names the node
+    /// that produces each named output.
+    pub(crate) fn assemble(
+        nodes: &[(String, Vec<String>)],
+        groups: &[(RegionKind, Vec<usize>)],
+        reasons: &[Option<NotNative>],
+        outputs: impl IntoIterator<Item = (String, usize)>,
+    ) -> Self {
+        let mut region_of = vec![usize::MAX; nodes.len()];
+        let regions = groups
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, members))| {
+                let members = members
+                    .iter()
+                    .map(|&node| {
+                        region_of[node] = index;
+                        let (function, names) = nodes[node].clone();
+                        let not_native = match kind {
+                            RegionKind::NativeSegment => None,
+                            _ => reasons.get(node).cloned().flatten(),
+                        };
+                        RegionNode::new(function, names, not_native)
+                    })
+                    .collect();
+                Region::new(*kind, members)
+            })
+            .collect();
+        let outputs = outputs
+            .into_iter()
+            .filter_map(|(name, node)| {
+                let region = *region_of.get(node)?;
+                (region != usize::MAX).then_some((name, region))
+            })
+            .collect();
+        Self::new(regions, outputs)
+    }
+
+    /// The index of the region that produces the output `name`, and the
+    /// region; `None` when the program has no such output.
+    pub fn region_of_output(&self, name: &str) -> Option<(usize, &Region)> {
+        let index = *self.outputs.get(name)?;
+        Some((index, self.regions.get(index)?))
+    }
+
+    /// The counts of the regions by kind, which is what
+    /// [`Kernel::plan`](crate::Kernel::plan) reports.
+    pub fn plan(&self) -> EnginePlan {
+        let mut plan = EnginePlan::default();
+        for region in &self.regions {
+            match region.kind {
+                RegionKind::NativeSegment => plan.native_segments += 1,
+                RegionKind::ClosureStep => plan.closure_steps += 1,
+                RegionKind::InterpretedNode => plan.interpreted_nodes += 1,
+            }
+        }
+        plan
+    }
+}
+
+/// One execution region of a kernel: what the engine runs as a unit.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Region {
+    /// What runs the region.
+    pub kind: RegionKind,
+    /// The nodes in it, in the order they run: one for a closure step
+    /// and an interpreted node, the members for a native segment.
+    pub nodes: Vec<RegionNode>,
+}
+
+impl Region {
+    pub(crate) fn new(kind: RegionKind, nodes: Vec<RegionNode>) -> Self {
+        Self { kind, nodes }
+    }
+}
+
+/// What runs a [`Region`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionKind {
+    /// One native function holding a run of nodes; on the interpreter,
+    /// a native cone.
+    NativeSegment,
+    /// One node running its generated closure.
+    ClosureStep,
+    /// One node the interpreter dispatches itself.
+    InterpretedNode,
+}
+
+impl std::fmt::Display for RegionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RegionKind::NativeSegment => "native segment",
+            RegionKind::ClosureStep => "closure step",
+            RegionKind::InterpretedNode => "interpreted node",
+        })
+    }
+}
+
+/// One node of a [`Region`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionNode {
+    /// The function the node calls, as programs call it: `hash`,
+    /// `default_or`, and for a node the compiler adds, its own name
+    /// (`const_u64`, `__port_x`).
+    pub function: String,
+    /// The names the program gave the node's outputs, sorted; empty for
+    /// a node none of whose outputs is named.
+    pub names: Vec<String>,
+    /// Why the node is not in a native segment; `None` for a node that
+    /// is in one.
+    pub not_native: Option<NotNative>,
+}
+
+impl RegionNode {
+    pub(crate) fn new(function: String, names: Vec<String>, not_native: Option<NotNative>) -> Self {
+        Self {
+            function,
+            names,
+            not_native,
+        }
+    }
+}
+
+impl std::fmt::Display for RegionNode {
+    /// The names and the function: `a, b = hash`, or the function alone
+    /// for a node with no named output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.names.is_empty() {
+            write!(f, "{}", self.function)
+        } else {
+            write!(f, "{} = {}", self.names.join(", "), self.function)
+        }
+    }
+}
+
+/// Why a node is not in a native segment.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotNative {
+    /// The engine builds no native code: the closures engine, an
+    /// interpreter with cones off, or a build without the `jit` feature.
+    EngineBuildsNoNativeCode,
+    /// The node has no native form for the types of its wires.
+    NoNativeForm,
+    /// The node is not pure: it is nondeterministic or a side channel,
+    /// and a native segment runs whole.
+    NotPure,
+    /// A port of the node has a type a native boundary cannot carry.
+    BoundaryType(crate::ast::PortType),
+    /// The node is evaluated once, when the program is built or its
+    /// scope is initialized, and not per cycle, so the constant fold
+    /// owns it.
+    EvaluatedOnce,
+    /// The node handles a `None` input itself, and one could reach it
+    /// here; native code can only propagate `None`.
+    ConsumesNone,
+    /// The node is the port of an extern that has no value, or
+    /// downstream of one: its `None` must stay out of native code.
+    ReadsUnsetExtern,
+    /// The node would be a native segment alone, which costs more to
+    /// enter than it saves.
+    TooSmall,
+    /// The node alone reads more boundary inputs than a segment takes.
+    TooManyInputs {
+        /// The boundary inputs the node reads.
+        inputs: usize,
+        /// The most a segment takes.
+        bound: usize,
+    },
+    /// The run of nodes it would have joined was not built, for the
+    /// reason given: a boundary it cannot have, or a failed native
+    /// build.
+    SegmentNotBuilt(String),
+}
+
+impl std::fmt::Display for NotNative {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotNative::EngineBuildsNoNativeCode => f.write_str("the engine builds no native code"),
+            NotNative::NoNativeForm => f.write_str("no native form for its wire types"),
+            NotNative::NotPure => f.write_str("not pure"),
+            NotNative::BoundaryType(ty) => {
+                write!(f, "a {ty} port, which a native boundary cannot carry")
+            }
+            NotNative::EvaluatedOnce => f.write_str("evaluated once, not per cycle"),
+            NotNative::ConsumesNone => f.write_str("handles a None input itself"),
+            NotNative::ReadsUnsetExtern => f.write_str("reads an extern that has no value"),
+            NotNative::TooSmall => f.write_str("would be a native segment alone"),
+            NotNative::TooManyInputs { inputs, bound } => write!(
+                f,
+                "reads {inputs} boundary inputs, more than the {bound} a segment takes"
+            ),
+            NotNative::SegmentNotBuilt(reason) => write!(f, "its segment was not built: {reason}"),
         }
     }
 }

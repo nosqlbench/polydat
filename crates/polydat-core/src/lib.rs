@@ -261,7 +261,10 @@ pub use compile::SlotKernel;
 pub use compile::cone::JitMode;
 /// The engine a host chooses and the one error of every constructor
 /// that takes it (docs/design/engines.md §3.5).
-pub use compile::select::{Engine, EnginePlan, KernelError, Provenance};
+pub use compile::select::{
+    Engine, EnginePlan, EngineRegions, KernelError, NotNative, Provenance, Region, RegionKind,
+    RegionNode,
+};
 /// One kernel API for every engine, and the one error a write to a
 /// declared slot can fail with. `WriteError` sits beside `KernelError`
 /// at the root because they are the pair a host handles: one for

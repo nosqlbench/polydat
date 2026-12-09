@@ -399,6 +399,9 @@ struct Compiled {
     /// What that engine decided for the root: its native segments,
     /// closure steps, and interpreted nodes.
     run_plan: EnginePlan,
+    /// How that engine placed the root: its regions, the nodes in each,
+    /// and why a node is outside native code.
+    run_regions: polydat::EngineRegions,
     events: CompileEventLog,
     audit: Vec<(LogLevel, String)>,
     elapsed: Duration,
@@ -512,6 +515,7 @@ fn compile_ast(ast: &PolydatFile, source: &str, args: &CompileArgs) -> Result<Co
         .map_err(|e| e.to_string())?;
     let elapsed = start.elapsed();
     let run_plan = root.plan();
+    let run_regions = root.regions();
     let root = root.into_program();
     let program = root.clone().as_interpreter();
     Ok(Compiled {
@@ -519,6 +523,7 @@ fn compile_ast(ast: &PolydatFile, source: &str, args: &CompileArgs) -> Result<Co
         root,
         engine,
         run_plan,
+        run_regions,
         events,
         audit: take_audit(),
         elapsed,
@@ -1324,16 +1329,24 @@ fn level_counts(program: &PolydatProgram) -> (usize, usize, usize) {
     c
 }
 
-fn engine_label(program: &PolydatProgram, idx: usize) -> String {
-    let name = &program.node_meta(idx).name;
-    if is_cone(name) {
-        "P3 native cone".to_string()
-    } else {
-        match program.node_compile_level(idx) {
-            polydat::ast::CompileLevel::Phase1 => "P1 interpreter".to_string(),
-            polydat::ast::CompileLevel::Phase2 => "P2 closure".to_string(),
-            polydat::ast::CompileLevel::Phase3 => "P3 native".to_string(),
-        }
+/// Print a kernel's regions, one per line: its index, its kind, and
+/// the nodes in it as `names = function`, each node outside a native
+/// segment with the reason it is.
+fn print_regions(regions: &polydat::EngineRegions) {
+    for (index, region) in regions.regions.iter().enumerate() {
+        let nodes: Vec<String> = region
+            .nodes
+            .iter()
+            .map(|node| match &node.not_native {
+                Some(why) => format!("{node}  ({why})"),
+                None => node.to_string(),
+            })
+            .collect();
+        println!(
+            "  [{index:>3}] {:<17} {}",
+            region.kind.to_string(),
+            nodes.join("; ")
+        );
     }
 }
 
@@ -1715,22 +1728,31 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                 }
             }
             Phase::Engines => {
-                let (p1, p2, p3) = level_counts(program);
                 println!(
-                    "Each node runs on one engine. P1 is the typed interpreter, P2 a compiled closure, P3 native code through Cranelift. A cone is a region of eligible nodes fused into one native function; the interpreter dispatches it as a single node."
+                    "A kernel runs the program as regions. A native segment is a run of nodes compiled to one native function; on the interpreter it is a cone, dispatched as a single node. A closure step is one node running its generated closure. An interpreted node is one the interpreter dispatches itself."
                 );
                 println!(
-                    "A run drives the {} engine: {}. The interpreter's program below is what this command and --stats describe.",
+                    "A run drives the {} engine: {}. Its regions, in the order it runs them:",
                     compiled.root.engine(),
                     compiled.run_plan
                 );
-                println!("  P1 nodes {p1}   P2 nodes {p2}   P3 cones {p3}");
-                for i in 0..program.node_count() {
+                print_regions(&compiled.run_regions);
+                println!("The region that produces each output:");
+                for name in program.output_names() {
+                    if let Some((index, region)) = compiled.run_regions.region_of_output(name) {
+                        println!("  {name:<24} [{index:>3}] {}", region.kind);
+                    }
+                }
+                let runs_the_interpreter =
+                    matches!(compiled.root.engine(), KernelEngine::Interpreter(_));
+                if !runs_the_interpreter {
+                    let interpreter = program.engine_regions();
                     println!(
-                        "  [{i:>3}] {:<28} {}",
-                        program.node_meta(i).name,
-                        engine_label(program, i)
+                        "For comparison, the {} engine places the same program as {}. That program is what the other phases and --stats describe; a run does not use it.",
+                        KernelEngine::Interpreter(program.cone_mode()),
+                        interpreter.plan()
                     );
+                    print_regions(&interpreter);
                 }
                 let cone_lines: Vec<&String> = compiled
                     .audit
@@ -1740,14 +1762,17 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                     .collect();
                 if cone_lines.is_empty() {
                     println!(
-                        "The cone extractor reported nothing; either the engine is off or no region qualified."
+                        "The interpreter's cone extractor reported nothing; either cones are off or no run of nodes qualified."
                     );
                 } else {
-                    println!("Cone extraction:");
+                    println!("The interpreter's cone extraction:");
                     for m in cone_lines {
                         println!("  {m}");
                     }
                 }
+                println!(
+                    "The most compiled form each node has, whichever engine runs it and wherever that engine places it:"
+                );
                 for e in events {
                     if let CompileEvent::CompileLevelSelected { node, level } = e {
                         println!("  {node} selected {level}");
@@ -1960,7 +1985,7 @@ fn phase_title(p: Phase) -> &'static str {
         Phase::Lifecycle => "lifecycle: const, dynamic, and shared values",
         Phase::Constants => "constants: baked and folded values",
         Phase::Fusion => "fusion: chains collapsed to single nodes",
-        Phase::Engines => "engines: P1, P2, and P3 selection",
+        Phase::Engines => "engines: where each node runs",
         Phase::Provenance => "provenance: which inputs invalidate which outputs",
         Phase::Outputs => "outputs: the manifest",
         Phase::Traversals => "traversals: for bodies compiled once per lexical position",

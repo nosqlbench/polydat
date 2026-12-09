@@ -37,6 +37,13 @@ feature flag.
 Phase 3 is not all-or-nothing: every node that has a native lowering
 runs as native code and every other node runs its Phase 2 closure, over
 the one slot buffer, so Phase 3 accepts every program Phase 2 accepts.
+A node with a lowering still runs its closure where native code could
+not give its answer: one that handles a `None` input itself, where a
+`None` could reach it, and one that reads an extern with no value. Where
+each node of a program runs, and why, is not inferred from these rules:
+`Kernel::regions` reports it for the engine a kernel runs, and
+`polydat explain … engines` prints it ([Engines](../design/engines.md)
+§3.5).
 The pure native form, one function for the whole graph, is the
 reference Phase 3 is differentially tested against and is not offered to hosts; the
 performance guide measures it as a fourth rung to show what native

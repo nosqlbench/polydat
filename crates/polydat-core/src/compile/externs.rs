@@ -202,6 +202,10 @@ pub(crate) struct Externs {
     /// Every named output in declaration order, as the interpreter
     /// program lists them.
     output_names: Vec<String>,
+    /// How the engine placed the program
+    /// ([`Kernel::regions`](crate::Kernel::regions)). Shared: it is the
+    /// same for every kernel of a program.
+    regions: std::sync::Arc<crate::EngineRegions>,
     /// The dataset forms each named output can depend on. Shared: it
     /// is the same for every kernel of a program.
     dataset_sources:
@@ -258,6 +262,7 @@ impl Clone for Externs {
             unset_read: self.unset_read,
             by_index: self.by_index.clone(),
             output_names: self.output_names.clone(),
+            regions: self.regions.clone(),
             dataset_sources: self.dataset_sources.clone(),
             cursors: self.cursors.clone(),
             scope: Box::new(ScopeCells {
@@ -338,6 +343,7 @@ impl Externs {
             unset_read: 0,
             by_index,
             output_names: Vec::new(),
+            regions: Default::default(),
             dataset_sources: Default::default(),
             cursors: cursors.to_vec(),
             intent: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -676,6 +682,16 @@ impl Externs {
     /// Record the named outputs in declaration order.
     pub(crate) fn set_output_names(&mut self, names: &[String]) {
         self.output_names = names.to_vec();
+    }
+
+    /// Record how the engine placed the program.
+    pub(crate) fn set_regions(&mut self, regions: crate::EngineRegions) {
+        self.regions = std::sync::Arc::new(regions);
+    }
+
+    /// How the engine placed the program.
+    pub(crate) fn regions(&self) -> crate::EngineRegions {
+        (*self.regions).clone()
     }
 
     /// Record the dataset forms each named output can depend on, as
