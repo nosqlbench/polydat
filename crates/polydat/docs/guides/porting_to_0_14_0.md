@@ -105,6 +105,12 @@ provide it. `FormatU64::with_radix` now panics on a radix other than 2,
   several of them (`for [ for a in 0.0..1.0 order halton/8, for a in
   2.0..3.0 order halton/8 ]`), and a zip built through the algebra
   takes them as children. 0.13 refused both as continuous.
+- **A `for` over a reference is typed by its wire.** `for s in {n}` and
+  `for s in n`, over a `u64`, `i64`, `f64` or `bool` wire or a numeric
+  vector, type the element from the wire. Under 0.13 a placeholder
+  typed it `str` and a bare name `u64`, whatever the wire, so
+  `for s in {n}` over an integer and `for x in f` over a float failed
+  when the traversal opened.
 - **`check_dispensable(&comprehension)`**, the V8 check a consumer makes
   before it dispenses, for a host that evaluates comprehensions itself.
 - **`PolydatProgram::engine_regions()`**, the same description for the
@@ -112,6 +118,16 @@ provide it. `FormatU64::with_radix` now panics on a radix other than 2,
   kernel.
 
 ## Part 4: known issues
+
+- **A `for` over a string wire has one element type and tokens of
+  several.** A string source's tokens are typed as they are read, a
+  number as a number, while the element's type is fixed when the
+  program is built: `str` under a placeholder (`{v}`) and `u64` under a
+  bare name (`v`). So `for s in {v}` works for a string of words and
+  fails for a string of numbers, and `for s in v` the reverse, each
+  with a type mismatch when the traversal opens. Evaluating the
+  comprehension as a host does (`evaluate_for_iteration`) is
+  unaffected.
 
 - **A region is not timed.** The description says where a node runs and
   why, not what the region costs. A host that measures an output's cost

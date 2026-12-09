@@ -2042,7 +2042,9 @@ impl Compiler {
                 )
             })?;
             let mut probe = |expr: &str| self.probe_element_type(expr);
-            let elements = element_types(&comprehension, &mut probe).map_err(|e| {
+            let reference =
+                |name: &str| type_of(name).and_then(super::traversal::reference_element);
+            let elements = element_types(&comprehension, &mut probe, &reference).map_err(|e| {
                 format!(
                     "`for {}` at line {}, col {}: {e}",
                     f.source.to_text(),

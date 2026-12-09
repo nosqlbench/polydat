@@ -425,3 +425,32 @@ fn a_for_over_an_integer_among_floats_activates_for_each() {
     assert!(!all.contains("type mismatch"), "{all}");
     assert!(all.contains("z=1.0") && all.contains("z=2.5"), "{all}");
 }
+
+/// A `for` over one name of the enclosing scope, written bare or as a
+/// placeholder, types its element from that name's wire: both forms
+/// activate with the value, for an integer, a float and a boolean, and
+/// a string of words stays text under a placeholder.
+#[test]
+fn a_for_over_a_reference_types_its_element_from_the_wire() {
+    for (declaration, source, expected) in [
+        ("extern n: u64 = 7", "{n}", "z=7"),
+        ("extern n: u64 = 7", "n", "z=7"),
+        ("extern f: f64 = 2.5", "{f}", "z=2.5"),
+        ("extern f: f64 = 2.5", "f", "z=2.5"),
+        ("extern b: bool = true", "{b}", "z=true"),
+        ("extern b: bool = true", "b", "z=true"),
+        ("extern v: str = \"abc\"", "{v}", "z=abc"),
+    ] {
+        let path = write_temp(
+            "reference",
+            &format!("input cycle: u64\n{declaration}\nfor s in {source} {{\n  z := s\n}}\n"),
+        );
+        let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+        let all = format!("{stdout}{stderr}");
+        assert!(ok, "{declaration}; for s in {source}: {all}");
+        assert!(
+            all.contains(expected) && !all.contains("type mismatch"),
+            "{declaration}; for s in {source}: {all}"
+        );
+    }
+}

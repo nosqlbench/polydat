@@ -427,19 +427,50 @@ fn parse_order(
 
 /// Type each element name of a comprehension from its source, per
 /// for_traversal.md §3.3. `probe` types a generator call expression the way the
-/// enclosing compiler would.
+/// enclosing compiler would. `reference` gives the element type of a
+/// source that is one name of the enclosing scope, written bare or as
+/// a whole placeholder ([`reference_element`]), and `None` for a name
+/// the scope does not have or whose values are typed at run time.
 pub fn element_types(
     comprehension: &Comprehension,
     probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
+    reference: &dyn Fn(&str) -> Option<PortType>,
 ) -> Result<Vec<(String, PortType)>, String> {
     let mut out = Vec::new();
-    collect_element_types(comprehension, probe, &mut out)?;
+    collect_element_types(comprehension, probe, reference, &mut out)?;
     Ok(out)
+}
+
+/// The type of each value a source yields when the source is a
+/// reference to a wire of type `ty` (comprehension_forms.md §3.1.2): a
+/// scalar is itself, a float vector's lanes are `f64`, and an integer
+/// vector's are `i64`. `None` for a type whose values are not typed by
+/// the wire: a string yields tokens typed as they are read, and the
+/// other types keep the probe's answer.
+pub fn reference_element(ty: PortType) -> Option<PortType> {
+    match ty {
+        PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool => Some(ty),
+        PortType::VecF32 | PortType::VecF64 | PortType::VecF16 => Some(PortType::F64),
+        PortType::VecI8 | PortType::VecI16 | PortType::VecI32 | PortType::VecI64 => {
+            Some(PortType::I64)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text` is one identifier.
+fn is_plain_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn collect_element_types(
     c: &Comprehension,
     probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
+    reference: &dyn Fn(&str) -> Option<PortType>,
     out: &mut Vec<(String, PortType)>,
 ) -> Result<(), String> {
     match c {
@@ -447,13 +478,13 @@ fn collect_element_types(
             if out.iter().any(|(n, _)| n == name) {
                 return Ok(());
             }
-            let ty = source_type(name, source, probe)?;
+            let ty = source_type(name, source, probe, reference)?;
             out.push((name.clone(), ty));
             Ok(())
         }
         Comprehension::Cartesian { children } | Comprehension::Zip { children, .. } => {
             for child in children {
-                collect_element_types(child, probe, out)?;
+                collect_element_types(child, probe, reference, out)?;
             }
             Ok(())
         }
@@ -461,12 +492,12 @@ fn collect_element_types(
             // Union children share one tuple shape; the first child's
             // types stand for all of them.
             if let Some(first) = children.first() {
-                collect_element_types(first, probe, out)?;
+                collect_element_types(first, probe, reference, out)?;
             }
             Ok(())
         }
         Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
-            collect_element_types(child, probe, out)
+            collect_element_types(child, probe, reference, out)
         }
     }
 }
@@ -475,6 +506,7 @@ fn source_type(
     name: &str,
     source: &Source,
     probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
+    reference: &dyn Fn(&str) -> Option<PortType>,
 ) -> Result<PortType, String> {
     match source {
         Source::Literal { values } => {
@@ -504,8 +536,15 @@ fn source_type(
         }
         Source::IntRange { .. } => Ok(PortType::U64),
         Source::ContinuousInterval { .. } | Source::Distribution { .. } => Ok(PortType::F64),
-        // Workload parameter lists are text until a host types them.
-        Source::WorkloadParamList { .. } => Ok(PortType::Str),
+        // A placeholder that is the whole source reads what the bare
+        // name reads (comprehension_forms.md §3.1.5), so it has the
+        // type the name's wire gives its values. A composed name, a
+        // name the scope does not have yet, and a string, whose tokens
+        // are typed as they are read, are text until then.
+        Source::WorkloadParamList { name: source, .. } => Ok(Some(source.trim())
+            .filter(|n| is_plain_name(n))
+            .and_then(reference)
+            .unwrap_or(PortType::Str)),
         Source::Generator { expr, .. } => {
             let head = expr.trim();
             if head.starts_with("partitions(")
@@ -522,6 +561,12 @@ fn source_type(
                 } else {
                     PortType::F64
                 });
+            }
+            // A bare name is a reference, typed by its wire.
+            if is_plain_name(head)
+                && let Some(ty) = reference(head)
+            {
+                return Ok(ty);
             }
             // A range with computed bounds is evaluated at run time,
             // where any float bound or step makes every value a float

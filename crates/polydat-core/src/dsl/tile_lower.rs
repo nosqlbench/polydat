@@ -385,14 +385,15 @@ impl TileLowering {
                     let stream =
                         StreamerValue::new(source.to_text(), comprehension.clone()).to_json();
                     let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, None);
-                    let elements = super::traversal::element_types(&comprehension, &mut probe)
-                        .map_err(|e| {
-                            format!(
-                                "tile '{}': projection `for {}`: {e}",
-                                self.tile_name,
-                                source.to_text()
-                            )
-                        })?;
+                    let elements =
+                        super::traversal::element_types(&comprehension, &mut probe, &|_| None)
+                            .map_err(|e| {
+                                format!(
+                                    "tile '{}': projection `for {}`: {e}",
+                                    self.tile_name,
+                                    source.to_text()
+                                )
+                            })?;
                     // Generator-call sources are expressions over the
                     // enclosing scope: each compiles to a wire here and
                     // its value reaches the render node as an input, so
@@ -882,13 +883,15 @@ impl TileLowering {
         self.check_predicates(&comprehension, &source.to_text())?;
         let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, Some(&*ctx));
         let nested_elements =
-            super::traversal::element_types(&comprehension, &mut probe).map_err(|e| {
-                format!(
-                    "tile '{}': nested projection `for {}`: {e}",
-                    self.tile_name,
-                    source.to_text()
-                )
-            })?;
+            super::traversal::element_types(&comprehension, &mut probe, &|_| None).map_err(
+                |e| {
+                    format!(
+                        "tile '{}': nested projection `for {}`: {e}",
+                        self.tile_name,
+                        source.to_text()
+                    )
+                },
+            )?;
         // Generator expressions of the nested source read the scope's
         // wires; they must reach the body program too.
         for (_, expr_text) in generator_clauses(&comprehension) {

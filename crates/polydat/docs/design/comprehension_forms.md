@@ -123,8 +123,9 @@ Produces a **stream** of single-name tuples
   integer/string ranges, generator functions, stdlib helpers,
   parameter references, set operators, etc. Continuous sources
   cover bounded real intervals
-  (`0.0..1.0`, `-π..π`) and unbounded ones (`0.0..` for the
-  non-negative reals), plus named measures: `normal(0, 1)` in the text,
+  (`0.0..1.0`, `-3.14..3.14`; both ends are numeric literals, and the
+  text grammar has no open-ended interval), plus named measures, which
+  carry unbounded support: `normal(0, 1)` in the text,
   `Source::Distribution` in the algebra, each sampled as its own
   measure and optionally restricted to an interval
   (`exponential(1) on 0.0..1.0`).
@@ -524,8 +525,8 @@ rewound when it runs out before the zip does. Every other child is
 **buffered**: drained once and replayed. The zip's working set is
 the sum of the buffered children's bounds; it is unbounded if a
 buffered child has no bound, and zero (the zip streams) if no child
-is buffered. In `zip_cycle(1.., 1..1000, [a, b, c])` the range and
-the list are indexed, the unknown-count `1..` streams, and nothing
+is buffered. In `zip_cycle({ticks}, 1..1000, [a, b, c])` the range and
+the list are indexed, the unknown-count `{ticks}` streams, and nothing
 is buffered.
 
 **Tuple shape:** disjoint union of children's tuple shapes.
@@ -1063,7 +1064,7 @@ happens at parse time on the source:
 |---|---|---|
 | Bounded real interval + `Uniform` (e.g. `0.0..1.0`) | Yes (Lebesgue measure scaled by interval width) | Accepted |
 | Unbounded real interval + named distribution (Normal, Exponential, Pareto, Beta on `[0,1]`, ...) | Yes (these distributions have proper probability measures even with unbounded support) | Accepted |
-| Unbounded real interval + `Uniform` (e.g. `0.0..` with no distribution) | No (uniform on unbounded support has no normalizable density) | Rejected at parse |
+| Unbounded real interval + `Uniform` | No (uniform on unbounded support has no normalizable density) | Rejected: the algebra refuses it under V8, and the text grammar cannot write it, since a range needs both ends |
 | Bounded interval + `Named(D)` where `D`'s support is incompatible with the interval | Case-dependent | Validator consults the distribution's declared support |
 
 *Reasons:* a continuous measure has no canonical enumeration
@@ -2288,7 +2289,8 @@ strategy, n)`** when `c.index_addressable.is_some()` and
 over cartesian, zip, union, and any other index-addressable
 input — V4 (§5) already constrained the strategy to require a
 non-`None` IndexFn, so the optimizer's job is just to recognize
-the closed-form lookup and emit the indexed opcode. Per-strategy
+the closed-form lookup, which the order op makes through its input's
+`IndexFn` (`input_index_fn`, §9.1). Per-strategy
 push-down rules:
 
 - **Halton**: for discrete `Lattice`, emit n Halton-sequence
@@ -2333,8 +2335,10 @@ push-down rules:
   space, which the strategy buckets by shell; the selection it
   keeps is the first n positions.
 
-For strategies in this list, R2 collapses `ORDER_MATERIALIZE`
-to a strategy-aware streaming source. The barrier disappears.
+For strategies in this list, R2 makes `ORDER_MATERIALIZE` select by
+index and look each selected position up, so its working set is its
+output, not its input. It is still a barrier: nothing is emitted until
+the strategy has chosen its positions.
 
 R2 is executed on both paths. On the streaming surfaces
 `ORDER_MATERIALIZE` over an addressable input holds only the
@@ -2486,8 +2490,8 @@ After R2 fires:
 2. PUSH_CLAUSE limit, source `1..1_000_000`.
 3. CARTESIAN(2) — produces an index-addressable stream of size
    10¹², with one cursor per axis.
-4. ORDER_MATERIALIZE(Halton, 30) → rewritten to indexed_halton
-   over the cartesian's lattice. Emit 30 Halton draws in
+4. ORDER_MATERIALIZE(Halton, 30), reading the cartesian's lattice
+   through its `IndexFn`. Emit 30 Halton draws in
    `[0, 1_000_000) × [0, 1_000_000)`, look up each.
 5. DISPENSE.
 
@@ -2495,7 +2499,7 @@ Working set: 30 draws + 2 cursors. The node is still a barrier,
 since no tuple is emitted until the strategy has chosen the
 indices, but its size is O(output), not O(input).
 
-### 10.5 Worked example: filter distribution shrinking a barrier
+### 10.5 Worked example: filter distribution and per-axis pushdown
 
 ```text
 for [
@@ -2503,7 +2507,6 @@ for [
   for k in 1..1000, x in 1001..2000,
 ]
 where {k} > 500
-order halton/50
 ```
 
 After R4 (filter distributes over union):
@@ -2513,10 +2516,33 @@ for [
   for k in 1..1000, x in 1..1000 where {k} > 500,
   for k in 1..1000, x in 1001..2000 where {k} > 500,
 ]
-order halton/50
 ```
 
-After R5 (per-axis filter pushed into each cartesian):
+After R5 (the per-axis filter moves onto its axis in each cartesian):
+
+```text
+union(
+  cartesian(filter(clause(k, 1..1000), "{k} > 500"), clause(x, 1..1000)),
+  cartesian(filter(clause(k, 1..1000), "{k} > 500"), clause(x, 1001..2000)),
+)
+```
+
+R5 wraps the axis the predicate constrains in a `filter`; it does not
+rewrite the source, so the `k` clause is still `1..1000` and the text
+grammar has no form for the result (a filter inside a body, §8.2.1).
+What changes is where the predicate is evaluated: once per `k` value,
+999 times in each member, where the filter as written evaluated it
+once per tuple, 999 × 999 times. The tuples are the same and in the
+same order.
+
+**Under a non-`Lex` order the filter stays as written.** With `order
+halton/50` after the `where`, neither rule fires (§10.2, "R4 and R5
+keep a ranked filter as written"): the order ranks the survivors by
+their positions in the filter's output, and moving the filter would
+change those positions and so the tuples selected. The order then
+buffers the filter's survivors and selects among them (§5 V5), which
+is the cost the author chose by filtering before ordering. To sample
+the narrowed space by index, the author writes the narrowed space:
 
 ```text
 for [
@@ -2526,41 +2552,10 @@ for [
 order halton/50
 ```
 
-Each filtered sub-cartesian has cardinality 500 × 1000 = 500_000
-tuples (the k-axis shrunk from 1000 to 500 elements via the
-range-narrowed source). The union's combined index space is
-therefore `Concatenation { segment_sizes: [500_000, 500_000] }`,
-totaling 1_000_000.
-
-After R2 (halton over the resulting union of cartesians):
-
-Halton accepts any non-`None` `IndexFn` per §3.6, and a union of
-two index-addressable cartesians has `IndexFn::Concatenation
-{ segment_sizes: [500_000, 500_000] }`. R2 fires: emit 50 Halton
-draws over `[0, 1_000_000)`, map each through the Concatenation
-index function to either `cartesian_0[i]` (i < 500_000) or
-`cartesian_1[i - 500_000]` (i ≥ 500_000), then descend into the
-chosen cartesian's lattice.
-
-Working set after all three rewrites (R4 → R5 → R2): 50 Halton
-draws + per-axis cursors. Sources stream. Total per-pull O(1)
-above the cursor count.
-
-If the author's intent was per-sub-space Halton (25 spread points
-per sub-space rather than 50 spread across the combined
-concatenation), N1 says they must author that form explicitly:
-
-```text
-for [
-  for k in 501..1000, x in 1..1000 order halton/25,
-  for k in 501..1000, x in 1001..2000 order halton/25,
-]
-```
-
-The two forms emit different tuple sets; the optimizer never
-rewrites between them. This example shows R4, R5, and R2 composing:
-filter distribution, then per-axis filter pushdown, then
-indexed Halton over the resulting union.
+Here the union is `Concatenation { segment_sizes: [499_000, 499_000]
+}`, R2 applies, and Halton draws 50 positions from it without
+enumerating it. This and the filtered form select different tuples;
+by N1 the optimizer never rewrites one into the other.
 
 ### 10.6 Optimizer contract
 
@@ -2753,6 +2748,12 @@ fail or be partial.
   - all continuous + non-dependent: `Some(Continuous { intervals: ..., measure: Product([c1.measure, ..., cN.measure]) })`
   - mixed discrete + continuous + non-dependent: `Some(Hybrid { discrete_axes, continuous_axes, measure })`
   - any child not addressable: `None`
+  - any child a zip or a union (`Lockstep`, `Modular`,
+    `Concatenation`): `None`. Those are one-axis index spaces of their
+    own and do not combine as axes of a lattice, so a non-`Lex` order
+    over such a cartesian is refused under V4 ("no closed-form index
+    function"), and the workaround is to order the zip or union
+    first, whose output is a one-axis `Lattice`.
 - natural_order: `Lex` for fully-discrete; `PendingSampling` when the combined cardinality is continuous or hybrid
 - materialization: `Streaming`
 
@@ -3372,8 +3373,8 @@ R5's full guard, expanded:
 ```text
 fire R5 on filter(cartesian(c1, ..., cN), predicate) iff
     let info = analyze(predicate, coords_of(cartesian));
-    info.determinism == Deterministic &&
-    info.factorization matches PerAxis(per_axis_preds)
+    info.factorization matches PerAxis(per_axis_preds) &&
+    every per-axis predicate is total over its axis's values (§10.2)
 ```
 
 When R5 fires, each per-axis predicate becomes a `filter` node
@@ -3384,15 +3385,9 @@ filter(cartesian(c1, ..., cN), p) →
     cartesian(c1, ..., filter(ci, per_axis_preds[name_of(ci)]), ..., cN)
 ```
 
-If `factorization` is `Conjunctive` rather than `PerAxis`, R5
-fires partially: each `qi` that turns out to be `PerAxis` on
-its own is pushed down, and the residual `qi`s reassemble into
-an outer filter. The push-down is monotonic in the analyzer's
-information (more `PerAxis` recognition → strictly more
-pushdown), never inflating.
-
-If `factorization` is `Opaque` or `Disjunctive` (when not all
-disjuncts are themselves `PerAxis`), R5 does not fire. The
+R5 fires for `PerAxis` and for nothing else. If `factorization` is
+`Conjunctive`, `Opaque` or `Disjunctive`, R5 does not fire: there is
+no partial pushdown of the conjuncts that are per-axis on their own. The
 predicate stays at the outer filter and runs per-tuple as
 before. This is the "conservatively incomplete" path: correct,
 but no working-set shrinkage.
@@ -3906,10 +3901,10 @@ Hybrid discrete-and-continuous variant — vary `k` over a small
 integer set and `theta` over a continuous angle:
 
 ```text
-for k in [1, 2, 4, 8], theta in 0.0..2*pi order lhs/50
+for k in [1, 2, 4, 8], theta in 0.0..6.283 order lhs/50
 ```
 
-AST: `order(cartesian(clause(k, [1, 2, 4, 8]), clause(theta, 0.0..2*pi)), Lhs, Some(50))`
+AST: `order(cartesian(clause(k, [1, 2, 4, 8]), clause(theta, 0.0..6.283)), Lhs, Some(50))`
 
 - Cardinality (first form): `Bounded(100)` — V8 discharged by
   the outer `order(_, Halton, Some(100))`; Halton over a
@@ -3930,8 +3925,8 @@ AST: `order(cartesian(clause(k, [1, 2, 4, 8]), clause(theta, 0.0..2*pi)), Lhs, S
   never materialized.
 - IR (first form, after R2): `PUSH_CLAUSE alpha (0.0..1.0)` +
   `PUSH_CLAUSE beta (0.0..1.0)` + `CARTESIAN(2)` +
-  `ORDER_MATERIALIZE(IndexedHalton, 100)` + `DISPENSE`. The
-  IndexedHalton variant draws 100 K-D Halton points in
+  `ORDER_MATERIALIZE(Halton, 100)` + `DISPENSE`. The
+  order draws 100 K-D Halton points in
   `[0,1)^2` and emits each as a `(alpha, beta)` tuple by
   affine mapping the unit square onto the input intervals
   (which are also `[0,1)`, so the mapping is identity).
