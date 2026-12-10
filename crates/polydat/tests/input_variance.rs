@@ -529,6 +529,74 @@ fn a_write_through_commits_under_warn_and_info() {
     }
 }
 
+/// A converted input reports one type, its readers', however it is
+/// asked: by name on every engine, in `Kernel::externs`, and by index
+/// on the interpreter, whose `Metadata` and program are the only
+/// accessors that take an index. The slot stays `Dyn`: a write by name
+/// or by index of a value of another type is taken as written, not
+/// refused against the reported type, and the converter turns it into
+/// what the reader reads (input_variance.md §5, §11).
+#[test]
+fn a_converted_input_reports_one_type_by_name_and_by_index() {
+    use polydat::kernel::Metadata;
+    for engine in engines() {
+        for variance in [
+            InputVariance::Fixed,
+            InputVariance::Warn,
+            InputVariance::Info,
+        ] {
+            let mut k = compile(OPEN, engine, variance, None)
+                .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
+            let by_name = k.input_port_type("n");
+            assert_eq!(by_name, Some(PortType::U64), "{engine} {variance:?}");
+            assert!(
+                k.externs().contains(&("n".to_string(), PortType::U64)),
+                "{engine} {variance:?}"
+            );
+            if let Some(interpreter) = k.as_interpreter() {
+                let idx = Metadata::find_input(interpreter, "n").expect("n is an input");
+                assert_eq!(
+                    Metadata::input_port_type_by_idx(interpreter, idx),
+                    by_name,
+                    "{engine} {variance:?}: Metadata by index"
+                );
+                assert_eq!(
+                    Metadata::input_port_type(interpreter, "n"),
+                    by_name,
+                    "{engine} {variance:?}: Metadata by name"
+                );
+                let program = interpreter.program();
+                assert_eq!(
+                    program.input_port_type_by_idx(idx),
+                    program.input_port_type("n"),
+                    "{engine} {variance:?}: program by index"
+                );
+                // Every input, coordinates included, agrees.
+                for (i, name) in program.input_names().iter().enumerate() {
+                    assert_eq!(
+                        program.input_port_type_by_idx(i),
+                        program.input_port_type(name),
+                        "{engine} {variance:?}: '{name}'"
+                    );
+                }
+            }
+            // The reported type is not what a write is checked against.
+            let converted = variance != InputVariance::Fixed;
+            let index = k.input_index("n").expect("n has an index");
+            let by_name_write = k.set_input("n", Value::Str("5".into()));
+            assert_eq!(by_name_write.is_ok(), converted, "{engine} {variance:?}");
+            if converted {
+                assert_eq!(k.pull("out"), Value::U64(6), "{engine} {variance:?}");
+            }
+            let by_index_write = k.set_input_at(index, Value::Str("7".into()));
+            assert_eq!(by_index_write.is_ok(), converted, "{engine} {variance:?}");
+            if converted {
+                assert_eq!(k.pull("out"), Value::U64(8), "{engine} {variance:?}");
+            }
+        }
+    }
+}
+
 /// `Kernel::externs` reports a converted input with the type its
 /// readers read, as `input_port_type` does, on every engine
 /// (input_variance.md §11).

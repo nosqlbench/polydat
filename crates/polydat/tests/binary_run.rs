@@ -656,6 +656,178 @@ fn a_node_that_takes_none_answers_alike_on_every_engine() {
     assert!(!ok, "{stdout}{stderr}");
 }
 
+/// A run emits one row per cycle on every engine, whether or not a
+/// value in the row changed since the cycle before: the emit binding
+/// is `volatile`, so it runs at every pull and is never folded at
+/// build. The programs here are the ones whose rows do not change: a
+/// constant output, a constant beside a per-cycle output, a `const`
+/// output, an output that reads only an extern with a default, and a
+/// traversal body of a constant. Each is run in every format, for one,
+/// two and three cycles, on each engine and in each provenance mode the
+/// engine builds.
+#[test]
+fn every_engine_emits_one_row_per_cycle_whatever_changed() {
+    // The program, and what each cycle's `map` row is, given the cycle.
+    type RowOf = fn(u64) -> String;
+    let programs: [(&str, &str, RowOf); 4] = [
+        ("constant", "input cycle: u64\nz := 5\n", |_| {
+            "z=5".to_string()
+        }),
+        (
+            "constant_and_cycle",
+            "input cycle: u64\nz := 5\nc := cycle + 1\n",
+            |cycle| format!("z=5 c={}", cycle + 1),
+        ),
+        ("const_binding", "input cycle: u64\nconst z := 5\n", |_| {
+            "z=5".to_string()
+        }),
+        (
+            "extern_default",
+            "input cycle: u64\nextern e: u64 = 7\nz := e + 1\n",
+            |_| "z=8".to_string(),
+        ),
+    ];
+    // Every engine, and each provenance mode it has a kernel for.
+    let mut runs: Vec<Vec<&str>> = vec![
+        vec!["--engine", "interpreter"],
+        vec!["--engine", "interpreter", "--cones", "off"],
+        vec!["--engine", "closures"],
+    ];
+    for mode in ["raw", "push", "pull", "push-pull"] {
+        runs.push(vec!["--engine", "closures", "--provenance", mode]);
+    }
+    if cfg!(feature = "jit") {
+        runs.push(vec!["--engine", "native"]);
+        runs.push(vec!["--engine", "pure-native"]);
+        for mode in ["raw", "pull", "push-pull"] {
+            runs.push(vec!["--engine", "native", "--provenance", mode]);
+        }
+        for mode in ["raw", "push-pull"] {
+            runs.push(vec!["--engine", "pure-native", "--provenance", mode]);
+        }
+    }
+    let emitted = |file: &str, cycles: u64, format: &str, run: &[&str]| -> Vec<String> {
+        let cycles = cycles.to_string();
+        let mut args = vec!["run", file, "--cycles", &cycles, "--emit", format, "-q"];
+        args.extend(run);
+        let (ok, stdout, stderr) = run_binary(&args);
+        assert!(ok, "{run:?} {format}: {stderr}");
+        rows(&stdout)
+    };
+    for (name, program, row_of) in programs {
+        let path = write_temp(name, program);
+        let file = path.to_str().unwrap();
+        for cycles in [1u64, 2, 3] {
+            // The interpreter's rows are the reference, and the `map`
+            // rows are checked against what the program says.
+            let want_map: Vec<String> = (0..cycles).map(row_of).collect();
+            assert_eq!(
+                emitted(file, cycles, "map", &runs[0]),
+                want_map,
+                "{name} --cycles {cycles}"
+            );
+            for format in ["map", "csv", "jsonl"] {
+                let want = emitted(file, cycles, format, &runs[0]);
+                // csv has a header line before its rows.
+                let header = usize::from(format == "csv");
+                assert_eq!(
+                    want.len(),
+                    cycles as usize + header,
+                    "{name} {format} --cycles {cycles}: {want:?}"
+                );
+                for run in &runs[1..] {
+                    assert_eq!(
+                        emitted(file, cycles, format, run),
+                        want,
+                        "{name} {format} --cycles {cycles} {run:?}"
+                    );
+                }
+            }
+        }
+        // Without `--emit` a run prints no rows, on every engine.
+        for run in &runs {
+            let mut args = vec!["run", file, "--cycles", "2", "-q"];
+            args.extend(run);
+            let (ok, stdout, stderr) = run_binary(&args);
+            assert!(ok, "{name} {run:?}: {stderr}");
+            assert!(rows(&stdout).is_empty(), "{name} {run:?}: {stdout}");
+        }
+    }
+    // A traversal body of a constant: one row per activation.
+    let path = write_temp(
+        "constant_body",
+        "input cycle: u64\nfor i in [1, 2] {\n  z := 5\n}\n",
+    );
+    for engine in run_engines() {
+        let (ok, stdout, stderr) = run_binary(&[
+            "run",
+            path.to_str().unwrap(),
+            "--cycles",
+            "2",
+            "--emit",
+            "jsonl",
+            "--outputs",
+            "z",
+            "--engine",
+            engine,
+            "-q",
+        ]);
+        assert!(ok, "{engine}: {stderr}");
+        assert_eq!(rows(&stdout), vec![r#"{"z":5}"#; 2], "{engine}: {stdout}");
+    }
+}
+
+/// `explain … inputs` prints, for each extern, the type the kernel of
+/// every engine reports for it by name and in `Kernel::externs`: the
+/// command reads the type by index, and an input has one reported type
+/// by name and by index. The command line compiles under the default
+/// input variance, so its inputs are declared ones; the converted case
+/// is `a_converted_input_reports_one_type_by_name_and_by_index` in
+/// `input_variance.rs`.
+#[test]
+fn explain_inputs_prints_the_type_each_engine_reports() {
+    use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+    use polydat::{Engine, JitMode, Provenance};
+    let program = "input cycle: u64\nextern n: dyn = 5\nextern m: u64 = 2\nextern s: str = \"a\"\ny := mod(n, 3) + m\nt := \"{s}-{cycle}\"\n";
+    let path = write_temp("explain_inputs", program);
+    for name in run_engines() {
+        let engine = match name {
+            "interpreter" => Engine::Interpreter(JitMode::Auto),
+            "closures" => Engine::Closures(Provenance::Auto),
+            "native" => Engine::Native(Provenance::Auto),
+            _ => Engine::PureNative(Provenance::Auto),
+        };
+        let options = CompileOptions {
+            engine,
+            ..CompileOptions::default()
+        };
+        let kernel = compile_polydat_kernel_with_options(program, &options, None)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (ok, stdout, stderr) = run_binary(&[
+            "explain",
+            path.to_str().unwrap(),
+            "--engine",
+            name,
+            "inputs",
+        ]);
+        assert!(ok, "{name}: {stderr}");
+        let externs = kernel.externs();
+        assert_eq!(externs.len(), 3, "{name}: {externs:?}");
+        for (input, ty) in externs {
+            assert_eq!(kernel.input_port_type(&input), Some(ty), "{name}: {input}");
+            let line = stdout
+                .lines()
+                .find(|l| l.split_whitespace().nth(1) == Some(input.as_str()))
+                .unwrap_or_else(|| panic!("{name}: no line for `{input}`:\n{stdout}"));
+            assert_eq!(
+                line.split_whitespace().nth(2),
+                Some(format!("{ty:?}").as_str()),
+                "{name}: {line}"
+            );
+        }
+    }
+}
+
 /// The engines a `--engine` flag names in this build.
 fn run_engines() -> Vec<&'static str> {
     let mut engines = vec!["interpreter", "closures"];

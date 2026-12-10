@@ -365,6 +365,11 @@ polydat perf --config suite.toml --rounds 20
 polydat perf --against /tmp/polydat-base --rounds 30
 ```
 
+`run --emit` writes one row per cycle, holding the outputs `--outputs` names
+or every declared output. A cycle emits its row whether or not a value in it
+changed, so a program whose outputs are all constants, or read only an
+`extern`, emits `--cycles` identical rows, on every engine.
+
 `viz` renders the program's graph as DOT, Mermaid, or SVG. Coordinates share
 one `INPUTS` register, and each `extern` port is drawn as its own port node
 labeled with its kind, name, type, and default, wired to every node that reads

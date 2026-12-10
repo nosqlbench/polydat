@@ -410,12 +410,14 @@ pub trait Metadata {
     /// input slot vector — written via the cycle dispatcher).
     fn coord_count(&self) -> usize;
 
-    /// Declared port type of an input wire, if known.
+    /// Declared port type of an input wire, if known: for a converted
+    /// input the type its readers see, not the `Dyn` slot it is
+    /// written through (input_variance.md §11).
     fn input_port_type(&self, name: &str) -> Option<PortType>;
 
-    /// Declared port type of an input wire by index. The
-    /// indexed counterpart of [`input_port_type`](Self::input_port_type),
-    /// which looks up the slot's type without first reverse-resolving
+    /// Declared port type of an input wire by index. The indexed
+    /// counterpart of [`input_port_type`](Self::input_port_type): the
+    /// same type for the same input, without first reverse-resolving
     /// an index to a name.
     fn input_port_type_by_idx(&self, idx: usize) -> Option<PortType>;
 

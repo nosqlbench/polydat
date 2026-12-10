@@ -702,7 +702,7 @@ impl PolydatKernel {
                 slot: name.to_string(),
             });
         }
-        if let Some(declared) = self.program.input_port_type_by_idx(idx)
+        if let Some(declared) = self.program.input_slot_type_by_idx(idx)
             && !value.satisfies_slot(declared)
         {
             return Err(WriteError::TypeMismatch {

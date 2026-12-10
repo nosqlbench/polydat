@@ -968,11 +968,20 @@ into the state that evaluated it: when the kernel evaluates `__emit`,
 the node renders the row and pushes it onto a buffer that is
 thread-local to the emit module, and `take_rows` drains the calling
 thread's buffer. The only link between the kernel and the rows is that
-both ran on the same thread. Four consequences follow:
+both ran on the same thread. Five consequences follow:
 
 - **The pull is the trigger.** Nothing is emitted for a cycle unless the
   host pulls the emit wire, or a wire downstream of it, in that cycle.
   A host that forgets the pull gets an empty buffer and no error.
+- **A pull emits when the node runs.** `emit_row` is a side channel
+  under the one evaluation rule ([Engines](../design/engines.md) §3.1):
+  it runs when it is not current, so a host cannot count on a row
+  from a pull in a cycle where no value the row names changed, and a
+  row of nothing but constants is a compile-constant step. A host that
+  wants a row at every pull whatever changed declares the binding
+  `volatile`, which runs it at every read. The binary does: `--emit` appends `volatile __emit := emit_row(...)`, so
+  `polydat run` emits one row per cycle on every engine, also when
+  every selected output is a constant or reads only an extern.
 - **Drain on the thread that ran the kernel.** A kernel driven on a
   worker thread leaves its rows in that worker's buffer; `take_rows`
   from another thread returns nothing.

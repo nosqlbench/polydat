@@ -212,15 +212,15 @@ function, a run does not execute the whole program:
   allocates on the way into native code.
 - A unit runs whole, so the units a pull passes are closed over every
   member's producers.
-- In `raw` mode a write makes every unit dirty, and each unit then runs at
-  most once until the next write. In `pushpull` a write dirties the units
+- In `Raw` mode a write makes every unit dirty, and each unit then runs at
+  most once until the next write. In `PushPull` a write dirties the units
   that depend on what changed. In both modes every pull and every `eval`
   first dirties the units holding volatile steps (`volatile_units`), so each
   read runs them again.
 - A shared-cell refresh (cross_fiber_invalidation.md §5.2) is taken before
-  the run and dirties units as a write does. In `pushpull` it dirties only
+  the run and dirties units as a write does. In `PushPull` it dirties only
   the units that depend on each refreshed slot, through the same dependents
-  lists a write uses. `raw` keeps no dependents lists, so a refresh there
+  lists a write uses. `Raw` keeps no dependents lists, so a refresh there
   dirties every unit.
 - Before running, the kernel checks one count, the unset externs its native
   code reads (`Externs::unset_read`), and consults the pulled output's own

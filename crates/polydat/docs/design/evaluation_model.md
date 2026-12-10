@@ -372,11 +372,22 @@ initialization fail, and the kernel is not handed out:
 `Kernel::init` returns `KernelError::ConstInit { name, reason }`,
 naming the const and the failure; the interpreter's build path
 reports `AssemblyError::ConstInit`; and
-`KernelProgram::create_kernel` panics with the same message. On
-pure native a const whose value is `None` after initialization is
-refused with `KernelError::Refused`, since pure native code
-cannot hold `None`. A const whose expression is slow makes
-initialization slow.
+`KernelProgram::create_kernel` panics with the same message. A
+const whose expression is slow makes initialization slow.
+
+Pure native code cannot hold `None`, so a const that would be `None`
+on the other three engines fails initialization there, in one of two
+ways ([None Semantics](none_semantics.md), Rule 1;
+[engines.md](engines.md) §3.3):
+
+- A const whose expression reads an unset extern fails when
+  initialization pulls that expression: pure native refuses a pull
+  whose output depends on an unset extern, and initialization reports
+  the refused pull as `KernelError::ConstInit`, naming the const and
+  the extern.
+- A const whose expression is pulled and yields `None`, with no unset
+  extern in its cone, is refused with `KernelError::Refused` once
+  initialization finds its value still `None`.
 
 ### Writing a const slot
 

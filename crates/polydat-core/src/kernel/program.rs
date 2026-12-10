@@ -1364,11 +1364,26 @@ impl PolydatProgram {
             .map(|d| d.type_origin)
     }
 
-    /// Lookup the declared port type of an input by index.
-    /// Returns `None` if `idx` is out of range. The typed write
-    /// checks a value against it without reverse-resolving an index
-    /// to a name.
+    /// Lookup the declared port type of an input by index: the type
+    /// [`input_port_type`](Self::input_port_type) reports for the input
+    /// at `idx`, so a converted input answers with the type its readers
+    /// see by index as it does by name (input_variance.md §11).
+    /// Returns `None` if `idx` is out of range.
     pub fn input_port_type_by_idx(&self, idx: usize) -> Option<crate::ast::PortType> {
+        self.input_defs
+            .get(idx)
+            .map(|d| d.converts_to.unwrap_or(d.port_type))
+    }
+
+    /// The type of the slot input `idx` is written through, which is
+    /// the type of the wire a node reading the input directly is fed.
+    /// It is the reported type for every input but a converted one,
+    /// whose slot is `Dyn` and holds the value as written while the
+    /// input reports its readers' type (input_variance.md §5). The
+    /// typed write checks a value against the slot, so it converts
+    /// nothing, and a converter node's input wire has this type.
+    /// Returns `None` if `idx` is out of range.
+    pub(crate) fn input_slot_type_by_idx(&self, idx: usize) -> Option<crate::ast::PortType> {
         self.input_defs.get(idx).map(|d| d.port_type)
     }
 
@@ -2136,15 +2151,17 @@ impl PolydatProgram {
     }
 
     /// The types of the wires feeding node `idx`: a coordinate or
-    /// extern takes its declared input type, a wire from another node
-    /// its producing port's. What a builder passes a node's kit, and
-    /// what deciding the node's tier needs.
+    /// extern takes the type of its input slot, which for a converted
+    /// input is the `Dyn` its converter reads and not the type the
+    /// input reports; a wire from another node takes its producing
+    /// port's. What a builder passes a node's kit, and what deciding
+    /// the node's tier needs.
     pub fn node_wire_types(&self, idx: usize) -> Vec<crate::ast::PortType> {
         self.wiring[idx]
             .iter()
             .map(|src| match src {
                 super::WireSource::Input(i) => self
-                    .input_port_type_by_idx(*i)
+                    .input_slot_type_by_idx(*i)
                     .unwrap_or(crate::ast::PortType::U64),
                 super::WireSource::NodeOutput(j, p) => self.nodes[*j].meta().outs[*p].typ,
             })

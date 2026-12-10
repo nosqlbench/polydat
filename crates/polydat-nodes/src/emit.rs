@@ -4,10 +4,14 @@
 //! Row emission as a graph node.
 //!
 //! The `polydat` binary's `--emit` option is a source transform: it
-//! appends one binding, `__emit := emit_row(format, names, a, b, ...)`,
-//! to the program. The node sees every wire it names through ordinary
+//! appends one binding,
+//! `volatile __emit := emit_row(format, names, a, b, ...)`, to the
+//! program. The node sees every wire it names through ordinary
 //! wiring, so emission is part of the kernel rather than a decorator
-//! around it. In a program with top-level `for` traversals the binding
+//! around it. The node follows the currency rule every side channel
+//! does and emits when it runs; the binary's binding is `volatile` so
+//! that it runs at every pull, which is what makes a run emit one row
+//! per cycle when no value the row names changed. In a program with top-level `for` traversals the binding
 //! is appended inside each traversal body and observes that body's
 //! scope.
 //!

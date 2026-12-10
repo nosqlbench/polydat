@@ -5,9 +5,10 @@
 //! Polydat programs.
 //!
 //! Optional behaviors are graph transforms, not runtime decorators.
-//! `--emit` appends an `emit_row` binding to the program so row
-//! emission is an ordinary side-channel node with access to the local
-//! scope. Timing and statistics wrap the run from outside, since they
+//! `--emit` appends a `volatile` `emit_row` binding to the program so
+//! row emission is an ordinary side-channel node with access to the
+//! local scope, and one that runs at every pull: a run emits one row
+//! per cycle whether or not any selected value changed. Timing and statistics wrap the run from outside, since they
 //! measure the kernel rather than participate in it.
 
 mod perf;
@@ -203,7 +204,9 @@ struct RunArgs {
     #[arg(long)]
     unordered: bool,
     /// Emit the selected outputs each cycle: `map`, `csv`, `jsonl`, or
-    /// `tile:<name>` to emit one tile's rendered text per cycle.
+    /// `tile:<name>` to emit one tile's rendered text per cycle. Every
+    /// cycle emits one row, also when no selected value changed since
+    /// the cycle before, as when every output is a constant.
     #[arg(long, value_name = "FORMAT", value_parser = parse_emit_spec)]
     emit: Option<EmitSpec>,
     /// Comma-separated wires to emit. Defaults to every declared output.
@@ -435,12 +438,6 @@ fn read_source(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-/// Advance the coordinates to `coords`, one value per coordinate input.
-/// Only coordinate inputs move; an extern, including an input a
-/// `name=value` argument fixed for this run, keeps the value it was
-/// given. A program with no coordinate left still runs a cycle: nothing
-/// moved, so nothing would re-evaluate, and the kernel is told to run
-/// everything again so per-cycle nodes such as the emit binding fire.
 /// The output indices of `names` on `kernel`, resolved once so the
 /// run pulls by index (runtime_model.md §6).
 fn resolve_pulls(kernel: &dyn Kernel, names: &[String]) -> Vec<usize> {
@@ -454,6 +451,14 @@ fn resolve_pulls(kernel: &dyn Kernel, names: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// Advance the coordinates to `coords`, one value per coordinate input.
+/// Only coordinate inputs move; an extern, including an input a
+/// `name=value` argument fixed for this run, keeps the value it was
+/// given. A program with no coordinate left still runs a cycle: nothing
+/// moved, so nothing would re-evaluate, and the kernel is told to run
+/// everything again so a timed cycle does the program's work. A row
+/// does not depend on this: the emit binding is `volatile` and runs at
+/// every pull.
 fn drive_cycle(kernel: &mut dyn Kernel, coords: &[u64]) {
     if coords.is_empty() {
         kernel.invalidate_all();
@@ -629,6 +634,12 @@ fn run(args: RunArgs) -> Result<(), String> {
 
     // The emit transform: one appended binding that names the selected
     // wires. Everything else about emission is the node's business.
+    // The binding is `volatile`, so it runs at every read that reaches
+    // it and is never folded at build: each cycle's one pull of
+    // `__emit` emits one row on every engine, whether the row's values
+    // are per-cycle, depend only on an extern, or are all constants. A
+    // plain binding emits only when it is not current, which for a row
+    // of unchanging values is not once per cycle.
     // A program with top-level traversals runs in traversal mode: the
     // emit transform goes inside each for body, where it sees the
     // body's scope, and the run activates the traversals.
@@ -673,7 +684,7 @@ fn run(args: RunArgs) -> Result<(), String> {
             None => unreachable!(),
         };
         let binding = format!(
-            "__emit := emit_row(\"{fmt_name}\", \"{}\", {})\n",
+            "volatile __emit := emit_row(\"{fmt_name}\", \"{}\", {})\n",
             names.join(","),
             names.join(", ")
         );
@@ -1620,6 +1631,9 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                         .input_kind(i)
                         .map(|k| format!("{k:?}"))
                         .unwrap_or_default();
+                    // The type the input reports, by index as by
+                    // name: a converted input's readers' type, not
+                    // its `Dyn` slot (input_variance.md §11).
                     let ty = program
                         .input_port_type_by_idx(i)
                         .map(|t| format!("{t:?}"))
