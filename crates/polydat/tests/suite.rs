@@ -87,6 +87,8 @@ mod for_sampling;
 mod for_syntax;
 #[path = "function_coverage.rs"]
 mod function_coverage;
+#[path = "fused_none.rs"]
+mod fused_none;
 #[path = "fuzz_conversions.rs"]
 mod fuzz_conversions;
 #[path = "fuzz_for_syntax.rs"]

@@ -2470,6 +2470,154 @@ fn an_untruncated_lhs_commutes_with_a_filter() {
     }
 }
 
+/// The products the `halton` and `sobol` permutation tests cover: two
+/// and three axes of equal and unequal sizes, and two whose sequence
+/// leaves a tuple unvisited within its walk, five axes of three values
+/// (`sobol`) and eleven of two (`halton`).
+fn low_discrepancy_products() -> Vec<Comprehension> {
+    let axes = |count: usize, hi: i64| {
+        (0..count)
+            .map(|k| range(&format!("x{k}"), 0, hi, 1))
+            .collect::<Vec<_>>()
+    };
+    vec![
+        Comprehension::cartesian(vec![range("a", 1, 5, 1), range("b", 1, 5, 1)]),
+        Comprehension::cartesian(vec![range("a", 0, 3, 1), ints("b", &[5, 6, 7, 8, 9])]),
+        Comprehension::cartesian(vec![
+            range("a", 0, 2, 1),
+            range("b", 0, 3, 1),
+            range("c", 0, 5, 1),
+        ]),
+        Comprehension::cartesian(axes(5, 3)),
+        Comprehension::cartesian(axes(11, 2)),
+    ]
+}
+
+/// An untruncated `halton` or `sobol` is a permutation of its discrete
+/// input (comprehension_forms.md §3.6): every tuple exactly once, from
+/// the reference evaluator, the index-addressed one, the stream, and a
+/// `for` statement. A truncated `halton/n` or `sobol/n` never repeats a
+/// tuple, and past the input's size it is the whole input.
+#[test]
+fn an_untruncated_low_discrepancy_order_visits_every_tuple_once() {
+    let scope = scope();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
+    for strategy in [StrategyName::Halton, StrategyName::Sobol] {
+        for product in low_discrepancy_products() {
+            let mut every = rows(&product);
+            let total = every.len() as u64;
+            every.sort_by_key(|t| format!("{t:?}"));
+            let whole = Comprehension::order(product.clone(), strategy, None);
+            let in_order = rows(&whole);
+            assert_eq!(assert_equivalent(&whole, &scope) as u64, total);
+            let mut visited = in_order.clone();
+            visited.sort_by_key(|t| format!("{t:?}"));
+            assert_eq!(visited, every, "{strategy:?} is not a permutation");
+            let counts = (1..=total + 2).filter(|n| *n <= 12 || n + 3 > total);
+            for n in counts {
+                let cut = Comprehension::order(product.clone(), strategy, Some(n));
+                let mut drawn = rows(&cut);
+                let expected = n.min(total);
+                assert_eq!(drawn.len() as u64, expected, "{strategy:?}/{n}");
+                if n >= total {
+                    assert_eq!(drawn, in_order, "{strategy:?}/{n} is the whole input");
+                }
+                assert_equivalent(&cut, &scope);
+                drawn.sort_by_key(|t| format!("{t:?}"));
+                drawn.dedup();
+                assert_eq!(
+                    drawn.len() as u64,
+                    expected,
+                    "{strategy:?}/{n} repeats a tuple"
+                );
+            }
+        }
+    }
+
+    // The `for` statement's run-time path, over the product `sobol`
+    // leaves a tuple unvisited within its walk: 243 activations, 243
+    // distinct tuples, under either strategy.
+    for strategy in ["halton", "sobol"] {
+        let src = format!(
+            "input cycle: u64\n\
+             for a in 0..3, b in 0..3, c in 0..3, d in 0..3, e in 0..3 order {strategy} {{\n    \
+             z := (((a * 3 + b) * 3 + c) * 3 + d) * 3 + e\n}}\n"
+        );
+        let mut kernel = polydat::dsl::compile_polydat_interpreter(&src).unwrap();
+        kernel.set_inputs(&[0]);
+        let mut stream = kernel.traverse(0).unwrap();
+        assert_eq!(stream.len(), 243, "{strategy}");
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(mut activation) = stream.advance().unwrap() {
+            seen.insert(activation.kernel.pull("z").as_u64());
+        }
+        assert_eq!(
+            seen,
+            (0..243u64).collect::<std::collections::BTreeSet<_>>(),
+            "{strategy}"
+        );
+    }
+}
+
+/// N2 (comprehension_forms.md §7.5) for `halton` and `sobol`: without
+/// truncation, permutation and selection commute. `where p order sobol`
+/// and `order sobol where p` yield the same tuples in the same order,
+/// which needs the untruncated order to be a permutation: with a tuple
+/// never visited, the first form yields it and the second does not.
+#[test]
+fn an_untruncated_low_discrepancy_order_commutes_with_a_filter() {
+    let scope = scope();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
+    let cases: [(usize, &[&str]); 3] = [
+        (
+            0,
+            &[
+                "{a} > {b}",
+                "{a} == 1 || {b} == 4",
+                "{a} + {b} > 100",
+                "{a} > 0",
+            ],
+        ),
+        (3, &["{x0} >= 0", "{x0} == {x4}", "{x1} + {x3} == 4"]),
+        (4, &["{x0} >= 0", "{x0} == {x10}", "{x3} + {x7} == 2"]),
+    ];
+    for strategy in [StrategyName::Halton, StrategyName::Sobol] {
+        for (product, predicates) in cases {
+            let product = || low_discrepancy_products().swap_remove(product);
+            for predicate in predicates {
+                let filter_then_order = Comprehension::order(
+                    Comprehension::filter(product(), *predicate),
+                    strategy,
+                    None,
+                );
+                let order_then_filter = Comprehension::filter(
+                    Comprehension::order(product(), strategy, None),
+                    *predicate,
+                );
+                let survivors = rows(&Comprehension::filter(product(), *predicate));
+                let first = rows(&filter_then_order);
+                assert_eq!(first, rows(&order_then_filter), "{strategy:?} {predicate}");
+                assert_eq!(first.len(), survivors.len(), "{strategy:?} {predicate}");
+                let as_set =
+                    |rows: &[polydat::iteration::comprehension::runtime::RuntimeTuple]| {
+                        rows.iter()
+                            .map(|t| format!("{t:?}"))
+                            .collect::<std::collections::BTreeSet<_>>()
+                    };
+                assert_eq!(as_set(&first), as_set(&survivors), "{predicate}");
+                assert_eq!(
+                    assert_equivalent(&filter_then_order, &scope),
+                    survivors.len()
+                );
+                assert_eq!(
+                    assert_equivalent(&order_then_filter, &scope),
+                    survivors.len()
+                );
+            }
+        }
+    }
+}
+
 /// A zip as a zip's child (comprehension_forms.md §7.1 A3). The text
 /// grammar refuses one and a nested zip has no text; a tree built
 /// directly may hold one, validation accepts it, and the reference

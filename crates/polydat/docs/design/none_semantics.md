@@ -99,15 +99,32 @@ output None without running when any input is None. A step whose node
 does accept None cannot hand one to its closure, which reads slot bits
 alone, so when an input is None it evaluates the node over typed
 values, the evaluation the interpreter runs, and writes the answers
-back to its slots; with no None present it runs its closure. Native
-code never accepts None. On P3 a step downstream of an unset extern is a closure
-step, so a None arrives at a native segment only if a host clears an
-extern after the build, and that is a panic. The interpreter's
-native-cone extraction admits a None-tolerant node into a cone only
-when no None can arrive at it: every input is an intra-cone wire, a
-coordinate, or a literal constant, and the node is not downstream of
-an extern with no value at build. P3's segments admit one by the same
-rule.
+back to its slots; with no None present it runs its closure.
+
+Native code never carries a None. The interpreter's native-cone
+extraction admits a None-tolerant node into a cone only when no None
+can arrive at it as the program is built: every input is an intra-cone
+wire, a coordinate, or a literal constant, and the node is not
+downstream of an extern with no value at build. P3's segments admit
+one by the same rule, and on P3 a step downstream of an extern unset
+at build is a closure step. A None can still arrive on the boundary of
+a cone or a segment already formed, when a host clears an extern after
+the build. A run with a None on its boundary does not run its native
+code:
+
+- A run whose members all follow Rule 1 answers None on every output.
+  No member runs.
+- A run with a member that accepts None evaluates its members one by
+  one over typed values, in order. A member that does not accept None
+  and has one among its inputs answers None, and every other member
+  runs its own evaluation, so `default_or` gives its fallback and
+  `to_json` writes `null` exactly as they do un-fused. A cone does
+  this over the `Value`s the interpreter hands it, and a P3 segment
+  over its slots, writing each member's outputs and their None mask
+  where its native code would have written them
+  ([engines.md](engines.md) §3.3).
+
+Once the extern has a value again the run runs its native code.
 `Kernel::pull` returns `None` for a slot that holds None on the
 interpreter, the closure tier, and native.
 
@@ -257,8 +274,14 @@ inner const evaluates to None.
   The closure tier's step guard and the hybrid kernel's
   `run_hybrid_step` enforce it through the None mask on the closure
   tier and native, and run a None-accepting node's typed evaluation
-  (`compile::none_path::NonePath`) when one of its inputs is None;
-  native code never receives a None; pure native
+  (`compile::none_path::NonePath`) when one of its inputs is None.
+  Native code never receives a None: a native segment with a None on
+  a boundary input answers None on every output, or, when a member
+  accepts None, evaluates each member through its own `NonePath`
+  (`compile::none_path::SegmentPath`), and an interpreter cone with
+  such a member declares `accepts_none_inputs` and evaluates its
+  members through their own `eval` (`JitConeNode::eval_members` in
+  `compile/cone.rs`). Pure native
   refuses a pull whose output depends on an unset extern
   (`Externs::unset_read` and the per-output input lists;
   [engines.md](engines.md) §3.3).

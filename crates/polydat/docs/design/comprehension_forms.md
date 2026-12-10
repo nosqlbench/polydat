@@ -669,8 +669,8 @@ generator, or workload-param).
 | `Lex` | any (incl. `None`) | Natural enumeration order — pass-through (§10.2 R1) | Rejected — Continuous has no natural enumeration; use a sampling strategy |
 | `ReverseLex` | any non-`None` discrete | Reverse the input's index range | Rejected — same reason |
 | `Shuffle` | any non-`None` | Random permutation of the input's index range (PRNG seed captured at materialization) | n PRNG draws from the measure, returned in shuffle order |
-| `Halton` | any non-`None` | K-D Halton over Lattice; 1-D Halton sequence over Lockstep / Modular / Concatenation | **Native** — K-D Halton over `[0,1)^K` mapped to the input's interval(s); the canonical use case |
-| `Sobol` | any non-`None` | K-D Sobol over Lattice; 1-D Sobol over single-axis index spaces | **Native** — same shape as Halton, Sobol generator |
+| `Halton` | any non-`None` | K-D Halton over Lattice; 1-D Halton sequence over Lockstep / Modular / Concatenation. `n` distinct tuples in the order the sequence first visits them, and untruncated a permutation of the input (below) | **Native** — K-D Halton over `[0,1)^K` mapped to the input's interval(s); the canonical use case |
+| `Sobol` | any non-`None` | K-D Sobol over Lattice; 1-D Sobol over single-axis index spaces. Distinct tuples and an untruncated permutation, as `Halton` | **Native** — same shape as Halton, Sobol generator |
 | `Lhs` | any non-`None` | K-D Latin hypercube over Lattice: `n` distinct tuples with each axis's values used evenly, and untruncated a permutation of the lattice (below); uniform random over single-axis index spaces (degenerate) | **Native** — K-D Latin Hypercube over `[0,1)^K` mapped to the input's interval(s) |
 | `Extrema` | any non-`None` | The lattice index space stratified by interior count, corners first (stratum 0 the 2^N corners, 1 the edges, 2 the faces, …); `/k` keeps the first k complete strata, never part of one, so `extrema/1` is every corner. {first, last} over 1-D (degenerate) | K-D box corners over a Continuous Lattice (interval endpoints on each axis); 2K extrema for K-D |
 | `Shells` | any non-`None` discrete | Concentric shells around lattice center; concentric pairs over 1-D (degenerate) | Rejected — "shells" in continuous space is ill-defined without a discretization parameter |
@@ -699,6 +699,28 @@ the lattice (a bijection onto it every prefix of which uses each
 axis's values evenly), with each axis's values relabelled and the
 points emitted in an order, both drawn from the seed
 (`strategies::lhs`).
+
+**`Halton` and `Sobol` over a discrete input never repeat a tuple.**
+Each point of the sequence falls in one cell of the input's lattice
+(one position, over a zip or a union), and the sequence comes back to
+cells it has visited before it has visited them all. The order is the
+tuples in the order the sequence **first visits** them, a point that
+lands on a visited tuple being skipped: `halton/n` is `n` distinct
+tuples, or every tuple when the input has fewer, and the untruncated
+order is every tuple exactly once, a permutation of its input, which
+is what N2 (§7.5) relies on. The walk along the sequence is bounded
+by the count asked for, at `max(8·n, 256)` points, so that a truncated
+order costs its count whatever the size of the input
+([for_traversal.md](for_traversal.md) §5.2). Tuples the sequence has
+not reached within that walk follow in ascending position. That
+happens only where the count is close to the input's size and the
+sequence fills the lattice unevenly, which is seen from five axes up
+(one tuple of the 243 of five three-valued axes under `sobol`, two of
+the 2048 of eleven two-valued axes under `halton`); every lattice of
+up to three axes that the tests cover is ordered by the sequence
+alone (`strategies::first_visits`). Over a continuous or hybrid input
+the order samples: each of the sequence's first `n` points is a draw,
+and there is no tuple to repeat.
 
 **Degenerate compositions are not errors.** A strategy applied
 to an input that mathematically satisfies its requirement but
@@ -1521,6 +1543,16 @@ truncation):** `order(filter(c, p), strategy, None)` ≡
 permutation and selection commute. The optimizer MAY prefer
 the filter-first form (smaller working set for the order
 materialization).
+
+N2 needs the untruncated order to be a permutation of its input,
+every tuple exactly once: an order that left a tuple out would drop
+it from the right side while the left side, which ranks every
+survivor (§5 V5), kept it. The sampling strategies hold to this over
+a discrete input: an untruncated `halton` or `sobol`
+is the input's tuples in the order the sequence first visits them,
+and an untruncated `lhs` a seeded permutation of them (§3.6). An
+order over a continuous space is always truncated (V8), so N2 does
+not arise there.
 
 ---
 
@@ -2412,7 +2444,9 @@ the closed-form lookup, which the order op makes through its input's
 push-down rules:
 
 - **Halton**: for discrete `Lattice`, emit n Halton-sequence
-  indices over `[0, |c1|) × [0, |c2|) × ... × [0, |cN|)`, look
+  indices over `[0, |c1|) × [0, |c2|) × ... × [0, |cN|)`, each
+  the first time the sequence reaches it so that the n are
+  distinct (§3.6), and look
   up each multi-index in the cartesian's enumeration. For
   `Continuous`, emit n K-D Halton points in `[0,1)^K` and map
   each to the input's intervals (affine for Uniform measure;
@@ -2567,7 +2601,7 @@ The optimizer recognizes:
   count, or 0 when any child is empty.
 - Halton over an index space of size N emits draws by
   computing `floor(N · halton_k(i))` for the i-th Halton
-  point.
+  point, keeping a position the first time it is drawn (§3.6).
 
 So R2 generalizes to zip-with-Cycle: emit 100 Halton draws over
 `0..1_000_000`, look each draw up against the zip's index

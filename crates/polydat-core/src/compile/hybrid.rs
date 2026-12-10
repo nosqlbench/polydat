@@ -56,6 +56,12 @@ struct JitSegment {
     /// The program nodes in the segment, in step order; the tracker
     /// slot names the one a failure belongs to.
     nodes: Vec<usize>,
+    /// A member takes `None` inputs itself (none_semantics.md Rule 2):
+    /// how the segment evaluates its members, in place of its native
+    /// code, when a `None` is on one of its boundary inputs. Absent
+    /// for a segment whose members all propagate a `None`, which
+    /// answers `None` on every output without running.
+    none_path: Option<crate::compile::none_path::SegmentPath>,
 }
 
 /// A native segment planned and not yet compiled: its place in the step
@@ -67,6 +73,7 @@ struct PendingSegment {
     input_slots: Vec<usize>,
     output_slots: Vec<usize>,
     nodes: Vec<usize>,
+    none_path: Option<crate::compile::none_path::SegmentPath>,
 }
 
 impl HybridStep {
@@ -290,21 +297,39 @@ impl HybridCore {
             .into();
     }
 
-    /// Whether step `i` can fail: a closure runs a node's Rust body,
-    /// which may panic, and a native segment can fail only when it
-    /// calls a helper (`JitCode::fallible`).
     /// The program's identity: the step list, which every kernel created
     /// from the program and every fork shares, and no other program has.
     fn program_identity(&self) -> usize {
         std::sync::Arc::as_ptr(&self.steps) as *const () as usize
     }
 
+    /// Whether step `i` can fail: a closure runs a node's Rust body,
+    /// which may panic, and a native segment can fail when it calls a
+    /// helper (`JitCode::fallible`), or, while some slot holds `None`,
+    /// when it has a typed evaluation, which runs its members' Rust
+    /// bodies.
     #[inline]
     fn step_can_fail(&self, i: usize) -> bool {
         match &self.steps[i] {
             #[cfg(feature = "jit")]
-            HybridStep::Jit(seg) => seg.fallible,
+            HybridStep::Jit(seg) => seg.fallible || (self.any_none && seg.none_path.is_some()),
             _ => true,
+        }
+    }
+
+    /// A `None` entered the kernel or the last one left it. Whether a
+    /// segment with a typed evaluation can fail depends on which
+    /// ([`Self::step_can_fail`]), and a resolved output caches that for
+    /// its cone, so each resolved output's answer is computed again.
+    fn none_presence_changed(&mut self) {
+        for index in 0..self.resolved_outputs.len() {
+            let Some((_, _, Some(cone), _)) = &self.resolved_outputs[index] else {
+                continue;
+            };
+            let can_fail = cone.iter().any(|&i| self.step_can_fail(i));
+            if let Some(resolved) = &mut self.resolved_outputs[index] {
+                resolved.3 = can_fail;
+            }
         }
     }
 
@@ -841,17 +866,7 @@ pub(crate) fn build_hybrid(
             // Classified with the wire types known (compiled_handles.md §6), as
             // cones and pure-P3 layouts are: a variadic node whose
             // wires its helper cannot decode falls back to its closure.
-            let wire_types: Vec<crate::ast::PortType> = wiring[node_idx]
-                .iter()
-                .map(|src| match src {
-                    WireSource::Input(c) => input_types
-                        .get(*c)
-                        .copied()
-                        .unwrap_or(crate::ast::PortType::U64),
-                    WireSource::NodeOutput(j, p) => nodes[*j].meta().outs[*p].typ,
-                })
-                .collect();
-            let jit_op = jit::classify_node_typed(node.as_ref(), &wire_types);
+            let jit_op = jit::classify_node_typed(node.as_ref(), &graph.wire_types(node_idx));
 
             let input_slots = flatten_input_slots(
                 wiring,
@@ -869,15 +884,14 @@ pub(crate) fn build_hybrid(
             (jit_op, input_slots, output_slots)
         })
         .collect();
-    // A node that would have produced a value from a `None` runs as a
-    // closure, always. A segment's answer to a `None` on one of its
-    // boundary inputs is `None` on all of its outputs — none_semantics.md
-    // Rule 1, the only answer native code can give, since it cannot carry one.
-    // That answer is right for every node that propagates a `None` and
-    // wrong for a node that consumes one (`to_json` keeps going, a
-    // `printf` with an `Option` arg writes its own text), so such a
-    // node must not be inside a segment for the rule to hold. The cone
-    // planner makes the same exclusion for the same reason.
+    // A node that would produce a value from a `None` (`to_json` keeps
+    // going, a `printf` with an `Option` arg writes its own text) runs
+    // as a closure when a `None` can reach it as the program is built:
+    // native code cannot carry one. It joins a segment when every input
+    // comes from inside or from a source that always has a value
+    // (`none_rule_admits`), and that segment evaluates its members over
+    // typed values if a host later clears an extern upstream of it
+    // (`segment_none_path`). The cone planner admits by the same rule.
     let mut classifications = classifications;
     let mut eligible = vec![false; nodes.len()];
     // Why each node that runs as a closure does
@@ -1029,16 +1043,19 @@ pub(crate) fn build_hybrid(
             // Each step's scratch entries are placed in the kernel's
             // scratch (axiom S3), and its reference outputs recorded
             // for the validator (S9(a)).
+            let mut member_pairs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(members.len());
             for &k in &members {
                 let base = scratch.len();
                 classifications[k].0.place_scratch(base);
                 let elems = classifications[k].0.scratch_elems().to_vec();
-                ref_scratch.extend(crate::compile::assembly::scratch_pairs(
+                let pairs = crate::compile::assembly::scratch_pairs(
                     &nodes[k].meta().name,
                     &flatten_ref_output_starts(nodes, k, port_offsets),
                     &elems,
                     base,
-                ));
+                );
+                ref_scratch.extend(pairs.iter().copied());
+                member_pairs.push(pairs);
                 scratch.extend(elems.iter().map(|e| crate::ast::ScratchBuf::new(*e)));
             }
             // One native segment for the batch: its boundary inputs are
@@ -1068,6 +1085,19 @@ pub(crate) fn build_hybrid(
                 .iter()
                 .flat_map(|(_, _, o)| o.iter().copied())
                 .collect();
+            // A segment that reads nothing has no boundary a `None`
+            // could arrive on.
+            let none_path = if input_slots.is_empty() {
+                None
+            } else {
+                segment_none_path(
+                    &graph,
+                    &members,
+                    &classifications,
+                    &member_pairs,
+                    total_slots,
+                )
+            };
             let segment = steps.len();
             for &k in &members {
                 node_step[k] = segment;
@@ -1079,6 +1109,7 @@ pub(crate) fn build_hybrid(
                 input_slots,
                 output_slots,
                 nodes: members,
+                none_path,
             });
         }
     }
@@ -1102,6 +1133,7 @@ pub(crate) fn build_hybrid(
             input_slots: p.input_slots,
             output_slots: p.output_slots,
             nodes: p.nodes,
+            none_path: p.none_path,
         }));
     }
     let steps: Vec<HybridStep> = steps
@@ -1131,6 +1163,54 @@ pub(crate) fn build_hybrid(
         attribution,
         node_step,
     )
+}
+
+/// The typed evaluation of the segment of `members`, for a segment
+/// with a member that takes a `None` input itself, and `None` for any
+/// other, whose answer to a `None` is `None` on every output
+/// (engines.md §3.3).
+///
+/// A segment with a member whose by-reference output no scratch entry
+/// of the step's own backs has no typed evaluation either: there is
+/// nowhere for that member's answer to live, so the segment keeps the
+/// all-`None` answer and the program still builds.
+///
+/// `classifications` holds every node's input and output slots,
+/// `member_pairs` the `(first slot, arena index)` pairs of each
+/// member's scratch-backed outputs, in the members' order, and
+/// `tracker` is the slot where the running member is named.
+#[cfg(feature = "jit")]
+fn segment_none_path(
+    graph: &GraphView<'_>,
+    members: &[usize],
+    classifications: &[(JitOp, Vec<usize>, Vec<usize>)],
+    member_pairs: &[Vec<(usize, usize)>],
+    tracker: usize,
+) -> Option<crate::compile::none_path::SegmentPath> {
+    use crate::compile::none_path::{NonePath, SegmentMember, SegmentPath};
+    let nodes = graph.nodes;
+    if !members.iter().any(|&k| nodes[k].accepts_none_inputs()) {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(members.len());
+    for (&k, pairs) in members.iter().zip(member_pairs) {
+        let (_, input_slots, output_slots) = &classifications[k];
+        let path = NonePath::new(
+            nodes[k].as_ref(),
+            k,
+            &graph.wire_types(k),
+            output_slots,
+            pairs,
+        )
+        .ok()?;
+        paths.push(SegmentMember {
+            path,
+            input_slots: input_slots.clone(),
+            output_slots: output_slots.clone(),
+            takes_none: nodes[k].accepts_none_inputs(),
+        });
+    }
+    Some(SegmentPath::new(paths, tracker))
 }
 
 /// The port type of each named output, by the slot it names: a node
@@ -1266,6 +1346,25 @@ struct GraphView<'a> {
     input_types: &'a [crate::ast::PortType],
 }
 
+impl GraphView<'_> {
+    /// The type of the wire feeding each input port of node `node_idx`,
+    /// in port order: an input's declared type, or the producing
+    /// port's.
+    fn wire_types(&self, node_idx: usize) -> Vec<crate::ast::PortType> {
+        self.wiring[node_idx]
+            .iter()
+            .map(|src| match src {
+                WireSource::Input(c) => self
+                    .input_types
+                    .get(*c)
+                    .copied()
+                    .unwrap_or(crate::ast::PortType::U64),
+                WireSource::NodeOutput(j, p) => self.nodes[*j].meta().outs[*p].typ,
+            })
+            .collect()
+    }
+}
+
 /// The closure step for one node: its op, its scratch placed in the
 /// kernel's arena, and its reference outputs recorded for the S9(a)
 /// validator. A scalar op first, then the compiler's slot copy, then
@@ -1287,22 +1386,12 @@ fn closure_step_for(
 ) -> Result<ClosureStep, crate::KernelError> {
     let GraphView {
         nodes,
-        wiring,
         port_offsets,
-        input_types,
+        ..
     } = *graph;
     let node = &nodes[node_idx];
     let scratch_start = scratch.len();
-    let wire_types: Vec<crate::ast::PortType> = wiring[node_idx]
-        .iter()
-        .map(|src| match src {
-            WireSource::Input(c) => input_types
-                .get(*c)
-                .copied()
-                .unwrap_or(crate::ast::PortType::U64),
-            WireSource::NodeOutput(j, p) => nodes[*j].meta().outs[*p].typ,
-        })
-        .collect();
+    let wire_types = graph.wire_types(node_idx);
     let mut pairs = Vec::new();
     let op = if let Some(op) = node.compiled_u64() {
         ClosureOp::U64(op)
@@ -1583,18 +1672,23 @@ crate::compile::impl_slot_kernel!(HybridKernelRaw);
 crate::compile::impl_slot_kernel!(HybridKernelPull);
 crate::compile::impl_slot_kernel!(HybridKernelPushPull);
 
-/// One step: none_semantics.md Rule 1, then the segment or the
-/// closure. A step that does not accept `None` emits `None` on every
-/// output when any input is `None`, without running.
+/// One step: none_semantics.md Rules 1 and 2, then the segment or the
+/// closure. With a `None` among its inputs:
 ///
-/// A segment is such a step, since native code cannot carry a `None`,
-/// so a `None` on one of its boundary inputs makes all of
-/// its outputs `None`, which is the same answer the closure tier and
-/// the interpreter give. It reaches a segment only when a host cleared
-/// an extern after the build; an extern unset at build already keeps
-/// the nodes downstream of it out of segments, and a node that would
-/// have *consumed* the `None` rather than propagated it is kept out
-/// unconditionally, so this answer is never the wrong one.
+/// - A closure step whose node does not accept one emits `None` on
+///   every output without running, and one whose node does is
+///   evaluated over typed values, since a closure cannot be told which
+///   of its slots is `None`.
+/// - A segment cannot run its native code, which cannot carry a
+///   `None`. One whose members all propagate a `None` emits `None` on
+///   every output, which is what each member answers un-fused. One
+///   with a member that takes a `None` itself evaluates its members
+///   one by one over typed values (`none_path::SegmentPath`), so each
+///   answers as it does un-fused.
+///
+/// A `None` reaches a segment only when a host cleared an extern after
+/// the build: an extern unset at build keeps the nodes downstream of it
+/// out of segments.
 ///
 /// With `none_free` the mask is known clear and is not read.
 #[inline(always)]
@@ -1610,36 +1704,31 @@ fn run_hybrid_step(
     scratch: &mut [crate::ast::ScratchBuf],
 ) {
     if !none_free && step.input_slots().iter().any(|&s| none[s]) {
-        let path = match step {
-            HybridStep::Closure(cs) => cs.none_path.as_ref().map(|path| (cs, path)),
+        match step {
+            HybridStep::Closure(ClosureStep {
+                none_path: Some(path),
+                input_slots,
+                output_slots,
+                ..
+            }) => path.run_over(
+                nodes,
+                input_slots,
+                output_slots,
+                buffer,
+                none,
+                gather,
+                scatter,
+                scratch,
+            ),
             #[cfg(feature = "jit")]
-            HybridStep::Jit(_) => None,
-        };
-        let Some((cs, path)) = path else {
-            for &s in step.output_slots() {
-                none[s] = true;
-            }
-            return;
-        };
-        // A closure cannot be told which of its slots is `None`, so the
-        // node is evaluated over typed values.
-        for (i, &slot) in cs.input_slots.iter().enumerate() {
-            gather[i] = buffer[slot];
-        }
-        let n_out = cs.output_slots.len();
-        let mut output_none = vec![false; n_out];
-        path.run(
-            nodes,
-            gather,
-            |i| none[cs.input_slots[i]],
-            &mut scatter[..n_out],
-            &mut output_none,
-            scratch,
-        );
-        for (i, &s) in cs.output_slots.iter().enumerate() {
-            none[s] = output_none[i];
-            if !output_none[i] {
-                buffer[s] = scatter[i];
+            HybridStep::Jit(JitSegment {
+                none_path: Some(path),
+                ..
+            }) => path.run(nodes, buffer, none, gather, scatter, scratch),
+            _ => {
+                for &s in step.output_slots() {
+                    none[s] = true;
+                }
             }
         }
         return;

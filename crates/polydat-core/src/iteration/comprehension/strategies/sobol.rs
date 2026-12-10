@@ -8,6 +8,17 @@
 //! recurrence. Native to continuous K-D boxes; discretizes to integer
 //! multi-indices for discrete inputs.
 //!
+//! Over a discrete input the order never repeats a tuple. A point of
+//! the sequence falls in one cell of the input's lattice, and the
+//! sequence returns to cells before it has been to all of them. The
+//! order is the cells in the order the sequence **first visits** them:
+//! `sobol/n` is `n` distinct tuples, and the untruncated order is every
+//! tuple exactly once, a permutation of the input
+//! (comprehension_forms.md §3.6, §7.5 N2). The walk of the sequence is
+//! bounded by the count asked for, and cells it has not reached by then
+//! follow in ascending order (`strategies::first_visits`),
+//! so a truncated order costs its count whatever the size of the input.
+//!
 //! Dimension 1 uses the degenerate direction numbers `V_i = 2^(32-i)`
 //! (the base-2 van der Corput in Gray-code order); dimensions 2..
 //! use the primitive-polynomial degree `s`, polynomial coefficient
@@ -39,7 +50,8 @@
 //!   in `tests::matches_published_joe_kuo_points`.
 
 use super::{
-    MultiIndex, Selection, Strategy, capped, index_fn_dim, index_fn_size, index_fn_supports_lookup,
+    MultiIndex, Selection, Strategy, first_visits, index_fn_dim, index_fn_size,
+    index_fn_supports_lookup,
 };
 use crate::iteration::comprehension::metadata::IndexFn;
 use crate::iteration::comprehension::strategy::StrategyName;
@@ -166,31 +178,33 @@ impl Strategy for Sobol {
     }
 }
 
-/// A 1-D Sobol walk over `0..total` positions, as one axis.
+/// A 1-D Sobol order of `0..total` positions, as one axis: the order
+/// over a one-axis lattice of that length.
 fn naive_sobol_positions(total: u64, truncation: Option<u64>) -> Vec<u64> {
-    if total == 0 {
-        return Vec::new();
-    }
-    let n = capped(truncation, total);
-    let dirs0 = direction_numbers(0); // 1-D Sobol direction numbers
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(n as usize);
-    let mut i = 1u64;
-    let mut attempts = 0u64;
-    let max_attempts = total.saturating_mul(8).max(64);
-    while (out.len() as u64) < n && attempts < max_attempts {
-        let pt = sobol_coord(i, &dirs0);
-        let idx = (pt * total as f64).floor() as u64;
-        let idx = idx.min(total - 1);
-        if seen.insert(idx) {
-            out.push(idx);
-        }
-        i += 1;
-        attempts += 1;
-    }
-    out
+    let axis = IndexFn::Lattice {
+        axis_sizes: vec![total],
+    };
+    sobol_multi_indices(&axis, truncation)
+        .into_iter()
+        .map(|mi| mi[0])
+        .collect()
 }
 
+/// The multi-indices of a Sobol order over `idx`, `truncation` of
+/// them.
+///
+/// Over a discrete input they are distinct cells, in the order the
+/// sequence first visits them, and every cell of the input when there
+/// is no truncation or it is at least the input's size: a permutation
+/// of the input (comprehension_forms.md §3.6, §7.5 N2). The sequence's
+/// points land in a cell already visited before every cell has been,
+/// and such a point is skipped; cells the sequence has not reached
+/// after `max(8·n, 256)` points follow in ascending order
+/// ([`first_visits`], which gives the bound and why it terminates in
+/// `O(n)` whatever the input's size).
+///
+/// Over a continuous or hybrid input they are the sequence's first
+/// `truncation` points, one per draw, none skipped.
 pub(crate) fn sobol_multi_indices(idx: &IndexFn, truncation: Option<u64>) -> Vec<MultiIndex> {
     try_sobol_multi_indices(idx, truncation).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -225,26 +239,18 @@ pub(crate) fn try_sobol_multi_indices(
     let dirs: Vec<[u32; BITS as usize + 1]> = (0..dim)
         .map(|d| direction_numbers(d.min(MAX_SOBOL_DIM - 1)))
         .collect();
-    let mut out = crate::derive_support::try_buffer_for(n, "order sobol")?;
-    let mut i = 1u64;
-    let mut seen_discrete = std::collections::HashSet::new();
-    let max_attempts = n.saturating_mul(8).max(256);
-    let mut attempts = 0u64;
-    let is_continuous = matches!(idx, IndexFn::Continuous { .. } | IndexFn::Hybrid { .. });
-
-    while (out.len() as u64) < n && attempts < max_attempts {
+    let cell_at = |i: u64| {
         let pt: Vec<f64> = dirs.iter().map(|d| sobol_coord(i, d)).collect();
-        let mi = point_to_multi_index(&pt, &axis_sizes, idx);
-        // Continuous points are never deduped; discrete points
-        // dedup through the set (short-circuit skips the insert
-        // for continuous, so the set stays empty there).
-        if is_continuous || seen_discrete.insert(mi.clone()) {
-            out.push(mi);
-        }
-        i += 1;
-        attempts += 1;
+        point_to_multi_index(&pt, &axis_sizes, idx)
+    };
+    if matches!(idx, IndexFn::Continuous { .. } | IndexFn::Hybrid { .. }) {
+        // A sampled point is a draw, not a cell of a lattice: each of
+        // the first `n` points is emitted.
+        let mut out = crate::derive_support::try_buffer_for(n, "order sobol")?;
+        out.extend((1..=n).map(cell_at));
+        return Ok(out);
     }
-    Ok(out)
+    first_visits(&axis_sizes, n, "order sobol", cell_at)
 }
 
 fn axis_sizes_for(idx: &IndexFn, dim: usize) -> Vec<u64> {
@@ -406,5 +412,71 @@ mod tests {
         };
         let out = sobol_multi_indices(&idx, Some(50));
         assert_eq!(out.len(), 50);
+    }
+
+    /// The cells the sequence's points `1..=points` fall in over the
+    /// lattice `axis_sizes`, each at its first visit.
+    fn sequence_first_visits(axis_sizes: &[u64], points: u64) -> Vec<MultiIndex> {
+        let idx = IndexFn::Lattice {
+            axis_sizes: axis_sizes.to_vec(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        (1..=points)
+            .map(|i| point_to_multi_index(&point(i, axis_sizes.len()), axis_sizes, &idx))
+            .filter(|mi| seen.insert(mi.clone()))
+            .collect()
+    }
+
+    /// Over a lattice the sequence covers, the order is the sequence's
+    /// own: each cell where a point first lands in it, and a truncated
+    /// order is a prefix of the untruncated one.
+    #[test]
+    fn a_covered_lattice_is_ordered_by_first_visit() {
+        for axis_sizes in [
+            vec![7],
+            vec![4, 4],
+            vec![3, 5],
+            vec![2, 3, 5],
+            vec![4, 6, 9],
+        ] {
+            let total: u64 = axis_sizes.iter().product();
+            let idx = IndexFn::Lattice {
+                axis_sizes: axis_sizes.to_vec(),
+            };
+            let whole = sobol_multi_indices(&idx, None);
+            assert_eq!(whole.len() as u64, total, "{axis_sizes:?}");
+            assert_eq!(
+                whole,
+                sequence_first_visits(&axis_sizes, total * 8),
+                "{axis_sizes:?}"
+            );
+            for n in 0..=total {
+                assert_eq!(
+                    sobol_multi_indices(&idx, Some(n)),
+                    whole[..n as usize],
+                    "{axis_sizes:?} sobol/{n}"
+                );
+            }
+        }
+    }
+
+    /// Over a lattice the sequence does not cover within its walk, the
+    /// cells it reaches keep their first-visit order and the cells it
+    /// misses follow in ascending order, so every cell is emitted once.
+    #[test]
+    fn an_uncovered_lattice_is_completed_in_ascending_order() {
+        let axis_sizes = [3u64; 5];
+        let idx = IndexFn::Lattice {
+            axis_sizes: axis_sizes.to_vec(),
+        };
+        let reached = sequence_first_visits(&axis_sizes, 243 * 8);
+        assert_eq!(reached.len(), 242, "the walk leaves cells unvisited");
+        let whole = sobol_multi_indices(&idx, None);
+        assert_eq!(whole.len(), 243);
+        assert_eq!(whole[..reached.len()], reached);
+        let missed = &whole[reached.len()..];
+        assert!(missed.is_sorted(), "{missed:?}");
+        let set: std::collections::HashSet<&MultiIndex> = whole.iter().collect();
+        assert_eq!(set.len(), 243);
     }
 }

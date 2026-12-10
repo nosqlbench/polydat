@@ -444,19 +444,42 @@ The closure tier and P3 keep a `None` mask per slot and propagate it the
 same way. Native code cannot represent a `None`, so both the interpreter's
 cone planner and P3's segment batcher decide one question: whether a `None`
 can arrive at a node's inputs. A node that tolerates a `None` input joins a
-cone or a segment only when no `None` can arrive at it: every input is a wire
-from another member, or comes from a source that always has a value, which is
-a coordinate or a literal constant. When it is fed by an extern, which may be
-unset or cleared, or sits downstream of one that has no value at build, it
-stays a closure step or an interpreter node with its exact semantics. A
-closure reads slot bits and cannot be told which slot is `None`, so a closure
-step for such a node evaluates the node over typed values whenever one of its
-inputs is `None`, as the interpreter does, and runs its closure otherwise
-(`compile::none_path`); `default_or`, `to_json` and a tile's render therefore
-answer alike on the interpreter, the closure tier and native. A `None` that
-arrives in native code anyway causes a panic naming
-the extern, which detects a violation of this rule, and never produces a
-wrong value.
+cone or a segment only when no `None` can arrive at it as the program is
+built: every input is a wire from another member, or comes from a source that
+always has a value, which is a coordinate or a literal constant. When it is
+fed by an extern, which may be unset or cleared, or sits downstream of one
+that has no value at build, it stays a closure step or an interpreter node
+with its exact semantics. A closure reads slot bits and cannot be told which
+slot is `None`, so a closure step for such a node evaluates the node over
+typed values whenever one of its inputs is `None`, as the interpreter does,
+and runs its closure otherwise (`compile::none_path`).
+
+A host can clear an extern after the build, and a `None` then arrives on a
+boundary input of a cone or a segment already formed. The run does not run
+its native code for that evaluation, and what it does instead depends on its
+members:
+
+- A run whose members all propagate a `None` answers `None` on every output.
+  Each member would answer `None` un-fused, so this is exact, and no member
+  runs.
+- A run with a member that takes a `None` itself evaluates its members one by
+  one over typed values, in order: a member that does not take a `None` and
+  has one among its inputs answers `None`, and every other member runs its
+  own evaluation, the one the interpreter runs. An interpreter cone does this
+  over the `Value`s it was called with (`JitConeNode::eval_members`); it
+  declares that it takes a `None`, so the interpreter hands it the inputs. A
+  P3 segment does it over the slots its native code would have written
+  (`none_path::SegmentPath`), a carrier as its bits and a by-reference value
+  into the scratch entry native code publishes that output from, with the
+  `None` mask set per output.
+
+When the extern has a value again, the run runs its native code. So
+`default_or`, `to_json` and a tile's render answer alike on the interpreter
+with cones off, in a cone, on the closure tier and on native, whenever the
+extern is cleared. For example, with `extern e: u64 = 3`,
+`h := hash(e + cycle)`, `s := default_or(h, 9)` and `j := to_json(h)`, the
+nodes are fused into one cone and one segment; after `e` is cleared, `h` is
+`None`, `s` is 9 and `j` is `null` on all of them.
 
 An unset extern answers for exactly the outputs that depend on it, on all
 four engines. A fusion unit runs whole, so every member of a unit depends
@@ -518,6 +541,11 @@ the node's input values decoded as the typed readers decode them.
   outputs, and the interpreter re-raises that report unchanged. A failure
   inside a fused node therefore reads exactly as the same failure reads on
   the native engine, and the cone does not appear as a frame of its own.
+- A cone or a P3 segment that evaluates its members over typed values
+  because a `None` arrived (§3.3) names the member that failed the same way.
+  The cone reports the values the member was called with, and the segment
+  names the member in its tracker slot before evaluating it, as its native
+  code does before a helper call.
 - Every native helper runs under `guarded`, so a helper's panic becomes the
   longjmp the kernel catches and never a process abort
   ([jit_boundary.md](jit_boundary.md)).
@@ -901,9 +929,10 @@ inside an engine, not refusals:
   computes": an unset extern on pure native.** The interpreter, the
   closure tier, and P3 return `None` for an output that depends on a
   cleared or never-set extern and propagate it (§3.3). They can do so
-  because a node that may receive a `None` is kept out of native code and
-  left as a closure. Pure native compiles the whole program to one
-  function and has no closure to keep such a node in, so instead of
+  because a run of native code that a `None` reaches is not run: it answers
+  `None`, or evaluates its members over typed values when one of them takes
+  a `None` itself. Pure native compiles the whole program to one
+  function and has no typed evaluation to fall back on, so instead of
   returning `None` it refuses that pull, naming the extern and telling the
   host to set it or to run the program on `native`; a pull of an output
   that does not depend on the extern is served as on the other engines.

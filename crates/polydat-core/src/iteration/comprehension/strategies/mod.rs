@@ -352,6 +352,82 @@ pub(crate) fn capped(truncation: Option<u64>, total: u64) -> u64 {
     truncation.map_or(total, |t| t.min(total))
 }
 
+/// The first `n` cells of the lattice `axis_sizes` in the order a point
+/// sequence first visits them, each cell once: the discrete form of a
+/// low-discrepancy order (`Halton`, `Sobol`; comprehension_forms.md
+/// §3.6). `cell_at(i)` is the cell the sequence's point `i` falls in,
+/// for `i` from 1, and must lie inside the lattice. The caller caps `n`
+/// at the lattice's size, so `n` distinct cells exist; `what` names the
+/// order in a refusal to hold `n` of them.
+///
+/// The result has exactly `n` cells and no cell twice, so with `n` the
+/// lattice's size it is a permutation of the lattice (§7.5 N2). It is
+/// built in two steps:
+///
+/// 1. **The walk.** Points `1, 2, …` are mapped to cells, and a cell
+///    is emitted the first time a point lands in it. The walk ends when
+///    `n` cells are out or after `max(8·n, 256)` points, whichever
+///    comes first. A sequence fills a lattice at an uneven rate (its
+///    points keep landing in cells already visited while a few cells
+///    wait), and no bound on the points a full cover takes holds for
+///    every lattice, dimension count and floating-point rounding of
+///    the cell boundaries, so the walk is bounded by the count asked
+///    for and not run to completion.
+/// 2. **The completion.** Cells the walk did not reach are emitted in
+///    ascending lattice order (the last axis varying fastest) until
+///    `n` are out.
+///
+/// It terminates and costs `O(n)` whatever the lattice's size: the walk
+/// reads at most `max(8·n, 256)` points, and the completion steps
+/// through the lattice from its first cell, where each step either
+/// emits a cell or passes one the walk emitted, of which there are
+/// fewer than `n`, so it stops within `n` steps. Nothing is allocated
+/// or scanned in proportion to the lattice, which is what lets
+/// `order halton/100` open over a product of any size.
+pub(crate) fn first_visits(
+    axis_sizes: &[u64],
+    n: u64,
+    what: &str,
+    mut cell_at: impl FnMut(u64) -> MultiIndex,
+) -> Result<Vec<MultiIndex>, String> {
+    let mut out = crate::derive_support::try_buffer_for(n, what)?;
+    let mut seen = std::collections::HashSet::new();
+    let walk = n.saturating_mul(8).max(256);
+    let mut point = 1u64;
+    while (out.len() as u64) < n && point <= walk {
+        let cell = cell_at(point);
+        if seen.insert(cell.clone()) {
+            out.push(cell);
+        }
+        point += 1;
+    }
+
+    let mut cell: MultiIndex = vec![0; axis_sizes.len()];
+    while (out.len() as u64) < n {
+        if !seen.contains(&cell) {
+            out.push(cell.clone());
+        }
+        if !next_cell(&mut cell, axis_sizes) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Advance `cell` to the next cell of the lattice `axis_sizes` in
+/// ascending order, the last axis varying fastest. `false` when `cell`
+/// was the last one, which leaves it at the first.
+fn next_cell(cell: &mut [u64], axis_sizes: &[u64]) -> bool {
+    for (value, size) in cell.iter_mut().zip(axis_sizes).rev() {
+        *value += 1;
+        if *value < *size {
+            return true;
+        }
+        *value = 0;
+    }
+    false
+}
+
 /// Dispatch a [`StrategyName`] to its concrete [`Strategy`]
 /// implementation. The returned trait object is stateless;
 /// callers can hold a single instance per strategy name for
@@ -574,8 +650,9 @@ mod tests {
         );
     }
 
-    /// Every strategy over a zip or a union emits positions within the
-    /// input, one axis as long as the input, and never fails.
+    /// Every strategy over a zip or a union emits every position of the
+    /// input exactly once, one axis as long as the input, and never
+    /// fails.
     #[test]
     fn one_axis_inputs_select_within_their_length() {
         let inputs = [
@@ -607,19 +684,228 @@ mod tests {
                     .collect();
                 let mut sorted = full.clone();
                 sorted.sort_unstable();
-                sorted.dedup();
-                assert!(
-                    full.iter().all(|p| *p < total),
-                    "{name:?} over {idx:?}: {full:?}"
+                assert_eq!(
+                    sorted,
+                    (0..total).collect::<Vec<_>>(),
+                    "{name:?} over {idx:?} is a permutation of its positions: {full:?}"
                 );
-                if !matches!(name, StrategyName::Halton | StrategyName::Sobol) {
+            }
+        }
+    }
+
+    /// The cells of `out` as a set, asserting none repeats.
+    fn distinct(out: &[MultiIndex]) -> std::collections::BTreeSet<MultiIndex> {
+        let set: std::collections::BTreeSet<MultiIndex> = out.iter().cloned().collect();
+        assert_eq!(set.len(), out.len(), "a cell repeats: {out:?}");
+        set
+    }
+
+    /// A sequence that reaches every cell is emitted in its own
+    /// first-visit order, with the cells it revisits skipped.
+    #[test]
+    fn first_visits_keep_the_sequence_order() {
+        // Points 1, 2, … land in cells 1, 2, 0, 1, 2, 0, … of one axis.
+        let out = first_visits(&[3], 3, "test", |i| vec![i % 3]).unwrap();
+        assert_eq!(out, vec![vec![1], vec![2], vec![0]]);
+        let out = first_visits(&[3], 2, "test", |i| vec![i % 3]).unwrap();
+        assert_eq!(out, vec![vec![1], vec![2]]);
+        // Every point but each fourth repeats cell [1, 1].
+        let cell = |i: u64| {
+            if i.is_multiple_of(4) {
+                vec![(i / 4) % 2, (i / 8) % 3]
+            } else {
+                vec![1, 1]
+            }
+        };
+        let out = first_visits(&[2, 3], 6, "test", cell).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                vec![1, 1],
+                vec![1, 0],
+                vec![0, 1],
+                vec![0, 2],
+                vec![1, 2],
+                vec![0, 0]
+            ]
+        );
+    }
+
+    /// A sequence that never leaves one cell is completed in ascending
+    /// lattice order, for every count up to the lattice's size, and the
+    /// walk is bounded by the count asked for.
+    #[test]
+    fn first_visits_complete_what_the_sequence_does_not_reach() {
+        let sizes = [2u64, 3, 2];
+        let mut points = 0u64;
+        let out = first_visits(&sizes, 12, "test", |_| {
+            points += 1;
+            vec![1, 2, 0]
+        })
+        .unwrap();
+        assert_eq!(points, 256, "the walk reads max(8 n, 256) points");
+        assert_eq!(out[0], vec![1, 2, 0]);
+        assert_eq!(out.len(), 12);
+        assert_eq!(distinct(&out).len(), 12);
+        let mut rest = out[1..].to_vec();
+        rest.sort();
+        assert_eq!(rest, out[1..], "the completion ascends");
+        assert_eq!(
+            &out[1..4],
+            [vec![0, 0, 0], vec![0, 0, 1], vec![0, 1, 0]],
+            "last axis fastest"
+        );
+        for n in 0..=12u64 {
+            let cut = first_visits(&sizes, n, "test", |_| vec![1, 2, 0]).unwrap();
+            assert_eq!(cut, out[..n as usize], "n = {n}");
+        }
+    }
+
+    /// Over a lattice whose size is past `u64`, with a sequence that
+    /// reaches a single cell, a count is filled in steps of that count:
+    /// the completion starts at the lattice's first cell and never
+    /// scans the lattice.
+    #[test]
+    fn first_visits_over_a_huge_lattice_cost_the_count() {
+        let sizes = vec![u64::MAX; 4];
+        let mut points = 0u64;
+        let out = first_visits(&sizes, 1000, "test", |_| {
+            points += 1;
+            vec![0, 0, 0, 5]
+        })
+        .unwrap();
+        assert_eq!(points, 8000);
+        assert_eq!(out.len(), 1000);
+        distinct(&out);
+        assert_eq!(out[0], vec![0, 0, 0, 5]);
+        assert_eq!(out[1], vec![0, 0, 0, 0]);
+        // 999 completed cells, passing the one the walk emitted.
+        assert_eq!(out[999], vec![0, 0, 0, 999]);
+    }
+
+    /// The lattices the low-discrepancy permutation tests cover: one
+    /// axis, two and three axes of equal and unequal sizes, sizes that
+    /// are and are not powers of the Halton bases (2, 3, 5) or of
+    /// Sobol's base 2, unit axes, and lattices of five and more axes,
+    /// among them those whose sequence leaves cells unvisited within
+    /// its walk (`[3; 5]` and `[9; 4]` under `Sobol`, `[2; 11]` under
+    /// `Halton`).
+    fn lattices() -> Vec<Vec<u64>> {
+        vec![
+            vec![1],
+            vec![2],
+            vec![7],
+            vec![16],
+            vec![100],
+            vec![4, 4],
+            vec![3, 3],
+            vec![2, 3],
+            vec![8, 27],
+            vec![3, 5],
+            vec![6, 4],
+            vec![10, 10],
+            vec![1, 7],
+            vec![7, 1],
+            vec![2, 2, 2],
+            vec![2, 3, 5],
+            vec![4, 6, 9],
+            vec![5, 7, 11],
+            vec![3, 1, 3, 2],
+            vec![3; 5],
+            vec![9; 4],
+            vec![2; 11],
+            vec![3, 4, 5, 6, 7],
+        ]
+    }
+
+    /// An untruncated `halton` or `sobol` is a permutation of the
+    /// lattice (comprehension_forms.md §7.5 N2): every position exactly
+    /// once, the same on every call.
+    #[test]
+    fn an_untruncated_low_discrepancy_order_visits_every_tuple_exactly_once() {
+        for name in [StrategyName::Halton, StrategyName::Sobol] {
+            for axis_sizes in lattices() {
+                let idx = IndexFn::Lattice {
+                    axis_sizes: axis_sizes.clone(),
+                };
+                let total = index_fn_size(&idx);
+                let strategy = for_name(name);
+                let full: Vec<u64> = strategy.select(&idx, total, None, None).iter().collect();
+                let mut sorted = full.clone();
+                sorted.sort_unstable();
+                assert_eq!(
+                    sorted,
+                    (0..total).collect::<Vec<_>>(),
+                    "{name:?} over {axis_sizes:?}"
+                );
+                let again: Vec<u64> = strategy.select(&idx, total, None, None).iter().collect();
+                assert_eq!(full, again, "{name:?} over {axis_sizes:?} is deterministic");
+                let past: Vec<u64> = strategy
+                    .select(&idx, total, Some(total + 5), None)
+                    .iter()
+                    .collect();
+                assert_eq!(
+                    full, past,
+                    "{name:?} over {axis_sizes:?}: a truncation past the lattice is the whole of it"
+                );
+            }
+        }
+    }
+
+    /// A truncated `halton/n` or `sobol/n` emits exactly `min(n, total)`
+    /// positions and none twice, for small counts, counts near the
+    /// lattice's size, and counts between.
+    #[test]
+    fn a_truncated_low_discrepancy_order_never_repeats() {
+        for name in [StrategyName::Halton, StrategyName::Sobol] {
+            for axis_sizes in lattices() {
+                let idx = IndexFn::Lattice {
+                    axis_sizes: axis_sizes.clone(),
+                };
+                let total = index_fn_size(&idx);
+                let strategy = for_name(name);
+                let counts = (0..=total).filter(|n| *n <= 40 || total - n <= 8 || n % 251 == 0);
+                for n in counts {
+                    let cut: Vec<u64> =
+                        strategy.select(&idx, total, Some(n), None).iter().collect();
+                    assert_eq!(cut.len() as u64, n, "{name:?}/{n} over {axis_sizes:?}");
+                    let mut sorted = cut.clone();
+                    sorted.sort_unstable();
+                    sorted.dedup();
                     assert_eq!(
                         sorted.len() as u64,
-                        total,
-                        "{name:?} over {idx:?} reaches every position: {full:?}"
+                        n,
+                        "{name:?}/{n} over {axis_sizes:?} repeats a position"
                     );
+                    assert!(cut.iter().all(|p| *p < total));
                 }
             }
         }
+    }
+
+    /// A truncated order over a lattice of 10^12 and of more than
+    /// `u64::MAX` cells emits its count of distinct positions without
+    /// reading the lattice.
+    #[test]
+    fn a_truncated_low_discrepancy_order_over_a_huge_lattice_is_distinct() {
+        for name in [StrategyName::Halton, StrategyName::Sobol] {
+            let idx = IndexFn::Lattice {
+                axis_sizes: vec![1_000_000, 1_000_000],
+            };
+            let total = index_fn_size(&idx);
+            let cut: Vec<u64> = for_name(name)
+                .select(&idx, total, Some(1000), None)
+                .iter()
+                .collect();
+            let set: std::collections::BTreeSet<u64> = cut.iter().copied().collect();
+            assert_eq!((cut.len(), set.len()), (1000, 1000), "{name:?}");
+        }
+        let wide = IndexFn::Lattice {
+            axis_sizes: vec![u64::MAX / 3; 3],
+        };
+        let cells = halton::halton_multi_indices(&wide, Some(500));
+        assert_eq!(distinct(&cells).len(), 500);
+        let cells = sobol::sobol_multi_indices(&wide, Some(500));
+        assert_eq!(distinct(&cells).len(), 500);
     }
 }

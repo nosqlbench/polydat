@@ -248,6 +248,11 @@ impl KernelCore {
         true
     }
 
+    /// A `None` entered the kernel or the last one left it. Nothing
+    /// here depends on which: every step is a closure, and whether one
+    /// can fail does not change.
+    fn none_presence_changed(&mut self) {}
+
     /// The program's identity: the step list, which every kernel created
     /// from the program and every fork shares, and no other program has.
     fn program_identity(&self) -> usize {
@@ -953,22 +958,16 @@ fn run_step(
             }
             return;
         };
-        let n_out = step.output_slots.len();
-        let mut output_none = vec![false; n_out];
-        path.run(
+        path.run_over(
             nodes,
+            &step.input_slots,
+            &step.output_slots,
+            buffer,
+            none,
             gather,
-            |i| none[step.input_slots[i]],
-            &mut scatter[..n_out],
-            &mut output_none,
+            scatter,
             scratch,
         );
-        for (i, &s) in step.output_slots.iter().enumerate() {
-            none[s] = output_none[i];
-            if !output_none[i] {
-                buffer[s] = scatter[i];
-            }
-        }
         return;
     }
     if matches!(step.op, StepOp::Copy) {

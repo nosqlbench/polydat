@@ -257,17 +257,22 @@ pub(crate) use kernel_accessors;
 /// both fusers apply — the interpreter's cone planner and the hybrid's
 /// segment batcher — so that what one admits the other admits.
 ///
-/// Fused code answers a `None` on a boundary input by making every one
-/// of its outputs `None`, because native code cannot carry one. That is
-/// none_semantics.md Rule 1 and it is the right answer for a node that propagates
-/// a `None`. It is the wrong answer for a node that *consumes* one and
+/// Native code cannot carry a `None`. A node that propagates one
+/// (none_semantics.md Rule 1) may join any run: a `None` on a boundary
+/// input makes every output of a run of such nodes `None`, which is
+/// what each of them answers un-fused. A node that *consumes* one and
 /// keeps going — `to_json` writes `null`, a tile's render writes
 /// `null` for a hole, a `printf` with an `Option` argument writes its
-/// own text — so such a node may join only when a `None` cannot arrive
-/// at it: every one of its inputs comes from inside, or from a source
-/// that always has a value ([`never_none`]). Then either no boundary
-/// input is `None` and the run proceeds normally, or one is and the
-/// whole run answers `None` without any member running at all.
+/// own text — may join only when a `None` cannot arrive at it as the
+/// program is built: every one of its inputs comes from inside, or
+/// from a source that always has a value ([`never_none`]).
+///
+/// A host can still clear an extern upstream of such a run after the
+/// build. The run then holds a member whose answer to the `None` is not
+/// `None`, so it does not run its native code: it evaluates its members
+/// one by one over typed values, which gives what the un-fused nodes
+/// give (the interpreter's cone node in `cone`, a native segment's
+/// `none_path::SegmentPath`).
 ///
 /// `eligible` is indexed by node and filled in topological order, so a
 /// node's producers are decided before it is. The first `coordinates`
@@ -1052,10 +1057,23 @@ macro_rules! shared_core_methods {
                 }
             }
             self.externs.return_changed(changed);
+            self.refresh_any_none();
+        }
+
+        /// Recompute whether any slot holds `None`, after an extern's
+        /// value changed. When the last one leaves, the mask is
+        /// cleared, and when the answer changes the core is told
+        /// (`none_presence_changed`), since what a step does with a
+        /// `None` present may differ from what it does without one.
+        #[inline]
+        fn refresh_any_none(&mut self) {
             let was = self.any_none;
             self.any_none = self.externs.any_unset();
             if was && !self.any_none {
                 self.none.fill(false);
+            }
+            if was != self.any_none {
+                self.none_presence_changed();
             }
         }
 
@@ -1078,11 +1096,7 @@ macro_rules! shared_core_methods {
 
         fn extern_written(&mut self, slot: usize, unset: bool) {
             self.none[slot] = unset;
-            let was = self.any_none;
-            self.any_none = self.externs.any_unset();
-            if was && !self.any_none {
-                self.none.fill(false);
-            }
+            self.refresh_any_none();
             self.dirty_input(slot);
             self.drive.stale = true;
         }
@@ -1469,6 +1483,37 @@ impl Attribution {
         buffer: &[u64],
         none: Option<&[bool]>,
     ) -> String {
+        let inputs = self.inputs_of(step, buffer, none);
+        self.enriched(payload, step, &inputs)
+    }
+
+    /// [`Self::reraise`] for a node that was evaluated over typed
+    /// values outside any buffer: `inputs` are the values it was called
+    /// with, printed as the interpreter prints them. An interpreter
+    /// cone uses it for a member it evaluates un-fused (engines.md
+    /// §3.3).
+    #[cfg(feature = "jit")]
+    pub(crate) fn reraise_values(
+        &self,
+        payload: Box<dyn std::any::Any + Send>,
+        step: usize,
+        inputs: &[crate::ast::Value],
+    ) -> ! {
+        let inputs: Vec<String> = inputs
+            .iter()
+            .map(crate::kernel::engines::format_value_for_diag)
+            .collect();
+        crate::kernel::engines::reraise_enriched(self.enriched(payload, step, &inputs))
+    }
+
+    /// The enriched message for a failure of `step`, whose inputs are
+    /// already printed.
+    fn enriched(
+        &self,
+        payload: Box<dyn std::any::Any + Send>,
+        step: usize,
+        inputs: &[String],
+    ) -> String {
         let site = self.sites.get(step);
         let name = site
             .map(|s| s.name.clone())
@@ -1476,7 +1521,6 @@ impl Attribution {
         let outputs: Vec<&str> = site
             .map(|s| s.outputs.iter().map(String::as_str).collect())
             .unwrap_or_default();
-        let inputs = self.inputs_of(step, buffer, none);
-        crate::kernel::engines::enrich_panic(payload, &name, &outputs, &self.context, &inputs)
+        crate::kernel::engines::enrich_panic(payload, &name, &outputs, &self.context, inputs)
     }
 }

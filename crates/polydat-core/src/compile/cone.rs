@@ -98,14 +98,20 @@ mod jit_impl {
         out_slots: Vec<usize>,
         in_types: Vec<PortType>,
         out_types: Vec<PortType>,
-        /// The original member nodes — kept alive for the LUT /
-        /// constant memory the native code references, and walked
-        /// by identity hashing (`fusion_subgraph`).
+        /// The original member nodes, in topological order — kept alive
+        /// for the LUT / constant memory the native code references,
+        /// walked by identity hashing (`fusion_subgraph`), and
+        /// evaluated one by one when a `None` arrives
+        /// ([`Self::eval_members`]).
         members: Vec<Box<dyn PolydatNode>>,
         /// Local member wiring (`Input(i)` = this node's i-th
         /// outer input; `NodeOutput(j, p)` = member j) — the
         /// stored subgraph identity hashing recurses through.
         sub_wiring: Vec<Vec<WireSource>>,
+        /// A member takes a `None` input itself (none_semantics.md
+        /// Rule 2), so the cone takes one too and evaluates its members
+        /// un-fused when one arrives (engines.md §3.3).
+        takes_none: bool,
         /// Per output port: (local member index, member port).
         out_ports: Vec<(usize, usize)>,
         /// The finalized code and the kits it calls, kept alive for
@@ -127,6 +133,17 @@ mod jit_impl {
                 wiring: &self.sub_wiring,
                 out_ports: &self.out_ports,
             })
+        }
+
+        /// A cone with a member that takes a `None` input itself takes
+        /// one too: the interpreter hands it the inputs as they are and
+        /// it evaluates its members un-fused ([`Self::eval_members`]).
+        /// A cone whose members all propagate a `None` does not, so
+        /// the interpreter answers `None` for it without calling it
+        /// (none_semantics.md Rule 1), which is what every member
+        /// answers un-fused.
+        fn accepts_none_inputs(&self) -> bool {
+            self.takes_none
         }
 
         /// The state owns the cone's slot buffer and its members'
@@ -172,6 +189,11 @@ mod jit_impl {
         /// call, the native code runs, and every output is copied out
         /// as an owned `Value` (the interpreter never holds a reference
         /// into a buffer).
+        ///
+        /// Native code cannot carry a `None`. A cone that takes one
+        /// ([`Self::accepts_none_inputs`](PolydatNode::accepts_none_inputs))
+        /// evaluates its members un-fused when an input is `None`; the
+        /// interpreter never calls any other cone with one.
         fn eval_with(
             &self,
             buf: &mut Vec<u64>,
@@ -179,6 +201,9 @@ mod jit_impl {
             inputs: &[Value],
             outputs: &mut [Value],
         ) {
+            if self.takes_none && inputs.iter().any(|v| matches!(v, Value::None)) {
+                return self.eval_members(inputs, outputs);
+            }
             buf.clear();
             buf.resize(self.total_slots + 1, 0);
             for (i, v) in inputs.iter().enumerate() {
@@ -233,6 +258,51 @@ mod jit_impl {
             }
             for (k, slot) in self.out_slots.iter().enumerate() {
                 outputs[k] = crate::compile::marshal::decode_output(buf, *slot, self.out_types[k]);
+            }
+        }
+
+        /// Evaluate the members one by one over `Value`s, in their
+        /// order, as the interpreter evaluates them un-fused
+        /// (`EngineCore::eval_node`): a member that does not take a
+        /// `None` and has one among its inputs answers `None` on every
+        /// output without running (none_semantics.md Rule 1), and every
+        /// other member runs its own `eval`. This is the cone's answer
+        /// when a `None` arrives on its boundary, which its native code
+        /// cannot carry.
+        ///
+        /// A member's failure is re-raised attributed to the member,
+        /// with the values it was called with, as the native path
+        /// attributes one (engines.md §3.4).
+        ///
+        /// Kept out of line: it runs only while an extern is cleared,
+        /// and the native path it is called from runs every cycle.
+        #[cold]
+        #[inline(never)]
+        fn eval_members(&self, inputs: &[Value], outputs: &mut [Value]) {
+            let mut values: Vec<Vec<Value>> = Vec::with_capacity(self.members.len());
+            for (m, member) in self.members.iter().enumerate() {
+                let ins: Vec<Value> = self.sub_wiring[m]
+                    .iter()
+                    .map(|src| match src {
+                        WireSource::Input(i) => inputs[*i].clone(),
+                        WireSource::NodeOutput(j, p) => values[*j][*p].clone(),
+                    })
+                    .collect();
+                let mut outs = vec![Value::None; member.meta().outs.len()];
+                if member.accepts_none_inputs() || !ins.iter().any(|v| matches!(v, Value::None)) {
+                    let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        member.eval(&ins, &mut outs)
+                    }));
+                    drop(capture);
+                    if let Err(payload) = outcome {
+                        self.attribution.reraise_values(payload, m, &ins);
+                    }
+                }
+                values.push(outs);
+            }
+            for (k, (j, p)) in self.out_ports.iter().enumerate() {
+                outputs[k] = values[*j][*p].clone();
             }
         }
     }
@@ -377,13 +447,16 @@ mod jit_impl {
 
         let (lifecycles, volatile) = classify_lifecycles(dag);
         // Eligibility in topological order, because the None rule
-        // (engines.md §3.3) for a None-tolerant node depends on its sources: the
-        // kernel guard makes a fused cone None whenever a boundary
-        // input is None, so a node that would have seen the None and
-        // produced a value (`tile_encode` writes `null`, `to_json`
-        // keeps going) may join only when every input is an intra-cone
-        // wire from an eligible node, where no None can arrive. Every
-        // other node is guarded the same way fused or not.
+        // (engines.md §3.3) for a None-tolerant node depends on its
+        // sources: native code cannot carry a None, so a node that
+        // would see one and produce a value (`tile_encode` writes
+        // `null`, `to_json` keeps going) may join only when every input
+        // is an intra-cone wire from an eligible node or a source that
+        // always has a value, where no None can arrive as the program
+        // is built. A cone that holds such a node evaluates its members
+        // un-fused if a host later clears an extern upstream of it
+        // (`JitConeNode::eval_members`). Every other node answers None
+        // for a None fused or not.
         let mut eligible: Vec<bool> = vec![false; n];
         // Why each node is not in a cone, for the nodes that end in
         // none ([`Kernel::regions`](crate::Kernel::regions)). An
@@ -393,8 +466,8 @@ mod jit_impl {
         // Whether a node is downstream of an extern with no value at
         // build, so that a `None` is what reaches it. A node that
         // takes one itself stays out of a cone then, as it stays out
-        // of a native segment (`hybrid`): fused, the cone would answer
-        // `None` for it.
+        // of a native segment (`hybrid`): its cone would never run its
+        // native code.
         let mut reads_unset: Vec<bool> = vec![false; n];
         for i in 0..n {
             reads_unset[i] = dag.wiring[i].iter().any(|src| match src {
@@ -449,7 +522,7 @@ mod jit_impl {
             .collect();
         // Nor does a node that reads an extern a host can clear share
         // one with a node that does not depend on it: a `None` on a
-        // cone's boundary makes every output of the cone `None`, and it
+        // cone's boundary is answered by the cone as a whole, and it
         // must reach only the outputs that depend on the extern.
         let class: Vec<u64> = volatile.iter().map(|&v| v as u64).collect();
         let unset_read = crate::compile::externs::unset_read_inputs(
@@ -1122,6 +1195,7 @@ mod jit_impl {
             out_slots,
             in_types: plan.in_types.clone(),
             out_types: plan.out_types.clone(),
+            takes_none: sub.nodes.iter().any(|nd| nd.accepts_none_inputs()),
             members: sub.nodes,
             sub_wiring: sub.wiring,
             out_ports,
