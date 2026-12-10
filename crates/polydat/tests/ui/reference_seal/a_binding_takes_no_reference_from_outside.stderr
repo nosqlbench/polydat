@@ -1,0 +1,5 @@
+error[E0594]: cannot assign to data in a `&` reference
+  --> tests/ui/reference_seal/a_binding_takes_no_reference_from_outside.rs:12:5
+   |
+12 |     drive.coordinates()[0] = x;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot assign

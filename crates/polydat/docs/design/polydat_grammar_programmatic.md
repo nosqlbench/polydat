@@ -516,10 +516,13 @@ compiled once; each evaluation afterwards is a pull.
   `CoordinateSlot` for a coordinate, `ConstSlot` for a const, and
   `TypeMismatch` for a value that does not convert to the input's type.
 - `eval()` pulls the output and returns its value.
-- `is_true()` pulls the output and reads it as a truth value: a `Bool`
-  as itself, an `F64` as true when it is not `0.0`, and every other value
-  as true when its `u64` reading is not `0`. Comparisons and `&&`/`||`
-  produce `u64` `0` or `1`, which this reads directly.
+- `is_true()` pulls the output and reads it as a truth value by the
+  rule a tile's branch is decided by ([polytile.md](polytile.md) §5.8):
+  `None`, `false`, a zero number of any width, `""`, `"0"`, `"false"`,
+  and an empty byte string, JSON array, JSON object or vector are false,
+  a JSON value is read as the value it holds, and every other value is
+  true. Comparisons and `&&`/`||` produce `u64` `0` or `1`, which this
+  reads directly.
 - `kernel()` is the subscope's kernel, for a host that writes a batch of
   inputs through the `Kernel` trait.
 

@@ -252,15 +252,15 @@ impl ScopedExpr {
         self.kernel.pull(&self.output)
     }
 
-    /// Evaluate as a boolean — the default truthiness sense. Polydat
-    /// comparisons / `&&` / `||` yield `U64` `0/1` (not `Bool`), so
-    /// truthiness is "non-zero".
+    /// Evaluate as a truth value, by the one rule a tile's branch is
+    /// decided by (polytile.md §5.8): `None`, `false`, a zero number of
+    /// any width, `""`, `"0"`, `"false"`, and an empty byte string,
+    /// JSON array, JSON object or vector are false; a JSON value is read
+    /// as the value it holds; everything else is true. Comparisons and
+    /// `&&` / `||` yield `U64` `0` or `1`, which this reads directly.
     pub fn is_true(&mut self) -> bool {
-        match self.eval() {
-            Value::Bool(b) => b,
-            Value::F64(v) => v != 0.0,
-            v => v.as_u64() != 0,
-        }
+        let value = self.eval();
+        crate::library::tile_render::truthy_of(crate::ast::ValueRef::from(&value))
     }
 }
 

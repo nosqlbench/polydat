@@ -118,31 +118,25 @@ fn __u32_to_string(input: u32) -> String {
 // Narrowing is never automatic (scope_model.md §"Type stability"):
 // a shared cell keeps ONE type for life, and a lossy f64→u64
 // conversion changes semantics, so it must be the author's explicit
-// act. Both casts SATURATE — negative / NaN → 0, above u64::MAX →
-// u64::MAX — so a workload expression can never panic on range;
-// an out-of-range input is a workload-logic question, not a crash.
+// act. Every float-to-u64 node SATURATES a number — negative → 0,
+// above u64::MAX → u64::MAX — so a workload expression never panics
+// on range; an out-of-range input is a workload-logic question, not a
+// crash. NaN is not a number and has no integer: it is `None`
+// (none_semantics.md, "Nodes that answer None").
 
-/// Truncate an `f64` toward zero into a `u64` (saturating; NaN → 0).
-/// The explicit escape hatch for writing an f64 expression (e.g.
-/// `floor_decade(...)`) into a u64-typed cell or port.
+/// Truncate an `f64` toward zero into a `u64` (saturating; NaN →
+/// `None`). The explicit escape hatch for writing an f64 expression
+/// (e.g. `floor_decade(...)`) into a u64-typed cell or port.
 #[crate::polydat_node(category = Conversions)]
-fn trunc_u64(input: f64) -> u64 {
-    if input.is_nan() {
-        0
-    } else {
-        input.trunc().max(0.0).min(u64::MAX as f64) as u64
-    }
+fn trunc_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then_some(input as u64)
 }
 
-/// Round an `f64` half-away-from-zero into a `u64` (saturating;
-/// NaN → 0). Rounding twin of `trunc_u64`.
+/// Round an `f64` half-away-from-zero into a `u64` (saturating; NaN →
+/// `None`). Rounding twin of `trunc_u64`.
 #[crate::polydat_node(category = Conversions)]
-fn round_u64(input: f64) -> u64 {
-    if input.is_nan() {
-        0
-    } else {
-        input.round().max(0.0).min(u64::MAX as f64) as u64
-    }
+fn round_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then(|| input.round() as u64)
 }
 
 // =================================================================
@@ -263,7 +257,8 @@ fn __str_to_f64(input: &str) -> f64 {
 ///
 /// Signature: `f64_to_u64(input: f64) -> (u64)`
 ///
-/// Explicit conversion that truncates the fractional part toward zero.
+/// Explicit conversion that truncates the fractional part toward zero,
+/// saturating at `0` and `u64::MAX`; NaN has no integer and is `None`.
 /// Use after distribution sampling or lerp when you need a discrete
 /// integer result: `f64_to_u64(lerp(t, 0.0, 1000.0))`. For
 /// round-to-nearest, floor, or ceil semantics, use the dedicated
@@ -271,32 +266,37 @@ fn __str_to_f64(input: &str) -> f64 {
 ///
 /// JIT level: P3 (native lowering, `JitOp::F64ToU64`).
 #[crate::polydat_node(category = Conversions)]
-fn f64_to_u64(input: f64) -> u64 {
-    input as u64
+fn f64_to_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then_some(input as u64)
 }
 
+/// Round f64 half away from zero to u64, saturating at `0` and
+/// `u64::MAX`; NaN has no integer and is `None`.
 #[crate::polydat_node(category = Conversions)]
-fn round_to_u64(input: f64) -> u64 {
-    input.round() as u64
+fn round_to_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then(|| input.round() as u64)
 }
 
+/// Floor f64 to u64, saturating at `0` and `u64::MAX`; NaN has no
+/// integer and is `None`.
 #[crate::polydat_node(category = Conversions)]
-fn floor_to_u64(input: f64) -> u64 {
-    input.floor() as u64
+fn floor_to_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then(|| input.floor() as u64)
 }
 
 /// Ceiling f64 to u64 (round toward positive infinity).
 ///
 /// Signature: `ceil_to_u64(input: f64) -> (u64)`
 ///
-/// Always rounds up. Use when the discrete result must be at least as
-/// large as the continuous input, for example computing a minimum
+/// Always rounds up, saturating at `0` and `u64::MAX`; NaN has no
+/// integer and is `None`. Use when the discrete result must be at least
+/// as large as the continuous input, for example computing a minimum
 /// allocation size or page count from a byte length.
 ///
 /// JIT level: P3 (native lowering, `JitOp::CeilToU64`).
 #[crate::polydat_node(category = Conversions)]
-fn ceil_to_u64(input: f64) -> u64 {
-    input.ceil() as u64
+fn ceil_to_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then(|| input.ceil() as u64)
 }
 
 /// Discretize: bin a continuous f64 into N equal-width buckets.
@@ -492,6 +492,30 @@ mod tests {
         let mut out = [Value::None];
         node.eval(&[Value::F64(3.1)], &mut out);
         assert_eq!(out[0].as_u64(), 4);
+    }
+
+    /// NaN has no integer: every float-to-u64 node answers `None` for
+    /// it, and saturates a number out of range.
+    #[test]
+    fn a_float_to_u64_of_nan_is_none() {
+        let nodes: [Box<dyn PolydatNode>; 6] = [
+            Box::new(F64ToU64::new()),
+            Box::new(RoundToU64::new()),
+            Box::new(FloorToU64::new()),
+            Box::new(CeilToU64::new()),
+            Box::new(TruncU64::new()),
+            Box::new(RoundU64::new()),
+        ];
+        for node in &nodes {
+            assert!(node.may_answer_none(), "{}", node.meta().name);
+            let mut out = [Value::U64(7)];
+            node.eval(&[Value::F64(f64::NAN)], &mut out);
+            assert_eq!(out[0], Value::None, "{}", node.meta().name);
+            node.eval(&[Value::F64(-3.5)], &mut out);
+            assert_eq!(out[0], Value::U64(0), "{}", node.meta().name);
+            node.eval(&[Value::F64(f64::INFINITY)], &mut out);
+            assert_eq!(out[0], Value::U64(u64::MAX), "{}", node.meta().name);
+        }
     }
 
     #[test]
@@ -804,7 +828,7 @@ mod tests {
         t.eval(&[Value::F64(-5.0)], &mut out);
         assert_eq!(out[0].as_u64(), 0, "negative saturates to 0");
         r.eval(&[Value::F64(f64::NAN)], &mut out);
-        assert_eq!(out[0].as_u64(), 0, "NaN saturates to 0");
+        assert_eq!(out[0], Value::None, "NaN has no integer");
         t.eval(&[Value::F64(f64::INFINITY)], &mut out);
         assert_eq!(out[0].as_u64(), u64::MAX, "overflow saturates to MAX");
     }

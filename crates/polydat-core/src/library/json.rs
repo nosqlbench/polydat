@@ -164,14 +164,15 @@ fn json_to_str(input: &serde_json::Value) -> String {
 /// Serialize a JSON value to a pretty-printed string.
 #[crate::polydat_node(category = Json)]
 fn json_to_str_pretty(input: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(input).unwrap_or_default()
+    serde_json::to_string_pretty(input).expect("a JSON value always serializes")
 }
 
-/// Parse a JSON string into a JSON value.
+/// Parse a JSON string into a JSON value, or `None` for text that is
+/// not JSON: it denotes no value, and JSON's `null` is a value a
+/// document can hold (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = Json)]
-fn str_to_json(input: &str) -> std::sync::Arc<serde_json::Value> {
-    let parsed = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
-    std::sync::Arc::new(parsed)
+fn str_to_json(input: &str) -> Option<std::sync::Arc<serde_json::Value>> {
+    serde_json::from_str(input).ok().map(std::sync::Arc::new)
 }
 
 /// Escape a string for safe embedding in a JSON string value.
@@ -184,7 +185,7 @@ fn str_to_json(input: &str) -> std::sync::Arc<serde_json::Value> {
 #[crate::polydat_node(category = Json)]
 fn escape_json(input: String) -> String {
     // serde_json::to_string adds quotes; strip them for interior-only.
-    let json_str = serde_json::to_string(&input).unwrap_or_default();
+    let json_str = serde_json::to_string(&input).expect("a string always serializes");
     json_str[1..json_str.len() - 1].to_string()
 }
 
@@ -194,14 +195,16 @@ fn escape_json(input: String) -> String {
 
 /// Extract a field from a JSON object by key.
 ///
-/// Extract a single field by key from a JSON object input.
-/// Returns the field's value (or `null` if missing).
+/// Extract a single field by key from a JSON object input. Returns
+/// the field's value, which is `null` for a field that holds `null`,
+/// and `None` for a field the object does not have, or an input that
+/// is not an object (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = Json)]
 fn json_field(
     input: &serde_json::Value,
     key: crate::derive_support::Const<&str>,
-) -> std::sync::Arc<serde_json::Value> {
-    std::sync::Arc::new(input.get(*key).cloned().unwrap_or(serde_json::Value::Null))
+) -> Option<std::sync::Arc<serde_json::Value>> {
+    input.get(*key).cloned().map(std::sync::Arc::new)
 }
 
 // =================================================================
@@ -253,7 +256,12 @@ pub(crate) fn json_of_ref(v: ValueRef<'_>) -> serde_json::Value {
 /// scalars render naturally), useful when the upstream wire is
 /// heterogeneous (e.g. a body extern that sometimes carries a
 /// string, sometimes a JSON value).
-#[crate::polydat_node(category = Json)]
+///
+/// A `None` input is `None` (none_semantics.md Rule 1): the text of a
+/// value that is not there is no text, not the empty string, so
+/// `str_eq(json_text(body), "")` is `None` for a body that never
+/// arrived and `1` only for one that holds nothing.
+#[crate::polydat_node(category = Json, propagates_none)]
 fn json_text(input: Value) -> String {
     json_text_of(&input)
 }
@@ -270,7 +278,8 @@ pub(crate) fn json_text_into<W: std::fmt::Write>(input: &Value, out: &mut W) {
     json_text_ref_into(ValueRef::from(input), out);
 }
 
-/// `json_text` over a borrowed view, into any sink.
+/// `json_text` over a borrowed view, into any sink. The node never
+/// reaches here with `None`, which the kernel propagates for it.
 pub(crate) fn json_text_ref_into<W: std::fmt::Write>(input: ValueRef<'_>, out: &mut W) {
     match input {
         ValueRef::Json(j) => {
@@ -321,45 +330,53 @@ fn walk_json_leaves<W: std::fmt::Write>(j: &serde_json::Value, out: &mut W, firs
 /// evaluator, custom metrics, etc.) without forcing string
 /// round-trips through the metric reader.
 ///
-/// Robust extraction rules:
+/// Extraction rules:
 /// - Body shape `[{...}, {...}, ...]`: walks each row, looks up the
-///   column by name, parses as i32 via `json_value_as_i32`.
+///   column by name, reads it as i32 via `json_value_as_i32`.
 /// - Body shape `{ "rows": [...] }`: walks `rows`; same per-row
 ///   extraction as above. Matches common envelope formats (Jolokia,
 ///   HTTP wrappers).
 /// - Body shape `{ "key": value, ... }` (single row at top level):
 ///   produces a single-element vector.
-/// - Non-JSON input: empty vector. This preserves the "no values
-///   extracted" diagnostic at the evaluator instead of panicking
-///   here.
+/// - An empty array, or an envelope whose `rows` is empty, is a body
+///   with no rows, and its column is the empty vector.
 ///
-/// Rows whose column is absent / null / unparseable contribute
-/// nothing (no zero-fill, no error). Mirrors the legacy host-side
-/// `extract_indices_from_json` JSON-walk so workloads can swap to
-/// this typed-wire path without recall-value drift.
+/// Missing data is `None`, never a shorter list or an empty one
+/// (none_semantics.md, "Nodes that answer None"):
+/// - A `None` body, one that never arrived, is `None` (Rule 1).
+/// - A body that is not JSON, or JSON of another shape (a number, a
+///   string, an array that holds something other than rows), is
+///   `None`: it has no column to read.
+/// - A row whose column is absent, `null`, or not an integer in the
+///   i32 range makes the whole result `None`. A list silently short
+///   one entry is a wrong count everywhere downstream, which is why
+///   `str_to_vec_i32` refuses to drop one too; so
+///   `vec_set_eq_i32(body_column_i32(body, "id"), expected)` is `None`
+///   for a response that never arrived or lacks the column, never `1`.
 ///
-/// The body is a PolyWire so the non-Json fallback ("empty vector,
-/// no panic") applies; `column` is a const string with no default
-/// (required workload arg).
-#[crate::polydat_node(category = Json)]
-fn body_column_i32(body: Value, column: crate::derive_support::Const<&str>) -> Vec<i32> {
-    let json = match &body {
-        Value::Json(j) => j,
-        _ => return Vec::new(),
-    };
-    extract_column_i32(json, column.0)
+/// `column` is a const string with no default (required workload arg).
+#[crate::polydat_node(category = Json, propagates_none)]
+fn body_column_i32(body: Value, column: crate::derive_support::Const<&str>) -> Option<Vec<i32>> {
+    match &body {
+        Value::Json(j) => extract_column_i32(j, column.0),
+        _ => None,
+    }
 }
 
 /// Walk a JSON value extracting `column` from every row. Handles
 /// top-level array, `{ rows: [...] }` envelope, and bare object
 /// forms — the same shapes adapter `ResultBody::to_json()` produces
-/// across CQL / HTTP / stdout drivers.
-fn extract_column_i32(json: &serde_json::Value, column: &str) -> Vec<i32> {
+/// across CQL / HTTP / stdout drivers. `None` when any row lacks the
+/// column or holds a value that is not an i32, and when the value is
+/// of no row shape.
+fn extract_column_i32(json: &serde_json::Value, column: &str) -> Option<Vec<i32>> {
+    let rows_of = |rows: &[serde_json::Value]| -> Option<Vec<i32>> {
+        rows.iter()
+            .map(|row| json_value_as_i32(row.get(column)?))
+            .collect()
+    };
     match json {
-        serde_json::Value::Array(rows) => rows
-            .iter()
-            .filter_map(|row| json_value_as_i32(row.get(column)?))
-            .collect(),
+        serde_json::Value::Array(rows) => rows_of(rows),
         serde_json::Value::Object(obj) => {
             // Two shapes can land here: an envelope object with a
             // `rows` array (preferred), or a single row object
@@ -367,35 +384,22 @@ fn extract_column_i32(json: &serde_json::Value, column: &str) -> Vec<i32> {
             // Try envelope first to match the common
             // `{rows: [...]}` shape adapters use.
             if let Some(serde_json::Value::Array(rows)) = obj.get("rows") {
-                return rows
-                    .iter()
-                    .filter_map(|row| json_value_as_i32(row.get(column)?))
-                    .collect();
+                return rows_of(rows);
             }
-            obj.get(column)
-                .and_then(json_value_as_i32)
-                .map(|n| vec![n])
-                .unwrap_or_default()
+            obj.get(column).and_then(json_value_as_i32).map(|n| vec![n])
         }
-        _ => Vec::new(),
+        _ => None,
     }
 }
 
-/// Parse a JSON value as i32 with the same tolerance the legacy
-/// `json_field_as_i64` extractor used: number→cast, string→parse,
-/// bool/null/object/array→skip. Out-of-range numerics saturate to
-/// the closest i32 boundary; preserves the legacy "best-effort"
-/// behaviour rather than silently dropping rows.
+/// Read a JSON value as an i32: an integer number in range, or a
+/// string that parses as one. `None` for anything else: a number
+/// outside the i32 range or with a fraction, `null`, a boolean, an
+/// object or an array. A value that is not the column's integer is
+/// not read as the nearest one.
 fn json_value_as_i32(v: &serde_json::Value) -> Option<i32> {
     match v {
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .map(|i| i.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
-            .or_else(|| n.as_u64().map(|u| u.min(i32::MAX as u64) as i32))
-            .or_else(|| {
-                n.as_f64()
-                    .and_then(|f| if f.is_finite() { Some(f as i32) } else { None })
-            }),
+        serde_json::Value::Number(n) => n.as_i64().and_then(|i| i32::try_from(i).ok()),
         serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
         _ => None,
     }
@@ -408,28 +412,32 @@ fn json_value_as_i32(v: &serde_json::Value) -> Option<i32> {
 /// L2-normalize a bracket-encoded float vector string `[1.0,2.0,3.0]`.
 ///
 /// Parses the bracket-format vector, computes the L2 norm, and returns
-/// a normalized vector in the same bracket format. Passes through
-/// unchanged if the input is not bracket-encoded or the norm is
-/// effectively zero.
+/// a normalized vector in the same bracket format. A vector whose norm
+/// is effectively zero (the zero vector, or `[]`) has no direction and
+/// passes through unchanged.
+///
+/// Text that is not a bracketed list of numbers, or a list with an
+/// element that is not a number, is `None` (none_semantics.md, "Nodes
+/// that answer None"): it is not a vector, so it has no normalization,
+/// and dropping the element that does not parse would answer a vector
+/// of another dimension.
 ///
 /// Signature: `normalize_vector(vector: str) -> (output: str)`
 #[crate::polydat_node(category = Json)]
-fn normalize_vector(vector: &str) -> String {
-    let trimmed = vector.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
-        return vector.to_string();
+fn normalize_vector(vector: &str) -> Option<String> {
+    let (inner, count) = bracketed(vector)?;
+    let mut values: Vec<f64> = Vec::with_capacity(count);
+    if count > 0 {
+        for v in inner.split(',') {
+            values.push(v.trim().parse::<f64>().ok()?);
+        }
     }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let values: Vec<f64> = inner
-        .split(',')
-        .filter_map(|v| v.trim().parse::<f64>().ok())
-        .collect();
     let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt();
     if norm < 1e-15 {
-        return vector.to_string();
+        return Some(vector.to_string());
     }
     let normalized: Vec<String> = values.iter().map(|v| format!("{}", v / norm)).collect();
-    format!("[{}]", normalized.join(","))
+    Some(format!("[{}]", normalized.join(",")))
 }
 
 /// Generate a deterministic f64 vector as a bracket-encoded JSON array string.
@@ -465,41 +473,43 @@ fn random_vector(
 // Array inspection: operate on bracket-encoded arrays like [1,2,3]
 // =================================================================
 
+/// The inside of a bracket-encoded array string and how many elements
+/// it holds, its comma-separated parts: `0` for `[]`, and `None` for
+/// text that is not bracketed. Nothing is allocated: a node reading
+/// one element walks to it.
+fn bracketed(input: &str) -> Option<(&str, usize)> {
+    let inner = input.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let count = if inner.trim().is_empty() {
+        0
+    } else {
+        inner.bytes().filter(|&b| b == b',').count() + 1
+    };
+    Some((inner, count))
+}
+
 /// Return the number of elements in a bracket-encoded array string.
 ///
-/// Parses `[a,b,c,...]` and counts elements. Returns 0 for empty
-/// arrays or non-array input.
+/// Parses `[a,b,c,...]` and counts elements: `0` for `[]`, and `None`
+/// for text that is not an array, which has no count
+/// (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = Json)]
-fn array_len(input: &str) -> u64 {
-    let trimmed = input.trim();
-    if trimmed == "[]" || trimmed.is_empty() {
-        0
-    } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        inner.split(',').count() as u64
-    } else {
-        0
-    }
+fn array_len(input: &str) -> Option<u64> {
+    bracketed(input).map(|(_, count)| count as u64)
 }
 
 /// Return the element at a given index from a bracket-encoded array.
 ///
-/// `array_at(array_str, index)` → string element at position.
-/// Index wraps modulo array length. Returns "" for empty arrays.
+/// `array_at(array_str, index)` → string element at position, trimmed.
+/// Index wraps modulo array length. `None` for an empty array, which
+/// has no element at any index, and for text that is not an array.
 #[crate::polydat_node(category = Json)]
-fn array_at(array: &str, index: u64) -> String {
-    let trimmed = array.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let elements: Vec<&str> = inner.split(',').map(|e| e.trim()).collect();
-        if elements.is_empty() || (elements.len() == 1 && elements[0].is_empty()) {
-            String::new()
-        } else {
-            elements[(index as usize) % elements.len()].to_string()
-        }
-    } else {
-        String::new()
+fn array_at(array: &str, index: u64) -> Option<String> {
+    let (inner, count) = bracketed(array)?;
+    if count == 0 {
+        return None;
     }
+    let at = (index % count as u64) as usize;
+    inner.split(',').nth(at).map(|e| e.trim().to_string())
 }
 
 #[cfg(test)]
@@ -544,22 +554,33 @@ mod tests {
         assert_eq!(slice.as_slice(), &[1, 7, 13]);
     }
 
-    #[test]
-    fn body_column_i32_skips_rows_missing_column() {
-        // Robustness: rows without the column don't zero-fill.
-        let body = Value::Json(std::sync::Arc::new(serde_json::json!([
-            { "key": 1 },
-            { "other": 2 },     // skipped
-            { "key": "not_an_int" },  // skipped
-            { "key": 3 },
-        ])));
+    /// The column of `rows` read by `body_column_i32`, as the node
+    /// answers it.
+    fn column_of(rows: serde_json::Value) -> Value {
         let node = BodyColumnI32::new(PortType::Json, "key".to_string());
-        let mut out = [Value::None];
-        node.eval(&[body], &mut out);
-        let Value::VecI32(slice) = &out[0] else {
-            panic!("expected VecI32")
-        };
-        assert_eq!(slice.as_slice(), &[1, 3]);
+        let mut out = [Value::U64(7)];
+        node.eval(&[Value::Json(std::sync::Arc::new(rows))], &mut out);
+        out[0].clone()
+    }
+
+    /// A row that lacks the column, or holds something that is not an
+    /// i32 there, makes the whole column `None`: the list is never
+    /// silently short.
+    #[test]
+    fn body_column_i32_is_none_when_a_row_lacks_the_column() {
+        for rows in [
+            serde_json::json!([{ "key": 1 }, { "other": 2 }, { "key": 3 }]),
+            serde_json::json!([{ "key": 1 }, { "key": "not_an_int" }]),
+            serde_json::json!([{ "key": 1 }, { "key": null }]),
+            serde_json::json!([{ "key": 1 }, { "key": 2.5 }]),
+            serde_json::json!([{ "key": 1 }, { "key": 3_000_000_000u64 }]),
+            serde_json::json!({ "rows": [{ "key": 1 }, {}] }),
+            serde_json::json!({ "other": 1 }),
+            serde_json::json!(42),
+            serde_json::json!(["not a row"]),
+        ] {
+            assert_eq!(column_of(rows.clone()), Value::None, "{rows}");
+        }
     }
 
     #[test]
@@ -591,18 +612,20 @@ mod tests {
         assert!(slice.as_slice().is_empty());
     }
 
+    /// A body that is not JSON has no column: the node answers `None`
+    /// rather than an empty list, which `vec_set_eq_i32` would find
+    /// equal to another empty one.
     #[test]
-    fn body_column_i32_non_json_input_produces_empty_vec() {
-        // Defensive: non-JSON input shouldn't panic; the node's
-        // type contract still holds. The evaluator surfaces a
-        // "no values extracted" diagnostic downstream.
+    fn body_column_i32_non_json_input_is_none() {
         let node = BodyColumnI32::new(PortType::Json, "key".to_string());
-        let mut out = [Value::None];
+        let mut out = [Value::U64(7)];
         node.eval(&[Value::Str("not json".into())], &mut out);
-        let Value::VecI32(slice) = &out[0] else {
-            panic!("expected VecI32")
-        };
-        assert!(slice.as_slice().is_empty());
+        assert_eq!(out[0], Value::None);
+        assert!(node.may_answer_none());
+        assert!(
+            !node.accepts_none_inputs(),
+            "a None body propagates by the kernel's rule"
+        );
     }
 
     /// `json_text` flattens a multi-row describe-keyspace body
@@ -825,13 +848,47 @@ mod tests {
 
     #[test]
     fn json_field_missing() {
+        // A field the object does not have is `None`, and one holding
+        // `null` is `null`.
         let node = JsonField::new("missing".to_string());
-        let mut out = [Value::None];
+        let mut out = [Value::U64(7)];
         node.eval(
             &[Value::Json(std::sync::Arc::new(json!({"name": "Alice"})))],
             &mut out,
         );
+        assert_eq!(out[0], Value::None);
+        node.eval(
+            &[Value::Json(std::sync::Arc::new(json!({"missing": null})))],
+            &mut out,
+        );
         assert!(out[0].as_json().is_null());
+        assert!(node.may_answer_none());
+    }
+
+    #[test]
+    fn text_that_is_not_json_or_not_an_array_is_none() {
+        let mut out = [Value::U64(7)];
+        StrToJson::default().eval(&[Value::Str("{not json".into())], &mut out);
+        assert_eq!(out[0], Value::None);
+        StrToJson::default().eval(&[Value::Str("null".into())], &mut out);
+        assert!(out[0].as_json().is_null());
+        let len = |s: &str| {
+            let mut out = [Value::U64(7)];
+            ArrayLen::default().eval(&[Value::Str(s.into())], &mut out);
+            out[0].clone()
+        };
+        assert_eq!(len("[]"), Value::U64(0));
+        assert_eq!(len(" [1, 2] "), Value::U64(2));
+        assert_eq!(len(""), Value::None);
+        assert_eq!(len("1, 2"), Value::None);
+        let at = |s: &str, i: u64| {
+            let mut out = [Value::U64(7)];
+            ArrayAt::default().eval(&[Value::Str(s.into()), Value::U64(i)], &mut out);
+            out[0].clone()
+        };
+        assert_eq!(at("[a, b]", 3), Value::Str("b".into()));
+        assert_eq!(at("[]", 0), Value::None);
+        assert_eq!(at("a, b", 0), Value::None);
     }
 
     #[test]

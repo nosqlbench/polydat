@@ -47,7 +47,13 @@
 //!    each `None` wire and sweeps the engines over the ones that answer
 //!    for a `None` themselves, and
 //!    [`split_halves_nodes_refuse_an_odd_argument_count`] gives each
-//!    variadic node each count of extra arguments.
+//!    variadic node each count of extra arguments,
+//!    [`every_constant_of_the_wrong_kind_is_refused_on_every_engine`]
+//!    gives each constant parameter each literal kind it does not take,
+//!    and [`nodes_over_arithmetic_edge_values_agree_on_every_engine`]
+//!    gives each node's wires a zero, `u64::MAX`, a NaN and a negative
+//!    float, where a division, a checked operation, a conversion to an
+//!    integer or a round number has no answer.
 //!
 //!    The combinations run in the stratified order of
 //!    `common::superfuzz`, which reaches every value of every
@@ -479,6 +485,7 @@ fn binding(
                 SlotType::ConstU64 => format!("{}", rng.next_u64() % 100),
                 SlotType::ConstF64 => format!("{:.2}", rng.f64()),
                 SlotType::ConstStr => format!("\"s{}\"", rng.range(100)),
+                SlotType::ConstBool => format!("{}", rng.range(2)),
                 SlotType::ConstVecU64 | SlotType::ConstVecF64 | SlotType::ConstVec => {
                     unreachable!()
                 }
@@ -1108,6 +1115,120 @@ fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
     );
 }
 
+/// The arithmetic edge values every wire argument of a node is given by
+/// [`nodes_over_arithmetic_edge_values_agree_on_every_engine`]: what
+/// each is, its name, and the binding that computes it at cycle 7, so it
+/// is not a constant the build folds.
+const EDGE_VALUES: &[(&str, &str, &str)] = &[
+    ("a u64 zero", "ez", "ez := u64_sub(cycle, 7)\n"),
+    ("u64::MAX", "em", "em := u64_sub(u64_sub(cycle, 7), 1)\n"),
+    (
+        "an f64 NaN",
+        "en",
+        "en := sqrt(f64_sub(to_f64(cycle), 8.0))\n",
+    ),
+    (
+        "a negative f64",
+        "eg",
+        "eg := f64_sub(to_f64(cycle), 8.0)\n",
+    ),
+];
+
+/// Every fuzzable node over each arithmetic edge value of
+/// [`EDGE_VALUES`], alone: the one binding of its module, every wire
+/// argument the edge value. A division by zero, a checked operation out
+/// of range, NaN to an integer and a round number of a value that is
+/// not positive have no answer, and the node answers `None` on every
+/// engine that keeps one, in native code where it runs there, and pure
+/// native refuses the read; every other node answers on every engine
+/// as the interpreter does. The nodes lowered to dedicated native
+/// operations must be among those found answering `None`.
+#[test]
+fn nodes_over_arithmetic_edge_values_agree_on_every_engine() {
+    use polydat::ast::Value;
+    let sigs = fuzzable_sigs();
+    let mut failures = Vec::new();
+    let mut none_over: Vec<(String, &str)> = Vec::new();
+    for sig in &sigs {
+        let call = anchor_alone(
+            sig,
+            AnchorPlan {
+                optionals: false,
+                extra: 1,
+                wires: 0,
+            },
+        );
+        let Some(call) = call.lines().last() else {
+            continue;
+        };
+        // A node with no wire argument reads no edge value.
+        let Some((target, args)) = call.split_once(" := ") else {
+            continue;
+        };
+        if !args.contains("cycle") {
+            continue;
+        }
+        for &(what, wire, binding) in EDGE_VALUES {
+            let source = format!(
+                "input cycle: u64\n{binding}{target} := {}\n",
+                args.replace("cycle", wire)
+            );
+            let names: Vec<&str> = target
+                .trim_matches(|c| c == '(' || c == ')')
+                .split(", ")
+                .collect();
+            // What the node answers on the interpreter with no cones.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut k = compile_polydat_with(&source, sweep_engines()[0]).ok()?;
+                k.set_inputs(&[7]);
+                Some(names.iter().map(|n| k.pull(n)).collect::<Vec<_>>())
+            }))
+            .ok()
+            .flatten();
+            let Some(values) = answer else { continue };
+            if values.iter().any(|v| matches!(v, Value::None)) {
+                none_over.push((sig.name.to_string(), what));
+            }
+            let tag = format!("[{} over {what}]", sig.name);
+            failures.extend(check_module(&source, true, &tag, ""));
+        }
+    }
+    eprintln!(
+        "arithmetic_edge_values: {} (node, edge) pair(s) answer None: {none_over:?}",
+        none_over.len()
+    );
+    for (name, what) in [
+        ("u64_div", "a u64 zero"),
+        ("u64_mod", "a u64 zero"),
+        ("f64_div", "a u64 zero"),
+        ("f64_mod", "a u64 zero"),
+        ("ceil_to_multiple", "a u64 zero"),
+        ("multiples_at_least", "a u64 zero"),
+        ("checked_add", "u64::MAX"),
+        ("checked_mul", "u64::MAX"),
+        ("trunc_u64", "an f64 NaN"),
+        ("round_u64", "an f64 NaN"),
+        ("f64_to_u64", "an f64 NaN"),
+        ("round_to_u64", "an f64 NaN"),
+        ("floor_to_u64", "an f64 NaN"),
+        ("ceil_to_u64", "an f64 NaN"),
+        ("floor_base10", "an f64 NaN"),
+        ("closest_fibonacci", "a negative f64"),
+        ("ceiling_binomial", "a negative f64"),
+    ] {
+        assert!(
+            none_over.iter().any(|(n, w)| n == name && *w == what),
+            "`{name}` over {what} did not answer None: {none_over:?}"
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "nodes over an arithmetic edge value disagree across engines ({} failures):\n\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
 /// Every variadic node at each count of extra arguments, alone. A node
 /// whose arguments pair by index (two lists of one length, as `pick`'s
 /// selectors and values) refuses a call that leaves one without its
@@ -1190,6 +1311,127 @@ fn split_halves_nodes_refuse_an_odd_argument_count() {
     assert!(
         failures.is_empty(),
         "split-halves arity is not checked alike ({} failures):\n\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+/// Literals of every kind but the one `slot` takes, each as program
+/// text and as the constant the compiler passes for it. An integer
+/// that an `f64` holds exactly is the widening an `f64` slot takes, so
+/// the one an `f64` slot refuses is an integer above 2^53 that it
+/// would round.
+fn wrong_kind_literals(slot: SlotType) -> Vec<(&'static str, polydat::dsl::factory::ConstArg)> {
+    use polydat::dsl::factory::ConstArg;
+    let int = ("7", ConstArg::Int(7));
+    let float = ("2.5", ConstArg::Float(2.5));
+    let negative = ("-3", ConstArg::Float(-3.0));
+    let string = ("\"0.9\"", ConstArg::Str("0.9".into()));
+    match slot {
+        SlotType::ConstU64 => vec![float, negative, string],
+        SlotType::ConstF64 => vec![
+            string,
+            ("9007199254740993", ConstArg::Int(9_007_199_254_740_993)),
+        ],
+        SlotType::ConstStr => vec![int, float],
+        SlotType::ConstBool => vec![("2", ConstArg::Int(2)), float, string],
+        _ => Vec::new(),
+    }
+}
+
+/// A literal of `p`'s own kind: its example where it has one, else a
+/// plain value of the slot's kind.
+fn right_kind_literal(p: &polydat::dsl::registry::ParamSpec) -> String {
+    if !p.example.is_empty() {
+        return p.example.to_string();
+    }
+    match p.slot_type {
+        SlotType::ConstF64 => "1.5".into(),
+        SlotType::ConstStr => "\"a\"".into(),
+        _ => "1".into(),
+    }
+}
+
+/// Every constant parameter of every fuzzable node given a literal of
+/// each kind it does not take, alone in its module, with every other
+/// argument well formed: the program is refused on every engine, with
+/// the message naming the function, the parameter, the parameter's
+/// type, and the literal (`unfair_coin: p expects f64, got string
+/// "0.9"`). A trailing constant list gets the wrong kind as an extra
+/// element. No such constant is read as 0, 0.0 or "".
+#[test]
+fn every_constant_of_the_wrong_kind_is_refused_on_every_engine() {
+    let sigs = fuzzable_sigs();
+    let mut failures = Vec::new();
+    let mut programs = 0usize;
+    for sig in &sigs {
+        let variadic_consts = matches!(sig.arity, registry::Arity::VariadicConsts { .. });
+        if !matches!(sig.arity, registry::Arity::Fixed) && !variadic_consts {
+            continue;
+        }
+        let base: Vec<String> = sig
+            .params
+            .iter()
+            .map(|p| match p.slot_type {
+                SlotType::Wire => "cycle".to_string(),
+                _ => right_kind_literal(p),
+            })
+            .collect();
+        // Each constant parameter in its place, and for a trailing
+        // list one more element after it.
+        let mut cases: Vec<(usize, &polydat::dsl::registry::ParamSpec, bool)> = sig
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.slot_type.is_const())
+            .map(|(i, p)| (i, p, false))
+            .collect();
+        if variadic_consts && let Some(&(i, p, _)) = cases.last() {
+            cases.push((i, p, true));
+        }
+        for (pos, p, appended) in cases {
+            for (text, arg) in wrong_kind_literals(p.slot_type) {
+                let mut args = base.clone();
+                if appended {
+                    args.push(text.to_string());
+                } else {
+                    args[pos] = text.to_string();
+                }
+                let targets = if sig.outputs > 1 {
+                    let names: Vec<String> = (0..sig.outputs).map(|k| format!("o_{k}")).collect();
+                    format!("({})", names.join(", "))
+                } else {
+                    "o".to_string()
+                };
+                let source = format!(
+                    "input cycle: u64\n{targets} := {}({})\n",
+                    sig.name,
+                    args.join(", ")
+                );
+                let want = format!("{}: {}", sig.name, arg.mismatch(p.name, p.slot_type));
+                programs += 1;
+                for engine in sweep_engines() {
+                    match compile_polydat_with(&source, engine) {
+                        Err(e) if e.to_string().contains(&want) => {}
+                        Err(e) => failures.push(format!(
+                            "{engine}: refused, but not naming `{want}`: {e}\n  source: {source}"
+                        )),
+                        Ok(_) => failures.push(format!(
+                            "{engine}: built a constant of the wrong kind\n  source: {source}"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("wrong-kind constants: {programs} programs on every engine");
+    assert!(
+        programs > 100,
+        "the sweep found too few constants: {programs}"
+    );
+    assert!(
+        failures.is_empty(),
+        "a constant of the wrong kind is not refused alike ({} failures):\n\n{}",
         failures.len(),
         failures.join("\n---\n")
     );

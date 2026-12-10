@@ -1,0 +1,32 @@
+error[E0599]: no method named `put_register` found for struct `Box<dyn Kernel>` in the current scope
+  --> tests/ui/reference_seal/a_register_or_extern_reference_writes_no_kernel.rs:13:7
+   |
+13 |     b.put_register(w, polydat::ast::Bits128([1, 2]));
+   |       ^^^^^^^^^^^^
+   |
+help: there is a method `plan_put_registers` with a similar name
+   |
+13 -     b.put_register(w, polydat::ast::Bits128([1, 2]));
+13 +     b.plan_put_registers(w, polydat::ast::Bits128([1, 2]));
+   |
+
+error[E0599]: no method named `set` found for struct `Box<dyn Kernel>` in the current scope
+  --> tests/ui/reference_seal/a_register_or_extern_reference_writes_no_kernel.rs:14:7
+   |
+14 |     b.set(e, polydat::ast::Value::U64(3)).unwrap();
+   |       ^^^ method not found in `Box<dyn Kernel>`
+
+error[E0599]: no method named `assign` found for struct `Box<dyn Kernel>` in the current scope
+  --> tests/ui/reference_seal/a_register_or_extern_reference_writes_no_kernel.rs:15:7
+   |
+15 |     b.assign(&[e.to(polydat::ast::Value::U64(3))]).unwrap();
+   |       ^^^^^^ method not found in `Box<dyn Kernel>`
+
+error[E0599]: no method named `to` found for struct `ExternRef` in the current scope
+  --> tests/ui/reference_seal/a_register_or_extern_reference_writes_no_kernel.rs:15:18
+   |
+15 |     b.assign(&[e.to(polydat::ast::Value::U64(3))]).unwrap();
+   |                  ^^
+   |
+help: there is a method `into` with a similar name, but with different arguments
+  --> $RUST/core/src/convert/mod.rs

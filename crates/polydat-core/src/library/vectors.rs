@@ -598,8 +598,9 @@ fn facet_record_count(h: &DatasetHandle, who: &str, facet: &str) -> u64 {
     }
 }
 
-/// The `f32` record at `index`, as the typed vector it is.
-fn f32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<f32> {
+/// The `f32` record at `index`, as the typed vector it is; `None` for
+/// a facet with no records, which has no record at any index.
+fn f32_vec_typed(h: &DatasetHandle, index: usize) -> Option<crate::ast::SliceArc<f32>> {
     match h {
         DatasetHandle::F32(d) => slice_arc_from_uniform(d, index),
         other => panic!(
@@ -609,8 +610,9 @@ fn f32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<f32> {
     }
 }
 
-/// The `i32` record at `index`, as the typed vector it is.
-fn i32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i32> {
+/// The `i32` record at `index`, as the typed vector it is; `None` for
+/// a facet with no records.
+fn i32_vec_typed(h: &DatasetHandle, index: usize) -> Option<crate::ast::SliceArc<i32>> {
     match h {
         DatasetHandle::I32(d) => slice_arc_from_uniform(d, index),
         other => panic!(
@@ -620,7 +622,9 @@ fn i32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i32> {
     }
 }
 
-fn ivvec32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i32> {
+/// The variable-length `i32` record at `index`; `None` for a facet
+/// with no records. A record the reader cannot read fails by name.
+fn ivvec32_vec_typed(h: &DatasetHandle, index: usize) -> Option<crate::ast::SliceArc<i32>> {
     match h {
         // Variable-length records — vectordata's trait doesn't expose
         // a zero-copy slice path for these (per-record dim is read
@@ -628,11 +632,13 @@ fn ivvec32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i3
         // cycle; same bound as the upstream trait API.
         DatasetHandle::Ivvec32(d) => {
             if d.count == 0 {
-                return crate::ast::SliceArc::from_vec(Vec::<i32>::new());
+                return None;
             }
             let query = index % d.count;
             let v = match &d.reader {
-                Some(reader) => reader.get(query).unwrap_or_default(),
+                Some(reader) => reader
+                    .get(query)
+                    .unwrap_or_else(|e| panic!("metadata_results_at: record {query}: {e}")),
                 // The slab encoding has no list reader: the list is
                 // the admitted rows, read out in order.
                 None => d
@@ -650,7 +656,7 @@ fn ivvec32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i3
                     })
                     .collect(),
             };
-            crate::ast::SliceArc::from_vec(v)
+            Some(crate::ast::SliceArc::from_vec(v))
         }
         other => panic!(
             "expected Ivvec32 dataset handle, got {}",
@@ -674,13 +680,19 @@ fn ivvec32_vec_typed(h: &DatasetHandle, index: usize) -> crate::ast::SliceArc<i3
 /// Falls back to `VectorReader::get(idx) -> Vec<T>` for readers
 /// that don't support zero-copy (HTTP-backed, or merkle-cached
 /// storage that hasn't been promoted to mmap yet); that path
-/// allocates one `Vec<T>` per cycle.
-fn slice_arc_from_uniform<T>(d: &Arc<UniformDataset<T>>, index: usize) -> crate::ast::SliceArc<T>
+/// allocates one `Vec<T>` per cycle. A record that path cannot read
+/// fails by name rather than reading as an empty vector.
+///
+/// `None` for a facet with no records: no index names a record there.
+fn slice_arc_from_uniform<T>(
+    d: &Arc<UniformDataset<T>>,
+    index: usize,
+) -> Option<crate::ast::SliceArc<T>>
 where
     T: Send + Sync + Copy + 'static,
 {
     if d.count == 0 {
-        return crate::ast::SliceArc::from_vec(Vec::<T>::new());
+        return None;
     }
     let idx = index % d.count;
     if let Some(slice) = d.reader.get_slice(idx) {
@@ -690,14 +702,18 @@ where
         let ptr_len = (slice.as_ptr(), slice.len());
         let owner = d.clone();
         let owner_dyn: Arc<dyn std::any::Any + Send + Sync> = owner;
-        return unsafe {
+        return Some(unsafe {
             crate::ast::SliceArc::from_borrowed(
                 owner_dyn,
                 std::slice::from_raw_parts(ptr_len.0, ptr_len.1),
             )
-        };
+        });
     }
-    crate::ast::SliceArc::from_vec(d.reader.get(idx).unwrap_or_default())
+    let record = d
+        .reader
+        .get(idx)
+        .unwrap_or_else(|e| panic!("cannot read record {idx}: {e}"));
+    Some(crate::ast::SliceArc::from_vec(record))
 }
 
 fn dataset_handle_kind(h: &DatasetHandle) -> &'static str {
@@ -718,8 +734,11 @@ fn dataset_handle_kind(h: &DatasetHandle) -> &'static str {
 /// and whatever facet an opened F32 handle names.
 ///
 /// Signature: `vector_at(handle, index: u64) -> VecF32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
-fn vector_at(handle: Facet<BaseFacet>, index: u64) -> crate::ast::SliceArc<f32> {
+fn vector_at(handle: Facet<BaseFacet>, index: u64) -> Option<crate::ast::SliceArc<f32>> {
     f32_vec_typed(
         handle.resolve_facet(BaseFacet::FACET).as_ref(),
         index as usize,
@@ -731,8 +750,11 @@ fn vector_at(handle: Facet<BaseFacet>, index: u64) -> crate::ast::SliceArc<f32> 
 /// base facet.
 ///
 /// Signature: `query_vector_at(handle, index: u64) -> VecF32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
-fn query_vector_at(handle: Facet<QueryFacet>, index: u64) -> crate::ast::SliceArc<f32> {
+fn query_vector_at(handle: Facet<QueryFacet>, index: u64) -> Option<crate::ast::SliceArc<f32>> {
     f32_vec_typed(
         handle.resolve_facet(QueryFacet::FACET).as_ref(),
         index as usize,
@@ -743,11 +765,14 @@ fn query_vector_at(handle: Facet<QueryFacet>, index: u64) -> crate::ast::SliceAr
 /// I32 handle.
 ///
 /// Signature: `neighbor_indices_at(handle, index: u64) -> VecI32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn neighbor_indices_at(
     handle: Facet<NeighborIndicesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<i32> {
+) -> Option<crate::ast::SliceArc<i32>> {
     i32_vec_typed(
         handle.resolve_facet(NeighborIndicesFacet::FACET).as_ref(),
         index as usize,
@@ -758,11 +783,14 @@ fn neighbor_indices_at(
 /// F32 handle.
 ///
 /// Signature: `neighbor_distances_at(handle, index: u64) -> VecF32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn neighbor_distances_at(
     handle: Facet<NeighborDistancesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<f32> {
+) -> Option<crate::ast::SliceArc<f32>> {
     f32_vec_typed(
         handle.resolve_facet(NeighborDistancesFacet::FACET).as_ref(),
         index as usize,
@@ -775,11 +803,14 @@ fn neighbor_distances_at(
 /// `prefiltered_neighbor_indices_at` reads.
 ///
 /// Signature: `filtered_neighbor_indices_at(handle, index: u64) -> VecI32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn filtered_neighbor_indices_at(
     handle: Facet<FilteredNeighborIndicesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<i32> {
+) -> Option<crate::ast::SliceArc<i32>> {
     i32_vec_typed(
         handle
             .resolve_facet(FilteredNeighborIndicesFacet::FACET)
@@ -794,11 +825,14 @@ fn filtered_neighbor_indices_at(
 /// `prefiltered_neighbor_distances_at` reads.
 ///
 /// Signature: `filtered_neighbor_distances_at(handle, index: u64) -> VecF32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn filtered_neighbor_distances_at(
     handle: Facet<FilteredNeighborDistancesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<f32> {
+) -> Option<crate::ast::SliceArc<f32>> {
     f32_vec_typed(
         handle
             .resolve_facet(FilteredNeighborDistancesFacet::FACET)
@@ -813,11 +847,14 @@ fn filtered_neighbor_distances_at(
 /// depth is padded with `-1`. Expects an I32 handle.
 ///
 /// Signature: `prefiltered_neighbor_indices_at(handle, index: u64) -> VecI32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn prefiltered_neighbor_indices_at(
     handle: Facet<PrefilteredNeighborIndicesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<i32> {
+) -> Option<crate::ast::SliceArc<i32>> {
     i32_vec_typed(
         handle
             .resolve_facet(PrefilteredNeighborIndicesFacet::FACET)
@@ -831,11 +868,14 @@ fn prefiltered_neighbor_indices_at(
 /// Expects an F32 handle.
 ///
 /// Signature: `prefiltered_neighbor_distances_at(handle, index: u64) -> VecF32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn prefiltered_neighbor_distances_at(
     handle: Facet<PrefilteredNeighborDistancesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<f32> {
+) -> Option<crate::ast::SliceArc<f32>> {
     f32_vec_typed(
         handle
             .resolve_facet(PrefilteredNeighborDistancesFacet::FACET)
@@ -850,11 +890,14 @@ fn prefiltered_neighbor_distances_at(
 /// facet's depth is padded with `-1`. Expects an I32 handle.
 ///
 /// Signature: `postfiltered_neighbor_indices_at(handle, index: u64) -> VecI32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn postfiltered_neighbor_indices_at(
     handle: Facet<PostfilteredNeighborIndicesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<i32> {
+) -> Option<crate::ast::SliceArc<i32>> {
     i32_vec_typed(
         handle
             .resolve_facet(PostfilteredNeighborIndicesFacet::FACET)
@@ -868,11 +911,14 @@ fn postfiltered_neighbor_indices_at(
 /// Expects an F32 handle.
 ///
 /// Signature: `postfiltered_neighbor_distances_at(handle, index: u64) -> VecF32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn postfiltered_neighbor_distances_at(
     handle: Facet<PostfilteredNeighborDistancesFacet>,
     index: u64,
-) -> crate::ast::SliceArc<f32> {
+) -> Option<crate::ast::SliceArc<f32>> {
     f32_vec_typed(
         handle
             .resolve_facet(PostfilteredNeighborDistancesFacet::FACET)
@@ -917,27 +963,33 @@ fn ground_truth<'a>(h: &'a DatasetHandle, who: &str) -> &'a GroundTruth {
 
 /// The live neighbors of query `index` in `truth`, nearest first. The
 /// query index wraps modulo the facet's rows, as the fixed-width
-/// accessors' does.
-fn live_neighbors(truth: &GroundTruth, index: u64, who: &str) -> crate::ast::SliceArc<i64> {
+/// accessors' does. `None` for a facet with no rows, which has no row
+/// at any index.
+fn live_neighbors(truth: &GroundTruth, index: u64, who: &str) -> Option<crate::ast::SliceArc<i64>> {
     let queries = truth.queries();
     if queries == 0 {
-        return crate::ast::SliceArc::from_vec(Vec::new());
+        return None;
     }
     let neighbors = truth
         .neighbors(index as usize % queries)
         .unwrap_or_else(|e| panic!("{who}: {e}"));
-    crate::ast::SliceArc::from_vec(neighbors.into_iter().map(|n| n as i64).collect())
+    Some(crate::ast::SliceArc::from_vec(
+        neighbors.into_iter().map(|n| n as i64).collect(),
+    ))
 }
 
-/// The number of live neighbors of query `index` in `truth`.
-fn live_depth(truth: &GroundTruth, index: u64, who: &str) -> u64 {
+/// The number of live neighbors of query `index` in `truth`; `None`
+/// for a facet with no rows.
+fn live_depth(truth: &GroundTruth, index: u64, who: &str) -> Option<u64> {
     let queries = truth.queries();
     if queries == 0 {
-        return 0;
+        return None;
     }
-    truth
-        .depth(index as usize % queries)
-        .unwrap_or_else(|e| panic!("{who}: {e}")) as u64
+    Some(
+        truth
+            .depth(index as usize % queries)
+            .unwrap_or_else(|e| panic!("{who}: {e}")) as u64,
+    )
 }
 
 /// vectordata's coverage of `truth` at depth `k`. A depth vectordata
@@ -967,9 +1019,10 @@ macro_rules! ground_truth_nodes {
         /// first, without the padding a row carries when it has fewer
         /// neighbors than the facet is deep. As long as the row's live
         /// depth, so shorter than the facet's width for a padded row
-        /// and empty for a query with no neighbor.
+        /// and empty for a query with no neighbor. `None` for a facet
+        /// with no rows.
         #[crate::polydat_node(category = RealData)]
-        fn $live_indices(handle: Facet<$facet>, index: u64) -> crate::ast::SliceArc<i64> {
+        fn $live_indices(handle: Facet<$facet>, index: u64) -> Option<crate::ast::SliceArc<i64>> {
             let h = handle.resolve_facet($facet::FACET);
             let who = stringify!($live_indices);
             live_neighbors(ground_truth(h.as_ref(), who), index, who)
@@ -978,8 +1031,9 @@ macro_rules! ground_truth_nodes {
         /// How many live neighbors a query has in the
         #[doc = $truth]
         /// ground truth: the length of its row before the padding.
+        /// `None` for a facet with no rows.
         #[crate::polydat_node(category = RealData)]
-        fn $live_depth(handle: Facet<$facet>, index: u64) -> u64 {
+        fn $live_depth(handle: Facet<$facet>, index: u64) -> Option<u64> {
             let h = handle.resolve_facet($facet::FACET);
             let who = stringify!($live_depth);
             live_depth(ground_truth(h.as_ref(), who), index, who)
@@ -1068,7 +1122,8 @@ ground_truth_nodes! {
 // caching. No per-cycle work.
 
 /// Return the dimensionality (`f32` count per record) of a
-/// vector facet handle.
+/// vector facet handle. A handle of a facet that is not a uniform
+/// vector facet has no dimension, and fails by name.
 ///
 /// Signature: `vector_dim(handle) -> (u64)`
 #[crate::polydat_node(category = RealData)]
@@ -1076,7 +1131,10 @@ fn vector_dim(handle: Facet<BaseFacet>) -> u64 {
     match handle.resolve_facet(BaseFacet::FACET).as_ref() {
         DatasetHandle::F32(d) => d.dim as u64,
         DatasetHandle::I32(d) => d.dim as u64,
-        _ => 0,
+        other => panic!(
+            "vector_dim: expected a vector facet handle, got {}",
+            dataset_handle_kind(other)
+        ),
     }
 }
 
@@ -1109,37 +1167,43 @@ fn query_count(handle: Facet<QueryFacet>) -> u64 {
 }
 
 /// Return the per-record neighbor count (k) for an I32
-/// neighbor-indices handle.
+/// neighbor-indices handle. A handle of another kind fails by name.
 ///
 /// Signature: `neighbor_count(handle) -> (u64)`
 #[crate::polydat_node(category = RealData)]
 fn neighbor_count(handle: Facet<NeighborIndicesFacet>) -> u64 {
     match handle.resolve_facet(NeighborIndicesFacet::FACET).as_ref() {
         DatasetHandle::I32(d) => d.dim as u64,
-        _ => 0,
+        other => panic!(
+            "neighbor_count: expected a neighbor-indices handle, got {}",
+            dataset_handle_kind(other)
+        ),
     }
 }
 
 /// Return the dataset's distance function (e.g., "COSINE",
 /// "EUCLIDEAN"). Operates on the dataset group; takes a group or
-/// prebuffered handle.
+/// prebuffered handle. `None` for a dataset that declares no
+/// `distance_function` attribute, or one that is not text: the function
+/// is not known, and no name stands in for it.
 ///
 /// Signature: `dataset_distance_function(group) -> (str)`
 #[crate::polydat_node(category = RealData)]
-fn dataset_distance_function(group: Group) -> String {
+fn dataset_distance_function(group: Group) -> Option<String> {
     let group = group.resolve_group();
     let raw = group
         .attribute("distance_function")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    match raw.to_uppercase().as_str() {
-        "L2" | "EUCLIDEAN" => "EUCLIDEAN",
-        "L1" | "MANHATTAN" => "MANHATTAN",
-        "COSINE" => "COSINE",
-        "DOT_PRODUCT" | "DOTPRODUCT" | "DOT" | "INNER_PRODUCT" | "IP" => "DOT_PRODUCT",
-        _ => raw,
-    }
-    .to_string()
+        .and_then(|v| v.as_str())?;
+    Some(
+        match raw.to_uppercase().as_str() {
+            "L2" | "EUCLIDEAN" => "EUCLIDEAN",
+            "L1" | "MANHATTAN" => "MANHATTAN",
+            "COSINE" => "COSINE",
+            "DOT_PRODUCT" | "DOTPRODUCT" | "DOT" | "INNER_PRODUCT" | "IP" => "DOT_PRODUCT",
+            _ => raw,
+        }
+        .to_string(),
+    )
 }
 
 // =================================================================
@@ -1233,11 +1297,14 @@ impl Ivvec32Dataset {
 /// per query) at an index. Expects an Ivvec32 handle.
 ///
 /// Signature: `metadata_results_at(handle, index: u64) -> VecI32`
+///
+/// `None` for a facet with no records, which has no record at any
+/// index (none_semantics.md, "Nodes that answer None").
 #[crate::polydat_node(category = RealData)]
 fn metadata_results_at(
     handle: Facet<MetadataResultsFacet>,
     index: u64,
-) -> crate::ast::SliceArc<i32> {
+) -> Option<crate::ast::SliceArc<i32>> {
     ivvec32_vec_typed(
         handle.resolve_facet(MetadataResultsFacet::FACET).as_ref(),
         index as usize,
@@ -1246,24 +1313,33 @@ fn metadata_results_at(
 
 /// Return the length of one metadata_results record without
 /// loading the data (reads only the 4-byte header). Expects an
-/// Ivvec32 handle.
+/// Ivvec32 handle, and a handle of another kind fails by name. `None`
+/// for a facet with no records; a record the reader cannot read fails
+/// by name.
 ///
 /// Signature: `metadata_results_len_at(handle, index: u64) -> (u64)`
 #[crate::polydat_node(category = RealData)]
-fn metadata_results_len_at(handle: Facet<MetadataResultsFacet>, index: u64) -> u64 {
+fn metadata_results_len_at(handle: Facet<MetadataResultsFacet>, index: u64) -> Option<u64> {
+    let who = "metadata_results_len_at";
     match handle.resolve_facet(MetadataResultsFacet::FACET).as_ref() {
-        DatasetHandle::Ivvec32(d) if d.count > 0 => {
+        DatasetHandle::Ivvec32(d) if d.count == 0 => None,
+        DatasetHandle::Ivvec32(d) => {
             let query = index as usize % d.count;
-            match &d.reader {
-                Some(reader) => reader.dim_at(query).unwrap_or(0) as u64,
-                None => d
-                    .admitted_rows("metadata_results_len_at")
-                    .count_at(query)
-                    .unwrap_or_else(|e| panic!("metadata_results_len_at: {e}"))
+            Some(match &d.reader {
+                Some(reader) => reader
+                    .dim_at(query)
+                    .unwrap_or_else(|e| panic!("{who}: record {query}: {e}"))
                     as u64,
-            }
+                None => d
+                    .admitted_rows(who)
+                    .count_at(query)
+                    .unwrap_or_else(|e| panic!("{who}: {e}")) as u64,
+            })
         }
-        _ => 0,
+        other => panic!(
+            "{who}: expected a metadata_results handle, got {}",
+            dataset_handle_kind(other)
+        ),
     }
 }
 
@@ -1323,22 +1399,27 @@ fn admitted_rows_len(rows: dv::Shared<OrdinalSet>) -> u64 {
 }
 
 /// Return the metadata indices count (number of predicate result
-/// sets). Expects an Ivvec32 handle.
+/// sets). Expects an Ivvec32 handle; a handle of another kind fails by
+/// name.
 #[crate::polydat_node(category = RealData)]
 fn metadata_results_count(handle: Facet<MetadataResultsFacet>) -> u64 {
     match handle.resolve_facet(MetadataResultsFacet::FACET).as_ref() {
         DatasetHandle::Ivvec32(d) => d.count as u64,
-        _ => 0,
+        other => panic!(
+            "metadata_results_count: expected a metadata_results handle, got {}",
+            dataset_handle_kind(other)
+        ),
     }
 }
 
 /// Report which facets are available for the default profile of
 /// a dataset group as a comma-separated list. Expects a group or
-/// prebuffered handle.
+/// prebuffered handle. `None` for a group with no profile, which has
+/// no default profile to list.
 ///
 /// Signature: `dataset_facets(group) -> (str)`
 #[crate::polydat_node(category = RealData)]
-fn dataset_facets(group: Group) -> String {
+fn dataset_facets(group: Group) -> Option<String> {
     let group = group.resolve_group();
     // Use the default profile — group-level callers want a
     // dataset-wide manifest; specific profile facets come via
@@ -1350,13 +1431,15 @@ fn dataset_facets(group: Group) -> String {
         let manifest = view.facet_manifest();
         let mut names: Vec<&String> = manifest.keys().collect();
         names.sort();
-        return names
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        return Some(
+            names
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
     }
-    String::new()
+    None
 }
 
 // =================================================================
@@ -1478,74 +1561,69 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// The name of the profile at `index` among `names`, wrapping modulo
+/// their number; `None` when there are none.
+fn profile_name_at(names: &[String], index: u64) -> Option<&String> {
+    if names.is_empty() {
+        None
+    } else {
+        Some(&names[(index as usize) % names.len()])
+    }
+}
+
 /// Look up a profile name by index from the canonical sorted list.
 ///
 /// Signature: `dataset_profile_name_at(group, index: u64) -> (str)`
 ///
-/// Index wraps modulo the number of profiles.
+/// Index wraps modulo the number of profiles. `None` for a group with
+/// no profile, which has none at any index.
 #[crate::polydat_node(category = RealData)]
 fn dataset_profile_name_at(
     group: crate::derive_support::Resolved<crate::derive_support::GroupResolver, DatasetHandle>,
     index: u64,
-) -> String {
+) -> Option<String> {
     let group: &TestDataGroup = group.resolve_group();
-    let names = group.profile_names();
-    if names.is_empty() {
-        String::new()
-    } else {
-        names[(index as usize) % names.len()].clone()
-    }
+    profile_name_at(&group.profile_names(), index).cloned()
 }
 
 /// Return the base vector count for the profile at a given index.
+/// `None` for a group with no profile, and for a profile that declares
+/// no base count.
 ///
 /// Signature: `profile_base_count(group, index: u64) -> (u64)`
 #[crate::polydat_node(category = RealData)]
 fn profile_base_count(
     group: crate::derive_support::Resolved<crate::derive_support::GroupResolver, DatasetHandle>,
     index: u64,
-) -> u64 {
+) -> Option<u64> {
     let group: &TestDataGroup = group.resolve_group();
     let names = group.profile_names();
-    if names.is_empty() {
-        0
-    } else {
-        let name = &names[(index as usize) % names.len()];
-        group
-            .profile(name)
-            .and_then(|view| view.base_count())
-            .unwrap_or(0)
-    }
+    let name = profile_name_at(&names, index)?;
+    group.profile(name).and_then(|view| view.base_count())
 }
 
-/// Return the comma-separated facet list for the profile at a given index.
+/// Return the comma-separated facet list for the profile at a given
+/// index. `None` for a group with no profile.
 ///
 /// Signature: `profile_facets(group, index: u64) -> (str)`
 #[crate::polydat_node(category = RealData)]
 fn profile_facets(
     group: crate::derive_support::Resolved<crate::derive_support::GroupResolver, DatasetHandle>,
     index: u64,
-) -> String {
+) -> Option<String> {
     let group: &TestDataGroup = group.resolve_group();
     let names = group.profile_names();
-    if names.is_empty() {
-        String::new()
-    } else {
-        let name = &names[(index as usize) % names.len()];
-        match group.profile(name) {
-            Some(view) => {
-                let manifest = view.facet_manifest();
-                let mut fnames: Vec<&String> = manifest.keys().collect();
-                fnames.sort();
-                fnames
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-            None => String::new(),
-        }
-    }
+    let view = group.profile(profile_name_at(&names, index)?)?;
+    let manifest = view.facet_manifest();
+    let mut fnames: Vec<&String> = manifest.keys().collect();
+    fnames.sort();
+    Some(
+        fnames
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// Partition a dataset's vector space by its **profiles matching a
@@ -1652,8 +1730,8 @@ pub(crate) fn build_profile_partitions(
 /// masked-position `idx_of` so a sweep can prebuffer the active tier's
 /// own ground-truth facets (`dataset_prebuffer(str_concat("ds:", name))`).
 /// `pattern` follows the literal / glob / regex promotion; the index
-/// wraps modulo the number of matching profiles; empty string if none
-/// match.
+/// wraps modulo the number of matching profiles; `None` if none match,
+/// since no profile has a name at any index then.
 ///
 /// Signature: `matching_profile_name_at(group, pattern: str, index: u64) -> (str)`
 #[crate::polydat_node(category = RealData)]
@@ -1661,16 +1739,16 @@ fn matching_profile_name_at(
     group: crate::derive_support::Resolved<crate::derive_support::GroupResolver, DatasetHandle>,
     pattern: &str,
     index: u64,
-) -> String {
+) -> Option<String> {
     let group: &TestDataGroup = group.resolve_group();
     // Same masked sequence `profile_partitions` uses (matching profiles
     // with a non-zero base count, canonical order), so `idx_of(p)` from a
     // partition resolves to the right tier name.
     let tiers = masked_profile_tiers(group, pattern);
     if tiers.is_empty() {
-        String::new()
+        None
     } else {
-        tiers[(index as usize) % tiers.len()].0.clone()
+        Some(tiers[(index as usize) % tiers.len()].0.clone())
     }
 }
 
@@ -1860,36 +1938,48 @@ impl GenericFacetDataset {
             .map_err(|_| format!("facet cache type mismatch for '{source}:{profile}/{facet}'"))
     }
 
-    fn get_scalar(&self, index: usize) -> i64 {
+    /// The scalar at `index`, wrapping modulo the record count: `None`
+    /// for a facet with no records and for an empty record, which hold
+    /// no scalar. A record the reader cannot read fails by name.
+    fn get_scalar(&self, index: usize) -> Option<i64> {
         if self.count == 0 {
-            return 0;
+            return None;
         }
         let index = index % self.count;
         match self.reader.get_slice(index) {
-            Some(record) => record.first().copied().unwrap_or(0),
+            Some(record) => record.first().copied(),
             None => self
                 .reader
                 .get(index)
-                .ok()
-                .and_then(|record| record.first().copied())
-                .unwrap_or(0),
+                .unwrap_or_else(|e| panic!("cannot read record {index}: {e}"))
+                .first()
+                .copied(),
         }
     }
+}
 
-    fn format_scalar(&self, index: usize) -> String {
-        self.get_scalar(index).to_string()
+/// What a scalar node `node` says of a facet handle that holds no
+/// scalars.
+fn not_a_scalar_facet(node: &str, h: &DatasetHandle) -> ! {
+    match h {
+        DatasetHandle::Records(_) => panic!("{node}: {RECORDS_NOT_SCALARS}"),
+        DatasetHandle::Predicates(_) => panic!("{node}: {PREDICATES_NOT_SCALARS}"),
+        other => panic!(
+            "{node}: expected a scalar facet handle, got {}",
+            dataset_handle_kind(other)
+        ),
     }
 }
 
 // Generic-facet readers (typed scalar). Take a Generic handle and
 // read the i64-cast value at the requested index.
-/// The scalar of a Generic facet at `idx`, rendered.
-fn generic_str_typed(h: &DatasetHandle, idx: usize) -> String {
+/// The scalar of a Generic facet at `idx`, rendered; `None` where the
+/// facet holds none ([`GenericFacetDataset::get_scalar`]). A handle of
+/// another kind fails by name, naming `node`.
+fn generic_str_typed(node: &str, h: &DatasetHandle, idx: usize) -> Option<String> {
     match h {
-        DatasetHandle::Generic(d) => d.format_scalar(idx),
-        DatasetHandle::Records(_) => panic!("{}", RECORDS_NOT_SCALARS),
-        DatasetHandle::Predicates(_) => panic!("{}", PREDICATES_NOT_SCALARS),
-        _ => String::new(),
+        DatasetHandle::Generic(d) => d.get_scalar(idx).map(|v| v.to_string()),
+        other => not_a_scalar_facet(node, other),
     }
 }
 
@@ -2595,21 +2685,21 @@ fn predicate_family_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> St
 }
 
 /// The selectivity band of the predicate of query `index`, one of
-/// `predicate_bands`, or empty for a predicate whose recorded
-/// selectivity no band is read from. Refused when the facet publishes
-/// no strata. The query index wraps modulo the facet's predicates.
+/// `predicate_bands`, or `None` for a predicate whose recorded
+/// selectivity no band is read from: it has no band. Refused when the
+/// facet publishes no strata. The query index wraps modulo the facet's
+/// predicates.
 ///
 /// Signature: `predicate_band_at(handle, index: u64) -> (str)`
 #[crate::polydat_node(category = RealData)]
-fn predicate_band_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> String {
+fn predicate_band_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> Option<String> {
     let who = "predicate_band_at";
     let h = handle.resolve_facet(MetadataPredicatesFacet::FACET);
     let forms = predicate_records(h.as_ref(), who);
     let ordinal = index % forms.census.count().max(1);
     predicate_strata(forms, who)
         .band_at(ordinal)
-        .unwrap_or_default()
-        .to_string()
+        .map(|band| band.to_string())
 }
 
 // =================================================================
@@ -2702,24 +2792,28 @@ fn record_layout_text(handle: Facet<MetadataContentFacet>, vernacular: &str) -> 
 }
 
 /// Access a metadata value per base ordinal. Expects a Generic
-/// handle opened against the `metadata_content` facet.
+/// handle opened against the `metadata_content` facet. `None` for a
+/// facet with no records, and for an empty record.
 ///
 /// Signature: `metadata_value_at(handle, index: u64) -> (str)`
 #[crate::polydat_node(category = RealData)]
-fn metadata_value_at(handle: Facet<MetadataContentFacet>, index: u64) -> String {
+fn metadata_value_at(handle: Facet<MetadataContentFacet>, index: u64) -> Option<String> {
     generic_str_typed(
+        "metadata_value_at",
         handle.resolve_facet(MetadataContentFacet::FACET).as_ref(),
         index as usize,
     )
 }
 
 /// Access a predicate value per query ordinal. Expects a Generic
-/// handle opened against the `metadata_predicates` facet.
+/// handle opened against the `metadata_predicates` facet. `None` for a
+/// facet with no records, and for an empty record.
 ///
 /// Signature: `predicate_value_at(handle, index: u64) -> (str)`
 #[crate::polydat_node(category = RealData)]
-fn predicate_value_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> String {
+fn predicate_value_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> Option<String> {
     generic_str_typed(
+        "predicate_value_at",
         handle
             .resolve_facet(MetadataPredicatesFacet::FACET)
             .as_ref(),
@@ -2727,7 +2821,8 @@ fn predicate_value_at(handle: Facet<MetadataPredicatesFacet>, index: u64) -> Str
     )
 }
 
-/// Count of metadata content records. Expects a Generic handle.
+/// Count of metadata content records. Expects a Generic or a records
+/// handle; a handle of another kind fails by name.
 ///
 /// Signature: `metadata_content_count(handle) -> (u64)`
 #[crate::polydat_node(category = RealData)]
@@ -2735,7 +2830,10 @@ fn metadata_content_count(handle: Facet<MetadataContentFacet>) -> u64 {
     match handle.resolve_facet(MetadataContentFacet::FACET).as_ref() {
         DatasetHandle::Generic(d) => d.count as u64,
         DatasetHandle::Records(d) => d.count,
-        _ => 0,
+        other => panic!(
+            "metadata_content_count: expected a metadata_content handle, got {}",
+            dataset_handle_kind(other)
+        ),
     }
 }
 
@@ -2748,15 +2846,14 @@ fn metadata_content_count(handle: Facet<MetadataContentFacet>) -> u64 {
 /// callers below pass a handle and a value that are fixed for a scope,
 /// so the count is computed once at scope init and reused, the way the
 /// facet itself is loaded once.
-/// How many scalars of a Generic facet equal `value`.
-fn generic_count_typed(h: &DatasetHandle, value: i64) -> u64 {
+/// How many scalars of a Generic facet equal `value`. A handle of
+/// another kind fails by name, naming `node`.
+fn generic_count_typed(node: &str, h: &DatasetHandle, value: i64) -> u64 {
     match h {
-        DatasetHandle::Generic(d) => {
-            (0..d.count).filter(|i| d.get_scalar(*i) == value).count() as u64
-        }
-        DatasetHandle::Records(_) => panic!("{}", RECORDS_NOT_SCALARS),
-        DatasetHandle::Predicates(_) => panic!("{}", PREDICATES_NOT_SCALARS),
-        _ => 0,
+        DatasetHandle::Generic(d) => (0..d.count)
+            .filter(|i| d.get_scalar(*i) == Some(value))
+            .count() as u64,
+        other => not_a_scalar_facet(node, other),
     }
 }
 
@@ -2774,6 +2871,7 @@ fn generic_count_typed(h: &DatasetHandle, value: i64) -> u64 {
 #[crate::polydat_node(category = RealData)]
 fn metadata_count_of(handle: Facet<MetadataContentFacet>, value: i64) -> u64 {
     generic_count_typed(
+        "metadata_count_of",
         handle.resolve_facet(MetadataContentFacet::FACET).as_ref(),
         value,
     )
@@ -2788,6 +2886,7 @@ fn metadata_count_of(handle: Facet<MetadataContentFacet>, value: i64) -> u64 {
 #[crate::polydat_node(category = RealData)]
 fn predicate_count_of(handle: Facet<MetadataPredicatesFacet>, value: i64) -> u64 {
     generic_count_typed(
+        "predicate_count_of",
         handle
             .resolve_facet(MetadataPredicatesFacet::FACET)
             .as_ref(),
@@ -2808,15 +2907,13 @@ fn predicate_count_of(handle: Facet<MetadataPredicatesFacet>, value: i64) -> u64
 fn generic_ordinals_typed(node: &str, h: &DatasetHandle, value: i64) -> Vec<i32> {
     match h {
         DatasetHandle::Generic(d) => (0..d.count)
-            .filter(|i| d.get_scalar(*i) == value)
+            .filter(|i| d.get_scalar(*i) == Some(value))
             .map(|i| {
                 i32::try_from(i)
                     .unwrap_or_else(|_| panic!("{node}: ordinal {i} is outside the i32 range"))
             })
             .collect(),
-        DatasetHandle::Records(_) => panic!("{node}: {RECORDS_NOT_SCALARS}"),
-        DatasetHandle::Predicates(_) => panic!("{node}: {PREDICATES_NOT_SCALARS}"),
-        _ => Vec::new(),
+        other => not_a_scalar_facet(node, other),
     }
 }
 
@@ -3044,13 +3141,11 @@ mod count_of_tests {
         }
     }
 
-    /// A handle of the wrong shape answers zero rather than failing.
-    /// The facets these read are scalar ones; a caller that opened a
-    /// vector facet by mistake gets a count of nothing, which is the
-    /// same answer the facet's own readers give for a shape they do not
-    /// hold.
+    /// A handle of the wrong shape fails by name rather than counting
+    /// nothing: the facets these read are scalar ones, and the count of
+    /// a facet that holds no scalars is not 0, it does not exist.
     #[test]
-    fn a_handle_of_another_shape_counts_nothing() {
+    fn a_handle_of_another_shape_is_refused() {
         let group_shaped = DatasetHandle::Prebuffered {
             group: match load_dataset_group("nonexistent:profile") {
                 Ok(g) => g,
@@ -3061,8 +3156,24 @@ mod count_of_tests {
             },
             source: "nonexistent:profile".into(),
         };
-        assert_eq!(generic_count_typed(&group_shaped, 1), 0);
-        assert!(generic_ordinals_typed("test", &group_shaped, 1).is_empty());
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let count = catch_unwind(AssertUnwindSafe(|| {
+            generic_count_typed("count", &group_shaped, 1)
+        }));
+        let ordinals = catch_unwind(AssertUnwindSafe(|| {
+            generic_ordinals_typed("ordinals", &group_shaped, 1)
+        }));
+        for failure in [count.map(|_| ()), ordinals.map(|_| ())] {
+            let failure = failure.expect_err("a handle of another shape is refused");
+            let text = failure
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                text.contains("expected a scalar facet handle, got Prebuffered"),
+                "{text}"
+            );
+        }
     }
 
     /// Both names resolve through the registry and carry a default

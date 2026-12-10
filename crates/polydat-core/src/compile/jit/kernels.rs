@@ -38,6 +38,7 @@ struct FinalizedModule {
     #[allow(dead_code)]
     kits: Vec<super::codegen::SlotKitRef>,
     fallible: bool,
+    leaves: bool,
 }
 
 /// A [`JITModule`] that owns its memory: dropping it frees the code
@@ -107,12 +108,26 @@ impl JitCode {
         module: MappedModule,
         kits: Vec<super::codegen::SlotKitRef>,
         fallible: bool,
+        leaves: bool,
     ) -> Self {
         JitCode(std::sync::Arc::new(FinalizedModule {
             module,
             kits,
             fallible,
+            leaves,
         }))
+    }
+
+    /// Whether the code may stop at a step whose dedicated operation
+    /// answered `None` (a division by zero, NaN to an integer;
+    /// [`JitOp::leaves_on_none`](super::JitOp::leaves_on_none)),
+    /// without calling anything: it returns the step's position plus
+    /// one, the dispatched form too
+    /// ([`NativeDispatchLeavingFn`](super::codegen::NativeDispatchLeavingFn)).
+    /// The site that runs code which may not leave does not read what
+    /// it returns.
+    pub(crate) fn leaves(&self) -> bool {
+        self.0.leaves
     }
 
     /// Whether the code can fail: it calls a helper, and a helper can
@@ -152,8 +167,10 @@ pub(super) struct JitCore {
     /// `Kernel` trait.
     pub(super) traversals: std::sync::Arc<[crate::dsl::traversal::Traversal]>,
     pub(super) _module: JitCode,
-    /// Whether the code calls a helper, and so runs under the catch.
-    pub(super) fallible: bool,
+    /// How the code is run: under the catch when it calls a helper, and
+    /// with the slot it leaves a `None` in read after it when it may
+    /// leave.
+    pub(super) run: NativeRun,
     pub(super) _nodes: std::sync::Arc<Vec<Box<dyn PolydatNode>>>,
     /// The coordinates set through the `Kernel` trait, pending
     /// evaluation.
@@ -198,17 +215,45 @@ pub(super) struct JitCore {
     /// by `invalidate_all`, in both provenance modes
     /// ([`crate::compile::is_side_channel`]). A volatile side channel
     /// is not here: every read clears its flag, as any volatile unit's.
+    /// Nor is a compile-constant one, which no run list holds
+    /// ([`ConePlan`]).
     pub(super) side_units: Vec<usize>,
-    /// Those of `side_units` that are compile-constant, sorted: the
-    /// build ran them, and they are current in every kernel of the
-    /// program from then on.
-    pub(super) folded_side_units: Vec<usize>,
     /// Per input slot, the units of `side_units` that read it, directly
     /// or not: what a write to the slot clears on the raw kernel, which
     /// keeps no other dependents list. Empty when the program has no
     /// such unit, and on the push-pull kernel, whose own dependents
     /// lists hold every unit.
     pub(super) side_dependents: Vec<Vec<usize>>,
+}
+
+/// How a pure native kernel runs its code ([`JitCode::fallible`],
+/// [`JitCode::leaves`]).
+#[derive(Clone, Copy)]
+pub(super) enum NativeRun {
+    /// The code calls nothing and runs to its end: it runs bare.
+    Bare,
+    /// The code calls a helper, which may fail: it runs under the catch.
+    Caught,
+    /// A step's dedicated operation may answer `None` and leave the
+    /// code, which then returns the step's position plus one: the kernel
+    /// fails naming the node, since the tier keeps no `None`. The code
+    /// calls nothing, and runs bare.
+    BareLeaves,
+    /// As [`NativeRun::BareLeaves`], for code that also calls a helper:
+    /// it runs under the catch.
+    CaughtLeaves,
+}
+
+impl NativeRun {
+    /// How the code `code` is run.
+    pub(super) fn of(code: &JitCode) -> Self {
+        match (code.fallible(), code.leaves()) {
+            (false, false) => NativeRun::Bare,
+            (true, false) => NativeRun::Caught,
+            (false, true) => NativeRun::BareLeaves,
+            (true, true) => NativeRun::CaughtLeaves,
+        }
+    }
 }
 
 /// Clear every flag but those at the sorted indices `kept`.
@@ -230,18 +275,25 @@ fn clear_except(flags: &mut [u8], kept: &[usize]) {
 /// and nothing else, so its cost is its cone's and not the program's.
 /// Every output's cone is found at build, into a table by slot, so a
 /// pull indexes it rather than searching or hashing.
+///
+/// A compile-constant step is a unit of its own that no cone and no
+/// full evaluation holds: the build folds it and seeds its slots
+/// (`JitCore::fold_constants`), so its slots are read as a value no
+/// step writes, as an input's are.
 #[derive(Clone, Default)]
 pub(super) struct ConePlan {
     /// Each step's input slots.
     inputs: std::sync::Arc<[Box<[usize]>]>,
     /// The step that writes each slot, or `usize::MAX` for a slot no
-    /// step writes (an input or an extern).
+    /// step a run runs writes (an input, an extern, or a
+    /// compile-constant step's output, which the build seeds).
     producer: std::sync::Arc<[usize]>,
     /// The unit each step belongs to.
     unit_of: std::sync::Arc<[u32]>,
     /// Each unit's steps.
     members: std::sync::Arc<[Box<[usize]>]>,
-    /// Every unit, in order, for a full evaluation.
+    /// Every unit a run runs, in order, for a full evaluation: all but
+    /// the compile-constant steps' own.
     all: std::sync::Arc<[u32]>,
     /// Each slot's cone, by the slot it ends in: the units it holds, in
     /// order. Every output's is found at build; another slot's, one a
@@ -258,14 +310,23 @@ pub(super) struct ConePlan {
 }
 
 impl ConePlan {
+    /// The plan of `steps` over `slots` buffer slots, fused into
+    /// `units`, with the cone of every slot of `outputs` found. A step
+    /// `constant` marks is compile-constant, and a unit of its own
+    /// (`codegen::pure_units`) that no run list holds.
     pub(super) fn new(
         steps: &[(super::codegen::JitOp, Vec<usize>, Vec<usize>)],
         slots: usize,
         units: &crate::compile::fusion_units::UnitPlan,
         outputs: impl IntoIterator<Item = usize>,
+        constant: &[bool],
     ) -> Self {
+        let folded = |step: usize| constant.get(step).copied().unwrap_or(false);
         let mut producer = vec![usize::MAX; slots + 1];
         for (i, (_, _, outs)) in steps.iter().enumerate() {
+            if folded(i) {
+                continue;
+            }
             for &s in outs {
                 if s < producer.len() {
                     producer[s] = i;
@@ -284,7 +345,10 @@ impl ConePlan {
                 .iter()
                 .map(|m| m.clone().into_boxed_slice())
                 .collect(),
-            all: (0..units.units.len() as u32).collect(),
+            all: (0..units.units.len())
+                .filter(|&u| !units.units[u].iter().all(|&m| folded(m)))
+                .map(|u| u as u32)
+                .collect(),
             by_slot: vec![None; slots + 1],
             reads_by_slot: vec![None; slots + 1],
         };
@@ -294,9 +358,17 @@ impl ConePlan {
         plan
     }
 
-    /// The number of units.
+    /// The number of units a run runs: every unit but the
+    /// compile-constant steps' own.
+    #[cfg(test)]
     pub(super) fn unit_count(&self) -> usize {
         self.all.len()
+    }
+
+    /// The number of units, those of the compile-constant steps
+    /// included: what a clean flag per unit is sized by.
+    pub(super) fn unit_total(&self) -> usize {
+        self.members.len()
     }
 
     /// The unit a step belongs to.
@@ -431,7 +503,7 @@ impl Clone for JitCore {
             externs: self.externs.clone(),
             traversals: self.traversals.clone(),
             _module: self._module.clone(),
-            fallible: self.fallible,
+            run: self.run,
             _nodes: self._nodes.clone(),
             drive: self.drive.clone(),
             sites: self.sites.clone(),
@@ -446,7 +518,6 @@ impl Clone for JitCore {
             outputs_at: self.outputs_at.clone(),
             output_positions: self.output_positions.clone(),
             side_units: self.side_units.clone(),
-            folded_side_units: self.folded_side_units.clone(),
             side_dependents: self.side_dependents.clone(),
         };
         // Every pair points into this state's own storage (axiom S3):
@@ -565,14 +636,14 @@ impl JitCore {
         }
     }
 
-    /// Every unit is not current, except a compile-constant side
-    /// channel, which ran when the program was built and never runs
-    /// again ([`crate::compile::is_side_channel`]); the next pull or
-    /// evaluation applies the pending write first. What a host's
-    /// `invalidate_all` does, and the state a kernel created from a
-    /// shared program starts in.
+    /// Every unit is not current; the next pull or evaluation applies
+    /// the pending write first. A compile-constant step, a side channel
+    /// included, is not run again: the build folded it, and no run list
+    /// holds its unit ([`ConePlan`]). What a host's `invalidate_all`
+    /// does, and the state a kernel created from a shared program
+    /// starts in.
     pub(super) fn invalidate_all(&mut self) {
-        clear_except(&mut self.unit_clean, &self.folded_side_units);
+        self.unit_clean.fill(0);
         self.drive.stale = true;
     }
 
@@ -581,10 +652,11 @@ impl JitCore {
     /// created kernel has no mask to rebuild.
     pub(super) fn reseed_none(&mut self) {}
 
-    /// Record which steps are side channels (`alone`, per step) and,
-    /// for the raw kernel, per input slot the units that read the slot
-    /// (`dependents`; empty for push-pull). Called by the builder once,
-    /// before the constant fold.
+    /// Record which steps are side channels a run may run (`alone`, per
+    /// step; a compile-constant one is not) and, for the raw kernel,
+    /// per input slot the units that read the slot (`dependents`; empty
+    /// for push-pull). Called by the builder once, before the constant
+    /// fold.
     pub(super) fn set_side_channels(&mut self, alone: &[bool], dependents: &[Vec<usize>]) {
         let mut side: Vec<usize> = alone
             .iter()
@@ -638,7 +710,7 @@ impl JitCore {
             volatile_steps.iter().map(|&s| cones.unit_of(s)).collect();
         volatile_units.sort_unstable();
         volatile_units.dedup();
-        let unit_count = cones.unit_count();
+        let unit_count = cones.unit_total();
         let mut core = Self {
             // The pure tier, not `Native`: this core belongs to a
             // kernel that refused every node without a native lowering
@@ -654,7 +726,7 @@ impl JitCore {
             output_types: HashMap::new(),
             externs: crate::compile::externs::Externs::coordinates_only(coord_count),
             traversals: Vec::new().into(),
-            fallible: code.fallible(),
+            run: NativeRun::of(&code),
             _module: code,
             _nodes: std::sync::Arc::new(nodes),
             drive: crate::compile::Drive::default(),
@@ -674,7 +746,6 @@ impl JitCore {
             outputs_at: Vec::new(),
             output_positions: HashMap::new(),
             side_units: Vec::new(),
-            folded_side_units: Vec::new(),
             side_dependents: Vec::new(),
         };
         // Every pair names its own entry from the start (axiom S3), as
@@ -728,25 +799,6 @@ impl JitCore {
         // not touch it, so the list's address holds; its units are
         // this program's, since this kernel made the plan.
         unsafe { self.enter(plan.units.as_ptr(), plan.units.len() as u64) };
-    }
-
-    /// Hand the program's function the `len` units at `list`, with the
-    /// clean flags, inside the catch.
-    ///
-    /// # Safety
-    ///
-    /// `list` points at `len` unit numbers of this program, and stays
-    /// valid for the call.
-    #[inline(always)]
-    unsafe fn enter(&mut self, list: *const u32, len: u64) {
-        let entry = self.entry;
-        let buf_const = self.buffer.as_ptr();
-        let buf_mut = self.buffer.as_mut_ptr();
-        let sc = self.scratch.as_mut_ptr();
-        let clean = self.unit_clean.as_mut_ptr();
-        self.run(move || unsafe {
-            (entry)(buf_const, buf_mut, sc, list, len, clean);
-        });
     }
 
     /// A new round on the raw kernel, which keeps no dependents lists
@@ -908,38 +960,112 @@ impl JitCore {
         self.externs.take_changed()
     }
 
-    /// Run one native evaluation inside the longjmp catch. The caller
-    /// has taken what cells other holders published and refused an
-    /// unset extern the run reads.
+    /// Run one native evaluation, inside the longjmp catch when the code
+    /// calls a helper. The caller has taken what cells other holders
+    /// published and refused an unset extern the run reads.
     ///
     /// Always inlined: a pull's cone and a set's union both reach it,
     /// and out of line it costs every pull a call (23 instructions,
     /// measured).
+    ///
+    /// Code that calls no helper cannot fail: it runs bare. Otherwise
+    /// native code names the step it is in before each helper call; a
+    /// failure before any names none. The capture guard is armed for the
+    /// run, so the helper's panic is recorded quietly and re-raised
+    /// enriched, as the interpreter re-raises a node's (engines.md §3.4).
+    /// Code that may leave at a dedicated operation's `None` returns
+    /// where it left, which is tested; other code returns nothing.
+    ///
+    /// # Safety
+    ///
+    /// `list` points at `len` unit numbers of this program, and stays
+    /// valid for the call.
     #[inline(always)]
-    fn run(&mut self, native: impl FnOnce()) {
-        // Code that calls no helper cannot fail: it runs bare. Otherwise
-        // native code names the step it is in before each helper call;
-        // a failure before any names none. The capture guard is armed
-        // for the run, so the helper's panic is recorded quietly and
-        // re-raised enriched, as the interpreter re-raises a node's
-        // (engines.md §3.4).
-        if !self.fallible {
-            native();
-        } else {
-            self.buffer[self.tracker] = u64::MAX;
-            let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::codegen::invoke_with_catch(native)
-            }));
-            drop(capture);
-            if let Err(payload) = outcome {
-                let step = self.buffer[self.tracker] as usize;
-                let sites = std::sync::Arc::clone(&self.sites);
-                sites.reraise(payload, step, &self.buffer, None);
+    unsafe fn enter(&mut self, list: *const u32, len: u64) {
+        let entry = self.entry;
+        let buf_const = self.buffer.as_ptr();
+        let buf_mut = self.buffer.as_mut_ptr();
+        let sc = self.scratch.as_mut_ptr();
+        let clean = self.unit_clean.as_mut_ptr();
+        match self.run {
+            NativeRun::Bare => unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) },
+            NativeRun::Caught => self
+                .run_caught(move || unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) }),
+            NativeRun::BareLeaves => {
+                // SAFETY: code that may leave was compiled with a return
+                // value, the one way the two entry types differ.
+                let entry: super::codegen::NativeDispatchLeavingFn =
+                    unsafe { std::mem::transmute(entry) };
+                let left = unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) };
+                if left != 0 {
+                    self.answered_none(left as usize - 1);
+                }
             }
+            NativeRun::CaughtLeaves => unsafe { self.enter_caught_leaving(list, len) },
         }
         #[cfg(debug_assertions)]
         self.validate_refs();
+    }
+
+    /// [`Self::enter`] for code that calls a helper and may leave at a
+    /// dedicated operation's `None`: under the catch, with where it left
+    /// tested after. Out of line, so the paths of code that cannot leave
+    /// stay as small as they were.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::enter`].
+    #[inline(never)]
+    unsafe fn enter_caught_leaving(&mut self, list: *const u32, len: u64) {
+        // SAFETY: code that may leave was compiled with a return value,
+        // the one way the two entry types differ.
+        let entry: super::codegen::NativeDispatchLeavingFn =
+            unsafe { std::mem::transmute(self.entry) };
+        let buf_const = self.buffer.as_ptr();
+        let buf_mut = self.buffer.as_mut_ptr();
+        let sc = self.scratch.as_mut_ptr();
+        let clean = self.unit_clean.as_mut_ptr();
+        let left =
+            self.run_caught(move || unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) });
+        if left != 0 {
+            self.answered_none(left as usize - 1);
+        }
+    }
+
+    /// [`Self::enter`] under the catch.
+    #[inline(always)]
+    fn run_caught<R>(&mut self, native: impl FnOnce() -> R) -> R {
+        self.buffer[self.tracker] = u64::MAX;
+        let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::codegen::invoke_with_catch(native)
+        }));
+        drop(capture);
+        match outcome {
+            Ok(left) => left,
+            Err(payload) => {
+                let step = self.buffer[self.tracker] as usize;
+                let sites = std::sync::Arc::clone(&self.sites);
+                sites.reraise(payload, step, &self.buffer, None)
+            }
+        }
+    }
+
+    /// The dedicated operation of `step` answered `None` and the code
+    /// left there. The tier keeps no `None`, so the run fails naming the
+    /// node, as a kit's `None` fails (engines.md §3.3). The units the run
+    /// did not finish stay stale, so a later run runs them again.
+    #[cold]
+    #[inline(never)]
+    fn answered_none(&self, step: usize) -> ! {
+        let name = self
+            .sites
+            .sites
+            .get(step)
+            .map_or("a node", |site| site.name.as_str());
+        let message = super::codegen::answered_none_message(name);
+        self.sites
+            .reraise(Box::new(message), step, &self.buffer, None)
     }
 
     /// Refuse the run of `slot`'s cone, or of every unit for `None`,
@@ -991,18 +1117,17 @@ impl JitCore {
         );
     }
 
-    /// The compile-constant fold of the runtime model on this tier: a
-    /// step no input reaches runs at build, once, and is current from
-    /// then on, so what is knowable at build is known at build and
-    /// fails at build.
+    /// The compile-constant fold of the runtime model on this tier:
+    /// every compile-constant node is folded at build, once per source,
+    /// through its node's `eval` (`compile::fold`), so what is knowable
+    /// at build is known at build and fails at build. `constants` are
+    /// the compile-constant steps, one per node, so a step's index is
+    /// its node's.
     ///
-    /// The other two compiled tiers keep a step list and run the
-    /// constant steps out of it. This tier has one compiled function
-    /// and no list, so the constant steps are compiled a second time
-    /// into an entry of their own, run once over this core's buffer and
-    /// scratch, and dropped with the code that held them. The steps
-    /// carry absolute slot indices, so the entry writes the same slots
-    /// the whole-program function would have.
+    /// Each constant step is seeded with its node's values. It is a unit
+    /// of its own that no run list holds ([`ConePlan`]), so no pull, no
+    /// evaluation and no kernel of the program runs it, a side channel
+    /// included.
     ///
     /// Externs are not consulted: a compile-constant step is one no
     /// input reaches, extern inputs included, so a program whose
@@ -1010,107 +1135,63 @@ impl JitCore {
     /// difference from a pull or an evaluation, whose caller refuses an
     /// unset extern the run reads before [`Self::run`] (engines.md §3.3).
     ///
-    /// A source is folded once, by the first program built from it:
-    /// with `folds`, a step the source's fold record holds takes its
-    /// recorded values and is left out of the entry, and a step the
-    /// entry does run is recorded. When the record holds every step,
-    /// no entry is compiled.
+    /// This tier keeps no `None`. A constant whose value is `None` is
+    /// refused here, as a `None` a kit answers is refused when native
+    /// code meets it, when a step a run runs reads it or it is a named
+    /// output the host reads; one that only other constants read is
+    /// not, since no run reads it.
     pub(super) fn fold_constants(
         &mut self,
-        folded: &[(super::codegen::JitOp, Vec<usize>, Vec<usize>)],
-        origin: &[usize],
-        total_slots: usize,
-        folds: Option<&crate::compile::fold::FoldSites>,
+        constants: &[usize],
+        mut folds: crate::compile::fold::FoldSites,
     ) -> Result<(), crate::KernelError> {
-        if folded.is_empty() {
+        if constants.is_empty() {
             return Ok(());
         }
-        // A constant side channel is observed at the source's fold,
-        // once, and its unit is current from now on, whether this build
-        // ran it or took its value from the record, so no pull runs it
-        // a second time. Other constant steps may share a unit with
-        // steps that are not constant, so their units run as the rest
-        // do.
-        let mut ran: Vec<usize> = origin
+        folds.fold(&self._nodes, &self.sites)?;
+        let mut none: Vec<usize> = Vec::new();
+        for &step in constants {
+            none.extend(folds.seed(
+                &[step],
+                &mut self.buffer,
+                &mut self.scratch,
+                &mut self.ref_scratch,
+            ));
+        }
+        if none.is_empty() {
+            return Ok(());
+        }
+        let is_constant = |step: usize| constants.binary_search(&step).is_ok();
+        let declared: Vec<usize> = self
+            .externs
+            .output_names()
             .iter()
-            .map(|&step| self.cones.unit_of(step))
-            .filter(|u| self.side_units.binary_search(u).is_ok())
+            .filter_map(|name| self.output_map.get(name).copied())
             .collect();
-        ran.sort_unstable();
-        ran.dedup();
-        // With a record, the entry is compiled over the steps the
-        // record does not hold, each with the program step it came
-        // from.
-        let mut unseeded: Vec<(super::codegen::JitOp, Vec<usize>, Vec<usize>)> = Vec::new();
-        let mut unseeded_origin: Vec<usize> = Vec::new();
-        let (folded, origin) = match folds {
-            None => (folded, origin),
-            Some(folds) => {
-                for (step, &node) in folded.iter().zip(origin) {
-                    if !folds.seed(
-                        &[node],
-                        &mut self.buffer,
-                        &mut self.scratch,
-                        &self.ref_scratch,
-                    ) {
-                        unseeded.push(step.clone());
-                        unseeded_origin.push(node);
-                    }
-                }
-                (unseeded.as_slice(), unseeded_origin.as_slice())
-            }
-        };
-        if folded.is_empty() {
-            for &u in &ran {
-                self.unit_clean[u] = 1;
-            }
-            self.folded_side_units = ran;
-            return Ok(());
+        let read = none.iter().copied().find(|slot| {
+            declared.contains(slot)
+                || self
+                    .cones
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .any(|(step, ins)| !is_constant(step) && ins.contains(slot))
+        });
+        match read {
+            None => Ok(()),
+            Some(slot) => Err(crate::KernelError::Refused {
+                engine: crate::compile::select::Engine::PureNative(
+                    crate::compile::select::Provenance::Auto,
+                ),
+                reason: format!(
+                    "the constant {} is None, and the pure native tier cannot carry a \
+                     `None`: every step is native code and there is no closure to keep one. \
+                     Run this program on `native`, which keeps the `None` as the interpreter \
+                     does (docs/design/engines.md §3.3)",
+                    folds.port_of_slot(&self._nodes, slot)
+                ),
+            }),
         }
-        // Graph order is topological and a constant depends on
-        // constants alone, so the filtered order is a valid order.
-        let (code_fn, code) = super::codegen::compile_jit_entry(folded, Some(total_slots))
-            .map_err(|reason| crate::KernelError::ConstantFold { reason })?;
-        let buf_ptr_const = self.buffer.as_ptr();
-        let buf_ptr_mut = self.buffer.as_mut_ptr();
-        let sc = self.scratch.as_mut_ptr();
-        let native = move || unsafe {
-            (code_fn)(buf_ptr_const, buf_ptr_mut, sc);
-        };
-        if !code.fallible() {
-            native();
-        } else {
-            self.buffer[self.tracker] = u64::MAX;
-            let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::codegen::invoke_with_catch(native)
-            }));
-            drop(capture);
-            if let Err(payload) = outcome {
-                // The entry counts its own steps, so the tracker holds
-                // an index into `folded`; the attribution is keyed by
-                // the program's step, which `origin` gives back.
-                let step = self.buffer[self.tracker] as usize;
-                let step = origin.get(step).copied().unwrap_or(step);
-                let sites = std::sync::Arc::clone(&self.sites);
-                return Err(crate::KernelError::ConstantFold {
-                    reason: sites.describe(payload, step, &self.buffer, None),
-                });
-            }
-        }
-        // `code` owns the executable memory the call ran in, so it is
-        // kept alive to here and dropped after, not before.
-        drop(code);
-        if let Some(folds) = folds {
-            for &node in origin {
-                folds.record(node, &self.buffer, None);
-            }
-        }
-        for &u in &ran {
-            self.unit_clean[u] = 1;
-        }
-        self.folded_side_units = ran;
-        Ok(())
     }
 }
 
@@ -1181,18 +1262,16 @@ macro_rules! jit_accessors {
             self.core.sites = sites;
         }
 
-        /// Run this program's compile-constant steps once, at build; see
-        /// [`JitCore::fold_constants`]. Called by the assembler after
-        /// the attribution is in place, so a constant that fails names
-        /// its node.
+        /// Fold this program's compile-constant steps once, at build,
+        /// and seed their slots; see [`JitCore::fold_constants`]. Called
+        /// by the assembler after the attribution is in place, so a
+        /// constant that fails names its node.
         pub(crate) fn fold_constants(
             &mut self,
-            folded: &[(super::codegen::JitOp, Vec<usize>, Vec<usize>)],
-            origin: &[usize],
-            total_slots: usize,
-            folds: Option<&crate::compile::fold::FoldSites>,
+            constants: &[usize],
+            folds: crate::compile::fold::FoldSites,
         ) -> Result<(), crate::KernelError> {
-            self.core.fold_constants(folded, origin, total_slots, folds)
+            self.core.fold_constants(constants, folds)
         }
 
         /// Write an extern by name, whatever its kind: the typed write
@@ -1380,7 +1459,7 @@ macro_rules! jit_accessors {
 
         /// Put the coordinate word at buffer slot `slot` now: the
         /// register is written and its dependents are not current, and
-        /// no other coordinate is touched (`Kernel::put`).
+        /// no other coordinate is touched (`KernelInternals::put_resolved`).
         #[inline]
         fn put_coordinate(&mut self, slot: usize, value: u64) {
             self.put_coord(slot, value);
@@ -1411,7 +1490,7 @@ macro_rules! jit_accessors {
         /// Put the register word whose low limb is at buffer slot
         /// `slot` now: both limbs are written and the word's
         /// dependents are not current, and no other coordinate is
-        /// touched (`Kernel::put_register`). The word's dependents are
+        /// touched (`KernelInternals::put_register_resolved`). The word's dependents are
         /// listed under each of its two slots, so they are marked at
         /// each limb.
         #[inline]

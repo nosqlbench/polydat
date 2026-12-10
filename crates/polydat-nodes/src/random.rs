@@ -117,9 +117,17 @@ impl polydat::derive_support::PolydatSetup for Charset {}
 
 impl Charset {
     /// Single-call setup. The `#[polydat_node]` macro invokes
-    /// this exactly once in the generated `RandomString::new()`.
+    /// this exactly once in the generated `RandomString::new()`. A
+    /// spec that names no characters is refused when the node is
+    /// built: a string drawn from no characters has none of the length
+    /// asked for.
     pub fn parse(spec: &str) -> Self {
-        Self(parse_charset(spec))
+        let chars = parse_charset(spec);
+        assert!(
+            !chars.is_empty(),
+            "random_string: the charset {spec:?} names no characters"
+        );
+        Self(chars)
     }
 }
 
@@ -139,9 +147,6 @@ fn random_string(
 ) -> String {
     let _ = charset; // expanded into `chars` at construction
     let chars = &chars.0;
-    if chars.is_empty() {
-        return String::new();
-    }
     let mut out = polydat::derive_support::string_for(*length, "random_string");
     out.extend((0..*length).map(|_| chars[(next_u64() as usize) % chars.len()]));
     out

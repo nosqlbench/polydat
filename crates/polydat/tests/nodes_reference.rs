@@ -127,6 +127,23 @@ fn the_node_catalog_is_the_registry() {
     );
 }
 
+/// The constant a call writing `text` passes: a quoted string, an
+/// integer, a float, or a negated number, which the compiler passes as
+/// a float. `None` for text that is no literal.
+fn program_literal(text: &str) -> Option<polydat::dsl::factory::ConstArg> {
+    use polydat::dsl::factory::ConstArg;
+    if let Some(s) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(ConstArg::Str(s.to_string()));
+    }
+    if let Some(neg) = text.strip_prefix('-') {
+        return neg.parse::<f64>().ok().map(|v| ConstArg::Float(-v));
+    }
+    if let Ok(v) = text.parse::<u64>() {
+        return Some(ConstArg::Int(v));
+    }
+    text.parse::<f64>().ok().map(ConstArg::Float)
+}
+
 /// A constant argument for `p`: its example when it has one a program
 /// can pass, and otherwise a value of its slot's kind.
 fn const_arg_for(p: &polydat::dsl::registry::ParamSpec) -> polydat::dsl::factory::ConstArg {
@@ -134,7 +151,7 @@ fn const_arg_for(p: &polydat::dsl::registry::ParamSpec) -> polydat::dsl::factory
     use polydat::dsl::factory::ConstArg;
     let e = p.example;
     let from_example = match p.slot_type {
-        SlotType::ConstU64 => e.parse().ok().map(ConstArg::Int),
+        SlotType::ConstU64 | SlotType::ConstBool => e.parse().ok().map(ConstArg::Int),
         SlotType::ConstF64 => e.parse().ok().map(ConstArg::Float),
         SlotType::ConstStr => e
             .strip_prefix('"')
@@ -144,6 +161,7 @@ fn const_arg_for(p: &polydat::dsl::registry::ParamSpec) -> polydat::dsl::factory
     };
     from_example.unwrap_or(match p.slot_type {
         SlotType::ConstF64 => ConstArg::Float(1.0),
+        SlotType::ConstBool => ConstArg::Int(1),
         SlotType::ConstStr => ConstArg::Str("a".into()),
         SlotType::ConstVecU64 | SlotType::ConstVec => ConstArg::List(vec![ConstArg::Int(1)]),
         SlotType::ConstVecF64 => ConstArg::List(vec![ConstArg::Float(1.0)]),
@@ -273,7 +291,6 @@ fn every_registered_node_has_a_closure_form() {
 #[test]
 fn every_parameter_example_is_a_passable_value() {
     use polydat::ast::SlotType;
-    use polydat::dsl::factory::ConstArg;
     let mut bad = Vec::new();
     for sig in polydat::dsl::registry::registry() {
         for p in sig.params {
@@ -286,18 +303,20 @@ fn every_parameter_example_is_a_passable_value() {
                     continue;
                 }
                 _ if e.is_empty() => continue,
-                SlotType::ConstU64 => e.parse().ok().map(ConstArg::Int),
-                SlotType::ConstF64 => e.parse().ok().map(ConstArg::Float),
-                SlotType::ConstStr => e
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .map(|s| ConstArg::Str(s.to_string())),
-                _ => continue,
+                // The literal as a call passes it: its kind is the kind
+                // the program text has, and the factory checks it fits
+                // the slot. A default written in another kind would be
+                // refused in every call that leaves the parameter out
+                // and writes the example in.
+                _ => program_literal(e),
             };
             match arg {
-                None => bad.push(format!(
-                    "{}.{}: {e:?} is not a {:?} literal",
-                    sig.name, p.name, p.slot_type
+                None => bad.push(format!("{}.{}: {e:?} is not a literal", sig.name, p.name)),
+                Some(a) if !a.fits(p.slot_type) => bad.push(format!(
+                    "{}.{}: {}",
+                    sig.name,
+                    p.name,
+                    a.mismatch(p.name, p.slot_type)
                 )),
                 Some(a) => {
                     if let Some(Err(msg)) = p.constraint.map(|c| c.check(&a, p.name)) {

@@ -59,6 +59,9 @@ pub enum ConstConstraint {
     AllowedU64(&'static [u64]),
     /// Integer must be non-zero (divisors, moduli, ranges).
     NonZeroU64,
+    /// Integer must be at least the given value (`v >= min`): a count
+    /// with a floor, such as the fewest samples a statistic needs.
+    MinU64(u64),
     /// String must have non-empty length after trim.
     NonEmptyStr,
     /// Arbitrary string format predicate. Return `Err(msg)` to
@@ -79,11 +82,30 @@ pub enum ConstConstraint {
 impl ConstConstraint {
     /// Apply this constraint to `arg`. On violation, the returned
     /// error message is prefixed with `param_name` so the caller
-    /// can surface it directly to the user.
+    /// can surface it directly to the user. A constant of a kind the
+    /// constraint does not read (a string where it bounds an integer)
+    /// is refused as that, with [`ConstArg::mismatch`]'s message, and
+    /// never judged as a made-up value.
     pub fn check(&self, arg: &ConstArg, param_name: &str) -> Result<(), String> {
+        use crate::ast::SlotType;
+        // A constant of another kind has no value to judge: it is
+        // refused as such, never read as a 0, 0.0 or "" that the
+        // constraint would then accept or reject in its own words.
+        let int = || {
+            arg.as_u64()
+                .ok_or_else(|| arg.mismatch(param_name, SlotType::ConstU64))
+        };
+        let float = || {
+            arg.as_f64()
+                .ok_or_else(|| arg.mismatch(param_name, SlotType::ConstF64))
+        };
+        let text = || {
+            arg.as_str()
+                .ok_or_else(|| arg.mismatch(param_name, SlotType::ConstStr))
+        };
         match self {
             ConstConstraint::RangeU64 { min, max } => {
-                let v = arg.as_u64();
+                let v = int()?;
                 if v < *min || v > *max {
                     Err(format!("{param_name} must be in [{min}, {max}], got {v}"))
                 } else {
@@ -91,7 +113,7 @@ impl ConstConstraint {
                 }
             }
             ConstConstraint::RangeF64 { min, max } => {
-                let v = arg.as_f64();
+                let v = float()?;
                 if !(*min..=*max).contains(&v) {
                     Err(format!("{param_name} must be in [{min}, {max}], got {v}"))
                 } else {
@@ -99,7 +121,7 @@ impl ConstConstraint {
                 }
             }
             ConstConstraint::AllowedU64(allowed) => {
-                let v = arg.as_u64();
+                let v = int()?;
                 if !allowed.contains(&v) {
                     Err(format!("{param_name} must be one of {allowed:?}, got {v}"))
                 } else {
@@ -107,15 +129,23 @@ impl ConstConstraint {
                 }
             }
             ConstConstraint::NonZeroU64 => {
-                let v = arg.as_u64();
+                let v = int()?;
                 if v == 0 {
                     Err(format!("{param_name} must be non-zero"))
                 } else {
                     Ok(())
                 }
             }
+            ConstConstraint::MinU64(min) => {
+                let v = int()?;
+                if v < *min {
+                    Err(format!("{param_name} must be >= {min}, got {v}"))
+                } else {
+                    Ok(())
+                }
+            }
             ConstConstraint::NonEmptyStr => {
-                let s = arg.as_str();
+                let s = text()?;
                 if s.trim().is_empty() {
                     Err(format!("{param_name} must be non-empty"))
                 } else {
@@ -123,11 +153,11 @@ impl ConstConstraint {
                 }
             }
             ConstConstraint::StrParser(f) => {
-                let s = arg.as_str();
+                let s = text()?;
                 f(s).map_err(|e| format!("{param_name}: {e}"))
             }
             ConstConstraint::PositiveFiniteF64 => {
-                let v = arg.as_f64();
+                let v = float()?;
                 if !v.is_finite() || v <= 0.0 {
                     Err(format!(
                         "{param_name} must be a positive finite f64, got {v}"
@@ -137,7 +167,7 @@ impl ConstConstraint {
                 }
             }
             ConstConstraint::FiniteF64 => {
-                let v = arg.as_f64();
+                let v = float()?;
                 if !v.is_finite() {
                     Err(format!("{param_name} must be a finite f64, got {v}"))
                 } else {

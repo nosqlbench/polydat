@@ -1,0 +1,1515 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+//! A value that is missing or of the wrong kind is never stood in for
+//! (none_semantics.md; porting_to_0_15_0.md):
+//!
+//! - A constant argument whose literal kind does not fit its
+//!   parameter's type is refused when the program is built, naming the
+//!   function, the parameter, the type and the literal, on every engine
+//!   and by every route a constant reaches a node: a literal argument,
+//!   a module parameter, a host's own factory, and a direct
+//!   `build_node`. A `const` binding is not a literal and is refused
+//!   in a constant parameter. The one widening kept is an integer
+//!   literal an `f64` holds exactly.
+//! - A refusal for a value outside a constraint keeps its own message,
+//!   and a constant of the wrong kind never reaches the constraint.
+//! - `json_text(None)` is `None`; `body_column_i32` of a missing or
+//!   non-JSON body, or of rows lacking the column, is `None`;
+//!   `vec_at_*` past the end and `vec_min_*`/`vec_max_*` of an empty
+//!   list are `None`, on every engine that keeps a `None` and in every
+//!   provenance mode, and pure native refuses the read.
+//! - `is_stable`'s `min_samples` is at least 2.
+//! - The nodes the 0.15.0 audit changed answer `None` for a value that
+//!   does not exist (a number a text does not name, a match that is
+//!   not there, a decoding of text that encodes nothing, a pick from no
+//!   values, the level of an empty window, a field a data file does
+//!   not hold), natively and on every engine that keeps a `None`; and a
+//!   constant that names nothing to draw from is refused.
+//! - A narrow float literal, assignment or host value outside the
+//!   type's finite range is refused, not rounded to an infinity.
+//! - A node lowered to a dedicated native operation answers `None` where
+//!   its operation has no answer (a division by zero, a checked
+//!   operation out of range, NaN to an integer, a multiple of zero, a
+//!   round number of a value that is not positive), in native code on
+//!   every engine that keeps a `None`, and pure native fails by name; a
+//!   call with no answer for any input (`min()`, a shuffle of an empty
+//!   range, a division by a constant zero) is refused.
+
+use polydat::Engine;
+use polydat::ast::{PortType, SlotType, Value};
+use polydat::compile::assembly::WireRef;
+use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::factory::{BuildContext, ConstArg, build_node};
+
+/// Every engine in every provenance mode it builds, the interpreter
+/// with cones off and on first.
+fn every_engine() -> Vec<Engine> {
+    use polydat::{JitMode, Provenance};
+    let modes = [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+    ];
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+    ];
+    all.extend(modes.iter().map(|&p| Engine::Closures(p)));
+    if cfg!(feature = "jit") {
+        // Native has no push-only kernel (engines.md §4).
+        all.extend(
+            [Provenance::Raw, Provenance::Pull, Provenance::PushPull]
+                .iter()
+                .map(|&p| Engine::Native(p)),
+        );
+    }
+    all
+}
+
+/// The engines that keep a `None`: all but pure native.
+fn engines_with_none() -> Vec<Engine> {
+    every_engine()
+}
+
+/// Pure native, where the build has it.
+fn pure_native() -> Option<Engine> {
+    cfg!(feature = "jit").then_some(Engine::PureNative(polydat::Provenance::Auto))
+}
+
+/// The refusal `source` gets on `engine`, as text.
+fn refusal(source: &str, engine: Engine) -> String {
+    match compile_polydat_with(source, engine) {
+        Ok(_) => panic!("{engine}: built\n{source}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `source` is refused on every engine with a message containing `want`.
+fn refused_everywhere(source: &str, want: &str) {
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        let got = refusal(source, engine);
+        assert!(got.contains(want), "{engine}: want `{want}` in: {got}");
+    }
+}
+
+/// The value of `output` after one cycle at `cycle`, on `engine`.
+fn pull_at(source: &str, engine: Engine, cycle: u64, output: &str) -> Value {
+    let mut k = compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+    k.set_inputs(&[cycle]);
+    k.pull(output)
+}
+
+// ─── A1: constants of the wrong kind ──────────────────────────────
+
+/// The reported case and its control: a string where `p` is an `f64`
+/// is refused, naming the node, the parameter, the type and the
+/// literal; the float runs.
+#[test]
+fn a_string_where_an_f64_is_declared_is_refused() {
+    refused_everywhere(
+        "c := unfair_coin(cycle, \"0.9\")\n",
+        "unfair_coin: p expects f64, got string \"0.9\"",
+    );
+    for engine in every_engine() {
+        let ones = (0..64)
+            .filter(|&c| pull_at("c := unfair_coin(cycle, 0.9)\n", engine, c, "c") == Value::U64(1))
+            .count();
+        assert!(ones > 32, "{engine}: p = 0.9 gave {ones} ones in 64");
+    }
+}
+
+/// The other reported cases: a float where a `u64` is declared, a
+/// string where a bound is an `f64`, and a number where a pattern is a
+/// string.
+#[test]
+fn the_reported_wrong_kinds_are_refused() {
+    refused_everywhere(
+        "n := n_of(cycle, 2.5, 3)\n",
+        "n_of: n expects u64, got float 2.5",
+    );
+    refused_everywhere(
+        "f := to_f64(cycle)\nc := clamp_f64(f, \"a\", 5.0)\n",
+        "clamp_f64: min expects f64, got string \"a\"",
+    );
+    refused_everywhere(
+        "s := printf(\"{}\", cycle)\nm := matches(s, 5)\n",
+        "matches: pattern expects str, got integer 5",
+    );
+}
+
+/// Every constant type against every literal kind: what fits is built
+/// and reads what was written, what does not is refused naming the type.
+#[test]
+fn every_constant_type_against_every_literal_kind() {
+    // (program with `X` for the literal, literal, what the build does)
+    // where `Ok(v)` is the output `o` at cycle 0.
+    let cases: &[(&str, &str, Result<Value, &str>)] = &[
+        // u64: `n_of(cycle, n, 4)` with every n of 4 is always 1.
+        ("o := n_of(cycle, X, 4)\n", "4", Ok(Value::U64(1))),
+        (
+            "o := n_of(cycle, X, 4)\n",
+            "4.0",
+            Err("n_of: n expects u64, got float 4.0"),
+        ),
+        (
+            "o := n_of(cycle, X, 4)\n",
+            "-4",
+            Err("n_of: n expects u64, got float -4.0"),
+        ),
+        (
+            "o := n_of(cycle, X, 4)\n",
+            "\"4\"",
+            Err("n_of: n expects u64, got string \"4\""),
+        ),
+        // f64: `unfair_coin(cycle, p)` with p = 1 is always 1, and the
+        // integer `1` widens exactly; 0.0 is always 0.
+        ("o := unfair_coin(cycle, X)\n", "1.0", Ok(Value::U64(1))),
+        ("o := unfair_coin(cycle, X)\n", "1", Ok(Value::U64(1))),
+        ("o := unfair_coin(cycle, X)\n", "0", Ok(Value::U64(0))),
+        (
+            "o := unfair_coin(cycle, X)\n",
+            "\"1\"",
+            Err("unfair_coin: p expects f64, got string \"1\""),
+        ),
+        // An integer an `f64` rounds is not widened.
+        (
+            "f := to_f64(cycle)\no := clamp_f64(f, 0.0, X)\n",
+            "9007199254740993",
+            Err(
+                "clamp_f64: max expects f64, got integer 9007199254740993, which an f64 \
+                 does not hold exactly",
+            ),
+        ),
+        // str
+        (
+            "s := printf(\"{}\", cycle)\no := matches(s, X)\n",
+            "\"[0-9]+\"",
+            Ok(Value::Str("0".into())),
+        ),
+        (
+            "s := printf(\"{}\", cycle)\no := matches(s, X)\n",
+            "5",
+            Err("matches: pattern expects str, got integer 5"),
+        ),
+        (
+            "s := printf(\"{}\", cycle)\no := matches(s, X)\n",
+            "5.5",
+            Err("matches: pattern expects str, got float 5.5"),
+        ),
+        // bool, written 1 or 0.
+        ("o := const_bool(X)\n", "1", Ok(Value::Bool(true))),
+        ("o := const_bool(X)\n", "0", Ok(Value::Bool(false))),
+        (
+            "o := const_bool(X)\n",
+            "2",
+            Err("const_bool: value expects bool (1 or 0), got integer 2"),
+        ),
+        (
+            "o := const_bool(X)\n",
+            "1.0",
+            Err("const_bool: value expects bool (1 or 0), got float 1.0"),
+        ),
+        (
+            "o := const_bool(X)\n",
+            "\"1\"",
+            Err("const_bool: value expects bool (1 or 0), got string \"1\""),
+        ),
+    ];
+    for (template, literal, want) in cases {
+        let source = template.replace('X', literal);
+        match want {
+            Ok(v) => {
+                let mut engines = every_engine();
+                engines.extend(pure_native());
+                for engine in engines {
+                    assert_eq!(&pull_at(&source, engine, 0, "o"), v, "{engine}: {source}");
+                }
+            }
+            Err(msg) => refused_everywhere(&source, msg),
+        }
+    }
+}
+
+/// Each element of a constant list is of the list's element type.
+#[test]
+fn a_constant_list_refuses_an_element_of_another_kind() {
+    refused_everywhere(
+        "o := one_of(cycle, \"a\", 5)\n",
+        "one_of: values expects str, got integer 5",
+    );
+}
+
+/// A constraint's own refusal keeps its message, and a constant of the
+/// wrong kind is refused as that before any constraint reads it: it
+/// once read as 0 and was refused as "must be non-zero".
+#[test]
+fn a_constraint_never_judges_a_constant_of_the_wrong_kind() {
+    let f = "f := to_f64(cycle)\n";
+    refused_everywhere(
+        &format!("{f}o := discretize(f, 100.0, 0)\n"),
+        "buckets must be non-zero",
+    );
+    let wrong = format!("{f}o := discretize(f, 100.0, \"5\")\n");
+    refused_everywhere(&wrong, "discretize: buckets expects u64, got string \"5\"");
+    assert!(!refusal(&wrong, Engine::Interpreter(polydat::JitMode::Off)).contains("non-zero"));
+    refused_everywhere("o := n_of(cycle, 1, 0)\n", "m must be in [1, 65536], got 0");
+    let wrong = "o := n_of(cycle, 1, \"3\")\n";
+    refused_everywhere(wrong, "n_of: m expects u64, got string \"3\"");
+    assert!(!refusal(wrong, Engine::Interpreter(polydat::JitMode::Off)).contains("must be in"));
+}
+
+/// A constant reaches a node through a module's parameter as it does
+/// through a literal argument, and is checked the same way.
+#[test]
+fn a_module_parameter_of_the_wrong_kind_is_refused() {
+    // The module's parameter checks the literal against its own type;
+    // past that, the node's parameter checks it against the node's, so
+    // a module that declares `p` a `str` cannot hand a string to an
+    // `f64` parameter either.
+    let typed = "coin(input: u64, p: f64) -> (c: u64) := {\n    c := unfair_coin(input, p)\n}\n";
+    refused_everywhere(
+        &format!("{typed}o := coin(cycle, \"0.9\")\n"),
+        "module 'coin' parameter 'p' expects f64, got str literal",
+    );
+    let as_str = "coin(input: u64, p: str) -> (c: u64) := {\n    c := unfair_coin(input, p)\n}\n";
+    refused_everywhere(
+        &format!("{as_str}o := coin(cycle, \"0.9\")\n"),
+        "unfair_coin: p expects f64, got string \"0.9\"",
+    );
+    for engine in every_engine() {
+        assert_eq!(
+            pull_at(&format!("{typed}o := coin(cycle, 1.0)\n"), engine, 3, "o"),
+            Value::U64(1),
+            "{engine}"
+        );
+    }
+}
+
+/// A `const` binding is a name, not a literal: a constant parameter
+/// refuses it, naming the parameter, rather than taking it as a wire
+/// the node has no port for.
+#[test]
+fn a_const_binding_in_a_constant_parameter_is_refused() {
+    refused_everywhere(
+        "const p := 0.9\nc := unfair_coin(cycle, p)\n",
+        "unfair_coin: p expects f64, got `p`, which is not a literal",
+    );
+}
+
+/// A host building a node through the factory meets the same check, and
+/// the node is never built from a made-up value.
+#[test]
+fn build_node_refuses_a_constant_of_the_wrong_kind() {
+    let wires = [WireRef::input("cycle")];
+    let err = build_node(
+        &BuildContext::default(),
+        "unfair_coin",
+        &wires,
+        &[PortType::U64],
+        &[ConstArg::Str("0.9".into())],
+    )
+    .err()
+    .expect("a string p is refused");
+    assert!(
+        err.contains("unfair_coin: p expects f64, got string \"0.9\""),
+        "{err}"
+    );
+    // A list where a scalar is declared, and a compiler-built value
+    // where a number is.
+    let err = build_node(
+        &BuildContext::default(),
+        "unfair_coin",
+        &wires,
+        &[PortType::U64],
+        &[ConstArg::List(vec![ConstArg::Float(0.9)])],
+    )
+    .err()
+    .expect("a list p is refused");
+    assert!(err.contains("p expects f64, got list [float 0.9]"), "{err}");
+}
+
+/// The accessors answer for the kind they read and nothing else: no
+/// constant is read as 0, 0.0 or "".
+#[test]
+fn const_arg_accessors_never_make_up_a_value() {
+    assert_eq!(ConstArg::Str("0.9".into()).as_f64(), None);
+    assert_eq!(ConstArg::Str("7".into()).as_u64(), None);
+    assert_eq!(ConstArg::Int(5).as_str(), None);
+    assert_eq!(ConstArg::Float(2.0).as_u64(), None);
+    assert_eq!(ConstArg::Int(2).as_bool(), None);
+    assert_eq!(ConstArg::Int(1).as_bool(), Some(true));
+    assert_eq!(ConstArg::Int(3).as_f64(), Some(3.0));
+    assert_eq!(
+        ConstArg::Int(1 << 53).as_f64(),
+        Some(9_007_199_254_740_992.0)
+    );
+    assert_eq!(ConstArg::Int((1 << 53) + 1).as_f64(), None);
+    assert_eq!(ConstArg::Int(u64::MAX).as_f64(), None);
+    for slot in [
+        SlotType::ConstU64,
+        SlotType::ConstF64,
+        SlotType::ConstStr,
+        SlotType::ConstBool,
+    ] {
+        assert!(!ConstArg::List(vec![]).fits(slot), "{slot:?}");
+    }
+    assert!(ConstArg::List(vec![ConstArg::Int(1)]).fits(SlotType::ConstVecU64));
+    assert!(!ConstArg::List(vec![ConstArg::Str("x".into())]).fits(SlotType::ConstVecF64));
+}
+
+// ─── A2: json_text(None) ──────────────────────────────────────────
+
+const JSON_TEXT: &str = "extern doc: json\nt := json_text(doc)\ne := str_eq(t, \"\")\n";
+
+/// The text of a document that is not there is `None`, and so is every
+/// comparison of it, on every engine; with a document it is its text.
+#[test]
+fn json_text_of_none_is_none() {
+    for engine in engines_with_none() {
+        let mut k = compile_polydat_with(JSON_TEXT, engine).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(k.pull("t"), Value::None, "{engine}");
+        assert_eq!(k.pull("e"), Value::None, "{engine}");
+        k.set_input("doc", Value::Json(serde_json::json!([]).into()))
+            .unwrap();
+        assert_eq!(k.pull("t"), Value::Str("".into()), "{engine}");
+        assert_eq!(k.pull("e"), Value::U64(1), "{engine}");
+        k.set_input("doc", Value::Json(serde_json::json!({"a": 3}).into()))
+            .unwrap();
+        assert_eq!(k.pull("t"), Value::Str("3".into()), "{engine}");
+        assert_eq!(k.pull("e"), Value::U64(0), "{engine}");
+        k.set_input("doc", Value::None).unwrap();
+        assert_eq!(k.pull("e"), Value::None, "{engine}: cleared again");
+    }
+}
+
+// ─── A3: missing data reads as None ───────────────────────────────
+
+const COLUMN: &str = "extern body: json\n\
+    ids := body_column_i32(body, \"id\")\n\
+    n := vec_len_i32(ids)\n\
+    same := vec_set_eq_i32(ids, ids)\n";
+
+/// A body that never arrived, one that is not a row set, and one with a
+/// row that lacks the column have no column: `None`, and everything
+/// computed from it is `None`, never an empty list that compares equal.
+#[test]
+fn a_missing_column_is_none_on_every_engine() {
+    let json = |j: serde_json::Value| Value::Json(j.into());
+    for engine in engines_with_none() {
+        let mut k = compile_polydat_with(COLUMN, engine).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(k.pull("ids"), Value::None, "{engine}: unset body");
+        assert_eq!(k.pull("same"), Value::None, "{engine}: unset body");
+        for missing in [
+            serde_json::json!(5),
+            serde_json::json!([{"id": 1}, {"other": 2}]),
+            serde_json::json!([{"id": 1}, {"id": null}]),
+            serde_json::json!({"rows": [{"id": "x"}]}),
+        ] {
+            k.set_input("body", json(missing.clone())).unwrap();
+            assert_eq!(k.pull("ids"), Value::None, "{engine}: {missing}");
+            assert_eq!(k.pull("n"), Value::None, "{engine}: {missing}");
+            assert_eq!(k.pull("same"), Value::None, "{engine}: {missing}");
+        }
+        k.set_input("body", json(serde_json::json!([{"id": 4}, {"id": "9"}])))
+            .unwrap();
+        assert_eq!(k.pull("n"), Value::U64(2), "{engine}");
+        assert_eq!(k.pull("same"), Value::U64(1), "{engine}");
+        // An empty row set is a real empty column.
+        k.set_input("body", json(serde_json::json!([]))).unwrap();
+        assert_eq!(k.pull("n"), Value::U64(0), "{engine}");
+        assert_eq!(k.pull("same"), Value::U64(1), "{engine}");
+    }
+}
+
+const LIST: &str = "v := str_to_vec_i32(\"[5, -6, 7]\")\n\
+    a := vec_at_i32(v, cycle)\n\
+    d := default_or(a, 99 as i64)\n\
+    w := str_to_vec_i64(\"[5, -6, 7]\")\n\
+    b := vec_at_i64(w, cycle)\n\
+    f := str_to_vec_f64(\"[1.5]\")\n\
+    g := vec_at_f64(f, cycle)\n\
+    h := str_to_vec_f32(\"[2.5]\")\n\
+    i := vec_at_f32(h, cycle)\n";
+
+/// An element past the end does not exist: `None`, which propagates,
+/// and which `default_or` replaces. Within the list it is the element.
+#[test]
+fn an_element_past_the_end_is_none_on_every_engine() {
+    // `99 as i64` is not a fusion the grammar has; the fallback is an
+    // extern of the value's type.
+    let source = String::from("extern fb: i64 = 99\n") + &LIST.replace("99 as i64", "fb");
+    for engine in engines_with_none() {
+        let mut k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{e}"));
+        for (cycle, a, g) in [
+            (0u64, Some(5i64), Some(1.5)),
+            (1, Some(-6), None),
+            (3, None, None),
+        ] {
+            k.set_inputs(&[cycle]);
+            let want_a = a.map_or(Value::None, Value::I64);
+            assert_eq!(k.pull("a"), want_a, "{engine} at {cycle}");
+            assert_eq!(k.pull("b"), want_a, "{engine} at {cycle}");
+            assert_eq!(
+                k.pull("d"),
+                Value::I64(a.unwrap_or(99)),
+                "{engine} at {cycle}"
+            );
+            assert_eq!(
+                k.pull("g"),
+                g.map_or(Value::None, Value::F64),
+                "{engine} at {cycle}"
+            );
+            assert_eq!(
+                k.pull("i"),
+                g.map(|_| Value::F64(2.5)).unwrap_or(Value::None),
+                "{engine} at {cycle}"
+            );
+        }
+    }
+}
+
+const EMPTY: &str = "e := str_to_vec_i32(\"[]\")\n\
+    lo := vec_min_i32(e)\n\
+    hi := vec_max_i32(e)\n\
+    v := str_to_vec_i64(\"[3, -1]\")\n\
+    lo64 := vec_min_i64(v)\n\
+    hi64 := vec_max_i64(v)\n\
+    n := vec_len_i32(e)\n";
+
+/// The smallest and largest of nothing do not exist; a count of nothing
+/// is a real 0. Constant here, so the build folds them: a kernel the
+/// program creates keeps the folded `None`.
+#[test]
+fn the_extremes_of_an_empty_list_are_none_on_every_engine() {
+    for engine in engines_with_none() {
+        let k = compile_polydat_with(EMPTY, engine).unwrap_or_else(|e| panic!("{e}"));
+        let program = k.into_program();
+        for mut k in [program.clone().create_kernel(), program.create_kernel()] {
+            assert_eq!(k.pull("lo"), Value::None, "{engine}");
+            assert_eq!(k.pull("hi"), Value::None, "{engine}");
+            assert_eq!(k.pull("lo64"), Value::I64(-1), "{engine}");
+            assert_eq!(k.pull("hi64"), Value::I64(3), "{engine}");
+            assert_eq!(k.pull("n"), Value::U64(0), "{engine}");
+        }
+    }
+}
+
+/// Pure native keeps no `None`: a node that answers one fails there by
+/// name, and answers as on every engine when it has a value.
+#[test]
+fn pure_native_refuses_a_none_a_node_answers() {
+    let Some(engine) = pure_native() else {
+        return;
+    };
+    let source = "v := str_to_vec_i32(\"[5]\")\na := vec_at_i32(v, cycle)\n";
+    let mut k = compile_polydat_with(source, engine).unwrap();
+    k.set_inputs(&[0]);
+    assert_eq!(k.pull("a"), Value::I64(5));
+    k.set_inputs(&[1]);
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("a")))
+        .expect_err("pure native cannot answer None");
+    let text = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(text.contains("vec_at_i32 answered None"), "{text}");
+}
+
+/// Every node that may answer `None` for present inputs, each per
+/// cycle: `s` is `[1, <cycle>]`, so `a` and `b` are past the end from
+/// cycle 2 on, `r` reads rows that are not rows, and `c` and `d` are
+/// downstream of `a`, one fused with it and one reading it across a
+/// boundary through a node that takes a `None` itself. `y` depends on
+/// none of them.
+const ANSWERS: &str = "extern fb: i64 = 99\n\
+    s := str_concat(\"[1, \", cycle, \"]\")\n\
+    v := str_to_vec_i32(s)\n\
+    w := str_to_vec_i64(s)\n\
+    a := vec_at_i32(v, cycle)\n\
+    c := a as f64\n\
+    d := default_or(a, fb)\n\
+    b := vec_at_i64(w, cycle)\n\
+    lo := vec_min_i32(v)\n\
+    hi := vec_max_i64(w)\n\
+    j := str_to_json(s)\n\
+    r := body_column_i32(j, \"id\")\n\
+    n := array_len(s)\n\
+    e := array_at(s, cycle)\n\
+    o := str_to_json(str_concat(\"{\\\"k\\\": \", cycle, \"}\"))\n\
+    f := json_field(o, \"k\")\n\
+    m := json_field(o, \"missing\")\n\
+    y := u64_add(cycle, 1)\n";
+
+/// The outputs of [`ANSWERS`] a node that may answer `None` produces.
+const ANSWERING: [&str; 11] = ["a", "b", "lo", "hi", "j", "r", "n", "e", "o", "f", "m"];
+
+/// [`ANSWERS`] without `r` and `m`, whose answer is `None` at every
+/// cycle: every `None` in it comes and goes.
+fn transient_answers() -> String {
+    ANSWERS
+        .lines()
+        .filter(|line| !line.starts_with("r :=") && !line.starts_with("m :="))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// Every output of [`transient_answers`].
+const ANSWER_OUTPUTS: [&str; 13] = [
+    "a", "c", "d", "b", "lo", "hi", "j", "n", "e", "o", "f", "y", "s",
+];
+
+/// A node that may answer `None` runs in native code: its kit says
+/// when it does, and the native run leaves there. On native it is in a
+/// native segment, and on the interpreter in a cone.
+#[test]
+fn a_node_that_answers_none_runs_in_native_code() {
+    if !cfg!(feature = "jit") {
+        return;
+    }
+    for engine in [
+        Engine::Native(polydat::Provenance::Auto),
+        Engine::Native(polydat::Provenance::Raw),
+        Engine::Interpreter(polydat::JitMode::Force),
+    ] {
+        let k = compile_polydat_with(ANSWERS, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let regions = k.regions();
+        for name in ANSWERING {
+            let (_, region) = regions
+                .region_of_output(name)
+                .unwrap_or_else(|| panic!("{engine}: no region for `{name}`"));
+            assert_eq!(
+                region.kind,
+                polydat::RegionKind::NativeSegment,
+                "{engine}: `{name}` is not in native code: {region:?}"
+            );
+            let node = region
+                .nodes
+                .iter()
+                .find(|node| node.names.iter().any(|n| n == name))
+                .unwrap_or_else(|| panic!("{engine}: the node of `{name}`"));
+            assert_eq!(node.not_native, None, "{engine}: `{name}`");
+        }
+    }
+}
+
+/// What every output of [`transient_answers`] is at `cycle`, as the
+/// interpreter with no cone answers it.
+fn answers_at(cycle: u64) -> Vec<Value> {
+    let mut k = compile_polydat_with(
+        &transient_answers(),
+        Engine::Interpreter(polydat::JitMode::Off),
+    )
+    .unwrap();
+    k.set_inputs(&[cycle]);
+    ANSWER_OUTPUTS.iter().map(|name| k.pull(name)).collect()
+}
+
+/// Every engine answers what the interpreter does, through a sequence
+/// that puts a `None` in and takes it out again, reading the outputs in
+/// different subsets: a step whose answer was `None` and is a value
+/// again leaves no `None` behind it, in a step it did not rerun or one
+/// that reads it, and the outputs independent of it never see one.
+#[test]
+fn answers_agree_on_every_engine_as_none_comes_and_goes() {
+    let source = transient_answers();
+    let cycles = [0u64, 1, 3, 0, 5, 1, 2, 2, 0, 7, 1, 4, 4, 0];
+    let want: Vec<Vec<Value>> = cycles.iter().map(|&c| answers_at(c)).collect();
+    // A value and a `None` both happen, so the run goes both ways.
+    assert_eq!(want[0][0], Value::I64(1));
+    assert_eq!(want[2][0], Value::None);
+    assert_eq!(want[2][1], Value::None);
+    assert_eq!(want[2][2], Value::I64(99));
+    let mut engines = engines_with_none();
+    if cfg!(feature = "jit") {
+        engines.push(Engine::Interpreter(polydat::JitMode::Force));
+    }
+    for engine in engines {
+        let mut k =
+            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for (step, (&cycle, want)) in cycles.iter().zip(&want).enumerate() {
+            k.set_inputs(&[cycle]);
+            // Every third step reads only the independent output, or
+            // only the one downstream of a `None`, first; every other
+            // one reads the downstream outputs before the node they
+            // read.
+            match step % 3 {
+                0 => assert_eq!(k.pull("y"), want[11], "{engine} at {cycle}: y"),
+                1 => assert_eq!(k.pull("c"), want[1], "{engine} at {cycle}: c"),
+                _ => {}
+            }
+            let order: Vec<usize> = if step % 2 == 0 {
+                (0..ANSWER_OUTPUTS.len()).collect()
+            } else {
+                (0..ANSWER_OUTPUTS.len()).rev().collect()
+            };
+            for i in order {
+                assert_eq!(
+                    k.pull(ANSWER_OUTPUTS[i]),
+                    want[i],
+                    "{engine} at {cycle}: {}",
+                    ANSWER_OUTPUTS[i]
+                );
+            }
+        }
+    }
+}
+
+/// An extern cleared and set again while a node answers `None`: the
+/// `None` the extern puts in leaves with it, and the one the node
+/// answers stays until the node answers a value.
+#[test]
+fn an_answered_none_and_an_extern_none_come_and_go_apart() {
+    let source = "extern k: u64 = 4\n\
+        v := str_to_vec_i64(\"[3, 1]\")\n\
+        x := vec_at_i64(v, cycle)\n\
+        z := u64_add(k, cycle)\n\
+        y := u64_add(cycle, 1)\n";
+    for engine in engines_with_none() {
+        let mut k =
+            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.set_inputs(&[5]);
+        assert_eq!(k.pull("x"), Value::None, "{engine}");
+        assert_eq!(k.pull("z"), Value::U64(9), "{engine}");
+        k.set_input("k", Value::None).unwrap();
+        assert_eq!(k.pull("z"), Value::None, "{engine}");
+        assert_eq!(k.pull("x"), Value::None, "{engine}");
+        assert_eq!(k.pull("y"), Value::U64(6), "{engine}");
+        k.set_input("k", Value::U64(1)).unwrap();
+        assert_eq!(k.pull("z"), Value::U64(6), "{engine}");
+        assert_eq!(k.pull("x"), Value::None, "{engine}");
+        k.set_inputs(&[1]);
+        assert_eq!(k.pull("x"), Value::I64(1), "{engine}");
+        assert_eq!(k.pull("z"), Value::U64(2), "{engine}");
+        k.set_input("k", Value::None).unwrap();
+        k.set_inputs(&[0]);
+        assert_eq!(k.pull("x"), Value::I64(3), "{engine}");
+        assert_eq!(k.pull("z"), Value::None, "{engine}");
+        k.set_input("k", Value::U64(2)).unwrap();
+        assert_eq!(k.pull("z"), Value::U64(2), "{engine}");
+        assert_eq!(k.pull("y"), Value::U64(1), "{engine}");
+    }
+}
+
+// ─── A4: is_stable's min_samples ──────────────────────────────────
+
+/// One sample has no spread, so `min_samples` is at least 2.
+#[test]
+fn is_stable_refuses_fewer_than_two_samples() {
+    let base = "extern s: vec_f64\n(level, stable) := is_stable(s, 0.05, X)\n";
+    for n in ["0", "1"] {
+        refused_everywhere(
+            &base.replace('X', n),
+            &format!("min_samples must be >= 2, got {n}"),
+        );
+    }
+    for engine in every_engine() {
+        compile_polydat_with(&base.replace('X', "2"), engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    }
+}
+
+// ─── A5: the audit's nodes answer None for a value that does not exist ─
+
+/// A program over every node the audit changed that reads no file: a
+/// text `s`, a weight spec `spec` and a window `w` parsed from `ws`,
+/// each set per step. Each extern has a value when the program is
+/// built, so the nodes are placed as they are for a value.
+const AUDITED: &str = "input cycle: u64\n\
+    extern s: str = \"42\"\n\
+    extern spec: str = \"a:1.0\"\n\
+    extern ws: str = \"[5.0, 5.0]\"\n\
+    w := str_to_vec_f64(ws)\n\
+    n := str_to_u64(s)\n\
+    d := str_digit_suffix(s)\n\
+    v := normalize_vector(s)\n\
+    r := regex_extract(s, \"([0-9]+)\")\n\
+    b := from_base64(s)\n\
+    b32 := from_base32(s)\n\
+    p := dynamic_weighted_select(cycle, spec)\n\
+    (level, stable) := is_stable(w, 0.05, 2)\n\
+    y := u64_add(cycle, 1)\n";
+
+/// The outputs of [`AUDITED`], in the order [`audited_answers`] gives
+/// them.
+const AUDITED_OUTPUTS: [&str; 10] = ["n", "d", "v", "r", "b", "b32", "p", "level", "stable", "y"];
+
+/// The steps the audited program is driven through: `(s, spec, w)`.
+fn audited_steps() -> Vec<(&'static str, &'static str, Vec<f64>)> {
+    vec![
+        ("42", "a:1.0", vec![5.0, 5.0]),
+        ("label", "", vec![]),
+        ("[3, 4]", "a:1.0", vec![1.0, 9.0]),
+        ("AAEC", "", vec![]),
+        ("label-17", "a:1.0", vec![2.0, 2.0, 2.0]),
+        ("[3, x]", "", vec![5.0, 5.0]),
+        ("AE======", "a:1.0", vec![]),
+    ]
+}
+
+/// What each output of [`AUDITED`] is for a step: a value where one
+/// exists and `None` where none does.
+fn audited_answers(s: &str, spec: &str, w: &[f64], cycle: u64) -> Vec<Value> {
+    let str_or_none = |v: Option<&str>| v.map_or(Value::None, |t| Value::Str(t.into()));
+    let bytes_or_none = |v: Option<&[u8]>| v.map_or(Value::None, |b| Value::Bytes(b.into()));
+    let number = s.parse::<u64>().ok();
+    let suffix = match s {
+        "42" => Some(42),
+        "label-17" => Some(17),
+        _ => None,
+    };
+    let normal = match s {
+        "[3, 4]" => Some("[0.6,0.8]"),
+        _ => None,
+    };
+    let digits = match s {
+        "42" => Some("42"),
+        "label-17" => Some("17"),
+        "[3, 4]" | "[3, x]" => Some("3"),
+        _ => None,
+    };
+    let base64: Option<&[u8]> = match s {
+        "AAEC" => Some(&[0, 1, 2]),
+        _ => None,
+    };
+    let base32: Option<&[u8]> = match s {
+        "AE======" => Some(&[1]),
+        _ => None,
+    };
+    let (level, stable) = match w {
+        [] => (Value::None, Value::None),
+        [a, b] if a == b => (Value::F64(*a), Value::U64(1)),
+        [1.0, 9.0] => (Value::F64(5.0), Value::U64(0)),
+        [2.0, 2.0, 2.0] => (Value::F64(2.0), Value::U64(1)),
+        other => panic!("no answer for the window {other:?}"),
+    };
+    vec![
+        number.map_or(Value::None, Value::U64),
+        suffix.map_or(Value::None, Value::U64),
+        str_or_none(normal),
+        str_or_none(digits),
+        bytes_or_none(base64),
+        bytes_or_none(base32),
+        str_or_none((!spec.is_empty()).then_some("a")),
+        level,
+        stable,
+        Value::U64(cycle + 1),
+    ]
+}
+
+/// Every node the audit changed answers `None` where the value it reads
+/// does not exist, and its value where it does, on every engine that
+/// keeps a `None`, in every provenance mode and with cones forced, as
+/// the `None` comes and goes. The output that reads none of them never
+/// sees one.
+#[test]
+fn the_audited_nodes_answer_none_for_a_missing_value_on_every_engine() {
+    let mut engines = engines_with_none();
+    if cfg!(feature = "jit") {
+        engines.push(Engine::Interpreter(polydat::JitMode::Force));
+    }
+    for engine in engines {
+        let mut k =
+            compile_polydat_with(AUDITED, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for (step, (s, spec, w)) in audited_steps().into_iter().enumerate() {
+            let cycle = step as u64;
+            k.set_input("s", Value::Str(s.into())).unwrap();
+            k.set_input("spec", Value::Str(spec.into())).unwrap();
+            let ws: Vec<String> = w.iter().map(|x| format!("{x:?}")).collect();
+            k.set_input("ws", Value::Str(format!("[{}]", ws.join(", ")).into()))
+                .unwrap();
+            k.set_inputs(&[cycle]);
+            let want = audited_answers(s, spec, &w, cycle);
+            let order: Vec<usize> = if step % 2 == 0 {
+                (0..AUDITED_OUTPUTS.len()).collect()
+            } else {
+                (0..AUDITED_OUTPUTS.len()).rev().collect()
+            };
+            for i in order {
+                assert_eq!(
+                    k.pull(AUDITED_OUTPUTS[i]),
+                    want[i],
+                    "{engine} at {s:?} {spec:?} {w:?}: {}",
+                    AUDITED_OUTPUTS[i]
+                );
+            }
+        }
+    }
+}
+
+/// The audited nodes keep their place in native code: their kits say
+/// when they answer `None`.
+#[test]
+fn the_audited_nodes_run_in_native_code() {
+    if !cfg!(feature = "jit") {
+        return;
+    }
+    for engine in [
+        Engine::Native(polydat::Provenance::Auto),
+        Engine::Interpreter(polydat::JitMode::Force),
+    ] {
+        let k = compile_polydat_with(AUDITED, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let regions = k.regions();
+        for name in ["n", "d", "v", "r", "b", "b32", "p", "level"] {
+            let (_, region) = regions
+                .region_of_output(name)
+                .unwrap_or_else(|| panic!("{engine}: no region for `{name}`"));
+            assert_eq!(
+                region.kind,
+                polydat::RegionKind::NativeSegment,
+                "{engine}: `{name}` is not in native code: {region:?}"
+            );
+        }
+    }
+}
+
+/// Pure native keeps no `None`: an audited node that answers one fails
+/// there by name.
+#[test]
+fn pure_native_refuses_a_none_an_audited_node_answers() {
+    let Some(engine) = pure_native() else {
+        return;
+    };
+    let source = "extern s: str = \"x\"\nn := str_to_u64(s)\n";
+    let mut k = compile_polydat_with(source, engine).unwrap();
+    k.set_input("s", Value::Str("7".into())).unwrap();
+    assert_eq!(k.pull("n"), Value::U64(7));
+    k.set_input("s", Value::Str("seven".into())).unwrap();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("n")))
+        .expect_err("pure native cannot answer None");
+    let text = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(text.contains("str_to_u64 answered None"), "{text}");
+}
+
+/// A file a test writes for a data node to read, under the target's
+/// scratch space, overwritten on each run.
+fn data_file(name: &str, content: &str) -> String {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("absent_values");
+    std::fs::create_dir_all(&dir).expect("create the data directory");
+    let path = dir.join(name);
+    std::fs::write(&path, content).expect("write the data file");
+    path.to_string_lossy().into_owned()
+}
+
+/// A CSV row too short to hold the column, and a JSONL line whose path
+/// reaches nothing or `null`, have no value there: `None`, on every
+/// engine. A field that is present, empty or not, is its text.
+#[test]
+fn a_data_file_field_that_is_not_there_is_none_on_every_engine() {
+    let csv = data_file("short_rows.csv", "a,b\n1,2\n3\n4,\n");
+    let jsonl = data_file(
+        "missing_fields.jsonl",
+        "{\"k\": 1}\n{\"k\": null}\n{}\n{\"k\": \"t\"}\n",
+    );
+    let source = format!(
+        "input cycle: u64\n\
+         c := csv_field(cycle, \"{csv}\", \"b\")\n\
+         j := jsonl_field(cycle, \"{jsonl}\", \"k\")\n"
+    );
+    let str_or_none = |v: Option<&str>| v.map_or(Value::None, |t| Value::Str(t.into()));
+    for engine in engines_with_none() {
+        let mut k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{e}"));
+        for (cycle, c, j) in [
+            (0u64, Some("2"), Some("1")),
+            (1, None, None),
+            (2, Some(""), None),
+            (3, Some("2"), Some("t")),
+            (4, None, Some("1")),
+        ] {
+            k.set_inputs(&[cycle]);
+            assert_eq!(k.pull("c"), str_or_none(c), "{engine} at {cycle}: c");
+            assert_eq!(k.pull("j"), str_or_none(j), "{engine} at {cycle}: j");
+        }
+    }
+}
+
+/// A constant that names nothing to draw from is refused when the
+/// program is built, where the node made up what it answered: a string
+/// drawn from a charset with no characters, and a row in a format no
+/// emitter writes.
+#[test]
+fn a_constant_that_names_nothing_is_refused() {
+    refused_everywhere(
+        "o := char_buf(cycle, \"\", 4)\n",
+        "char_buf: the charset \"\" names no characters",
+    );
+    refused_everywhere(
+        "o := emit_row(\"xml\", \"c\", cycle)\n",
+        "format must be one of map, csv, jsonl, json or text, got \"xml\"",
+    );
+}
+
+// ─── A6: a narrow float literal that overflows ───────────────────
+
+/// A float literal, an integer literal, a `shared` initializer and a
+/// `name=value` assignment outside an `f32`'s or `f16`'s finite range
+/// are refused when the program is built, naming the slot, the type
+/// and the value, on every engine: the narrowing rounds them to an
+/// infinity, which is not the number written. A finite literal that
+/// rounds to a finite value is that value.
+#[test]
+fn a_narrow_float_literal_out_of_range_is_refused() {
+    for (source, want) in [
+        (
+            "extern d: f32 = 1e300\no := d as f64\n",
+            "extern 'd' default: value 1e300 is outside the range of f32",
+        ),
+        (
+            "extern d: f32 = -1e300\no := d as f64\n",
+            "extern 'd' default: value -1e300 is outside the range of f32",
+        ),
+        (
+            "extern h: f16 = 70000\no := h as f64\n",
+            "extern 'h' default: value 70000 is outside the range of f16",
+        ),
+        (
+            "extern h: f16 = 1e5\no := h as f64\n",
+            "extern 'h' default: value 100000.0 is outside the range of f16",
+        ),
+        (
+            "shared d: f32 := 1e300\no := d as f64\n",
+            "shared binding 'd: f32': the initializer is not a value of the annotated type: \
+             value 1e300 is outside the range of f32",
+        ),
+    ] {
+        refused_everywhere(source, want);
+    }
+    // In range, `0.1` is the nearest `f32`, and the largest finite
+    // values are themselves.
+    for (source, want) in [
+        ("extern d: f32 = 0.1\no := d as f64\n", f64::from(0.1f32)),
+        (
+            "extern d: f32 = 3.4028234663852886e38\no := d as f64\n",
+            f64::from(f32::MAX),
+        ),
+        ("extern h: f16 = 65504\no := h as f64\n", 65504.0),
+    ] {
+        let mut engines = every_engine();
+        engines.extend(pure_native());
+        for engine in engines {
+            let mut k = compile_polydat_with(source, engine)
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
+            assert_eq!(k.pull("o"), Value::F64(want), "{engine}: {source}");
+        }
+    }
+}
+
+/// `name=value` text for a narrow float is held to the type's range as
+/// a literal is, and the spelled infinity converts to one.
+#[test]
+fn a_narrow_float_assignment_out_of_range_is_refused() {
+    use polydat::dsl::transform::assign_values;
+    let assigned = |value: &str, engine: Engine| {
+        let src = "extern d: f32 = 1.0\no := d as f64\n";
+        let tokens = polydat::dsl::lexer::lex(src).unwrap();
+        let mut ast = polydat::dsl::parser::parse(tokens).unwrap();
+        assign_values(&mut ast, &[("d".to_string(), value.to_string())]).unwrap();
+        polydat::dsl::compile::compile_polydat_with(&polydat::dsl::pprint::pp_file(&ast), engine)
+    };
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        match assigned("1e300", engine) {
+            Ok(_) => panic!("{engine}: d=1e300 built"),
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("extern 'd' default: cannot convert str to f32: value 1e300 is outside the range of f32"),
+                "{engine}: {e}"
+            ),
+        }
+        let mut k = assigned("inf", engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(k.pull("o"), Value::F64(f64::INFINITY), "{engine}");
+        let mut k = assigned("0.1", engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(k.pull("o"), Value::F64(f64::from(0.1f32)), "{engine}");
+    }
+}
+
+/// A host converts with `convert::to_port` before it writes: an `f64`
+/// outside a narrow float's range is refused there, naming the value,
+/// where it became an infinity, and the write of what does convert is
+/// read on every engine. A write is never converted, so the `f64`
+/// itself is refused by the slot.
+#[test]
+fn a_host_value_out_of_a_narrow_float_range_is_refused_by_to_port() {
+    use polydat::convert::to_port;
+    for (value, to) in [
+        (Value::F64(1e300), PortType::F32),
+        (Value::F64(-1e39), PortType::F32),
+        (Value::F64(1e5), PortType::F16),
+        (Value::Str("1e300".into()), PortType::F32),
+    ] {
+        let err = to_port(value.clone(), to).expect_err("out of range");
+        assert!(
+            err.reason.contains("is outside the range of"),
+            "{value:?} to {to}: {err}"
+        );
+    }
+    for (value, to) in [
+        (Value::F64(f64::INFINITY), PortType::F32),
+        (Value::F64(f64::NEG_INFINITY), PortType::F16),
+        (Value::Str("-inf".into()), PortType::F32),
+    ] {
+        to_port(value.clone(), to).unwrap_or_else(|e| panic!("{value:?} to {to}: {e}"));
+    }
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        let mut k = compile_polydat_with("extern d: f32 = 1.0\no := d as f64\n", engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert!(
+            k.set_input("d", Value::F64(1e300)).is_err(),
+            "{engine}: an f64 written to an f32 slot"
+        );
+        k.set_input("d", to_port(Value::F64(0.5), PortType::F32).unwrap())
+            .unwrap();
+        assert_eq!(k.pull("o"), Value::F64(0.5), "{engine}");
+    }
+}
+
+// ─── A7: arithmetic with no answer ────────────────────────────────
+
+/// Every node lowered to a dedicated native operation that may have no
+/// answer, each per cycle: `m` is `cycle % 3`, so the division, the
+/// remainder and the multiples by it have none at every third cycle;
+/// the checked operations leave `u64` past a cycle; `n` is NaN below
+/// cycle 2, and `h` is not positive up to cycle 2. `d` takes the
+/// quotient's `None` itself, `w` reads it fused, and `y` depends on
+/// none of them.
+const ARITH: &str = "m := u64_mod(cycle, 3)\n\
+    q := u64_div(100, m)\n\
+    r := u64_mod(100, m)\n\
+    d := default_or(q, 7)\n\
+    w := u64_add(q, 1)\n\
+    ca := checked_add(cycle, 18446744073709551613)\n\
+    cs := checked_sub(cycle, 2)\n\
+    cm := checked_mul(cycle, 4611686018427387904)\n\
+    ct := ceil_to_multiple(10, m)\n\
+    ma := multiples_at_least(10, m)\n\
+    h := f64_sub(to_f64(cycle), 2.0)\n\
+    n := sqrt(h)\n\
+    t1 := trunc_u64(n)\n\
+    t2 := round_u64(n)\n\
+    t3 := f64_to_u64(n)\n\
+    t4 := round_to_u64(n)\n\
+    t5 := floor_to_u64(n)\n\
+    t6 := ceil_to_u64(n)\n\
+    b1 := floor_base10(h)\n\
+    b2 := ceiling_decade(h)\n\
+    b3 := closest_binomial(h)\n\
+    b4 := floor_fibonacci(h)\n\
+    b5 := closest_fibonacci(h)\n\
+    fd := f64_div(100.0, to_f64(m))\n\
+    fm := f64_mod(100.0, to_f64(m))\n\
+    y := u64_add(cycle, 1)\n";
+
+/// The outputs of [`ARITH`] a node that may answer `None` produces.
+const ARITH_ANSWERING: [&str; 20] = [
+    "q", "r", "ca", "cs", "cm", "ct", "ma", "t1", "t2", "t3", "t4", "t5", "t6", "b1", "b2", "b3",
+    "b4", "b5", "fd", "fm",
+];
+
+/// Every output of [`ARITH`] [`arith_answers`] answers, in its order.
+const ARITH_OUTPUTS: [&str; 24] = [
+    "q", "r", "d", "w", "ca", "cs", "cm", "ct", "ma", "t1", "t2", "t3", "t4", "t5", "t6", "b1",
+    "b2", "b3", "b4", "b5", "y", "m", "fd", "fm",
+];
+
+/// What every output of [`ARITH_OUTPUTS`] is at `cycle`, from the rule:
+/// a quotient by zero, a checked result outside `u64`, an integer of
+/// NaN and a round number of a value that is not positive are `None`.
+fn arith_answers(cycle: u64) -> Vec<Value> {
+    use polydat::numeric::round_numbers as rn;
+    let int = |v: Option<u64>| v.map_or(Value::None, Value::U64);
+    let float = |v: Option<f64>| v.map_or(Value::None, Value::F64);
+    let m = cycle % 3;
+    let q = 100u64.checked_div(m);
+    let h = cycle as f64 - 2.0;
+    let n = h.sqrt();
+    let of_nan = |f: fn(f64) -> f64| int((!n.is_nan()).then(|| f(n) as u64));
+    vec![
+        int(q),
+        int(100u64.checked_rem(m)),
+        Value::U64(q.unwrap_or(7)),
+        int(q.map(|q| q + 1)),
+        int(cycle.checked_add(u64::MAX - 2)),
+        int(cycle.checked_sub(2)),
+        int(cycle.checked_mul(1 << 62)),
+        int((m != 0).then(|| 10u64.div_ceil(m) * m)),
+        int((m != 0).then(|| 10u64.div_ceil(m))),
+        of_nan(f64::trunc),
+        of_nan(f64::round),
+        of_nan(f64::trunc),
+        of_nan(f64::round),
+        of_nan(f64::floor),
+        of_nan(f64::ceil),
+        float(rn::floor_base10(h)),
+        float(rn::ceiling_decade(h)),
+        float(rn::closest_binomial(h)),
+        float(rn::floor_fibonacci(h)),
+        float(rn::closest_fibonacci(h)),
+        Value::U64(cycle + 1),
+        Value::U64(m),
+        float((m != 0).then(|| 100.0 / m as f64)),
+        float((m != 0).then(|| 100.0 % m as f64)),
+    ]
+}
+
+/// The cycles [`ARITH`] runs through: every `None` comes and goes, in
+/// both directions, and a cycle repeats.
+const ARITH_CYCLES: [u64; 16] = [0, 1, 2, 3, 4, 5, 0, 3, 1, 6, 2, 2, 0, 7, 4, 3];
+
+/// Each node of [`ARITH`] answers `None` where its operation has no
+/// answer, and its value where it has one, on every engine that keeps a
+/// `None`, in every provenance mode and with cones forced, as the
+/// `None` comes and goes and the outputs are read in different orders.
+/// The `None` reaches the fused reader of it and the fallback, and the
+/// output that reads none of them never sees one.
+#[test]
+fn arithmetic_with_no_answer_is_none_on_every_engine() {
+    let want: Vec<Vec<Value>> = ARITH_CYCLES.iter().map(|&c| arith_answers(c)).collect();
+    // Both a value and a `None` happen for every answering output.
+    for name in ARITH_ANSWERING {
+        let i = ARITH_OUTPUTS.iter().position(|o| *o == name).unwrap();
+        assert!(
+            want.iter().any(|w| w[i] == Value::None),
+            "{name} is never None"
+        );
+        assert!(
+            want.iter().any(|w| w[i] != Value::None),
+            "{name} is always None"
+        );
+    }
+    let mut engines = engines_with_none();
+    if cfg!(feature = "jit") {
+        engines.push(Engine::Interpreter(polydat::JitMode::Force));
+    }
+    for engine in engines {
+        let mut k = compile_polydat_with(ARITH, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for (step, (&cycle, want)) in ARITH_CYCLES.iter().zip(&want).enumerate() {
+            k.set_inputs(&[cycle]);
+            // Every third step reads the independent output, or the
+            // fused reader of the quotient, first.
+            match step % 3 {
+                0 => assert_eq!(k.pull("y"), want[20], "{engine} at {cycle}: y"),
+                1 => assert_eq!(k.pull("w"), want[3], "{engine} at {cycle}: w"),
+                _ => {}
+            }
+            let order: Vec<usize> = if step % 2 == 0 {
+                (0..ARITH_OUTPUTS.len()).collect()
+            } else {
+                (0..ARITH_OUTPUTS.len()).rev().collect()
+            };
+            for i in order {
+                assert_eq!(
+                    k.pull(ARITH_OUTPUTS[i]),
+                    want[i],
+                    "{engine} at {cycle}: {}",
+                    ARITH_OUTPUTS[i]
+                );
+            }
+        }
+    }
+}
+
+/// The nodes of [`ARITH`] keep their place in native code: a dedicated
+/// operation tests for its `None` and leaves there. On native each is
+/// in a native segment, and on the interpreter in a cone.
+#[test]
+fn arithmetic_with_no_answer_runs_in_native_code() {
+    if !cfg!(feature = "jit") {
+        return;
+    }
+    for engine in [
+        Engine::Native(polydat::Provenance::Auto),
+        Engine::Native(polydat::Provenance::Raw),
+        Engine::Interpreter(polydat::JitMode::Force),
+    ] {
+        let k = compile_polydat_with(ARITH, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let regions = k.regions();
+        for name in ARITH_ANSWERING {
+            let (_, region) = regions
+                .region_of_output(name)
+                .unwrap_or_else(|| panic!("{engine}: no region for `{name}`"));
+            assert_eq!(
+                region.kind,
+                polydat::RegionKind::NativeSegment,
+                "{engine}: `{name}` is not in native code: {region:?}"
+            );
+            let node = region
+                .nodes
+                .iter()
+                .find(|node| node.names.iter().any(|n| n == name))
+                .unwrap_or_else(|| panic!("{engine}: the node of `{name}`"));
+            assert_eq!(node.not_native, None, "{engine}: `{name}`");
+        }
+    }
+}
+
+/// Pure native keeps no `None`: each node of [`ARITH`] answers its value
+/// there, and fails by name, with the inputs it read, where its answer
+/// is `None`. After the failure the kernel answers a value again.
+#[test]
+fn pure_native_refuses_arithmetic_with_no_answer() {
+    let Some(engine) = pure_native() else {
+        return;
+    };
+    // (node, its call, a cycle with an answer, one with none)
+    let cases = [
+        ("u64_div", "u64_div(100, u64_mod(cycle, 3))", 1u64, 0u64),
+        ("u64_mod", "u64_mod(100, u64_mod(cycle, 3))", 2, 3),
+        (
+            "checked_add",
+            "checked_add(cycle, 18446744073709551613)",
+            1,
+            5,
+        ),
+        ("checked_sub", "checked_sub(cycle, 2)", 4, 1),
+        (
+            "checked_mul",
+            "checked_mul(cycle, 4611686018427387904)",
+            3,
+            4,
+        ),
+        (
+            "ceil_to_multiple",
+            "ceil_to_multiple(10, u64_mod(cycle, 3))",
+            1,
+            0,
+        ),
+        (
+            "multiples_at_least",
+            "multiples_at_least(10, u64_mod(cycle, 3))",
+            2,
+            0,
+        ),
+        (
+            "trunc_u64",
+            "trunc_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            6,
+            0,
+        ),
+        (
+            "round_u64",
+            "round_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            6,
+            0,
+        ),
+        (
+            "f64_to_u64",
+            "f64_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            6,
+            0,
+        ),
+        (
+            "round_to_u64",
+            "round_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            6,
+            1,
+        ),
+        (
+            "floor_to_u64",
+            "floor_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            6,
+            1,
+        ),
+        (
+            "ceil_to_u64",
+            "ceil_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            6,
+            0,
+        ),
+        (
+            "floor_base10",
+            "floor_base10(f64_sub(to_f64(cycle), 2.0))",
+            30,
+            2,
+        ),
+        (
+            "closest_fibonacci",
+            "closest_fibonacci(f64_sub(to_f64(cycle), 2.0))",
+            9,
+            1,
+        ),
+        ("f64_div", "f64_div(100.0, to_f64(u64_mod(cycle, 3)))", 1, 0),
+        ("f64_mod", "f64_mod(100.0, to_f64(u64_mod(cycle, 3)))", 2, 3),
+    ];
+    for (node, call, value_at, none_at) in cases {
+        let source = format!("o := {call}\n");
+        let mut k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{node}: {e}"));
+        k.set_inputs(&[value_at]);
+        assert_ne!(k.pull("o"), Value::None, "{node} at {value_at}");
+        k.set_inputs(&[none_at]);
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("o")))
+            .expect_err("pure native cannot answer None");
+        let text = failure
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            text.contains(&format!("{node} answered None on the pure native tier")),
+            "{node}: {text}"
+        );
+        assert!(
+            text.contains(&format!("in node `{node}`")),
+            "{node}: {text}"
+        );
+        k.set_inputs(&[value_at]);
+        assert_ne!(
+            k.pull("o"),
+            Value::None,
+            "{node} at {value_at} after the failure"
+        );
+    }
+}
+
+/// A call that has no answer for any input is refused when the program
+/// is built, on every engine: the least or greatest of no values, a
+/// shuffle or a hash into an empty range, and a division or remainder by a constant
+/// zero, written as a call or an operator. A call with an answer
+/// builds, and a division of two `u64`s by a literal is the node with a
+/// constant divisor, which answers what `u64_div` does.
+#[test]
+fn a_call_with_no_answer_for_any_input_is_refused() {
+    refused_everywhere("o := min()\n", "'min' takes at least 1 argument, and got 0");
+    refused_everywhere("o := max()\n", "'max' takes at least 1 argument, and got 0");
+    refused_everywhere(
+        "o := shuffle(cycle)\n",
+        "bad constant shuffle: size must be at least 1",
+    );
+    refused_everywhere(
+        "o := shuffle(cycle, 7, 0, 5)\n",
+        "bad constant shuffle: size must be at least 1",
+    );
+    refused_everywhere(
+        "o := hash_range(cycle, 0)\n",
+        "bad constant hash_range: max must be non-zero",
+    );
+    refused_everywhere(
+        "o := div(cycle, 0)\n",
+        "bad constant div: divisor must be non-zero",
+    );
+    refused_everywhere(
+        "o := mod(cycle, 0)\n",
+        "bad constant mod: modulus must be non-zero",
+    );
+    for (source, func) in [
+        ("o := u64_div(cycle, 0)\n", "u64_div"),
+        ("o := cycle / 0\n", "u64_div"),
+        ("o := cycle % 0\n", "u64_mod"),
+        ("o := to_f64(cycle) / 0.0\n", "f64_div"),
+        ("o := f64_mod(to_f64(cycle), 0.0)\n", "f64_mod"),
+    ] {
+        refused_everywhere(
+            source,
+            &format!("{func} by the constant 0 has no answer for any input"),
+        );
+    }
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        assert_eq!(
+            pull_at("o := min(cycle, 4)\n", engine, 9, "o"),
+            Value::U64(4),
+            "{engine}"
+        );
+        assert_eq!(
+            pull_at("o := max(cycle)\n", engine, 9, "o"),
+            Value::U64(9),
+            "{engine}"
+        );
+        assert_eq!(
+            pull_at("o := div(cycle, 4)\n", engine, 9, "o"),
+            Value::U64(2),
+            "{engine}"
+        );
+        for source in ["o := cycle / 4\n", "o := u64_div(cycle, 4)\n"] {
+            assert_eq!(pull_at(source, engine, 9, "o"), Value::U64(2), "{engine}");
+        }
+        assert_eq!(
+            pull_at("o := cycle % 4\n", engine, 9, "o"),
+            Value::U64(1),
+            "{engine}"
+        );
+    }
+}
+
+/// A case of [`arithmetic_with_no_answer_has_a_u64_form_that_says_none`]:
+/// the node, the wire types it is built over, inputs with an answer,
+/// that answer, and inputs with none.
+type U64FormCase = (&'static str, [PortType; 2], [u64; 2], u64, [u64; 2]);
+
+/// A node of [`ARITH`] whose ports are all one-slot carriers has the
+/// u64 form that can say `None` (`compiled_u64_maybe`), which the
+/// closure tier runs with no scratch: it writes the answer and returns
+/// `true`, or writes nothing and returns `false` where the answer is
+/// `None`.
+#[test]
+fn arithmetic_with_no_answer_has_a_u64_form_that_says_none() {
+    let untouched = f64::NAN.to_bits();
+    let cases: [U64FormCase; 6] = [
+        ("u64_div", [PortType::U64, PortType::U64], [7, 2], 3, [7, 0]),
+        ("u64_mod", [PortType::U64, PortType::U64], [7, 2], 1, [7, 0]),
+        (
+            "checked_add",
+            [PortType::U64, PortType::U64],
+            [7, 2],
+            9,
+            [u64::MAX, 1],
+        ),
+        (
+            "checked_sub",
+            [PortType::U64, PortType::U64],
+            [7, 2],
+            5,
+            [1, 2],
+        ),
+        (
+            "checked_mul",
+            [PortType::U64, PortType::U64],
+            [7, 2],
+            14,
+            [u64::MAX, 2],
+        ),
+        (
+            "f64_div",
+            [PortType::F64, PortType::F64],
+            [7.0f64.to_bits(), 2.0f64.to_bits()],
+            3.5f64.to_bits(),
+            [7.0f64.to_bits(), 0.0f64.to_bits()],
+        ),
+    ];
+    let wires = [WireRef::input("a"), WireRef::input("b")];
+    for (name, types, some, want, nothing) in cases {
+        let node = build_node(&BuildContext::default(), name, &wires, &types, &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(node.compiled_u64().is_none(), "{name}");
+        let op = node
+            .compiled_u64_maybe()
+            .unwrap_or_else(|| panic!("{name} has no u64 form"));
+        let mut out = [untouched];
+        assert!(op(&some, &mut out), "{name}");
+        assert_eq!(out[0], want, "{name}");
+        let mut out = [untouched];
+        assert!(!op(&nothing, &mut out), "{name}");
+        assert_eq!(out[0], untouched, "{name} wrote for a None");
+    }
+    let node = build_node(
+        &BuildContext::default(),
+        "trunc_u64",
+        &wires[..1],
+        &[PortType::F64],
+        &[],
+    )
+    .unwrap();
+    let op = node.compiled_u64_maybe().expect("trunc_u64 has a u64 form");
+    let mut out = [0];
+    assert!(!op(&[f64::NAN.to_bits()], &mut out));
+    assert!(op(&[3.7f64.to_bits()], &mut out));
+    assert_eq!(out[0], 3);
+}

@@ -130,6 +130,42 @@ fn a_host_factorys_validate_refuses_a_constant_before_build() {
     assert!(!built_for("refused"), "build ran after validate refused");
 }
 
+/// A constant of the wrong kind is refused before the host's factory
+/// sees it: neither its `validate` nor its `build` runs, so the
+/// factory never reads a made-up value.
+#[test]
+fn a_host_factorys_constant_of_the_wrong_kind_is_refused_before_validate() {
+    for engine in every_engine() {
+        let src = "input cycle: u64\nwrong_kind := counted_mod(cycle, \"7\")\n";
+        let err = compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
+            .err()
+            .unwrap_or_else(|| panic!("{engine}: a string modulus compiles"));
+        assert!(
+            err.to_string()
+                .contains("counted_mod: m expects u64, got string \"7\""),
+            "{engine}: {err}"
+        );
+    }
+    let err = build_node(
+        &BuildContext::with_binding("wrong_kind_direct"),
+        "counted_mod",
+        &[WireRef::input("x")],
+        &[PortType::U64],
+        &[ConstArg::Float(7.0)],
+    )
+    .err()
+    .expect("a float modulus is refused");
+    assert!(
+        err.contains("counted_mod: m expects u64, got float 7.0"),
+        "{err}"
+    );
+    assert!(!built_for("wrong_kind"), "build ran for a string modulus");
+    assert!(
+        !built_for("wrong_kind_direct"),
+        "build ran for a float modulus"
+    );
+}
+
 #[test]
 fn a_host_factorys_functions_are_listed_with_the_library() {
     assert!(lookup("counted_mod").is_some());

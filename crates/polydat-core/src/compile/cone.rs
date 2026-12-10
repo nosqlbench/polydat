@@ -109,17 +109,38 @@ mod jit_impl {
         /// stored subgraph identity hashing recurses through.
         sub_wiring: Vec<Vec<WireSource>>,
         /// A member takes a `None` input itself (none_semantics.md
-        /// Rule 2), so the cone takes one too and evaluates its members
-        /// un-fused when one arrives (engines.md §3.3).
+        /// Rule 2), or a boundary input may hold a `None` a node
+        /// answered for present inputs (`ConePlan::sees_answer`), so
+        /// the cone takes one too and evaluates its members un-fused
+        /// when one arrives (engines.md §3.3).
         takes_none: bool,
+        /// A member may answer `None` for present inputs, so the cone
+        /// may too: its code leaves at that member, and the cone
+        /// evaluates its members un-fused.
+        answers: bool,
         /// Per output port: (local member index, member port).
         out_ports: Vec<(usize, usize)>,
         /// The finalized code and the kits it calls, kept alive for
         /// the life of the program.
         _module: crate::compile::jit::JitCode,
-        /// Whether the code calls a helper, and so runs under the
-        /// catch; code with no call runs bare.
-        fallible: bool,
+        /// How the code is called: under the catch when it calls a
+        /// helper, bare otherwise.
+        run: ConeRun,
+    }
+
+    /// How a cone's code is called.
+    #[derive(Clone, Copy)]
+    enum ConeRun {
+        /// The code calls no helper and no member can answer `None`:
+        /// it cannot fail and always runs to its end.
+        Bare,
+        /// The code calls no helper, and a member's dedicated operation
+        /// may answer `None` ([`JitOp::leaves_on_none`]): it cannot
+        /// fail, and may leave at that member.
+        BareLeaves,
+        /// The code calls a helper, which may fail or, through a kit,
+        /// answer `None`: it runs under the catch.
+        Caught,
     }
 
     impl PolydatNode for JitConeNode {
@@ -144,6 +165,12 @@ mod jit_impl {
         /// answers un-fused.
         fn accepts_none_inputs(&self) -> bool {
             self.takes_none
+        }
+
+        /// A cone with a member that may answer `None` for present
+        /// inputs may answer one on the outputs that member reaches.
+        fn may_answer_none(&self) -> bool {
+            self.answers
         }
 
         /// The state owns the cone's slot buffer and its members'
@@ -193,7 +220,9 @@ mod jit_impl {
         /// Native code cannot carry a `None`. A cone that takes one
         /// ([`Self::accepts_none_inputs`](PolydatNode::accepts_none_inputs))
         /// evaluates its members un-fused when an input is `None`; the
-        /// interpreter never calls any other cone with one.
+        /// interpreter never calls any other cone with one. When a
+        /// member's kit answers `None`, the code leaves there and the
+        /// cone evaluates its members un-fused too.
         fn eval_with(
             &self,
             buf: &mut Vec<u64>,
@@ -228,21 +257,40 @@ mod jit_impl {
             let cp = buf.as_ptr();
             let mp = buf.as_mut_ptr();
             let sc = members.as_mut_ptr();
-            if !self.fallible {
+            match self.run {
                 // Code that calls no helper cannot fail: it runs bare.
-                unsafe { (code_fn)(cp, mp, sc) };
-            } else {
-                buf[self.total_slots] = u64::MAX;
-                let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::compile::jit::invoke_with_catch(move || unsafe {
-                        (code_fn)(cp, mp, sc);
-                    })
-                }));
-                drop(capture);
-                if let Err(payload) = outcome {
-                    let step = buf[self.total_slots] as usize;
-                    self.attribution.reraise(payload, step, buf, None);
+                ConeRun::Bare => {
+                    unsafe { (code_fn)(cp, mp, sc) };
+                }
+                // A member's dedicated operation answered `None` and
+                // the code left there: as for a kit's, below.
+                ConeRun::BareLeaves => {
+                    if unsafe { (code_fn)(cp, mp, sc) } != 0 {
+                        return self.eval_members(inputs, outputs);
+                    }
+                }
+                ConeRun::Caught => {
+                    buf[self.total_slots] = u64::MAX;
+                    let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::compile::jit::invoke_with_catch(move || unsafe {
+                            (code_fn)(cp, mp, sc)
+                        })
+                    }));
+                    drop(capture);
+                    match outcome {
+                        Err(payload) => {
+                            let step = buf[self.total_slots] as usize;
+                            self.attribution.reraise(payload, step, buf, None);
+                        }
+                        // A member answered `None` for present inputs and
+                        // the code left there: the members are evaluated
+                        // un-fused, which answers that `None` where it
+                        // reaches. Every member is pure, so running the
+                        // ones before it again is not seen.
+                        Ok(left) if left != 0 => return self.eval_members(inputs, outputs),
+                        Ok(_) => {}
+                    }
                 }
             }
             #[cfg(debug_assertions)]
@@ -268,13 +316,14 @@ mod jit_impl {
         /// output without running (none_semantics.md Rule 1), and every
         /// other member runs its own `eval`. This is the cone's answer
         /// when a `None` arrives on its boundary, which its native code
-        /// cannot carry.
+        /// cannot carry, and when a member answered `None` for present
+        /// inputs and the native code left there.
         ///
         /// A member's failure is re-raised attributed to the member,
         /// with the values it was called with, as the native path
         /// attributes one (engines.md §3.4).
         ///
-        /// Kept out of line: it runs only while an extern is cleared,
+        /// Kept out of line: it runs only while a `None` is in play,
         /// and the native path it is called from runs every cycle.
         #[cold]
         #[inline(never)]
@@ -417,6 +466,11 @@ mod jit_impl {
         /// Boundary output ports `(member_idx, port)`, first-use order.
         boundary_out: Vec<(usize, usize)>,
         out_types: Vec<PortType>,
+        /// A boundary input comes from a node that may answer `None`
+        /// for present inputs, or one downstream of it: the cone takes
+        /// the `None` and evaluates its members un-fused, so it reaches
+        /// only the members that read it.
+        sees_answer: bool,
     }
 
     /// Replace eligible cones in `dag` with compiled cone nodes.
@@ -469,6 +523,12 @@ mod jit_impl {
         // of a native segment (`hybrid`): its cone would never run its
         // native code.
         let mut reads_unset: Vec<bool> = vec![false; n];
+        // Whether a node may answer `None` for present inputs or is
+        // downstream of one that may: a cone that reads such a node
+        // across its boundary takes the `None` and evaluates its
+        // members un-fused, since the `None` may reach some members
+        // and not others (`ConePlan::sees_answer`).
+        let mut answer_reach: Vec<bool> = vec![false; n];
         for i in 0..n {
             reads_unset[i] = dag.wiring[i].iter().any(|src| match src {
                 WireSource::Input(k) => {
@@ -477,6 +537,10 @@ mod jit_impl {
                 }
                 WireSource::NodeOutput(j, _) => reads_unset[*j],
             });
+            answer_reach[i] = dag.nodes[i].may_answer_none()
+                || dag.wiring[i]
+                    .iter()
+                    .any(|src| matches!(src, WireSource::NodeOutput(j, _) if answer_reach[*j]));
             if lifecycles[i] != crate::kernel::EvalLifecycle::Dynamic {
                 why[i] = Some(crate::NotNative::EvaluatedOnce);
                 continue;
@@ -485,6 +549,15 @@ mod jit_impl {
             let wire_types = crate::compile::assembly::wire_types_of(dag, i);
             if !node_eligible(nd, &wire_types) {
                 why[i] = Some(ineligible_reason(nd, &wire_types));
+                continue;
+            }
+            // A node that may answer `None` for present inputs joins a
+            // cone through a kit that says so: the cone's code leaves
+            // when it does, and the cone evaluates its members un-fused.
+            // One whose native form cannot say so stays an interpreter
+            // node, which keeps the `None` it answers.
+            if nd.may_answer_none() && !classify_node_typed(nd, &wire_types).says_none() {
+                why[i] = Some(crate::NotNative::AnswersNone);
                 continue;
             }
             if (nd.accepts_none_inputs() && reads_unset[i])
@@ -617,7 +690,12 @@ mod jit_impl {
                     continue;
                 }
                 let plan = match plan_cone(dag, piece, &nodes_opt, &out_types) {
-                    Ok(plan) => plan,
+                    Ok(mut plan) => {
+                        plan.sees_answer = plan.boundary_in.iter().any(
+                            |src| matches!(src, WireSource::NodeOutput(j, _) if answer_reach[*j]),
+                        );
+                        plan
+                    }
                     // plan_cone audit-logs its own rejection reason;
                     // the piece stays on the interpreter.
                     Err(reason) => {
@@ -974,6 +1052,7 @@ mod jit_impl {
             in_types,
             boundary_out,
             out_types,
+            sees_answer: false,
         })
     }
 
@@ -1117,6 +1196,13 @@ mod jit_impl {
             }
         };
 
+        let run = if code.fallible() {
+            ConeRun::Caught
+        } else if code.leaves() {
+            ConeRun::BareLeaves
+        } else {
+            ConeRun::Bare
+        };
         let out_slots: Vec<usize> = (0..plan.boundary_out.len())
             .map(|k| jit_outputs[&format!("o{k}")])
             .collect();
@@ -1198,12 +1284,13 @@ mod jit_impl {
             out_slots,
             in_types: plan.in_types.clone(),
             out_types: plan.out_types.clone(),
-            takes_none: sub.nodes.iter().any(|nd| nd.accepts_none_inputs()),
+            takes_none: plan.sees_answer || sub.nodes.iter().any(|nd| nd.accepts_none_inputs()),
+            answers: sub.nodes.iter().any(|nd| nd.may_answer_none()),
             members: sub.nodes,
             sub_wiring: sub.wiring,
             out_ports,
             scratch,
-            fallible: code.fallible(),
+            run,
             _module: code,
         })
     }

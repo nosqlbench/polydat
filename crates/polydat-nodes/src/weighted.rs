@@ -325,8 +325,9 @@ pub struct DynamicWeightedMemo {
 
 impl DynamicWeightedMemo {
     /// The pick for `selector` under `spec`, parsing the spec only
-    /// when it differs from the last one parsed.
-    fn select(&mut self, spec: &str, selector: u64) -> &str {
+    /// when it differs from the last one parsed; `None` for a spec
+    /// that names no values, which has nothing to pick.
+    fn select(&mut self, spec: &str, selector: u64) -> Option<&str> {
         if !self.parsed || self.spec != spec {
             let (values, weights) = parse_weighted_str_spec(spec);
             self.table = if values.is_empty() {
@@ -339,10 +340,9 @@ impl DynamicWeightedMemo {
             self.spec.push_str(spec);
             self.parsed = true;
         }
-        match &self.table {
-            Some(table) => &self.values[table.sample(selector) as usize],
-            None => "",
-        }
+        self.table
+            .as_ref()
+            .map(|table| self.values[table.sample(selector) as usize].as_str())
     }
 
     /// The spec the memo holds, for tests.
@@ -371,13 +371,18 @@ pub(crate) mod dynamic_weighted_state {
         let memo = scratch[0]
             .node_state()
             .get_or_insert_with(DynamicWeightedMemo::default);
-        outputs[0] = Value::Str(memo.select(&spec, inputs[0].as_u64()).into());
+        outputs[0] = match memo.select(&spec, inputs[0].as_u64()) {
+            Some(pick) => Value::Str(pick.into()),
+            None => Value::None,
+        };
     }
 }
 
 /// The node's compiled form: the selector from its slot, the spec
 /// through its pair, the memo in the state's `State` entry, the pick
-/// written into the step's own string entry.
+/// written into the step's own string entry. A spec that names no
+/// values has no pick: the closure writes nothing and returns `false`
+/// (`SlotOp::MayAnswerNone`).
 fn dynamic_weighted_compiled(
     _node: &DynamicWeightedSelect,
     wire_types: &[polydat::ast::PortType],
@@ -385,33 +390,35 @@ fn dynamic_weighted_compiled(
 ) -> polydat::ast::CompiledSlotKit {
     use polydat::ast::{PortType, ScratchBuf, ScratchElem};
     let spec_ty = wire_types.get(1).copied().unwrap_or(PortType::Str);
-    polydat::ast::CompiledSlotKit {
-        scratch: vec![ScratchElem::State, ScratchElem::Str],
-        op: Box::new(
-            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
-                let selector = inputs[0];
-                let spec_value;
-                // SAFETY: the pair was published by the producing step
-                // into storage alive until it reruns (axioms S3, S4).
-                let spec: &str =
-                    match unsafe { polydat::compile::marshal::arg_ref(spec_ty, &inputs[1..]) } {
-                        polydat::ast::ValueRef::Str(s) => s,
-                        other => {
-                            spec_value = other.to_display_string();
-                            &spec_value
-                        }
-                    };
-                let (state, out) = scratch.split_at_mut(1);
-                let memo = state[0]
-                    .node_state()
-                    .get_or_insert_with(DynamicWeightedMemo::default);
-                out[0].set_str(memo.select(spec, selector));
-                let (ptr, len) = out[0].ptr_len();
-                outputs[0] = ptr;
-                outputs[1] = len;
-            },
-        ),
-    }
+    polydat::ast::CompiledSlotKit::may_answer_none(
+        vec![ScratchElem::State, ScratchElem::Str],
+        move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
+            let selector = inputs[0];
+            let spec_value;
+            // SAFETY: the pair was published by the producing step
+            // into storage alive until it reruns (axioms S3, S4).
+            let spec: &str =
+                match unsafe { polydat::compile::marshal::arg_ref(spec_ty, &inputs[1..]) } {
+                    polydat::ast::ValueRef::Str(s) => s,
+                    other => {
+                        spec_value = other.to_display_string();
+                        &spec_value
+                    }
+                };
+            let (state, out) = scratch.split_at_mut(1);
+            let memo = state[0]
+                .node_state()
+                .get_or_insert_with(DynamicWeightedMemo::default);
+            let Some(pick) = memo.select(spec, selector) else {
+                return false;
+            };
+            out[0].set_str(pick);
+            let (ptr, len) = out[0].ptr_len();
+            outputs[0] = ptr;
+            outputs[1] = len;
+            true
+        },
+    )
 }
 
 /// Dynamic weighted selection where the weight spec is a wire input.
@@ -433,17 +440,25 @@ fn dynamic_weighted_compiled(
 /// hash for O(1) lookup once the alias table is built.
 ///
 /// Spec format: `"alpha:0.3;beta:0.5;gamma:0.2"`
+///
+/// A spec that names no values (the empty spec) has nothing to pick,
+/// and the node answers `None` for it (none_semantics.md, "Nodes that
+/// answer None"), where an empty string would be a value a spec could
+/// name.
 #[polydat::polydat_node(
     category = Weighted,
     compiled_slot = dynamic_weighted_compiled,
     state = dynamic_weighted_state
 )]
-fn dynamic_weighted_select(selector: u64, weights_spec: Config<std::sync::Arc<str>>) -> String {
+fn dynamic_weighted_select(
+    selector: u64,
+    weights_spec: Config<std::sync::Arc<str>>,
+) -> Option<String> {
     // The stateless evaluation (a node evaluated on its own, with no
     // kernel state to keep a memo in): parse and pick.
     DynamicWeightedMemo::default()
         .select(weights_spec.0.as_ref(), selector)
-        .to_string()
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -753,7 +768,7 @@ mod tests {
         let mut outputs = [0u64; 2];
         for (spec, selector) in [("a:0.5;b:0.5", 42u64), ("a:0.5;b:0.5", 7), ("z:1.0", 3)] {
             let inputs = [selector, spec.as_ptr() as usize as u64, spec.len() as u64];
-            (kit.op)(&inputs, &mut outputs, &mut scratch);
+            assert!(kit.op.run(&inputs, &mut outputs, &mut scratch));
             let got = scratch[1].to_value();
             let mut want = [Value::None];
             node.eval(&[Value::U64(selector), Value::Str(spec.into())], &mut want);
@@ -771,6 +786,15 @@ mod tests {
                 Some(spec)
             );
         }
+        // A spec that names no values has no pick: the kit says so and
+        // the node answers `None`.
+        let spec = "";
+        let inputs = [5, spec.as_ptr() as usize as u64, 0];
+        assert!(!kit.op.run(&inputs, &mut outputs, &mut scratch));
+        let mut want = [Value::Str("stale".into())];
+        node.eval(&[Value::U64(5), Value::Str(spec.into())], &mut want);
+        assert_eq!(want[0], Value::None);
+        assert!(node.may_answer_none());
     }
 
     #[test]

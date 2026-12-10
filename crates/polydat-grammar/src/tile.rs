@@ -487,9 +487,16 @@ fn scan_header(
                     .chars()
                     .last()
                     .is_some_and(|b| HEADER_PUNCT.contains(b));
+                // What follows continues the header only when it can:
+                // a closing bracket at depth zero closes nothing of the
+                // header, and the sigil or a hole's open delimiter
+                // begins the body, as in `@for k in 1..3 {{{x}}}%%if c`
+                // under the sigil `%%` and the delimiters `{{` and `}}`.
                 let after = chars
                     .get(pos + len)
-                    .is_some_and(|a| HEADER_PUNCT.contains(*a));
+                    .is_some_and(|a| HEADER_PUNCT.contains(*a) && !")]".contains(*a))
+                    && !starts_with(pos + len, &opts.sigil)
+                    && !starts_with(pos + len, &opts.open);
                 if before || after {
                     return true;
                 }

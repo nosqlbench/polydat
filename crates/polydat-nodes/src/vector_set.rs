@@ -30,6 +30,13 @@
 //! rather than panicking, because a miss is an ordinary result here:
 //! `vec_position` returns the length when the value is absent, which is
 //! "past the end" and the same convention `vec_len` bounds.
+//!
+//! A value that does not exist is `None`, never a number made up for
+//! it ([None Semantics](../../polydat/docs/design/none_semantics.md)):
+//! `vec_at` past the end and `vec_min`/`vec_max` of an empty list answer
+//! `None`, which propagates to whatever reads them. A count of nothing
+//! is a real `0`: `vec_len`, `vec_count_below` and
+//! `vec_intersect_count` answer it for an empty list.
 
 /// `vec_len_i32(v)` — how many elements the list holds.
 #[polydat::polydat_node(category = Arithmetic)]
@@ -43,20 +50,21 @@ fn vec_len_i64(v: &[i64]) -> u64 {
     v.len() as u64
 }
 
-/// `vec_at_i32(v, i)` — the element at `i`, or `0` past the end.
+/// `vec_at_i32(v, i)` — the element at `i`, or `None` past the end.
 ///
-/// Out of range answers rather than failing: a caller that cares
-/// compares `i` with `vec_len_i32` first, and one that is walking a
-/// list it already sized does not pay for a check it cannot fail.
+/// Out of range answers rather than failing: there is no element
+/// there, and `None` says so to whatever reads it, which a `0` would
+/// not, since `0` can be an element. A caller with a fallback in mind
+/// writes `default_or(vec_at_i32(v, i), d)`.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i32(v: &[i32], i: u64) -> i64 {
-    v.get(i as usize).copied().unwrap_or(0) as i64
+fn vec_at_i32(v: &[i32], i: u64) -> Option<i64> {
+    v.get(usize::try_from(i).ok()?).copied().map(i64::from)
 }
 
-/// `vec_at_i64(v, i)` — the element at `i`, or `0` past the end.
+/// `vec_at_i64(v, i)` — the element at `i`, or `None` past the end.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i64(v: &[i64], i: u64) -> i64 {
-    v.get(i as usize).copied().unwrap_or(0)
+fn vec_at_i64(v: &[i64], i: u64) -> Option<i64> {
+    v.get(usize::try_from(i).ok()?).copied()
 }
 
 /// `vec_len_f32(v)` — how many elements the vector holds.
@@ -71,24 +79,23 @@ fn vec_len_f64(v: &[f64]) -> u64 {
     v.len() as u64
 }
 
-/// `vec_at_f32(v, i)` — the element at `i`, widened to f64, or `0.0`
+/// `vec_at_f32(v, i)` — the element at `i`, widened to f64, or `None`
 /// past the end.
 ///
 /// A float vector read as a list rather than an embedding: a row of
 /// stored distances, one per neighbor, where the question is what one
 /// entry holds. Widening f32 to f64 is exact, so two elements that are
 /// equal as stored compare equal through `f64_eq`. Out of range answers
-/// `0.0` like the integer forms; a caller that cares compares `i` with
-/// `vec_len_f32` first.
+/// `None` like the integer forms.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_f32(v: &[f32], i: u64) -> f64 {
-    v.get(i as usize).copied().map_or(0.0, f64::from)
+fn vec_at_f32(v: &[f32], i: u64) -> Option<f64> {
+    v.get(usize::try_from(i).ok()?).copied().map(f64::from)
 }
 
-/// `vec_at_f64(v, i)` — the element at `i`, or `0.0` past the end.
+/// `vec_at_f64(v, i)` — the element at `i`, or `None` past the end.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_f64(v: &[f64], i: u64) -> f64 {
-    v.get(i as usize).copied().unwrap_or(0.0)
+fn vec_at_f64(v: &[f64], i: u64) -> Option<f64> {
+    v.get(usize::try_from(i).ok()?).copied()
 }
 
 /// `vec_len_f16(v)` — how many elements the vector holds.
@@ -97,11 +104,11 @@ fn vec_len_f16(v: &[polydat::half::f16]) -> u64 {
     v.len() as u64
 }
 
-/// `vec_at_f16(v, i)` — the element at `i`, widened to f64, or `0.0`
+/// `vec_at_f16(v, i)` — the element at `i`, widened to f64, or `None`
 /// past the end. Widening f16 to f64 is exact, as it is from f32.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_f16(v: &[polydat::half::f16], i: u64) -> f64 {
-    v.get(i as usize).copied().map_or(0.0, f64::from)
+fn vec_at_f16(v: &[polydat::half::f16], i: u64) -> Option<f64> {
+    v.get(usize::try_from(i).ok()?).copied().map(f64::from)
 }
 
 /// `vec_len_i8(v)` — how many elements the list holds.
@@ -110,10 +117,10 @@ fn vec_len_i8(v: &[i8]) -> u64 {
     v.len() as u64
 }
 
-/// `vec_at_i8(v, i)` — the element at `i`, or `0` past the end.
+/// `vec_at_i8(v, i)` — the element at `i`, or `None` past the end.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i8(v: &[i8], i: u64) -> i64 {
-    v.get(i as usize).copied().map_or(0, i64::from)
+fn vec_at_i8(v: &[i8], i: u64) -> Option<i64> {
+    v.get(usize::try_from(i).ok()?).copied().map(i64::from)
 }
 
 /// `vec_len_i16(v)` — how many elements the list holds.
@@ -122,34 +129,36 @@ fn vec_len_i16(v: &[i16]) -> u64 {
     v.len() as u64
 }
 
-/// `vec_at_i16(v, i)` — the element at `i`, or `0` past the end.
+/// `vec_at_i16(v, i)` — the element at `i`, or `None` past the end.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i16(v: &[i16], i: u64) -> i64 {
-    v.get(i as usize).copied().map_or(0, i64::from)
+fn vec_at_i16(v: &[i16], i: u64) -> Option<i64> {
+    v.get(usize::try_from(i).ok()?).copied().map(i64::from)
 }
 
-/// `vec_max_i32(v)` — the largest element, or `0` for an empty list.
+/// `vec_max_i32(v)` — the largest element, or `None` for an empty
+/// list, which has no largest element.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_max_i32(v: &[i32]) -> i64 {
-    v.iter().copied().max().unwrap_or(0) as i64
+fn vec_max_i32(v: &[i32]) -> Option<i64> {
+    v.iter().copied().max().map(i64::from)
 }
 
-/// `vec_max_i64(v)` — the largest element, or `0` for an empty list.
+/// `vec_max_i64(v)` — the largest element, or `None` for an empty list.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_max_i64(v: &[i64]) -> i64 {
-    v.iter().copied().max().unwrap_or(0)
+fn vec_max_i64(v: &[i64]) -> Option<i64> {
+    v.iter().copied().max()
 }
 
-/// `vec_min_i32(v)` — the smallest element, or `0` for an empty list.
+/// `vec_min_i32(v)` — the smallest element, or `None` for an empty
+/// list, which has no smallest element.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_min_i32(v: &[i32]) -> i64 {
-    v.iter().copied().min().unwrap_or(0) as i64
+fn vec_min_i32(v: &[i32]) -> Option<i64> {
+    v.iter().copied().min().map(i64::from)
 }
 
-/// `vec_min_i64(v)` — the smallest element, or `0` for an empty list.
+/// `vec_min_i64(v)` — the smallest element, or `None` for an empty list.
 #[polydat::polydat_node(category = Arithmetic)]
-fn vec_min_i64(v: &[i64]) -> i64 {
-    v.iter().copied().min().unwrap_or(0)
+fn vec_min_i64(v: &[i64]) -> Option<i64> {
+    v.iter().copied().min()
 }
 
 /// `vec_contains_i32(v, x)` — `1` when `x` appears in the list, else `0`.

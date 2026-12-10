@@ -9,7 +9,7 @@
 //! destructured through the compiler's copy steps, explicit copies of
 //! table kinds, externs with defaults and externs the harness sets on
 //! every kernel (a JSON document and a partition), casts, formats,
-//! declared hole types, raw holes, splices, branches, projections
+//! declared hole types, raw holes, splices, branches on wires of every kind, projections
 //! (nested, in string position, and empty), and structural templates;
 //! every program compiles on the interpreter (the oracle), with forced
 //! cone extraction, as a P2 closure kernel, as a hybrid kernel, and
@@ -307,7 +307,10 @@ impl Gen {
                 }
             }
             11 => {
-                if let Some(s) = self.pick(PortType::Str) {
+                // Text that is JSON: `str_to_json` of other text is
+                // `None`, which pure native refuses to carry, so the
+                // tiers would not be compared on a value.
+                if let Some(s) = self.numeric_text() {
                     self.bind(PortType::Json, format!("str_to_json({})", s.name));
                 }
             }
@@ -763,7 +766,7 @@ impl Gen {
                     fields.push(format!("\"f{i}\": {}", self.hole(false, true)));
                 }
                 fields.push(format!("\"s\": \"x-{}-y\"", self.hole(false, false)));
-                if let Some(b) = self.pick(PortType::Bool) {
+                if let Some(b) = self.condition() {
                     fields.push(format!(
                         "\"b\": @if {} {{ {{\"on\": {}}} }} @else {{ false }}",
                         b.name,
@@ -803,7 +806,7 @@ impl Gen {
             }
             1 => {
                 let mut parts = vec![format!("n={}", self.hole(true, false))];
-                if let Some(b) = self.pick(PortType::Bool) {
+                if let Some(b) = self.condition() {
                     parts.push(format!(
                         "@if {} {{yes {}}} @else {{no}}",
                         b.name,
@@ -856,6 +859,13 @@ impl Gen {
         }
     }
 
+    /// A branch condition, most of the time: a wire of any kind with a
+    /// text form, a string, a JSON value (an empty array among them) or
+    /// a number, read for its truth (polytile.md §5.8).
+    fn condition(&mut self) -> Option<Wire> {
+        self.rng.coin(75).then(|| self.non_tile())
+    }
+
     /// A structural template handed in as JSON text.
     fn structural(&mut self) {
         let name = self.name();
@@ -869,7 +879,7 @@ impl Gen {
                 v.name
             ),
         ];
-        if let Some(b) = self.pick(PortType::Bool) {
+        if let Some(b) = self.condition() {
             members.push(format!(
                 "\"audit\": [ \"@if {}\", {{ \"by\": \"ops\" }} ]",
                 b.name

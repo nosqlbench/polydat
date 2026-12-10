@@ -1214,7 +1214,9 @@ impl<'a> SlotLiteral<'a> {
                 .map(|v| Value::U128(Bits128::from_u128(v)))
                 .map_err(|_| outside(n)),
             (Self::Int(n), P::I128) => Ok(Value::I128(Bits128::from_i128(n))),
-            (Self::Int(n), P::F64 | P::F32 | P::F16) => float_value(n as f64, ty),
+            (Self::Int(n), P::F64 | P::F32 | P::F16) => {
+                float_value(n as f64, ty).map_err(|_| outside(n))
+            }
             (Self::Float(x), P::F64 | P::F32 | P::F16) => float_value(x, ty),
             (Self::Str(s), P::Str | P::Dyn) => Ok(Value::Str(s.into())),
             (Self::Bool(b), P::Bool | P::Dyn) => Ok(Value::Bool(b)),
@@ -1232,9 +1234,12 @@ impl<'a> SlotLiteral<'a> {
 
 /// The `f64` `x` as a value of the float type `ty`, in its carrier: the
 /// `f64` itself, or the `f32` or `f16` bit pattern `convert::to_port`
-/// converts it to.
+/// converts it to. A finite literal the narrow type rounds to an
+/// infinity is refused, `value 1e300 is outside the range of f32`, as
+/// `256` is for a `u8`; one that rounds to a finite value (`0.1`) is
+/// that value, a float literal being approximate by nature.
 fn float_value(x: f64, ty: crate::ast::PortType) -> Result<crate::ast::Value, String> {
-    crate::convert::to_port(crate::ast::Value::F64(x), ty).map_err(|e| e.to_string())
+    crate::convert::to_port(crate::ast::Value::F64(x), ty).map_err(|e| e.reason)
 }
 
 /// Evaluate an `extern name: type = default` default expression to a

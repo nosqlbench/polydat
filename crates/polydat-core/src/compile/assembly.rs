@@ -394,13 +394,14 @@ impl ResolvedDag {
         }
     }
 
-    /// This graph's compile-constant nodes as a compiled build seeds
-    /// and records them ([`FoldSites`](crate::compile::fold::FoldSites)),
-    /// when the source it was assembled from keeps a fold record: each
-    /// node's name in the record, from the graph as resolved, and each
-    /// output port's first slot and type in the compiled layout.
-    pub(crate) fn fold_sites(&self) -> Option<crate::compile::fold::FoldSites> {
-        let record = self.folds.clone().filter(|f| f.keeps())?;
+    /// This graph's compile-constant nodes as a compiled build folds and
+    /// seeds them ([`FoldSites`](crate::compile::fold::FoldSites)): each
+    /// node's wiring, each output port's first slot and type in the
+    /// compiled layout, and, when the source it was assembled from keeps
+    /// a fold record, the record and each node's name in it, from the
+    /// graph as resolved.
+    pub(crate) fn fold_sites(&self) -> crate::compile::fold::FoldSites {
+        let record = self.folds.clone().filter(|f| f.keeps());
         let classes = PolydatProgram::classify_lifecycle(
             &self.nodes,
             &self.wiring,
@@ -413,9 +414,11 @@ impl ResolvedDag {
             .iter()
             .map(|lc| *lc == crate::kernel::EvalLifecycle::CompileConst)
             .collect();
-        let keys = self.identity().fold_keys(&constant);
+        let keys = record
+            .as_ref()
+            .map(|_| self.identity().fold_keys(&constant));
         let layout = slot_layout(self);
-        Some(crate::compile::fold::FoldSites::new(record, keys, |node| {
+        crate::compile::fold::FoldSites::new(record, &constant, keys, &self.wiring, |node| {
             self.nodes[node]
                 .meta()
                 .outs
@@ -423,7 +426,7 @@ impl ResolvedDag {
                 .enumerate()
                 .map(|(port, out)| (layout.port_offsets[node][port], out.typ))
                 .collect()
-        }))
+        })
     }
 }
 
@@ -487,7 +490,10 @@ fn node_step_op(
         return Some(match meta.outs[0].typ.slot_color() {
             crate::ast::SlotColor::Ref2 => {
                 let kit = ref_copy_kit(meta.outs[0].typ)?;
-                (crate::compile::closures::StepOp::Slot(kit.op), kit.scratch)
+                (
+                    crate::compile::closures::StepOp::of_kit(kit.op),
+                    kit.scratch,
+                )
             }
             _ => (crate::compile::closures::StepOp::Copy, Vec::new()),
         });
@@ -495,11 +501,19 @@ fn node_step_op(
     if let Some(op) = node.compiled_u64() {
         return Some((crate::compile::closures::StepOp::U64(op), Vec::new()));
     }
+    if let Some(op) = node.compiled_u64_maybe() {
+        return Some((crate::compile::closures::StepOp::U64Maybe(op), Vec::new()));
+    }
     node.compiled_slot(
         wire_types,
         crate::compile::select::Engine::Closures(crate::compile::select::Provenance::Auto),
     )
-    .map(|kit| (crate::compile::closures::StepOp::Slot(kit.op), kit.scratch))
+    .map(|kit| {
+        (
+            crate::compile::closures::StepOp::of_kit(kit.op),
+            kit.scratch,
+        )
+    })
 }
 
 /// Axiom S9(a): the `(first slot, scratch index)` pairs of a step's
@@ -549,7 +563,7 @@ pub(crate) fn ref_copy_kit(ty: PortType) -> Option<crate::ast::CompiledSlotKit> 
     let elem = ty.scratch_elem()?;
     Some(crate::ast::CompiledSlotKit {
         scratch: vec![elem],
-        op: Box::new(
+        op: crate::ast::SlotOp::Always(Box::new(
             move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
                 let (p, n) = (inputs[0] as usize, inputs[1] as usize);
                 macro_rules! copy_into {
@@ -587,7 +601,7 @@ pub(crate) fn ref_copy_kit(ty: PortType) -> Option<crate::ast::CompiledSlotKit> 
                 outputs[0] = ptr;
                 outputs[1] = len;
             },
-        ),
+        )),
     })
 }
 
@@ -1550,6 +1564,11 @@ impl PolydatAssembler {
 
         let mut steps = Vec::with_capacity(resolved.nodes.len());
         for (node_idx, (op, scratch)) in compiled_ops.into_iter().enumerate() {
+            let node = resolved.nodes[node_idx].as_ref();
+            let (takes_none, answers_none) = (node.accepts_none_inputs(), node.may_answer_none());
+            // A node whose closure cannot say `None` is evaluated over
+            // typed values to answer one.
+            let typed = takes_none || (answers_none && !op.says_none());
             steps.push(crate::compile::closures::P2Step {
                 name: resolved.nodes[node_idx].meta().name.clone(),
                 op,
@@ -1557,9 +1576,9 @@ impl PolydatAssembler {
                 output_slots: layout.output_slots(resolved, node_idx),
                 ref_output_starts: layout.ref_output_starts(resolved, node_idx),
                 scratch,
-                accepts_none: resolved.nodes[node_idx]
-                    .accepts_none_inputs()
-                    .then(|| wire_types_of(resolved, node_idx)),
+                typed_eval: typed.then(|| wire_types_of(resolved, node_idx)),
+                takes_none,
+                answers_none,
                 volatile: classes.nondeterministic[node_idx],
                 constant: classes.lifecycle[node_idx] == crate::kernel::EvalLifecycle::CompileConst,
                 side: crate::compile::is_side_channel(resolved.nodes[node_idx].as_ref()),
@@ -1666,7 +1685,8 @@ impl PolydatAssembler {
         let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
-        let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
+        let constant = Self::constant_nodes(&resolved);
+        let constants: Vec<usize> = (0..constant.len()).filter(|&i| constant[i]).collect();
         let fold_sites = resolved.fold_sites();
         let alone = Self::side_channels(&resolved);
         let mut k = crate::compile::jit::compile_jit_push_pull(
@@ -1680,49 +1700,36 @@ impl PolydatAssembler {
             scratch,
             volatile,
             alone,
+            constant,
         )
         .map_err(Self::refused_by_pure_native)?;
         k.set_slot_info(guard, types);
         k.set_attribution(attribution);
         // After the attribution, so a constant that fails at build names
         // its node as it would at evaluation.
-        k.fold_constants(&folded, &origin, total_slots, fold_sites.as_ref())?;
+        k.fold_constants(&constants, fold_sites)?;
         Ok(k)
     }
 
-    /// This graph's compile-constant steps, and the program step each
-    /// one came from. The closure tier and the hybrid run their
-    /// constant steps out of the step list they keep; the pure tier
-    /// compiles one function over every step and keeps no list, so its
-    /// constants are compiled a second time into an entry of their own
-    /// and run once over the kernel's buffer. Same classification as
-    /// the other two engines use, from the runtime model's lifecycle.
+    /// Per node, and so per pure-native step, whether it is
+    /// compile-constant, by the runtime model's lifecycle, the one rule
+    /// every engine's fold applies. The pure tier compiles one function
+    /// over every step; a constant step is a unit of its own that no run
+    /// list holds, folded and seeded at build
+    /// (`JitCore::fold_constants`).
     #[cfg(feature = "jit")]
-    #[allow(clippy::type_complexity)]
-    fn constant_steps(
-        resolved: &ResolvedDag,
-        jit_steps: &[(crate::compile::jit::JitOp, Vec<usize>, Vec<usize>)],
-    ) -> (
-        Vec<(crate::compile::jit::JitOp, Vec<usize>, Vec<usize>)>,
-        Vec<usize>,
-    ) {
-        let classes = PolydatProgram::classify_lifecycle(
+    fn constant_nodes(resolved: &ResolvedDag) -> Vec<bool> {
+        PolydatProgram::classify_lifecycle(
             &resolved.nodes,
             &resolved.wiring,
             &resolved.input_defs,
             &resolved.output_map,
             &resolved.output_modifiers,
-        );
-        // One step per node, pushed in node order by `build_jit_layout`,
-        // so a step's index is its node's.
-        jit_steps
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                classes.lifecycle.get(*i) == Some(&crate::kernel::EvalLifecycle::CompileConst)
-            })
-            .map(|(i, s)| (s.clone(), i))
-            .unzip()
+        )
+        .lifecycle
+        .iter()
+        .map(|lc| *lc == crate::kernel::EvalLifecycle::CompileConst)
+        .collect()
     }
 
     /// Per input slot, the pure-native steps that read it, directly or
@@ -1863,9 +1870,7 @@ impl PolydatAssembler {
         let resolved = self.resolve_with_log(None)?;
         let (coord_count, total_slots, steps, output_map, ref_slots, mut extras) =
             Self::build_p2_layout(&resolved).map_err(Self::refused_by_closures)?;
-        if steps.iter().any(|s| s.accepts_none.is_some()) {
-            extras.nodes = std::sync::Arc::new(resolved.nodes);
-        }
+        extras.nodes = std::sync::Arc::new(resolved.nodes);
         crate::compile::closures::CompiledKernelRaw::new(
             coord_count,
             total_slots,
@@ -1950,7 +1955,8 @@ impl PolydatAssembler {
         let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
-        let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
+        let constant = Self::constant_nodes(&resolved);
+        let constants: Vec<usize> = (0..constant.len()).filter(|&i| constant[i]).collect();
         let fold_sites = resolved.fold_sites();
         let alone = Self::side_channels(&resolved);
         let mut k = crate::compile::jit::compile_jit_raw_with(
@@ -1964,13 +1970,14 @@ impl PolydatAssembler {
             scratch,
             volatile,
             alone,
+            constant,
         )
         .map_err(Self::refused_by_pure_native)?;
         k.set_slot_info(guard, types);
         k.set_attribution(attribution);
         // After the attribution, so a constant that fails at build names
         // its node as it would at evaluation.
-        k.fold_constants(&folded, &origin, total_slots, fold_sites.as_ref())?;
+        k.fold_constants(&constants, fold_sites)?;
         Ok(k)
     }
 
@@ -2027,8 +2034,8 @@ impl PolydatAssembler {
             .iter()
             .map(|lc| *lc == crate::kernel::EvalLifecycle::CompileConst)
             .collect();
-        let mut kernel = crate::compile::hybrid::build_hybrid(
-            &resolved.nodes,
+        crate::compile::hybrid::build_hybrid(
+            resolved.nodes,
             &resolved.wiring,
             layout.coord_slots,
             layout.total_slots,
@@ -2043,9 +2050,7 @@ impl PolydatAssembler {
             classes.nondeterministic,
             attribution,
             fold_sites,
-        )?;
-        kernel.retain_nodes(resolved.nodes);
-        Ok(kernel)
+        )
     }
 
     /// Internal: validate, resolve wiring, insert adapters, topological sort.
@@ -2073,8 +2078,16 @@ impl PolydatAssembler {
             } else {
                 match node_step_op(node.as_ref(), &wire_types) {
                     Some((crate::compile::closures::StepOp::Copy, _)) => "slot copy",
-                    Some((crate::compile::closures::StepOp::U64(_), _)) => "compiled u64 op",
-                    Some((crate::compile::closures::StepOp::Slot(_), _)) => "slot kit",
+                    Some((
+                        crate::compile::closures::StepOp::U64(_)
+                        | crate::compile::closures::StepOp::U64Maybe(_),
+                        _,
+                    )) => "compiled u64 op",
+                    Some((
+                        crate::compile::closures::StepOp::Slot(_)
+                        | crate::compile::closures::StepOp::Maybe(_),
+                        _,
+                    )) => "slot kit",
                     None => "interpreted",
                 }
             };
@@ -3905,12 +3918,11 @@ impl PolydatAssembler {
             )
         });
         let dependents = move || dependents.expect("computed for every mode that reads it");
-        // A step that takes a `None` input itself evaluates its node
-        // over typed values when one is present, so the kernel keeps
-        // the nodes.
-        if steps.iter().any(|s| s.accepts_none.is_some()) {
-            extras.nodes = std::sync::Arc::new(resolved.nodes);
-        }
+        // The build folds the compile-constant nodes through them, and
+        // a step that takes a `None` input itself evaluates its node
+        // over typed values when one is present, as one that may answer
+        // `None` and whose op cannot say so does on every run.
+        extras.nodes = std::sync::Arc::new(resolved.nodes);
         Ok(match prov {
             Provenance::Raw => Box::new(CompiledKernelRaw::new(
                 coord_count,

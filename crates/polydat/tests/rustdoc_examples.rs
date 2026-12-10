@@ -90,6 +90,10 @@ fn assigner_example() {
     drive.put_at(0, 9);
     assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
     assert_eq!(drive.kernel().pull("label").as_str(), "eu-west/7");
+    let mut fork = drive.fork();
+    fork.put_at(0, 10);
+    assert_eq!(fork.read_at(0).as_str(), "eu-west/7/row-10");
+    assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
     assert!(Assigner::bind(kernel.as_mut(), &["region"], &[], &[]).is_err());
 }
 
@@ -120,6 +124,11 @@ fn accessor_example() {
     }
     // One output of the set, by its position in it.
     assert_eq!(reads.read_at(1), row[1]);
+    // The set on a fork, which owns its kernel: nothing resolved again.
+    let mut fork = reads.fork();
+    fork.kernel().set_inputs(&[40, 7]);
+    fork.pull_into(&mut row);
+    assert_eq!(row[0].as_str(), "7/row-40");
     // Between reads the kernel is driven through the accessor.
     assert_eq!(reads.kernel().pull("other").as_str(), "shard-7");
     // A name the kernel does not bind is refused when the set is bound.

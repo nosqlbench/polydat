@@ -54,20 +54,20 @@ fn regex_match(
 }
 
 /// Regex extract: extract the first capture group (or full match).
+///
+/// Text the pattern does not match has nothing to extract, and the
+/// node answers `None` for it (none_semantics.md, "Nodes that answer
+/// None"), where an empty match is the empty string.
 #[polydat::polydat_node(category = Regex)]
 fn regex_extract(
     input: &str,
     pattern: polydat::derive_support::Const<&str>,
     #[poly_const(compile_regex, from = pattern)] re: &Regex,
-) -> String {
-    if let Some(caps) = re.captures(input) {
-        caps.get(1)
-            .or_else(|| caps.get(0))
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    }
+) -> Option<String> {
+    let caps = re.captures(input)?;
+    // A match always has group 0.
+    let m = caps.get(1).or_else(|| caps.get(0))?;
+    Some(m.as_str().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +195,8 @@ mod tests {
         let node = RegexExtract::new(r"\d+".to_string());
         let mut out = [Value::None];
         node.eval(&[Value::Str("no digits".into())], &mut out);
-        assert_eq!(out[0].as_str(), "");
+        assert_eq!(out[0], Value::None, "no match has nothing to extract");
+        node.eval(&[Value::Str("7".into())], &mut out);
+        assert_eq!(out[0].as_str(), "7");
     }
 }

@@ -18,6 +18,8 @@
 
 mod common;
 
+#[path = "absent_values.rs"]
+mod absent_values;
 #[path = "adapter_catalog_invariants.rs"]
 mod adapter_catalog_invariants;
 #[path = "adversarial_polydat.rs"]
@@ -193,6 +195,8 @@ mod tile_scope;
 mod tile_structural;
 #[path = "tile_syntax.rs"]
 mod tile_syntax;
+#[path = "tile_truth.rs"]
+mod tile_truth;
 #[path = "tile_typing.rs"]
 mod tile_typing;
 #[path = "typed_cells.rs"]

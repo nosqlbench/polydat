@@ -76,8 +76,11 @@ fn a_trait_put_between_slot_reads_is_seen() {
         let mut k = slots(TWO, engine);
         let ya = k.resolve_output("ya").expect("ya");
         assert_eq!(k.eval_for_slot(&[1, 2], ya), 101, "{engine}");
-        let a = k.coordinate("a").expect("a");
-        k.put(a, 5);
+        let mut drive =
+            polydat::kernel::Assigner::bind(k.as_mut() as &mut dyn Kernel, &["a"], &[], &[])
+                .expect("a");
+        drive.put_at(0, 5);
+        drop(drive);
         assert_eq!(k.eval_for_slot(&[], ya), 105, "{engine}: the put is seen");
         k.set_inputs(&[6, 2]);
         assert_eq!(

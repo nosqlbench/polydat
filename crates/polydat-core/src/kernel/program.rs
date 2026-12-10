@@ -2827,14 +2827,31 @@ impl PolydatProgram {
                         ),
                     ));
                 }
-                // A step with an output that answered `None` is not
-                // recorded: the compiled engines seed no `None` from the
-                // record, so a later build of the source runs it.
-                if let (Some(record), Some(key)) = (folds, fold_key(i))
-                    && !state.core.buffers[i]
-                        .iter()
-                        .any(|v| matches!(v, Value::None))
-                {
+                // A value its output port does not declare fails the
+                // fold, as on the compiled engines (`compile::fold`), so
+                // a node that answers a value of another type is refused
+                // at build on every engine alike.
+                let meta = self.nodes[i].meta();
+                for (port, value) in state.core.buffers[i].iter().enumerate() {
+                    let Some(out) = meta.outs.get(port) else {
+                        continue;
+                    };
+                    if !crate::compile::fold::fits(out.typ, value) {
+                        return Err(crate::compile::assembly::AssemblyError::ConstantFold(
+                            format!(
+                                "node '{}' answered a {} on its output '{}', which declares {}",
+                                meta.name,
+                                value.type_name(),
+                                out.name,
+                                out.typ
+                            ),
+                        ));
+                    }
+                }
+                // Recorded whatever the values are, `None` included: a
+                // later build of the source, on any engine, seeds them
+                // and runs nothing (`compile::fold`).
+                if let (Some(record), Some(key)) = (folds, fold_key(i)) {
                     record.put(key, std::sync::Arc::from(state.core.buffers[i].clone()));
                 }
                 constants.push((i, state.core.buffers[i].clone().into()));

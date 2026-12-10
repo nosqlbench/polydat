@@ -24,7 +24,8 @@ fn every_variant() -> Vec<ConstConstraint> {
             Some(C::RangeU64 { .. }) => Some(C::RangeF64 { min: 0.0, max: 1.0 }),
             Some(C::RangeF64 { .. }) => Some(C::AllowedU64(&[2, 8])),
             Some(C::AllowedU64(_)) => Some(C::NonZeroU64),
-            Some(C::NonZeroU64) => Some(C::NonEmptyStr),
+            Some(C::NonZeroU64) => Some(C::MinU64(2)),
+            Some(C::MinU64(_)) => Some(C::NonEmptyStr),
             Some(C::NonEmptyStr) => Some(C::StrParser(accept_all)),
             Some(C::StrParser(_)) => Some(C::PositiveFiniteF64),
             Some(C::PositiveFiniteF64) => Some(C::FiniteF64),
@@ -113,7 +114,8 @@ fn every_constraint_rejection_names_the_parameter() {
         let bad = match c {
             ConstConstraint::RangeU64 { .. }
             | ConstConstraint::AllowedU64(_)
-            | ConstConstraint::NonZeroU64 => ConstArg::Int(0),
+            | ConstConstraint::NonZeroU64
+            | ConstConstraint::MinU64(_) => ConstArg::Int(0),
             ConstConstraint::RangeF64 { .. }
             | ConstConstraint::PositiveFiniteF64
             | ConstConstraint::FiniteF64 => ConstArg::Float(f64::NAN),

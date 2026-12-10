@@ -304,12 +304,12 @@ fn hashed_uuid(input: u64) -> String {
 /// Same seed + charset + length always produces the same string.
 ///
 /// Signature: `char_buf(seed: u64, charset: &str, length: u64) -> (str)`
+///
+/// A charset that names no characters is refused when the node is
+/// built, rather than read as `a-z`.
 /// Expand a charset spec like "A-Za-z0-9" into a Vec<char>.
 /// Setup helper for `char_buf`.
 fn expand_charset(charset: &str) -> Vec<char> {
-    if charset.is_empty() {
-        return ('a'..='z').collect();
-    }
     let mut result = Vec::new();
     let chars_vec: Vec<char> = charset.chars().collect();
     let mut i = 0;
@@ -324,11 +324,11 @@ fn expand_charset(charset: &str) -> Vec<char> {
             i += 1;
         }
     }
-    if result.is_empty() {
-        ('a'..='z').collect()
-    } else {
-        result
-    }
+    assert!(
+        !result.is_empty(),
+        "char_buf: the charset {charset:?} names no characters"
+    );
+    result
 }
 
 /// Generate a deterministic string of a given length from a
@@ -341,7 +341,7 @@ fn char_buf(
     #[poly_const(expand_charset, from = charset)] chars: &Vec<char>,
 ) -> String {
     let n = chars.len();
-    if n == 0 || length == 0 {
+    if length == 0 {
         return String::new();
     }
     // `length` is a wire: a size the machine cannot hold is a failure
@@ -450,44 +450,45 @@ fn str_lower(input: String) -> String {
 fn str_upper(input: String) -> String {
     input.to_uppercase()
 }
-/// `str_to_u64(s)` — the unsigned integer a string names, or `0` when
-/// it names none.
+/// `str_to_u64(s)` — the unsigned integer a string names, or `None`
+/// when it names none.
 ///
 /// The whole string must be digits: `"4242"` is `4242`, and `"4242x"`
-/// is `0` rather than a partial read, because a partial read of a
-/// malformed value is worse than a plain miss. The `as` cast
-/// (`s as u64`) is the same parse in expression position and is a hard
-/// error on a malformed value; this node exists for the case where a
-/// caller wants the miss, and composes with `str_digit_suffix`.
+/// is `None` rather than a partial read, because a partial read of a
+/// malformed value is worse than a plain miss. The miss is `None`, not
+/// `0`, since `0` is a number a string can name (none_semantics.md,
+/// "Nodes that answer None"); `default_or(str_to_u64(s), 0)` reads a
+/// miss as `0` where a caller wants that. The `as` cast (`s as u64`)
+/// is the same parse in expression position and is a hard error on a
+/// malformed value; this node exists for the case where a caller wants
+/// the miss, and composes with `str_digit_suffix`.
 #[polydat::polydat_node(category = Conversions)]
-fn str_to_u64(s: &str) -> u64 {
-    s.trim().parse::<u64>().unwrap_or(0)
+fn str_to_u64(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok()
 }
 
 /// `str_digit_suffix(s)` — the run of digits ending the string, as a
-/// number, or `0` when it does not end in one.
+/// number, or `None` when it does not end in one.
 ///
-/// `"label-17"` is `17`, `"profile_8"` is `8`, `"sift1m"` is `1`
-/// because `m` is not a digit and the run ends before it. Names that
-/// carry an index in their tail are common enough as a host convention
-/// to be worth a node; reading the tail with string arithmetic in a
-/// program would be several nodes and one off-by-one.
+/// `"label-17"` is `17`, `"profile_8"` is `8`, and `"sift1m"` and
+/// `"label"` are `None`: `sift1m` ends in `m`, so no run of digits ends
+/// it. Names that carry an index in their tail are
+/// common enough as a host convention to be worth a node; reading the
+/// tail with string arithmetic in a program would be several nodes and
+/// one off-by-one.
 ///
-/// A run too long for a `u64` answers `0`, on the same principle as
+/// A run too long for a `u64` answers `None`, on the same principle as
 /// `str_to_u64`: a wrong number is worse than no number.
 #[polydat::polydat_node(category = Conversions)]
-fn str_digit_suffix(s: &str) -> u64 {
+fn str_digit_suffix(s: &str) -> Option<u64> {
     let s = s.trim_end();
     let start = s
         .char_indices()
         .rev()
         .take_while(|(_, c)| c.is_ascii_digit())
         .last()
-        .map(|(i, _)| i);
-    match start {
-        Some(i) => s[i..].parse::<u64>().unwrap_or(0),
-        None => 0,
-    }
+        .map(|(i, _)| i)?;
+    s[start..].parse::<u64>().ok()
 }
 
 #[cfg(test)]

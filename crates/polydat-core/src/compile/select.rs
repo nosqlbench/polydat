@@ -474,6 +474,14 @@ pub enum NotNative {
     /// The node handles a `None` input itself, and one could reach it
     /// here; native code can only propagate `None`.
     ConsumesNone,
+    /// The node may answer `None` for inputs that all have a value
+    /// ([`may_answer_none`](crate::ast::PolydatNode::may_answer_none)),
+    /// and has no kit that can say so
+    /// ([`SlotOp::MayAnswerNone`](crate::ast::SlotOp::MayAnswerNone)),
+    /// so native code cannot tell when it does. No library node is
+    /// one: a `#[polydat_node]` whose body returns `Option<T>` gets
+    /// such a kit, and runs in native code.
+    AnswersNone,
     /// The node is the port of an extern that has no value, or
     /// downstream of one: its `None` must stay out of native code.
     ReadsUnsetExtern,
@@ -504,6 +512,9 @@ impl std::fmt::Display for NotNative {
             }
             NotNative::EvaluatedOnce => f.write_str("evaluated once, not per cycle"),
             NotNative::ConsumesNone => f.write_str("handles a None input itself"),
+            NotNative::AnswersNone => {
+                f.write_str("may answer None, and has no kit that says when it does")
+            }
             NotNative::ReadsUnsetExtern => f.write_str("reads an extern that has no value"),
             NotNative::TooSmall => f.write_str("would be a native segment alone"),
             NotNative::TooManyInputs { inputs, bound } => write!(

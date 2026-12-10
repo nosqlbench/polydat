@@ -1,7 +1,7 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! References to a kernel's input slots, and the forms that assign
+//! References to a kernel's input slots, and the binding that writes
 //! through them.
 //!
 //! An input is a coordinate or an extern, and a coordinate is one of
@@ -10,12 +10,23 @@
 //! written differently: a `u64` coordinate takes a `u64`, a register
 //! coordinate takes its word as a [`Bits128`], and an extern takes a
 //! typed [`Value`]. The kinds are therefore three types,
-//! [`CoordinateRef`], [`RegisterCoordinateRef`] and [`ExternRef`], so a
-//! write of the wrong kind does not compile, and none is a bare index
-//! a caller could compute or confuse with an output's. A kernel
-//! resolves a name to a reference once ([`Kernel::coordinate`],
-//! [`Kernel::register_coordinate`], [`Kernel::extern_ref`]); a write
-//! through the reference looks nothing up.
+//! [`CoordinateRef`], [`RegisterCoordinateRef`] and [`ExternRef`], none
+//! of them a bare index a caller could compute or confuse with an
+//! output's. A kernel resolves a name to a reference once
+//! ([`Kernel::coordinate`], [`Kernel::register_coordinate`],
+//! [`Kernel::extern_ref`]).
+//!
+//! A reference describes an input of the kernel that resolved it, and
+//! writes nothing by itself: no public method of a kernel takes one.
+//! Writing through references is what an [`Assigner`] does. It holds
+//! the kernel, resolves its references on that kernel when it is bound,
+//! and keeps them, so a reference it writes through is always its own
+//! kernel's: a reference resolved on a kernel of another program cannot
+//! be handed to it, and that is a property of the types, checked at
+//! compile time, with nothing compared when a value is put. A host
+//! that drives several kernels of one program binds an assigner on each,
+//! or forks a bound assigner ([`Assigner::fork`]), which carries its
+//! references and plans to the fork, a kernel of the same program.
 //!
 //! A coordinate has two positions. Its *index* is its place among
 //! [`Kernel::input_names`], where every coordinate counts once. Its
@@ -28,28 +39,16 @@
 //! whatever the value (runtime_model.md, Terms, "Change"): the steps
 //! that read it are not current, and every step that reads none of the
 //! inputs put keeps its value and is not recomputed. So a host puts
-//! what moved, and nothing else:
-//!
-//! - one at a time, with [`Kernel::put`], [`Kernel::put_register`] and
-//!   [`Kernel::set`];
-//! - as a list of [`Assignment`]s, each a reference with its value
-//!   ([`Kernel::assign`]);
-//! - through an [`Assigner`], which is bound to one kernel and to a
-//!   fixed set of its inputs.
-//!
-//! A reference is a property of a program: it is good for every kernel
-//! of the program it was resolved on (a fork, a kernel the program
-//! creates), and means nothing to a kernel of another. Nothing in a
-//! reference's type says which program it belongs to, so the forms
-//! that take one from the caller trust it; an [`Assigner`] needs no
-//! such trust, since it resolves its references on the kernel it
-//! holds and can be applied to no other.
+//! what moved, and nothing else, through an [`Assigner`]: all its bound
+//! coordinates together ([`Assigner::put`]), or one alone
+//! ([`Assigner::put_at`]).
 
 use crate::ast::{Bits128, PortType, RegLanes, Value};
 use crate::kernel::{Kernel, WriteError};
 
-/// A `u64` coordinate of a program: an `input` declared with no type
-/// or with `u64`, which a host puts a `u64` into.
+/// A `u64` coordinate of a kernel: an `input` declared with no type or
+/// with `u64`, which a host puts a `u64` into through an [`Assigner`].
+/// It describes the coordinate and writes nothing by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CoordinateRef {
     index: u32,
@@ -80,17 +79,12 @@ impl CoordinateRef {
     pub fn slot(self) -> usize {
         self.slot as usize
     }
-
-    /// This coordinate, assigned `value`.
-    #[inline]
-    pub fn to(self, value: u64) -> Assignment {
-        Assignment::Coordinate(self, value)
-    }
 }
 
-/// A register-word coordinate of a program: an `input` declared with a
+/// A register-word coordinate of a kernel: an `input` declared with a
 /// register type (`reg128`, `reg_i32x4`, and the other `reg_*` views),
-/// which a host puts a 128-bit word into.
+/// which a host puts a 128-bit word into through an [`Assigner`]. It
+/// describes the coordinate and writes nothing by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RegisterCoordinateRef {
     index: u32,
@@ -136,16 +130,12 @@ impl RegisterCoordinateRef {
     pub fn port_type(self) -> PortType {
         self.lanes.port_type()
     }
-
-    /// This coordinate, assigned `word`.
-    #[inline]
-    pub fn to(self, word: Bits128) -> Assignment {
-        Assignment::Register(self, word)
-    }
 }
 
-/// An extern of a program: an `extern` declaration, which a host sets
-/// a typed value into.
+/// An extern of a kernel: an `extern` declaration, which a host sets a
+/// typed value into, through an [`Assigner`] or by name
+/// ([`Kernel::set_input`]). It describes the extern and writes nothing
+/// by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExternRef {
     index: u32,
@@ -174,27 +164,6 @@ impl ExternRef {
     pub fn port_type(self) -> PortType {
         self.port_type
     }
-
-    /// This extern, assigned `value`.
-    #[inline]
-    pub fn to(self, value: Value) -> Assignment {
-        Assignment::Extern(self, value)
-    }
-}
-
-/// One input and the value to write into it: a `u64` coordinate with a
-/// `u64`, a register coordinate with its word, or an extern with a
-/// typed value. Built with [`CoordinateRef::to`],
-/// [`RegisterCoordinateRef::to`] and [`ExternRef::to`], so the value is
-/// of the kind its input takes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Assignment {
-    /// Put a `u64` coordinate.
-    Coordinate(CoordinateRef, u64),
-    /// Put a register coordinate.
-    Register(RegisterCoordinateRef, Bits128),
-    /// Set an extern.
-    Extern(ExternRef, Value),
 }
 
 /// What an engine works out once for putting a fixed set of `u64`
@@ -213,6 +182,7 @@ pub enum Assignment {
 /// the methods that make and apply it are reachable outside this crate:
 /// each method takes a [`Seal`](crate::kernel::Seal) only the crate can
 /// make.
+#[derive(Clone)]
 pub struct PutPlan {
     /// Where the engine keeps each coordinate, in the order their
     /// values are given: its input index on the interpreter, its
@@ -255,6 +225,7 @@ impl PutPlan {
 /// (`KernelInternals::plan_put_registers`) and held by the
 /// [`Assigner`] bound to that kernel, so it is never applied to
 /// another; like [`PutPlan`], it is not reachable outside this crate.
+#[derive(Clone)]
 pub struct RegisterPutPlan {
     /// Where the engine keeps each word, in the order the words are
     /// given, with the lane view it was declared with: the word's
@@ -292,14 +263,70 @@ impl RegisterPutPlan {
     }
 }
 
+/// How a binding ([`Assigner`], [`Accessor`](crate::kernel::Accessor))
+/// holds its kernel: borrowed, as `&mut dyn Kernel`, for a host that
+/// binds around a loop and keeps the kernel afterwards; or owned, as
+/// `Box<dyn Kernel>`, for a host that keeps the binding in a struct or
+/// moves it to another thread, as it would keep the kernel.
+///
+/// Sealed: a binding resolves its references on the kernel it holds and
+/// applies them to that kernel every cycle, unchecked, so what holds the
+/// kernel must give back the same kernel each time. The two forms
+/// polydat implements do, and nothing outside polydat implements it.
+pub trait HeldKernel: held::Form {
+    /// The kernel held.
+    fn kernel_ref(&self) -> &dyn Kernel;
+
+    /// The kernel held, mutably.
+    fn kernel_mut(&mut self) -> &mut dyn Kernel;
+}
+
+mod held {
+    /// What keeps [`HeldKernel`](super::HeldKernel) to polydat's own
+    /// forms.
+    pub trait Form {}
+}
+
+impl<'k, 'o> held::Form for &'k mut (dyn Kernel + 'o) {}
+
+impl<'k, 'o> HeldKernel for &'k mut (dyn Kernel + 'o) {
+    #[inline]
+    fn kernel_ref(&self) -> &dyn Kernel {
+        &**self
+    }
+
+    #[inline]
+    fn kernel_mut(&mut self) -> &mut dyn Kernel {
+        &mut **self
+    }
+}
+
+impl held::Form for Box<dyn Kernel> {}
+
+impl HeldKernel for Box<dyn Kernel> {
+    #[inline]
+    fn kernel_ref(&self) -> &dyn Kernel {
+        &**self
+    }
+
+    #[inline]
+    fn kernel_mut(&mut self) -> &mut dyn Kernel {
+        &mut **self
+    }
+}
+
 /// A fixed set of one kernel's inputs, bound to that kernel: the `u64`
 /// coordinates, register coordinates and externs named when it was
 /// made, each resolved once.
 ///
-/// It holds the kernel, so it can write to no other, and what it
-/// writes through are references the kernel itself resolved. While it
-/// lives the kernel is reached through it ([`Self::kernel`]), to pull
-/// between writes.
+/// It holds the kernel (`K`, borrowed or owned: [`HeldKernel`]), so it
+/// can write to no other, and what it writes through are references the
+/// kernel itself resolved. No reference enters it from outside: it is
+/// bound by name, and the references it reports ([`Self::coordinates`]
+/// and the like) are copies that describe its inputs and write nothing.
+/// So a reference resolved on a kernel of another program cannot reach
+/// a write, by type, and a put checks nothing. While it lives the kernel
+/// is reached through it ([`Self::kernel`]), to pull between writes.
 ///
 /// The example names the crate it is in, and uses only the nodes that
 /// crate keeps; through the `polydat` facade the paths are
@@ -337,12 +364,19 @@ impl RegisterPutPlan {
 /// assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
 /// // Between writes the kernel is driven through the assigner.
 /// assert_eq!(drive.kernel().pull("label").as_str(), "eu-west/7");
+/// // A fork is a kernel of the same program, so the binding carries to
+/// // it whole: an owned assigner on the fork, nothing resolved again,
+/// // and the original left as it was.
+/// let mut fork = drive.fork();
+/// fork.put_at(0, 10);
+/// assert_eq!(fork.read_at(0).as_str(), "eu-west/7/row-10");
+/// assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
 /// // A name of the wrong kind binds nothing.
 /// assert!(Assigner::bind(kernel.as_mut(), &["region"], &[], &[]).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct Assigner<'k> {
-    kernel: &'k mut dyn Kernel,
+pub struct Assigner<K: HeldKernel> {
+    kernel: K,
     coordinates: Vec<CoordinateRef>,
     registers: Vec<RegisterCoordinateRef>,
     externs: Vec<ExternRef>,
@@ -358,11 +392,13 @@ pub struct Assigner<'k> {
     reads: crate::kernel::ReadSet,
 }
 
-impl<'k> Assigner<'k> {
+impl<K: HeldKernel> Assigner<K> {
     /// Bind `kernel`'s inputs: the `u64` coordinates named, then the
     /// register coordinates named, then the externs named, each in the
     /// order given, which is the order [`Self::put`],
     /// [`Self::put_registers`] and [`Self::set`] take their values in.
+    /// `kernel` is borrowed (`kernel.as_mut()`) or owned (the
+    /// `Box<dyn Kernel>` itself, given back by [`Self::into_kernel`]).
     /// A name that is not an input of the kind asked for is refused:
     /// [`WriteError::UnknownWire`] for no such input,
     /// [`WriteError::CoordinateSlot`] for a coordinate named as an
@@ -371,24 +407,25 @@ impl<'k> Assigner<'k> {
     /// coordinate named as a `u64` one, and
     /// [`WriteError::U64Coordinate`] for the reverse.
     pub fn bind(
-        kernel: &'k mut dyn Kernel,
+        kernel: K,
         coordinates: &[&str],
         registers: &[&str],
         externs: &[&str],
     ) -> Result<Self, WriteError> {
+        let held = kernel.kernel_ref();
         let coordinates: Vec<CoordinateRef> = coordinates
             .iter()
-            .map(|name| kernel.coordinate(name))
+            .map(|name| held.coordinate(name))
             .collect::<Result<_, _>>()?;
-        let plan = kernel.plan_put(crate::kernel::SEAL, &coordinates);
+        let plan = held.plan_put(crate::kernel::SEAL, &coordinates);
         let registers: Vec<RegisterCoordinateRef> = registers
             .iter()
-            .map(|name| kernel.register_coordinate(name))
+            .map(|name| held.register_coordinate(name))
             .collect::<Result<_, _>>()?;
-        let register_plan = kernel.plan_put_registers(crate::kernel::SEAL, &registers);
+        let register_plan = held.plan_put_registers(crate::kernel::SEAL, &registers);
         let externs = externs
             .iter()
-            .map(|name| kernel.extern_ref(name))
+            .map(|name| held.extern_ref(name))
             .collect::<Result<_, _>>()?;
         Ok(Assigner {
             kernel,
@@ -419,18 +456,27 @@ impl<'k> Assigner<'k> {
             "one value per bound coordinate"
         );
         self.kernel
+            .kernel_mut()
             .put_planned(crate::kernel::SEAL, &self.plan, values);
     }
 
     /// Put the bound `u64` coordinate at `position` alone; the others
-    /// are not written.
+    /// are not written. It is the change [`Kernel::set_inputs`] makes
+    /// to that one register: the steps that read it are not current,
+    /// and the steps that read only the others keep their values and
+    /// are not recomputed. Puts made before a read all take effect at
+    /// that read, the later of two puts to one coordinate being the
+    /// value it holds.
     ///
     /// # Panics
     ///
     /// If `position` is past the bound `u64` coordinates.
     #[inline]
     pub fn put_at(&mut self, position: usize, value: u64) {
-        self.kernel.put(self.coordinates[position], value);
+        let coordinate = self.coordinates[position];
+        self.kernel
+            .kernel_mut()
+            .put_resolved(crate::kernel::SEAL, coordinate, value);
     }
 
     /// Put every bound register coordinate, in the order they were
@@ -449,11 +495,15 @@ impl<'k> Assigner<'k> {
             self.registers.len(),
             "one word per bound register coordinate"
         );
-        self.kernel
-            .put_registers_planned(crate::kernel::SEAL, &self.register_plan, words);
+        self.kernel.kernel_mut().put_registers_planned(
+            crate::kernel::SEAL,
+            &self.register_plan,
+            words,
+        );
     }
 
-    /// Put the bound register coordinate at `position` alone; the
+    /// Put the bound register coordinate at `position` alone, both
+    /// limbs of `word` under the lane view it was declared with; the
     /// others are not written.
     ///
     /// # Panics
@@ -461,12 +511,16 @@ impl<'k> Assigner<'k> {
     /// If `position` is past the bound register coordinates.
     #[inline]
     pub fn put_register_at(&mut self, position: usize, word: Bits128) {
-        self.kernel.put_register(self.registers[position], word);
+        let coordinate = self.registers[position];
+        self.kernel
+            .kernel_mut()
+            .put_register_resolved(crate::kernel::SEAL, coordinate, word);
     }
 
-    /// Set every bound extern, in the order they were bound. The first
-    /// value its extern refuses is returned as the error, and the
-    /// externs before it are written.
+    /// Set every bound extern, in the order they were bound, under the
+    /// rule of [`Kernel::set_input`]. The first value its extern
+    /// refuses is returned as the error, and the externs before it are
+    /// written.
     ///
     /// # Panics
     ///
@@ -474,23 +528,26 @@ impl<'k> Assigner<'k> {
     pub fn set(&mut self, values: impl IntoIterator<Item = Value>) -> Result<(), WriteError> {
         let mut written = 0;
         for (value, &ext) in values.into_iter().zip(&self.externs) {
-            self.kernel.set(ext, value)?;
+            self.kernel.kernel_mut().set_input_at(ext.index(), value)?;
             written += 1;
         }
         assert_eq!(written, self.externs.len(), "one value per bound extern");
         Ok(())
     }
 
-    /// Set the bound extern at `position` alone.
+    /// Set the bound extern at `position` alone, under the rule of
+    /// [`Kernel::set_input`].
     ///
     /// # Panics
     ///
     /// If `position` is past the bound externs.
     pub fn set_at(&mut self, position: usize, value: Value) -> Result<(), WriteError> {
-        self.kernel.set(self.externs[position], value)
+        let index = self.externs[position].index();
+        self.kernel.kernel_mut().set_input_at(index, value)
     }
 
-    /// The bound `u64` coordinates, in order.
+    /// The bound `u64` coordinates, in order: what each is, not a way
+    /// to write it.
     pub fn coordinates(&self) -> &[CoordinateRef] {
         &self.coordinates
     }
@@ -509,13 +566,36 @@ impl<'k> Assigner<'k> {
     /// drive between writes.
     #[inline]
     pub fn kernel(&mut self) -> &mut dyn Kernel {
+        self.kernel.kernel_mut()
+    }
+
+    /// The kernel, given back: the binding ends.
+    pub fn into_kernel(self) -> K {
         self.kernel
+    }
+
+    /// This binding on a fork of its kernel ([`Kernel::fork`]): the
+    /// same inputs and outputs, with the references and plans this one
+    /// holds, on a new kernel it owns. A fork is a kernel of the same
+    /// program, so what was resolved and planned here is the fork's as
+    /// well, and nothing is resolved again. A write to either does not
+    /// reach the other's inputs.
+    pub fn fork(&self) -> Assigner<Box<dyn Kernel>> {
+        Assigner {
+            kernel: self.kernel.kernel_ref().fork(),
+            coordinates: self.coordinates.clone(),
+            registers: self.registers.clone(),
+            externs: self.externs.clone(),
+            plan: self.plan.clone(),
+            register_plan: self.register_plan.clone(),
+            reads: self.reads.clone(),
+        }
     }
 
     /// This assigner as a closure that puts the bound `u64`
     /// coordinates: for a caller that wants a function of the values
     /// and nothing else.
-    pub fn into_put(mut self) -> impl FnMut(&[u64]) + 'k {
+    pub fn into_put(mut self) -> impl FnMut(&[u64]) {
         move |values| self.put(values)
     }
 
@@ -528,7 +608,7 @@ impl<'k> Assigner<'k> {
     /// with
     /// [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput).
     pub fn reading(mut self, outputs: &[&str]) -> Result<Self, crate::kernel::ReadError> {
-        self.reads = crate::kernel::ReadSet::resolve(&*self.kernel, outputs)?;
+        self.reads = crate::kernel::ReadSet::resolve(self.kernel.kernel_ref(), outputs)?;
         Ok(self)
     }
 
@@ -538,7 +618,7 @@ impl<'k> Assigner<'k> {
     /// empty.
     #[inline]
     pub fn pull_into(&mut self, into: &mut Vec<Value>) {
-        self.reads.pull_into(self.kernel, into);
+        self.reads.pull_into(self.kernel.kernel_mut(), into);
     }
 
     /// Read the output at `position` among those named to
@@ -549,7 +629,7 @@ impl<'k> Assigner<'k> {
     /// If `position` is past the outputs named.
     #[inline]
     pub fn read_at(&mut self, position: usize) -> Value {
-        self.reads.read_at(self.kernel, position)
+        self.reads.read_at(self.kernel.kernel_mut(), position)
     }
 
     /// The outputs named to [`Self::reading`], in order.

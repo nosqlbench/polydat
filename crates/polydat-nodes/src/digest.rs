@@ -33,12 +33,14 @@ fn to_base64(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
+/// The bytes a standard base64 text encodes, or `None` for text that
+/// is not base64 (none_semantics.md, "Nodes that answer None"): it
+/// encodes no bytes, which is not the empty byte string the empty text
+/// encodes.
 #[polydat::polydat_node(category = Digest)]
-fn from_base64(input: &str) -> Vec<u8> {
+fn from_base64(input: &str) -> Option<Vec<u8>> {
     use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(input)
-        .unwrap_or_default()
+    base64::engine::general_purpose::STANDARD.decode(input).ok()
 }
 
 #[polydat::polydat_node(category = Digest)]
@@ -46,11 +48,11 @@ fn to_base32(input: &[u8]) -> String {
     data_encoding::BASE32.encode(input)
 }
 
+/// The bytes a base32 text encodes, or `None` for text that is not
+/// base32, as `from_base64` answers.
 #[polydat::polydat_node(category = Digest)]
-fn from_base32(input: &str) -> Vec<u8> {
-    data_encoding::BASE32
-        .decode(input.as_bytes())
-        .unwrap_or_default()
+fn from_base32(input: &str) -> Option<Vec<u8>> {
+    data_encoding::BASE32.decode(input.as_bytes()).ok()
 }
 
 #[cfg(test)]
@@ -103,6 +105,14 @@ mod tests {
         enc.eval(&[Value::Bytes(input.clone().into())], &mut mid[..]);
         dec.eval(&[mid[0].clone()], &mut out);
         assert_eq!(out[0].as_bytes(), &input);
+        dec.eval(&[Value::Str("not base64?".into())], &mut out);
+        assert_eq!(out[0], Value::None, "text that is not base64");
+        dec.eval(&[Value::Str("".into())], &mut out);
+        assert_eq!(
+            out[0].as_bytes(),
+            &[] as &[u8],
+            "the empty text is no bytes"
+        );
     }
 
     #[test]
@@ -115,5 +125,7 @@ mod tests {
         enc.eval(&[Value::Bytes(input.clone().into())], &mut mid[..]);
         dec.eval(&[mid[0].clone()], &mut out);
         assert_eq!(out[0].as_bytes(), &input);
+        dec.eval(&[Value::Str("not base32?".into())], &mut out);
+        assert_eq!(out[0], Value::None, "text that is not base32");
     }
 }

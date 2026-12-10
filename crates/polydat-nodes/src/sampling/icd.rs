@@ -90,8 +90,8 @@ fn clamp_f64_validate(
     _name: &str,
     consts: &[polydat::dsl::factory::ConstArg],
 ) -> Result<(), String> {
-    let min = consts.first().map(|c| c.as_f64()).unwrap_or(f64::MIN);
-    let max = consts.get(1).map(|c| c.as_f64()).unwrap_or(f64::MAX);
+    let min = polydat::dsl::factory::const_or(consts, 0, "min", f64::MIN)?;
+    let max = polydat::dsl::factory::const_or(consts, 1, "max", f64::MAX)?;
     if min.is_nan() || max.is_nan() {
         return Err(format!(
             "min and max must not be NaN, got min {min} and max {max}"

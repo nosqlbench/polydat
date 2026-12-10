@@ -368,11 +368,16 @@ body is a division in the code (`remap`), never a product with a
 reciprocal, which differs in the last bit; `div_ceil` is the quotient
 plus one on a nonzero remainder, never `(v + m - 1) / m`, whose sum
 overflows near the top (`ceil_to_multiple`, `multiples_at_least`);
-`f64_mod` calls the body itself, since Rust's `%` on floats has no
-Cranelift equivalent; and `div_wire`, `mod_wire`, `div`, and `mod` fail
-on a zero divisor in the body's words, where `u64_div` and `u64_mod`,
-whose bodies check, yield zero. The corner suite verifies these
-cases.
+`f64_mod` calls the body's `%` itself, since Rust's `%` on floats has
+no Cranelift equivalent; `div_wire` and `mod_wire` fail on a zero
+divisor in the body's words, and `div` and `mod` never see one, since a
+zero constant divisor is refused at build. Where the body answers
+`None` (`u64_div`, `u64_mod`, `f64_div` and `f64_mod` by zero, a
+`checked_*` operation out of range, NaN to an integer, a multiple of
+zero, a round number of a value that is not positive), the lowering
+tests for it with one compare and branch and leaves the code there
+(`JitOp::leaves_on_none`, [engines.md](engines.md) §3.3). The corner
+suite verifies these cases.
 
 ### The slot-call helper
 
@@ -390,7 +395,7 @@ Slots](compiled_handles.md) §6):
 | `jit_vec_dot`, `jit_vec_l2`, `jit_vec_cosine`, `jit_lid_mle` | `(w0, w1, w2, w3) -> bits` of the `f64` result | `JitOp::VecReduce` |
 | `jit_reg_lane_f32`, `jit_reg_lane_i16`, `jit_reg_lane_i64` | `(lo, hi, i) -> word`; the lane as its port stores it, the bound checked | `JitOp::RegLane` |
 | `jit_reg_with_lane_f32`, `jit_reg_gather_f32`, `jit_vec_to_reg_f32`, `jit_reg_mul_i8` | `(buffer ptr, out slot, w0, w1, w2, w3)`, no return; the word into the two output slots | `JitOp::RegProduce` |
-| `jit_f64_mod` | `(bits, bits) -> bits`; the body's `%` | `JitOp::F64Mod` |
+| `jit_f64_mod` | `(bits, bits) -> bits`; the body's `%`, called once the divisor is known not to be zero | `JitOp::F64Mod` |
 
 The generated code stores the step's input slots into a frame array,
 calls the helper with the kit's address (an immediate; the kit is

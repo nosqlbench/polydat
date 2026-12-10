@@ -23,11 +23,18 @@
 ///
 /// - `stable_value` is the median of `samples`: a central estimate that
 ///   one outlier, such as a trailing empty-window sample, barely moves.
-///   An empty window reports `0.0`.
 /// - `stable` is `1` when the window holds at least `min_samples`
 ///   samples and their standard deviation is within
 ///   `margin · max(|median|, 1)`, a relative band with an absolute
 ///   floor so a level near zero still settles; otherwise `0`.
+///
+/// An empty window has no median, so both outputs are `None` for it
+/// (none_semantics.md, "Nodes that answer None"): a check over the level
+/// of a window that holds nothing is `None`, not a pass over `0.0`.
+///
+/// `min_samples` is at least 2, and a program that writes less is
+/// refused when it is built: one sample has no spread, so it would
+/// report stable on the first value it saw.
 ///
 /// The host owns the window: it appends each new sample and drops the
 /// oldest, and writes the window as an input before it reads. The
@@ -40,15 +47,17 @@
 fn is_stable(
     samples: &[f64],
     #[poly_default(0.05f64)] margin: polydat::derive_support::Const<f64>,
-    #[poly_default(8u64)] min_samples: polydat::derive_support::Const<u64>,
-) -> (f64, u64) {
+    #[poly_default(8u64)]
+    #[constraint(MinU64(2))]
+    min_samples: polydat::derive_support::Const<u64>,
+) -> Option<(f64, u64)> {
     let n = samples.len();
     if n == 0 {
-        return (0.0, 0);
+        return None;
     }
     let median = median_of(samples);
     if n < (*min_samples) as usize {
-        return (median, 0);
+        return Some((median, 0));
     }
     let mean = samples.iter().sum::<f64>() / n as f64;
     let var = samples
@@ -61,7 +70,7 @@ fn is_stable(
         / n as f64;
     let threshold = (*margin) * median.abs().max(1.0);
     let stable = if var.sqrt() <= threshold { 1 } else { 0 };
-    (median, stable)
+    Some((median, stable))
 }
 
 /// The median by selection rather than a full sort: linear in the
@@ -141,12 +150,17 @@ mod tests {
         assert!(level.abs() < 1e-9);
     }
 
-    /// An empty window reports no level and no stability, and an even
+    /// An empty window has no level: both outputs are `None`. An even
     /// window's median is the mean of its two middle values.
     #[test]
     fn empty_and_even_windows() {
-        let node = IsStable::new(0.05, 1);
-        assert_eq!(eval(&node, &[]), (0.0, 0));
+        let node = IsStable::new(0.05, 2);
+        let mut out = [Value::F64(1.0), Value::U64(1)];
+        node.eval(&[window(&[])], &mut out);
+        assert!(
+            matches!(out, [Value::None, Value::None]),
+            "an empty window answers None on both outputs, got {out:?}"
+        );
         assert!((eval(&node, &[1.0, 4.0, 2.0, 3.0]).0 - 2.5).abs() < 1e-12);
     }
 

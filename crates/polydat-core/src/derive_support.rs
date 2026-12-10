@@ -736,13 +736,15 @@ impl<R: ResolverKind, T: 'static + Send + Sync> Wire for Resolved<R, T> {
 ///
 /// - Emits `Slot::Const { ... }` (not `Slot::Wire`) in the
 ///   node's NodeMeta.
-/// - Emits `SlotType::ConstU64` / `ConstF64` / `ConstStr` in
-///   the corresponding `FuncSig.params` entry (the const
-///   variant matching `T`).
+/// - Emits `SlotType::ConstU64` / `ConstF64` / `ConstBool` /
+///   `ConstStr` in the corresponding `FuncSig.params` entry (the
+///   const variant matching `T`).
 /// - Adds a struct field to hold the captured value.
 /// - Generates a `new(const_values...)` constructor.
 /// - Wires the build closure to pull from `consts: &[ConstArg]`
-///   and pass values to `new()`.
+///   and pass values to `new()`. A constant of another kind is an
+///   error naming the parameter and its type, never a made-up value:
+///   each accessor returns `Option`, and `None` refuses the build.
 /// - Constructs a `Const<T>(...)` wrapper around the struct
 ///   field at eval time so the user's function body sees the
 ///   wrapped type matching its signature.
@@ -762,9 +764,9 @@ impl<R: ResolverKind, T: 'static + Send + Sync> Wire for Resolved<R, T> {
 /// | `Const<T>` form | `SlotType` variant | Struct field type | ConstArg accessor |
 /// |---|---|---|---|
 /// | `Const<u64>`  | `ConstU64`  | `u64`    | `as_u64()`  |
-/// | `Const<f64>`  | `ConstF64`  | `f64`    | `as_f64()`  |
-/// | `Const<bool>` | `ConstU64`  | `bool`   | `as_u64() != 0` |
-/// | `Const<&str>` | `ConstStr`  | `String` | `as_str().to_string()` |
+/// | `Const<f64>`  | `ConstF64`  | `f64`    | `as_f64()` (an integer widens exactly) |
+/// | `Const<bool>` | `ConstBool` | `bool`   | `as_bool()` (`1` or `0`) |
+/// | `Const<&str>` | `ConstStr`  | `String` | `as_str()`  |
 pub struct Const<T>(pub T);
 
 impl<T> std::ops::Deref for Const<T> {

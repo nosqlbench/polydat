@@ -72,9 +72,10 @@ fn resolve_data_path(filename: &str) -> std::borrow::Cow<'_, str> {
 // ─── CSV ───────────────────────────────────────────────────────
 
 /// Setup function for `csv_field`: read the named column from the
-/// CSV file and return one entry per data row. Panics on read or
-/// column-not-found error (workload-compile diagnostic path).
-fn read_csv_column(filename: &str, column: &str) -> Vec<String> {
+/// CSV file and return one entry per data row, `None` for a row too
+/// short to hold the column. Panics on read or column-not-found error
+/// (workload-compile diagnostic path).
+fn read_csv_column(filename: &str, column: &str) -> Vec<Option<String>> {
     let content = std::fs::read_to_string(resolve_data_path(filename).as_ref())
         .unwrap_or_else(|e| panic!("csv_field: failed to read '{filename}': {e}"));
     let records =
@@ -105,8 +106,7 @@ fn read_csv_column(filename: &str, column: &str) -> Vec<String> {
     for (row, line) in lines.enumerate() {
         let fields = split_csv_line(line)
             .unwrap_or_else(|e| panic!("csv_field: '{filename}' row {}: {e}", row + 1));
-        let val = fields.get(col_idx).map_or("", |f| f.trim()).to_string();
-        values.push(val);
+        values.push(fields.get(col_idx).map(|f| f.trim().to_string()));
     }
 
     if values.is_empty() {
@@ -125,13 +125,18 @@ fn read_csv_column(filename: &str, column: &str) -> Vec<String> {
 /// Fields follow RFC 4180 quoting: a `"`-wrapped field may hold
 /// commas, line breaks, and `""` for a literal quote; the value served
 /// is the unwrapped text.
+///
+/// A row too short to hold the column has no value there, and the
+/// node answers `None` for it (none_semantics.md, "Nodes that answer
+/// None"); an empty field the row does hold (`a,,c`) is the empty
+/// string.
 #[crate::polydat_node(category = Data)]
 fn csv_field(
     ordinal: u64,
     filename: crate::derive_support::Const<&str>,
     column: crate::derive_support::Const<&str>,
-    #[poly_const(read_csv_column, from = (filename, column))] values: &Vec<String>,
-) -> String {
+    #[poly_const(read_csv_column, from = (filename, column))] values: &Vec<Option<String>>,
+) -> Option<String> {
     let _ = filename;
     let _ = column;
     let idx = ordinal as usize % values.len();
@@ -211,10 +216,11 @@ fn csv_row_count(
 // ─── JSONL ─────────────────────────────────────────────────────
 
 /// Setup function for `jsonl_field`: read the JSONL file, extract
-/// the named field per line, return one entry per non-empty line.
+/// the named field per line, return one entry per non-empty line,
+/// `None` for a line where the path reaches nothing or `null`.
 /// Panics on read or JSON-parse error (workload-compile diagnostic
 /// path).
-fn read_jsonl_field(filename: &str, path: &str) -> Vec<String> {
+fn read_jsonl_field(filename: &str, path: &str) -> Vec<Option<String>> {
     let content = std::fs::read_to_string(resolve_data_path(filename).as_ref())
         .unwrap_or_else(|e| panic!("jsonl_field: failed to read '{filename}': {e}"));
     let mut values = Vec::new();
@@ -242,13 +248,19 @@ fn read_jsonl_field(filename: &str, path: &str) -> Vec<String> {
 /// Each line of the file is a JSON object. The field is extracted
 /// by name (top-level) or dot-path (nested) at construction time.
 /// Ordinal wraps modulo line count.
+///
+/// A line whose path reaches nothing (a missing key, an index past the
+/// end of an array, a step into a scalar) or reaches `null` has no
+/// value there, and the node answers `None` for it (none_semantics.md,
+/// "Nodes that answer None"). A string is its text, and any other
+/// value its JSON text.
 #[crate::polydat_node(category = Data)]
 fn jsonl_field(
     ordinal: u64,
     filename: crate::derive_support::Const<&str>,
     path: crate::derive_support::Const<&str>,
-    #[poly_const(read_jsonl_field, from = (filename, path))] values: &Vec<String>,
-) -> String {
+    #[poly_const(read_jsonl_field, from = (filename, path))] values: &Vec<Option<String>>,
+) -> Option<String> {
     let _ = filename;
     let _ = path;
     let idx = ordinal as usize % values.len();
@@ -431,34 +443,22 @@ fn split_csv_line(line: &str) -> Result<Vec<std::borrow::Cow<'_, str>>, String> 
     }
 }
 
-/// Resolve a dot-separated JSON path. Returns the value as a string.
-fn resolve_json_path(value: &serde_json::Value, path: &str) -> String {
+/// Resolve a dot-separated JSON path. Returns the value as a string:
+/// a string's own text, or any other value's JSON text. `None` when
+/// the path reaches nothing or `null`.
+fn resolve_json_path(value: &serde_json::Value, path: &str) -> Option<String> {
     let mut current = value;
     for key in path.split('.') {
-        match current {
-            serde_json::Value::Object(map) => {
-                current = match map.get(key) {
-                    Some(v) => v,
-                    None => return String::new(),
-                };
-            }
-            serde_json::Value::Array(arr) => {
-                if let Ok(idx) = key.parse::<usize>() {
-                    current = match arr.get(idx) {
-                        Some(v) => v,
-                        None => return String::new(),
-                    };
-                } else {
-                    return String::new();
-                }
-            }
-            _ => return String::new(),
-        }
+        current = match current {
+            serde_json::Value::Object(map) => map.get(key)?,
+            serde_json::Value::Array(arr) => arr.get(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
     }
     match current {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Null => String::new(),
-        other => other.to_string(),
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Null => None,
+        other => Some(other.to_string()),
     }
 }
 
@@ -517,7 +517,7 @@ mod tests {
         );
         assert_eq!(
             read_jsonl_field("base_rows.jsonl", "v"),
-            vec!["7".to_string()]
+            vec![Some("7".to_string())]
         );
 
         // Absolute paths pass through untouched even with a base set.

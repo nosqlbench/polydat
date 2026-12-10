@@ -258,35 +258,39 @@ fn every_form_of_write_gives_the_same_values_on_every_engine() {
             k.eval();
             assert_eq!(outputs(k.as_mut()), first, "{about}: set_inputs and eval");
 
-            // The typed puts, on a kernel nothing else has written.
+            // The puts one at a time, on a kernel nothing else has written.
             let mut k = build(&text, engine);
-            let (a, b) = (k.coordinate("a").unwrap(), k.coordinate("b").unwrap());
-            let packet = k.register_coordinate("packet").unwrap();
-            k.put(a, 5);
-            k.put_register(packet, WORD_1);
-            k.put(b, 6);
-            assert_eq!(outputs(k.as_mut()), first, "{about}: put and put_register");
-            k.put_register(packet, WORD_2);
-            k.put(b, 3);
-            k.put(a, 9);
-            assert_eq!(outputs(k.as_mut()), second, "{about}: puts again");
-            // The later of two puts to the register is the word it holds.
-            k.put_register(packet, WORD_2);
-            k.put_register(packet, WORD_1);
-            k.put(b, 6);
-            assert_eq!(outputs(k.as_mut()), third, "{about}: put twice");
+            let mut d =
+                Assigner::bind(k.as_mut(), &["a", "b"], &["packet"], &[]).expect("its inputs");
+            d.put_at(0, 5);
+            d.put_register_at(0, WORD_1);
+            d.put_at(1, 6);
             assert_eq!(
-                k.input_value("packet"),
+                outputs(d.kernel()),
+                first,
+                "{about}: put_at and put_register_at"
+            );
+            d.put_register_at(0, WORD_2);
+            d.put_at(1, 3);
+            d.put_at(0, 9);
+            assert_eq!(outputs(d.kernel()), second, "{about}: puts again");
+            // The later of two puts to the register is the word it holds.
+            d.put_register_at(0, WORD_2);
+            d.put_register_at(0, WORD_1);
+            d.put_at(1, 6);
+            assert_eq!(outputs(d.kernel()), third, "{about}: put twice");
+            assert_eq!(
+                d.kernel().input_value("packet"),
                 Some(Value::Reg128(WORD_1, RegLanes::I32x4)),
                 "{about}"
             );
             // A typed put joining a pending flat put, and the reverse.
-            k.set_inputs(&flat(order, 5, 6, WORD_2));
-            k.put_register(packet, WORD_1);
-            assert_eq!(outputs(k.as_mut()), first, "{about}: flat, then the word");
-            k.put_register(packet, WORD_1);
-            k.set_inputs(&flat(order, 9, 3, WORD_2));
-            assert_eq!(outputs(k.as_mut()), second, "{about}: the word, then flat");
+            d.kernel().set_inputs(&flat(order, 5, 6, WORD_2));
+            d.put_register_at(0, WORD_1);
+            assert_eq!(outputs(d.kernel()), first, "{about}: flat, then the word");
+            d.put_register_at(0, WORD_1);
+            d.kernel().set_inputs(&flat(order, 9, 3, WORD_2));
+            assert_eq!(outputs(d.kernel()), second, "{about}: the word, then flat");
 
             // Through an assigner.
             let mut k = build(&text, engine);
@@ -306,15 +310,6 @@ fn every_form_of_write_gives_the_same_values_on_every_engine() {
             drive.put_register_at(0, WORD_1);
             drive.put_at(0, 6);
             assert_eq!(outputs(drive.kernel()), third, "{about}: one at a time");
-
-            // As a list of assignments.
-            let mut k = build(&text, engine);
-            k.assign(&[a.to(5), packet.to(WORD_1), b.to(6)])
-                .expect("three coordinates");
-            assert_eq!(outputs(k.as_mut()), first, "{about}: assign");
-            k.assign(&[packet.to(WORD_2), a.to(9), b.to(3)])
-                .expect("three coordinates");
-            assert_eq!(outputs(k.as_mut()), second, "{about}: assign again");
         }
     }
 }
@@ -328,32 +323,51 @@ fn a_put_of_one_kind_leaves_the_other_kind_s_readers_untouched() {
         for engine in engines() {
             let about = format!("{engine} {order:?}");
             let mut k = build(&source(order), engine);
-            let k = k.as_mut();
-            let (a, b) = (k.coordinate("a").unwrap(), k.coordinate("b").unwrap());
-            let packet = k.register_coordinate("packet").unwrap();
-            k.set_inputs(&flat(order, 5, 6, WORD_1));
-            assert_eq!(ran(k), ["lo", "mlo", "za", "zb"], "{about}: all put");
-            assert_eq!(ran(k), [] as [&str; 0], "{about}: nothing put");
+            let mut d =
+                Assigner::bind(k.as_mut(), &["a", "b"], &["packet"], &[]).expect("its inputs");
+            d.kernel().set_inputs(&flat(order, 5, 6, WORD_1));
+            assert_eq!(
+                ran(d.kernel()),
+                ["lo", "mlo", "za", "zb"],
+                "{about}: all put"
+            );
+            assert_eq!(ran(d.kernel()), [] as [&str; 0], "{about}: nothing put");
 
-            k.put_register(packet, WORD_2);
-            assert_eq!(ran(k), ["lo", "mlo"], "{about}: the register alone");
+            d.put_register_at(0, WORD_2);
+            assert_eq!(
+                ran(d.kernel()),
+                ["lo", "mlo"],
+                "{about}: the register alone"
+            );
             // With the word it holds: a put is a change.
-            k.put_register(packet, WORD_2);
-            assert_eq!(ran(k), ["lo", "mlo"], "{about}: the same word again");
+            d.put_register_at(0, WORD_2);
+            assert_eq!(
+                ran(d.kernel()),
+                ["lo", "mlo"],
+                "{about}: the same word again"
+            );
 
-            k.put(a, 9);
-            assert_eq!(ran(k), ["za"], "{about}: a alone");
-            k.put(b, 3);
-            assert_eq!(ran(k), ["mlo", "zb"], "{about}: b alone");
-            k.put(b, 3);
-            assert_eq!(ran(k), ["mlo", "zb"], "{about}: b again");
-            assert_eq!(outputs(k), reference(order, 9, 3, WORD_2), "{about}");
+            d.put_at(0, 9);
+            assert_eq!(ran(d.kernel()), ["za"], "{about}: a alone");
+            d.put_at(1, 3);
+            assert_eq!(ran(d.kernel()), ["mlo", "zb"], "{about}: b alone");
+            d.put_at(1, 3);
+            assert_eq!(ran(d.kernel()), ["mlo", "zb"], "{about}: b again");
+            assert_eq!(
+                outputs(d.kernel()),
+                reference(order, 9, 3, WORD_2),
+                "{about}"
+            );
 
             // An extern write puts no coordinate.
-            k.set_input("e", Value::U64(8)).expect("e takes a u64");
-            assert_eq!(ran(k), ["zb"], "{about}: the extern written");
-            k.set_input("e", Value::U64(7)).expect("e takes a u64");
-            assert_eq!(ran(k), ["zb"], "{about}: the extern back");
+            d.kernel()
+                .set_input("e", Value::U64(8))
+                .expect("e takes a u64");
+            assert_eq!(ran(d.kernel()), ["zb"], "{about}: the extern written");
+            d.kernel()
+                .set_input("e", Value::U64(7))
+                .expect("e takes a u64");
+            assert_eq!(ran(d.kernel()), ["zb"], "{about}: the extern back");
             let _ = polydat::library::emit::take_rows();
         }
     }
@@ -618,12 +632,14 @@ fn two_register_coordinates_are_put_apart() {
         );
         let _ = polydat::library::emit::take_rows();
 
-        k.put_register(q, Bits128([31, 32]));
-        assert_eq!(fired(k.as_mut()), ["q1"], "{engine}: q alone");
-        k.put_register(p, Bits128([41, 42]));
-        assert_eq!(fired(k.as_mut()), ["p0", "s0"], "{engine}: p alone");
-        k.put(n, 200);
-        assert_eq!(fired(k.as_mut()), ["s0"], "{engine}: n alone");
+        let mut one = Assigner::bind(k.as_mut(), &["n"], &["q", "p"], &[]).expect("its inputs");
+        one.put_register_at(0, Bits128([31, 32]));
+        assert_eq!(fired(one.kernel()), ["q1"], "{engine}: q alone");
+        one.put_register_at(1, Bits128([41, 42]));
+        assert_eq!(fired(one.kernel()), ["p0", "s0"], "{engine}: p alone");
+        one.put_at(0, 200);
+        assert_eq!(fired(one.kernel()), ["s0"], "{engine}: n alone");
+        drop(one);
         assert_eq!(
             read(k.as_mut()),
             [41, 42, 31, 32].map(Value::I64),
@@ -692,7 +708,9 @@ fn every_register_type_is_a_coordinate_under_its_own_view() {
                 ),
                 "{about}: the flat form"
             );
-            k.put_register(word, WORD_2);
+            Assigner::bind(k.as_mut(), &[], &["word"], &[])
+                .expect("its inputs")
+                .put_register_at(0, WORD_2);
             assert_eq!(
                 (k.pull("lo"), k.pull("hi")),
                 (
@@ -712,51 +730,53 @@ fn every_register_type_is_a_coordinate_under_its_own_view() {
 }
 
 /// A fork and a kernel created from the program are kernels of the
-/// same program: a reference resolved on one puts the other, a fork
-/// carries the word its original held, and a new kernel starts at the
-/// zero word.
+/// same program: an assigner carries to a fork of its kernel whole,
+/// with the references it resolved, a fork carries the word its
+/// original held, and a new kernel, bound by name, starts at the zero
+/// word.
 #[test]
-fn a_reference_is_good_for_every_kernel_of_its_program() {
+fn a_binding_carries_to_a_fork_and_a_created_kernel_is_bound_by_name() {
     let order = ORDERS[2];
     for engine in engines() {
         let about = format!("{engine}");
-        let mut k = build(&source(order), engine);
-        let packet = k.register_coordinate("packet").unwrap();
-        let b = k.coordinate("b").unwrap();
-        k.set_inputs(&flat(order, 5, 6, WORD_1));
+        let k = build(&source(order), engine);
+        let mut drive = Assigner::bind(k, &["b"], &["packet"], &[]).expect("its inputs");
+        drive.kernel().set_inputs(&flat(order, 5, 6, WORD_1));
         assert_eq!(
-            outputs(k.as_mut()),
+            outputs(drive.kernel()),
             reference(order, 5, 6, WORD_1),
             "{about}"
         );
 
-        let mut fork = k.fork();
+        let mut fork = drive.fork();
         assert_eq!(
-            fork.input_value("packet"),
+            fork.kernel().input_value("packet"),
             Some(Value::Reg128(WORD_1, RegLanes::I32x4)),
             "{about}: a fork holds the word"
         );
-        fork.put_register(packet, WORD_2);
-        fork.put(b, 3);
+        fork.put_register_at(0, WORD_2);
+        fork.put_at(0, 3);
         assert_eq!(
-            outputs(fork.as_mut()),
+            outputs(fork.kernel()),
             reference(order, 5, 3, WORD_2),
             "{about}: the fork, put"
         );
         assert_eq!(
-            outputs(k.as_mut()),
+            outputs(drive.kernel()),
             reference(order, 5, 6, WORD_1),
             "{about}: the original, untouched"
         );
 
-        let program = k.into_program();
+        let program = drive.into_kernel().into_program();
         let mut fresh = program.create_kernel();
         assert_eq!(
             fresh.input_value("packet"),
             Some(Value::Reg128(Bits128([0, 0]), RegLanes::I32x4)),
             "{about}: a new kernel starts at zero"
         );
-        fresh.put_register(packet, WORD_2);
+        Assigner::bind(fresh.as_mut(), &[], &["packet"], &[])
+            .expect("its inputs")
+            .put_register_at(0, WORD_2);
         assert_eq!(
             outputs(fresh.as_mut()),
             reference(order, 0, 0, WORD_2),

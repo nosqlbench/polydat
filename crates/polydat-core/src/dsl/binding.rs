@@ -60,6 +60,64 @@ fn string_lit_has_real_placeholder(s: &str) -> bool {
     false
 }
 
+/// Whether `expr` is a literal a constant parameter takes: a number,
+/// possibly negated, or a string.
+fn is_const_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::StringLit(..) => true,
+        Expr::UnaryNeg(inner, _) => matches!(**inner, Expr::IntLit(..) | Expr::FloatLit(..)),
+        _ => false,
+    }
+}
+
+/// `func` (`u64_div`, `u64_mod`, `f64_div` or `f64_mod`) of `dividend`
+/// by `divisor`, as the call of the node with a constant divisor when
+/// `divisor` is a nonzero integer literal: `u64_div(x, 7)` and `x / 7`
+/// are `div(x, 7)`, and `u64_mod(x, 7)` and `x % 7` are `mod(x, 7)`.
+/// Those cannot answer `None`, so a division by a constant pays no test
+/// for a zero it never has (none_semantics.md, "Nodes that answer
+/// None"). A literal zero divisor, `0` or `0.0`, has no quotient or
+/// remainder for any dividend, and is refused. `None` for any other
+/// call, which is built as written.
+fn constant_divisor_call(
+    func: &str,
+    dividend: &Expr,
+    divisor: &Expr,
+    span: Span,
+) -> Result<Option<Expr>, String> {
+    let (constant, what) = match func {
+        "u64_div" => (Some("div"), "quotient"),
+        "u64_mod" => (Some("mod"), "remainder"),
+        "f64_div" => (None, "quotient"),
+        "f64_mod" => (None, "remainder"),
+        _ => return Ok(None),
+    };
+    let (zero, lit_span) = match divisor {
+        Expr::IntLit(v, s) => (*v == 0, *s),
+        Expr::FloatLit(v, s) => (*v == 0.0, *s),
+        _ => return Ok(None),
+    };
+    if zero {
+        let at = if lit_span.line == 0 { span } else { lit_span };
+        return Err(format!(
+            "line {}, col {}: {func} by the constant 0 has no answer for any input: a \
+             {what} by zero does not exist",
+            at.line, at.col,
+        ));
+    }
+    let (Some(constant), Expr::IntLit(..)) = (constant, divisor) else {
+        return Ok(None);
+    };
+    Ok(Some(Expr::Call(CallExpr {
+        func: constant.to_string(),
+        args: vec![
+            Arg::Positional(dividend.clone()),
+            Arg::Positional(divisor.clone()),
+        ],
+        span,
+    })))
+}
+
 /// The source span of an expression, for diagnostics. `BinOp`
 /// carries no span of its own (it's a desugaring node), so it
 /// reports `0:0` — callers that need a real location should
@@ -335,6 +393,17 @@ impl Compiler {
     ) -> Result<(), String> {
         match value {
             Expr::Call(call) => {
+                // A quotient or remainder by a literal divisor is the
+                // node with a constant divisor, which cannot answer
+                // `None`.
+                if !self.has_known_module(&call.func)
+                    && let [Arg::Positional(dividend), Arg::Positional(divisor)] =
+                        call.args.as_slice()
+                    && let Some(specialized) =
+                        constant_divisor_call(&call.func, dividend, divisor, call.span)?
+                {
+                    return self.compile_binding_inner(asm, targets, &specialized);
+                }
                 // `if(cond, a, b)` is a compiler intrinsic — desugar
                 // to `select_u64(cond, a, b)` or `select_f64(cond, a, b)`
                 // based on the inferred types of the two branches.
@@ -458,6 +527,35 @@ impl Compiler {
 
                     // Helper: is this arg position expected to be a wire input?
                     let wants_wire = expected_slot.map(|s| s.is_wire()).unwrap_or(variadic_wires);
+
+                    // A constant parameter takes a literal, which the
+                    // factory checks against the parameter's type. A
+                    // name or an expression there would become a wire
+                    // the node has no port for, so it is refused here,
+                    // naming the parameter. A module the program
+                    // defines under the name is not the library node,
+                    // and its parameters are its own.
+                    if let (Some(slot), Some(s)) = (expected_slot, sig)
+                        && slot.is_const()
+                        && !is_const_literal(expr)
+                        && !matches!(expr, Expr::ArrayLit(..) | Expr::For(_))
+                        && !self.has_known_module(&call.func)
+                    {
+                        let span = match expr_span(expr) {
+                            Span { line: 0, .. } => call.span,
+                            s => s,
+                        };
+                        return Err(format!(
+                            "line {}, col {}: {}: {} expects {}, got `{}`, which is not a \
+                             literal; a constant parameter takes a literal written in the call",
+                            span.line,
+                            span.col,
+                            call.func,
+                            s.params[param_cursor].name,
+                            slot.type_name(),
+                            super::pprint::pp_expr(expr),
+                        ));
+                    }
 
                     match expr {
                         Expr::Ident(id, _) => {
@@ -885,6 +983,18 @@ impl Compiler {
                     | BinOpKind::Div
                     | BinOpKind::Mod => {
                         if lhs_type == PortType::U64 && rhs_type == PortType::U64 {
+                            if let Some(specialized) = constant_divisor_call(
+                                match op {
+                                    BinOpKind::Div => "u64_div",
+                                    BinOpKind::Mod => "u64_mod",
+                                    _ => "",
+                                },
+                                lhs,
+                                rhs,
+                                expr_span(rhs),
+                            )? {
+                                return self.compile_binding_inner(asm, targets, &specialized);
+                            }
                             let name = match op {
                                 BinOpKind::Add => "u64_add",
                                 BinOpKind::Sub => "u64_sub",
@@ -899,6 +1009,18 @@ impl Compiler {
                             };
                             (name, false, false)
                         } else {
+                            // A literal zero divisor is refused; any other
+                            // is built as written.
+                            constant_divisor_call(
+                                match op {
+                                    BinOpKind::Div => "f64_div",
+                                    BinOpKind::Mod => "f64_mod",
+                                    _ => "",
+                                },
+                                lhs,
+                                rhs,
+                                expr_span(rhs),
+                            )?;
                             let name = match op {
                                 BinOpKind::Add => "f64_add",
                                 BinOpKind::Sub => "f64_sub",

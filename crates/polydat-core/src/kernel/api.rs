@@ -102,17 +102,20 @@ pub enum WriteError {
     },
 
     /// The slot is a coordinate, which is put with
-    /// [`Kernel::set_inputs`], or alone with [`Kernel::put`] (a `u64`)
-    /// or [`Kernel::put_register`] (a register word), not written as
-    /// an extern.
+    /// [`Kernel::set_inputs`], or alone through an
+    /// [`Assigner`](crate::kernel::Assigner)'s
+    /// [`put_at`](crate::kernel::Assigner::put_at) (a `u64`) or
+    /// [`put_register_at`](crate::kernel::Assigner::put_register_at)
+    /// (a register word), not written as an extern.
     CoordinateSlot {
         /// The coordinate named.
         slot: String,
     },
 
     /// The slot is a register-word coordinate, which takes a 128-bit
-    /// word: it is resolved with [`Kernel::register_coordinate`] and
-    /// put with [`Kernel::put_register`], not as a `u64` coordinate.
+    /// word: it is bound as one of an
+    /// [`Assigner`](crate::kernel::Assigner)'s register coordinates
+    /// and put as a word, not as a `u64` coordinate.
     RegisterCoordinate {
         /// The coordinate named.
         slot: String,
@@ -120,17 +123,17 @@ pub enum WriteError {
         declared: PortType,
     },
 
-    /// The slot is a `u64` coordinate: it is resolved with
-    /// [`Kernel::coordinate`] and put with [`Kernel::put`], not as a
-    /// register word.
+    /// The slot is a `u64` coordinate: it is bound as one of an
+    /// [`Assigner`](crate::kernel::Assigner)'s `u64` coordinates and
+    /// put as a `u64`, not as a register word.
     U64Coordinate {
         /// The coordinate named.
         slot: String,
     },
 
     /// The slot is an extern, which takes a typed value and is set
-    /// with [`Kernel::set_input`] or [`Kernel::set`], not put as a
-    /// coordinate.
+    /// with [`Kernel::set_input`] or through an
+    /// [`Assigner`](crate::kernel::Assigner), not put as a coordinate.
     ExternSlot {
         /// The extern named.
         slot: String,
@@ -809,52 +812,21 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// every step that reads a coordinate written here is not current,
     /// and a step that reads none of them is untouched
     /// (runtime_model.md, Terms, "Change"). A host whose coordinates do
-    /// not all move together puts the ones that moved with
-    /// [`Self::put`] and [`Self::put_register`].
+    /// not all move together puts the ones that moved through an
+    /// [`Assigner`](crate::kernel::Assigner)
+    /// ([`put_at`](crate::kernel::Assigner::put_at),
+    /// [`put_register_at`](crate::kernel::Assigner::put_register_at)).
     fn set_inputs(&mut self, coords: &[u64]);
 
-    /// Put one `u64` coordinate and leave the others unwritten. It is
-    /// the change [`Self::set_inputs`] makes to that one register: the
-    /// steps that read this coordinate are not current, and the steps
-    /// that read only the others keep their values and are not
-    /// recomputed. Puts made before a read all take effect at that
-    /// read, the later of two puts to one coordinate being the value it
-    /// holds.
-    ///
-    /// The reference is one this kernel's program resolved
-    /// ([`Self::coordinate`]). It never names a register coordinate,
-    /// so a put cannot write one limb of a register word.
-    ///
-    /// # Panics
-    ///
-    /// If the reference is past this kernel's coordinates, which one
-    /// resolved on another program may be.
-    fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64);
-
-    /// Put one register coordinate and leave the others unwritten:
-    /// [`Self::put`] for a register word. The coordinate takes both
-    /// limbs of `word` under the lane view it was declared with, the
-    /// steps that read it are not current whatever the word, and no
-    /// other coordinate is touched.
-    ///
-    /// The reference is one this kernel's program resolved
-    /// ([`Self::register_coordinate`]).
-    ///
-    /// # Panics
-    ///
-    /// If the reference is past this kernel's coordinates, which one
-    /// resolved on another program may be.
-    fn put_register(
-        &mut self,
-        coordinate: crate::kernel::RegisterCoordinateRef,
-        word: crate::ast::Bits128,
-    );
-
-    /// The `u64` coordinate named, as a reference [`Self::put`] takes:
-    /// resolved once, good for every kernel of this program. A name
-    /// that is not an input is [`WriteError::UnknownWire`], an
-    /// extern's is [`WriteError::ExternSlot`], and a register
-    /// coordinate's is [`WriteError::RegisterCoordinate`].
+    /// The `u64` coordinate named, described: its index and its slot
+    /// ([`CoordinateRef`](crate::kernel::CoordinateRef)). The reference
+    /// writes nothing by itself; a host puts a coordinate through an
+    /// [`Assigner`](crate::kernel::Assigner) bound to this kernel,
+    /// which resolves its references here and applies them to no other
+    /// kernel. A name that is not an input is
+    /// [`WriteError::UnknownWire`], an extern's is
+    /// [`WriteError::ExternSlot`], and a register coordinate's is
+    /// [`WriteError::RegisterCoordinate`].
     fn coordinate(&self, name: &str) -> Result<crate::kernel::CoordinateRef, WriteError> {
         match InputPlace::of(self, name) {
             InputPlace::U64 { index, slot } => Ok(crate::kernel::CoordinateRef::at(index, slot)),
@@ -872,10 +844,12 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
         }
     }
 
-    /// The register coordinate named, as a reference
-    /// [`Self::put_register`] takes: resolved once, good for every
-    /// kernel of this program, and carrying the lane view the
-    /// coordinate was declared with. A name that is not an input is
+    /// The register coordinate named, described: its index, its slot
+    /// and the lane view it was declared with
+    /// ([`RegisterCoordinateRef`](crate::kernel::RegisterCoordinateRef)).
+    /// Like [`Self::coordinate`], it writes nothing by itself; an
+    /// [`Assigner`](crate::kernel::Assigner) puts the word. A name that
+    /// is not an input is
     /// [`WriteError::UnknownWire`], an extern's is
     /// [`WriteError::ExternSlot`], and a `u64` coordinate's is
     /// [`WriteError::U64Coordinate`].
@@ -912,9 +886,11 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
             .sum()
     }
 
-    /// The extern named, as a reference [`Self::set`] takes: resolved
-    /// once, good for every kernel of this program, and carrying the
-    /// type the kernel reports for the extern. A name that is not an
+    /// The extern named, described: its index and the type the kernel
+    /// reports for it ([`ExternRef`](crate::kernel::ExternRef)). It
+    /// writes nothing by itself; an
+    /// [`Assigner`](crate::kernel::Assigner) sets the extern, and
+    /// [`Self::set_input`] sets one by name. A name that is not an
     /// input is [`WriteError::UnknownWire`], and a coordinate's is
     /// [`WriteError::CoordinateSlot`].
     fn extern_ref(&self, name: &str) -> Result<crate::kernel::ExternRef, WriteError> {
@@ -940,32 +916,6 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
         }
     }
 
-    /// Set one extern through its reference: [`Self::set_input`] with
-    /// the name already resolved.
-    fn set(&mut self, ext: crate::kernel::ExternRef, value: Value) -> Result<(), WriteError> {
-        self.set_input_at(ext.index(), value)
-    }
-
-    /// Write each assignment, in order: a coordinate of either kind is
-    /// put, an extern is set. Every input named is changed and no
-    /// other. The first
-    /// value an extern refuses is returned as the error, with the
-    /// assignments before it written.
-    fn assign(&mut self, assignments: &[crate::kernel::Assignment]) -> Result<(), WriteError> {
-        for assignment in assignments {
-            match assignment {
-                crate::kernel::Assignment::Coordinate(coordinate, value) => {
-                    self.put(*coordinate, *value)
-                }
-                crate::kernel::Assignment::Register(coordinate, word) => {
-                    self.put_register(*coordinate, *word)
-                }
-                crate::kernel::Assignment::Extern(ext, value) => self.set(*ext, value.clone())?,
-            }
-        }
-        Ok(())
-    }
-
     /// Set an extern by name. One rule on every engine: the value must
     /// be a stored form of the declared port type (a carrier's
     /// bit-stuffed forms included) and fit it, or be `None`, which
@@ -973,8 +923,8 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// write ([`WriteError::TypeMismatch`]), and so is a carrier outside
     /// a narrow type's range ([`WriteError::OutOfRange`]): a write is
     /// never converted, wrapped or truncated. A coordinate of either
-    /// kind is put with [`Self::set_inputs`], [`Self::put`] or
-    /// [`Self::put_register`], not here. An unknown name
+    /// kind is put with [`Self::set_inputs`] or through an
+    /// [`Assigner`](crate::kernel::Assigner), not here. An unknown name
     /// is an error naming the known ones.
     fn set_input(&mut self, name: &str, value: Value) -> Result<(), WriteError>;
 
@@ -1099,10 +1049,13 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
         self.pull(&name)
     }
 
-    /// The output named, as a reference [`Self::read`] takes: resolved
-    /// once, good for every kernel of this program, and carrying the
-    /// type the kernel reports for the output ([`Self::output_type`]).
-    /// A name that is not an output is
+    /// The output named, described: its index and the type the kernel
+    /// reports for it ([`Self::output_type`]). The reference reads
+    /// nothing by itself; a host reads outputs through an
+    /// [`Accessor`](crate::kernel::Accessor) or an
+    /// [`Assigner`](crate::kernel::Assigner) bound to this kernel, which
+    /// resolve their references here and read no other kernel with
+    /// them. A name that is not an output is
     /// [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput),
     /// which lists the kernel's outputs.
     fn output(&self, name: &str) -> Result<crate::kernel::OutputRef, crate::kernel::ReadError> {
@@ -1116,24 +1069,6 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
                 known: self.output_names(),
             }),
         }
-    }
-
-    /// Read one output through its reference: [`Self::pull`] with the
-    /// name already resolved, which is [`Self::pull_at`] of the
-    /// reference's index. It is one read of that output. A host that
-    /// reads several outputs together binds them in an
-    /// [`Accessor`](crate::kernel::Accessor), whose read of them all is
-    /// one read.
-    ///
-    /// The reference is one this kernel's program resolved
-    /// ([`Self::output`]).
-    ///
-    /// # Panics
-    ///
-    /// If the reference is past this kernel's outputs, which one
-    /// resolved on another program may be.
-    fn read(&mut self, output: crate::kernel::OutputRef) -> Value {
-        self.pull_at(output.index())
     }
 
     /// The `const` bindings this kernel initializes, in the order
@@ -1685,6 +1620,27 @@ pub(crate) mod internals {
         /// by one make. `plan` is one this kernel made, which its holder
         /// (an `Assigner`) guarantees by holding both.
         fn put_planned(&mut self, _: Seal, plan: &crate::kernel::PutPlan, values: &[u64]);
+
+        /// Put one `u64` coordinate and leave the others unwritten: the
+        /// change [`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)
+        /// makes to that one register. The steps that read it are not
+        /// current, and the steps that read only the others keep their
+        /// values. Puts made before a read all take effect at that
+        /// read, the later of two puts to one coordinate being the
+        /// value it holds. `coordinate` is one this kernel resolved,
+        /// which its holder (an `Assigner`) guarantees by holding both.
+        fn put_resolved(&mut self, _: Seal, coordinate: crate::kernel::CoordinateRef, value: u64);
+
+        /// [`Self::put_resolved`] for a register coordinate: both limbs
+        /// of `word` under the lane view the coordinate was declared
+        /// with, whatever the word. `coordinate` is one this kernel
+        /// resolved.
+        fn put_register_resolved(
+            &mut self,
+            _: Seal,
+            coordinate: crate::kernel::RegisterCoordinateRef,
+            word: crate::ast::Bits128,
+        );
 
         /// [`Self::plan_put`] for register coordinates
         /// ([`RegisterPutPlan`](crate::kernel::RegisterPutPlan)).

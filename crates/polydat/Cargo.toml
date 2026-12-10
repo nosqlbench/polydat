@@ -122,6 +122,14 @@ name = "host_factory"
 path = "tests/host_factory.rs"
 
 [[test]]
+name = "strict_constant_none"
+path = "tests/strict_constant_none.rs"
+
+[[test]]
+name = "constant_fold_eval"
+path = "tests/constant_fold_eval.rs"
+
+[[test]]
 name = "polydat_node_macro"
 path = "tests/polydat_node_macro.rs"
 

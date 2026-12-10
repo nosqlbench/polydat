@@ -107,13 +107,20 @@ pub fn take_rows() -> Vec<String> {
 }
 
 /// Append one formatted row to the calling thread's buffer and return
-/// the number of values emitted. `format` is `map`, `csv`, `jsonl`, or
-/// `text`;
+/// the number of values emitted. `format` is `map`, `csv`, `jsonl`
+/// (or `json`), or `text`, and any other is refused when the program
+/// is built rather than read as `map`;
 /// `names` is the comma-separated list of wire names in the same order
 /// as the variadic values.
-#[polydat::polydat_node(category = Diagnostic, purity = SideChannel(Other), variadic_min = 0)]
+#[polydat::polydat_node(
+    category = Diagnostic,
+    purity = SideChannel(Other),
+    variadic_min = 0,
+    validate = emit_row_validate
+)]
 fn emit_row(format: Const<&str>, names: Const<&str>, values: &[Value]) -> u64 {
-    let fmt = EmitFormat::parse(&format).unwrap_or(EmitFormat::Map);
+    let fmt = EmitFormat::parse(&format)
+        .unwrap_or_else(|| panic!("emit_row: no format is named {:?}", *format));
     let names: Vec<&str> = names
         .split(',')
         .map(str::trim)
@@ -122,6 +129,21 @@ fn emit_row(format: Const<&str>, names: Const<&str>, values: &[Value]) -> u64 {
     let row = render_row(fmt, &names, values);
     ROWS.with(|r| r.borrow_mut().push(row));
     values.len() as u64
+}
+
+/// `emit_row`'s check of its `format` constant: one of the formats
+/// [`EmitFormat::parse`] names.
+fn emit_row_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    let format: String = polydat::dsl::factory::const_or(consts, 0, "format", String::new())?;
+    match EmitFormat::parse(&format) {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "format must be one of map, csv, jsonl, json or text, got {format:?}"
+        )),
+    }
 }
 
 #[cfg(test)]

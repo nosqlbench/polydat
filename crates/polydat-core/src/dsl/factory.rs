@@ -75,31 +75,180 @@ impl ConstArg {
         }
     }
 
-    /// Return the value as a `u64`, or 0 if incompatible.
-    pub fn as_u64(&self) -> u64 {
+    /// The value as a `u64`: an integer literal, and `None` for any
+    /// other kind. A float is never read as an integer.
+    pub fn as_u64(&self) -> Option<u64> {
         match self {
-            ConstArg::Int(v) => *v,
-            _ => 0,
+            ConstArg::Int(v) => Some(*v),
+            _ => None,
         }
     }
 
-    /// Return the value as an `f64`, or 0.0 if incompatible.
+    /// The value as an `f64`: a float literal, or an integer literal
+    /// that an `f64` holds exactly, widened. `None` for any other kind,
+    /// and for an integer above 2^53 that would round.
     ///
-    /// Integer literals are widened to f64.
-    pub fn as_f64(&self) -> f64 {
+    /// The widening is the one a constant slot takes: lossless, so the
+    /// node is built from the number the program wrote.
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
-            ConstArg::Float(v) => *v,
-            ConstArg::Int(v) => *v as f64,
-            _ => 0.0,
+            ConstArg::Float(v) => Some(*v),
+            ConstArg::Int(v) => {
+                let wide = *v as f64;
+                // `u128` holds `2^64`, the one value a `u64` rounds up
+                // to that a cast back would saturate and so hide.
+                (wide as u128 == u128::from(*v)).then_some(wide)
+            }
+            _ => None,
         }
     }
 
-    /// Return the value as a `&str`, or `""` if incompatible.
-    pub fn as_str(&self) -> &str {
+    /// The value as a `bool`: the integer literal `1` or `0`, which is
+    /// how a program writes one. `None` for any other literal.
+    pub fn as_bool(&self) -> Option<bool> {
         match self {
-            ConstArg::Str(s) => s,
-            _ => "",
+            ConstArg::Int(0) => Some(false),
+            ConstArg::Int(1) => Some(true),
+            _ => None,
         }
+    }
+
+    /// The value as a `&str`: a string literal, and `None` for any
+    /// other kind.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            ConstArg::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether this constant can fill a parameter of slot type `slot`:
+    /// a literal of the slot's own kind, or an integer an `f64` slot
+    /// widens exactly ([`Self::as_f64`]). A list slot takes a list of
+    /// elements that fit its element type, or one such element, since
+    /// a variadic list parameter takes its elements one constant at a
+    /// time. A compiler-built value ([`ConstArg::Opaque`]) fills a
+    /// string slot, the slot an opaque parameter declares, and the
+    /// node that receives it checks its type when it downcasts. No
+    /// constant fills a wire.
+    pub fn fits(&self, slot: crate::ast::SlotType) -> bool {
+        use crate::ast::SlotType;
+        match (slot, self) {
+            (SlotType::Wire, _) => false,
+            (SlotType::ConstU64, c) => c.as_u64().is_some(),
+            (SlotType::ConstF64, c) => c.as_f64().is_some(),
+            (SlotType::ConstBool, c) => c.as_bool().is_some(),
+            (SlotType::ConstStr, ConstArg::Str(_) | ConstArg::Opaque(_)) => true,
+            (SlotType::ConstStr, _) => false,
+            (SlotType::ConstVecU64, ConstArg::List(items)) => {
+                items.iter().all(|c| c.as_u64().is_some())
+            }
+            (SlotType::ConstVecU64, c) => c.as_u64().is_some(),
+            (SlotType::ConstVecF64, ConstArg::List(items)) => {
+                items.iter().all(|c| c.as_f64().is_some())
+            }
+            (SlotType::ConstVecF64, c) => c.as_f64().is_some(),
+            (SlotType::ConstVec, ConstArg::Opaque(_)) => false,
+            (SlotType::ConstVec, _) => true,
+        }
+    }
+
+    /// The constant as a message names it: `integer 5`, `float 2.5`,
+    /// `string "0.9"`, `list [..]`.
+    pub fn describe(&self) -> String {
+        match self {
+            ConstArg::Int(v) => format!("integer {v}"),
+            ConstArg::Float(v) => format!("float {v:?}"),
+            ConstArg::Str(s) => format!("string {s:?}"),
+            ConstArg::List(items) => format!(
+                "list [{}]",
+                items
+                    .iter()
+                    .map(ConstArg::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            ConstArg::Opaque(_) => "a compiler-built value".to_string(),
+        }
+    }
+
+    /// Why this constant does not fill the parameter `param` of slot
+    /// type `slot`, as the program is refused with it:
+    /// `p expects f64, got string "0.9"`. An integer an `f64` does not
+    /// hold exactly says so.
+    pub fn mismatch(&self, param: &str, slot: crate::ast::SlotType) -> String {
+        let why = match (slot, self) {
+            (
+                crate::ast::SlotType::ConstF64 | crate::ast::SlotType::ConstVecF64,
+                ConstArg::Int(_),
+            ) => ", which an f64 does not hold exactly",
+            _ => "",
+        };
+        format!(
+            "{param} expects {}, got {}{why}",
+            slot.type_name(),
+            self.describe()
+        )
+    }
+}
+
+/// A Rust type a constant parameter is read as: `u64`, `f64`, `bool`,
+/// or `String`, each with the slot type it declares.
+///
+/// [`const_or`] reads a constant through it, so a validator that reads
+/// a parameter gets the value the program wrote or an error, and never
+/// a value made up for a literal of another kind.
+pub trait ConstKind: Sized {
+    /// The slot type a parameter of this type declares.
+    const SLOT: crate::ast::SlotType;
+    /// The constant as this type, when it is of this kind.
+    fn read(arg: &ConstArg) -> Option<Self>;
+}
+
+impl ConstKind for u64 {
+    const SLOT: crate::ast::SlotType = crate::ast::SlotType::ConstU64;
+    fn read(arg: &ConstArg) -> Option<Self> {
+        arg.as_u64()
+    }
+}
+
+impl ConstKind for f64 {
+    const SLOT: crate::ast::SlotType = crate::ast::SlotType::ConstF64;
+    fn read(arg: &ConstArg) -> Option<Self> {
+        arg.as_f64()
+    }
+}
+
+impl ConstKind for bool {
+    const SLOT: crate::ast::SlotType = crate::ast::SlotType::ConstBool;
+    fn read(arg: &ConstArg) -> Option<Self> {
+        arg.as_bool()
+    }
+}
+
+impl ConstKind for String {
+    const SLOT: crate::ast::SlotType = crate::ast::SlotType::ConstStr;
+    fn read(arg: &ConstArg) -> Option<Self> {
+        arg.as_str().map(str::to_string)
+    }
+}
+
+/// The constant at `index` of `consts` as `T`: `default` when the call
+/// leaves it out, and an error naming `param` when it is of another
+/// kind ([`ConstArg::mismatch`]).
+///
+/// What a node's validator reads its parameters with. The factory
+/// refuses a constant of the wrong kind before any validator runs
+/// ([`build_node`]), so the error is for a validator called directly.
+pub fn const_or<T: ConstKind>(
+    consts: &[ConstArg],
+    index: usize,
+    param: &str,
+    default: T,
+) -> Result<T, String> {
+    match consts.get(index) {
+        None => Ok(default),
+        Some(arg) => T::read(arg).ok_or_else(|| arg.mismatch(param, T::SLOT)),
     }
 }
 
@@ -197,6 +346,12 @@ pub fn build_node(
         let Some(sig) = factory.signatures().iter().find(|s| s.name == func) else {
             continue;
         };
+        // Each constant is of its parameter's type before anything
+        // reads it: a constraint or a validator that read a string as
+        // the number 0 would judge a value the program never wrote.
+        if let Err(msg) = check_const_kinds(sig, consts) {
+            return Err(format!("bad constant {func}: {msg}"));
+        }
         // Per-parameter constraints ("must be in [0,1]", "must be one
         // of {2,8,10,16}", "spec must parse").
         if let Err(msg) = check_param_constraints(sig, consts) {
@@ -247,6 +402,53 @@ pub(crate) fn variadic_node(
             "variadic function '{func}' is registered without a variadic constructor"
         )),
     }
+}
+
+/// Refuse a constant whose kind does not fit the parameter it fills
+/// ([`ConstArg::fits`]), naming the parameter, its type, and the
+/// literal: `p expects f64, got string "0.9"`.
+///
+/// The constants fill the signature's constant parameters in order.
+/// Past them, a signature whose trailing constants repeat
+/// ([`Arity::VariadicConsts`](registry::Arity::VariadicConsts)) gives
+/// each further one its last constant parameter's type, and one with a
+/// repeating group ([`Arity::VariadicGroup`](registry::Arity::VariadicGroup))
+/// the group's constant slots in turn. A constant past a fixed
+/// signature is not checked here; nothing reads it.
+fn check_const_kinds(sig: &registry::FuncSig, consts: &[ConstArg]) -> Result<(), String> {
+    use crate::ast::SlotType;
+    let declared: Vec<(&str, SlotType)> = sig
+        .params
+        .iter()
+        .filter(|p| p.slot_type.is_const())
+        .map(|p| (p.name, p.slot_type))
+        .collect();
+    let group: Vec<SlotType> = match sig.arity {
+        registry::Arity::VariadicGroup { group, .. } => {
+            group.iter().copied().filter(|s| s.is_const()).collect()
+        }
+        _ => Vec::new(),
+    };
+    for (i, arg) in consts.iter().enumerate() {
+        let (name, slot) = match declared.get(i) {
+            Some(&(name, slot)) => (name.to_string(), slot),
+            None => match sig.arity {
+                registry::Arity::VariadicConsts { .. } => match declared.last() {
+                    Some(&(name, slot)) => (name.to_string(), slot),
+                    None => continue,
+                },
+                registry::Arity::VariadicGroup { .. } if !group.is_empty() => {
+                    let k = i - declared.len();
+                    (format!("constant {}", i + 1), group[k % group.len()])
+                }
+                _ => continue,
+            },
+        };
+        if !arg.fits(slot) {
+            return Err(arg.mismatch(&name, slot));
+        }
+    }
+    Ok(())
 }
 
 /// Walk `sig.params`, applying every declared `ConstConstraint`

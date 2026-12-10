@@ -19,16 +19,20 @@
 //! Two kinds of step use it:
 //!
 //! - A closure step whose node takes a `None` itself runs it when any
-//!   of its inputs is `None`.
-//! - A native segment with such a member runs a `SegmentPath` when a
-//!   `None` arrives on one of its boundary inputs: every member is
-//!   evaluated in order, each through its own [`NonePath`], with
-//!   Rule 1 applied to the members that do not take a `None`. The
-//!   segment then answers what its nodes would have answered un-fused.
+//!   of its inputs is `None`, and one whose node may answer `None` for
+//!   present inputs and whose op cannot say so runs it always.
+//! - A native segment runs a `SegmentPath` when a `None` arrives on one
+//!   of its boundary inputs and it has a member that takes one, or the
+//!   `None` is one a step answered: every member is evaluated in order,
+//!   each through its own [`NonePath`], with Rule 1 applied to the
+//!   members that do not take a `None`. The segment then answers what
+//!   its nodes would have answered un-fused. When its native code
+//!   leaves at a member whose kit answered `None`, the path evaluates
+//!   the members after that one (`SegmentPath::answered_none`).
 //!
-//! Either path is taken only when a `None` is present, which is when an
-//! extern has no value. With none present the step runs its closure or
-//! its native code.
+//! Either path is taken only when a `None` is present: an extern has no
+//! value, or a node answered one. With none present the step runs its
+//! closure or its native code.
 
 use crate::ast::{PolydatNode, PortType, ScratchBuf, SlotColor, SlotShape, Value};
 use crate::compile::fold::{carrier_bits, limbs_of, scratch_holds};
@@ -226,8 +230,11 @@ impl NonePath {
 /// One member of a native segment, for the segment's typed evaluation.
 #[cfg(feature = "jit")]
 pub(crate) struct SegmentMember {
-    /// The member's evaluation over typed values.
-    pub(crate) path: NonePath,
+    /// The member's evaluation over typed values, or, for a member
+    /// whose by-reference output no scratch entry of the step's own
+    /// backs (a kit that publishes interned bytes), its kit, which it
+    /// runs when every input has a value, as its native code would.
+    pub(crate) eval: MemberEval,
     /// The buffer slots the member reads, in port order.
     pub(crate) input_slots: Vec<usize>,
     /// The buffer slots the member writes, in port order.
@@ -237,10 +244,28 @@ pub(crate) struct SegmentMember {
     pub(crate) takes_none: bool,
 }
 
+/// How a member of a native segment is evaluated off its native code.
+#[cfg(feature = "jit")]
+pub(crate) enum MemberEval {
+    /// Over typed values ([`NonePath`]).
+    Typed(NonePath),
+    /// Through its kit, over its slots, with the kit's scratch entries
+    /// at `[start, end)` of the kernel's arena. Only for a member that
+    /// does not take a `None` input, which runs only when every input
+    /// has a value.
+    Kit {
+        /// The kit native code calls.
+        kit: std::sync::Arc<crate::ast::CompiledSlotKit>,
+        /// The kit's scratch entries in the kernel's arena.
+        scratch: (usize, usize),
+    },
+}
+
 /// The typed evaluation of a native segment that holds a member taking
-/// a `None` input itself: what the segment does in place of its native
-/// code when a `None` arrives on one of its boundary inputs
-/// (engines.md §3.3).
+/// a `None` input itself or one that may answer `None`, or that may see
+/// a `None` a step answered: what the segment does in place of its
+/// native code when a `None` arrives on one of its boundary inputs, and
+/// after its native code when a member answered one (engines.md §3.3).
 ///
 /// The members are evaluated one by one in the segment's order, which
 /// is the order its native code runs them, and each writes the slots
@@ -265,7 +290,8 @@ impl SegmentPath {
 
     /// Evaluate every member over `buffer`. A member that does not take
     /// a `None` and has one among its inputs marks its outputs `None`
-    /// without running; every other member runs over typed values. A
+    /// without running; every other member runs over typed values, or
+    /// through its kit ([`MemberEval::Kit`]). A
     /// member's panic leaves through this call with the tracker slot
     /// holding the member's position in the segment.
     ///
@@ -281,7 +307,44 @@ impl SegmentPath {
         scatter: &mut [u64],
         scratch: &mut [ScratchBuf],
     ) {
-        for (position, member) in self.members.iter().enumerate() {
+        self.run_from(0, nodes, buffer, none, gather, scatter, scratch);
+    }
+
+    /// The segment's native code left at the member at `position`,
+    /// whose kit answered `None` for present inputs: that member's
+    /// outputs are `None`, and the members after it are evaluated as
+    /// [`Self::run`] evaluates them. The members before it ran in
+    /// native code and their outputs stand.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn answered_none(
+        &self,
+        position: usize,
+        nodes: &[Box<dyn PolydatNode>],
+        buffer: &mut [u64],
+        none: &mut [bool],
+        gather: &mut [u64],
+        scatter: &mut [u64],
+        scratch: &mut [ScratchBuf],
+    ) {
+        for &s in &self.members[position].output_slots {
+            none[s] = true;
+        }
+        self.run_from(position + 1, nodes, buffer, none, gather, scatter, scratch);
+    }
+
+    /// [`Self::run`] over the members from `first` on.
+    #[allow(clippy::too_many_arguments)]
+    fn run_from(
+        &self,
+        first: usize,
+        nodes: &[Box<dyn PolydatNode>],
+        buffer: &mut [u64],
+        none: &mut [bool],
+        gather: &mut [u64],
+        scatter: &mut [u64],
+        scratch: &mut [ScratchBuf],
+    ) {
+        for (position, member) in self.members.iter().enumerate().skip(first) {
             if !member.takes_none && member.input_slots.iter().any(|&s| none[s]) {
                 for &s in &member.output_slots {
                     none[s] = true;
@@ -289,16 +352,38 @@ impl SegmentPath {
                 continue;
             }
             buffer[self.tracker] = position as u64;
-            member.path.run_over(
-                nodes,
-                &member.input_slots,
-                &member.output_slots,
-                buffer,
-                none,
-                gather,
-                scatter,
-                scratch,
-            );
+            match &member.eval {
+                MemberEval::Typed(path) => path.run_over(
+                    nodes,
+                    &member.input_slots,
+                    &member.output_slots,
+                    buffer,
+                    none,
+                    gather,
+                    scatter,
+                    scratch,
+                ),
+                MemberEval::Kit {
+                    kit,
+                    scratch: range,
+                } => {
+                    let (n_in, n_out) = (member.input_slots.len(), member.output_slots.len());
+                    for (i, &slot) in member.input_slots.iter().enumerate() {
+                        gather[i] = buffer[slot];
+                    }
+                    let answered = kit.op.run(
+                        &gather[..n_in],
+                        &mut scatter[..n_out],
+                        &mut scratch[range.0..range.1],
+                    );
+                    for (i, &slot) in member.output_slots.iter().enumerate() {
+                        none[slot] = !answered;
+                        if answered {
+                            buffer[slot] = scatter[i];
+                        }
+                    }
+                }
+            }
         }
     }
 }

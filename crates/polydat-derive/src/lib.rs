@@ -44,7 +44,8 @@
 //! - **Variadic** — a `&[T]` argument for `T` in `u64`, `bool`,
 //!   `&str`, `String`, `Value`; two consecutive slices form a
 //!   split-halves shape. `variadic_min` and `identity` describe the
-//!   arity.
+//!   arity; the generated build refuses a call with fewer wires than
+//!   `variadic_min` (pairs, under the split-halves shape).
 //! - **Const** — `Const<u64 | f64 | bool | &str>`, a workload
 //!   constant captured at construction; `#[poly_default(EXPR)]`
 //!   supplies its default. `Const<Vec<C>>` (last) captures every
@@ -63,9 +64,17 @@
 //! ## Returns
 //!
 //! A single wire type; a tuple of wire types (multi-output, named
-//! by `output_names(...)`); `Value` (polymorphic); `Result<T, E>`
-//! for a body that runs once at construction and caches its value;
-//! or a dynamic-output list over a `Const<Vec<C>>` argument.
+//! by `output_names(...)`); `Value` (polymorphic); `Option<T>` for a
+//! body that may answer `None` for inputs that all have a value, whose
+//! node declares `may_answer_none` and whose slot kit's closure returns
+//! `false` for a `None` (`SlotOp::MayAnswerNone`); when every argument
+//! and the answer are one-slot carriers, the node also gets the u64
+//! form that says so (`compiled_u64_maybe`), which a compiled step runs
+//! with no scratch. `Option` of a tuple is a multi-output body that
+//! answers `None` on every output at once (a closure's `false` marks
+//! every output); `Result<T, E>` for a
+//! body that runs once at construction and caches its value; or a
+//! dynamic-output list over a `Const<Vec<C>>` argument.
 //!
 //! ## Attribute parameters
 //!
@@ -85,6 +94,8 @@
 //! - `simd = "<node>"`, `simd_total` — an exact register-typed
 //!   implementation of the scalar function.
 //! - `accepts_none` — the node takes a `None` input itself.
+//! - `propagates_none` — a node with a `Value` argument answers `None`
+//!   for a `None` input, as a typed one does.
 //! - `purity = <Purity>`, `identity = <expr>`,
 //!   `commutativity = <Commutativity>`, `variadic_min = <int>`.
 //! - `output_names(a, b, ...)` — the ports of a tuple return.
@@ -127,6 +138,11 @@ use syn::{
 ///   variadic nodes answer `None` for a `None` input, and one that
 ///   writes something for it (a tile's render writes `null`) says so
 ///   with this flag.
+/// - `propagates_none` declares that a node with a `Value` argument
+///   answers `None` for a `None` input without running (Rule 1), as a
+///   node with typed arguments does: the `Value` is any present value,
+///   never an absent one. `json_text` is such a node, since the text of
+///   no value is no text, not the empty string.
 /// - `same_type(a, b, ...)` declares that the named `Value` arguments
 ///   take one port type, the type of the first of them in the
 ///   signature. A `Value` argument's port is otherwise typed by the wire
@@ -218,12 +234,18 @@ struct NodeAttrs {
     /// The node takes a `None` input itself, whatever its argument
     /// types say.
     accepts_none: bool,
+    /// The node answers `None` for a `None` input (none_semantics.md
+    /// Rule 1) although it has a `Value` argument, which would
+    /// otherwise declare that it takes one itself.
+    propagates_none: bool,
     /// Variadic node identity value (the result
     /// when called with zero inputs). Emitted into
-    /// `FuncSig.identity: Option<u64>`. Required for variadic
-    /// numeric reductions whose group has an identity (sum=0,
-    /// product=1, min=u64::MAX, max=0). Skip for variadics with
-    /// no meaningful identity (str_concat — empty list yields "").
+    /// `FuncSig.identity: Option<u64>`. Declared by variadic
+    /// numeric reductions whose answer for no inputs is their
+    /// identity (sum=0, product=1). A reduction with no answer for
+    /// no inputs (min, max) declares `variadic_min = 1` instead, and
+    /// one whose empty answer is not a number (str_concat yields "")
+    /// declares neither.
     identity: Option<syn::Expr>,
     /// `Commutativity` variant. Defaults to
     /// `Positional`. Variadic reductions typically pass
@@ -231,7 +253,10 @@ struct NodeAttrs {
     /// of input order).
     commutativity: Option<Ident>,
     /// Minimum required wire count for variadic
-    /// nodes. Defaults to 0 (callable with zero inputs).
+    /// nodes (pairs under the split-halves shape). Defaults to 0
+    /// (callable with zero inputs). The generated build refuses a
+    /// call with fewer, and the `FuncSig` advertises it as
+    /// `Arity::VariadicWires { min_wires }`.
     variadic_min: Option<syn::LitInt>,
     /// Names for the elements of a tuple
     /// return type, paired positionally with the tuple
@@ -276,6 +301,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
     let mut simd: Option<syn::LitStr> = None;
     let mut simd_total = false;
     let mut accepts_none = false;
+    let mut propagates_none = false;
     let mut identity: Option<syn::Expr> = None;
     let mut commutativity: Option<Ident> = None;
     let mut variadic_min: Option<syn::LitInt> = None;
@@ -302,12 +328,15 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                     "accepts_none" => {
                         accepts_none = true;
                     }
+                    "propagates_none" => {
+                        propagates_none = true;
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             &key,
                             format!(
                                 "#[polydat_node] does not recognize flag `{other}`. \
-                                 Flags: `simd_total`, `accepts_none`.",
+                                 Flags: `simd_total`, `accepts_none`, `propagates_none`.",
                             ),
                         ));
                     }
@@ -602,6 +631,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
         simd,
         simd_total,
         accepts_none,
+        propagates_none,
         identity,
         commutativity,
         variadic_min,
@@ -785,7 +815,7 @@ impl ConstShape {
         match self {
             ConstShape::U64 => quote!(polydat::ast::SlotType::ConstU64),
             ConstShape::F64 => quote!(polydat::ast::SlotType::ConstF64),
-            ConstShape::Bool => quote!(polydat::ast::SlotType::ConstU64),
+            ConstShape::Bool => quote!(polydat::ast::SlotType::ConstBool),
             ConstShape::Str => quote!(polydat::ast::SlotType::ConstStr),
             // An opaque const has no literal form, so it is not a
             // const slot on the node's meta; the assembler and the
@@ -812,13 +842,35 @@ impl ConstShape {
     }
 
     /// Token stream that extracts a value from a `ConstArg`.
-    /// `c` is the `ConstArg` binding in scope at the call site.
-    fn extract_from_const_arg(self, c: TokenStream2, opaque: Option<&Type>) -> TokenStream2 {
+    /// `c` is the `ConstArg` binding in scope at the call site and
+    /// `param` the parameter's name. A constant of another kind
+    /// returns the build's error, naming the function, the parameter,
+    /// its type and the literal, from the enclosing build closure: the
+    /// node is never built from a value made up for it.
+    fn extract_from_const_arg(
+        self,
+        c: TokenStream2,
+        param: &str,
+        opaque: Option<&Type>,
+    ) -> TokenStream2 {
+        let read = |accessor: TokenStream2, slot: TokenStream2| {
+            quote!(match #c.#accessor() {
+                Some(v) => v,
+                None => return Some(Err(format!(
+                    "bad constant {}: {}",
+                    name,
+                    #c.mismatch(#param, #slot)
+                ))),
+            })
+        };
         match self {
-            ConstShape::U64 => quote!(#c.as_u64()),
-            ConstShape::F64 => quote!(#c.as_f64()),
-            ConstShape::Bool => quote!(#c.as_u64() != 0),
-            ConstShape::Str => quote!(#c.as_str().to_string()),
+            ConstShape::U64 => read(quote!(as_u64), self.slot_type_tokens()),
+            ConstShape::F64 => read(quote!(as_f64), self.slot_type_tokens()),
+            ConstShape::Bool => read(quote!(as_bool), self.slot_type_tokens()),
+            ConstShape::Str => {
+                let s = read(quote!(as_str), self.slot_type_tokens());
+                quote!(#s.to_string())
+            }
             ConstShape::Opaque => {
                 let t = opaque.expect("an opaque const names its type");
                 quote!(match #c.as_opaque::<#t>() {
@@ -1892,6 +1944,24 @@ fn classify_result_return(ty: &Type) -> Option<Type> {
     tys.next()
 }
 
+/// `Option<T>` → `Some(T)`: the value type of a body that may answer
+/// `None`.
+fn classify_option_return(ty: &Type) -> Option<Type> {
+    if !is_option_arg(ty) {
+        return None;
+    }
+    let syn::Type::Path(p) = ty else {
+        return None;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &p.path.segments.last()?.arguments else {
+        return None;
+    };
+    args.args.iter().find_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t.clone()),
+        _ => None,
+    })
+}
+
 fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     let fn_name = &func.sig.ident;
     // Strip `r#` from raw identifiers (`fn r#mod`,
@@ -2525,6 +2595,22 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     let ret_ty = fallible_inner_ty
         .clone()
         .unwrap_or_else(|| declared_ret_ty.clone());
+    // A body that returns `Option<T>` answers `None` where the value it
+    // computes does not exist (an index past the end, the largest of
+    // nothing). The node's output is `T`'s port, and `None` is written
+    // as `Value::None`; the node declares `may_answer_none`, and its
+    // slot kit's closure returns `false` for a `None`
+    // (`SlotOp::MayAnswerNone`), so the compiled engines run it in
+    // native code and keep the `None` in their mask. A body that
+    // returns `Option` of a tuple answers `None` on every output at
+    // once, which is what a closure's `false` says.
+    let answer_inner_ty: Option<Type> = if is_fallible {
+        None
+    } else {
+        classify_option_return(&ret_ty)
+    };
+    let answers_none = answer_inner_ty.is_some();
+    let ret_ty = answer_inner_ty.clone().unwrap_or(ret_ty);
     let ret_is_polywire = classify_polywire(&ret_ty);
 
     if is_fallible {
@@ -3124,8 +3210,11 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 let i = const_idx_for_extract;
                 const_idx_for_extract += 1;
                 let i_lit = syn::Index::from(i);
-                let extract_present = shape
-                    .extract_from_const_arg(quote!(c), opaque_inner_type(&a.declared_ty).as_ref());
+                let extract_present = shape.extract_from_const_arg(
+                    quote!(c),
+                    &n.to_string(),
+                    opaque_inner_type(&a.declared_ty).as_ref(),
+                );
                 let fallback = match &a.default_value {
                     Some(default_expr) => {
                         // Default is an expression evaluating to
@@ -3162,11 +3251,12 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 // the last arg, so no subsequent Const reads need
                 // a higher base index.
                 let i_lit = syn::LitInt::new(&i.to_string(), proc_macro2::Span::call_site());
-                let extract_one = inner.extract_from_const_arg(quote!(c), None);
+                let extract_one = inner.extract_from_const_arg(quote!(c), &n.to_string(), None);
                 Some(quote! {
-                    let #n: Vec<_> = consts[#i_lit..].iter()
-                        .map(|c| #extract_one)
-                        .collect();
+                    let mut #n: Vec<_> = Vec::with_capacity(consts.len().saturating_sub(#i_lit));
+                    for c in &consts[#i_lit..] {
+                        #n.push(#extract_one);
+                    }
                 })
             }
         })
@@ -3255,7 +3345,41 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         } else {
             quote!()
         };
-        quote! { #n #out_type }
+        // The declared minimum (`variadic_min`, pairs under the
+        // split-halves shape): a call with fewer has no answer for any
+        // input, such as the least of no values, and the build refuses
+        // it, naming the function, the minimum and the count.
+        let min_check = match &attrs.variadic_min {
+            Some(min) => {
+                let one = min.base10_parse::<usize>().is_ok_and(|n| n == 1);
+                let unit = match (is_split_halves, one) {
+                    (true, _) => {
+                        let halves: Vec<String> = args
+                            .iter()
+                            .filter(|a| matches!(a.kind, ArgKind::Variadic(_)))
+                            .map(|a| a.name.to_string())
+                            .collect();
+                        let pairs = if one { "pair" } else { "pairs" };
+                        format!("{}/{} {pairs}", halves[0], halves[1])
+                    }
+                    (false, true) => "argument".to_string(),
+                    (false, false) => "arguments".to_string(),
+                };
+                quote! {
+                    if n_wires < (#min) as usize {
+                        return Some(Err(format!(
+                            "'{}' takes at least {} {}, and got {}",
+                            #func_name_str,
+                            #min,
+                            #unit,
+                            n_wires,
+                        )));
+                    }
+                }
+            }
+            None => quote!(),
+        };
+        quote! { #n #min_check #out_type }
     } else {
         quote!()
     };
@@ -3433,7 +3557,18 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             .collect::<Option<Vec<_>>>()
     });
 
+    // A body that may answer `None` takes the slot kit, whose closure
+    // can say so; the u64 kit cannot.
     let jit_eligible = !is_fallible
+        && !answers_none
+        && arg_jit_types.is_some()
+        && (ret_jit_type.is_some() || tuple_ret_jit_types.is_some());
+    // A body that may answer `None` over carriers also gets the u64
+    // form that can say so (`compiled_u64_maybe`), which a compiled
+    // step runs in place of the slot kit; the kit stays, for native
+    // code that calls it.
+    let u64_maybe_eligible = !is_fallible
+        && answers_none
         && arg_jit_types.is_some()
         && (ret_jit_type.is_some() || tuple_ret_jit_types.is_some());
 
@@ -4218,6 +4353,35 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             .map(|(a, _)| handle_port_check(&a.declared_ty))
             .collect();
         let ret_checks = ret_port_checks(ret_shape);
+        // A body that may answer `None` gets a closure that says so: it
+        // writes the value and returns `true`, or writes nothing and
+        // returns `false` (`SlotOp::MayAnswerNone`).
+        let kit = if answers_none {
+            quote! {
+                polydat::ast::CompiledSlotKit::may_answer_none(__scratch, move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| -> bool {
+                    let mut __i: usize = 0;
+                    let mut __p: usize = 0;
+                    #( #arg_reads )*
+                    match Self::__polydat_body_opt( #( #arg_names ),* ) {
+                        Some(result) => {
+                            #write
+                            true
+                        }
+                        None => false,
+                    }
+                })
+            }
+        } else {
+            quote! {
+                polydat::ast::CompiledSlotKit::new(__scratch, move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| {
+                    let mut __i: usize = 0;
+                    let mut __p: usize = 0;
+                    #( #arg_reads )*
+                    let result: #ret_ty = Self::__polydat_body( #( #arg_names ),* );
+                    #write
+                })
+            }
+        };
         quote! {
             #[allow(unused_mut, unused_variables, unused_assignments, clippy::unused_unit)]
             fn compiled_slot(&self, wire_types: &[polydat::ast::PortType], _engine: polydat::Engine) -> Option<polydat::ast::CompiledSlotKit> {
@@ -4227,16 +4391,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 #out_type
                 let __wire_types: Vec<polydat::ast::PortType> = wire_types.to_vec();
                 let __scratch: Vec<polydat::ast::ScratchElem> = #scratch;
-                Some(polydat::ast::CompiledSlotKit {
-                    scratch: __scratch,
-                    op: Box::new(move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| {
-                        let mut __i: usize = 0;
-                        let mut __p: usize = 0;
-                        #( #arg_reads )*
-                        let result: #ret_ty = Self::__polydat_body( #( #arg_names ),* );
-                        #write
-                    }),
-                })
+                Some(#kit)
             }
         }
     } else if let Some(shape) = fallible_ret.as_ref().filter(|s| s.has_ref()) {
@@ -4253,13 +4408,10 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 #ret_checks
                 #out_type
                 let __cached = self.__polydat_cached.clone();
-                Some(polydat::ast::CompiledSlotKit {
-                    scratch: #scratch,
-                    op: Box::new(move |_inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| {
-                        let result: #ret_ty = __cached.clone();
-                        #write
-                    }),
-                })
+                Some(polydat::ast::CompiledSlotKit::new(#scratch, move |_inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| {
+                    let result: #ret_ty = __cached.clone();
+                    #write
+                }))
             }
         }
     } else {
@@ -4310,6 +4462,17 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #[allow(unused_variables)]
             #[allow(clippy::ptr_arg)]
             fn __polydat_body( #( #body_params ),* ) -> #declared_ret_ty #block
+        }
+    } else if use_shared_body && answers_none {
+        // The body as written, which may answer `None`: `eval` writes
+        // it as `Value::None`, and the slot kit's closure, which is
+        // the only compiled form such a node has, returns `false` for
+        // it (`SlotOp::MayAnswerNone`).
+        quote! {
+            #[inline(always)]
+            #[allow(unused_variables)]
+            #[allow(clippy::ptr_arg)]
+            fn __polydat_body_opt( #( #body_params ),* ) -> Option<#ret_ty> #block
         }
     } else if use_shared_body {
         quote! {
@@ -4450,7 +4613,31 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // eval() unboxes from Values and calls `__polydat_body`.
     // When JIT is not emitted, the body stays inline in
     // `eval()` for back-compat with Setup-bearing nodes.
-    let eval_body: TokenStream2 = if use_shared_body {
+    let eval_body: TokenStream2 = if answers_none {
+        // `None` is the answer on every output; a value is written as
+        // any other node writes it.
+        let call = if use_shared_body {
+            let arg_names: Vec<&syn::Ident> = args.iter().map(|a| &a.name).collect();
+            quote!(Self::__polydat_body_opt( #( #arg_names ),* ))
+        } else {
+            quote!((|| #block)())
+        };
+        quote! {
+            #[allow(unused_variables)]
+            {
+                #( #arg_bindings )*
+                let answer: Option<#ret_ty> = #call;
+                match answer {
+                    Some(result) => { #result_to_outputs }
+                    None => {
+                        for o in outputs.iter_mut() {
+                            *o = polydat::ast::Value::None;
+                        }
+                    }
+                }
+            }
+        }
+    } else if use_shared_body {
         let arg_names: Vec<&syn::Ident> = args.iter().map(|a| &a.name).collect();
         quote! {
             #[allow(unused_variables)]
@@ -4518,7 +4705,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 }))
             }
         }
-    } else if jit_eligible {
+    } else if jit_eligible || u64_maybe_eligible {
         // Per-arg jit handling. Wire args read from inputs at
         // the next sequential index. Const args capture by Copy
         // from self at closure-creation time, then re-wrap as
@@ -4603,14 +4790,34 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             ret_jit.write_to_u64_buffer(quote!(result))
         };
 
-        quote! {
-            fn compiled_u64(&self) -> Option<polydat::ast::CompiledU64Op> {
-                #( #captures )*
-                Some(Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
-                    #( #arg_reads )*
-                    let result: #ret_ty = Self::__polydat_body( #( #arg_names ),* );
-                    #write
-                }))
+        if u64_maybe_eligible {
+            // Writes the answer and returns `true`, or writes nothing
+            // and returns `false` for `None`.
+            quote! {
+                fn compiled_u64_maybe(&self) -> Option<polydat::ast::CompiledU64MaybeOp> {
+                    #( #captures )*
+                    Some(Box::new(move |inputs: &[u64], outputs: &mut [u64]| -> bool {
+                        #( #arg_reads )*
+                        match Self::__polydat_body_opt( #( #arg_names ),* ) {
+                            Some(result) => {
+                                #write
+                                true
+                            }
+                            None => false,
+                        }
+                    }))
+                }
+            }
+        } else {
+            quote! {
+                fn compiled_u64(&self) -> Option<polydat::ast::CompiledU64Op> {
+                    #( #captures )*
+                    Some(Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
+                        #( #arg_reads )*
+                        let result: #ret_ty = Self::__polydat_body( #( #arg_names ),* );
+                        #write
+                    }))
+                }
             }
         }
     } else {
@@ -4780,15 +4987,27 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // ARE inherently None-tolerant (`Value::None` is just one of
     // the polymorphic variants). Both opt the node out of the
     // kernel's None short-circuit.
+    // `propagates_none` withdraws the `Value` argument's declaration:
+    // the kernel answers `None` for a `None` input without calling the
+    // body (Rule 1), as for any typed argument.
     let has_none_aware_arg = attrs.accepts_none
         || args.iter().any(|a| match &a.kind {
             ArgKind::Wire => is_option_arg(&a.declared_ty),
-            ArgKind::PolyWire => true,
+            ArgKind::PolyWire => !attrs.propagates_none,
             _ => false,
         });
     let accepts_none_impl: TokenStream2 = if has_none_aware_arg {
         quote! {
             fn accepts_none_inputs(&self) -> bool { true }
+        }
+    } else {
+        quote!()
+    };
+    // A body returning `Option<T>` may answer `None` for inputs that
+    // all have a value.
+    let answers_none_impl: TokenStream2 = if answers_none {
+        quote! {
+            fn may_answer_none(&self) -> bool { true }
         }
     } else {
         quote!()
@@ -5017,6 +5236,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #purity_impl
             #simd_variant_impl
             #accepts_none_impl
+            #answers_none_impl
         }
 
         // Link-time registration via the `NodeRegistration`

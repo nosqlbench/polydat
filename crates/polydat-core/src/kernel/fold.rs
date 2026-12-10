@@ -6,9 +6,10 @@
 //! A source that is built for more than one engine (a `for` body, a
 //! scope module, a tile's projection body) is folded once: by the first
 //! program built from it, on whichever engine that is. That build
-//! writes the value of each compile-constant step into the source's
-//! [`FoldRecord`], and every later program of the same source takes the
-//! values from the record and runs none of the steps (engines.md §3.1).
+//! evaluates each compile-constant node through its `eval` and writes
+//! its values, `None` included, into the source's [`FoldRecord`], and
+//! every later program of the same source takes the values from the
+//! record and runs none of the steps (engines.md §3.1).
 //!
 //! A step is named in the record by what is the same in every program
 //! of the source: the canonical hash of its node, which covers the
@@ -45,7 +46,8 @@ pub(crate) type FoldKey = ([u8; 32], u32);
 /// [`CompileOptions::folds`](crate::dsl::compile::CompileOptions::folds)
 /// to each compile.
 pub struct FoldRecord {
-    /// Each folded step's output values, in port order. `None` for a
+    /// Each folded step's output values, in port order, each the value
+    /// its node's `eval` answered, `Value::None` included. `None` for a
     /// record that keeps no values of its own.
     values: Option<Mutex<HashMap<FoldKey, Arc<[Value]>>>>,
     /// The records of the sources nested in this one, by where each

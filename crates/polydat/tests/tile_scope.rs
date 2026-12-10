@@ -500,31 +500,81 @@ fn a_raw_none_hole_writes_what_an_encoded_one_writes() {
     }
 }
 
-/// The `None` holes polytile.md does not specify (a format outside a
-/// JSON value position) are written the same by every engine that
-/// carries a `None`, whatever each writes.
+/// `text` with every hole that reads `unset` or `unset_s` replaced by
+/// what a `None` writes there (polytile.md §4.3): `null` where the hole
+/// follows `": ` at a value position of a `json` tile, and nothing
+/// anywhere else, whatever the hole's type and format.
+fn none_holes_written(text: &str, json: bool) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("${unset") {
+        let (before, hole) = rest.split_at(at);
+        out.push_str(before);
+        let end = hole.find('}').expect("a hole closes") + 1;
+        if json && out.ends_with("\": ") {
+            out.push_str("null");
+        }
+        rest = &hole[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A format or a declared type never applies to a `None` (polytile.md
+/// §4.3): outside a JSON value position a hole that reads `None` writes
+/// nothing, so `${unset | 05}` is not `00000`, `${unset | .2}` not
+/// `0.00`, `${unset_s | >4}` not four blanks and `${unset: bool}` not
+/// `false`, raw or not, at the top of a tile and in a projection body,
+/// and every engine that carries a `None` writes the same bytes.
 #[test]
-fn every_engine_writes_an_unspecified_none_hole_the_same() {
+fn a_formatted_none_hole_writes_nothing_outside_a_json_value_position() {
     let preamble = "input cycle: u64\nextern unset: u64\nextern unset_s: str\n";
     let json = "\"raw\": ${unset!}, \"raw_s\": ${unset_s!}, \"rawfmt\": ${unset | 05!}, \
                 \"rawprec\": ${unset | .2!}, \"in\": \"a${unset}b\", \"in_s\": \"a${unset_s}b\", \
                 \"infmt\": \"a${unset | 05}b\", \"inprec\": \"a${unset | .2}b\", \"inraw\": \"a${unset!}b\"";
-    let text = "[${unset!}][${unset | 05}][${unset_s | >4}][${unset | .2}][${unset | x}][${unset | 05!}][${unset: str}]";
-    for src in [
-        format!(
-            "{preamble}tile t : text (delims \"${{\" \"}}\") := <<<\n{json} @for k in 1..2 {{ {json} }}\n>>>\n"
+    let text = "[${unset!}][${unset | 05}][${unset_s | >4}][${unset | .2}][${unset | x}][${unset | 05!}][${unset: str}][${unset: bool}][${unset: f64 | .2}][${unset | 6}]";
+    let csv = "${unset!},${unset | 05},${unset_s | >4},${unset | .2},${unset | 05!},${unset: bool}";
+    // (tile, json) for each tile, written with `{J}`, `{T}` and `{C}`
+    // for the hole runs above.
+    let tiles = [
+        (
+            "tile t : text (delims \"${\" \"}\") := <<<\n{J} @for k in 1..2 { {J} }\n>>>",
+            false,
         ),
-        format!("{preamble}tile t : text := \"{text} @for k in 1..2 {{{text}}}\"\n"),
-        format!(
-            "{preamble}tile t : csv := \"${{unset!}},${{unset | 05}},${{unset_s | >4}},${{unset | .2}},${{unset | 05!}}\"\n"
+        ("tile t : text := \"{T} @for k in 1..2 {{T}}\"", false),
+        ("tile t : csv := \"{C}\"", false),
+        (
+            "tile t : json := {{J}, \"body\": [@for k in 1..2 { {{J}} }]}",
+            true,
         ),
-    ] {
-        render_on(&src, &none_engines());
+    ];
+    for (tile, is_json) in tiles {
+        let with = |j: &str, t: &str, c: &str| {
+            format!(
+                "{preamble}{}\n",
+                tile.replace("{J}", j).replace("{T}", t).replace("{C}", c)
+            )
+        };
+        let src = with(json, text, csv);
+        let want = with(
+            &none_holes_written(json, is_json),
+            &none_holes_written(text, false),
+            &none_holes_written(csv, false),
+        );
+        assert!(!want.contains("${unset"), "{want}");
+        let rendered = render_on(&src, &none_engines());
+        assert_eq!(
+            rendered,
+            render_on(&want, &[Engine::Interpreter(JitMode::Off)]),
+            "{src}"
+        );
+        for padding in ["00000", "0.00", "false", "    "] {
+            assert!(
+                !rendered.contains(padding),
+                "a format applied to `None`: {rendered:?}"
+            );
+        }
     }
-    let src = format!(
-        "{preamble}tile t : json := {{{json}, \"body\": [@for k in 1..2 {{ {{{json}}} }}]}}\n"
-    );
-    render_on(&src, &none_engines());
 }
 
 /// A hole of an `instring` tile stands where its static text leaves the

@@ -1,199 +1,369 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! A compiled build's side of a source's fold record
-//! ([`FoldRecord`](crate::kernel::FoldRecord), engines.md §3.1).
+//! A compiled build's compile-constant fold (engines.md §3.1).
 //!
-//! The three compiled engines fold their compile-constant steps at
-//! build over one layout: a buffer of slots, a scratch arena, and the
-//! table of which scratch entry backs which by-reference output. So
-//! one type, [`FoldSites`], does for all three what the record asks of
-//! a build:
+//! Every engine folds a compile-constant node through its node's
+//! `eval`, once per source, and keeps the values as typed `Value`s,
+//! `None` included. The interpreter does so in its own fold
+//! (`PolydatProgram::fold_init_constants`). The three compiled engines
+//! fold over one layout, a buffer of slots, a scratch arena and the
+//! table of which scratch entry backs which by-reference output, so one
+//! type, [`FoldSites`], does it for all three:
 //!
-//! - **seed**: a step whose nodes the record holds is not run. Each
-//!   output value is written the way the step itself would have
+//! - **fold**: each compile-constant node, in graph order, takes the
+//!   values its source's [`FoldRecord`](crate::kernel::FoldRecord)
+//!   holds for it, or, when the record holds none, is evaluated through
+//!   its `eval` over the values of the constant nodes it reads, by the
+//!   kernel's `None` rule (none_semantics.md Rule 1), and its values are
+//!   written to the record. A node's compiled form, its closure or its
+//!   kit, is never run for a constant, so a node whose compiled form
+//!   disagreed with its `eval` would still fold to the same value on
+//!   every engine.
+//! - **seed**: each output value is written the way a step would have
 //!   written it: a carrier as its slot bits, a 128-bit value as its two
-//!   limbs, and a by-reference value into the scratch entry that output
-//!   is published from, which this program's state owns (axiom S3 of
-//!   compiled_handles.md), with the entry's pair published in the
-//!   slots. A string output no scratch entry backs is a literal's, and
-//!   is published as the pair of the interned text, as the literal's
-//!   own step publishes it (axiom S7).
-//! - **record**: a step the build did run has each node's output
-//!   values read back from the slots and written to the record, so a
-//!   later build of the same source on another engine is seeded with
-//!   them.
+//!   limbs, and a by-reference value into a scratch entry this
+//!   program's state owns (axiom S3 of compiled_handles.md), the
+//!   output's own entry or, for an output no entry backs, one added to
+//!   the arena for it, with the entry's pair published in the slots. A
+//!   `None` writes nothing, and the caller is told its slots: the
+//!   closure tier and native set their `None` mask, and pure native,
+//!   which keeps none, refuses the program when a step that runs or the
+//!   host reads one.
 //!
-//! A step is seeded whole or not at all: when any output of any of its
-//! nodes has no recorded value, or a value this layout has no place
-//! for, the step is run as it would have been with no record.
+//! A folded step is current for good in every kernel of the program,
+//! so no build of the source runs a constant step, and a constant side
+//! channel fires once per source on every engine, whatever its value.
 
 use std::sync::Arc;
 
-use crate::ast::{PortType, ScratchBuf, SlotColor, SlotShape, Value};
-use crate::kernel::{FoldKey, FoldRecord};
+use crate::ast::{PolydatNode, PortType, ScratchBuf, SlotColor, SlotShape, Value};
+use crate::kernel::{FoldKey, FoldRecord, WireSource};
 
-/// One compile-constant node of a compiled build: its name in the
-/// record, and the first slot and type of each output port.
+/// One compile-constant node of a compiled build.
 struct FoldSite {
-    key: FoldKey,
+    /// Its name in the source's record, where the source keeps one.
+    key: Option<FoldKey>,
+    /// The first slot and declared type of each output port.
     ports: Vec<(usize, PortType)>,
+    /// Where each of its inputs comes from: a constant node's output.
+    wiring: Vec<WireSource>,
+    /// Its output values, in port order, once folded.
+    values: Option<Arc<[Value]>>,
 }
 
-/// Where one recorded output value goes in a compiled state.
-enum Place<'a> {
-    /// One slot of carrier bits.
-    Bits(usize, u64),
-    /// Two slots of limbs, low word first.
-    Limbs(usize, [u64; 2]),
-    /// The scratch entry at this arena index, published as its pair at
-    /// the slot.
-    Scratch(usize, usize, &'a Value),
-    /// A pair into interned text, published at the slot.
-    Interned(usize, (u64, u64)),
-}
-
-/// The compile-constant nodes of one compiled build, and the record of
-/// the source it is built from.
+/// The compile-constant nodes of one compiled build, the record of the
+/// source it is built from, and, once [`FoldSites::fold`] has run, the
+/// value of every output of every one of them.
+#[derive(Default)]
 pub(crate) struct FoldSites {
-    record: Arc<FoldRecord>,
+    /// The source's record, when it keeps values (a `for` body, a scope
+    /// module, a projection body); `None` for a source built once.
+    record: Option<Arc<FoldRecord>>,
     /// Per node of the resolved graph; `None` for a node that is not
     /// compile-constant.
     sites: Vec<Option<FoldSite>>,
 }
 
 impl FoldSites {
-    /// The sites of a build over `record`: `keys` names each
-    /// compile-constant node, and `ports` gives a node's output ports
-    /// as the first slot and type of each.
+    /// The sites of a build: `constant` marks the compile-constant
+    /// nodes, `keys` names each in `record` (given when the record
+    /// keeps values), `wiring` is the resolved graph's, and `ports`
+    /// gives a node's output ports as the first slot and type of each.
     pub(crate) fn new(
-        record: Arc<FoldRecord>,
-        keys: Vec<Option<FoldKey>>,
+        record: Option<Arc<FoldRecord>>,
+        constant: &[bool],
+        keys: Option<Vec<Option<FoldKey>>>,
+        wiring: &[Vec<WireSource>],
         ports: impl Fn(usize) -> Vec<(usize, PortType)>,
     ) -> Self {
-        let sites = keys
-            .into_iter()
+        let record = record.filter(|r| r.keeps());
+        let keys = keys.filter(|_| record.is_some());
+        let sites = constant
+            .iter()
             .enumerate()
-            .map(|(node, key)| {
-                key.map(|key| FoldSite {
-                    key,
+            .map(|(node, &constant)| {
+                constant.then(|| FoldSite {
+                    key: keys.as_ref().and_then(|k| k.get(node).copied().flatten()),
                     ports: ports(node),
+                    wiring: wiring.get(node).cloned().unwrap_or_default(),
+                    values: None,
                 })
             })
             .collect();
         FoldSites { record, sites }
     }
 
-    /// Seed the step made of `nodes` from the record: write every
-    /// output value of every node into `buffer` and `scratch`, where
-    /// `ref_scratch` maps the first slot of a scratch-backed
-    /// by-reference output to its arena index. Returns whether the step
-    /// was seeded; when it was not, nothing was written and the caller
-    /// runs the step.
+    /// Fold every compile-constant node of `nodes`, in graph order: take
+    /// the values the record holds for it, or evaluate it through its
+    /// `eval` and write its values to the record. A node that fails, or
+    /// answers a value its output's declared type does not carry, is
+    /// the build's [`KernelError::ConstantFold`](crate::KernelError),
+    /// reported under the node's name as `attribution` reports a step's
+    /// failure.
+    pub(crate) fn fold(
+        &mut self,
+        nodes: &[Box<dyn PolydatNode>],
+        attribution: &crate::compile::Attribution,
+    ) -> Result<(), crate::KernelError> {
+        for node in 0..self.sites.len() {
+            let Some(site) = &self.sites[node] else {
+                continue;
+            };
+            if let (Some(record), Some(key)) = (&self.record, &site.key)
+                && let Some(recorded) = record.get(key)
+                && recorded.len() == site.ports.len()
+            {
+                self.sites[node].as_mut().expect("a site").values = Some(recorded);
+                continue;
+            }
+            let inputs: Vec<Value> = site
+                .wiring
+                .iter()
+                .map(|source| match source {
+                    WireSource::NodeOutput(upstream, port) => self.sites[*upstream]
+                        .as_ref()
+                        .and_then(|s| s.values.as_ref())
+                        .map(|values| values[*port].clone())
+                        .expect("a compile-constant node reads compile-constant nodes alone"),
+                    WireSource::Input(_) => {
+                        unreachable!("a compile-constant node reads no input")
+                    }
+                })
+                .collect();
+            let values = evaluate(
+                nodes[node].as_ref(),
+                node,
+                &inputs,
+                &site.ports,
+                attribution,
+            )?;
+            if let (Some(record), Some(key)) = (&self.record, site.key) {
+                record.put(key, values.clone());
+            }
+            self.sites[node].as_mut().expect("a site").values = Some(values);
+        }
+        Ok(())
+    }
+
+    /// Seed the step made of `nodes` with their folded values: write
+    /// every output value into `buffer`, and a by-reference one into
+    /// `scratch`, where `ref_scratch` maps the first slot of a
+    /// scratch-backed by-reference output to its arena index. An output
+    /// no entry backs is given one, added to `scratch` and
+    /// `ref_scratch`. Returns the slots of the outputs whose value is
+    /// `None`, which nothing is written for.
     pub(crate) fn seed(
         &self,
         nodes: &[usize],
         buffer: &mut [u64],
-        scratch: &mut [ScratchBuf],
-        ref_scratch: &[(usize, usize)],
-    ) -> bool {
-        let mut recorded: Vec<(&FoldSite, Arc<[Value]>)> = Vec::with_capacity(nodes.len());
+        scratch: &mut Vec<ScratchBuf>,
+        ref_scratch: &mut Vec<(usize, usize)>,
+    ) -> Vec<usize> {
+        let mut none = Vec::new();
         for &node in nodes {
             let Some(Some(site)) = self.sites.get(node) else {
-                return false;
+                continue;
             };
-            let Some(values) = self.record.get(&site.key) else {
-                return false;
-            };
-            if values.len() != site.ports.len() {
-                return false;
-            }
-            recorded.push((site, values));
-        }
-        let mut places: Vec<Place<'_>> = Vec::new();
-        for (site, values) in &recorded {
+            let values = site
+                .values
+                .as_ref()
+                .expect("the build folds before it seeds");
             for (value, &(slot, ty)) in values.iter().zip(&site.ports) {
-                let Some(place) = place_of(value, slot, ty, scratch, ref_scratch) else {
-                    return false;
-                };
-                places.push(place);
+                if matches!(value, Value::None) {
+                    none.extend(slot..slot + ty.slot_width());
+                    continue;
+                }
+                place(value, slot, ty, buffer, scratch, ref_scratch);
             }
         }
-        for place in places {
-            match place {
-                Place::Bits(slot, bits) => buffer[slot] = bits,
-                Place::Limbs(slot, limbs) => {
-                    buffer[slot] = limbs[0];
-                    buffer[slot + 1] = limbs[1];
-                }
-                Place::Scratch(slot, entry, value) => {
-                    scratch[entry].set_from_value(value);
-                    (buffer[slot], buffer[slot + 1]) = scratch[entry].ptr_len();
-                }
-                Place::Interned(slot, (ptr, len)) => {
-                    buffer[slot] = ptr;
-                    buffer[slot + 1] = len;
-                }
-            }
-        }
-        true
+        none
     }
 
-    /// Record the output values of `node`, which the build ran, as
-    /// `buffer` holds them. `none` is the kernel's `None` mask where it
-    /// keeps one. A node with an output that holds `None` is not
-    /// recorded: a later build runs it, as this one did.
-    pub(crate) fn record(&self, node: usize, buffer: &[u64], none: Option<&[bool]>) {
-        let Some(Some(site)) = self.sites.get(node) else {
-            return;
-        };
-        let mut values = Vec::with_capacity(site.ports.len());
-        for &(slot, ty) in &site.ports {
-            if none.is_some_and(|mask| mask.get(slot).copied().unwrap_or(false)) {
-                return;
+    /// The constant node and output `slot` belongs to, as a refusal
+    /// names them: the node's function and its output port's name.
+    #[cfg(feature = "jit")]
+    pub(crate) fn port_of_slot(&self, nodes: &[Box<dyn PolydatNode>], slot: usize) -> String {
+        for (node, site) in self.sites.iter().enumerate() {
+            let Some(site) = site else { continue };
+            for (port, &(first, ty)) in site.ports.iter().enumerate() {
+                if (first..first + ty.slot_width()).contains(&slot) {
+                    let meta = nodes[node].meta();
+                    return format!("{} (output '{}')", meta.name, meta.outs[port].name);
+                }
             }
-            let value = crate::compile::marshal::decode_output(buffer, slot, ty);
-            if matches!(value, Value::None) {
-                return;
-            }
-            values.push(value);
         }
-        self.record.put(site.key, values.into());
+        format!("the constant at slot {slot}")
     }
 }
 
-/// Where `value` goes as the output at `slot` of a port of type `ty`,
-/// or `None` when this layout has no place for it: the value is not of
-/// the variant the port's slots decode to
-/// ([`decode_slot`](crate::compile::marshal::decode_slot)), or it is a
-/// by-reference value with no scratch entry of the kind that holds it.
-fn place_of<'a>(
-    value: &'a Value,
+/// Evaluate the compile-constant `node` (graph index `at`) through its
+/// `eval` over `inputs`, by the kernel's `None` rule: a node that does
+/// not take a `None` answers `None` on every output for one without
+/// running (none_semantics.md Rule 1). Each answer must be of its
+/// output's declared type (`ports`), as a compiled step writes it.
+fn evaluate(
+    node: &dyn PolydatNode,
+    at: usize,
+    inputs: &[Value],
+    ports: &[(usize, PortType)],
+    attribution: &crate::compile::Attribution,
+) -> Result<Arc<[Value]>, crate::KernelError> {
+    let mut outputs = vec![Value::None; ports.len()];
+    if !node.accepts_none_inputs() && inputs.iter().any(|v| matches!(v, Value::None)) {
+        return Ok(outputs.into());
+    }
+    let mut scratch: Vec<ScratchBuf> = node
+        .scratch_layout()
+        .into_iter()
+        .map(ScratchBuf::new)
+        .collect();
+    let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        node.eval_in(&mut scratch, inputs, &mut outputs);
+        for (port, (value, &(_, ty))) in outputs.iter().zip(ports).enumerate() {
+            if !fits(ty, value) {
+                let meta = node.meta();
+                panic!(
+                    "node '{}' answered a {} on its output '{}', which declares {}",
+                    meta.name,
+                    value.type_name(),
+                    meta.outs[port].name,
+                    ty
+                );
+            }
+        }
+    }));
+    drop(capture);
+    match outcome {
+        Ok(()) => Ok(outputs.into()),
+        // At build this is a diagnosis of the program, so it carries no
+        // panic location, as the interpreter's fold reports it.
+        Err(payload) => Err(crate::KernelError::ConstantFold {
+            reason: crate::kernel::engines::without_panic_location(
+                attribution.describe_values(payload, at, inputs),
+            ),
+        }),
+    }
+}
+
+/// Write the present `value` as the output at `slot` of a port of type
+/// `ty`, which [`fits`] it.
+fn place(
+    value: &Value,
     slot: usize,
     ty: PortType,
-    scratch: &[ScratchBuf],
-    ref_scratch: &[(usize, usize)],
-) -> Option<Place<'a>> {
+    buffer: &mut [u64],
+    scratch: &mut Vec<ScratchBuf>,
+    ref_scratch: &mut Vec<(usize, usize)>,
+) {
     match ty.slot_color() {
-        SlotColor::Imm1 => carrier_bits(ty, value).map(|bits| Place::Bits(slot, bits)),
-        SlotColor::Imm2 => limbs_of(ty, value).map(|limbs| Place::Limbs(slot, limbs)),
+        SlotColor::Imm1 => {
+            buffer[slot] = carrier_bits(ty, value).expect("the fold checked the value's type");
+        }
+        SlotColor::Imm2 => {
+            let limbs = limbs_of(ty, value).expect("the fold checked the value's type");
+            buffer[slot] = limbs[0];
+            buffer[slot + 1] = limbs[1];
+        }
         SlotColor::Ref2 => {
-            let entry = ref_scratch
+            let mapped = ref_scratch.iter().position(|(first, _)| *first == slot);
+            let entry = match mapped.map(|at| ref_scratch[at].1) {
+                Some(entry) if scratch_holds(&scratch[entry], ty, value) => entry,
+                // No entry of the step's own holds the value: one is
+                // added for it, which this state owns as it owns every
+                // other, so a clone of the state publishes it again.
+                _ => {
+                    scratch.push(entry_for(value));
+                    let entry = scratch.len() - 1;
+                    match mapped {
+                        Some(at) => ref_scratch[at].1 = entry,
+                        None => ref_scratch.push((slot, entry)),
+                    }
+                    entry
+                }
+            };
+            scratch[entry].set_from_value(value);
+            (buffer[slot], buffer[slot + 1]) = scratch[entry].ptr_len();
+        }
+    }
+}
+
+/// An empty scratch entry of the kind that holds `value`: typed storage
+/// for a string, a byte string or a vector, and a `Value` entry for
+/// every other by-reference value.
+fn entry_for(value: &Value) -> ScratchBuf {
+    match value {
+        Value::Str(_) => ScratchBuf::Str(Vec::new()),
+        Value::Bytes(_) => ScratchBuf::Bytes(Vec::new()),
+        Value::VecF32(_) => ScratchBuf::F32(Vec::new()),
+        Value::VecF64(_) => ScratchBuf::F64(Vec::new()),
+        Value::VecF16(_) => ScratchBuf::F16(Vec::new()),
+        Value::VecI8(_) => ScratchBuf::I8(Vec::new()),
+        Value::VecI16(_) => ScratchBuf::I16(Vec::new()),
+        Value::VecI32(_) => ScratchBuf::I32(Vec::new()),
+        Value::VecI64(_) => ScratchBuf::I64(Vec::new()),
+        _ => ScratchBuf::Value(Vec::new()),
+    }
+}
+
+/// Whether `value` is a value an output of type `ty` carries: `None`,
+/// or a value of the variant the port's slots decode to
+/// ([`decode_slot`](crate::compile::marshal::decode_slot)), so no value
+/// of one type is ever written as the slots of another.
+pub(crate) fn fits(ty: PortType, value: &Value) -> bool {
+    if matches!(value, Value::None) {
+        return true;
+    }
+    match ty.slot_color() {
+        SlotColor::Imm1 => carrier_bits(ty, value).is_some(),
+        SlotColor::Imm2 => limbs_of(ty, value).is_some(),
+        SlotColor::Ref2 => match (ty, value) {
+            (PortType::Str, Value::Str(_))
+            | (PortType::Bytes, Value::Bytes(_))
+            | (PortType::VecF32, Value::VecF32(_))
+            | (PortType::VecF64, Value::VecF64(_))
+            | (PortType::VecF16, Value::VecF16(_))
+            | (PortType::VecI8, Value::VecI8(_))
+            | (PortType::VecI16, Value::VecI16(_))
+            | (PortType::VecI32, Value::VecI32(_))
+            | (PortType::VecI64, Value::VecI64(_))
+            | (PortType::Json, Value::Json(_))
+            | (PortType::Ext, Value::Ext(_))
+            | (PortType::Handle, Value::Handle(_))
+            | (PortType::Dyn, _) => true,
+            (PortType::Forms | PortType::Fragment | PortType::AdmittedRows, Value::Dataset(d)) => {
+                d.port_type() == ty
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Per slot, whether a `None` that the steps `sources` hold reaches it:
+/// the output slots of those steps and of every step downstream of one.
+/// `inputs` and `outputs` are each step's slots, in run order, which is
+/// topological. What a kernel keeps in its `None` mask for a `None` the
+/// fold seeded, which no step writes again.
+pub(crate) fn downstream_slots(
+    inputs: &[&[usize]],
+    outputs: &[&[usize]],
+    sources: &[bool],
+    total_slots: usize,
+) -> Vec<bool> {
+    let mut reached = vec![false; total_slots];
+    for (i, (ins, outs)) in inputs.iter().zip(outputs).enumerate() {
+        if sources.get(i).copied().unwrap_or(false)
+            || ins
                 .iter()
-                .find(|(first, _)| *first == slot)
-                .map(|&(_, entry)| entry);
-            match (entry, value) {
-                (_, Value::None) => None,
-                (Some(entry), value) => scratch_holds(&scratch[entry], ty, value)
-                    .then_some(Place::Scratch(slot, entry, value)),
-                (None, Value::Str(text)) if ty == PortType::Str => Some(Place::Interned(
-                    slot,
-                    crate::kernel::static_pair(crate::kernel::StaticInterner::intern(text)),
-                )),
-                (None, _) => None,
+                .any(|&s| reached.get(s).copied().unwrap_or(false))
+        {
+            for &s in outs.iter() {
+                reached[s] = true;
             }
         }
     }
+    reached
 }
 
 /// The slot bits of `value` as the value of a one-slot port of type

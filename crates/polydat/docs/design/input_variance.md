@@ -187,7 +187,7 @@ engines:
 | Starts as | `0` | the zero word |
 | `input_value_at`, `input_value` | `Value::U64` | `Value::Reg128(limbs, lanes)`, the lanes of the declared type |
 | Reference, resolved by name | `CoordinateRef`, from `coordinate` | `RegisterCoordinateRef`, from `register_coordinate` |
-| Put alone | `put(reference, u64)` | `put_register(reference, Bits128)` |
+| Put alone, through an `Assigner` bound to it | `put_at(position, u64)` | `put_register_at(position, Bits128)` |
 
 `set_inputs(&[u64])` is the flat form: the coordinates in declaration
 order, each `u64` coordinate as one value and each register coordinate

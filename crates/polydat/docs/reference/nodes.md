@@ -62,15 +62,15 @@ it rarely needs to, and
 | `at` | `at(p, i)` — bounds-checked `p.start_ord + i`. Use when iteration is meant to consume each ordinal exactly once. Panics at eval time if `i >= cardinality(p)`. Prefer `mod_in` for the wrapping case. |
 | `cardinality` | Number of ordinals in the partition. |
 | `ceil_to_multiple` | Smallest multiple of `multiple` that is ≥ `value`. |
-| `checked_add` |  |
-| `checked_mul` |  |
-| `checked_sub` |  |
+| `checked_add` | `a + b` exactly; `None` when the sum is past `u64::MAX`. Use `u64_add` for the wrapping sum. |
+| `checked_mul` | `a * b` exactly; `None` when the product is past `u64::MAX`. Use `u64_mul` for the wrapping product. |
+| `checked_sub` | `a - b` exactly; `None` when `b` is greater than `a`, since the difference is below zero. Use `u64_sub` for the wrapping difference. |
 | `clamp` | Clamp an unsigned integer to [min, max]. |
 | `clamp_in` | `clamp_in(n, p)` — saturating projection into the partition. `max(p.start_ord, min(n, p.end_ord - 1))`. Unlike `mod_in`, values outside the partition saturate at the boundary rather than wrapping. Degenerate cardinality=0 returns the start. |
 | `count_of` | Total number of partitions in the list this partition was resolved as part of. `1` for a single-partition spec. The function spelling of the `partition_count` projection — pairs with `idx_of` for "i of n" labelling. |
 | `cursor_partitions` | The partition list of a cursor declared `over` a value: a spec string resolved against the cursor's extent, or a `Partition`, a `PartitionSpec` or a `PartitionList` resolved or re-projected onto it. |
 | `cursor_whole_partitions` | The partition list of a cursor with no `over` clause: one partition, the whole of the cursor's extent. |
-| `div` |  |
+| `div` | `input / divisor` by a constant divisor. A zero divisor has no quotient for any input, so the program is refused when it is built (`divisor must be non-zero`). |
 | `div_wire` | Division of a u64 by a wire-fed divisor, with the same NonZeroU64 contract as mod_wire. |
 | `end_of` | Partition's end ordinal (exclusive). |
 | `idx_of` | 0-based position in the partition list. |
@@ -81,7 +81,7 @@ it rarely needs to, and
 | `lid_mle` | `lid_mle(distances, k)` — Levina–Bickel maximum-likelihood estimate of the **local intrinsic dimensionality** at one query point, from its sorted ground-truth nearest-neighbor distances. |
 | `matches` | Assert that a string value matches a regex pattern. |
 | `mixed_radix` | Decompose `value` into mixed-radix digits using the given `radixes`. The output is a vector of N digits where N = `radixes.len()`. A radix of 0 in the trailing position captures the remainder verbatim. |
-| `mod` |  |
+| `mod` | `input % modulus` by a constant modulus. A zero modulus has no remainder for any input, so the program is refused when it is built (`modulus must be non-zero`). |
 | `mod_in` | `mod_in(n, p) = p.start_ord + (n mod cardinality(p))`. Maps an arbitrary integer (typically a per-cycle ordinal) into the partition's range, wrapping. Degenerate cardinality=0 returns the partition's start ordinal. |
 | `mod_wire` | Modulo of a u64 value by a *wire-fed* divisor. |
 | `mul` |  |
@@ -125,26 +125,26 @@ it rarely needs to, and
 | `start_of` | Partition's start ordinal (inclusive). |
 | `subdivide` | `subdivide(p, n)` — split a partition into `n` contiguous sub-partitions whose sizes differ by at most one ordinal. Indices restart at 0; `base_extent` propagates from the parent; the percentage fields interpolate the parent's span. Boundaries match the `*/N` spec tail token exactly (both route through the same splitter). Panics at eval time when `n` is 0 or exceeds the partition's cardinality — every sub-partition must be non-empty. |
 | `this_or` | Return `primary` if it is defined, otherwise `default`. |
-| `u64_add` |  |
+| `u64_add` | `a + b`, wrapping past `u64::MAX`. |
 | `u64_and` |  |
-| `u64_div` |  |
-| `u64_mod` |  |
-| `u64_mul` |  |
+| `u64_div` | `a / b`, rounded toward zero; `None` when `b` is zero, since a quotient by zero does not exist. The `/` operator over two `u64`s. |
+| `u64_mod` | `a % b`; `None` when `b` is zero, since a remainder by zero does not exist. The `%` operator over two `u64`s. |
+| `u64_mul` | `a * b`, wrapping past `u64::MAX`. |
 | `u64_not` |  |
 | `u64_or` |  |
 | `u64_shl` |  |
 | `u64_shr` |  |
-| `u64_sub` |  |
+| `u64_sub` | `a - b`, wrapping below zero. |
 | `u64_xor` |  |
 | `vec_add_f32` | `vec_add_f32(a, b)` — element-wise sum of two f32 vectors. Panics when the lengths differ. |
 | `vec_add_f64` | `vec_add_f64(a, b)` — element-wise sum of two f64 vectors. Panics when the lengths differ. |
-| `vec_at_f16` | `vec_at_f16(v, i)` — the element at `i`, widened to f64, or `0.0` past the end. Widening f16 to f64 is exact, as it is from f32. |
-| `vec_at_f32` | `vec_at_f32(v, i)` — the element at `i`, widened to f64, or `0.0` past the end. |
-| `vec_at_f64` | `vec_at_f64(v, i)` — the element at `i`, or `0.0` past the end. |
-| `vec_at_i16` | `vec_at_i16(v, i)` — the element at `i`, or `0` past the end. |
-| `vec_at_i32` | `vec_at_i32(v, i)` — the element at `i`, or `0` past the end. |
-| `vec_at_i64` | `vec_at_i64(v, i)` — the element at `i`, or `0` past the end. |
-| `vec_at_i8` | `vec_at_i8(v, i)` — the element at `i`, or `0` past the end. |
+| `vec_at_f16` | `vec_at_f16(v, i)` — the element at `i`, widened to f64, or `None` past the end. Widening f16 to f64 is exact, as it is from f32. |
+| `vec_at_f32` | `vec_at_f32(v, i)` — the element at `i`, widened to f64, or `None` past the end. |
+| `vec_at_f64` | `vec_at_f64(v, i)` — the element at `i`, or `None` past the end. |
+| `vec_at_i16` | `vec_at_i16(v, i)` — the element at `i`, or `None` past the end. |
+| `vec_at_i32` | `vec_at_i32(v, i)` — the element at `i`, or `None` past the end. |
+| `vec_at_i64` | `vec_at_i64(v, i)` — the element at `i`, or `None` past the end. |
+| `vec_at_i8` | `vec_at_i8(v, i)` — the element at `i`, or `None` past the end. |
 | `vec_cosine_f32` | `vec_cosine_f32(a, b)` — cosine similarity of two f32 vectors: `dot(a,b) / (\|a\| * \|b\|)`. Returns 0.0 when either vector has zero magnitude (the conventional degenerate-case value: no direction, no similarity). Panics when the lengths differ. |
 | `vec_cosine_f64` | `vec_cosine_f64(a, b)` — cosine similarity of two f64 vectors: `dot(a,b) / (\|a\| * \|b\|)`, and 0.0 when either vector has zero magnitude, as `vec_cosine_f32` answers. Panics when the lengths differ. |
 | `vec_distance_f32` | `vec_distance_f32(metric, a, b)` — the distance between two f32 vectors as a dataset's ground truth records it, accumulated in f64. Smaller is closer under every metric: |
@@ -160,10 +160,10 @@ it rarely needs to, and
 | `vec_len_i32` | `vec_len_i32(v)` — how many elements the list holds. |
 | `vec_len_i64` | `vec_len_i64(v)` — how many elements the list holds. |
 | `vec_len_i8` | `vec_len_i8(v)` — how many elements the list holds. |
-| `vec_max_i32` | `vec_max_i32(v)` — the largest element, or `0` for an empty list. |
-| `vec_max_i64` | `vec_max_i64(v)` — the largest element, or `0` for an empty list. |
-| `vec_min_i32` | `vec_min_i32(v)` — the smallest element, or `0` for an empty list. |
-| `vec_min_i64` | `vec_min_i64(v)` — the smallest element, or `0` for an empty list. |
+| `vec_max_i32` | `vec_max_i32(v)` — the largest element, or `None` for an empty list, which has no largest element. |
+| `vec_max_i64` | `vec_max_i64(v)` — the largest element, or `None` for an empty list. |
+| `vec_min_i32` | `vec_min_i32(v)` — the smallest element, or `None` for an empty list, which has no smallest element. |
+| `vec_min_i64` | `vec_min_i64(v)` — the smallest element, or `None` for an empty list. |
 | `vec_norm_f32` | `vec_norm_f32(a)` — scale an f32 vector to unit L2 magnitude. A zero vector passes through unchanged (there is no direction to normalize onto, and emitting NaNs would poison downstream distance math silently). |
 | `vec_norm_f64` | `vec_norm_f64(a)` — scale an f64 vector to unit L2 magnitude, a zero vector passing through unchanged as `vec_norm_f32` passes it. |
 | `vec_scale_f32` | `vec_scale_f32(a, k)` — multiply every element of an f32 vector by scalar `k` (applied at f32 precision). |
@@ -241,22 +241,22 @@ it rarely needs to, and
 | `clamp_f64` | Clamp an f64 value to [min, max]. |
 | `discretize` | Discretize: bin a continuous f64 into N equal-width buckets. |
 | `f64_to_u64` | Truncate f64 to u64 (floor toward zero). Lossy -- requires explicit use. |
-| `floor_to_u64` |  |
+| `floor_to_u64` | Floor f64 to u64, saturating at `0` and `u64::MAX`; NaN has no integer and is `None`. |
 | `format_f64` | Format an f64 with controlled decimal precision. |
 | `format_u64` | Format a u64 as a string with a specific radix (2, 8, 10, 16). |
 | `json_to_str` | A JSON value as text: a JSON string is its own text, and any other value (an object, an array, a number, a boolean, `null`) is its compact serialization. |
 | `reg_to_vec_f32` | `reg_to_vec_f32(r)` — the inverse projection. |
-| `round_to_u64` |  |
-| `round_u64` | Round an `f64` half-away-from-zero into a `u64` (saturating; NaN → 0). Rounding twin of `trunc_u64`. |
-| `str_digit_suffix` | `str_digit_suffix(s)` — the run of digits ending the string, as a number, or `0` when it does not end in one. |
-| `str_to_u64` | `str_to_u64(s)` — the unsigned integer a string names, or `0` when it names none. |
+| `round_to_u64` | Round f64 half away from zero to u64, saturating at `0` and `u64::MAX`; NaN has no integer and is `None`. |
+| `round_u64` | Round an `f64` half-away-from-zero into a `u64` (saturating; NaN → `None`). Rounding twin of `trunc_u64`. |
+| `str_digit_suffix` | `str_digit_suffix(s)` — the run of digits ending the string, as a number, or `None` when it does not end in one. |
+| `str_to_u64` | `str_to_u64(s)` — the unsigned integer a string names, or `None` when it names none. |
 | `str_to_vec_f32` | `str_to_vec_f32(s)` — a JSON array of numbers as a `vec_f32` wire, the carrier of embeddings and of stored neighbor distances. Each element is the f32 nearest the f64 its text parses as. Fails by name on anything that is not a JSON array of numbers, and on a number too large for an f32, rather than storing an infinity. |
 | `str_to_vec_f64` | `str_to_vec_f64(s)` — a JSON array of numbers as a `vec_f64` wire, such as a window of samples for `is_stable`. Fails by name on anything that is not a JSON array of numbers. |
 | `str_to_vec_i32` | `str_to_vec_i32(s)` — a JSON array of integers as a `vec_i32` wire. |
 | `str_to_vec_i64` | `str_to_vec_i64(s)` — a JSON array of integers as a `vec_i64` wire. |
 | `to_f64` | Convert u64 integer value to f64. |
 | `to_i64` | `to_i64(n)` — the signed reading of a `u64`. |
-| `trunc_u64` | Truncate an `f64` toward zero into a `u64` (saturating; NaN → 0). The explicit escape hatch for writing an f64 expression (e.g. `floor_decade(...)`) into a u64-typed cell or port. |
+| `trunc_u64` | Truncate an `f64` toward zero into a `u64` (saturating; NaN → `None`). The explicit escape hatch for writing an f64 expression (e.g. `floor_decade(...)`) into a u64-typed cell or port. |
 | `unit_interval` | Normalize a u64 to a uniform f64 in [0.0, 1.0). |
 | `vec_to_reg_f32` | `vec_to_reg_f32(v)` — a length-4 `vec_f32` IS a `reg_f32x4`; panics on any other length. |
 | `zero_pad_u64` | Zero-pad a u64 to a fixed width string. |
@@ -287,7 +287,7 @@ it rarely needs to, and
 |---|---|
 | `const_str` |  |
 | `debug_repr` | Emit the Rust Debug representation of the input value. |
-| `emit_row` | Append one formatted row to the calling thread's buffer and return the number of values emitted. `format` is `map`, `csv`, `jsonl`, or `text`; `names` is the comma-separated list of wire names in the same order as the variadic values. |
+| `emit_row` | Append one formatted row to the calling thread's buffer and return the number of values emitted. `format` is `map`, `csv`, `jsonl` (or `json`), or `text`, and any other is refused when the program is built rather than read as `map`; `names` is the comma-separated list of wire names in the same order as the variadic values. |
 | `exactly_one_value` | Assert that the input value is a unary structure and return its single cell as a String. See module docs. |
 | `fft_analyze` | Collect values over N cycles and write DFT analysis to a JSONL file. |
 | `identity` | Passthrough: output equals input. Polymorphic via PolyWire: the runtime port type is resolved by the assembler from the upstream wire's type and passed to `Identity::new(input_type)`. |
@@ -302,8 +302,8 @@ it rarely needs to, and
 
 | Node | What it does |
 |---|---|
-| `from_base32` |  |
-| `from_base64` |  |
+| `from_base32` | The bytes a base32 text encodes, or `None` for text that is not base32, as `from_base64` answers. |
+| `from_base64` | The bytes a standard base64 text encodes, or `None` for text that is not base64 (none_semantics.md, "Nodes that answer None"): it encodes no bytes, which is not the empty byte string the empty text encodes. |
 | `md5` |  |
 | `sha256` |  |
 | `to_base32` |  |
@@ -380,7 +380,7 @@ it rarely needs to, and
 | `json_with` | Build a single-pair partial JSON object: `{ key: value }`. |
 | `normalize_vector` | L2-normalize a bracket-encoded float vector string `[1.0,2.0,3.0]`. |
 | `random_vector` | Generate a deterministic f64 vector as a bracket-encoded JSON array string. |
-| `str_to_json` | Parse a JSON string into a JSON value. |
+| `str_to_json` | Parse a JSON string into a JSON value, or `None` for text that is not JSON: it denotes no value, and JSON's `null` is a value a document can hold (none_semantics.md, "Nodes that answer None"). |
 | `to_json` | Wrap a single value as a JSON value. |
 
 ### Math (39)
@@ -392,31 +392,31 @@ it rarely needs to, and
 | `asin` |  |
 | `atan` |  |
 | `atan2` | Two-argument arc tangent: atan2(y, x). |
-| `ceiling_base10` | Smallest power of ten `>= x`: `10^ceil(log10(x))`. `x <= 0` → `0.0`. |
-| `ceiling_binomial` | Smallest power of two `>= x`: `2^ceil(log2(x))`. `x <= 0` → `0.0`. |
-| `ceiling_decade` | Round `x` up to a multiple of its base-ten magnitude: `ceil(x/base)*base`. `x <= 0` → `0.0`. |
-| `ceiling_fibonacci` | Smallest Fibonacci number `>= x`. `x <= 0` → `0.0`. |
-| `closest_base10` | Power of ten nearest to `x` by absolute distance (ties → floor). `x <= 0` → `0.0`. |
-| `closest_binomial` | Power of two nearest to `x` by absolute distance (ties → floor). `x <= 0` → `0.0`. |
-| `closest_decade` | Round `x` to the nearest multiple of its base-ten magnitude: `round(x/base)*base`. `x <= 0` → `0.0`. |
-| `closest_fibonacci` | Fibonacci number nearest to `x` by absolute distance (ties → floor). `x <= 0` → `0.0`. |
+| `ceiling_base10` | Smallest power of ten `>= x`: `10^ceil(log10(x))`. `None` for `x <= 0`, NaN or an infinity. |
+| `ceiling_binomial` | Smallest power of two `>= x`: `2^ceil(log2(x))`. `None` for `x <= 0`, NaN or an infinity. |
+| `ceiling_decade` | Round `x` up to a multiple of its base-ten magnitude: `ceil(x/base)*base`. `None` for `x <= 0`, NaN or an infinity. |
+| `ceiling_fibonacci` | Smallest Fibonacci number `>= x`. `None` for `x <= 0`, NaN or an infinity. |
+| `closest_base10` | Power of ten nearest to `x` by absolute distance (ties → floor). `None` for `x <= 0`, NaN or an infinity. |
+| `closest_binomial` | Power of two nearest to `x` by absolute distance (ties → floor). `None` for `x <= 0`, NaN or an infinity. |
+| `closest_decade` | Round `x` to the nearest multiple of its base-ten magnitude: `round(x/base)*base`. `None` for `x <= 0`, NaN or an infinity. |
+| `closest_fibonacci` | Fibonacci number nearest to `x` by absolute distance (ties → floor); `1.0` for `x` in `(0, 1)`, the only candidate. `None` for `x <= 0`, NaN or an infinity. |
 | `const_bool` | Emit a fixed bool value. |
 | `const_f64` | Emit a fixed f64 value. |
 | `const_u64` | Emit a fixed u64 value (no inputs). |
 | `cos` |  |
 | `exp` |  |
 | `f64_add` |  |
-| `f64_div` |  |
-| `f64_mod` |  |
+| `f64_div` | `a / b`; `None` when `b` is zero, since a quotient by zero does not exist. The `/` operator over an `f64`. |
+| `f64_mod` | `a % b`, the truncated remainder with the sign of `a`; `None` when `b` is zero, since a remainder by zero does not exist. The `%` operator over an `f64`. |
 | `f64_mul` |  |
 | `f64_sub` |  |
 | `fixed_values_f64` | Select from a fixed list of f64 values by index. |
 | `fixed_values_str` | Select from a fixed list of strings by index. |
 | `fixed_values_u64` | Select from a fixed list of u64 values by index. The input is taken modulo the list length. |
-| `floor_base10` | Largest power of ten `<= x`: `10^floor(log10(x))`. `x <= 0` → `0.0`. |
-| `floor_binomial` | Largest power of two `<= x`: `2^floor(log2(x))`. `x <= 0` → `0.0`. |
-| `floor_decade` | Round `x` down to a multiple of its base-ten magnitude: `floor(x/base)*base`. `x <= 0` → `0.0`. |
-| `floor_fibonacci` | Largest Fibonacci number `<= x`. `x < 1` (incl. `x <= 0`) → `0.0`. |
+| `floor_base10` | Largest power of ten `<= x`: `10^floor(log10(x))`. `None` for `x <= 0`, NaN or an infinity. |
+| `floor_binomial` | Largest power of two `<= x`: `2^floor(log2(x))`. `None` for `x <= 0`, NaN or an infinity. |
+| `floor_decade` | Round `x` down to a multiple of its base-ten magnitude: `floor(x/base)*base`. `None` for `x <= 0`, NaN or an infinity. |
+| `floor_fibonacci` | Largest Fibonacci number `<= x`. `None` for `x < 1`, below the least member, for NaN and for an infinity. |
 | `is_stable` | The settled level and the steady-state signal of a window of samples. |
 | `ln` |  |
 | `pow` | Power: base^exponent. |
@@ -479,8 +479,8 @@ it rarely needs to, and
 | `admitted_rows_len` | How many base positions the admitted rows `rows`, from `admitted_rows_at`, hold. |
 | `country_codes` | `country_codes(input) -> String` — country code (uniform selection over the full ISO list). |
 | `country_names` | `country_names(input) -> String` — country name (uniform selection over the full ISO list). |
-| `dataset_distance_function` | Return the dataset's distance function (e.g., "COSINE", "EUCLIDEAN"). Operates on the dataset group; takes a group or prebuffered handle. |
-| `dataset_facets` | Report which facets are available for the default profile of a dataset group as a comma-separated list. Expects a group or prebuffered handle. |
+| `dataset_distance_function` | Return the dataset's distance function (e.g., "COSINE", "EUCLIDEAN"). Operates on the dataset group; takes a group or prebuffered handle. `None` for a dataset that declares no `distance_function` attribute, or one that is not text: the function is not known, and no name stands in for it. |
+| `dataset_facets` | Report which facets are available for the default profile of a dataset group as a comma-separated list. Expects a group or prebuffered handle. `None` for a group with no profile, which has no default profile to list. |
 | `dataset_group_open` | `dataset_group_open(source: str) -> Handle` |
 | `dataset_open` | `dataset_open(source: str, facet: str) -> Handle` |
 | `dataset_prebuffer` | Eagerly download all facets for a dataset profile into the local cache, returning a dataset handle that every facet accessor and every group accessor takes as its first argument. After this returns, every subsequent facet read served by [`vectordata::TestDataView`] hits the merkle- verified mmap fast path with no further network traffic. |
@@ -492,33 +492,33 @@ it rarely needs to, and
 | `first_names` | `first_names(input) -> String` — Census female first name, weighted by frequency. |
 | `first_names_male` | `first_names_male(input) -> String` — Census male first name, weighted by frequency. Companion to `first_names` (female). |
 | `full_names` | `full_names(input) -> String` — combined first + last name. |
-| `matching_profile_name_at` | Name of the `index`-th profile **matching `pattern`**, in canonical (base-count-ascending) order. Pairs with `profile_partitions`'s masked-position `idx_of` so a sweep can prebuffer the active tier's own ground-truth facets (`dataset_prebuffer(str_concat("ds:", name))`). `pattern` follows the literal / glob / regex promotion; the index wraps modulo the number of matching profiles; empty string if none match. |
+| `matching_profile_name_at` | Name of the `index`-th profile **matching `pattern`**, in canonical (base-count-ascending) order. Pairs with `profile_partitions`'s masked-position `idx_of` so a sweep can prebuffer the active tier's own ground-truth facets (`dataset_prebuffer(str_concat("ds:", name))`). `pattern` follows the literal / glob / regex promotion; the index wraps modulo the number of matching profiles; `None` if none match, since no profile has a name at any index then. |
 | `matching_profiles` | Return profile names matching a prefix, comma-separated. |
-| `metadata_content_count` | Count of metadata content records. Expects a Generic handle. |
+| `metadata_content_count` | Count of metadata content records. Expects a Generic or a records handle; a handle of another kind fails by name. |
 | `metadata_count_of` | How many records carry the metadata value `value`. |
 | `metadata_ordinals_of` | The base ordinals whose metadata value is `value`, ascending. |
 | `metadata_results_at` | Access metadata indices (variable-length matching base ordinals per query) at an index. Expects an Ivvec32 handle. |
-| `metadata_results_count` | Return the metadata indices count (number of predicate result sets). Expects an Ivvec32 handle. |
-| `metadata_results_len_at` | Return the length of one metadata_results record without loading the data (reads only the 4-byte header). Expects an Ivvec32 handle. |
-| `metadata_value_at` | Access a metadata value per base ordinal. Expects a Generic handle opened against the `metadata_content` facet. |
+| `metadata_results_count` | Return the metadata indices count (number of predicate result sets). Expects an Ivvec32 handle; a handle of another kind fails by name. |
+| `metadata_results_len_at` | Return the length of one metadata_results record without loading the data (reads only the 4-byte header). Expects an Ivvec32 handle, and a handle of another kind fails by name. `None` for a facet with no records; a record the reader cannot read fails by name. |
+| `metadata_value_at` | Access a metadata value per base ordinal. Expects a Generic handle opened against the `metadata_content` facet. `None` for a facet with no records, and for an empty record. |
 | `nationalities` | `nationalities(input) -> String` — nationality name (uniform selection). |
-| `neighbor_count` | Return the per-record neighbor count (k) for an I32 neighbor-indices handle. |
+| `neighbor_count` | Return the per-record neighbor count (k) for an I32 neighbor-indices handle. A handle of another kind fails by name. |
 | `neighbor_distances_at` | Access ground-truth neighbor distances for a query. Expects an F32 handle. |
 | `neighbor_empty_rows` | How many queries have no live neighbor in the unfiltered (`neighbor_indices`) ground truth, as vectordata counts its coverage. A depth of zero, or deeper than the facet, is refused. |
 | `neighbor_full_rows` | How many queries have at least `k` live neighbors in the unfiltered (`neighbor_indices`) ground truth, as vectordata counts its coverage. A depth of zero, or deeper than the facet, is refused. |
 | `neighbor_indices_at` | Access ground-truth neighbor indices for a query. Expects an I32 handle. |
-| `neighbor_live_depth_at` | How many live neighbors a query has in the unfiltered (`neighbor_indices`) ground truth: the length of its row before the padding. |
-| `neighbor_live_indices_at` | The live neighbors of a query in the unfiltered (`neighbor_indices`) ground truth: the base positions its row names, nearest first, without the padding a row carries when it has fewer neighbors than the facet is deep. As long as the row's live depth, so shorter than the facet's width for a padded row and empty for a query with no neighbor. |
+| `neighbor_live_depth_at` | How many live neighbors a query has in the unfiltered (`neighbor_indices`) ground truth: the length of its row before the padding. `None` for a facet with no rows. |
+| `neighbor_live_indices_at` | The live neighbors of a query in the unfiltered (`neighbor_indices`) ground truth: the base positions its row names, nearest first, without the padding a row carries when it has fewer neighbors than the facet is deep. As long as the row's live depth, so shorter than the facet's width for a padded row and empty for a query with no neighbor. `None` for a facet with no rows. |
 | `neighbor_recall_ceiling` | The recall at `k` a perfect search would score against the unfiltered (`neighbor_indices`) ground truth when every query is scored out of `k`: vectordata's coverage ceiling. 1.0 when every query has `k` neighbors, and less by the share of slots no neighbor exists for. A depth of zero, or deeper than the facet, is refused. |
 | `postfiltered_neighbor_distances_at` | Access the distances of a query's postfiltered ground-truth neighbors, in the order of `postfiltered_neighbor_indices_at`. Expects an F32 handle. |
 | `postfiltered_neighbor_empty_rows` | How many queries have no live neighbor in the postfiltered (`postfiltered_neighbor_indices`) ground truth, as vectordata counts its coverage. A depth of zero, or deeper than the facet, is refused. |
 | `postfiltered_neighbor_full_rows` | How many queries have at least `k` live neighbors in the postfiltered (`postfiltered_neighbor_indices`) ground truth, as vectordata counts its coverage. A depth of zero, or deeper than the facet, is refused. |
 | `postfiltered_neighbor_indices_at` | Access the postfiltered ground-truth neighbor indices of a query: its unfiltered nearest neighbors with those its predicate does not admit removed, in rank order. A row with fewer survivors than the facet's depth is padded with `-1`. Expects an I32 handle. |
-| `postfiltered_neighbor_live_depth_at` | How many live neighbors a query has in the postfiltered (`postfiltered_neighbor_indices`) ground truth: the length of its row before the padding. |
-| `postfiltered_neighbor_live_indices_at` | The live neighbors of a query in the postfiltered (`postfiltered_neighbor_indices`) ground truth: the base positions its row names, nearest first, without the padding a row carries when it has fewer neighbors than the facet is deep. As long as the row's live depth, so shorter than the facet's width for a padded row and empty for a query with no neighbor. |
+| `postfiltered_neighbor_live_depth_at` | How many live neighbors a query has in the postfiltered (`postfiltered_neighbor_indices`) ground truth: the length of its row before the padding. `None` for a facet with no rows. |
+| `postfiltered_neighbor_live_indices_at` | The live neighbors of a query in the postfiltered (`postfiltered_neighbor_indices`) ground truth: the base positions its row names, nearest first, without the padding a row carries when it has fewer neighbors than the facet is deep. As long as the row's live depth, so shorter than the facet's width for a padded row and empty for a query with no neighbor. `None` for a facet with no rows. |
 | `postfiltered_neighbor_recall_ceiling` | The recall at `k` a perfect search would score against the postfiltered (`postfiltered_neighbor_indices`) ground truth when every query is scored out of `k`: vectordata's coverage ceiling. 1.0 when every query has `k` neighbors, and less by the share of slots no neighbor exists for. A depth of zero, or deeper than the facet, is refused. |
 | `predicate_at` | The predicate of query `index`, as structure: which of `forms` it takes, and its ordinal. A host selects the statement it prepared for that form and binds the predicate's record through the form's binder. Nothing is read and nothing is allocated here. The query index wraps modulo the facet's predicates. |
-| `predicate_band_at` | The selectivity band of the predicate of query `index`, one of `predicate_bands`, or empty for a predicate whose recorded selectivity no band is read from. Refused when the facet publishes no strata. The query index wraps modulo the facet's predicates. |
+| `predicate_band_at` | The selectivity band of the predicate of query `index`, one of `predicate_bands`, or `None` for a predicate whose recorded selectivity no band is read from: it has no band. Refused when the facet publishes no strata. The query index wraps modulo the facet's predicates. |
 | `predicate_bands` | The distinct selectivity bands of a dataset's predicates, widest first and comma-joined, or empty when the facet publishes none. A constant. |
 | `predicate_count_of` | How many queries carry the predicate value `value`. |
 | `predicate_families` | The distinct families of a dataset's predicates, sorted and comma-joined, or empty when the facet publishes none. A constant. |
@@ -529,16 +529,16 @@ it rarely needs to, and
 | `predicate_forms` | The forms of a dataset's predicates: every distinct form its `metadata_predicates` records take, with the form's template and count, the form of the predicate at each ordinal, the strata the facet publishes, and the layout of the metadata records the conditions bind against. A constant: the facet is read once, when the program is built. |
 | `predicate_ordinals_of` | The query ordinals whose predicate value is `value`, ascending. |
 | `predicate_text_at` | The predicate of query `index`, rendered as text by the packaged vernacular `vernacular`, comparands inline. An unknown vernacular is refused with the names that exist. The query index wraps modulo the facet's predicates. |
-| `predicate_value_at` | Access a predicate value per query ordinal. Expects a Generic handle opened against the `metadata_predicates` facet. |
+| `predicate_value_at` | Access a predicate value per query ordinal. Expects a Generic handle opened against the `metadata_predicates` facet. `None` for a facet with no records, and for an empty record. |
 | `prefiltered_neighbor_distances_at` | Access the distances of a query's prefiltered ground-truth neighbors, in the order of `prefiltered_neighbor_indices_at`. Expects an F32 handle. |
 | `prefiltered_neighbor_empty_rows` | How many queries have no live neighbor in the prefiltered (`prefiltered_neighbor_indices`) ground truth, as vectordata counts its coverage. A depth of zero, or deeper than the facet, is refused. |
 | `prefiltered_neighbor_full_rows` | How many queries have at least `k` live neighbors in the prefiltered (`prefiltered_neighbor_indices`) ground truth, as vectordata counts its coverage. A depth of zero, or deeper than the facet, is refused. |
 | `prefiltered_neighbor_indices_at` | Access the prefiltered ground-truth neighbor indices of a query: its nearest neighbors among the base vectors its predicate admits, nearest first. A row with fewer admitted vectors than the facet's depth is padded with `-1`. Expects an I32 handle. |
-| `prefiltered_neighbor_live_depth_at` | How many live neighbors a query has in the prefiltered (`prefiltered_neighbor_indices`) ground truth: the length of its row before the padding. |
-| `prefiltered_neighbor_live_indices_at` | The live neighbors of a query in the prefiltered (`prefiltered_neighbor_indices`) ground truth: the base positions its row names, nearest first, without the padding a row carries when it has fewer neighbors than the facet is deep. As long as the row's live depth, so shorter than the facet's width for a padded row and empty for a query with no neighbor. |
+| `prefiltered_neighbor_live_depth_at` | How many live neighbors a query has in the prefiltered (`prefiltered_neighbor_indices`) ground truth: the length of its row before the padding. `None` for a facet with no rows. |
+| `prefiltered_neighbor_live_indices_at` | The live neighbors of a query in the prefiltered (`prefiltered_neighbor_indices`) ground truth: the base positions its row names, nearest first, without the padding a row carries when it has fewer neighbors than the facet is deep. As long as the row's live depth, so shorter than the facet's width for a padded row and empty for a query with no neighbor. `None` for a facet with no rows. |
 | `prefiltered_neighbor_recall_ceiling` | The recall at `k` a perfect search would score against the prefiltered (`prefiltered_neighbor_indices`) ground truth when every query is scored out of `k`: vectordata's coverage ceiling. 1.0 when every query has `k` neighbors, and less by the share of slots no neighbor exists for. A depth of zero, or deeper than the facet, is refused. |
-| `profile_base_count` | Return the base vector count for the profile at a given index. |
-| `profile_facets` | Return the comma-separated facet list for the profile at a given index. |
+| `profile_base_count` | Return the base vector count for the profile at a given index. `None` for a group with no profile, and for a profile that declares no base count. |
+| `profile_facets` | Return the comma-separated facet list for the profile at a given index. `None` for a group with no profile. |
 | `profile_partitions` | Partition a dataset's vector space by its **profiles matching a pattern**, treated as cumulative size tiers (a partition source, cursor_partitions.md §7.1). One partition per masked profile, in canonical (base-count-ascending) order: partition `k` spans `[prev_masked_base_count, this_masked_base_count)` — exactly the vectors added at that tier — so a sweep's "load only the increment since the previously loaded set" is just the partition's `[start_of(p), end_of(p))`, and a partition inherently knows its start (no cross-iteration carry needed). `idx_of(p)` is the 0-based masked position (pairs with `matching_profile_name_at` to address the tier's own ground-truth facets); `count_of(p)` is the number of masked tiers; `base_extent` is the largest masked tier's size. |
 | `query_count` | Return the count of query vectors. Counts the query facet of a source string or prebuffered handle, as `vector_count` counts the base facet. |
 | `query_vector_at` | Access a query vector by index. Reads the query facet of a source string or prebuffered handle, as `vector_at` reads the base facet. |
@@ -560,7 +560,7 @@ it rarely needs to, and
 | `state_codes` | `state_codes(input) -> String` — US state abbreviation (uniform selection). |
 | `vector_at` | Access an `f32` vector by index, returning a typed `VecF32`. Reads the base facet of a source string or prebuffered handle, and whatever facet an opened F32 handle names. |
 | `vector_count` | Return the count of records in the facet a handle was opened against. This is the canonical "how many vectors / queries / neighbor-rows" accessor — `vector_count(base_handle)` for base vectors, `vector_count(query_handle)` for query vectors, etc. A source string or prebuffered handle counts the base facet. |
-| `vector_dim` | Return the dimensionality (`f32` count per record) of a vector facet handle. |
+| `vector_dim` | Return the dimensionality (`f32` count per record) of a vector facet handle. A handle of a facet that is not a uniform vector facet has no dimension, and fails by name. |
 
 ### Regex (4)
 
@@ -590,8 +590,8 @@ it rarely needs to, and
 
 | Node | What it does |
 |---|---|
-| `max` |  |
-| `min` |  |
+| `max` | The greatest of one or more `u64` inputs. The greatest of no values does not exist, so `max()` is refused when the program is built (`variadic_min = 1`). |
+| `min` | The least of one or more `u64` inputs. The least of no values does not exist, so `min()` is refused when the program is built (`variadic_min = 1`). |
 | `product` |  |
 | `streamer` | Materialize a comprehension as a `Streamer` value. Authors do not call this directly; the compiler emits it for `for` expressions. |
 | `sum` | Sum N u64 inputs (wrapping). Variadic: accepts 0..N wire inputs. |

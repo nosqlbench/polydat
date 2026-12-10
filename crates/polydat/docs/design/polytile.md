@@ -152,8 +152,8 @@ Both are overridable per tile (§2.3) and per program by a host
   comprehension text or a bound producer, including derivations. Element
   names are wires inside the body. `sep` overrides the encoding's
   default separator between repetitions.
-- A **branch** renders one of two bodies by a `u64` condition. Both
-  bodies must satisfy the encoding's structural rules.
+- A **branch** renders one of two bodies by its condition's truth
+  (§5.8). Both bodies must satisfy the encoding's structural rules.
 - A **splice** is a hole whose expression is the bare name of another
   tile in scope. It is resolved at compile time by inlining that tile's
   skeleton.
@@ -181,7 +181,10 @@ Both are overridable per tile (§2.3) and per program by a host
   after the header is the block itself (`@if x {plain}`), and `{name}`
   is read as interpolation only when it is attached to header
   punctuation (`1..{n}`), when the header is not complete without it
-  (`@for k in {words} {…}`), or when an operator follows it.
+  (`@for k in {words} {…}`), or when an operator follows it. A closing
+  bracket, the sigil, or a hole's open delimiter right after it is not
+  header punctuation, so under the delimiters `{{` and `}}` the block
+  of `@for k in 1..3 {{{k}}}]` or `{{{k}}}@if c {…}` is `{` and a hole.
 - A quoted string in a directive header is read by the expression
   grammar's rule: a `\` escapes the character after it, so
   `@for k in ['it\'s', "a \"q\""] {…}` holds two strings, and a `{`
@@ -388,6 +391,15 @@ continues from that state. So the body `x", "h": ${v}` of an
 `instring` tile closes the string after `x` and holds the hole at a
 value position, where a `None` writes `null`, while the body `x ${v}`
 holds it inside the string, where a `None` writes nothing.
+
+A hole that reads `None` writes `null` at a JSON value position and
+nothing anywhere else, under every encoding, whatever its declared type
+and format: a format never applies to `None`. So with `u` unset,
+`${u | 05}` writes nothing in text, not `00000`; `${u | .2}` nothing,
+not `0.00`; `${u | >4}` nothing, not four blanks; and `${u: bool}`
+nothing, not `false`. A declared type or a format shapes the text of a
+value, and `None` has none. (A branch's condition is not a hole: it
+reads `None` as false, §5.8.)
 
 A raw hole (`${x!}`) that reads `None` writes what the same hole
 without `!` writes there: `null` at a JSON value position, under any
@@ -677,6 +689,37 @@ The following laws hold, and the test suite checks them:
 - **The forms agree.** A template written whole and the same template
   assembled from fragments and built pieces are one tile: equal text,
   equal pieces, equal rendered bytes.
+
+### 5.8 Branches and truth
+
+A branch reads its condition, an expression of the scope like a hole's,
+for its truth, and renders its then-arm when the value is true and its
+else-arm, or nothing, when it is false. The condition takes a wire of
+any type that has a text form. One rule decides a value's truth, on
+every engine:
+
+| Value | False when |
+|---|---|
+| `None` | always |
+| `bool` | `false` |
+| a number of any width, signed or not | it is zero (`0.0` and `-0.0` among them; `NaN` is true) |
+| `str` | it is `""`, `"0"` or `"false"` |
+| `bytes` | it is empty |
+| a vector of any element type | it is empty |
+| `json` | it is `null`, or the boolean, number or string it holds is false by the rows above, or it is an empty array or object |
+
+Every other value is true: a non-empty array, object, byte string or
+vector is true whatever it holds, so `[0]` and `{"k": null}` are true.
+A `None` takes the else-arm, as it writes nothing at a hole in text
+(§4.3); Rule 1 of [None Semantics](none_semantics.md) does not make the
+whole tile `None`, because the render node takes a `None` itself.
+
+`explain tiles` lists a branch's condition as the hole `${if cond}`,
+with the encoder `truth value as 1 or 0`: the `cond` encoding the
+render node decides the branch by, which writes `1` for a true value
+and `0` for a false one by the same rule. A hole declared `bool` at a
+JSON value position writes `true` or `false` by it too, for a value; a
+`None` there writes `null`, and nothing at any other position (§4.3).
 
 ## 6. Compilation
 

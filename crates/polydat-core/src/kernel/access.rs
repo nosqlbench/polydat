@@ -6,8 +6,11 @@
 //!
 //! An output is referred to by an [`OutputRef`], resolved once from its
 //! name ([`Kernel::output`]). It is a type of its own, so it is not an
-//! input's reference and not a bare index a caller could compute, and a
-//! read through it looks nothing up ([`Kernel::read`]).
+//! input's reference and not a bare index a caller could compute. It
+//! describes an output of the kernel that resolved it and reads nothing
+//! by itself: no public method of a kernel takes one, and a read
+//! through references is a binding's, which resolves them on the
+//! kernel it holds.
 //!
 //! A host that reads the same few outputs every cycle binds them as a
 //! set. Reading a set is **one read** in the runtime model's sense
@@ -26,20 +29,24 @@
 //! Each holds the kernel, resolves its own references on it, and has
 //! the kernel's engine work out a plan for reading the set when it is
 //! bound, so neither can read another kernel, and no reference or plan
-//! is checked against a kernel when it is used. The plan is the
+//! is checked against a kernel when it is used: a reference resolved on
+//! a kernel of another program has no way in, which the types settle at
+//! compile time. A binding carries to a fork of its kernel, a kernel of
+//! the same program, whole ([`Accessor::fork`]). The plan is the
 //! engine's own: the kernel's hooks that make and read one take a seal
 //! only this crate can make (`kernel::Seal`), so a host neither names a
 //! plan nor applies one kernel's plan to another.
 
 use crate::ast::{PortType, Value};
-use crate::kernel::Kernel;
+use crate::kernel::{HeldKernel, Kernel};
 
-/// An output of a program: a named wire a host reads.
+/// An output of a kernel: a named wire a host reads.
 ///
 /// Resolved once by [`Kernel::output`], which is the only way to make
-/// one. Like an input's reference it is a property of the program: good
-/// for every kernel of the program it was resolved on (a fork, a kernel
-/// the program creates), and meaningless to a kernel of another.
+/// one. It describes the output (its index and type) and reads nothing
+/// by itself: a host reads through an [`Accessor`] or an
+/// [`Assigner`](super::Assigner) bound to the kernel, which resolve
+/// their own references.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutputRef {
     index: u32,
@@ -254,20 +261,22 @@ impl ReadSet {
         kernel.read_planned(crate::kernel::SEAL, &self.plan, into);
     }
 
-    /// Read the output at `position` alone on `kernel`.
+    /// Read the output at `position` alone on `kernel`: a pull of that
+    /// one output, by its index.
     #[inline]
     pub(crate) fn read_at(&self, kernel: &mut dyn Kernel, position: usize) -> Value {
-        kernel.read(self.outputs[position])
+        kernel.pull_at(self.outputs[position].index())
     }
 }
 
 /// A fixed set of one kernel's outputs, bound to that kernel: the
 /// outputs named when it was made, each resolved once, read together.
 ///
-/// It holds the kernel, so it reads no other, and what it reads through
-/// are references and a plan the kernel itself made. While it lives the
-/// kernel is reached through it ([`Self::kernel`]), to write between
-/// reads. A host that also puts a fixed set of inputs every cycle binds
+/// It holds the kernel (`K`, borrowed or owned:
+/// [`HeldKernel`](super::HeldKernel)), so it reads no other, and what it
+/// reads through are references and a plan the kernel itself made; no
+/// reference enters it from outside. While it lives the kernel is
+/// reached through it ([`Self::kernel`]), to write between reads. A host that also puts a fixed set of inputs every cycle binds
 /// an [`Assigner`](super::Assigner) and gives it the outputs with
 /// [`Assigner::reading`](super::Assigner::reading).
 ///
@@ -304,26 +313,33 @@ impl ReadSet {
 /// }
 /// // One output of the set, by its position in it.
 /// assert_eq!(reads.read_at(1), row[1]);
+/// // The set on a fork, which owns its kernel: nothing resolved again.
+/// let mut fork = reads.fork();
+/// fork.kernel().set_inputs(&[40, 7]);
+/// fork.pull_into(&mut row);
+/// assert_eq!(row[0].as_str(), "7/row-40");
 /// // Between reads the kernel is driven through the accessor.
 /// assert_eq!(reads.kernel().pull("other").as_str(), "shard-7");
 /// // A name the kernel does not bind is refused when the set is bound.
 /// assert!(Accessor::bind(kernel.as_mut(), &["nope"]).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct Accessor<'k> {
-    kernel: &'k mut dyn Kernel,
+pub struct Accessor<K: HeldKernel> {
+    kernel: K,
     set: ReadSet,
 }
 
-impl<'k> Accessor<'k> {
+impl<K: HeldKernel> Accessor<K> {
     /// Bind `kernel`'s outputs named, in the order given, which is the
     /// order [`Self::pull_into`] returns their values in. A name may be
     /// given more than once, and is then read into each of its
-    /// positions. A name that is not an output of the kernel is
-    /// refused with [`ReadError::UnknownOutput`], which lists the
-    /// kernel's outputs.
-    pub fn bind(kernel: &'k mut dyn Kernel, outputs: &[&str]) -> Result<Self, ReadError> {
-        let set = ReadSet::resolve(&*kernel, outputs)?;
+    /// positions. `kernel` is borrowed (`kernel.as_mut()`) or owned
+    /// (the `Box<dyn Kernel>` itself, given back by
+    /// [`Self::into_kernel`]). A name that is not an output of the
+    /// kernel is refused with [`ReadError::UnknownOutput`], which lists
+    /// the kernel's outputs.
+    pub fn bind(kernel: K, outputs: &[&str]) -> Result<Self, ReadError> {
+        let set = ReadSet::resolve(kernel.kernel_ref(), outputs)?;
         Ok(Accessor { kernel, set })
     }
 
@@ -350,18 +366,18 @@ impl<'k> Accessor<'k> {
     /// reported is the engine's order, as it is for `eval`.
     #[inline]
     pub fn pull_into(&mut self, into: &mut Vec<Value>) {
-        self.set.pull_into(self.kernel, into);
+        self.set.pull_into(self.kernel.kernel_mut(), into);
     }
 
-    /// Read the bound output at `position` alone: [`Kernel::read`] of
-    /// its reference, which is a read of that one output.
+    /// Read the bound output at `position` alone: [`Kernel::pull`] of
+    /// that one output, by the index resolved when it was bound.
     ///
     /// # Panics
     ///
     /// If `position` is past the bound outputs.
     #[inline]
     pub fn read_at(&mut self, position: usize) -> Value {
-        self.set.read_at(self.kernel, position)
+        self.set.read_at(self.kernel.kernel_mut(), position)
     }
 
     /// The bound outputs, in order.
@@ -384,6 +400,23 @@ impl<'k> Accessor<'k> {
     /// drive between reads.
     #[inline]
     pub fn kernel(&mut self) -> &mut dyn Kernel {
+        self.kernel.kernel_mut()
+    }
+
+    /// The kernel, given back: the binding ends.
+    pub fn into_kernel(self) -> K {
         self.kernel
+    }
+
+    /// This binding on a fork of its kernel ([`Kernel::fork`]): the
+    /// same outputs, with the references and plan this one holds, on a
+    /// new kernel it owns. A fork is a kernel of the same program, so
+    /// what was resolved and planned here is the fork's as well, and
+    /// nothing is resolved again.
+    pub fn fork(&self) -> Accessor<Box<dyn Kernel>> {
+        Accessor {
+            kernel: self.kernel.kernel_ref().fork(),
+            set: self.set.clone(),
+        }
     }
 }

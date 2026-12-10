@@ -304,27 +304,23 @@ impl PolydatNode for AssertValue {
         let name = self.meta.name.clone();
         let constraint = self.constraint;
         let copy = crate::compile::assembly::ref_copy_kit(PortType::Str)?;
-        Some(crate::ast::CompiledSlotKit {
-            scratch: copy.scratch,
-            op: Box::new(
-                move |inputs: &[u64],
-                      outputs: &mut [u64],
-                      scratch: &mut [crate::ast::ScratchBuf]| {
-                    // SAFETY: the pair was published by the producing
-                    // step into storage alive until it reruns (S3, S4).
-                    let text = unsafe {
-                        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                            inputs[0] as usize as *const u8,
-                            inputs[1] as usize,
-                        ))
-                    };
-                    if let Err(msg) = constraint.check(&ConstArg::Str(text.to_string()), "value") {
-                        panic!("{name}: {msg}");
-                    }
-                    (copy.op)(inputs, outputs, scratch);
-                },
-            ),
-        })
+        Some(crate::ast::CompiledSlotKit::new(
+            copy.scratch,
+            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [crate::ast::ScratchBuf]| {
+                // SAFETY: the pair was published by the producing
+                // step into storage alive until it reruns (S3, S4).
+                let text = unsafe {
+                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                        inputs[0] as usize as *const u8,
+                        inputs[1] as usize,
+                    ))
+                };
+                if let Err(msg) = constraint.check(&ConstArg::Str(text.to_string()), "value") {
+                    panic!("{name}: {msg}");
+                }
+                copy.op.run(inputs, outputs, scratch);
+            },
+        ))
     }
 }
 
@@ -358,6 +354,7 @@ pub fn describe_constraint(constraint: &ConstConstraint) -> String {
         ConstConstraint::RangeF64 { min, max } => format!("in [{min}, {max}]"),
         ConstConstraint::AllowedU64(allowed) => format!("one of {allowed:?}"),
         ConstConstraint::NonZeroU64 => "non-zero".into(),
+        ConstConstraint::MinU64(min) => format!("at least {min}"),
         ConstConstraint::NonEmptyStr => "non-empty".into(),
         ConstConstraint::StrParser(_) => "accepted by the port's parser".into(),
         ConstConstraint::PositiveFiniteF64 => "positive and finite".into(),
@@ -377,6 +374,7 @@ pub fn same_constraint(a: &ConstConstraint, b: &ConstConstraint) -> bool {
             a0.to_bits() == b0.to_bits() && a1.to_bits() == b1.to_bits()
         }
         (C::AllowedU64(a), C::AllowedU64(b)) => a == b,
+        (C::MinU64(a), C::MinU64(b)) => a == b,
         (C::StrParser(a), C::StrParser(b)) => std::ptr::fn_addr_eq(*a, *b),
         (C::NonZeroU64, C::NonZeroU64)
         | (C::NonEmptyStr, C::NonEmptyStr)

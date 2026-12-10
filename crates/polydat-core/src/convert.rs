@@ -62,7 +62,13 @@ impl std::error::Error for ConvertError {}
 ///   to `to`. One that fails, such as a text that is not a number, is
 ///   an error, as is a pair of types the catalog has no adapter for.
 ///   An `f64` for an `f32` or `f16` target is converted this way: its
-///   bits are not the target's.
+///   bits are not the target's. A finite number (an `f64`, an integer,
+///   or text) that the narrow float type would round to an infinity is
+///   an error, `value 1e300 is outside the range of f32`, as a number
+///   past a narrow integer's range is; an infinity or NaN, as an `f64`
+///   or spelled `inf`, `infinity` or `nan`, converts to the same, and a
+///   finite number that rounds to a finite one (`0.1`) converts to the
+///   nearest value of the type.
 pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
     if to == PortType::Dyn || matches!(value, Value::None) {
         return Ok(value);
@@ -84,7 +90,62 @@ pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
             reason: "no conversion between these types".into(),
         });
     };
-    apply_adapter(adapter.as_ref(), value).map_err(|reason| ConvertError { from, to, reason })
+    let overflow = narrow_float_overflow(&value, to);
+    let converted = apply_adapter(adapter.as_ref(), value).map_err(|reason| ConvertError {
+        from,
+        to,
+        reason,
+    })?;
+    match overflow {
+        Some(number) if narrow_float_is_infinite(&converted, to) => Err(ConvertError {
+            from,
+            to,
+            reason: format!("value {number} is outside the range of {to}"),
+        }),
+        _ => Ok(converted),
+    }
+}
+
+/// For a conversion to `f32` or `f16`, the number `value` is, as text,
+/// when it is finite: a number the narrow type rounds to an infinity is
+/// out of its range, as `256` is out of a `u8`'s, and never becomes
+/// that infinity. `None` for every other target, and for a value that
+/// is itself an infinity or NaN (an `f64` infinity, or text that spells
+/// `inf`, `infinity` or `nan`), which converts to the same.
+///
+/// A finite number that rounds to a finite one (`0.1` for an `f32`) is
+/// not refused: a float is approximate by nature.
+fn narrow_float_overflow(value: &Value, to: PortType) -> Option<String> {
+    if !matches!(to, PortType::F32 | PortType::F16) {
+        return None;
+    }
+    match value {
+        Value::F64(x) if x.is_finite() => Some(value.to_display_string()),
+        Value::F64(_) => None,
+        Value::Str(s) => {
+            let text = s.trim();
+            let spelled = text.trim_start_matches(['+', '-']).to_ascii_lowercase();
+            if matches!(spelled.as_str(), "inf" | "infinity" | "nan") {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        other => Some(other.to_display_string()),
+    }
+}
+
+/// Whether `converted`, a value of the narrow float type `to` in its
+/// `u64` bit-pattern carrier, is an infinity.
+fn narrow_float_is_infinite(converted: &Value, to: PortType) -> bool {
+    let Value::U64(bits) = converted else {
+        return false;
+    };
+    match to {
+        PortType::F32 => f32::from_bits(*bits as u32).is_infinite(),
+        PortType::F16 => half::f16::from_bits(*bits as u16).is_infinite(),
+        _ => false,
+    }
 }
 
 /// `value` as the carrier of `to`, where it is one of the stored forms
@@ -196,17 +257,13 @@ impl PolydatNode for InputConverter {
     ) -> Option<crate::ast::CompiledSlotKit> {
         use crate::ast::SlotShape;
         let (input, to) = (self.input.clone(), self.to);
-        Some(crate::ast::CompiledSlotKit {
-            scratch: to.scratch_elem().into_iter().collect(),
-            op: Box::new(
-                move |inputs: &[u64],
-                      outputs: &mut [u64],
-                      scratch: &mut [crate::ast::ScratchBuf]| {
-                    let value = crate::derive_support::read_poly(PortType::Dyn, inputs);
-                    let converted = convert_input(&input, value, to);
-                    crate::derive_support::write_poly(to, converted, scratch, outputs);
-                },
-            ),
-        })
+        Some(crate::ast::CompiledSlotKit::new(
+            to.scratch_elem().into_iter().collect(),
+            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [crate::ast::ScratchBuf]| {
+                let value = crate::derive_support::read_poly(PortType::Dyn, inputs);
+                let converted = convert_input(&input, value, to);
+                crate::derive_support::write_poly(to, converted, scratch, outputs);
+            },
+        ))
     }
 }

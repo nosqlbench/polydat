@@ -473,12 +473,31 @@ buffer slots before the first evaluation and as the "no value yet"
 state of optional ports. Per [none_semantics.md](none_semantics.md) it
 propagates through node evaluation: a node whose inputs include `None`
 emits `None` on every output unless it declares
-`PolydatNode::accepts_none_inputs()`. This holds on the interpreter,
-the closure tier, and native; pure native refuses a pull whose output
-depends on an unset extern and serves every other pull, so no `None`
-arises there ([engines.md](engines.md) §3.3). `None` is not a
-`PortType`: no wire declares `None`, and `port_type()` reports `U64`
-as a placeholder.
+`PolydatNode::accepts_none_inputs()`. A node whose value does not
+exist for inputs it has (`vec_at_i32` past the end) answers `None` and
+declares `PolydatNode::may_answer_none()` (none_semantics.md, "Nodes
+that answer None"). This holds on the interpreter, the closure tier,
+and native; pure native refuses a pull whose output depends on an
+unset extern and serves every other pull, and fails by name where a
+node answers `None`, so no `None` arises there
+([engines.md](engines.md) §3.3). `None` is not a `PortType`: no wire
+declares `None`, and `port_type()` reports `U64` as a placeholder.
+
+### 2.2.1 Constant arguments
+
+A node's constant parameter has a type, its slot (`SlotType`): `u64`,
+`f64`, `str`, `bool`, or a list of one of them. A literal fills it only
+when it is of that type: an integer for a `u64`, a float for an `f64`,
+a string for a `str`, `1` or `0` for a `bool`. The one conversion a
+constant takes is the lossless widening of an integer literal into an
+`f64` slot, when the `f64` holds it exactly; a float is never read as
+an integer, and nothing is read as a string. Any other literal is
+refused when the program is built, naming the function, the parameter,
+the type and the literal
+([library_catalog.md](library_catalog.md), "Parameter resolution and
+validation"). This is not the adapter catalog of §3, which converts
+wires: a constant is baked into the node, and the node is built from
+the value the program wrote or not at all.
 
 ### 2.3 Untyped readers of a narrow float
 

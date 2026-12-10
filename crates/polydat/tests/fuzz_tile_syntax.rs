@@ -6,7 +6,8 @@
 //! A grammar-directed generator emits random tile statements over every
 //! body form and encoding, with random delimiters and sigils, holes with
 //! random expressions, declared types, formats, and raw flags,
-//! projections with separators and nesting, branches, doubled-open
+//! projections with separators and nesting, branches on conditions of
+//! every value kind, empty or zero and not, doubled-open
 //! escapes, and static text drawn from characters the delimiters could
 //! collide with. Invariants: the front end accepts the program, the
 //! parsed pieces match what was emitted, the pretty-printer reaches a
@@ -59,9 +60,11 @@
 //!   before it, which begins inside a string in a tile declared
 //!   `instring`, so text that closes that string puts the holes after
 //!   it at value positions. A raw hole writes what a hole that is not
-//!   raw writes. A hole at a JSON value position of a document is
-//!   `null` under any declared type and format, raw or not. The extern
-//!   set shows in the tile. The interpreter,
+//!   raw writes, and a format or a declared type never applies to a
+//!   `None`, so a hole is `null` at a JSON value position and nothing
+//!   elsewhere under any declared type and format, raw or not. The
+//!   extern set shows in the tile when its hole is unformatted and
+//!   untyped. The interpreter,
 //!   the closure tier and native agree by the sweep, and pure native,
 //!   which carries no `None`, must refuse the read and render nothing.
 //! - **A refusal.** When the program renders, the combination's
@@ -286,6 +289,19 @@ const REFUSALS: &[(bool, &str, &str)] = &[
     (false, "nowhere", "unknown wire"),
     (false, "nofn(cycle)", "unknown function"),
 ];
+/// The conditions a branch draws: a comparison, and a wire of each kind
+/// [`PREAMBLE`] declares, empty or zero and not, so every engine is
+/// held to one truth for each (polytile.md §5.8): an empty string, JSON
+/// array, JSON object, byte string or vector, and a zero number, are
+/// false, and the same kinds holding something are true.
+const CONDITIONS: &[&str] = &[
+    "x > 1", "cond_es", "cond_s", "cond_ej", "cond_j", "cond_eo", "cond_o", "cond_eb", "cond_b",
+    "cond_ev", "cond_v", "cond_zi", "cond_zf",
+];
+/// The conditions of [`CONDITIONS`] that are true on every cycle: what a
+/// branch with no `else` at a JSON value position draws, since a false
+/// one there writes no value and leaves the document without one.
+const TRUE_CONDITIONS: &[&str] = &["cond_s", "cond_j", "cond_o", "cond_b", "cond_v"];
 /// The deepest directive nesting the generator emits.
 const MAX_DEPTH: usize = 2;
 /// Directives that nest: a projection and a branch.
@@ -607,7 +623,8 @@ impl Gen {
         } else {
             (String::new(), Vec::new())
         };
-        text.push_str(&format!("{}if x > 1 {{{}}}", self.opts.sigil, then));
+        let cond = self.rng.pick(CONDITIONS);
+        text.push_str(&format!("{}if {cond} {{{}}}", self.opts.sigil, then));
         if has_else {
             text.push_str(&format!(" {}else {{{}}}", self.opts.sigil, otherwise));
         }
@@ -712,7 +729,14 @@ impl Gen {
                     self.note_static("{ ");
                     let (then, then_shapes) = self.planned_members(plan, depth - 1);
                     self.in_json_string = at;
-                    let mut text = format!("\"d{k}\": {sigil}if x > 1 {{ {{ {then} }} }}");
+                    // Without an `else`, the branch is the member's only
+                    // value, so its condition is one that holds.
+                    let cond = if plan.has_else {
+                        self.rng.pick(CONDITIONS)
+                    } else {
+                        self.rng.pick(TRUE_CONDITIONS)
+                    };
+                    let mut text = format!("\"d{k}\": {sigil}if {cond} {{ {{ {then} }} }}");
                     let else_shapes = if plan.has_else {
                         self.note_static("{ ");
                         let (otherwise, else_shapes) = self.planned_members(plan, depth - 1);
@@ -800,8 +824,9 @@ impl Gen {
 
 /// The wires every generated program declares before its tile, so
 /// that each expression of [`EXPRS`] and each comprehension of
-/// [`COMPREHENSIONS`] resolves: the two externs with no value, a
-/// string wire, a `const`, the operands, and a producer. A projection
+/// [`COMPREHENSIONS`] and each branch condition of [`CONDITIONS`]
+/// resolves: the two externs with no value, a string wire, a `const`,
+/// the operands, a producer, and the conditions' wires. A projection
 /// that binds `k` or `s` shadows the wire of that name.
 const PREAMBLE: &str = "input cycle: u64\n\
     extern unset: u64\n\
@@ -813,7 +838,19 @@ const PREAMBLE: &str = "input cycle: u64\n\
     s := 2\n\
     temp_c := 20\n\
     k := 5\n\
-    sweep := for k in 1..3\n";
+    sweep := for k in 1..3\n\
+    cond_es := \"\"\n\
+    cond_s := \"on\"\n\
+    cond_ej := json_array()\n\
+    cond_j := json_array(cycle)\n\
+    cond_eo := json_object()\n\
+    cond_o := json_object(json_with(\"k\", cycle))\n\
+    cond_eb := bytes_from_hash(cycle, 0)\n\
+    cond_b := bytes_from_hash(cycle, 2)\n\
+    cond_ev := xxhash3_vec(cycle, 0)\n\
+    cond_v := xxhash3_vec(cycle, 2)\n\
+    cond_zi := to_i64(cycle * 0)\n\
+    cond_zf := to_f64(cycle) * 0.0\n";
 
 /// The wires every generated program declares after its tile, which
 /// the tile reads wherever they stand (polytile.md §5.3): `x`, and
@@ -824,7 +861,8 @@ const FOLLOWING: &str = "x := hash(cycle)\na_3 := cycle + 1\n";
 /// [`FOLLOWING`]'s.
 const DECLARED: &[&str] = &[
     "cycle", "unset", "unset_s", "words", "limit", "a", "b", "a_3", "s", "temp_c", "k", "sweep",
-    "x",
+    "x", "cond_es", "cond_s", "cond_ej", "cond_j", "cond_eo", "cond_o", "cond_eb", "cond_b",
+    "cond_ev", "cond_v", "cond_zi", "cond_zf",
 ];
 
 fn parse(src: &str) -> Result<PolydatFile, String> {
@@ -1226,7 +1264,8 @@ fn json_string_after(mut in_string: bool, text: &str) -> bool {
 /// `pieces` with every hole replaced by a raw hole of the text a hole whose wire is
 /// `None` writes where it stands (polytile.md §4.3): `null` at a JSON
 /// value position of a `json` tile, raw or not, and nothing inside a
-/// JSON string or under another encoding. A hole stands where
+/// JSON string or under another encoding, whatever the hole's declared
+/// type and format, which never apply to a `None`. A hole stands where
 /// the static text before it leaves the JSON string state, which begins
 /// inside a string when the tile is `instring`; each static run is read
 /// from that state, a directive's body begins in the state at the
@@ -1284,9 +1323,7 @@ fn none_written(pieces: &[TilePiece], json: bool, mut in_string: bool) -> Vec<Ti
 
 /// A hole whose wire is `None` (the module's header describes the
 /// invariant). `None` when the plan's hole is not a bare read of an
-/// extern with no value, or no rule here says what it writes: outside
-/// a JSON value position a format or a declared type shapes the text.
-/// Each failure starts with `tag`.
+/// extern with no value. Each failure starts with `tag`.
 fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Option<Vec<String>> {
     use polydat::ast::Value;
     use polydat::{Engine, JitMode, Provenance};
@@ -1305,10 +1342,9 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
     // and the rendering is a document whose hole members say so
     // themselves.
     let at_value = json && plan.layout == 1 && !plan.in_string;
+    // An untyped, unformatted hole writes the sentinel as it is, so the
+    // set extern shows in the tile.
     let plain = plan.ty == 0 && plan.format == 0;
-    if !(at_value || plain) {
-        return None;
-    }
     // The tile on `engine`, with the extern set to the sentinel or
     // left with no value. The outer error is a panic's text.
     let render = |engine: Engine, set: bool| -> Result<Result<String, String>, String> {
@@ -1353,12 +1389,13 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
              interpreter with no cones: {other:?}\n  source:\n{source}"
         )),
     }
-    // Every plain hole writes what a `None` writes where it stands, so
-    // the tile reads as the same tile with each hole replaced by that
-    // text ([`none_written`]): `null` at a JSON value position, and
-    // nothing inside a JSON string or under another encoding. The
-    // extern set to its sentinel shows in the tile.
-    if let (true, Ok(Ok(none))) = (plain, &unset) {
+    // Every hole writes what a `None` writes where it stands, under any
+    // declared type and format, so the tile reads as the same tile with
+    // each hole replaced by that text ([`none_written`]): `null` at a
+    // JSON value position, and nothing inside a JSON string or under
+    // another encoding. The extern set to its sentinel shows in the
+    // tile where the hole writes it as it is.
+    if let Ok(Ok(none)) = &unset {
         match render(oracle, true) {
             Ok(Ok(set)) => {
                 // The pieces are compiled as they are: a printed body
@@ -1387,7 +1424,7 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
                     Ok::<String, String>(k.pull("t").to_display_string())
                 })
                 .map_err(|p| panic_text(&p));
-                if !set.contains(&shown) {
+                if plain && !set.contains(&shown) {
                     failures.push(format!(
                         "{tag}none hole: `{name}` set to {shown} does not show in the tile: \
                          {set:?}\n  source:\n{source}"

@@ -12,13 +12,18 @@
 //! These are pure numeric utilities (no adapter, no prefix), used to pick
 //! human-friendly axis ticks, bucket boundaries, and magnitude labels.
 //!
-//! Edge handling: every family selector returns `0.0` for `x <= 0` and for
-//! non-finite `x` — no panics, no NaN/inf leaking. Fractional `x` in `(0,1)`
-//! yields fractional powers for `base10`/`binomial` (e.g. `floor_base10(0.5)
-//! = 0.1`), which is correct and preserved. The interval rounders return
-//! `x` unchanged when `interval` is non-positive or non-finite (identity —
-//! never divide by zero).
+//! Edge handling: every family selector answers `None` for `x <= 0` and
+//! for non-finite `x`, where no member of its family is the one asked
+//! for (none_semantics.md, "Nodes that answer None"). Fractional `x` in
+//! `(0,1)` yields fractional powers for `base10`/`binomial` (e.g.
+//! `floor_base10(0.5) = 0.1`), which is correct and preserved. The
+//! interval rounders return `x` unchanged when `interval` is
+//! non-positive or non-finite (identity — never divide by zero).
+//!
+//! The selectors' bodies are `polydat::numeric::round_numbers`, which
+//! native code runs too.
 
+use polydat::numeric::round_numbers;
 pub use polydat::numeric::round_numbers::{
     ceiling_fibonacci_val, floor_fibonacci_val, floor_pow2, floor_pow10, pick_closest,
     positive_finite,
@@ -28,35 +33,22 @@ pub use polydat::numeric::round_numbers::{
 // base10 — powers of ten (10^n).
 // ---------------------------------------------------------------------------
 
-/// Largest power of ten `<= x`: `10^floor(log10(x))`. `x <= 0` → `0.0`.
+/// Largest power of ten `<= x`: `10^floor(log10(x))`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn floor_base10(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    floor_pow10(x)
+pub(crate) fn floor_base10(x: f64) -> Option<f64> {
+    round_numbers::floor_base10(x)
 }
 
-/// Smallest power of ten `>= x`: `10^ceil(log10(x))`. `x <= 0` → `0.0`.
+/// Smallest power of ten `>= x`: `10^ceil(log10(x))`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn ceiling_base10(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let lo = floor_pow10(x);
-    if lo == x { lo } else { lo * 10.0 }
+pub(crate) fn ceiling_base10(x: f64) -> Option<f64> {
+    round_numbers::ceiling_base10(x)
 }
 
-/// Power of ten nearest to `x` by absolute distance (ties → floor).
-/// `x <= 0` → `0.0`.
+/// Power of ten nearest to `x` by absolute distance (ties → floor). `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn closest_base10(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let lo = floor_pow10(x);
-    let hi = if lo == x { lo } else { lo * 10.0 };
-    pick_closest(x, lo, hi)
+pub(crate) fn closest_base10(x: f64) -> Option<f64> {
+    round_numbers::closest_base10(x)
 }
 
 // ---------------------------------------------------------------------------
@@ -64,103 +56,70 @@ pub(crate) fn closest_base10(x: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// Round `x` down to a multiple of its base-ten magnitude:
-/// `floor(x/base)*base`. `x <= 0` → `0.0`.
+/// `floor(x/base)*base`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn floor_decade(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let base = floor_pow10(x);
-    (x / base).floor() * base
+pub(crate) fn floor_decade(x: f64) -> Option<f64> {
+    round_numbers::floor_decade(x)
 }
 
 /// Round `x` up to a multiple of its base-ten magnitude:
-/// `ceil(x/base)*base`. `x <= 0` → `0.0`.
+/// `ceil(x/base)*base`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn ceiling_decade(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let base = floor_pow10(x);
-    (x / base).ceil() * base
+pub(crate) fn ceiling_decade(x: f64) -> Option<f64> {
+    round_numbers::ceiling_decade(x)
 }
 
 /// Round `x` to the nearest multiple of its base-ten magnitude:
-/// `round(x/base)*base`. `x <= 0` → `0.0`.
+/// `round(x/base)*base`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn closest_decade(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let base = floor_pow10(x);
-    (x / base).round() * base
+pub(crate) fn closest_decade(x: f64) -> Option<f64> {
+    round_numbers::closest_decade(x)
 }
 
 // ---------------------------------------------------------------------------
 // fibonacci — Fibonacci numbers 1, 2, 3, 5, 8, 13, … (start 1, 2).
 // ---------------------------------------------------------------------------
 
-/// Largest Fibonacci number `<= x`. `x < 1` (incl. `x <= 0`) → `0.0`.
+/// Largest Fibonacci number `<= x`. `None` for `x < 1`, below the least
+/// member, for NaN and for an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn floor_fibonacci(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    floor_fibonacci_val(x)
+pub(crate) fn floor_fibonacci(x: f64) -> Option<f64> {
+    round_numbers::floor_fibonacci(x)
 }
 
-/// Smallest Fibonacci number `>= x`. `x <= 0` → `0.0`.
+/// Smallest Fibonacci number `>= x`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn ceiling_fibonacci(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    ceiling_fibonacci_val(x)
+pub(crate) fn ceiling_fibonacci(x: f64) -> Option<f64> {
+    round_numbers::ceiling_fibonacci(x)
 }
 
-/// Fibonacci number nearest to `x` by absolute distance (ties → floor).
-/// `x <= 0` → `0.0`.
+/// Fibonacci number nearest to `x` by absolute distance (ties → floor);
+/// `1.0` for `x` in `(0, 1)`, the only candidate. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn closest_fibonacci(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    pick_closest(x, floor_fibonacci_val(x), ceiling_fibonacci_val(x))
+pub(crate) fn closest_fibonacci(x: f64) -> Option<f64> {
+    round_numbers::closest_fibonacci(x)
 }
 
 // ---------------------------------------------------------------------------
 // binomial — powers of two (2^n).
 // ---------------------------------------------------------------------------
 
-/// Largest power of two `<= x`: `2^floor(log2(x))`. `x <= 0` → `0.0`.
+/// Largest power of two `<= x`: `2^floor(log2(x))`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn floor_binomial(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    floor_pow2(x)
+pub(crate) fn floor_binomial(x: f64) -> Option<f64> {
+    round_numbers::floor_binomial(x)
 }
 
-/// Smallest power of two `>= x`: `2^ceil(log2(x))`. `x <= 0` → `0.0`.
+/// Smallest power of two `>= x`: `2^ceil(log2(x))`. `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn ceiling_binomial(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let lo = floor_pow2(x);
-    if lo == x { lo } else { lo * 2.0 }
+pub(crate) fn ceiling_binomial(x: f64) -> Option<f64> {
+    round_numbers::ceiling_binomial(x)
 }
 
-/// Power of two nearest to `x` by absolute distance (ties → floor).
-/// `x <= 0` → `0.0`.
+/// Power of two nearest to `x` by absolute distance (ties → floor). `None` for `x <= 0`, NaN or an infinity.
 #[polydat::polydat_node(category = Math)]
-pub(crate) fn closest_binomial(x: f64) -> f64 {
-    if !positive_finite(x) {
-        return 0.0;
-    }
-    let lo = floor_pow2(x);
-    let hi = if lo == x { lo } else { lo * 2.0 };
-    pick_closest(x, lo, hi)
+pub(crate) fn closest_binomial(x: f64) -> Option<f64> {
+    round_numbers::closest_binomial(x)
 }
 
 // ---------------------------------------------------------------------------
@@ -202,10 +161,15 @@ mod tests {
     use super::*;
     use polydat::ast::{PolydatNode, Value};
 
-    fn run1(node: &dyn PolydatNode, x: f64) -> f64 {
+    fn answer1(node: &dyn PolydatNode, x: f64) -> Value {
         let mut out = [Value::None];
         node.eval(&[Value::F64(x)], &mut out);
-        out[0].as_f64()
+        let [answer] = out;
+        answer
+    }
+
+    fn run1(node: &dyn PolydatNode, x: f64) -> f64 {
+        answer1(node, x).as_f64()
     }
 
     fn run2(node: &dyn PolydatNode, x: f64, interval: f64) -> f64 {
@@ -256,8 +220,11 @@ mod tests {
     }
 
     #[test]
-    fn fibonacci_floor_below_one_is_zero() {
-        assert_eq!(run1(&FloorFibonacci::new(), 0.5), 0.0);
+    fn fibonacci_below_one_has_no_floor() {
+        // No member of 1, 2, 3, … is at most 0.5; the nearest is 1.
+        assert_eq!(answer1(&FloorFibonacci::new(), 0.5), Value::None);
+        assert_eq!(run1(&CeilingFibonacci::new(), 0.5), 1.0);
+        assert_eq!(run1(&ClosestFibonacci::new(), 0.3), 1.0);
     }
 
     #[test]
@@ -282,14 +249,14 @@ mod tests {
 
     // ── non-positive / non-finite edges ───────────────────
     #[test]
-    fn non_positive_inputs_are_zero() {
-        assert_eq!(run1(&FloorBase10::new(), 0.0), 0.0);
-        assert_eq!(run1(&FloorBase10::new(), -5.0), 0.0);
-        assert_eq!(run1(&CeilingBinomial::new(), -1.0), 0.0);
-        assert_eq!(run1(&ClosestFibonacci::new(), 0.0), 0.0);
-        assert_eq!(run1(&ClosestDecade::new(), -1000.0), 0.0);
-        assert_eq!(run1(&FloorBase10::new(), f64::INFINITY), 0.0);
-        assert_eq!(run1(&FloorBinomial::new(), f64::NAN), 0.0);
+    fn non_positive_and_non_finite_inputs_are_none() {
+        assert_eq!(answer1(&FloorBase10::new(), 0.0), Value::None);
+        assert_eq!(answer1(&FloorBase10::new(), -5.0), Value::None);
+        assert_eq!(answer1(&CeilingBinomial::new(), -1.0), Value::None);
+        assert_eq!(answer1(&ClosestFibonacci::new(), 0.0), Value::None);
+        assert_eq!(answer1(&ClosestDecade::new(), -1000.0), Value::None);
+        assert_eq!(answer1(&FloorBase10::new(), f64::INFINITY), Value::None);
+        assert_eq!(answer1(&FloorBinomial::new(), f64::NAN), Value::None);
     }
 
     // ── general interval rounders ─────────────────────────

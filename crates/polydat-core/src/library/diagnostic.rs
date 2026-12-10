@@ -163,12 +163,14 @@ fn fft_analyze(
             }
             if let Some(ref mut writer) = out.writer {
                 use std::io::Write;
+                // A window holds at least two samples, so there are at
+                // least two bins: the DC one and the fundamental.
                 let json = serde_json::json!({
                     "window_size": n,
+                    "dc": magnitudes[0],
+                    "fundamental": magnitudes[1],
                     "magnitudes": magnitudes,
                     "phases": phases,
-                    "dc": magnitudes.first().copied().unwrap_or(0.0),
-                    "fundamental": magnitudes.get(1).copied().unwrap_or(0.0),
                 });
                 let _ = writeln!(writer, "{}", json);
                 let _ = writer.flush();

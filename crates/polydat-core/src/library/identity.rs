@@ -116,15 +116,13 @@ fn const_str_compiled(
     _engine: crate::Engine,
 ) -> crate::ast::CompiledSlotKit {
     let (ptr, len) = crate::kernel::static_pair(crate::kernel::StaticInterner::intern(&node.value));
-    crate::ast::CompiledSlotKit {
-        scratch: Vec::new(),
-        op: Box::new(
-            move |_inputs: &[u64], outputs: &mut [u64], _scratch: &mut [crate::ast::ScratchBuf]| {
-                outputs[0] = ptr;
-                outputs[1] = len;
-            },
-        ),
-    }
+    crate::ast::CompiledSlotKit::new(
+        Vec::new(),
+        move |_inputs: &[u64], outputs: &mut [u64], _scratch: &mut [crate::ast::ScratchBuf]| {
+            outputs[0] = ptr;
+            outputs[1] = len;
+        },
+    )
 }
 
 #[crate::polydat_node(category = Diagnostic, compiled_slot = const_str_compiled)]

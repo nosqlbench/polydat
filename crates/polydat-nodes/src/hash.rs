@@ -69,16 +69,14 @@ fn xxh3(input: u64) -> u64 {
 /// Combines hashing and modular reduction in a single node. Use when
 /// you need a bounded integer directly, for example selecting a row
 /// index: `hash_range(cycle, 1_000_000)` gives a uniformly distributed
-/// key in [0, 1M).
+/// key in [0, 1M). `max` is at least 1: the empty range `[0, 0)` has no
+/// value to answer for any input, so a `max` of 0 is refused when the
+/// program is built.
 ///
 /// JIT level: P3 (Fully inlined Cranelift native IR).
 #[polydat::polydat_node(category = Hashing)]
-fn hash_range(input: u64, max: Const<u64>) -> u64 {
-    if *max == 0 {
-        0
-    } else {
-        splitmix64_u64(input) % *max
-    }
+fn hash_range(input: u64, #[constraint(NonZeroU64)] max: Const<u64>) -> u64 {
+    splitmix64_u64(input) % *max
 }
 
 impl FusedNode for HashRange {

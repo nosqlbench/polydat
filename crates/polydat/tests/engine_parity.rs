@@ -678,15 +678,18 @@ fn a_slot_kit_node_reports_the_tier_it_runs_on() {
 }
 
 /// A variadic node called with no wires answers its declared identity,
-/// on every engine.
+/// on every engine, and one that declares a minimum of wires is refused
+/// with fewer, on every engine: `min()` and `max()` have no answer, the
+/// least or greatest of no values.
 ///
 /// `FuncSig.identity` is where the identity is declared, and the native
 /// lowering writes it as a constant — a second copy of the same fact,
-/// which can drift: writing `max`'s identity `0` into `min`'s arm would
-/// make `min()` answer `u64::MAX` on the interpreter and `0` on native.
+/// which can drift: writing `product`'s identity `1` into `sum`'s arm
+/// would make `sum()` answer `0` on the interpreter and `1` on native.
 ///
 /// The registry is the oracle here rather than a table in this file,
-/// so a variadic added with an identity is covered the day it is added.
+/// so a variadic added with an identity or a minimum is covered the day
+/// it is added.
 #[test]
 fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
     use polydat::dsl::compile::compile_polydat_with;
@@ -699,9 +702,23 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
         .filter_map(|s| s.identity.map(|id| (s.name, id)))
         .collect();
     assert!(
-        variadics.len() >= 4,
-        "expected sum/product/min/max at least, found {variadics:?}"
+        variadics.len() >= 2,
+        "expected sum/product at least, found {variadics:?}"
     );
+    let at_least_one: Vec<&str> = registry::registry()
+        .into_iter()
+        .filter(|s| !s.name.starts_with("__") && s.identity.is_none())
+        .filter(
+            |s| matches!(s.arity, registry::Arity::VariadicWires { min_wires } if min_wires >= 1),
+        )
+        .map(|s| s.name)
+        .collect();
+    for name in ["min", "max"] {
+        assert!(
+            at_least_one.contains(&name),
+            "`{name}` declares no minimum of wires: {at_least_one:?}"
+        );
+    }
 
     let mut engines = vec![
         Engine::Interpreter(JitMode::Off),
@@ -729,6 +746,18 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
                 polydat::ast::Value::U64(identity),
                 "{name}() on {engine} is not the declared identity"
             );
+        }
+    }
+    for name in at_least_one {
+        let src = format!("input cycle: u64\nout := {name}()\n");
+        for engine in &engines {
+            match compile_polydat_with(&src, *engine) {
+                Ok(_) => panic!("{name}() built on {engine}, below its declared minimum"),
+                Err(e) => assert!(
+                    e.to_string().contains(&format!("'{name}' takes at least")),
+                    "{name}() on {engine}: {e}"
+                ),
+            }
         }
     }
 }
@@ -1001,6 +1030,7 @@ fn every_constant_reads_the_same_on_every_engine() {
             let edges = match p.slot_type {
                 SlotType::ConstU64 => U64_EDGES,
                 SlotType::ConstF64 => F64_EDGES,
+                SlotType::ConstBool => &["0", "1"],
                 _ => continue,
             };
             for v in edges {

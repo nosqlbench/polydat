@@ -72,14 +72,19 @@ fn f64_mul(a: f64, b: f64) -> f64 {
     a * b
 }
 
+/// `a / b`; `None` when `b` is zero, since a quotient by zero does not
+/// exist. The `/` operator over an `f64`.
 #[polydat::polydat_node(category = Math)]
-fn f64_div(a: f64, b: f64) -> f64 {
-    if b != 0.0 { a / b } else { 0.0 }
+fn f64_div(a: f64, b: f64) -> Option<f64> {
+    (b != 0.0).then(|| a / b)
 }
 
+/// `a % b`, the truncated remainder with the sign of `a`; `None` when
+/// `b` is zero, since a remainder by zero does not exist. The `%`
+/// operator over an `f64`.
 #[polydat::polydat_node(category = Math)]
-fn f64_mod(a: f64, b: f64) -> f64 {
-    if b != 0.0 { a % b } else { 0.0 }
+fn f64_mod(a: f64, b: f64) -> Option<f64> {
+    (b != 0.0).then(|| a % b)
 }
 
 // --- Binary f64 math functions ---

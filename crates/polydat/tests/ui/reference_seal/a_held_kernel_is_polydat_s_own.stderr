@@ -1,0 +1,28 @@
+error[E0277]: the trait bound `Swapping: kernel::assign::held::Form` is not satisfied
+  --> tests/ui/reference_seal/a_held_kernel_is_polydat_s_own.rs:13:21
+   |
+13 | impl HeldKernel for Swapping {
+   |                     ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `kernel::assign::held::Form` is not implemented for `Swapping`
+  --> tests/ui/reference_seal/a_held_kernel_is_polydat_s_own.rs:8:1
+   |
+ 8 | struct Swapping {
+   | ^^^^^^^^^^^^^^^
+help: the following other types implement trait `kernel::assign::held::Form`
+  --> $WORKSPACE/crates/polydat-core/src/kernel/assign.rs
+   |
+   | impl<'k, 'o> held::Form for &'k mut (dyn Kernel + 'o) {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&'k mut (dyn Kernel + 'o)`
+...
+   | impl held::Form for Box<dyn Kernel> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<(dyn Kernel + 'static)>`
+note: required by a bound in `HeldKernel`
+  --> $WORKSPACE/crates/polydat-core/src/kernel/assign.rs
+   |
+   | pub trait HeldKernel: held::Form {
+   |                       ^^^^^^^^^^ required by this bound in `HeldKernel`
+   = note: `HeldKernel` is a "sealed trait", because to implement it you also need to implement `polydat::kernel::assign::held::Form`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             &'k mut (dyn polydat::Kernel + 'o)
+             std::boxed::Box<(dyn polydat::Kernel + 'static)>

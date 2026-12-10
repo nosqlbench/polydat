@@ -213,8 +213,8 @@ fn n_of(
 /// `n_of`'s relation between its two constants. Node-level because no
 /// per-parameter constraint can compare two parameters.
 fn n_of_validate(_name: &str, consts: &[polydat::dsl::factory::ConstArg]) -> Result<(), String> {
-    let n = consts.first().map(|c| c.as_u64()).unwrap_or(0);
-    let m = consts.get(1).map(|c| c.as_u64()).unwrap_or(0);
+    let n = polydat::dsl::factory::const_or(consts, 0, "n", 0u64)?;
+    let m = polydat::dsl::factory::const_or(consts, 1, "m", 0u64)?;
     if n > m {
         return Err(format!("n ({n}) must be <= m ({m})"));
     }

@@ -73,7 +73,7 @@ pub use api::{
     Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, SharedCellError,
     TraverseError, WireKey, WriteError, WriteThroughError,
 };
-pub use assign::{Assigner, Assignment, CoordinateRef, ExternRef, RegisterCoordinateRef};
+pub use assign::{Assigner, CoordinateRef, ExternRef, HeldKernel, RegisterCoordinateRef};
 pub(crate) use assign::{PutPlan, RegisterPutPlan};
 pub use engines::*;
 pub(crate) use fold::FoldKey;

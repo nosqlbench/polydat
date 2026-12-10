@@ -64,6 +64,7 @@ mod tests {
                     crate::ast::SlotType::ConstU64 => consts.push(ConstArg::Int(1)),
                     crate::ast::SlotType::ConstF64 => consts.push(ConstArg::Float(1.0)),
                     crate::ast::SlotType::ConstStr => consts.push(ConstArg::Str("test".into())),
+                    crate::ast::SlotType::ConstBool => consts.push(ConstArg::Int(1)),
                     crate::ast::SlotType::ConstVecU64 => consts.push(ConstArg::Int(1)),
                     crate::ast::SlotType::ConstVecF64 => consts.push(ConstArg::Float(1.0)),
                     crate::ast::SlotType::ConstVec => consts.push(ConstArg::Int(1)),

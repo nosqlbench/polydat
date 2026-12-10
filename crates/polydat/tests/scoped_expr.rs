@@ -193,3 +193,31 @@ fn returning_casts_and_is_true_reads_each_truth_form() {
         assert!(half.is_true(), "{engine}: F64 nonzero is true");
     }
 }
+
+/// `is_true` reads any value by the one truth rule a tile's branch is
+/// decided by (polytile.md §5.8), on every engine: an empty string,
+/// JSON array or vector is false, and a value with no `u64` reading is
+/// read, not a panic.
+#[test]
+fn is_true_reads_every_value_by_the_one_truth_rule() {
+    for engine in every_engine() {
+        let parent = parent(engine);
+        for (expr, truth) in [
+            ("40 > 0", true),
+            ("40 > 50", false),
+            ("\"\"", false),
+            ("\"x\"", true),
+            ("json_array()", false),
+            ("json_array(1)", true),
+            ("json_object()", false),
+            ("str_to_vec_i64(\"[]\")", false),
+            ("str_to_vec_i64(\"[0]\")", true),
+        ] {
+            let mut matter = GraphMatter::new();
+            matter.bind(ExprStub::parse("__t", expr).expect(expr).volatile());
+            let mut scoped = ScopedExpr::bind(parent.as_ref(), "__t", matter)
+                .unwrap_or_else(|e| panic!("{engine}: {expr}: {e}"));
+            assert_eq!(scoped.is_true(), truth, "{engine}: {expr}");
+        }
+    }
+}

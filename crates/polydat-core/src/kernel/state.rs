@@ -578,17 +578,26 @@ impl PolydatKernel {
                 }
                 continue;
             };
-            // A slot bound to a parent's broadcast cell reads the
-            // parent's output and is no target, as `set_input` refuses
-            // it on every engine.
-            if self.state.writes_read_only(idx) {
-                return Err(crate::kernel::WriteThroughError::Write {
-                    cell: wt.export_name.clone(),
-                    error: crate::kernel::WriteError::ReadOnly {
-                        slot: wt.export_name.clone(),
-                    },
-                });
-            }
+            // Type-stability boundary (doc above): the type is the
+            // cell's, as on every engine; a slot no cell is bound to is
+            // checked against its own. A slot bound to a parent's
+            // broadcast cell reads the parent's output and is no target,
+            // as `set_input` refuses it on every engine.
+            let slot_type = match self.state.slot_writes(idx) {
+                crate::kernel::engines::SlotWrites::Typed(ty) => ty,
+                crate::kernel::engines::SlotWrites::Declared => self
+                    .program
+                    .input_slot_type_by_idx(idx)
+                    .expect("write-through idx resolved from find_input"),
+                crate::kernel::engines::SlotWrites::ReadOnly => {
+                    return Err(crate::kernel::WriteThroughError::Write {
+                        cell: wt.export_name.clone(),
+                        error: crate::kernel::WriteError::ReadOnly {
+                            slot: wt.export_name.clone(),
+                        },
+                    });
+                }
+            };
             let value = self.state.pull(&self.program, &wt.source_output).clone();
             if debug {
                 crate::library::support::audit::debug(&format!(
@@ -597,16 +606,8 @@ impl PolydatKernel {
                     value.to_display_string()
                 ));
             }
-            // Type-stability boundary (doc above): match passes,
-            // catalog adapters heal (widening), anything else errors
-            // HERE — at the write, with the full story. The type is
-            // the cell's, as on every engine; a slot no cell is bound
-            // to is checked against its own.
-            let slot_type = self
-                .state
-                .write_type(idx)
-                .or_else(|| self.program.input_slot_type_by_idx(idx))
-                .expect("write-through idx resolved from find_input");
+            // Match passes, catalog adapters heal (widening), anything
+            // else errors HERE — at the write, with the full story.
             let value =
                 check_write_through_type(&wt.export_name, &wt.source_output, slot_type, value)?;
             pending.push((idx, value));
@@ -726,9 +727,11 @@ impl PolydatKernel {
         self.state.set_inputs(&coords[..n]);
     }
 
-    /// Put one `u64` coordinate and leave the others unwritten
-    /// ([`Kernel::put`](crate::kernel::Kernel::put)).
-    pub fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
+    /// Put one `u64` coordinate and leave the others unwritten: the
+    /// interpreter's `KernelInternals::put_resolved`, which an
+    /// [`Assigner`](crate::kernel::Assigner) bound to this kernel
+    /// reaches with a reference this kernel resolved.
+    pub(crate) fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
         let index = coordinate.index();
         assert!(
             index < self.program.coord_count(),
@@ -738,9 +741,9 @@ impl PolydatKernel {
         self.state.set_coordinate(index, value);
     }
 
-    /// Put one register coordinate and leave the others unwritten
-    /// ([`Kernel::put_register`](crate::kernel::Kernel::put_register)).
-    pub fn put_register(
+    /// Put one register coordinate and leave the others unwritten: the
+    /// interpreter's `KernelInternals::put_register_resolved`.
+    pub(crate) fn put_register(
         &mut self,
         coordinate: crate::kernel::RegisterCoordinateRef,
         word: crate::ast::Bits128,

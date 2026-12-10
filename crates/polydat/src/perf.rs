@@ -356,11 +356,11 @@ impl RungResult {
 struct Rung {
     group: String,
     engine: String,
-    kernel: Box<dyn Kernel>,
+    /// The kernel, bound to the cycle input, which is resolved once:
+    /// the one coordinate a cycle puts.
+    drive: polydat::kernel::Assigner<Box<dyn Kernel>>,
     coords: Vec<u64>,
     cycle_at: usize,
-    /// The cycle input, resolved once: the one coordinate a cycle puts.
-    cycle: polydat::kernel::CoordinateRef,
     outputs: Vec<usize>,
 }
 
@@ -373,9 +373,9 @@ impl Rung {
     #[inline]
     fn step(&mut self) {
         self.coords[self.cycle_at] = self.coords[self.cycle_at].wrapping_add(1);
-        self.kernel.put(self.cycle, self.coords[self.cycle_at]);
+        self.drive.put_at(0, self.coords[self.cycle_at]);
         for &o in &self.outputs {
-            black_box(self.kernel.pull_at(o));
+            black_box(self.drive.kernel().pull_at(o));
         }
     }
 
@@ -587,16 +587,14 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
             // one that moves.
             let mut kernel = kernel;
             kernel.set_inputs(&coords);
-            let cycle = kernel
-                .coordinate(&g.cycle)
+            let drive = polydat::kernel::Assigner::bind(kernel, &[g.cycle.as_str()], &[], &[])
                 .map_err(|e| format!("group `{}`: the input to cycle: {e}", g.name))?;
             rungs.push(Rung {
                 group: g.name.clone(),
                 engine: e.clone(),
-                kernel,
+                drive,
                 coords,
                 cycle_at,
-                cycle,
                 outputs,
             });
         }

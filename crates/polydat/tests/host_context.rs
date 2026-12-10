@@ -129,7 +129,11 @@ fn build(
             chain,
         }),
         "host_resource" => {
-            let key = consts.first().map(|c| c.as_str()).unwrap_or("").to_string();
+            let key = consts
+                .first()
+                .and_then(ConstArg::as_str)
+                .expect("the factory checked `key` is a string")
+                .to_string();
             Box::new(ResourceRead {
                 meta: NodeMeta {
                     name: name.into(),

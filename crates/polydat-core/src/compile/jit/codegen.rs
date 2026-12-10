@@ -102,157 +102,96 @@ extern "C" fn jit_ln(bits: u64) -> u64 {
 extern "C" fn jit_exp(bits: u64) -> u64 {
     guarded(|| f64::from_bits(bits).exp().to_bits())
 }
+/// A round-number selector's answer as the bits native code tests: the
+/// value, or NaN for `None`, which no selector answers for a value
+/// (`JitOp::MathUnary`).
+#[inline]
+fn selector_bits(answer: Option<f64>) -> u64 {
+    answer.unwrap_or(f64::NAN).to_bits()
+}
+
 extern "C" fn jit_floor_base10(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            floor_pow10(x)
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::floor_base10(f64::from_bits(
+            bits,
+        )))
     })
 }
 extern "C" fn jit_ceiling_base10(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let lo = floor_pow10(x);
-            if lo == x { lo } else { lo * 10.0 }
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::ceiling_base10(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_closest_base10(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let lo = floor_pow10(x);
-            let hi = if lo == x { lo } else { lo * 10.0 };
-            pick_closest(x, lo, hi)
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::closest_base10(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_floor_decade(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let base = floor_pow10(x);
-            (x / base).floor() * base
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::floor_decade(f64::from_bits(
+            bits,
+        )))
     })
 }
 extern "C" fn jit_ceiling_decade(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let base = floor_pow10(x);
-            (x / base).ceil() * base
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::ceiling_decade(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_closest_decade(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let base = floor_pow10(x);
-            (x / base).round() * base
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::closest_decade(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_floor_binomial(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            floor_pow2(x)
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::floor_binomial(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_ceiling_binomial(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let lo = floor_pow2(x);
-            if lo == x { lo } else { lo * 2.0 }
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::ceiling_binomial(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_closest_binomial(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            let lo = floor_pow2(x);
-            let hi = if lo == x { lo } else { lo * 2.0 };
-            pick_closest(x, lo, hi)
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::closest_binomial(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_floor_fibonacci(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            floor_fibonacci_val(x)
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::floor_fibonacci(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_ceiling_fibonacci(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            ceiling_fibonacci_val(x)
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::ceiling_fibonacci(
+            f64::from_bits(bits),
+        ))
     })
 }
 extern "C" fn jit_closest_fibonacci(bits: u64) -> u64 {
     guarded(|| {
-        use crate::numeric::round_numbers::*;
-        let x = f64::from_bits(bits);
-        let r = if !positive_finite(x) {
-            0.0
-        } else {
-            pick_closest(x, floor_fibonacci_val(x), ceiling_fibonacci_val(x))
-        };
-        r.to_bits()
+        selector_bits(crate::numeric::round_numbers::closest_fibonacci(
+            f64::from_bits(bits),
+        ))
     })
 }
 
@@ -538,8 +477,9 @@ impl Drop for JmpBufGuard {
 ///
 /// Both entry/exit paths flow through the [`JmpBufGuard`] so a
 /// panic from inside `f()` that isn't a JIT violation still
-/// restores the outer slot correctly.
-pub(crate) fn invoke_with_catch<F: FnOnce()>(f: F) {
+/// restores the outer slot correctly. Returns what `f` returns: where
+/// a segment's code left ([`NativeFn`]).
+pub(crate) fn invoke_with_catch<R, F: FnOnce() -> R>(f: F) -> R {
     use std::mem::MaybeUninit;
     let mut buf: MaybeUninit<JitJmpBuf> = MaybeUninit::uninit();
     let buf_ptr = buf.as_mut_ptr();
@@ -555,7 +495,7 @@ pub(crate) fn invoke_with_catch<F: FnOnce()>(f: F) {
     #[cfg(windows)]
     let jmpval = unsafe { _setjmp(buf_ptr, std::ptr::null_mut()) };
     if jmpval == 0 {
-        f();
+        f()
     } else {
         // longjmp return. The guard will restore the outer
         // slot when this frame exits; drain the violation
@@ -614,12 +554,13 @@ extern "C" fn jit_div_zero_fail(kind: u64) -> u64 {
     );
 }
 
-/// `f64_mod` natively: the body itself, since Rust's `%` on floats is
-/// the truncated remainder with the dividend's sign, which no sequence
-/// of Cranelift float instructions reproduces for every input.
+/// `f64_mod` natively: the body's remainder, since Rust's `%` on floats
+/// is the truncated remainder with the dividend's sign, which no
+/// sequence of Cranelift float instructions reproduces for every input.
+/// The code tests for a zero divisor, whose answer is `None`, before it
+/// calls this.
 extern "C" fn jit_f64_mod(a_bits: u64, b_bits: u64) -> u64 {
-    let (a, b) = (f64::from_bits(a_bits), f64::from_bits(b_bits));
-    (if b != 0.0 { a % b } else { 0.0 }).to_bits()
+    (f64::from_bits(a_bits) % f64::from_bits(b_bits)).to_bits()
 }
 
 /// Extern function: longjmp back to the enclosing wrapper with
@@ -689,13 +630,23 @@ fn guarded<T>(body: impl FnOnce() -> T) -> T {
 }
 
 /// A node's slot kit as native code holds it: shared by every kernel
-/// compiled from the program, compared by identity.
+/// compiled from the program, compared by identity, with the name of
+/// the node it belongs to, which the pure native tier's failure names
+/// when the kit answers `None`.
 #[derive(Clone)]
-pub struct SlotKitRef(pub std::sync::Arc<crate::ast::CompiledSlotKit>);
+pub struct SlotKitRef {
+    /// The kit.
+    pub kit: std::sync::Arc<crate::ast::CompiledSlotKit>,
+    /// The name of the node whose kit it is.
+    pub node: std::sync::Arc<str>,
+}
 
 impl SlotKitRef {
-    fn new(kit: crate::ast::CompiledSlotKit) -> Self {
-        SlotKitRef(std::sync::Arc::new(kit))
+    fn new(kit: crate::ast::CompiledSlotKit, node: &str) -> Self {
+        SlotKitRef {
+            kit: std::sync::Arc::new(kit),
+            node: node.into(),
+        }
     }
 }
 
@@ -703,16 +654,17 @@ impl std::fmt::Debug for SlotKitRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "SlotKitRef({:p}, {} scratch)",
-            std::sync::Arc::as_ptr(&self.0),
-            self.0.scratch.len()
+            "SlotKitRef({}, {:p}, {} scratch)",
+            self.node,
+            std::sync::Arc::as_ptr(&self.kit),
+            self.kit.scratch.len()
         )
     }
 }
 
 impl PartialEq for SlotKitRef {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        std::sync::Arc::ptr_eq(&self.kit, &other.kit)
     }
 }
 
@@ -720,15 +672,17 @@ impl PartialEq for SlotKitRef {
 /// inputs gathered into the native frame, outputs to scatter from it,
 /// and the state's scratch entries from `base`. A panic in the closure
 /// is the node's own failure and is re-raised through the longjmp path
-/// like every other helper's.
+/// like every other helper's. The closure of a kit that may answer
+/// `None` is called through [`jit_slot_call_maybe`].
 ///
 /// # Safety
-/// Called only from generated code, which passes the kit the step was
-/// compiled with (kept alive by the code that calls it), frame arrays
-/// of the stated lengths, and the scratch the calling state owns, laid
-/// out as the builder placed the kit's entries.
+/// Called only from generated code, which passes the closure of the
+/// kit the step was compiled with (kept alive by the code that calls
+/// it), frame arrays of the stated lengths, and the scratch the calling
+/// state owns, laid out as the builder placed the kit's entries.
+#[allow(clippy::too_many_arguments)]
 extern "C" fn jit_slot_call(
-    kit: *const crate::ast::CompiledSlotKit,
+    op: *const crate::ast::CompiledSlotOp,
     inputs: *const u64,
     n_in: u64,
     outputs: *mut u64,
@@ -738,12 +692,68 @@ extern "C" fn jit_slot_call(
     n_scratch: u64,
 ) {
     guarded(|| unsafe {
-        let kit = &*kit;
         let ins = std::slice::from_raw_parts(inputs, n_in as usize);
         let outs = std::slice::from_raw_parts_mut(outputs, n_out as usize);
         let sc = std::slice::from_raw_parts_mut(scratch.add(base as usize), n_scratch as usize);
-        (kit.op)(ins, outs, sc)
+        (*op)(ins, outs, sc)
     })
+}
+
+/// [`jit_slot_call`] for the closure of a kit that may answer `None`
+/// ([`SlotOp::MayAnswerNone`](crate::ast::SlotOp::MayAnswerNone)):
+/// returns `1` when it wrote a value and `0` when it answered `None`,
+/// having written nothing, which the code then tests.
+///
+/// # Safety
+/// As for [`jit_slot_call`].
+#[allow(clippy::too_many_arguments)]
+extern "C" fn jit_slot_call_maybe(
+    op: *const crate::ast::CompiledSlotMaybeOp,
+    inputs: *const u64,
+    n_in: u64,
+    outputs: *mut u64,
+    n_out: u64,
+    scratch: *mut crate::ast::ScratchBuf,
+    base: u64,
+    n_scratch: u64,
+) -> u64 {
+    guarded(|| unsafe {
+        let ins = std::slice::from_raw_parts(inputs, n_in as usize);
+        let outs = std::slice::from_raw_parts_mut(outputs, n_out as usize);
+        let sc = std::slice::from_raw_parts_mut(scratch.add(base as usize), n_scratch as usize);
+        (*op)(ins, outs, sc) as u64
+    })
+}
+
+/// The failure of a kit that answered `None` on the pure native tier,
+/// which keeps no `None` (engines.md §3.3): the node's own failure,
+/// raised through the longjmp path and named by the node's name, which
+/// the code passes as the bytes of its [`SlotKitRef::node`].
+///
+/// # Safety
+/// Called only from generated code, with the pointer and length of a
+/// name the code's kits keep alive.
+extern "C" fn jit_answered_none(name_ptr: u64, name_len: u64) -> u64 {
+    let name = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+            name_ptr as usize as *const u8,
+            name_len as usize,
+        ))
+    };
+    jit_violation_longjmp(answered_none_message(name))
+}
+
+/// The pure native tier's failure for a node that answered `None`,
+/// naming it: raised through [`jit_answered_none`] for a kit, and by the
+/// kernel for a dedicated operation that left its code
+/// ([`NativeDispatchLeavingFn`]).
+pub(crate) fn answered_none_message(name: &str) -> String {
+    format!(
+        "{name} answered None on the pure native tier, which cannot carry a `None`: every \
+         step is native code and there is no closure to keep one. Run this program on \
+         `native`, which answers None here as the interpreter does \
+         (docs/design/engines.md §3.3)"
+    )
 }
 
 impl JitOp {
@@ -755,12 +765,53 @@ impl JitOp {
         }
     }
 
+    /// Whether the step may answer `None` for present inputs and says
+    /// so: a slot call of a kit whose closure is
+    /// [`SlotOp::MayAnswerNone`](crate::ast::SlotOp::MayAnswerNone), or
+    /// a dedicated operation that tests for its node's `None`
+    /// ([`JitOp::leaves_on_none`]). Native code leaves its run at such
+    /// a step when it does.
+    pub fn says_none(&self) -> bool {
+        match self {
+            JitOp::SlotCall { kit, .. } => kit.kit.op.may_answer_none(),
+            op => op.leaves_on_none(),
+        }
+    }
+
+    /// Whether the step is a dedicated operation that may answer `None`
+    /// for present inputs: a division or remainder by zero, a checked
+    /// operation out of range, NaN to an integer, a multiple of zero, a
+    /// round-number selector of a value that is not positive and finite
+    /// (none_semantics.md, "Nodes that answer None"). Its code tests for
+    /// the `None` with one compare and branch, and leaves there with the
+    /// step's position plus one, in the straight form and the dispatched
+    /// form alike, calling nothing.
+    pub fn leaves_on_none(&self) -> bool {
+        match self {
+            JitOp::U64Div2
+            | JitOp::U64Mod2
+            | JitOp::F64Div
+            | JitOp::F64Mod
+            | JitOp::CheckedAdd
+            | JitOp::CheckedSub
+            | JitOp::CheckedMul
+            | JitOp::CeilToMultiple
+            | JitOp::MultiplesAtLeast
+            | JitOp::F64ToU64
+            | JitOp::RoundToU64
+            | JitOp::FloorToU64
+            | JitOp::CeilToU64 => true,
+            JitOp::MathUnary(idx) => *idx >= 10,
+            _ => false,
+        }
+    }
+
     /// The scratch entries the step needs in the state that runs it.
     pub(crate) fn scratch_elems(&self) -> &[crate::ast::ScratchElem] {
         const STR_ENTRY: [crate::ast::ScratchElem; 1] = [crate::ast::ScratchElem::Str];
         const F32_ENTRY: [crate::ast::ScratchElem; 1] = [crate::ast::ScratchElem::F32];
         match self {
-            JitOp::SlotCall { kit, .. } | JitOp::Convert { kit, .. } => &kit.0.scratch,
+            JitOp::SlotCall { kit, .. } | JitOp::Convert { kit, .. } => &kit.kit.scratch,
             JitOp::U64ToStr { .. }
             | JitOp::I64ToStr { .. }
             | JitOp::F64ToStr { .. }
@@ -1223,10 +1274,12 @@ fn conversion_op(node: &dyn PolydatNode) -> Option<JitOp> {
     Some(JitOp::Convert {
         from,
         to,
-        kit: SlotKitRef::new(crate::ast::CompiledSlotKit {
-            scratch: Vec::new(),
-            op: Box::new(move |inputs, outputs, _| op(inputs, outputs)),
-        }),
+        kit: SlotKitRef::new(
+            crate::ast::CompiledSlotKit::new(Vec::new(), move |inputs, outputs, _| {
+                op(inputs, outputs)
+            }),
+            &meta.name,
+        ),
         scratch_base: 0,
     })
 }
@@ -1249,7 +1302,7 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
     let ref_copy = |ty: crate::ast::PortType| {
         crate::compile::assembly::ref_copy_kit(ty)
             .map(|kit| JitOp::SlotCall {
-                kit: SlotKitRef::new(kit),
+                kit: SlotKitRef::new(kit, &node.meta().name),
                 scratch_base: 0,
             })
             .unwrap_or(JitOp::Fallback)
@@ -1334,16 +1387,18 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
         crate::compile::select::Engine::Native(crate::compile::select::Provenance::Auto),
     ) {
         return JitOp::SlotCall {
-            kit: SlotKitRef::new(kit),
+            kit: SlotKitRef::new(kit, &meta.name),
             scratch_base: 0,
         };
     }
     if let Some(op) = node.compiled_u64() {
         return JitOp::SlotCall {
-            kit: SlotKitRef::new(crate::ast::CompiledSlotKit {
-                scratch: Vec::new(),
-                op: Box::new(move |inputs, outputs, _| op(inputs, outputs)),
-            }),
+            kit: SlotKitRef::new(
+                crate::ast::CompiledSlotKit::new(Vec::new(), move |inputs, outputs, _| {
+                    op(inputs, outputs)
+                }),
+                &meta.name,
+            ),
             scratch_base: 0,
         };
     }
@@ -1385,14 +1440,16 @@ pub enum JitOp {
     // --- f64 ops (values stored as u64 bits in buffer) ---
     /// `output[0] = input[0] as f64 / u64::MAX as f64`  (u64 → f64 bits)
     UnitInterval,
-    /// `output[0] = f64::from_bits(input[0]) as u64`  (f64 bits → u64, truncate)
+    /// `output[0] = f64::from_bits(input[0]) as u64` (truncate,
+    /// saturating); `None` for NaN, which has no integer
     F64ToU64,
     /// `output[0] = f64::from_bits(input[0]).round() as u64`: half
-    /// away from zero, as Rust rounds, then the saturating conversion.
+    /// away from zero, as Rust rounds, then the saturating conversion;
+    /// `None` for NaN
     RoundToU64,
-    /// `output[0] = f64::from_bits(input[0]).floor() as u64`
+    /// `output[0] = f64::from_bits(input[0]).floor() as u64`; `None` for NaN
     FloorToU64,
-    /// `output[0] = f64::from_bits(input[0]).ceil() as u64`
+    /// `output[0] = f64::from_bits(input[0]).ceil() as u64`; `None` for NaN
     CeilToU64,
     /// `output[0] = clamp(f64::from_bits(input[0]), min, max)`  → f64 bits
     ClampF64Const(u64, u64), // min.to_bits(), max.to_bits()
@@ -1415,6 +1472,9 @@ pub enum JitOp {
     /// 13=floor_decade 14=ceiling_decade 15=closest_decade
     /// 16=floor_binomial 17=ceiling_binomial 18=closest_binomial
     /// 19=floor_fibonacci 20=ceiling_fibonacci 21=closest_fibonacci
+    /// The round-number selectors (10 and up) answer `None` for an input
+    /// that is not a positive finite number; their helpers return NaN
+    /// for it, which no selector answers for a value.
     MathUnary(u8),
     /// Binary f64 math function via extern call.
     /// 0=atan2 1=pow 2=round_nearest 3=round_floor 4=round_ceiling
@@ -1427,9 +1487,9 @@ pub enum JitOp {
     U64Sub2,
     /// output = `input[0]` * `input[1]`  (wrapping)
     U64Mul2,
-    /// output = `input[0]` / `input[1]`  (0 if divisor is 0)
+    /// output = `input[0]` / `input[1]`; `None` if the divisor is 0
     U64Div2,
-    /// output = `input[0]` % `input[1]`  (0 if divisor is 0)
+    /// output = `input[0]` % `input[1]`; `None` if the divisor is 0
     U64Mod2,
     /// output = `input[0]` & `input[1]`
     U64And,
@@ -1624,7 +1684,7 @@ pub enum JitOp {
     ConstF64(u64),
 
     // --- Interpolation & Hashing ---
-    /// Hash range: `output[0]` = if max == 0 { 0 } else { hash(`input[0]`) % max }
+    /// Hash range: `output[0]` = hash(`input[0]`) % max, for a nonzero `max`
     HashRangeConst(u64),
     /// Hash interval: `output[0]` = min + (hash(`input[0]`) / MAX) * (max - min)
     HashIntervalConst(u64, u64),
@@ -1664,15 +1724,16 @@ pub enum JitOp {
     VariadicMin,
     /// Variadic maximum across all inputs (unsigned)
     VariadicMax,
-    /// Checked unsigned addition: `output[0]` = a.checked_add(b).unwrap_or(0)
+    /// Checked unsigned addition: `output[0]` = a.checked_add(b); `None` past `u64::MAX`
     CheckedAdd,
-    /// Saturating unsigned subtraction: `output[0]` = a.saturating_sub(b)
+    /// Checked unsigned subtraction: `output[0]` = a.checked_sub(b); `None` below zero
     CheckedSub,
-    /// Checked unsigned multiplication: `output[0]` = a.checked_mul(b).unwrap_or(0)
+    /// Checked unsigned multiplication: `output[0]` = a.checked_mul(b); `None` past `u64::MAX`
     CheckedMul,
-    /// Smallest multiple of multiple >= value: `output[0]` = if m == 0 { v } else { v.div_ceil(m).saturating_mul(m) }
+    /// Smallest multiple of `m` >= `v`: `v.div_ceil(m) * m`; `None` for
+    /// `m == 0` and for a multiple past `u64::MAX`
     CeilToMultiple,
-    /// Multiples at least: `output[0]` = if m == 0 { 0 } else { v.div_ceil(m) }
+    /// Multiples at least: `output[0]` = v.div_ceil(m); `None` for `m == 0`
     MultiplesAtLeast,
 
     // --- Probability & permutations ---
@@ -1737,10 +1798,11 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         }
         "xxhash3" | "xxh3" => JitOp::Hash,
         "hash_range" => {
-            if let Some(&c) = consts.first() {
-                JitOp::HashRangeConst(c)
-            } else {
-                JitOp::Fallback
+            // A `max` of 0 is refused when a program is built; a node a
+            // host builds with one fails in its body, as it does here.
+            match consts.first() {
+                Some(&c) if c != 0 => JitOp::HashRangeConst(c),
+                _ => JitOp::Fallback,
             }
         }
         "hash_interval" => {
@@ -2216,6 +2278,7 @@ pub fn compile_jit_raw(
     nodes: Vec<Box<dyn PolydatNode>>,
 ) -> Result<JitKernelRaw, String> {
     let alone = vec![false; steps.len()];
+    let constant = vec![false; steps.len()];
     compile_jit_raw_with(
         coord_count,
         total_slots,
@@ -2227,13 +2290,15 @@ pub fn compile_jit_raw(
         super::kernels::ScratchPlan::default(),
         Vec::new(),
         alone,
+        constant,
     )
 }
 
 /// The fusion units of a pure-native program (compile::fusion_units):
 /// steps joined where one reads another's output, a volatile step never
-/// with a pure one, and a step marked `alone` (a side channel) in a unit
-/// of its own. A step never shares a unit with one that depends on other
+/// with a pure one, and a step marked `alone` (a side channel, or a
+/// compile-constant step, which the build folds and no run runs) in a
+/// unit of its own. A step never shares a unit with one that depends on other
 /// externs of `unset_read`, the slots of the externs a host can leave
 /// with no value, sorted: a pull is refused for an unset extern only
 /// where its output depends on it. The steps' own order is the
@@ -2300,6 +2365,20 @@ fn pure_units(
     })
 }
 
+/// Which steps are units of their own, and which are side channels a
+/// run may run: a side channel (`alone`) and a compile-constant step
+/// (`constant`) are each a unit of their own, and a constant side
+/// channel, which the build folds and no run runs, is not among the
+/// side channels a write dirties.
+fn units_alone(alone: &[bool], constant: &[bool]) -> (Vec<bool>, Vec<bool>) {
+    let is = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+    let n = alone.len().max(constant.len());
+    (
+        (0..n).map(|i| is(alone, i) || is(constant, i)).collect(),
+        (0..n).map(|i| is(alone, i) && !is(constant, i)).collect(),
+    )
+}
+
 /// Per input slot, the units that read it, directly or not, from the
 /// same per-step lists.
 fn unit_dependents(
@@ -2321,7 +2400,9 @@ fn unit_dependents(
 /// are written through into the buffer at build. `input_dependents` is
 /// per input slot the steps that read it, directly or not; the raw
 /// kernel keeps of it only what a write clears on this mode, the side
-/// channels (`alone`).
+/// channels (`alone`). A step `constant` marks is compile-constant: it
+/// is a unit of its own that no run list holds, since the build folds
+/// it and seeds its slots (`JitCore::fold_constants`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_jit_raw_with(
     coord_count: usize,
@@ -2334,9 +2415,11 @@ pub(crate) fn compile_jit_raw_with(
     scratch: super::kernels::ScratchPlan,
     volatile: Vec<usize>,
     alone: Vec<bool>,
+    constant: Vec<bool>,
 ) -> Result<JitKernelRaw, String> {
     // The dispatched entry, as push-pull has: raw differs in what a
     // write dirties (every unit, a new round) and not in how a pull runs.
+    let (alone, side) = units_alone(&alone, &constant);
     let plan = pure_units(
         &steps,
         total_slots,
@@ -2345,8 +2428,13 @@ pub(crate) fn compile_jit_raw_with(
         &externs.unset_read_slots(),
     );
     let (_, entry, code) = compile_jit_impl(&steps, Some(&plan.units), Some(total_slots))?;
-    let cones =
-        super::kernels::ConePlan::new(&steps, total_slots, &plan, output_map.values().copied());
+    let cones = super::kernels::ConePlan::new(
+        &steps,
+        total_slots,
+        &plan,
+        output_map.values().copied(),
+        &constant,
+    );
     let mut core = JitCore::new(
         total_slots,
         coord_count,
@@ -2359,7 +2447,7 @@ pub(crate) fn compile_jit_raw_with(
         cones,
     );
     core.set_externs(externs);
-    core.set_side_channels(&alone, &unit_dependents(input_dependents, &plan));
+    core.set_side_channels(&side, &unit_dependents(input_dependents, &plan));
     core.engine =
         crate::compile::select::Engine::PureNative(crate::compile::select::Provenance::Raw);
     Ok(JitKernelRaw { core })
@@ -2381,7 +2469,9 @@ pub(crate) fn compile_jit_entry(
     Ok((raw_fn, code))
 }
 
-/// Compile a set of JIT steps into a push+pull (full optimization) native kernel.
+/// Compile a set of JIT steps into a push+pull (full optimization)
+/// native kernel. `alone` and `constant` are as for
+/// [`compile_jit_raw_with`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_jit_push_pull(
     coord_count: usize,
@@ -2394,8 +2484,10 @@ pub(crate) fn compile_jit_push_pull(
     scratch: super::kernels::ScratchPlan,
     volatile: Vec<usize>,
     alone: Vec<bool>,
+    constant: Vec<bool>,
 ) -> Result<JitKernelPushPull, String> {
     let buffer_len = total_slots;
+    let (alone, side) = units_alone(&alone, &constant);
     let plan = pure_units(
         &steps,
         total_slots,
@@ -2407,8 +2499,13 @@ pub(crate) fn compile_jit_push_pull(
     let step_outs: Vec<&[usize]> = steps.iter().map(|(_, _, o)| o.as_slice()).collect();
     let slot_provenance =
         crate::compile::slot_provenance(coord_count, buffer_len, &step_outs, &input_dependents);
-    let cones =
-        super::kernels::ConePlan::new(&steps, total_slots, &plan, output_map.values().copied());
+    let cones = super::kernels::ConePlan::new(
+        &steps,
+        total_slots,
+        &plan,
+        output_map.values().copied(),
+        &constant,
+    );
     let input_dependents = unit_dependents(input_dependents, &plan);
     let mut core = JitCore::new(
         total_slots,
@@ -2424,7 +2521,7 @@ pub(crate) fn compile_jit_push_pull(
     core.set_externs(externs);
     // Push-pull dirties a side channel through `input_dependents`, as
     // it does every unit, so the core keeps no second list.
-    core.set_side_channels(&alone, &[]);
+    core.set_side_channels(&side, &[]);
     Ok(JitKernelPushPull {
         core,
         input_dependents,
@@ -2437,13 +2534,24 @@ pub(crate) fn compile_jit_push_pull(
 
 // ── Core Cranelift IR generation ───────────────────────────
 
-/// A native entry point over a state's slot buffer and scratch.
-pub type NativeFn = unsafe fn(*const u64, *mut u64, *mut crate::ast::ScratchBuf);
+/// A native entry point over a state's slot buffer and scratch. It
+/// returns `0` when it ran every step, and when a step whose kit may
+/// answer `None` for present inputs did ([`JitOp::says_none`]), the
+/// step's position plus one: the code leaves there, with the steps
+/// before it run and the rest not, for the caller to finish over typed
+/// values (engines.md §3.3).
+pub type NativeFn = unsafe fn(*const u64, *mut u64, *mut crate::ast::ScratchBuf) -> u64;
 /// The dispatched variant: after the scratch, a list of unit indices
 /// and its length. The code runs those units, each one block of its
 /// steps, in the list's order, and nothing else.
 pub type NativeDispatchFn =
     unsafe fn(*const u64, *mut u64, *mut crate::ast::ScratchBuf, *const u32, u64, *mut u8);
+/// The dispatched variant of code that may leave at a dedicated
+/// operation's `None` ([`JitOp::leaves_on_none`]): as
+/// [`NativeDispatchFn`], returning `0` when it ran every unit of the
+/// list, and the step's position plus one when it left there.
+pub type NativeDispatchLeavingFn =
+    unsafe fn(*const u64, *mut u64, *mut crate::ast::ScratchBuf, *const u32, u64, *mut u8) -> u64;
 
 /// `(straight_fn, dispatch_fn, code)` — produced by the core JIT
 /// compile: the entry that runs every step in order, the entry that
@@ -2543,6 +2651,8 @@ fn compile_jit_module(
     // A node's slot kit, called from native code (compiled_handles.md §6),
     // and the string producers that write into the step's entry directly.
     jit_builder.symbol("jit_slot_call", jit_slot_call as *const u8);
+    jit_builder.symbol("jit_slot_call_maybe", jit_slot_call_maybe as *const u8);
+    jit_builder.symbol("jit_answered_none", jit_answered_none as *const u8);
     jit_builder.symbol("jit_u64_to_str", jit_u64_to_str as *const u8);
     jit_builder.symbol("jit_i64_to_str", jit_i64_to_str as *const u8);
     jit_builder.symbol("jit_f64_to_str", jit_f64_to_str as *const u8);
@@ -2872,7 +2982,7 @@ fn compile_jit_module(
     }
 
     // Declare extern: jit_slot_call(kit, inputs, n_in, outputs, n_out,
-    // scratch, base, n_scratch)
+    // scratch, base, n_scratch), and jit_slot_call_maybe(…) -> answered
     let slot_call_id = {
         let mut sig = module.make_signature();
         for _ in 0..8 {
@@ -2881,6 +2991,28 @@ fn compile_jit_module(
         module
             .declare_function("jit_slot_call", Linkage::Import, &sig)
             .map_err(|e| format!("declare jit_slot_call: {e}"))?
+    };
+    let slot_call_maybe_id = {
+        let mut sig = module.make_signature();
+        for _ in 0..8 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        module
+            .declare_function("jit_slot_call_maybe", Linkage::Import, &sig)
+            .map_err(|e| format!("declare jit_slot_call_maybe: {e}"))?
+    };
+    // Declare the pure native tier's failure for a kit that answered
+    // `None`: jit_answered_none(name_ptr, name_len) -> u64 (never
+    // returns, but the ABI requires a return type).
+    let answered_none_id = {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        module
+            .declare_function("jit_answered_none", Linkage::Import, &sig)
+            .map_err(|e| format!("declare jit_answered_none: {e}"))?
     };
 
     // Declare the string producers: (scratch, base, buffer, out_slot,
@@ -2993,10 +3125,20 @@ fn compile_jit_module(
         sig.params.push(AbiParam::new(types::I64)); // coords ptr
         sig.params.push(AbiParam::new(types::I64)); // buffer ptr
         sig.params.push(AbiParam::new(types::I64)); // scratch ptr
+        // Whether a step's dedicated operation may answer `None` and
+        // leave the code there; the dispatched form then says where it
+        // left, as the straight form always does.
+        let leaves = steps.iter().any(|(op, _, _)| op.leaves_on_none());
         if dispatch.is_some() {
             sig.params.push(AbiParam::new(types::I64)); // unit list ptr
             sig.params.push(AbiParam::new(types::I64)); // unit count
             sig.params.push(AbiParam::new(types::I64)); // unit clean flags
+        }
+        if dispatch.is_none() || leaves {
+            // Where the code left: 0 for the end, a step's position
+            // plus one for a step that answered `None` (`NativeFn`,
+            // `NativeDispatchLeavingFn`).
+            sig.returns.push(AbiParam::new(types::I64));
         }
         let func_id = module
             .declare_function(
@@ -3033,7 +3175,22 @@ fn compile_jit_module(
             let in_range_fail_ref = module.declare_func_in_func(in_range_fail_id, builder.func);
             let div_zero_fail_ref = module.declare_func_in_func(div_zero_fail_id, builder.func);
             let is_one_of_fail_ref = module.declare_func_in_func(is_one_of_fail_id, builder.func);
-            let slot_call_ref = module.declare_func_in_func(slot_call_id, builder.func);
+            let slot_call_ref = SlotCallRefs {
+                always: module.declare_func_in_func(slot_call_id, builder.func),
+                maybe: module.declare_func_in_func(slot_call_maybe_id, builder.func),
+            };
+            let answered_none_ref = module.declare_func_in_func(answered_none_id, builder.func);
+            // What a step whose kit answered `None` does: the straight
+            // form leaves with the step's position, and the dispatched
+            // form, the pure native tier's, which keeps no `None`, fails
+            // naming the node.
+            let on_none = |step_idx: usize| {
+                if dispatch.is_some() {
+                    OnNone::Fail(answered_none_ref)
+                } else {
+                    OnNone::Leave(step_idx)
+                }
+            };
             let u64_to_str_ref = module.declare_func_in_func(u64_to_str_id, builder.func);
             let i64_to_str_ref = module.declare_func_in_func(i64_to_str_id, builder.func);
             let f64_to_str_ref = module.declare_func_in_func(f64_to_str_id, builder.func);
@@ -3419,27 +3576,25 @@ fn compile_jit_module(
                             let result = builder.ins().fdiv(fval, max_f);
                             store_slot_f64(&mut builder, buffer_ptr, output_slots[0], result);
                         }
-                        JitOp::F64ToU64 => {
+                        JitOp::F64ToU64
+                        | JitOp::RoundToU64
+                        | JitOp::FloorToU64
+                        | JitOp::CeilToU64 => {
+                            // NaN has no integer: the answer is `None`. Every
+                            // number saturates, as `as` does.
                             let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let result = builder.ins().fcvt_to_uint_sat(types::I64, fval);
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::RoundToU64 => {
-                            let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let rounded = round_half_away(&mut builder, fval);
-                            let result = builder.ins().fcvt_to_uint_sat(types::I64, rounded);
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::FloorToU64 => {
-                            let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let floored = builder.ins().floor(fval);
-                            let result = builder.ins().fcvt_to_uint_sat(types::I64, floored);
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::CeilToU64 => {
-                            let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let ceiled = builder.ins().ceil(fval);
-                            let result = builder.ins().fcvt_to_uint_sat(types::I64, ceiled);
+                            let nan =
+                                builder
+                                    .ins()
+                                    .fcmp(ir::condcodes::FloatCC::Unordered, fval, fval);
+                            exit_on_none(&mut builder, nan, step_idx);
+                            let integral = match jit_op {
+                                JitOp::RoundToU64 => round_half_away(&mut builder, fval),
+                                JitOp::FloorToU64 => builder.ins().floor(fval),
+                                JitOp::CeilToU64 => builder.ins().ceil(fval),
+                                _ => fval,
+                            };
+                            let result = builder.ins().fcvt_to_uint_sat(types::I64, integral);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::ClampF64Const(min_bits, max_bits) => {
@@ -3539,6 +3694,20 @@ fn compile_jit_module(
                             let func_ref = math_unary_refs[*idx as usize];
                             let call = builder.ins().call(func_ref, &[input]);
                             let result = builder.inst_results(call)[0];
+                            // A round-number selector's helper answers NaN
+                            // for `None`.
+                            if jit_op.leaves_on_none() {
+                                let fresult =
+                                    builder
+                                        .ins()
+                                        .bitcast(types::F64, ir::MemFlags::new(), result);
+                                let nan = builder.ins().fcmp(
+                                    ir::condcodes::FloatCC::Unordered,
+                                    fresult,
+                                    fresult,
+                                );
+                                exit_on_none(&mut builder, nan, step_idx);
+                            }
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
 
@@ -3627,48 +3796,19 @@ fn compile_jit_module(
                             let result = builder.ins().imul(a, b);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
-                        JitOp::U64Div2 => {
+                        JitOp::U64Div2 | JitOp::U64Mod2 => {
+                            // A zero divisor has no quotient or remainder:
+                            // the answer is `None`, tested before `udiv` and
+                            // `urem`, which trap on one.
                             let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            // Guard: if b == 0, store 0; else store a / b.
-                            // Must branch because udiv traps on zero divisor.
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let is_zero = builder.ins().icmp(ir::condcodes::IntCC::Equal, b, zero);
-                            let div_block = builder.create_block();
-                            let merge_block = builder.create_block();
-                            builder.append_block_param(merge_block, types::I64);
-                            builder
-                                .ins()
-                                .brif(is_zero, merge_block, &[zero], div_block, &[]);
-                            builder.switch_to_block(div_block);
-                            builder.seal_block(div_block);
-                            let div_result = builder.ins().udiv(a, b);
-                            builder.ins().jump(merge_block, &[div_result]);
-                            builder.switch_to_block(merge_block);
-                            builder.seal_block(merge_block);
-                            let result = builder.block_params(merge_block)[0];
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::U64Mod2 => {
-                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            // Guard: if b == 0, store 0; else store a % b.
-                            // Must branch because urem traps on zero divisor.
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let is_zero = builder.ins().icmp(ir::condcodes::IntCC::Equal, b, zero);
-                            let rem_block = builder.create_block();
-                            let merge_block = builder.create_block();
-                            builder.append_block_param(merge_block, types::I64);
-                            builder
-                                .ins()
-                                .brif(is_zero, merge_block, &[zero], rem_block, &[]);
-                            builder.switch_to_block(rem_block);
-                            builder.seal_block(rem_block);
-                            let rem_result = builder.ins().urem(a, b);
-                            builder.ins().jump(merge_block, &[rem_result]);
-                            builder.switch_to_block(merge_block);
-                            builder.seal_block(merge_block);
-                            let result = builder.block_params(merge_block)[0];
+                            let is_zero = builder.ins().icmp_imm(ir::condcodes::IntCC::Equal, b, 0);
+                            exit_on_none(&mut builder, is_zero, step_idx);
+                            let result = if matches!(jit_op, JitOp::U64Div2) {
+                                builder.ins().udiv(a, b)
+                            } else {
+                                builder.ins().urem(a, b)
+                            };
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::U64And => {
@@ -3727,18 +3867,26 @@ fn compile_jit_module(
                             store_slot_f64(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::F64Div => {
+                            // A zero divisor (either sign) has no quotient:
+                            // the answer is `None`.
                             let a = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
                             let b = load_slot_f64(&mut builder, buffer_ptr, input_slots[1]);
-                            // Guard: if b == 0, result = 0; else result = a / b
                             let zero = builder.ins().f64const(0.0);
                             let is_zero =
                                 builder.ins().fcmp(ir::condcodes::FloatCC::Equal, b, zero);
-                            let div_result = builder.ins().fdiv(a, b);
-                            let result = builder.ins().select(is_zero, zero, div_result);
+                            exit_on_none(&mut builder, is_zero, step_idx);
+                            let result = builder.ins().fdiv(a, b);
                             store_slot_f64(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::F64Mod => {
-                            // The body through its helper: Rust's `%` on floats.
+                            // A zero divisor has no remainder: the answer is
+                            // `None`. Otherwise the body through its helper:
+                            // Rust's `%` on floats.
+                            let fb = load_slot_f64(&mut builder, buffer_ptr, input_slots[1]);
+                            let zero = builder.ins().f64const(0.0);
+                            let is_zero =
+                                builder.ins().fcmp(ir::condcodes::FloatCC::Equal, fb, zero);
+                            exit_on_none(&mut builder, is_zero, step_idx);
                             let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
                             let call = builder
@@ -3972,14 +4120,10 @@ fn compile_jit_module(
                             let x5 = builder.ins().imul(x4, c_m2);
                             let s31 = builder.ins().ushr_imm(x5, 31);
                             let h = builder.ins().bxor(x5, s31);
-                            if *max == 0 {
-                                let zero = builder.ins().iconst(types::I64, 0);
-                                store_slot(&mut builder, buffer_ptr, output_slots[0], zero);
-                            } else {
-                                let m = builder.ins().iconst(types::I64, *max as i64);
-                                let rem = builder.ins().urem(h, m);
-                                store_slot(&mut builder, buffer_ptr, output_slots[0], rem);
-                            }
+                            // `max` is not zero (`classify_node`).
+                            let m = builder.ins().iconst(types::I64, *max as i64);
+                            let rem = builder.ins().urem(h, m);
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], rem);
                         }
                         JitOp::HashIntervalConst(min_bits, max_bits) => {
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
@@ -4174,14 +4318,11 @@ fn compile_jit_module(
                         }
                         JitOp::VariadicMin => {
                             if input_slots.is_empty() {
-                                // `min`'s identity is `u64::MAX`, declared on the
-                                // node (`identity = u64::MAX`), because the least
-                                // of nothing must lose to every value. Zero is
-                                // `max`'s identity, and writing it here made
-                                // `min()` answer 0 on native and `u64::MAX` on
-                                // the interpreter. These four constants mirror
-                                // `FuncSig.identity`; the zero-arity test in
-                                // `engine_parity` is what keeps them mirrored.
+                                // A program cannot call `min()`: the node
+                                // declares `variadic_min = 1`, and the build
+                                // refuses no arguments. A node a host builds
+                                // with none folds nothing from `u64::MAX`, as
+                                // its body does.
                                 let ident = builder.ins().iconst(types::I64, u64::MAX as i64);
                                 store_slot(&mut builder, buffer_ptr, output_slots[0], ident);
                             } else {
@@ -4217,105 +4358,69 @@ fn compile_jit_module(
                             }
                         }
 
-                        JitOp::CeilToMultiple => {
+                        JitOp::CeilToMultiple | JitOp::MultiplesAtLeast => {
+                            // A multiple of zero covers nothing: the answer is
+                            // `None`, tested before `div_ceil` divides.
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let m = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let zero = builder.ins().iconst(types::I64, 0);
+                            let is_zero = builder.ins().icmp_imm(ir::condcodes::IntCC::Equal, m, 0);
+                            exit_on_none(&mut builder, is_zero, step_idx);
                             let one = builder.ins().iconst(types::I64, 1);
-                            let is_zero = builder.ins().icmp(ir::condcodes::IntCC::Equal, m, zero);
-                            let calc_block = builder.create_block();
-                            let merge_block = builder.create_block();
-                            builder.append_block_param(merge_block, types::I64);
-                            builder
-                                .ins()
-                                .brif(is_zero, merge_block, &[val], calc_block, &[]);
-                            builder.switch_to_block(calc_block);
-                            builder.seal_block(calc_block);
-                            // `div_ceil` without the sum that overflows near the
-                            // top, then the saturating product: the body's.
-                            let div = div_ceil(&mut builder, val, m, one);
-                            let high = builder.ins().umulhi(div, m);
-                            let low = builder.ins().imul(div, m);
-                            let zero_hi = builder.ins().iconst(types::I64, 0);
-                            let overflows =
-                                builder
-                                    .ins()
-                                    .icmp(ir::condcodes::IntCC::NotEqual, high, zero_hi);
-                            let max = builder.ins().iconst(types::I64, -1);
-                            let mul = builder.ins().select(overflows, max, low);
-                            builder.ins().jump(merge_block, &[mul]);
-                            builder.switch_to_block(merge_block);
-                            builder.seal_block(merge_block);
-                            let result = builder.block_params(merge_block)[0];
+                            // `div_ceil` without the sum that overflows near
+                            // the top.
+                            let count = div_ceil(&mut builder, val, m, one);
+                            let result = if matches!(jit_op, JitOp::CeilToMultiple) {
+                                // The multiple itself, which is `None` past
+                                // `u64::MAX`: the high word of the product is
+                                // not zero.
+                                let high = builder.ins().umulhi(count, m);
+                                let overflows =
+                                    builder
+                                        .ins()
+                                        .icmp_imm(ir::condcodes::IntCC::NotEqual, high, 0);
+                                exit_on_none(&mut builder, overflows, step_idx);
+                                builder.ins().imul(count, m)
+                            } else {
+                                count
+                            };
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
-                        JitOp::CheckedAdd => {
+                        JitOp::CheckedAdd | JitOp::CheckedSub | JitOp::CheckedMul => {
+                            // The exact answer, or `None` when it is outside
+                            // `u64`: a sum that wrapped is below an addend, a
+                            // difference below zero has `a < b`, and a product
+                            // past the top has a high word.
                             let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let sum = builder.ins().iadd(a, b);
-                            let is_overflow =
-                                builder
-                                    .ins()
-                                    .icmp(ir::condcodes::IntCC::UnsignedLessThan, sum, a);
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let result = builder.ins().select(is_overflow, zero, sum);
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::CheckedSub => {
-                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let is_lt =
-                                builder
-                                    .ins()
-                                    .icmp(ir::condcodes::IntCC::UnsignedLessThan, a, b);
-                            let diff = builder.ins().isub(a, b);
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let result = builder.ins().select(is_lt, zero, diff);
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::CheckedMul => {
-                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let prod = builder.ins().imul(a, b);
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let a_is_zero =
-                                builder.ins().icmp(ir::condcodes::IntCC::Equal, a, zero);
-                            let div_block = builder.create_block();
-                            let merge_block = builder.create_block();
-                            builder.append_block_param(merge_block, types::I64);
-                            builder
-                                .ins()
-                                .brif(a_is_zero, merge_block, &[zero], div_block, &[]);
-                            builder.switch_to_block(div_block);
-                            builder.seal_block(div_block);
-                            let div = builder.ins().udiv(prod, a);
-                            let ok = builder.ins().icmp(ir::condcodes::IntCC::Equal, div, b);
-                            let mul_res = builder.ins().select(ok, prod, zero);
-                            builder.ins().jump(merge_block, &[mul_res]);
-                            builder.switch_to_block(merge_block);
-                            builder.seal_block(merge_block);
-                            let result = builder.block_params(merge_block)[0];
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
-                        }
-                        JitOp::MultiplesAtLeast => {
-                            let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let m = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let one = builder.ins().iconst(types::I64, 1);
-                            let is_zero = builder.ins().icmp(ir::condcodes::IntCC::Equal, m, zero);
-                            let calc_block = builder.create_block();
-                            let merge_block = builder.create_block();
-                            builder.append_block_param(merge_block, types::I64);
-                            builder
-                                .ins()
-                                .brif(is_zero, merge_block, &[zero], calc_block, &[]);
-                            builder.switch_to_block(calc_block);
-                            builder.seal_block(calc_block);
-                            let div = div_ceil(&mut builder, val, m, one);
-                            builder.ins().jump(merge_block, &[div]);
-                            builder.switch_to_block(merge_block);
-                            builder.seal_block(merge_block);
-                            let result = builder.block_params(merge_block)[0];
+                            let (result, out_of_range) = match jit_op {
+                                JitOp::CheckedAdd => {
+                                    let sum = builder.ins().iadd(a, b);
+                                    let wrapped = builder.ins().icmp(
+                                        ir::condcodes::IntCC::UnsignedLessThan,
+                                        sum,
+                                        a,
+                                    );
+                                    (sum, wrapped)
+                                }
+                                JitOp::CheckedSub => {
+                                    let below = builder.ins().icmp(
+                                        ir::condcodes::IntCC::UnsignedLessThan,
+                                        a,
+                                        b,
+                                    );
+                                    (builder.ins().isub(a, b), below)
+                                }
+                                _ => {
+                                    let high = builder.ins().umulhi(a, b);
+                                    let past = builder.ins().icmp_imm(
+                                        ir::condcodes::IntCC::NotEqual,
+                                        high,
+                                        0,
+                                    );
+                                    (builder.ins().imul(a, b), past)
+                                }
+                            };
+                            exit_on_none(&mut builder, out_of_range, step_idx);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
 
@@ -4389,6 +4494,7 @@ fn compile_jit_module(
                                 *scratch_base,
                                 input_slots,
                                 output_slots,
+                                on_none(step_idx),
                             );
                         }
 
@@ -4415,6 +4521,7 @@ fn compile_jit_module(
                                         *scratch_base,
                                         input_slots,
                                         output_slots,
+                                        on_none(step_idx),
                                     )
                                 },
                             );
@@ -4574,8 +4681,16 @@ fn compile_jit_module(
                 builder.seal_block(head);
                 builder.switch_to_block(exit);
                 builder.seal_block(exit);
+                if leaves {
+                    let done = builder.ins().iconst(types::I64, 0);
+                    builder.ins().return_(&[done]);
+                } else {
+                    builder.ins().return_(&[]);
+                }
+            } else {
+                let done = builder.ins().iconst(types::I64, 0);
+                builder.ins().return_(&[done]);
             }
-            builder.ins().return_(&[]);
             builder.finalize();
         }
         // Code that calls nothing cannot fail: no helper, no longjmp, no
@@ -4613,29 +4728,83 @@ fn compile_jit_module(
         .filter_map(|(op, _, _)| op.slot_kit().cloned())
         .collect();
     let any_fallible = defined.iter().any(|&(_, f)| f);
-    let code = super::kernels::JitCode::new(module, kits, any_fallible);
+    // Whether the code may leave at a dedicated operation that answered
+    // `None` (`OnNone::Leave`, `OnNone::Exit`), which a kit's `None`
+    // aside is the one way it stops before its end without failing.
+    let leaves = functions
+        .iter()
+        .flat_map(|(steps, _)| steps.iter())
+        .any(|(op, _, _)| op.leaves_on_none());
+    let code = super::kernels::JitCode::new(module, kits, any_fallible, leaves);
     Ok((entries, code))
 }
 
 // ── Buffer slot helpers ────────────────────────────────────
 
 /// Load a u64 from buffer[slot].
+/// The two kit-call helpers as a function refers to them: one for a kit
+/// that always writes a value, one for a kit that may answer `None`.
+#[derive(Clone, Copy)]
+struct SlotCallRefs {
+    always: ir::FuncRef,
+    maybe: ir::FuncRef,
+}
+
+/// What native code does at a step that answered `None` for present
+/// inputs, through its kit or its dedicated operation.
+#[derive(Clone, Copy)]
+enum OnNone {
+    /// Leave the function, returning the step's position plus one
+    /// (`NativeFn`): the caller finishes the run over typed values.
+    Leave(usize),
+    /// Fail through the helper given, naming the node: the pure native
+    /// tier keeps no `None`. A kit's step calls its kit, so the code
+    /// runs under the catch the helper's failure needs. A dedicated
+    /// operation's step calls nothing, and leaves instead, for the pure
+    /// native kernel to fail ([`NativeDispatchLeavingFn`]).
+    Fail(ir::FuncRef),
+}
+
+/// The `None` exit of the dedicated operation of step `step_idx`
+/// ([`JitOp::leaves_on_none`]): one branch on `is_none` to a cold block
+/// that leaves the code with the step's position plus one, and on to a
+/// new block, where the code computes the value, otherwise. Both forms
+/// leave: the straight form's caller finishes the run over typed values,
+/// and the pure native kernel fails naming the node.
+fn exit_on_none(builder: &mut FunctionBuilder, is_none: ir::Value, step_idx: usize) {
+    let none_block = builder.create_block();
+    let value_block = builder.create_block();
+    builder
+        .ins()
+        .brif(is_none, none_block, &[], value_block, &[]);
+    builder.switch_to_block(none_block);
+    builder.seal_block(none_block);
+    builder.set_cold_block(none_block);
+    let left = builder.ins().iconst(types::I64, step_idx as i64 + 1);
+    builder.ins().return_(&[left]);
+    builder.switch_to_block(value_block);
+    builder.seal_block(value_block);
+}
+
 /// A call of a node's own kit from native code: gather the inputs into
 /// the frame, call the kit over them and the state's scratch, and
 /// scatter the outputs back. The kit's address is an immediate: the
 /// kit is shared by every kernel compiled from the program and
-/// outlives the code.
+/// outlives the code. A kit that may answer `None` is followed by a
+/// test of its answer, and `on_none` says what a `None` does.
 #[allow(clippy::too_many_arguments)]
 fn emit_slot_call(
     builder: &mut FunctionBuilder,
     buffer_ptr: ir::Value,
     scratch_ptr: ir::Value,
-    slot_call_ref: ir::FuncRef,
+    slot_call_ref: SlotCallRefs,
     kit: &SlotKitRef,
     scratch_base: usize,
     input_slots: &[usize],
     output_slots: &[usize],
+    on_none: OnNone,
 ) {
+    let maybe = kit.kit.op.may_answer_none();
     let n_in = input_slots.len();
     let n_out = output_slots.len();
     let frame = |builder: &mut FunctionBuilder, n: usize| {
@@ -4651,17 +4820,29 @@ fn emit_slot_call(
         let v = load_slot(builder, buffer_ptr, s);
         builder.ins().stack_store(v, in_frame, (k * 8) as i32);
     }
-    let kit_ptr = builder
-        .ins()
-        .iconst(types::I64, std::sync::Arc::as_ptr(&kit.0) as usize as i64);
+    // The closure itself, which the kit keeps at a fixed address for
+    // as long as the code lives.
+    let op_addr = match &kit.kit.op {
+        crate::ast::SlotOp::Always(op) => op as *const crate::ast::CompiledSlotOp as usize,
+        crate::ast::SlotOp::MayAnswerNone(op) => {
+            op as *const crate::ast::CompiledSlotMaybeOp as usize
+        }
+    };
+    let kit_ptr = builder.ins().iconst(types::I64, op_addr as i64);
     let in_ptr = builder.ins().stack_addr(types::I64, in_frame, 0);
     let n_in_v = builder.ins().iconst(types::I64, n_in as i64);
     let out_ptr = builder.ins().stack_addr(types::I64, out_frame, 0);
     let n_out_v = builder.ins().iconst(types::I64, n_out as i64);
     let base_v = builder.ins().iconst(types::I64, scratch_base as i64);
-    let n_sc_v = builder.ins().iconst(types::I64, kit.0.scratch.len() as i64);
-    builder.ins().call(
-        slot_call_ref,
+    let n_sc_v = builder
+        .ins()
+        .iconst(types::I64, kit.kit.scratch.len() as i64);
+    let call = builder.ins().call(
+        if maybe {
+            slot_call_ref.maybe
+        } else {
+            slot_call_ref.always
+        },
         &[
             kit_ptr,
             in_ptr,
@@ -4673,6 +4854,35 @@ fn emit_slot_call(
             n_sc_v,
         ],
     );
+    // A kit that may answer `None` says whether it did; the code tests
+    // the answer only for such a kit, and on `None` writes nothing.
+    if maybe {
+        let answered = builder.inst_results(call)[0];
+        let none_block = builder.create_block();
+        let value_block = builder.create_block();
+        builder
+            .ins()
+            .brif(answered, value_block, &[], none_block, &[]);
+        builder.switch_to_block(none_block);
+        builder.seal_block(none_block);
+        builder.set_cold_block(none_block);
+        match on_none {
+            OnNone::Leave(step_idx) => {
+                let left = builder.ins().iconst(types::I64, step_idx as i64 + 1);
+                builder.ins().return_(&[left]);
+            }
+            OnNone::Fail(fail_ref) => {
+                let name_ptr = builder
+                    .ins()
+                    .iconst(types::I64, kit.node.as_ptr() as usize as i64);
+                let name_len = builder.ins().iconst(types::I64, kit.node.len() as i64);
+                builder.ins().call(fail_ref, &[name_ptr, name_len]);
+                builder.ins().jump(value_block, &[]);
+            }
+        }
+        builder.switch_to_block(value_block);
+        builder.seal_block(value_block);
+    }
     for (k, &s) in output_slots.iter().enumerate() {
         let v = builder
             .ins()

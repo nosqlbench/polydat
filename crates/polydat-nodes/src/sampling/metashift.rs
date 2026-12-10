@@ -52,7 +52,9 @@ use polydat::numeric::permute::{lfsr_step as step, shuffle_bounded};
 /// Maps every value in [min, min+size) to itself in a pseudo-random
 /// order, visiting each value exactly once per cycle. Uses a Galois
 /// LFSR with rejection sampling to handle ranges that are not exact
-/// powers of 2.
+/// powers of 2. `size` has no default and is at least 1: an empty range
+/// has no value to answer for any input, so a call that leaves `size`
+/// out or writes 0 is refused when the program is built.
 ///
 /// Use when you need every key in a range visited exactly once without
 /// repetition and without materializing the full sequence in memory.
@@ -70,22 +72,31 @@ use polydat::numeric::permute::{lfsr_step as step, shuffle_bounded};
 fn shuffle(
     input: u64,
     #[poly_default(0u64)] feedback: Const<u64>,
-    #[poly_default(0u64)] size: Const<u64>,
+    size: Const<u64>,
     #[poly_default(0u64)] min: Const<u64>,
 ) -> u64 {
     shuffle_bounded(input, *feedback, *size, *min)
 }
 
-/// `shuffle`'s range, `[min, min + size)`, must be a range of `u64`:
-/// its last value `min + size - 1` has to fit. The node answers inside
-/// the range, so for one past the top there is no right answer, and the
-/// denormalizing add overflowed (a panic in debug, a wrapped value in
-/// release). Node-level because no per-parameter constraint can relate
-/// two parameters.
+/// `shuffle`'s range, `[min, min + size)`, must be a range of `u64`
+/// with a value in it. An empty one (`size` 0, or left out) has no
+/// value to answer for any input. Its last value `min + size - 1` has
+/// to fit: the node answers inside the range, so for one past the top
+/// there is no right answer, and the denormalizing add overflowed (a
+/// panic in debug, a wrapped value in release). Node-level because no
+/// per-parameter constraint can relate two parameters, and none sees a
+/// parameter the call leaves out.
 fn shuffle_validate(_name: &str, consts: &[polydat::dsl::factory::ConstArg]) -> Result<(), String> {
-    let size = consts.get(1).map(|c| c.as_u64()).unwrap_or(0);
-    let min = consts.get(2).map(|c| c.as_u64()).unwrap_or(0);
-    if size > 0 && min.checked_add(size - 1).is_none() {
+    let size = polydat::dsl::factory::const_or(consts, 1, "size", 0u64)?;
+    let min = polydat::dsl::factory::const_or(consts, 2, "min", 0u64)?;
+    if size == 0 {
+        return Err(
+            "size must be at least 1: shuffle permutes [min, min + size), and an \
+                    empty range has no value to answer"
+                .to_string(),
+        );
+    }
+    if min.checked_add(size - 1).is_none() {
         return Err(format!(
             "the range [min, min + size) must fit in u64; min {min} + size {size} runs past {}",
             u64::MAX

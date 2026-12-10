@@ -290,7 +290,7 @@ macro_rules! kernel_accessors {
 
         /// Put the coordinate word at buffer slot `slot` now: the
         /// register is written and its dependents are not current, and
-        /// no other coordinate is touched (`Kernel::put`).
+        /// no other coordinate is touched (`KernelInternals::put_resolved`).
         #[inline]
         fn put_coordinate(&mut self, slot: usize, value: u64) {
             self.put_coord(slot, value);
@@ -322,7 +322,7 @@ macro_rules! kernel_accessors {
         /// Put the register word whose low limb is at buffer slot
         /// `slot` now: both limbs are written and the word's
         /// dependents are not current, and no other coordinate is
-        /// touched (`Kernel::put_register`). The word's dependents are
+        /// touched (`KernelInternals::put_register_resolved`). The word's dependents are
         /// listed under each of its two slots, so they are marked at
         /// each limb.
         #[inline]
@@ -475,6 +475,44 @@ macro_rules! kernel_accessors {
 }
 pub(crate) use kernel_accessors;
 
+/// Note what step `i` of a kernel answered on the run it just made
+/// under the mask (engines.md §3.3): `Some(true)` when its node
+/// answered `None` for inputs that all have a value, `Some(false)` for
+/// a value, and `None` when it did not answer for present inputs (a
+/// `None` input) or cannot answer `None`.
+///
+/// `answered` holds per step whether its last answer was `None`, and
+/// `count` how many hold `true`: while any does, a slot may hold a
+/// `None` no extern put there, and the kernel's steps run under the
+/// mask. When the last such answer becomes a value with no extern
+/// unset, no slot holds `None`, and the mask is cleared of every bit
+/// the steps not run since left there: a step downstream of the answer
+/// depends on the input whose change made it a value, so it is not
+/// current and runs again before it is read.
+#[inline]
+pub(crate) fn note_answer(
+    answered: &mut [bool],
+    count: &mut usize,
+    none: &mut [bool],
+    any_none: bool,
+    i: usize,
+    answer: Option<bool>,
+) {
+    let now = answer == Some(true);
+    if answered[i] == now {
+        return;
+    }
+    answered[i] = now;
+    if now {
+        *count += 1;
+    } else {
+        *count -= 1;
+        if *count == 0 && !any_none {
+            none.fill(false);
+        }
+    }
+}
+
 /// The None rule for fusion (engines.md §3.3): whether a node may join
 /// the run of fused code being formed, as far as `None` is concerned.
 /// The one predicate
@@ -497,6 +535,19 @@ pub(crate) use kernel_accessors;
 /// one by one over typed values, which gives what the un-fused nodes
 /// give (the interpreter's cone node in `cone`, a native segment's
 /// `none_path::SegmentPath`).
+///
+/// A node that may *answer* `None` for inputs that all have a value
+/// ([`may_answer_none`](crate::ast::PolydatNode::may_answer_none):
+/// `vec_at` past the end) joins a run when its kit says when it does
+/// ([`SlotOp::MayAnswerNone`](crate::ast::SlotOp::MayAnswerNone)):
+/// the run's native code leaves at it on a `None`, and the members
+/// after it are evaluated one by one over typed values. A member that
+/// takes a `None` itself may then follow it in the run, since the
+/// `None` reaches that member through the typed evaluation. Both fusers
+/// check that before this predicate, and keep a node whose kit cannot
+/// say so out of every run (`NotNative::AnswersNone`). A run that reads
+/// such a node across its boundary evaluates its members one by one
+/// for its `None`, which need not reach every member.
 ///
 /// `eligible` is indexed by node and filled in topological order, so a
 /// node's producers are decided before it is. The first `coordinates`
@@ -876,29 +927,6 @@ macro_rules! impl_kernel_trait {
             fn set_inputs(&mut self, coords: &[u64]) {
                 self.core.drive.put_all(coords);
             }
-            fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
-                let slot = coordinate.slot();
-                assert!(
-                    slot < self.core.externs.coordinate_slots(),
-                    "coordinate slot {slot} is not one of this kernel's {}",
-                    self.core.externs.coordinate_slots()
-                );
-                self.put_coordinate(slot, value);
-            }
-            fn put_register(
-                &mut self,
-                coordinate: crate::kernel::RegisterCoordinateRef,
-                word: crate::ast::Bits128,
-            ) {
-                let slot = coordinate.slot();
-                assert!(
-                    slot + 1 < self.core.externs.coordinate_slots(),
-                    "register coordinate slots {slot} and {} are not among this kernel's {}",
-                    slot + 1,
-                    self.core.externs.coordinate_slots()
-                );
-                self.put_register_word(slot, word);
-            }
             fn coord_slots(&self) -> usize {
                 self.core.externs.coordinate_slots()
             }
@@ -1157,13 +1185,27 @@ macro_rules! impl_kernel_trait {
                 let mut pending = Vec::with_capacity(pairs.len());
                 for (export, source) in &pairs {
                     // The type the slot writes by: the cell's, where it
-                    // is bound to one, as on every engine.
+                    // is bound to one, as on every engine. A slot bound
+                    // to a parent's broadcast cell is no target, and is
+                    // refused before its source is pulled, as on the
+                    // interpreter.
                     let externs = &self.core.externs;
-                    let Some(slot_type) = externs
-                        .write_type(export)
-                        .or_else(|| externs.input_port_type(export))
-                    else {
-                        continue;
+                    let slot_type = match externs.slot_writes(export) {
+                        Some(crate::kernel::engines::SlotWrites::Typed(ty)) => ty,
+                        Some(crate::kernel::engines::SlotWrites::ReadOnly) => {
+                            return Err(crate::kernel::WriteThroughError::Write {
+                                cell: export.clone(),
+                                error: crate::kernel::WriteError::ReadOnly {
+                                    slot: export.clone(),
+                                },
+                            });
+                        }
+                        Some(crate::kernel::engines::SlotWrites::Declared) | None => {
+                            match externs.input_port_type(export) {
+                                Some(ty) => ty,
+                                None => continue,
+                            }
+                        }
                     };
                     let value = self.pull_value(source);
                     let value =
@@ -1204,6 +1246,35 @@ macro_rules! impl_kernel_trait {
                 values: &[u64],
             ) {
                 $ty::put_planned(self, plan, values);
+            }
+            fn put_resolved(
+                &mut self,
+                _: crate::kernel::Seal,
+                coordinate: crate::kernel::CoordinateRef,
+                value: u64,
+            ) {
+                let slot = coordinate.slot();
+                assert!(
+                    slot < self.core.externs.coordinate_slots(),
+                    "coordinate slot {slot} is not one of this kernel's {}",
+                    self.core.externs.coordinate_slots()
+                );
+                self.put_coordinate(slot, value);
+            }
+            fn put_register_resolved(
+                &mut self,
+                _: crate::kernel::Seal,
+                coordinate: crate::kernel::RegisterCoordinateRef,
+                word: crate::ast::Bits128,
+            ) {
+                let slot = coordinate.slot();
+                assert!(
+                    slot + 1 < self.core.externs.coordinate_slots(),
+                    "register coordinate slots {slot} and {} are not among this kernel's {}",
+                    slot + 1,
+                    self.core.externs.coordinate_slots()
+                );
+                self.put_register_word(slot, word);
             }
             fn plan_put_registers(
                 &self,
@@ -1476,17 +1547,30 @@ macro_rules! shared_core_methods {
             self.refresh_any_none();
         }
 
-        /// Recompute whether any slot holds `None`, after an extern's
-        /// value changed. When the last one leaves, the mask is
-        /// cleared, and when the answer changes the core is told
-        /// (`none_presence_changed`), since what a step does with a
-        /// `None` present may differ from what it does without one.
+        /// Recompute whether an extern is unset, after an extern's
+        /// value changed. When the last one leaves, the mask is cleared:
+        /// of every bit while no step's last answer is `None`
+        /// (`answered_count`), and otherwise of every bit but those a
+        /// step that may answer `None`, or one downstream of it, wrote
+        /// (`kept_none`), since a current such step does not run again
+        /// to write its bit. A kept bit that came from the extern is
+        /// written again when its step reruns, which it does, being
+        /// downstream of the extern. When the answer changes the core
+        /// is told (`none_presence_changed`), since what a step does
+        /// with a `None` present may differ from what it does without
+        /// one.
         #[inline]
         fn refresh_any_none(&mut self) {
             let was = self.any_none;
             self.any_none = self.externs.any_unset();
             if was && !self.any_none {
-                self.none.fill(false);
+                if self.answered_count == 0 {
+                    self.none.fill(false);
+                } else {
+                    for (bit, &kept) in self.none.iter_mut().zip(self.kept_none.iter()) {
+                        *bit &= kept;
+                    }
+                }
             }
             if was != self.any_none {
                 self.none_presence_changed();
@@ -1495,12 +1579,23 @@ macro_rules! shared_core_methods {
 
         /// Rebuild the `None` mask from the externs as they now stand,
         /// as the build seeds it: every slot clear but an unset
-        /// extern's, and `any_none` whether there is one. What a
-        /// kernel created from a program starts with, whatever mask the
-        /// kernel it was cloned from held.
+        /// extern's and an output a compile-constant step answered
+        /// `None` on when the build folded it (`folded_none`), which
+        /// stays current, with those steps' answers noted
+        /// (`folded_answered`); and `any_none` whether an extern is
+        /// unset. What a kernel created from a program starts with,
+        /// whatever mask the kernel it was cloned from held.
         fn reseed_none(&mut self) {
             let was = self.any_none;
             self.none.fill(false);
+            for &slot in self.folded_none.iter() {
+                self.none[slot] = true;
+            }
+            self.answered.fill(false);
+            for &i in self.folded_answered.iter() {
+                self.answered[i] = true;
+            }
+            self.answered_count = self.folded_answered.len();
             self.any_none = self.externs.mark_unset(&mut self.none);
             if was != self.any_none {
                 self.none_presence_changed();
@@ -1516,7 +1611,7 @@ macro_rules! shared_core_methods {
                 self.refresh_cells();
                 self.rearm_volatile();
             }
-            if fresh && !self.use_clean && !self.any_none {
+            if fresh && !self.use_clean && !self.masked() {
                 self.run_guarded(|core| core.run_fresh());
             } else {
                 let all = std::sync::Arc::clone(&self.all);
@@ -1877,27 +1972,6 @@ macro_rules! shared_core_methods {
             self.run_guarded(|core| core.run_order(order));
         }
 
-        /// `run_steps` for the build-time constant fold: the same steps
-        /// under the same guard, but a failure comes back as the
-        /// message [`Attribution::reraise`] would have raised. A step
-        /// that fails here fails before any kernel exists, so it is an
-        /// error the builder returns rather than a panic out of a
-        /// constructor.
-        fn fold_steps(&mut self, order: &[usize]) -> Result<(), crate::KernelError> {
-            let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_order(order)));
-            drop(capture);
-            if let Err(payload) = outcome {
-                let sites = std::sync::Arc::clone(&self.sites);
-                let node = self.failing_node();
-                return Err(crate::KernelError::ConstantFold {
-                    reason: sites.describe(payload, node, &self.buffer, Some(&self.none)),
-                });
-            }
-            Ok(())
-        }
-
         fn set_extern(
             &mut self,
             name: &str,
@@ -2057,22 +2131,8 @@ impl Attribution {
         buffer: &[u64],
         none: Option<&[bool]>,
     ) -> ! {
-        crate::kernel::engines::reraise_enriched(self.describe(payload, step, buffer, none))
-    }
-
-    /// The same message [`Self::reraise`] raises, returned instead. The
-    /// build-time constant fold uses it: a step that fails there fails
-    /// before any kernel exists, so it is an error the builder returns
-    /// and not a panic out of a constructor.
-    pub(crate) fn describe(
-        &self,
-        payload: Box<dyn std::any::Any + Send>,
-        step: usize,
-        buffer: &[u64],
-        none: Option<&[bool]>,
-    ) -> String {
         let inputs = self.inputs_of(step, buffer, none);
-        self.enriched(payload, step, &inputs)
+        crate::kernel::engines::reraise_enriched(self.enriched(payload, step, &inputs))
     }
 
     /// [`Self::reraise`] for a node that was evaluated over typed
@@ -2087,11 +2147,24 @@ impl Attribution {
         step: usize,
         inputs: &[crate::ast::Value],
     ) -> ! {
+        crate::kernel::engines::reraise_enriched(self.describe_values(payload, step, inputs))
+    }
+
+    /// The message [`Self::reraise_values`] raises, returned instead.
+    /// The build-time constant fold uses it: a node it evaluates over
+    /// typed values (`compile::fold`) and that fails there fails before
+    /// any kernel exists, so it is an error the builder returns.
+    pub(crate) fn describe_values(
+        &self,
+        payload: Box<dyn std::any::Any + Send>,
+        step: usize,
+        inputs: &[crate::ast::Value],
+    ) -> String {
         let inputs: Vec<String> = inputs
             .iter()
             .map(crate::kernel::engines::format_value_for_diag)
             .collect();
-        crate::kernel::engines::reraise_enriched(self.enriched(payload, step, &inputs))
+        self.enriched(payload, step, &inputs)
     }
 
     /// The enriched message for a failure of `step`, whose inputs are

@@ -108,6 +108,17 @@ reads them:
   slot kit, for nodes with typed-slice ports; then the JIT constants;
   then the SIMD variant, which the planner still validates against
   types, purity, and lowering before it promotes anything.
+  Every form of a node computes what its `eval` computes, for every
+  input: the engines pick a form by what the node offers, not by what
+  it answers. A compile-constant step is folded through `eval` on every
+  engine ([engines.md](engines.md) §3.1), and each answer must be of
+  its output's declared type, or the build fails. A form that cannot
+  say what `eval` says, as a u64 kit cannot say `None`, is not offered
+  for a node whose `eval` can answer it; a node that answers `None`
+  takes it through the typed path ([none_semantics.md](none_semantics.md)).
+  A host node whose forms disagree folds to the same constants on every
+  engine, `eval`'s, and gets different answers on different engines
+  for the steps that are not constant.
 - **The kernel reads `scratch_layout()` and `eval_in()`.**
   `scratch_layout()` declares the per-kernel working storage (scratch)
   the node needs, and `eval_in(scratch, inputs, outputs)` is `eval` with
@@ -196,7 +207,7 @@ than the interleaved form's "value missing in last pair".
 split-halves variadic shape (two `&[T]` arguments,
 `variadic_min = 1`), which advertises
 `Arity::VariadicWires { min_wires: 2 }`, checks the even total
-when the node is built, and hands the body the two halves directly:
+and the minimum of one pair when the node is built, and hands the body the two halves directly:
 selectors at `inputs[0..N]`, values at `inputs[N..2N]`.
 
 **Diagnostic guidance** is a static suffix added by the
@@ -470,13 +481,31 @@ lowerings and dedicated fail helpers. Every engine adds the node, its
 outputs, and its inputs to the message through the shared failure
 contract ([Engines](engines.md)).
 
-A node's constant arguments are validated before the node exists. A
-parameter declares one constraint with `#[constraint(<variant>)]`, which
-names a variant of `ConstConstraint`
-(`polydat-core/src/dsl/const_constraints.rs`). When the factory builds a
-node, it checks every constant argument against its parameter's
-constraint, then runs the node's `validate` function, and only then
-constructs the node. A violation fails the build with the message
+A node's constant arguments are validated before the node exists. When
+the factory builds a node (`build_node`), it first checks that every
+constant argument is of its parameter's type: an integer literal for a
+`u64`, a float literal or an integer an `f64` holds exactly for an
+`f64` (the one widening), a string literal for a `str`, and `1` or `0`
+for a `bool`; a constant list takes elements of its element type. A
+constant of another kind fails the build with
+`bad constant <function>: <param> expects <type>, got <literal>`, as
+`bad constant unfair_coin: p expects f64, got string "0.9"`, on every
+engine and whether the constant was written in the call, reached the
+node through a module's parameter, or was handed to `build_node` by a
+host. Nothing after this check reads a constant of the wrong kind: the
+`ConstArg` accessors (`as_u64`, `as_f64`, `as_bool`, `as_str`) answer
+`None` for one, a validator reads its parameters with `const_or`, and a
+`#[polydat_node]` is built from the typed value or not at all. A
+`const` binding is a name, not a literal, and a constant parameter
+refuses it (`<function>: <param> expects <type>, got `<name>`, which is
+not a literal`).
+
+A parameter then declares one constraint with
+`#[constraint(<variant>)]`, which names a variant of `ConstConstraint`
+(`polydat-core/src/dsl/const_constraints.rs`). The factory checks every
+constant argument against its parameter's constraint, then runs the
+node's `validate` function, and only then constructs the node. A
+violation fails the build with the message
 `bad constant <function>: <error>`, where `<error>` is the variant's
 error text below with `<param>` replaced by the parameter's name. The
 constraint vocabulary is the following set, and every variant of the
@@ -488,6 +517,7 @@ enum has a row here:
 | `RangeF64 { min, max }` | A float `v` with `min <= v <= max`; NaN is rejected. | `<param> must be in [<min>, <max>], got <v>` |
 | `AllowedU64(set)` | An integer in the closed set, such as a radix in `[2, 8, 10, 16]`. | `<param> must be one of <set>, got <v>` |
 | `NonZeroU64` | Any integer except zero, as a divisor or modulus needs. | `<param> must be non-zero` |
+| `MinU64(min)` | An integer `v` with `v >= min`, a count with a floor, such as `is_stable`'s `min_samples >= 2`. | `<param> must be >= <min>, got <v>` |
 | `NonEmptyStr` | A string with at least one character that is not whitespace. | `<param> must be non-empty` |
 | `StrParser(f)` | A string the function `f: fn(&str) -> Result<(), String>` accepts, for a structured spec such as `"v1:w1;v2:w2"`. | `<param>: <message f returned>` |
 | `PositiveFiniteF64` | A finite float greater than zero. | `<param> must be a positive finite f64, got <v>` |
@@ -598,9 +628,13 @@ argument, and each refusal has a case under `tests/ui/fail/`.
    One is a variadic wire list. Two are split halves: the call writes
    one list, its first half binds to the first argument and its second
    half to the second, and `variadic_min` counts pairs, so the
-   registry's `min_wires` is twice it. `fn pick(selectors: &[bool],
-   values: &[Value]) -> Value` with `variadic_min = 1` takes
-   `pick(b0, b1, v0, v1)` and needs at least two wires.
+   registry's `min_wires` is twice it. The build refuses a call with
+   fewer than `variadic_min`, naming the function, the minimum and the
+   count: `min` and `max` declare `variadic_min = 1`, since the least
+   or greatest of no values does not exist, and `min()` is refused.
+   `fn pick(selectors: &[bool], values: &[Value]) -> Value` with
+   `variadic_min = 1` takes `pick(b0, b1, v0, v1)` and needs at least
+   two wires.
 3. **Const lists.** A `Const<&[C]>` or `Const<Vec<C>>` argument is a
    const variadic (`Arity::VariadicConsts`) that takes the tail of the
    constant arguments. A node has at most one, no scalar `Const<T>`

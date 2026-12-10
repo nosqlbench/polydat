@@ -72,6 +72,13 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
         ("url_decode", "input cycle: u64\ns := format_u64(cycle, 10)\nout := url_decode(s)".into()),
         ("regex_replace", "input cycle: u64\ns := format_u64(cycle, 10)\nout := regex_replace(s, \"[0-9]\", \"x\")".into()),
         ("regex_match", "input cycle: u64\ns := format_u64(cycle, 10)\nout := regex_match(s, \"[0-9]+\")".into()),
+        // Text the node reads a value from: each answers `None` for text
+        // it reads none from, which pure native cannot carry.
+        ("regex_extract", "input cycle: u64\ns := format_u64(cycle, 10)\nout := regex_extract(s, \"([0-9]+)\")".into()),
+        ("from_base32", "input cycle: u64\nb := u64_to_bytes(cycle)\ne := to_base32(b)\nout := from_base32(e)".into()),
+        ("normalize_vector", "input cycle: u64\nout := normalize_vector(str_concat(\"[\", cycle, \", 4]\"))".into()),
+        // A format an emitter writes.
+        ("emit_row", "input cycle: u64\nout := emit_row(\"csv\", \"c\", cycle)".into()),
         // Multi-input
         ("select", "input cycle: u64\nout := select(fair_coin(hash(cycle)), cycle, cycle)".into()),
         ("blend", "input cycle: u64\nout := blend(hash(cycle), hash(cycle), 0.5)".into()),
@@ -111,9 +118,22 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
         ("env", "input cycle: u64\nout := env(\"PATH\")".into()),
         // body_column_i32 needs a Json input — the auto-generator
         // wires `cycle` (u64) which trips the type adapter. Override
-        // with `to_json(cycle)` so the signature smoke compiles.
+        // with a row set whose `key` column holds an i32 at every
+        // cycle, so every engine reads a column rather than the `None`
+        // of a body with no rows, which pure native cannot carry.
         ("body_column_i32",
-            "input cycle: u64\nout := body_column_i32(to_json(cycle), \"key\")".into()),
+            "input cycle: u64\nk := mod(cycle, 1000)\n\
+             out := body_column_i32(json_array(json_with(\"key\", k)), \"key\")".into()),
+        // The bracketed-array readers answer `None` for text that is
+        // not an array, which pure native cannot carry; give them an
+        // array whose element moves with the cycle.
+        ("array_len",
+            "input cycle: u64\ns := printf(\"[{}, 7]\", cycle)\nout := array_len(s)".into()),
+        ("array_at",
+            "input cycle: u64\ns := printf(\"[{}, 7]\", cycle)\nout := array_at(s, cycle)".into()),
+        // A field the object has, for the same reason.
+        ("json_field",
+            "input cycle: u64\nj := json_with(\"k\", cycle)\nout := json_field(j, \"k\")".into()),
         // Partition-typed inputs (cursor_partitions.md §7) come from a cursor's
         // `.cursor` projection — declare a small cursor and
         // pull from there. The cursor's `over` clause takes a
@@ -458,6 +478,7 @@ pub fn synthesized_call(sig: &polydat::dsl::registry::FuncSig, wire: &str) -> Op
                 args.push(pick(p, ConstArg::Float(v), format!("{v:.1}")));
             }
             SlotType::ConstStr => args.push("\"test\"".into()),
+            SlotType::ConstBool => args.push(pick(p, ConstArg::Int(1), "1".into())),
         }
     }
     if args.is_empty() && sig.is_variadic() {

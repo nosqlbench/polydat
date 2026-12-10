@@ -1050,3 +1050,191 @@ fn a_coordinate_rewritten_with_its_own_value() {
         );
     }
 }
+
+/// A compile-constant side channel whose value is a byte string.
+const A_CONSTANT_BYTES: Shape = Shape {
+    name: "a constant side channel whose value is a byte string",
+    source: "input cycle: u64\ns := log_info(u64_to_bytes(5))\n",
+    ..OVER_A_CONSTANT
+};
+
+/// A compile-constant side channel whose value is a vector parsed from
+/// text.
+const A_CONSTANT_PARSED_VECTOR: Shape = Shape {
+    name: "a constant side channel whose value is a parsed vector",
+    source: "input cycle: u64\ns := log_info(str_to_vec_i32(\"[1, 2]\"))\n",
+    ..OVER_A_CONSTANT
+};
+
+/// A compile-constant side channel whose value is `None`: `log_info`
+/// takes the `None` its input is, logs it, and answers it.
+const A_CONSTANT_NONE: Shape = Shape {
+    name: "a constant side channel whose value is None",
+    source: "input cycle: u64\ns := log_info(vec_max_i32(str_to_vec_i32(\"[]\")))\n",
+    ..OVER_A_CONSTANT
+};
+
+/// Every engine that carries a `None`: all but pure native.
+fn engines_with_none() -> Vec<Engine> {
+    engines()
+        .into_iter()
+        .filter(|e| !matches!(e, Engine::PureNative(_)))
+        .collect()
+}
+
+/// A compile-constant side channel runs once, at build, whatever its
+/// value: a byte string, a parsed vector, and `None`, which the build
+/// folds and every kernel of the program keeps, on every engine that
+/// carries a `None`. Pure native, which carries none, refuses the
+/// program at build, after the fold ran the side channel once.
+#[test]
+fn a_constant_side_channel_runs_once_whatever_its_value() {
+    for shape in [A_CONSTANT_BYTES, A_CONSTANT_PARSED_VECTOR] {
+        for engine in engines() {
+            let got = drive(shape.source, shape.has_extern, engine);
+            assert_steps(&got, shape.want, &format!("{} on {engine}", shape.name));
+        }
+    }
+    for engine in engines_with_none() {
+        let got = drive(A_CONSTANT_NONE.source, false, engine);
+        assert_steps(
+            &got,
+            A_CONSTANT_NONE.want,
+            &format!("{} on {engine}", A_CONSTANT_NONE.name),
+        );
+        let mut k = compile_polydat_with(A_CONSTANT_NONE.source, engine).unwrap();
+        assert_eq!(
+            k.pull("s"),
+            Value::None,
+            "{engine}: the side channel's value"
+        );
+        let _ = runs();
+    }
+    for engine in engines()
+        .into_iter()
+        .filter(|e| matches!(e, Engine::PureNative(_)))
+    {
+        let _ = runs();
+        let refused = compile_polydat_with(A_CONSTANT_NONE.source, engine)
+            .err()
+            .unwrap_or_else(|| panic!("{engine}: a None output builds on pure native"));
+        assert!(
+            refused.to_string().contains("is None"),
+            "{engine}: {refused}"
+        );
+        expect_runs(1, &format!("{engine}: the fold ran before the refusal"));
+    }
+}
+
+/// The value expressions of a compile-constant side channel that a
+/// second build of its source once ran again: `None`, and by-reference
+/// values other than a string (engines.md §3.1).
+const SECOND_BUILD_VALUES: [(&str, &str); 5] = [
+    ("None", "vec_max_i32(str_to_vec_i32(\"[]\"))"),
+    ("JSON", "to_json(5)"),
+    ("a vector", "hash_vec(7, 4)"),
+    ("a parsed vector", "str_to_vec_i32(\"[1, 2]\")"),
+    ("a byte string", "u64_to_bytes(5)"),
+];
+
+/// Whether `engine` builds a program whose side channel's value is
+/// `what`: pure native refuses a `None` it would have to read.
+fn builds(engine: Engine, what: &str) -> bool {
+    !(what == "None" && matches!(engine, Engine::PureNative(_)))
+}
+
+/// Pull `s` on `k` over two cycles, after `invalidate_all`, on a fork,
+/// and on kernels its program creates: none of it runs a folded side
+/// channel. Only `s` is read, so a body's kernel whose element is not
+/// bound is read as one whose element is.
+fn exercise(mut k: Box<dyn Kernel>) {
+    for cycle in 0..2u64 {
+        k.set_inputs(&[cycle]);
+        k.pull("s");
+    }
+    k.invalidate_all();
+    k.pull("s");
+    k.fork().pull("s");
+    let program = k.into_program();
+    let mut created = program.clone().create_kernel();
+    created.pull("s");
+    created.invalidate_all();
+    created.pull("s");
+    program.create_kernel().fork().pull("s");
+}
+
+/// A `for` body is one source: its compile-constant side channel runs
+/// once, when the root is built, whatever its value, and not when the
+/// body is built again for another engine, nor in any activation,
+/// kernel the body's program creates, fork, or after `invalidate_all`.
+/// A pure-native build of a body whose value is `None` is refused, and
+/// runs nothing either.
+#[test]
+fn a_body_s_constant_side_channel_fires_once_whatever_its_value() {
+    for (what, value) in SECOND_BUILD_VALUES {
+        let source =
+            format!("input cycle: u64\nfor i in [1, 2] {{\n    s := log_info({value})\n}}\n");
+        for engine in engines() {
+            let label = format!("{what} on {engine}");
+            let _ = runs();
+            let built = compile_polydat_with(&source, Engine::Interpreter(JitMode::Off));
+            let mut k = built.unwrap_or_else(|e| panic!("{label}: {e}"));
+            expect_runs(1, &format!("{label}: the root's build folds the body"));
+            k.set_inputs(&[0]);
+            let stream = k.traverse(0).unwrap_or_else(|e| panic!("{label}: {e}"));
+            match stream.traversal().program_on(engine) {
+                Ok(program) => {
+                    assert!(builds(engine, what), "{label}: builds");
+                    exercise(program.create_kernel());
+                    for index in 0..stream.len() {
+                        let act = stream
+                            .activation_on(index, engine)
+                            .unwrap_or_else(|e| panic!("{label}: {e}"));
+                        exercise(act.kernel);
+                    }
+                }
+                Err(e) => assert!(!builds(engine, what), "{label}: {e}"),
+            }
+            expect_runs(
+                0,
+                &format!("{label}: a second build of the body and its kernels"),
+            );
+        }
+    }
+}
+
+/// A scope module is one source: its compile-constant side channel
+/// runs once, at `finalize`, whatever its value, and no program of the
+/// module built for another engine, instance, created kernel, fork, or
+/// `invalidate_all` runs it again.
+#[test]
+fn a_module_s_constant_side_channel_fires_once_whatever_its_value() {
+    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    for (what, value) in SECOND_BUILD_VALUES {
+        for engine in engines() {
+            let label = format!("{what} on {engine}");
+            let _ = runs();
+            let mut b = SubcontextBuilder::under(&parent);
+            b.body(BodyFragment::PolydatSource(format!(
+                "input cycle: u64\ns := log_info({value})\n"
+            )));
+            let module = b.finalize().unwrap_or_else(|e| panic!("{label}: {e}"));
+            expect_runs(1, &format!("{label}: `finalize` folds the module"));
+            match module.program_on(engine) {
+                Ok(program) => {
+                    assert!(builds(engine, what), "{label}: builds");
+                    exercise(program.create_kernel());
+                    let child = module
+                        .instantiate_under(&parent, engine, &[])
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    exercise(child);
+                }
+                Err(e) => assert!(!builds(engine, what), "{label}: {e}"),
+            }
+            expect_runs(
+                0,
+                &format!("{label}: a second build of the module and its kernels"),
+            );
+        }
+    }
+}

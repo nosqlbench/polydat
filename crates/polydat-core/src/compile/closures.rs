@@ -19,7 +19,9 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{CompiledSlotOp, CompiledU64Op, PortType, ScratchBuf, ScratchElem};
+use crate::ast::{
+    CompiledSlotMaybeOp, CompiledSlotOp, CompiledU64Op, PortType, ScratchBuf, ScratchElem,
+};
 
 /// What a P2 kernel needs beyond its steps: each named output's port
 /// type for the typed reader, the externs, the provenance, and the
@@ -35,14 +37,16 @@ pub(crate) struct P2Extras {
     pub(crate) input_dependents: Vec<Vec<usize>>,
     /// Where each step came from, for the failure path (engines.md §3.4).
     pub(crate) attribution: std::sync::Arc<crate::compile::Attribution>,
-    /// The program's nodes, kept when a step takes a `None` input
-    /// itself and so may evaluate its node over typed values
-    /// (`compile::none_path`); empty otherwise.
+    /// The program's nodes: the build folds its compile-constant nodes
+    /// through them, and the kernel keeps them when a step takes a
+    /// `None` input itself, or may answer one and its op cannot say so,
+    /// and so may evaluate its node over typed values
+    /// (`compile::none_path`).
     pub(crate) nodes: std::sync::Arc<Vec<Box<dyn crate::ast::PolydatNode>>>,
     /// The program's compile-constant nodes and the fold record of its
-    /// source, where the source keeps one: what the build-time fold
-    /// seeds from and records to (`compile::fold`).
-    pub(crate) folds: Option<crate::compile::fold::FoldSites>,
+    /// source: what the build-time fold evaluates, takes from the
+    /// record, and seeds (`compile::fold`).
+    pub(crate) folds: crate::compile::fold::FoldSites,
 }
 
 /// A single evaluation step in the compiled kernel.
@@ -52,9 +56,33 @@ pub(crate) struct P2Extras {
 pub(crate) enum StepOp {
     U64(CompiledU64Op),
     Slot(CompiledSlotOp),
+    /// A slot op that may answer `None` for present inputs: `false`
+    /// when it does, which the step writes into the mask
+    /// ([`crate::ast::SlotOp::MayAnswerNone`]).
+    Maybe(CompiledSlotMaybeOp),
+    /// A u64 op that may answer `None` for present inputs: `false` when
+    /// it does, having written nothing
+    /// ([`crate::ast::PolydatNode::compiled_u64_maybe`]). It takes no
+    /// scratch, as [`StepOp::U64`] does not.
+    U64Maybe(crate::ast::CompiledU64MaybeOp),
     /// A slot copy (`identity`, the compiler's `__port_` passthrough),
     /// run inline: no closure call, no gather.
     Copy,
+}
+
+impl StepOp {
+    /// The step op of a kit's closure.
+    pub(crate) fn of_kit(op: crate::ast::SlotOp) -> Self {
+        match op {
+            crate::ast::SlotOp::Always(op) => StepOp::Slot(op),
+            crate::ast::SlotOp::MayAnswerNone(op) => StepOp::Maybe(op),
+        }
+    }
+
+    /// Whether the op can say that its answer is `None`.
+    pub(crate) fn says_none(&self) -> bool {
+        matches!(self, StepOp::Maybe(_) | StepOp::U64Maybe(_))
+    }
 }
 /// One compiled step plus its slice of the scratch arena.
 pub(crate) struct P2Step {
@@ -70,11 +98,21 @@ pub(crate) struct P2Step {
     /// slot→arena map for axiom S9(a)'s validator and the S2
     /// accessors.
     pub(crate) ref_output_starts: Vec<usize>,
-    /// The node handles `None` inputs itself (none_semantics.md Rule 2),
-    /// given as the types of its input wires, which its typed
-    /// evaluation decodes them by; every other node emits `None` when
-    /// any input is `None` (Rule 1).
-    pub(crate) accepts_none: Option<Vec<PortType>>,
+    /// The types of the node's input wires, which its typed evaluation
+    /// decodes them by, when the step may evaluate its node over typed
+    /// values: the node takes a `None` input itself (`takes_none`), or
+    /// may answer one (`answers_none`) and its op cannot say so
+    /// ([`StepOp::says_none`]). `None` for every other step.
+    pub(crate) typed_eval: Option<Vec<PortType>>,
+    /// The node handles `None` inputs itself (none_semantics.md Rule 2);
+    /// every other node emits `None` when any input is `None` (Rule 1).
+    pub(crate) takes_none: bool,
+    /// The node may answer `None` for inputs that all have a value
+    /// ([`may_answer_none`](crate::ast::PolydatNode::may_answer_none)):
+    /// its op says so ([`StepOp::Maybe`]), or, for an op that cannot,
+    /// the step evaluates the node over typed values on every run. The
+    /// step writes the `None` into the mask either way.
+    pub(crate) answers_none: bool,
     /// The node is nondeterministic or downstream of one (the runtime
     /// model's per-cycle invalidation set): never current.
     pub(crate) volatile: bool,
@@ -93,16 +131,30 @@ struct CompiledStep {
     input_slots: Vec<usize>,
     output_slots: Vec<usize>,
     scratch_range: (usize, usize),
-    /// The node takes `None` inputs itself (none_semantics.md Rule 2):
-    /// how the step evaluates it when one is present.
+    /// The node's evaluation over typed values, for a node that takes
+    /// `None` inputs itself (none_semantics.md Rule 2), which runs it
+    /// when one is present, or that may answer `None` and whose op
+    /// cannot say so, which runs it always.
     none_path: Option<crate::compile::none_path::NonePath>,
+    /// The node takes a `None` input itself.
+    takes_none: bool,
+    /// The node may answer `None` for present inputs and its op cannot
+    /// say so: the step runs `none_path` in place of its op, and the
+    /// kernel always runs under the mask (`KernelCore::typed_answers`).
+    answers_typed: bool,
+    /// The node may answer `None` for present inputs, through its op
+    /// ([`StepOp::Maybe`]) or over typed values (`answers_typed`): what
+    /// it answers is noted (`compile::note_answer`).
+    answers: bool,
     /// Never current: nondeterministic or downstream of one.
     volatile: bool,
     /// Compile-constant: folded at build, current from then on.
     constant: bool,
-    /// A side channel: skipped when current in every mode, since a
-    /// redundant run would be observed.
-    side: bool,
+    /// Skipped when current in every provenance mode: a side channel,
+    /// since a redundant run would be observed, and a compile-constant
+    /// step, whose value the build folded through its node's `eval`
+    /// and seeded (`compile::fold`), and which no run writes again.
+    guarded: bool,
 }
 
 /// An output resolved for pulls by index: its slot, its type, its cone
@@ -207,10 +259,33 @@ struct KernelCore {
     /// The compile-constant steps: run when the program was built, and
     /// current from then on in every kernel of it.
     constant_steps: std::sync::Arc<[usize]>,
-    /// Some slot holds `None`: an unset extern, which is the only way
-    /// one enters (engines.md §3.3). When none does, the steps run
-    /// without the mask.
+    /// An extern is unset, so any slot downstream of it may hold `None`
+    /// (engines.md §3.3).
     any_none: bool,
+    /// Per step: its node answered `None` for present inputs on its
+    /// last run (`compile::note_answer`).
+    answered: Vec<bool>,
+    /// How many steps of `answered` hold `true`: while any does, or an
+    /// extern is unset, or a step answers over typed values, the steps
+    /// run under the mask; otherwise no slot holds `None`, and they run
+    /// on the none-free path ([`KernelCore::masked`]).
+    answered_count: usize,
+    /// A step answers `None` over typed values (`answers_typed`), which
+    /// writes the mask on every run: the steps always run under it.
+    typed_answers: bool,
+    /// Per slot: a step that may answer `None` for present inputs, or
+    /// is downstream of one, writes it, so its bit stays when the last
+    /// unset extern leaves while some step's answer is `None`. Empty
+    /// when no step may answer one.
+    kept_none: std::sync::Arc<[bool]>,
+    /// The output slots of the compile-constant steps that answered
+    /// `None` when the build folded them: what a kernel created from
+    /// the program keeps in its mask, since those steps do not run
+    /// again.
+    folded_none: std::sync::Arc<[usize]>,
+    /// The compile-constant steps whose node answered `None` when the
+    /// build folded them, which `answered` holds for the kernel's life.
+    folded_answered: std::sync::Arc<[usize]>,
 }
 
 impl Clone for KernelCore {
@@ -248,6 +323,12 @@ impl Clone for KernelCore {
             volatile_steps: self.volatile_steps.clone(),
             constant_steps: self.constant_steps.clone(),
             any_none: self.any_none,
+            answered: self.answered.clone(),
+            answered_count: self.answered_count,
+            typed_answers: self.typed_answers,
+            kept_none: self.kept_none.clone(),
+            folded_none: self.folded_none.clone(),
+            folded_answered: self.folded_answered.clone(),
         };
         core.republish_refs();
         core
@@ -283,41 +364,57 @@ impl KernelCore {
 
     /// The program node the step now running belongs to, for the
     /// failure path (engines.md §3.4). On this tier a step is one node, so the
-    /// step index is the node index. Read by `run_guarded` and by the
-    /// build-time `fold_steps`, so the two always name the same node.
+    /// step index is the node index. Read by `run_guarded`.
     #[inline]
     fn failing_node(&self) -> usize {
         self.cur_step
     }
 
-    /// The steps of `order` that have not run in the round, in order.
+    /// The steps of `order` that have not run in the round, in order:
+    /// under the mask while a slot may hold `None` ([`Self::masked`]),
+    /// and on the none-free path otherwise, chosen once for the order
+    /// rather than per step.
     #[inline]
     fn run_order(&mut self, order: &[usize]) {
+        if self.masked() {
+            self.run_order_masked(order);
+        } else {
+            self.run_order_in::<false>(order);
+        }
+    }
+
+    /// [`Self::run_order`] under the mask, out of line: the none-free
+    /// loop, which every kernel with no `None` in it runs, holds
+    /// nothing for it.
+    #[inline(never)]
+    fn run_order_masked(&mut self, order: &[usize]) {
+        self.run_order_in::<true>(order);
+    }
+
+    /// [`Self::run_order`] with every step under the mask (`MASKED`) or
+    /// on the none-free path. On the none-free path a step whose op
+    /// answers `None` puts the first `None` in the kernel, and the
+    /// steps after it in `order` run under the mask.
+    #[inline(always)]
+    fn run_order_in<const MASKED: bool>(&mut self, order: &[usize]) {
         let steps = &self.steps;
-        let none_free = !self.any_none;
         for &i in order {
             if self.all_ran || self.ran[i] == self.epoch {
                 continue;
             }
             let step = &steps[i];
             // A pure step may be recomputed redundantly in a mode
-            // without per-step skipping; a side channel may not.
-            if (self.use_clean || step.side) && self.clean[i] && !step.volatile {
+            // without per-step skipping; a side channel and a folded
+            // constant may not.
+            if (self.use_clean || step.guarded) && self.clean[i] && !step.volatile {
                 self.ran[i] = self.epoch;
                 continue;
             }
             self.cur_step = i;
-            if none_free {
-                run_step_fast(
+            if MASKED {
+                let answer = run_step(
                     step,
-                    &mut self.buffer,
-                    &mut self.gather_buf,
-                    &mut self.scatter_buf,
-                    &mut self.scratch,
-                );
-            } else {
-                run_step(
-                    step,
+                    true,
                     &self.nodes,
                     &mut self.buffer,
                     &mut self.none,
@@ -325,27 +422,81 @@ impl KernelCore {
                     &mut self.scatter_buf,
                     &mut self.scratch,
                 );
+                self.ran[i] = self.epoch;
+                self.clean[i] = !step.volatile;
+                if step.answers {
+                    crate::compile::note_answer(
+                        &mut self.answered,
+                        &mut self.answered_count,
+                        &mut self.none,
+                        self.any_none,
+                        i,
+                        answer,
+                    );
+                }
+            } else {
+                let answered_none = run_step_fast(
+                    step,
+                    &mut self.buffer,
+                    &mut self.gather_buf,
+                    &mut self.scatter_buf,
+                    &mut self.scratch,
+                );
+                self.ran[i] = self.epoch;
+                self.clean[i] = !step.volatile;
+                if answered_none {
+                    self.answered_none(i);
+                    return self.run_order_masked(order);
+                }
             }
-            self.ran[i] = self.epoch;
-            self.clean[i] = !step.volatile;
         }
     }
 
+    /// Step `i`'s op answered `None` on the none-free path: its outputs'
+    /// bits are set and the answer noted, so the kernel runs under the
+    /// mask from here on, until no step's answer is `None`.
+    #[cold]
+    #[inline(never)]
+    fn answered_none(&mut self, i: usize) {
+        for &s in &self.steps[i].output_slots {
+            self.none[s] = true;
+        }
+        crate::compile::note_answer(
+            &mut self.answered,
+            &mut self.answered_count,
+            &mut self.none,
+            self.any_none,
+            i,
+            Some(true),
+        );
+    }
+
+    /// Whether the steps run under the mask: an extern is unset, a
+    /// step's last answer is `None`, or a step answers over typed
+    /// values. Otherwise no slot holds `None`.
+    #[inline(always)]
+    fn masked(&self) -> bool {
+        self.any_none | (self.answered_count != 0) | self.typed_answers
+    }
+
     /// Every step, in order, in a round just begun, in a mode without
-    /// per-step skipping and with no `None` in play: the same steps the
-    /// general loop would run, without the bookkeeping a partial round
-    /// needs. A current side channel is still skipped, since its run is
-    /// observed.
+    /// per-step skipping and with no slot holding `None`: the same
+    /// steps the general loop would run, without the bookkeeping a
+    /// partial round needs. A current side channel is still skipped,
+    /// since its run is observed, and so is a folded constant, which is
+    /// current for good. A step whose op answers `None` puts
+    /// the first `None` in the kernel, and the steps after it run under
+    /// the mask.
     #[inline]
     fn run_fresh(&mut self) {
         let steps = &self.steps;
         for (i, step) in steps.iter().enumerate() {
-            if step.side {
+            if step.guarded {
                 if self.clean[i] && !step.volatile {
                     continue;
                 }
                 self.cur_step = i;
-                run_step_fast(
+                let answered_none = run_step_fast(
                     step,
                     &mut self.buffer,
                     &mut self.gather_buf,
@@ -356,17 +507,37 @@ impl KernelCore {
                 // stays not current and runs again at the next read
                 // (engines.md §3.5).
                 self.clean[i] = !step.volatile;
+                if answered_none {
+                    return self.fresh_answered_none(i);
+                }
             } else {
                 self.cur_step = i;
-                run_step_fast(
+                let answered_none = run_step_fast(
                     step,
                     &mut self.buffer,
                     &mut self.gather_buf,
                     &mut self.scatter_buf,
                     &mut self.scratch,
                 );
+                if answered_none {
+                    return self.fresh_answered_none(i);
+                }
             }
         }
+        self.all_ran = true;
+    }
+
+    /// Step `i`'s op answered `None` in [`Self::run_fresh`]: the steps
+    /// up to it have run in the round, and the rest run under the mask.
+    #[cold]
+    #[inline(never)]
+    fn fresh_answered_none(&mut self, i: usize) {
+        for j in 0..=i {
+            self.ran[j] = self.epoch;
+        }
+        self.answered_none(i);
+        let all = std::sync::Arc::clone(&self.all);
+        self.run_order_masked(&all);
         self.all_ran = true;
     }
 
@@ -398,7 +569,7 @@ fn build_core(
         input_dependents,
         attribution,
         nodes,
-        folds,
+        mut folds,
     } = extras;
     let max_inputs = steps.iter().map(|s| s.input_slots.len()).max().unwrap_or(0);
     let max_outputs = steps
@@ -421,7 +592,7 @@ fn build_core(
             );
             // Every node is a step, in node order, so the step's index
             // is its node's.
-            let none_path = match &step.accepts_none {
+            let none_path = match &step.typed_eval {
                 None => None,
                 Some(wire_types) => Some(
                     crate::compile::none_path::NonePath::new(
@@ -436,14 +607,19 @@ fn build_core(
             };
             ref_scratch.extend(pairs);
             CompiledStep {
+                answers_typed: step.answers_none && !step.op.says_none(),
+                // An op that can say `None` answers one whatever the node
+                // declares.
+                answers: step.answers_none || step.op.says_none(),
                 op: step.op,
                 input_slots: step.input_slots,
                 output_slots: step.output_slots,
                 scratch_range: (start, scratch.len()),
                 none_path,
+                takes_none: step.takes_none,
                 volatile: step.volatile,
                 constant: step.constant,
-                side: step.side,
+                guarded: step.side || step.constant,
             }
         });
     }
@@ -453,6 +629,7 @@ fn build_core(
             slot_step[s] = Some(i);
         }
     }
+    let typed_answers = compiled_steps.iter().any(|s| s.answers_typed);
     let step_inputs: Vec<&[usize]> = compiled_steps
         .iter()
         .map(|s| s.input_slots.as_slice())
@@ -477,7 +654,7 @@ fn build_core(
             } else {
                 deps.iter()
                     .copied()
-                    .filter(|&i| compiled_steps[i].side)
+                    .filter(|&i| compiled_steps[i].guarded)
                     .collect()
             }
         })
@@ -532,35 +709,72 @@ fn build_core(
         volatile_steps: volatile_steps.into(),
         constant_steps: constants.as_slice().into(),
         any_none,
+        answered: vec![false; step_count],
+        answered_count: 0,
+        typed_answers,
+        kept_none: Vec::new().into(),
+        folded_none: Vec::new().into(),
+        folded_answered: Vec::new().into(),
     };
     core.publish_scratch_refs();
-    // The compile-constant fold of the runtime model, on this engine: a
-    // step no input reaches runs at build, once, and is current from
-    // then on, so what is knowable at build is known at build and fails
-    // at build.
-    //
-    // A source is folded once, by the first program built from it: a
-    // step the source's fold record holds takes its recorded values and
-    // does not run, and a step that does run is recorded (every node is
-    // a step here, so a step's index is its node's).
-    core.begin_epoch();
-    let mut run: Vec<usize> = Vec::with_capacity(constants.len());
+    // The compile-constant fold of the runtime model, on this engine:
+    // every compile-constant node is folded at build, once per source,
+    // through its node's `eval` (`compile::fold`), so what is knowable
+    // at build is known at build and fails at build. Each constant step
+    // is seeded with its node's values and is current from then on: no
+    // run of any kernel of the program runs it (`guarded`).
+    folds.fold(&core.nodes, &core.sites)?;
+    let mut folded_none: Vec<usize> = Vec::new();
+    let mut folded_answered: Vec<usize> = Vec::new();
     for &i in &constants {
-        let seeded = folds
-            .as_ref()
-            .is_some_and(|f| f.seed(&[i], &mut core.buffer, &mut core.scratch, &core.ref_scratch));
-        if seeded {
-            core.ran[i] = core.epoch;
-            core.clean[i] = true;
-        } else {
-            run.push(i);
+        let none = folds.seed(
+            &[i],
+            &mut core.buffer,
+            &mut core.scratch,
+            &mut core.ref_scratch,
+        );
+        core.clean[i] = true;
+        if !none.is_empty() {
+            for &slot in &none {
+                core.none[slot] = true;
+            }
+            folded_none.extend(none);
+            folded_answered.push(i);
         }
     }
-    core.fold_steps(&run)?;
-    if let Some(folds) = &folds {
-        for &i in &run {
-            folds.record(i, &core.buffer, Some(&core.none));
-        }
+    // A `None` a step answers for present inputs, or one the fold
+    // seeded, reaches the steps downstream of it, and only those: their
+    // slots keep their bits when the last unset extern leaves while an
+    // answer is `None`.
+    let sources: Vec<bool> = (0..step_count)
+        .map(|i| core.steps[i].answers || folded_answered.contains(&i))
+        .collect();
+    if sources.contains(&true) {
+        let inputs: Vec<&[usize]> = core
+            .steps
+            .iter()
+            .map(|s| s.input_slots.as_slice())
+            .collect();
+        let outputs: Vec<&[usize]> = core
+            .steps
+            .iter()
+            .map(|s| s.output_slots.as_slice())
+            .collect();
+        core.kept_none =
+            crate::compile::fold::downstream_slots(&inputs, &outputs, &sources, total_slots).into();
+    }
+    // A constant `None` is held in the mask for the kernel's life, as
+    // an answer its step does not give again.
+    for &i in &folded_answered {
+        core.answered[i] = true;
+    }
+    core.answered_count = folded_answered.len();
+    core.folded_none = folded_none.into();
+    core.folded_answered = folded_answered.into();
+    // The nodes are kept only where a step evaluates one over typed
+    // values (`compile::none_path`).
+    if core.steps.iter().all(|s| s.none_path.is_none()) {
+        core.nodes = std::sync::Arc::new(Vec::new());
     }
     core.drive.stale = true;
     Ok(core)
@@ -1007,32 +1221,50 @@ crate::compile::impl_slot_kernel!(CompiledKernelPush);
 crate::compile::impl_slot_kernel!(CompiledKernelPull);
 crate::compile::impl_slot_kernel!(CompiledKernelPushPull);
 
-/// One step: none_semantics.md Rules 1 and 2, then gather, run the
-/// closure, scatter. With a `None` among its inputs, a node that does
-/// not accept one emits `None` on every output without running, and a
-/// node that does is evaluated over typed values, since a closure
-/// cannot be told which of its slots is `None`.
+/// One step under the mask: none_semantics.md Rules 1 and 2, then
+/// gather, run the closure, scatter. With a `None` among its inputs, a
+/// node that does not accept one emits `None` on every output without
+/// running, and a node that does is evaluated over typed values, since
+/// a closure cannot be told which of its slots is `None`. A node that
+/// may answer `None` for present inputs says so through its op
+/// ([`StepOp::Maybe`]), and the step writes the `None` into the mask;
+/// one whose op cannot say so is evaluated over typed values on every
+/// run. Every output's bit is written.
+///
+/// `check_inputs` says whether an input may hold `None`. Returns what
+/// the node answered for inputs that all have a value when it may
+/// answer `None` for them: `Some(true)` for `None`, `Some(false)` for a
+/// value; `None` when it did not answer for present inputs, or cannot
+/// answer `None` (`compile::note_answer`).
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn run_step(
     step: &CompiledStep,
+    check_inputs: bool,
     nodes: &[Box<dyn crate::ast::PolydatNode>],
     buffer: &mut [u64],
     none: &mut [bool],
     gather: &mut [u64],
     scatter: &mut [u64],
     scratch: &mut [ScratchBuf],
-) {
+) -> Option<bool> {
     let mut any_none = false;
     for (i, &s) in step.input_slots.iter().enumerate() {
         gather[i] = buffer[s];
-        any_none |= none[s];
+        any_none |= check_inputs && none[s];
     }
-    if any_none {
-        let Some(path) = &step.none_path else {
+    if any_none || step.answers_typed {
+        // With a `None` input only a node that takes one runs; with
+        // none, a node that may answer one runs over typed values.
+        let path = match &step.none_path {
+            Some(path) if step.takes_none || !any_none => Some(path),
+            _ => None,
+        };
+        let Some(path) = path else {
             for &s in &step.output_slots {
                 none[s] = true;
             }
-            return;
+            return None;
         };
         path.run_over(
             nodes,
@@ -1044,32 +1276,71 @@ fn run_step(
             scatter,
             scratch,
         );
-        return;
+        // Every output of a node is `None` together.
+        return (!any_none).then(|| step.output_slots.first().is_some_and(|&s| none[s]));
     }
     if matches!(step.op, StepOp::Copy) {
         for (&i, &o) in step.input_slots.iter().zip(&step.output_slots) {
             buffer[o] = buffer[i];
             none[o] = false;
         }
-        return;
+        return None;
     }
     let (n_in, n_out) = (step.input_slots.len(), step.output_slots.len());
-    match &step.op {
+    let answer = match &step.op {
         StepOp::Copy => unreachable!(),
-        StepOp::U64(op) => op(&gather[..n_in], &mut scatter[..n_out]),
-        StepOp::Slot(op) => op(
-            &gather[..n_in],
-            &mut scatter[..n_out],
-            &mut scratch[step.scratch_range.0..step.scratch_range.1],
-        ),
-    }
+        StepOp::U64(op) => {
+            op(&gather[..n_in], &mut scatter[..n_out]);
+            None
+        }
+        StepOp::Slot(op) => {
+            op(
+                &gather[..n_in],
+                &mut scatter[..n_out],
+                &mut scratch[step.scratch_range.0..step.scratch_range.1],
+            );
+            None
+        }
+        StepOp::Maybe(op) => {
+            let answered = op(
+                &gather[..n_in],
+                &mut scatter[..n_out],
+                &mut scratch[step.scratch_range.0..step.scratch_range.1],
+            );
+            if !answered {
+                // The answer is `None`: the op wrote nothing, and the
+                // slots keep their bits under the mask.
+                for &s in &step.output_slots {
+                    none[s] = true;
+                }
+                return Some(true);
+            }
+            Some(false)
+        }
+        StepOp::U64Maybe(op) => {
+            if !op(&gather[..n_in], &mut scatter[..n_out]) {
+                // As for `StepOp::Maybe`.
+                for &s in &step.output_slots {
+                    none[s] = true;
+                }
+                return Some(true);
+            }
+            Some(false)
+        }
+    };
     for (i, &s) in step.output_slots.iter().enumerate() {
         buffer[s] = scatter[i];
         none[s] = false;
     }
+    answer
 }
 
-/// [`run_step`] when no slot holds `None`: gather, run, scatter.
+/// [`run_step`] when no slot holds `None` ([`KernelCore::masked`] is
+/// false): gather, run, scatter, without the mask. Returns whether an
+/// op that may answer `None` ([`StepOp::Maybe`]) did, having written
+/// nothing; the caller then puts the `None` in the mask and runs the
+/// steps after this one under it. An op that answers a value writes
+/// no bit, since no step's answer is `None` while this path runs.
 #[inline(always)]
 fn run_step_fast(
     step: &CompiledStep,
@@ -1077,12 +1348,12 @@ fn run_step_fast(
     gather: &mut [u64],
     scatter: &mut [u64],
     scratch: &mut [ScratchBuf],
-) {
+) -> bool {
     if matches!(step.op, StepOp::Copy) {
         for (&i, &o) in step.input_slots.iter().zip(&step.output_slots) {
             buffer[o] = buffer[i];
         }
-        return;
+        return false;
     }
     for (i, &s) in step.input_slots.iter().enumerate() {
         gather[i] = buffer[s];
@@ -1096,8 +1367,24 @@ fn run_step_fast(
             &mut scatter[..n_out],
             &mut scratch[step.scratch_range.0..step.scratch_range.1],
         ),
+        StepOp::Maybe(op) => {
+            let answered = op(
+                &gather[..n_in],
+                &mut scatter[..n_out],
+                &mut scratch[step.scratch_range.0..step.scratch_range.1],
+            );
+            if !answered {
+                return true;
+            }
+        }
+        StepOp::U64Maybe(op) => {
+            if !op(&gather[..n_in], &mut scatter[..n_out]) {
+                return true;
+            }
+        }
     }
     for (i, &s) in step.output_slots.iter().enumerate() {
         buffer[s] = scatter[i];
     }
+    false
 }

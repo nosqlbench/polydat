@@ -110,6 +110,12 @@ pub struct SharedCellInner {
     pub(crate) bit: u8,
     /// What the cell is for, fixed when it is made ([`CellRole`]).
     role: CellRole,
+    /// The type a slot bound to the cell writes it by: `Some(ty)` for a
+    /// register, `None` for a broadcast cell, which no slot writes.
+    /// Decided from `role` when the cell is made, so a slot's write
+    /// reads it in place of the type and pays nothing more for the
+    /// read-only rule ([`Self::writes`]).
+    writes: Option<PortType>,
     /// The cell was made holding a start value that is the register's:
     /// every cell a host makes. A kernel's own `shared` cell is made
     /// holding the binding's default and is seeded by the first
@@ -307,6 +313,10 @@ impl SharedCellInner {
             "a {ty} cell made holding a {} value it does not admit",
             initial.type_name()
         );
+        let writes = match role {
+            CellRole::Register => Some(ty),
+            CellRole::Broadcast => None,
+        };
         Self {
             ty,
             value: Mutex::new(initial),
@@ -314,6 +324,7 @@ impl SharedCellInner {
             scope_intent_dirty,
             bit,
             role,
+            writes,
             born_seeded,
         }
     }
@@ -322,6 +333,17 @@ impl SharedCellInner {
     #[inline]
     pub fn role(&self) -> CellRole {
         self.role
+    }
+
+    /// The type a slot bound to the cell writes it by: the cell's type
+    /// for a register, and `None` for a broadcast cell, which a slot
+    /// bound to it refuses to write ([`WriteError::ReadOnly`]). Fixed
+    /// when the cell is made, with its role, and carried by every
+    /// binding of it, so a write decides nothing per write but which
+    /// type to judge the value by.
+    #[inline]
+    pub(crate) fn writes(&self) -> Option<PortType> {
+        self.writes
     }
 
     /// Whether the register holds a start value: a host made the cell
@@ -374,12 +396,7 @@ impl SharedCellInner {
     /// pulls of the kernel that made it, and refuses this with
     /// [`WriteError::ReadOnly`].
     pub fn publish(&self, slot: &str, value: Value) -> Result<u64, WriteError> {
-        if self.role == CellRole::Broadcast {
-            return Err(WriteError::ReadOnly {
-                slot: slot.to_string(),
-            });
-        }
-        let value = WriteError::admit(slot, self.ty, value)?;
+        let value = admit_by(slot, self.writes, value)?;
         Ok(self.publish_established(value))
     }
 
@@ -475,15 +492,69 @@ impl SharedCellInner {
 #[inline(never)]
 fn refuse_raw_write(idx: usize, cell: &SharedCellInner, value: &Value) -> ! {
     let slot = format!("wire[{idx}]");
-    let refusal = if cell.role() == CellRole::Broadcast {
-        Err(WriteError::ReadOnly { slot })
-    } else {
-        WriteError::check(&slot, cell.port_type(), value)
+    let refusal = match cell.writes() {
+        None => Err(WriteError::ReadOnly { slot }),
+        Some(ty) => WriteError::check(&slot, ty, value),
     };
     match refusal {
         Err(e) => panic!("raw write to a cell-bound input: {e}"),
         Ok(()) => unreachable!("called for a write the cell refuses"),
     }
+}
+
+/// The typed write's rule (`WriteError::admit`) for a slot that writes
+/// by `writes`, the type its binding carries: `None` is a slot bound to
+/// a broadcast cell, which refuses every value with
+/// [`WriteError::ReadOnly`] before judging it.
+///
+/// Both refusals leave by the one path a type's refusal takes, so a
+/// write to a writable slot pays for the read-only rule only the test
+/// of `writes` that the match on its type makes anyway.
+#[inline(always)]
+pub(crate) fn admit_by(
+    slot: &str,
+    writes: Option<PortType>,
+    value: Value,
+) -> Result<Value, WriteError> {
+    let judged = match writes {
+        Some(ty) => value.stored_as(ty),
+        None => Err(value),
+    };
+    judged.map_err(|value| refuse_write(slot, writes, value))
+}
+
+/// The error of [`admit_by`] for a value it refuses: read-only for a
+/// slot with no type to write by, and the type's own refusal otherwise.
+#[cold]
+#[inline(never)]
+fn refuse_write(slot: &str, writes: Option<PortType>, value: Value) -> WriteError {
+    match writes {
+        None => WriteError::ReadOnly {
+            slot: slot.to_string(),
+        },
+        Some(ty) => match WriteError::admit(slot, ty, value) {
+            Err(e) => e,
+            Ok(_) => unreachable!("called for a value the type refuses"),
+        },
+    }
+}
+
+/// Whether a write to an input slot is taken, and by which type, as the
+/// slot's binding decided it: the interpreter's
+/// [`PolydatState::slot_writes`] and a compiled kernel's extern table
+/// answer it alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotWrites {
+    /// Held to the slot's declared type, which its program says: the
+    /// slot is its own register.
+    Declared,
+    /// Held to this type: the type of the cell the slot is bound to,
+    /// which is the register's, or the slot's own where the answer
+    /// already knows it.
+    Typed(PortType),
+    /// Refused: the slot is bound to a broadcast cell, which only the
+    /// kernel that made it writes ([`WriteError::ReadOnly`]).
+    ReadOnly,
 }
 
 /// Externally-held handle to a shared cell. `Arc<SharedCellInner>`
@@ -1718,10 +1789,11 @@ impl PolydatState {
             // NOT mirror the value into `inputs[idx]`; that
             // array slot is unused for cell-bound inputs.
             // The rule of `WriteError::check`, with the slot named only
-            // for a refusal, off the write path.
-            let ty = cell.port_type();
-            if !value.fits_slot(ty) || cell.role() == CellRole::Broadcast {
-                refuse_raw_write(idx, cell, &value);
+            // for a refusal, off the write path. A broadcast cell has no
+            // type a slot writes it by ([`SharedCellInner::writes`]).
+            match cell.writes() {
+                Some(ty) if value.fits_slot(ty) => {}
+                _ => refuse_raw_write(idx, cell, &value),
             }
             // Unchecked: checked against this cell's type just above.
             let revision = cell.publish_established(value);
@@ -1745,7 +1817,11 @@ impl PolydatState {
     /// cell is its register. That type is the slot's own or one the
     /// slot reads every value of (`WriteError::check_cell`), so a value
     /// that fits the cell fits the slot. A slot bound to a parent's
-    /// broadcast cell is not written: [`WriteError::ReadOnly`].
+    /// broadcast cell is not written: [`WriteError::ReadOnly`], before
+    /// the value is judged. The type the slot writes by, or that it
+    /// writes nothing, was decided when the cell was made
+    /// ([`SharedCellInner::writes`]), so a write to a writable slot makes
+    /// no test for the rule.
     #[inline]
     pub(crate) fn set_input_typed(
         &mut self,
@@ -1755,12 +1831,7 @@ impl PolydatState {
         value: Value,
     ) -> Result<(), WriteError> {
         if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
-            if cell.role() == CellRole::Broadcast {
-                return Err(WriteError::ReadOnly {
-                    slot: name.to_string(),
-                });
-            }
-            let value = WriteError::admit(name, cell.port_type(), value)?;
+            let value = admit_by(name, cell.writes(), value)?;
             // Unchecked: checked against this cell's type just above.
             let revision = cell.publish_established(value);
             // Its own write, which it does not take again as another
@@ -1778,14 +1849,14 @@ impl PolydatState {
     }
 
     /// [`Self::set_input`] for a value the caller has already held to
-    /// the type the slot writes by ([`Self::write_type`]): the
+    /// the type the slot writes by ([`Self::slot_writes`]): the
     /// write-through commit's, which makes the one check a write makes
     /// and no second one here. The caller has also refused a slot bound
-    /// to a broadcast cell ([`Self::writes_read_only`]).
+    /// to a broadcast cell ([`SlotWrites::ReadOnly`]).
     pub(crate) fn set_input_established(&mut self, idx: usize, value: Value) {
         if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
             debug_assert!(
-                cell.role() != CellRole::Broadcast,
+                cell.writes().is_some(),
                 "an established write to a slot bound to a broadcast cell"
             );
             // The publication is the mutex write + revision bump +
@@ -1794,7 +1865,7 @@ impl PolydatState {
             // read (cross_fiber_invalidation.md §5).
             //
             // Unchecked: the caller checked the value against this
-            // cell's type, which is what `write_type` answers for a
+            // cell's type, which is what `slot_writes` answers for a
             // cell-bound slot.
             let revision = cell.publish_established(value);
             // Its own write, which it does not take again as another
@@ -1806,31 +1877,22 @@ impl PolydatState {
         self.mark_input_written(idx);
     }
 
-    /// The type a write to input `idx` is held to where the slot is
-    /// bound to a cell: the cell's, which is the register's. `None` for
-    /// a slot with a register of its own, whose type is its program's to
-    /// say.
+    /// Whether a write to input `idx` is taken, and by which type
+    /// ([`SlotWrites`]): the type of the cell the slot is bound to,
+    /// which is the register's; refused for a slot bound to a broadcast
+    /// cell; and the slot's declared type, its program's to say, for a
+    /// slot with a register of its own.
     ///
     /// A cell's type is the slot's own or one the slot reads every value
     /// of (`WriteError::check_cell`), so a value that fits the cell fits
     /// the slot, and one check against the cell's type decides a write.
-    #[inline]
-    pub(crate) fn write_type(&self, idx: usize) -> Option<PortType> {
-        self.core
-            .shared_cells
-            .get(idx)
-            .and_then(|c| c.as_ref())
-            .map(|cell| cell.port_type())
-    }
-
-    /// Whether input `idx` is bound to a broadcast cell, which only the
-    /// kernel that made it writes ([`CellRole::Broadcast`]).
-    pub(crate) fn writes_read_only(&self, idx: usize) -> bool {
-        self.core
-            .shared_cells
-            .get(idx)
-            .and_then(|c| c.as_ref())
-            .is_some_and(|cell| cell.role() == CellRole::Broadcast)
+    pub(crate) fn slot_writes(&self, idx: usize) -> SlotWrites {
+        match self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
+            Some(cell) => cell
+                .writes()
+                .map_or(SlotWrites::ReadOnly, SlotWrites::Typed),
+            None => SlotWrites::Declared,
+        }
     }
 
     /// The invalidation half of a write to input `idx`, inlined into

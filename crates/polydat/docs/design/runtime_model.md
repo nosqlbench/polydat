@@ -591,9 +591,9 @@ trait, and each call below has the same meaning on all four.
   cones), running one of its steps runs the whole unit, so a
   pull may also run other nodes in the same unit (R1, R2).
   `pull_at(index)` is the same call by output index, for a host
-  that resolves the name once with `output_index`, and
-  `read(output)` the same call through an `OutputRef`, which
-  `output(name)` resolves once. Each is one read.
+  that resolves the name once with `output_index`, and an
+  `Accessor`'s `read_at(position)` the same call for an output it
+  bound. Each is one read.
 - **A read of a set.** `Accessor::bind(kernel, names)` binds a
   fixed set of outputs to one kernel, and its `pull_into(&mut
   values)` computes them all as one read: the steps any of them

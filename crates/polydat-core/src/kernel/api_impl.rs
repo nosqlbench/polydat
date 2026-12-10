@@ -166,16 +166,6 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn set_inputs(&mut self, coords: &[u64]) {
         PolydatKernel::set_inputs(self, coords);
     }
-    fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
-        PolydatKernel::put(self, coordinate, value);
-    }
-    fn put_register(
-        &mut self,
-        coordinate: crate::kernel::RegisterCoordinateRef,
-        word: crate::ast::Bits128,
-    ) {
-        PolydatKernel::put_register(self, coordinate, word);
-    }
     fn coord_slots(&self) -> usize {
         self.program().coord_slots()
     }
@@ -452,6 +442,22 @@ impl crate::kernel::KernelInternals for PolydatKernel {
         values: &[u64],
     ) {
         self.state().put_planned(plan, values);
+    }
+    fn put_resolved(
+        &mut self,
+        _: crate::kernel::Seal,
+        coordinate: crate::kernel::CoordinateRef,
+        value: u64,
+    ) {
+        PolydatKernel::put(self, coordinate, value);
+    }
+    fn put_register_resolved(
+        &mut self,
+        _: crate::kernel::Seal,
+        coordinate: crate::kernel::RegisterCoordinateRef,
+        word: crate::ast::Bits128,
+    ) {
+        PolydatKernel::put_register(self, coordinate, word);
     }
     fn plan_put_registers(
         &self,

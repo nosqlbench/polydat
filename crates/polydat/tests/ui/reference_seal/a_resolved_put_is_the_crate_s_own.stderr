@@ -1,0 +1,15 @@
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/reference_seal/a_resolved_put_is_the_crate_s_own.rs:11:7
+   |
+11 |     b.put_resolved(x, 5);
+   |       ^^^^^^^^^^^^ - argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |         fn put_resolved(&mut self, _: Seal, coordinate: crate::kernel::CoordinateRef, value: u64);
+   |            ^^^^^^^^^^^^
+help: provide the argument
+   |
+11 |     b.put_resolved(/* Seal */, x, 5);
+   |                    +++++++++++

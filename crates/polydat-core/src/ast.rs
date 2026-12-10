@@ -1650,6 +1650,10 @@ pub enum SlotType {
     ConstF64,
     /// A string constant literal.
     ConstStr,
+    /// A boolean constant, written as the integer literal `1` or `0`
+    /// (the grammar reads `true` and `false` in an argument as wire
+    /// names). Any other literal does not fit it.
+    ConstBool,
     /// A `Vec<u64>` constant (from array literal).
     ConstVecU64,
     /// A `Vec<f64>` constant (from array literal).
@@ -1672,6 +1676,21 @@ impl SlotType {
     /// Whether this is a wire (not a constant).
     pub fn is_wire(self) -> bool {
         matches!(self, SlotType::Wire)
+    }
+
+    /// The type a constant of this slot is, as a message names it:
+    /// `u64`, `f64`, `str`, `bool (1 or 0)`, or a list of one of them.
+    pub fn type_name(self) -> &'static str {
+        match self {
+            SlotType::Wire => "a wire",
+            SlotType::ConstU64 => "u64",
+            SlotType::ConstF64 => "f64",
+            SlotType::ConstStr => "str",
+            SlotType::ConstBool => "bool (1 or 0)",
+            SlotType::ConstVecU64 => "a list of u64",
+            SlotType::ConstVecF64 => "a list of f64",
+            SlotType::ConstVec => "a list",
+        }
     }
 }
 
@@ -1879,6 +1898,14 @@ impl NodeMeta {
 /// reads from input slots and writes to output slots in a flat `[u64]`
 /// buffer — no `Value` enum, no virtual dispatch.
 pub type CompiledU64Op = Box<dyn Fn(&[u64], &mut [u64]) + Send + Sync>;
+
+/// A compiled u64-only evaluation step that may answer `None` for
+/// inputs that all have a value ([`PolydatNode::may_answer_none`]): as
+/// a [`CompiledU64Op`], returning `true` when it wrote its outputs and
+/// `false`, having written nothing, when its answer is `None`. It is the
+/// u64 form of a [`CompiledSlotMaybeOp`] for a node whose ports are all
+/// one-slot carriers, which needs no scratch.
+pub type CompiledU64MaybeOp = Box<dyn Fn(&[u64], &mut [u64]) -> bool + Send + Sync>;
 
 /// Element type of one kernel-owned scratch buffer
 /// (type_system_alignment.md §8.4 layer 3). One entry per
@@ -2212,14 +2239,81 @@ impl ScratchBuf {
 /// scratch and their `(ptr, len)` into `outputs`.
 pub type CompiledSlotOp = Box<dyn Fn(&[u64], &mut [u64], &mut [ScratchBuf]) + Send + Sync>;
 
+/// A [`CompiledSlotOp`] for a node that may answer `None` for inputs
+/// that all have a value
+/// ([`PolydatNode::may_answer_none`]): it returns `true` when it wrote
+/// a value to its outputs, and `false`, having written nothing, when
+/// its answer is `None`. A slot's bits cannot say that it holds `None`,
+/// so the step that runs the closure writes the `None` into its
+/// kernel's mask, and native code that calls it leaves its native run
+/// there (engines.md §3.3).
+pub type CompiledSlotMaybeOp =
+    Box<dyn Fn(&[u64], &mut [u64], &mut [ScratchBuf]) -> bool + Send + Sync>;
+
+/// The closure of a [`CompiledSlotKit`]: one that always writes a
+/// value, or one that may answer `None` and says so.
+pub enum SlotOp {
+    /// Writes a value to every output for every input.
+    Always(CompiledSlotOp),
+    /// May answer `None` for inputs that all have a value: `false`
+    /// when it does ([`CompiledSlotMaybeOp`]).
+    MayAnswerNone(CompiledSlotMaybeOp),
+}
+
+impl SlotOp {
+    /// Run the closure: `true` when it wrote a value, `false` when it
+    /// answered `None`, which an [`SlotOp::Always`] closure never does.
+    #[inline(always)]
+    pub fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) -> bool {
+        match self {
+            SlotOp::Always(op) => {
+                op(inputs, outputs, scratch);
+                true
+            }
+            SlotOp::MayAnswerNone(op) => op(inputs, outputs, scratch),
+        }
+    }
+
+    /// Whether the closure may answer `None`.
+    pub fn may_answer_none(&self) -> bool {
+        matches!(self, SlotOp::MayAnswerNone(_))
+    }
+}
+
 /// A slot-compiled node's closure plus its scratch declaration
 /// (one [`ScratchElem`] per vector-producing output, in port
 /// order). Returned by [`PolydatNode::compiled_slot`].
 pub struct CompiledSlotKit {
-    /// The closure: slice inputs as slot pairs, vector outputs into scratch.
-    pub op: CompiledSlotOp,
+    /// The closure: slice inputs as slot pairs, vector outputs into
+    /// scratch, and for a node that may answer `None`, whether it did.
+    pub op: SlotOp,
     /// One element type per vector-producing output, in port order.
     pub scratch: Vec<ScratchElem>,
+}
+
+impl CompiledSlotKit {
+    /// A kit whose closure writes a value for every input.
+    pub fn new(
+        scratch: Vec<ScratchElem>,
+        op: impl Fn(&[u64], &mut [u64], &mut [ScratchBuf]) + Send + Sync + 'static,
+    ) -> Self {
+        CompiledSlotKit {
+            op: SlotOp::Always(Box::new(op)),
+            scratch,
+        }
+    }
+
+    /// A kit whose closure may answer `None`: it returns `false`,
+    /// having written nothing, when it does ([`CompiledSlotMaybeOp`]).
+    pub fn may_answer_none(
+        scratch: Vec<ScratchElem>,
+        op: impl Fn(&[u64], &mut [u64], &mut [ScratchBuf]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        CompiledSlotKit {
+            op: SlotOp::MayAnswerNone(Box::new(op)),
+            scratch,
+        }
+    }
 }
 
 /// Per-node purity classification per
@@ -2415,6 +2509,35 @@ pub trait PolydatNode: Send + Sync {
         false
     }
 
+    /// True iff this node may answer `Value::None` for inputs that all
+    /// have a value: the value it reads does not exist, as the element
+    /// of a list past its end, the largest of no elements, or a column
+    /// a row does not have (none_semantics.md, "Nodes that answer
+    /// None"). Default: false — a node's outputs have a value whenever
+    /// its inputs do.
+    ///
+    /// A slot's bits cannot say that it holds `None`, so such a node
+    /// says it through its kit: a [`SlotOp::MayAnswerNone`] closure
+    /// returns `false` for a `None`. The step that runs it writes the
+    /// `None` into its kernel's mask, and native code that calls it
+    /// leaves its native run there and the rest of the run is
+    /// evaluated over typed values, so the node runs in native code
+    /// like any other (engines.md §3.3). Its kernel's steps run under
+    /// the mask only while some node's last answer is `None` (or an
+    /// extern is unset), and on their none-free path otherwise. A node
+    /// that declares this and has no kit that can say `None` is
+    /// evaluated over typed values on every run, keeps its kernel under
+    /// the mask, and stays out of native code
+    /// (`NotNative::AnswersNone`). Pure
+    /// native, which keeps no `None`, fails by name when the node
+    /// answers one.
+    ///
+    /// A `#[polydat_node]` whose body returns `Option<T>` declares it,
+    /// and its kit is a [`SlotOp::MayAnswerNone`] closure.
+    fn may_answer_none(&self) -> bool {
+        false
+    }
+
     /// Return a compiled u64-only evaluation closure, if this node
     /// operates entirely in u64 space.
     ///
@@ -2425,6 +2548,18 @@ pub trait PolydatNode: Send + Sync {
     /// Return `None` if the node has non-u64 ports or cannot be
     /// compiled. The assembly phase will fall back to Phase 1.
     fn compiled_u64(&self) -> Option<CompiledU64Op> {
+        None
+    }
+
+    /// Return a compiled u64-only evaluation closure that may answer
+    /// `None`, for a node that [may answer `None`](Self::may_answer_none)
+    /// and whose ports are all one-slot carriers: it returns `false`,
+    /// having written nothing, for a `None`. A compiled step that runs a
+    /// closure takes it before the node's slot kit, which carries
+    /// scratch it does not need. A `#[polydat_node]` whose body returns
+    /// `Option` of a carrier over carrier arguments gets one. Default
+    /// `None`.
+    fn compiled_u64_maybe(&self) -> Option<CompiledU64MaybeOp> {
         None
     }
 

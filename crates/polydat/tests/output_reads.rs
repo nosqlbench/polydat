@@ -107,8 +107,9 @@ fn script(k: &mut dyn Kernel, step: usize, vectors: bool) {
         }
         1 => k.set_inputs(&[7, 9]),
         2 => {
-            let other = k.coordinate("other").expect("a coordinate");
-            k.put(other, 40);
+            Assigner::bind(&mut *k, &["other"], &[], &[])
+                .expect("a coordinate")
+                .put_at(0, 40);
         }
         3 => k
             .set_input("scale", Value::U64(5))
@@ -170,9 +171,9 @@ fn an_accessor_reads_what_pull_returns_by_name() {
 }
 
 /// An output is resolved once to a reference carrying its index and its
-/// declared type, and read through it; a name that is not an output is
-/// refused, by the kernel, by an accessor and by an assigner, with an
-/// error that lists the kernel's outputs.
+/// declared type; a name that is not an output is refused, by the
+/// kernel, by an accessor and by an assigner, with an error that lists
+/// the kernel's outputs.
 #[test]
 fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
     for engine in engines() {
@@ -183,7 +184,7 @@ fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
             let output = k.output(name).expect("an output");
             assert_eq!(Some(output.index()), k.output_index(name), "{engine}");
             assert_eq!(Some(output.port_type()), k.output_type(name), "{engine}");
-            assert_eq!(k.read(output), k.pull(name), "{engine}: {name}");
+            assert_eq!(k.pull_at(output.index()), k.pull(name), "{engine}: {name}");
         }
         assert_eq!(
             k.output("f").expect("an output").port_type(),
@@ -198,12 +199,12 @@ fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
         };
         assert_eq!(k.output("nope"), Err(want.clone()), "{engine}");
         assert_eq!(
-            Accessor::bind(k, &["n", "nope", "also_not"]).err(),
+            Accessor::bind(&mut *k, &["n", "nope", "also_not"]).err(),
             Some(want.clone()),
             "{engine}: the first unknown name"
         );
         assert_eq!(
-            Assigner::bind(k, &["cycle"], &[], &[])
+            Assigner::bind(&mut *k, &["cycle"], &[], &[])
                 .expect("its inputs")
                 .reading(&["nope"])
                 .err(),
@@ -258,10 +259,6 @@ fn a_volatile_step_shared_by_two_outputs_runs_once_per_set_read() {
         k.pull("a");
         k.pull("b");
         assert_eq!(rows(), ["t", "t"], "{engine}: two pulls");
-        let (a, b) = (k.output("a").unwrap(), k.output("b").unwrap());
-        k.read(a);
-        k.read(b);
-        assert_eq!(rows(), ["t", "t"], "{engine}: two reads by reference");
         let mut accessor = Accessor::bind(k.as_mut(), &["a", "b"]).expect("its outputs");
         accessor.read_at(0);
         accessor.read_at(1);
@@ -294,8 +291,9 @@ fn a_side_channel_in_the_union_runs_once_after_a_put() {
         accessor.pull_into(&mut row);
         assert_eq!(rows(), [] as [&str; 0], "{engine}: read again");
 
-        let cycle = accessor.kernel().coordinate("cycle").expect("a coordinate");
-        accessor.kernel().put(cycle, 5);
+        Assigner::bind(accessor.kernel(), &["cycle"], &[], &[])
+            .expect("a coordinate")
+            .put_at(0, 5);
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["x"], "{engine}: cycle put alone");
         accessor.pull_into(&mut row);
@@ -461,20 +459,18 @@ fn an_assigner_puts_and_then_reads_its_set() {
         let mut drive = plain.reading(&["both", "zc", "za"]).expect("its outputs");
         assert_eq!(drive.outputs().len(), 3, "{engine}");
         assert_eq!(drive.coordinates().len(), 2, "{engine}");
-        let (ra, rc) = (
-            reference.coordinate("a").unwrap(),
-            reference.coordinate("c").unwrap(),
-        );
+        // The reference puts the same coordinates one at a time.
+        let mut reference = Assigner::bind(reference, &["c", "a"], &[], &[]).expect("its inputs");
         for cycle in 1..4u64 {
             drive.put(&[cycle * 10, cycle]);
-            reference.put(rc, cycle * 10);
-            reference.put(ra, cycle);
+            reference.put_at(0, cycle * 10);
+            reference.put_at(1, cycle);
             drive.pull_into(&mut row);
             assert_eq!(rows(), ["za", "zc"], "{engine}: cycle {cycle}: b not read");
             for (position, name) in ["both", "zc", "za"].into_iter().enumerate() {
                 assert_eq!(
                     row[position],
-                    reference.pull(name),
+                    reference.kernel().pull(name),
                     "{engine}: cycle {cycle}: {name}"
                 );
                 assert_eq!(
@@ -493,20 +489,28 @@ fn an_assigner_puts_and_then_reads_its_set() {
         }
         // One coordinate alone, an extern, and the set again.
         drive.put_at(1, 99);
-        reference.put(ra, 99);
+        reference.put_at(1, 99);
         drive.pull_into(&mut row);
         assert_eq!(rows(), ["za"], "{engine}: a put alone");
         drive.set([Value::U64(8)]).expect("e takes a u64");
-        reference.set_input("e", Value::U64(8)).unwrap();
+        reference.kernel().set_input("e", Value::U64(8)).unwrap();
         drive.pull_into(&mut row);
         assert_eq!(rows(), ["zc"], "{engine}: e set");
         for (position, name) in ["both", "zc", "za"].into_iter().enumerate() {
-            assert_eq!(row[position], reference.pull(name), "{engine}: {name}");
+            assert_eq!(
+                row[position],
+                reference.kernel().pull(name),
+                "{engine}: {name}"
+            );
         }
         // The output the set leaves out has not run on either kernel:
         // nothing has read it since `b` was first put.
         let _ = rows();
-        assert_eq!(drive.kernel().pull("sb"), reference.pull("sb"), "{engine}");
+        assert_eq!(
+            drive.kernel().pull("sb"),
+            reference.kernel().pull("sb"),
+            "{engine}"
+        );
         assert_eq!(rows(), ["zb", "zb"], "{engine}: sb on both kernels");
     }
 }

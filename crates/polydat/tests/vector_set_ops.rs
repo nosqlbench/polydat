@@ -22,6 +22,14 @@ fn run(src: &str, names: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// [`run`], reading each output as its `Value`, so a `None` is told
+/// from an empty string.
+fn run_values(src: &str, names: &[&str]) -> Vec<polydat::ast::Value> {
+    let mut k = compile_polydat_kernel(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    k.set_inputs(&[0]);
+    names.iter().map(|n| k.pull(n)).collect()
+}
+
 const ORDS: &str = concat!(
     "input cycle: u64\n",
     "list := \"[3, 9, 14, 20]\"\n",
@@ -41,10 +49,50 @@ fn a_list_answers_its_length_elements_and_bounds() {
             "lo := vec_min_i32(ords)\n",
         )
     );
+    use polydat::ast::Value;
     assert_eq!(
-        run(&src, &["n", "first", "third", "past", "hi", "lo"]),
-        // Past the end answers rather than failing.
-        vec!["4", "3", "14", "0", "20", "3"]
+        run_values(&src, &["n", "first", "third", "past", "hi", "lo"]),
+        // Past the end answers rather than failing: there is no element
+        // there, which is `None`, not a `0` that could be one.
+        vec![
+            Value::U64(4),
+            Value::I64(3),
+            Value::I64(14),
+            Value::None,
+            Value::I64(20),
+            Value::I64(3)
+        ]
+    );
+}
+
+/// The largest and smallest of an empty list do not exist: `None`,
+/// where a count of it is a real 0.
+#[test]
+fn an_empty_list_has_no_extremes() {
+    let src = concat!(
+        "input cycle: u64\n",
+        "e := str_to_vec_i32(\"[]\")\n",
+        "n := vec_len_i32(e)\n",
+        "hi := vec_max_i32(e)\n",
+        "lo := vec_min_i32(e)\n",
+        "e64 := str_to_vec_i64(\"[]\")\n",
+        "hi64 := vec_max_i64(e64)\n",
+        "lo64 := vec_min_i64(e64)\n",
+        "below := vec_count_below_i32(e, to_i64(3))\n",
+        "pos := vec_position_i32(e, to_i64(3))\n",
+    );
+    use polydat::ast::Value;
+    assert_eq!(
+        run_values(src, &["n", "hi", "lo", "hi64", "lo64", "below", "pos"]),
+        vec![
+            Value::U64(0),
+            Value::None,
+            Value::None,
+            Value::None,
+            Value::None,
+            Value::U64(0),
+            Value::U64(0)
+        ]
     );
 }
 
@@ -116,14 +164,23 @@ fn a_name_yields_the_number_in_its_tail() {
         "embedded := str_digit_suffix(\"sift1m\")\n",
         "none := str_digit_suffix(\"plain\")\n",
     );
+    use polydat::ast::Value;
     assert_eq!(
-        run(
+        run_values(
             src,
             &["whole", "malformed", "label", "under", "embedded", "none"]
         ),
-        // A malformed whole-string parse is a miss, not a partial read.
-        // `sift1m` ends in `m`, so the digit run ends before it.
-        vec!["4242", "0", "17", "8", "0", "0"]
+        // A malformed whole-string parse is a miss, not a partial read,
+        // and a miss is `None`, not a `0` a string could name. `sift1m`
+        // ends in `m`, so it ends in no digit run.
+        vec![
+            Value::U64(4242),
+            Value::None,
+            Value::U64(17),
+            Value::U64(8),
+            Value::None,
+            Value::None,
+        ]
     );
 }
 
@@ -200,12 +257,10 @@ fn a_float_vector_answers_its_length_and_elements() {
         "n := vec_len_f32(d)\n",
         "second := vec_at_f32(d, 1)\n",
         "third := vec_at_f32(d, 2)\n",
-        "past := vec_at_f32(d, 99)\n",
         "tie := f64_eq(vec_at_f32(d, 2), vec_at_f32(d, 3))\n",
         "no_tie := f64_eq(vec_at_f32(d, 1), vec_at_f32(d, 2))\n",
         "wn := vec_len_f64(w)\n",
         "wat := vec_at_f64(w, 1)\n",
-        "wpast := vec_at_f64(w, 2)\n",
     );
     // 0.1f32 is not 0.1f64: the read must widen the stored value, not
     // round-trip it through decimal text.
@@ -223,12 +278,10 @@ fn a_float_vector_answers_its_length_and_elements() {
             .unwrap_or_else(|e| panic!("{engine}: set w: {e}"));
         assert_eq!(k.pull("n").as_u64(), 4, "{engine}");
         assert_eq!(k.pull("third").as_f64(), 84117.0, "{engine}");
-        assert_eq!(k.pull("past").as_f64(), 0.0, "{engine}");
         assert_eq!(k.pull("tie").as_u64(), 1, "{engine}");
         assert_eq!(k.pull("no_tie").as_u64(), 0, "{engine}");
         assert_eq!(k.pull("wn").as_u64(), 2, "{engine}");
         assert_eq!(k.pull("wat").as_f64(), 2.25, "{engine}");
-        assert_eq!(k.pull("wpast").as_f64(), 0.0, "{engine}");
         assert_eq!(k.pull("second").as_f64(), f64::from(0.1f32), "{engine}");
     }
 }
@@ -247,10 +300,8 @@ fn the_narrow_carriers_and_a_parsed_f32_list_answer_their_elements() {
         "extern s: vec_i16\n",
         "hn := vec_len_f16(h)\n",
         "hat := vec_at_f16(h, 1)\n",
-        "hpast := vec_at_f16(h, 2)\n",
         "bn := vec_len_i8(b)\n",
         "bat := vec_at_i8(b, 1)\n",
-        "bpast := vec_at_i8(b, 3)\n",
         "sn := vec_len_i16(s)\n",
         "sat := vec_at_i16(s, 0)\n",
         "f := str_to_vec_f32(\"[1.5, 0.1, 84117]\")\n",
@@ -277,10 +328,8 @@ fn the_narrow_carriers_and_a_parsed_f32_list_answer_their_elements() {
             .unwrap_or_else(|e| panic!("{engine}: set s: {e}"));
         assert_eq!(k.pull("hn").as_u64(), 2, "{engine}");
         assert_eq!(k.pull("hat").as_f64(), -0.375, "{engine}");
-        assert_eq!(k.pull("hpast").as_f64(), 0.0, "{engine}");
         assert_eq!(k.pull("bn").as_u64(), 3, "{engine}");
         assert_eq!(k.pull("bat").as_i64(), -128, "{engine}");
-        assert_eq!(k.pull("bpast").as_i64(), 0, "{engine}");
         assert_eq!(k.pull("sn").as_u64(), 1, "{engine}");
         assert_eq!(k.pull("sat").as_i64(), -32768, "{engine}");
         assert_eq!(k.pull("fn_").as_u64(), 3, "{engine}");
@@ -299,6 +348,45 @@ fn a_number_too_large_for_f32_is_refused_by_name() {
 }
 
 // ── vec_eq ──────────────────────────────────────────────────────────
+
+/// An element past the end of a vector of every carrier is `None` on
+/// every engine that keeps one, and a read of it fails by name on pure
+/// native, which keeps none.
+#[test]
+fn an_element_past_the_end_of_every_carrier_is_none() {
+    use polydat::ast::{SliceArc, Value};
+    let carriers: &[(&str, Value)] = &[
+        (
+            "f16",
+            Value::VecF16(SliceArc::from_vec(vec![polydat::half::f16::from_f32(1.0)])),
+        ),
+        ("f32", Value::VecF32(SliceArc::from_vec(vec![1.0f32]))),
+        ("f64", Value::VecF64(SliceArc::from_vec(vec![1.0]))),
+        ("i8", Value::VecI8(SliceArc::from_vec(vec![1i8]))),
+        ("i16", Value::VecI16(SliceArc::from_vec(vec![1i16]))),
+        ("i32", Value::VecI32(SliceArc::from_vec(vec![1i32]))),
+        ("i64", Value::VecI64(SliceArc::from_vec(vec![1i64]))),
+    ];
+    for (ty, value) in carriers {
+        let src = format!("input cycle: u64\nextern v: vec_{ty}\nat := vec_at_{ty}(v, cycle)\n");
+        for engine in vec_eq_engines() {
+            let mut k = polydat::dsl::compile_polydat_with(&src, engine)
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+            k.set_input("v", value.clone())
+                .unwrap_or_else(|e| panic!("{engine}: set v: {e}"));
+            k.set_inputs(&[0]);
+            assert_ne!(k.pull("at"), Value::None, "{engine} {ty}: element 0");
+            k.set_inputs(&[1]);
+            if matches!(engine, polydat::Engine::PureNative(_)) {
+                let failed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("at")));
+                assert!(failed.is_err(), "{engine} {ty}: pure native read a None");
+            } else {
+                assert_eq!(k.pull("at"), Value::None, "{engine} {ty}: past the end");
+            }
+        }
+    }
+}
 
 /// One engine of each kind: the interpreter, the closure tier, native,
 /// and pure native when the build has the jit.

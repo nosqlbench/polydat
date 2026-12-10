@@ -303,8 +303,8 @@ There are two supported SIMD execution forms:
   A host positions it in the flat coordinate form, two `u64` values per
   word with the low limb first, through `Kernel::set_inputs` or the slot
   surface's `eval_at`, which on a compiled kernel are the buffer's leading
-  slots written as they are given; or it puts the word alone with
-  `Kernel::put_register`. A register-typed input is always a coordinate
+  slots written as they are given; or it puts the word alone through an
+  `Assigner` bound to it (`put_register_at`). A register-typed input is always a coordinate
   here: a register-typed `extern` has no compiled form
   ([Engines](engines.md) §8).
 - **Explicit Tier-1 scalar-flow promotion:** the caller selects a driving input

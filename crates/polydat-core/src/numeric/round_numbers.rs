@@ -3,15 +3,23 @@
 
 //! The round-number families: the powers, Fibonacci steps, and
 //! nearest-pick the `floor_*`, `ceiling_*`, and `closest_*` nodes and
-//! their native lowerings compute with.
+//! their native lowerings compute with, and the twelve selectors
+//! themselves ([`floor_base10`] to [`closest_binomial`]), the one copy
+//! the nodes and native code both run.
+//!
+//! A selector answers a member of its family. Every member is a
+//! positive finite number, so for an `x` that is not one (`x <= 0`,
+//! NaN, an infinity) no member is the largest below it or the nearest
+//! to it, and the selector answers `None` (none_semantics.md, "Nodes
+//! that answer None"). Native code reads that `None` as a NaN, which no
+//! selector answers for a value.
 
 // ---------------------------------------------------------------------------
 // Private helpers (not nodes — plain module fns callable from node bodies).
 // ---------------------------------------------------------------------------
 
-/// True only for a strictly-positive, finite `x`. All family selectors gate
-/// on this and return `0.0` otherwise, so `x <= 0`, `NaN`, and `±inf` all
-/// fold to the zero magnitude without special-casing each node.
+/// True only for a strictly-positive, finite `x`. Every family selector
+/// gates on this and answers `None` otherwise.
 #[inline]
 pub fn positive_finite(x: f64) -> bool {
     x.is_finite() && x > 0.0
@@ -70,11 +78,12 @@ pub fn pick_closest(x: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// Largest Fibonacci number (`1, 2, 3, 5, 8, …`) that is `<= x`, or `0.0`
-/// when `x < 1` (nothing in the sequence is that small). Assumes finite `x`.
-pub fn floor_fibonacci_val(x: f64) -> f64 {
+/// Largest Fibonacci number (`1, 2, 3, 5, 8, …`) that is `<= x`, or
+/// `None` when `x < 1` (nothing in the sequence is that small). Assumes
+/// finite `x`.
+pub fn floor_fibonacci_val(x: f64) -> Option<f64> {
     if x < 1.0 {
-        return 0.0;
+        return None;
     }
     let (mut a, mut b) = (1.0f64, 2.0f64);
     while b <= x {
@@ -82,10 +91,10 @@ pub fn floor_fibonacci_val(x: f64) -> f64 {
         a = b;
         b = next;
         if !b.is_finite() {
-            return a;
+            return Some(a);
         }
     }
-    a
+    Some(a)
 }
 
 /// Smallest Fibonacci number (`1, 2, 3, 5, 8, …`) that is `>= x`; `1.0` for
@@ -106,4 +115,93 @@ pub fn ceiling_fibonacci_val(x: f64) -> f64 {
             return b;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The selectors.
+// ---------------------------------------------------------------------------
+
+/// Largest power of ten `<= x`: `10^floor(log10(x))`; `None` unless `x`
+/// is positive and finite.
+pub fn floor_base10(x: f64) -> Option<f64> {
+    positive_finite(x).then(|| floor_pow10(x))
+}
+
+/// Smallest power of ten `>= x`: `10^ceil(log10(x))`; `None` unless `x`
+/// is positive and finite.
+pub fn ceiling_base10(x: f64) -> Option<f64> {
+    let lo = floor_base10(x)?;
+    Some(if lo == x { lo } else { lo * 10.0 })
+}
+
+/// Power of ten nearest to `x` by absolute distance (ties to the
+/// floor); `None` unless `x` is positive and finite.
+pub fn closest_base10(x: f64) -> Option<f64> {
+    Some(pick_closest(x, floor_base10(x)?, ceiling_base10(x)?))
+}
+
+/// `x` rounded down to a multiple of its base-ten magnitude
+/// `10^floor(log10(x))`; `None` unless `x` is positive and finite.
+pub fn floor_decade(x: f64) -> Option<f64> {
+    let base = floor_base10(x)?;
+    Some((x / base).floor() * base)
+}
+
+/// `x` rounded up to a multiple of its base-ten magnitude; `None`
+/// unless `x` is positive and finite.
+pub fn ceiling_decade(x: f64) -> Option<f64> {
+    let base = floor_base10(x)?;
+    Some((x / base).ceil() * base)
+}
+
+/// `x` rounded to the nearest multiple of its base-ten magnitude;
+/// `None` unless `x` is positive and finite.
+pub fn closest_decade(x: f64) -> Option<f64> {
+    let base = floor_base10(x)?;
+    Some((x / base).round() * base)
+}
+
+/// Largest Fibonacci number `<= x`; `None` unless `x` is finite and at
+/// least 1, the sequence's least member.
+pub fn floor_fibonacci(x: f64) -> Option<f64> {
+    if !positive_finite(x) {
+        return None;
+    }
+    floor_fibonacci_val(x)
+}
+
+/// Smallest Fibonacci number `>= x`; `None` unless `x` is positive and
+/// finite.
+pub fn ceiling_fibonacci(x: f64) -> Option<f64> {
+    positive_finite(x).then(|| ceiling_fibonacci_val(x))
+}
+
+/// Fibonacci number nearest to `x` by absolute distance (ties to the
+/// floor); `None` unless `x` is positive and finite. Below 1 the only
+/// candidate is the ceiling, 1.
+pub fn closest_fibonacci(x: f64) -> Option<f64> {
+    let hi = ceiling_fibonacci(x)?;
+    Some(match floor_fibonacci_val(x) {
+        Some(lo) => pick_closest(x, lo, hi),
+        None => hi,
+    })
+}
+
+/// Largest power of two `<= x`: `2^floor(log2(x))`; `None` unless `x`
+/// is positive and finite.
+pub fn floor_binomial(x: f64) -> Option<f64> {
+    positive_finite(x).then(|| floor_pow2(x))
+}
+
+/// Smallest power of two `>= x`: `2^ceil(log2(x))`; `None` unless `x`
+/// is positive and finite.
+pub fn ceiling_binomial(x: f64) -> Option<f64> {
+    let lo = floor_binomial(x)?;
+    Some(if lo == x { lo } else { lo * 2.0 })
+}
+
+/// Power of two nearest to `x` by absolute distance (ties to the
+/// floor); `None` unless `x` is positive and finite.
+pub fn closest_binomial(x: f64) -> Option<f64> {
+    Some(pick_closest(x, floor_binomial(x)?, ceiling_binomial(x)?))
 }

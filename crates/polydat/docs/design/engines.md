@@ -372,20 +372,34 @@ R1):
   under the first rule (runtime_model.md, R1.v).
 - A `const` binding is evaluated once, when the kernel is initialized, and
   its value is fixed until `Kernel::init` runs again.
-- A compile-constant step is folded once at build on all four engines, and
-  the fold is logged the same way. The interpreter, the closure tier, and
-  native (P3, whose kernel is the hybrid of native segments and closure
-  steps) run their constant steps from the step list they keep. Pure native
-  compiles one function over every step and keeps no step list, so it
-  compiles its constants a second time into a separate entry point and runs
-  that once over the same buffer. The interpreter evaluates every
-  compile-constant node at build, whatever its value's type and however
-  many outputs it has, and keeps the values with the program
-  (`PolydatProgram::constants`): every state of the program, created,
-  forked, or after `invalidate_all`, starts with those nodes current and
-  holding those values. It also replaces a single-output node whose value a
-  literal node holds (a scalar, a string, a handle, an `Ext`, a dataset
-  value) with that literal.
+- A compile-constant step is folded once at build on all four engines,
+  through its node's `eval`, and the fold is logged the same way. Every
+  engine evaluates every compile-constant node by `eval`, over the values
+  of the constant nodes it reads and by the None rule (§3.3), whatever its
+  value's type and however many outputs it has, and keeps the values as
+  typed `Value`s, `None` included. A node's compiled form, its closure, its
+  kit or its native lowering, never runs for a constant, so a node whose
+  compiled form disagreed with its `eval` would still fold to `eval`'s
+  value on every engine (library_catalog.md requires the forms to agree).
+  Each engine then seeds the values into its own representation:
+  - The interpreter keeps them with the program
+    (`PolydatProgram::constants`): every state of the program, created,
+    forked, or after `invalidate_all`, starts with those nodes current and
+    holding those values. It also replaces a single-output node whose value
+    a literal node holds (a scalar, a string, a handle, an `Ext`, a dataset
+    value) with that literal.
+  - The closure tier and native (P3, whose kernel is the hybrid of native
+    segments and closure steps) write each value into the step's slots as
+    the step would have, a by-reference value into a scratch entry the
+    state owns (`compile::fold`), and a `None` into the `None` mask, which
+    the kernel keeps for its life. A constant step is current for good and
+    is skipped in every provenance mode, as a current side channel is.
+  - Pure native writes the slots the same way. A constant step is a fusion
+    unit of its own that no run list holds, so native code never runs it.
+    It keeps no `None`: a constant whose value is `None` is refused at
+    build (`KernelError::Refused`, naming the node), when a step a run runs
+    reads it or the host can read it as an output, as a `None` a kit
+    answers is refused when native code meets it.
 - A side channel runs when it is not current, and is observed when it runs.
   Nothing else runs one, so for the same changes and the same reads it runs
   the same number of times on all four engines and in every provenance mode
@@ -411,14 +425,17 @@ R1):
   body are each one source with one program per engine (§3.6), and each
   keeps a fold record (`kernel::FoldRecord`). The first program built from
   the source, on whichever engine that is, evaluates its compile-constant
-  steps and writes each one's value to the record. Every later program of
-  the same source is given the values from the record: each of its
-  compile-constant steps, pure or side channel, is seeded with the
-  recorded value and marked current, and is not run. A step is named in the
+  nodes through `eval` and writes each one's values to the record, `None`
+  included. Every later program of the same source is given the values
+  from the record: each of its compile-constant steps, pure or side
+  channel, is seeded with the recorded values and marked current, and is
+  not run. A step is named in the
   record by its node's canonical hash (scope_model.md §8) and its ordinal
   among the compile-constant nodes with that hash, which is the same in
   every engine's graph of the source. A by-reference value is copied into
-  storage the seeded program's own state owns (compiled_handles.md, S3). A
+  storage the seeded program's own state owns (compiled_handles.md, S3):
+  the output's own scratch entry, or one added for an output no entry
+  backs. A
   body nested in a source that is lowered again when the source is built
   for another engine has the same record each time, by its position in the
   source. So a compile-constant side channel in a `for` body runs once,
@@ -429,11 +446,12 @@ R1):
   instance, or render runs it.
 
   A node with several outputs is recorded and seeded whole, whichever
-  engine builds first. Two cases are left to the build that meets them, and
-  run there as they would with no record: a step whose value is `None`,
-  which no record holds, and a by-reference output with no scratch entry of
-  the seeded program to hold it, other than a string literal's, which is
-  published as its interned text.
+  engine builds first, and so is a value of any type: a `None`, and a
+  by-reference value of any kind. No build of the source runs a
+  compile-constant step, so a compile-constant side channel fires exactly
+  once per source on every engine, whatever its value. A pure-native build
+  that refuses a `None` constant runs nothing either: the value is the
+  record's.
 
   What counts as a change is defined in runtime_model.md (Terms), and is
   the same on every engine: putting a value is a change, of a coordinate
@@ -463,7 +481,11 @@ it succeed, and deferring it would only move the same failure later. When
 the failure occurs depends on the step's lifecycle, never on the engine:
 `__str_to_u64("nope")` is a build error, while
 `__str_to_u64(printf("nope{}", cycle))` builds and fails on the pull that
-needs it.
+needs it. A constant node whose `eval` answers a value of another type
+than its output declares fails the same way, with the same diagnosis on
+every engine: the compiled engines' slots have no bits for that value,
+as a member a segment evaluates over typed values has none (§3.3), and
+the interpreter holds every engine's constants to the same check.
 
 ![The one evaluation rule: each step stays current until an input in its provenance changes; a pull runs one cone and eval every step; the interpreter and the compiled kernels realize the same rule](../diagrams/evaluation_rule.png)
 
@@ -522,6 +544,69 @@ with its exact semantics. A closure reads slot bits and cannot be told which
 slot is `None`, so a closure step for such a node evaluates the node over
 typed values whenever one of its inputs is `None`, as the interpreter does,
 and runs its closure otherwise (`compile::none_path`).
+
+A node can also answer `None` for inputs that all have a value
+(`PolydatNode::may_answer_none`: `vec_at_i32` past the end, `json_field`
+of a field an object lacks; none_semantics.md, "Nodes that answer
+None"). Slot bits cannot say `None`, so such a node says it through its
+kit: the closure is a `SlotOp::MayAnswerNone`, which returns `false`,
+having written nothing, for a `None` (a `#[polydat_node]` whose body
+returns `Option<T>` gets one). The node then runs in native code like
+any other:
+
+- A closure step runs the closure and writes the `None` into the mask.
+  A node whose ports are all one-slot carriers runs its u64 form
+  (`PolydatNode::compiled_u64_maybe`) instead, which takes no scratch.
+- Native code calls the closure through `jit_slot_call_maybe` and tests
+  its answer. On a `None` a P3 segment's code returns the member's
+  position (`NativeFn`), the step marks that member's outputs `None`
+  and evaluates the members after it one by one over typed values
+  (`SegmentPath::answered_none`), as it does for an extern's `None`
+  below; an interpreter cone evaluates its members un-fused. Every cone
+  member is pure, so the members before it running again is not seen.
+- A cone or a segment that reads such a node across its boundary
+  evaluates its members one by one for a `None`, rather than answering
+  `None` on every output, since the `None` need not reach every member.
+
+A node lowered to a dedicated native operation rather than a kit says
+it in the operation (`JitOp::leaves_on_none`): a division or remainder
+by zero (`u64_div`, `u64_mod`, `f64_div`, `f64_mod`), a `checked_*`
+operation out of range, NaN to an integer (`trunc_u64` and the
+`f64_to_u64` family), a multiple of zero (`ceil_to_multiple`,
+`multiples_at_least`), and a round-number selector of a value that is
+not positive and finite, whose helper answers NaN for it. The code tests
+for the `None` with one compare and branch, where the operation already
+tested its divisor or its range, and leaves to a cold block that returns
+the step's position plus one, calling nothing: a segment's step and an
+interpreter cone go on as for a kit's `None`, and a cone whose code
+calls no helper still runs bare and tests what it returns. The pure
+native tier's dispatched code returns where it left too
+(`NativeDispatchLeavingFn`, only for code with such an operation), and
+the kernel fails naming the node, as it does for a kit's `None`; code
+with no such operation is run as before, with nothing to test. A
+division of two `u64`s by an integer literal is built as `div` or
+`mod` by the constant, which cannot answer `None`, so it carries no
+test at all.
+
+The mask costs nothing while no slot holds `None`. Each closure-tier
+and P3 kernel counts the steps whose last answer was `None`
+(`compile::note_answer`); while the count is zero and no extern is
+unset, every step runs on the none-free path, which reads and writes no
+bit, and an answer of a value is the closure's `true` and native code's
+one test of it. The first `None` answered sets the answering step's
+bits, the steps after it in that run run under the mask, and so does
+every run until the count is zero again. Then, with no extern unset,
+the mask is cleared: a step downstream of the answer depends on the
+input whose change made it a value, so it is not current and runs
+again before it is read. A compile-constant step whose node's `eval`
+answered `None` when the build folded it (§3.1), whatever its kit
+could say, keeps it in the mask of every kernel the program creates,
+counted for the kernel's life, and so do the steps downstream of it. A node that declares it may answer `None` and has no
+kit that can say so is evaluated over typed values on every run
+(`compile::none_path`), stays out of native code
+(`NotNative::AnswersNone`), and keeps its kernel under the mask. Pure
+native keeps no `None`: a kit's `None` there fails by name (§3.4), and a
+constant that folds to `None` is refused at build (§3.1).
 
 A host can clear an extern after the build, and a `None` then arrives on a
 boundary input of a cone or a segment already formed. The run does not run
@@ -676,30 +761,55 @@ The `Kernel` trait has the same meaning on all four engines:
   slots of the buffer, one per `u64` coordinate and two per register word
   (§6, `Imm2`). `input_value_at` reports the same value on all four: a
   `U64`, or the `Reg128` of the two limbs under the declared lanes.
-- A coordinate is put alone through a reference of its kind: `put` takes a
-  `CoordinateRef` with a `u64`, and `put_register` takes a
-  `RegisterCoordinateRef` with a `Bits128`, both limbs at once. Either write
-  of a coordinate, `set_inputs` or a put, is a change of each coordinate it
-  writes, whatever the value (§4.1), and a put writes one and leaves the
-  others as they are, so the steps that read only the others are not
-  recomputed. No reference reaches one limb of a register word.
+- A coordinate is put alone through an `Assigner` bound to it: `put_at`
+  takes a bound `u64` coordinate's position with a `u64`, and
+  `put_register_at` a bound register coordinate's with a `Bits128`, both
+  limbs at once. Either write of a coordinate, `set_inputs` or a put, is a
+  change of each coordinate it writes, whatever the value (§4.1), and a put
+  writes one and leaves the others as they are, so the steps that read only
+  the others are not recomputed. No put reaches one limb of a register word.
 - An input is referred to by a reference of its kind, resolved once from its
   name: `coordinate(name)` gives a `CoordinateRef`, `register_coordinate(name)`
   a `RegisterCoordinateRef`, which carries the declared lane view, and
-  `extern_ref(name)` an `ExternRef`, which `set` takes with a typed value.
-  The kinds are three types, so none is written as another, and a name of
-  the wrong kind is an error at the resolution that says which method takes
-  it: `WriteError::RegisterCoordinate` for a register coordinate asked for
+  `extern_ref(name)` an `ExternRef`, which carries the extern's type.
+  The kinds are three types, so none is taken for another, and a name of
+  the wrong kind is an error at the resolution that names the kind:
+  `WriteError::RegisterCoordinate` for a register coordinate asked for
   as a `u64` one, `U64Coordinate` for the reverse, `ExternSlot` for an extern
   asked for as either, and `CoordinateSlot` for a coordinate of either kind
-  asked for, or written, as an extern. A reference is good for every kernel
-  of the program it was resolved on. `assign` takes a list of `Assignment`s,
-  each a reference with its value, and writes exactly the inputs named. An
-  `Assigner` is bound to one kernel and to a fixed set of its inputs, the
-  `u64` coordinates, the register coordinates and the externs named: it
-  holds the kernel and resolves the references on it, so it can write to no
-  other, and no check of where a reference came from is made or needed.
-  Binding it has the engine work out a plan for its `u64` coordinates
+  asked for, or written, as an extern.
+- **A reference is its kernel's, by type.** A reference describes an input
+  or an output of the kernel that resolved it and writes or reads nothing
+  by itself: no public method of a kernel takes one. Writing and reading
+  through references is what a binding does. An `Assigner` is bound to one
+  kernel and to a fixed set of its inputs, the `u64` coordinates, the
+  register coordinates and the externs named; an `Accessor` to one kernel
+  and a fixed set of its outputs. Each is built only by its `bind`, which
+  resolves the references on the kernel it is given; it holds that kernel
+  and the references together in private fields, and the references it
+  reports (`coordinates()`, `outputs()`) are copies. So a reference resolved
+  on a kernel of one program has no way to a write or a read on a kernel of
+  another, which the compiler settles (`tests/ui/reference_seal`), and no
+  program identity is compared at bind or at use. A binding holds its
+  kernel borrowed (`&mut dyn Kernel`) or owned (`Box<dyn Kernel>`), through
+  `HeldKernel`, which is sealed: a holder of its own could give back another
+  kernel after the bind. A kernel of the same program gets the binding by
+  `fork()`, which forks the kernel and carries the references and plans to
+  the fork, since a fork is of the same program by construction; a kernel
+  the program creates is bound by name, which resolves on it.
+
+  The alternatives were weighed and left: a branded lifetime (a brand
+  `'id` made in a closure scope, as `ghost-cell` does) keeps the bare
+  references usable, but every reference and every kernel that takes one
+  carries the brand, so neither can be held in a `'static` struct or sent
+  to a thread that outlives the scope, which is how hosts hold kernels; a
+  program type parameter cannot name a program compiled from text at run
+  time; a reference that borrows its kernel (`CoordinateRef<'k>`) holds a
+  shared borrow the put's `&mut` borrow conflicts with; and a reference
+  carrying the program's identity (`program_id`) would compare it at every
+  put through a bare reference, on the per-cycle path. A binding is the one form
+  whose types alone keep a reference to its kernel, at no cost per cycle.
+- Binding an `Assigner` has the engine work out a plan for its `u64` coordinates
   and one for its register coordinates: for each, the
   union of what they invalidate, in the engine's own unit (a node on the
   interpreter, a step on the closure tier and native, a fusion unit on pure
@@ -715,11 +825,9 @@ The `Kernel` trait has the same meaning on all four engines:
   makes it a compile error (`tests/ui/plan_seal`).
 - An output is referred to by an `OutputRef`, resolved once from its name by
   `output(name)` and carrying the output's declared type. It is a type of its
-  own, distinct from the two input references, and is good for every kernel
-  of the program it was resolved on. A name that is not an output is
-  `ReadError::UnknownOutput`, which lists the kernel's outputs. `read(output)`
-  reads one output through its reference: it is `pull_at` of the reference's
-  index, and one read of that output.
+  own, distinct from the two input references, and like them it reads
+  nothing by itself. A name that is not an output is
+  `ReadError::UnknownOutput`, which lists the kernel's outputs.
 - An `Accessor` is bound to one kernel and to a fixed set of its outputs, as
   an `Assigner` is to its inputs: it holds the kernel and resolves the
   references on it, so it reads no other. Its `pull_into` reads the whole set
@@ -730,7 +838,7 @@ The `Kernel` trait has the same meaning on all four engines:
   volatile step included. A cell another holder published to is taken as a
   pull takes it: a compiled engine refreshes its cells once, before any step
   of the read runs, and the interpreter reads a cell where it reaches a node
-  that reads it. Reading the same outputs with one `pull`, `pull_at` or `read`
+  that reads it. Reading the same outputs with one `pull` or `pull_at`
   each is one read per output, so a volatile step two of them share runs
   once for each. An output outside the set is not evaluated. A node that
   fails in the cone of any output of the set fails the read with the
@@ -740,7 +848,8 @@ The `Kernel` trait has the same meaning on all four engines:
   outputs of the set that depend on it (§3.3): they read `None`, and on pure
   native the read of a set holding one is refused. Each value read is
   published through its output's broadcast cell, as a pull publishes it
-  (§3.6). `read_at(position)` reads one output of the set alone.
+  (§3.6). `read_at(position)` reads one output of the set alone: a pull of
+  it by the index the bind resolved, one read of that output.
 - Binding a set has the engine work out a read plan for it, held by the
   object that holds the kernel and sealed as an assigner's plans are:
 
@@ -762,14 +871,14 @@ The `Kernel` trait has the same meaning on all four engines:
 - A compiled kernel's slot surface (`SlotKernel`: `eval_at`,
   `eval_for_slot`, `get_value`) and the trait drive one kernel by one
   rule. A coordinate the slot surface writes is a put of that coordinate,
-  made at once: the coordinates the trait put and no read has applied are
+  made at once: the coordinates an `Assigner` put and no read has applied are
   applied first, since the write begins a read, and the record of the
   coordinates last put together takes the value written, so the trait
   neither applies the value it replaced again nor reports it
   (`input_value_at`). After `set_inputs(&[1, 2])` and `eval_at(&[7])`,
   coordinate 0 holds 7 and coordinate 1 holds 2, whatever is written or
   read next. The guard of `eval_for_slot` (§4.2) counts every put since
-  every step last ran, however it was made: a put through the trait, an
+  every step last ran, however it was made: a put through an `Assigner`, an
   extern written, or a slot surface put of a coordinate the slot reads
   makes the next guarded read evaluate. `get_value` reads what the slot
   holds and evaluates nothing.
@@ -907,7 +1016,7 @@ each coordinate it writes, marked the same way (§3.5). A reset
 nothing. Evaluation skips clean steps inside an otherwise-entered cone. The
 lists are kept per buffer slot, and a register coordinate's two slots carry
 one list, its readers': a write of either limb through `set_inputs`, or of
-both through `put_register`, marks the same steps.
+both through an `Assigner`'s `put_register_at`, marks the same steps.
 
 The interpreter uses the same dependency relation and the same rule: the act
 of writing an input is the invalidation signal, and the value is not required
@@ -922,7 +1031,7 @@ changed-input mask, both from one computation (`compile::slot_provenance`).
 The guard belongs to the slot surface's `eval_for_slot` (§3.5). The mask
 holds the coordinates the slot surface put since every step last ran, and
 a flag beside it holds that something the mask does not name changed since:
-an extern or a cell's value, a coordinate the `Kernel` trait put, a volatile
+an extern or a cell's value, a coordinate an `Assigner` put, a volatile
 unit (pure native), or nothing evaluated yet. Before entering evaluation for
 a slot, the kernel tests the flag and whether the slot provenance intersects
 the mask; with the flag down, a disjoint mask returns the cached slot
@@ -935,7 +1044,7 @@ sixty-four input slots, so a program's input count is not bounded by the
 guard.
 
 The trait's reads (`pull`, `pull_at`, a read of a set) do not consult the
-guard, so the trait's puts keep no mask: a put through the trait raises the
+guard, so the puts of an `Assigner` keep no mask: such a put raises the
 flag, one store, and its per-cycle path maintains no changed-input mask.
 
 ### 4.3 Composition

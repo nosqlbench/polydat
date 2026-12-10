@@ -977,7 +977,7 @@ fn macro_declared_value_reaches_the_body_with_its_type_on_every_path() {
         .expect("a slot kit");
     let mut scratch: Vec<ScratchBuf> = kit.scratch.iter().map(|e| ScratchBuf::new(*e)).collect();
     let mut outputs = [0u64; 2];
-    (kit.op)(&[bits, bits], &mut outputs, &mut scratch);
+    assert!(kit.op.run(&[bits, bits], &mut outputs, &mut scratch));
     assert_eq!(scratch[0].to_value().as_str(), want, "the slot kit");
 
     let pass = MacroPilotDeclaredPassthrough::new(PortType::F32);
@@ -1257,7 +1257,7 @@ fn macro_string_arg_node_has_a_slot_kit_and_no_u64_op() {
     let text = "pass-through";
     let inputs = [text.as_ptr() as usize as u64, text.len() as u64];
     let mut outputs = [0u64; 2];
-    (kit.op)(&inputs, &mut outputs, &mut scratch);
+    assert!(kit.op.run(&inputs, &mut outputs, &mut scratch));
     assert_eq!(scratch[0].to_value().as_str(), text);
     assert_eq!(
         (outputs[0], outputs[1]),
@@ -1297,23 +1297,37 @@ fn macro_handle_nodes_have_a_slot_kit() {
         .expect("an Arc<T> handle in and out takes the slot kit");
     let mut scratch: Vec<ScratchBuf> = kit.scratch.iter().map(|e| ScratchBuf::new(*e)).collect();
     let mut outputs = [0u64; 2];
-    (kit.op)(&pair(&h), &mut outputs, &mut scratch);
+    assert!(kit.op.run(&pair(&h), &mut outputs, &mut scratch));
     assert_eq!(held(&scratch[0]), Some(42));
     assert_eq!((outputs[0], outputs[1]), scratch[0].ptr_len());
 
-    // A `Wire` whose port is `Handle`, in and out; a `None` return is
-    // the empty pair, which a `Ref2` slot reads as `None`.
+    // A `Wire` whose port is `Handle`, in and out, from a body that
+    // returns `Option`: the node may answer `None`, which its `eval`
+    // writes as `Value::None`. A slot's bits do not say it holds
+    // `None`, so the kit's closure says it: it may answer `None`
+    // (`SlotOp::MayAnswerNone`), returns `true` with the value written,
+    // and `false` with nothing written for a `None`, which the step
+    // that runs it puts in its kernel's mask.
     let node = MacroPilotMaybeHandle::default();
+    assert!(node.may_answer_none());
+    let mut out = [Value::U64(0)];
+    node.eval(&[h.clone(), Value::Bool(false)], &mut out);
+    assert_eq!(out[0], Value::None);
     let kit = node
         .compiled_slot(&[PortType::Handle, PortType::Bool], engine)
         .expect("a Handle-port wire in and out takes the slot kit");
+    assert!(kit.op.may_answer_none(), "the kit can say None");
     let mut scratch: Vec<ScratchBuf> = kit.scratch.iter().map(|e| ScratchBuf::new(*e)).collect();
     let [p, l] = pair(&h);
-    (kit.op)(&[p, l, 1], &mut outputs, &mut scratch);
+    assert!(kit.op.run(&[p, l, 1], &mut outputs, &mut scratch));
     assert_eq!(held(&scratch[0]), Some(42));
-    (kit.op)(&[p, l, 0], &mut outputs, &mut scratch);
-    assert_eq!(held(&scratch[0]), None);
-    assert_eq!(outputs[1], 0, "a None handle is the empty pair");
+    assert_eq!((outputs[0], outputs[1]), scratch[0].ptr_len());
+    let before = outputs;
+    assert!(
+        !kit.op.run(&[p, l, 0], &mut outputs, &mut scratch),
+        "a None is answered as false"
+    );
+    assert_eq!(outputs, before, "a None writes nothing");
 }
 
 #[test]
@@ -1492,12 +1506,12 @@ fn engine_probe_compiled(
         polydat::Engine::Native(_) => 3,
         polydat::Engine::PureNative(_) => 4,
     };
-    polydat::ast::CompiledSlotKit {
-        scratch: Vec::new(),
-        op: Box::new(move |_inputs: &[u64], outputs: &mut [u64], _scratch| {
+    polydat::ast::CompiledSlotKit::new(
+        Vec::new(),
+        move |_inputs: &[u64], outputs: &mut [u64], _scratch: &mut [polydat::ast::ScratchBuf]| {
             outputs[0] = tier;
-        }),
-    }
+        },
+    )
 }
 
 /// Never reached: every tier takes the kit above.
@@ -1518,7 +1532,7 @@ fn a_kit_is_told_which_engine_it_is_built_for() {
             .compiled_slot(&[PortType::U64], engine)
             .expect("the override is always offered");
         let mut outputs = [0u64];
-        (kit.op)(&[7], &mut outputs, &mut []);
+        assert!(kit.op.run(&[7], &mut outputs, &mut []));
         assert_eq!(
             outputs[0], expected,
             "a kit built for {engine:?} should know it"

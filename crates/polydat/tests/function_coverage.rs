@@ -96,6 +96,12 @@ fn eval_f64(k: &mut DiffKernel, cycle: u64) -> f64 {
     k.pull("out").as_f64()
 }
 
+/// The value of `out` at `cycle`, `None` included.
+fn eval_value(k: &mut DiffKernel, cycle: u64) -> Value {
+    k.set_inputs(&[cycle]);
+    k.pull("out")
+}
+
 fn eval_str(k: &mut DiffKernel, cycle: u64) -> String {
     k.set_inputs(&[cycle]);
     k.pull("out").as_str().to_string()
@@ -1472,9 +1478,16 @@ fn f64_div_basic() {
 
 #[test]
 fn f64_div_by_zero() {
-    // f64_div returns 0.0 when divisor is 0.0
+    // A quotient by zero does not exist: `None`.
     let mut k = polydat("a := to_f64(cycle)\nb := 0.0\nout := f64_div(a, b)");
-    assert_eq!(eval_f64(&mut k, 10), 0.0);
+    assert_eq!(eval_value(&mut k, 10), Value::None);
+}
+
+#[test]
+fn f64_mod_by_zero() {
+    // A remainder by zero does not exist: `None`.
+    let mut k = polydat("a := to_f64(cycle)\nb := 0.0\nout := f64_mod(a, b)");
+    assert_eq!(eval_value(&mut k, 10), Value::None);
 }
 
 #[test]
@@ -1549,8 +1562,9 @@ fn u64_div_basic() {
 
 #[test]
 fn u64_div_by_zero() {
+    // A quotient by zero does not exist: `None`.
     let mut k = polydat("b := 0\nout := u64_div(cycle, b)");
-    assert_eq!(eval_u64(&mut k, 42), 0);
+    assert_eq!(eval_value(&mut k, 42), Value::None);
 }
 
 // ===========================================================================
@@ -1775,9 +1789,9 @@ fn checked_add_normal() {
 }
 
 #[test]
-fn checked_add_overflow_returns_zero() {
+fn checked_add_overflow_is_none() {
     let mut k = polydat("b := 1\nout := checked_add(cycle, b)");
-    assert_eq!(eval_u64(&mut k, u64::MAX), 0);
+    assert_eq!(eval_value(&mut k, u64::MAX), Value::None);
 }
 
 #[test]
@@ -1787,15 +1801,15 @@ fn checked_sub_normal() {
 }
 
 #[test]
-fn checked_sub_underflow_returns_zero() {
+fn checked_sub_underflow_is_none() {
     let mut k = polydat("b := 1\nout := checked_sub(cycle, b)");
-    assert_eq!(eval_u64(&mut k, 0), 0);
+    assert_eq!(eval_value(&mut k, 0), Value::None);
 }
 
 #[test]
-fn checked_mul_overflow_returns_zero() {
+fn checked_mul_overflow_is_none() {
     let mut k = polydat("b := 2\nout := checked_mul(cycle, b)");
-    assert_eq!(eval_u64(&mut k, u64::MAX), 0);
+    assert_eq!(eval_value(&mut k, u64::MAX), Value::None);
 }
 
 #[test]
@@ -1857,11 +1871,10 @@ fn fp_negative_infinity() {
 }
 
 #[test]
-fn fp_nan_from_zero_div_zero() {
-    // 0.0 / 0.0 = NaN, but our f64_div returns 0.0 on div-by-zero
+fn fp_zero_div_zero_is_none() {
+    // A quotient by zero does not exist, 0.0 / 0.0 included: `None`.
     let mut k = polydat("a := 0.0\nb := 0.0\nout := f64_div(a, b)");
-    let v = eval_f64(&mut k, 0);
-    assert_eq!(v, 0.0, "f64_div(0, 0) should return 0 (guarded)");
+    assert_eq!(eval_value(&mut k, 0), Value::None);
 }
 
 #[test]

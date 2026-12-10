@@ -94,31 +94,39 @@ engine compares the value with the one it replaces, so every step that
 reads a coordinate written is evaluated again, and a step that reads
 none of them is not. A host whose coordinates do not all move together
 writes only the ones that moved: the steps that read only the other
-coordinates then keep their values. An input is named once, as a
-reference of its kind, and written through that:
+coordinates then keep their values. A host binds the inputs it writes
+to the kernel, by name, once, and writes through the binding:
 
 ```rust
-use polydat::kernel::{Assigner, Assignment};
+use polydat::kernel::Assigner;
 
-let cycle = kernel.coordinate("cycle")?;      // a CoordinateRef
-let region = kernel.extern_ref("region")?;    // an ExternRef
-kernel.put(cycle, 7);                          // one coordinate, no other
-kernel.set(region, Value::Str("eu-west".into()))?;
-// Several at once, each a reference with its value:
-kernel.assign(&[cycle.to(8), region.to(Value::Str("ap-south".into()))])?;
-// Or bound to this kernel and to a fixed set of its inputs:
+// Bound to this kernel and to a fixed set of its inputs.
 let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &[], &["region"])?;
-drive.put(&[9]);
+drive.put_at(0, 7);                            // one coordinate, no other
+drive.set_at(0, Value::Str("eu-west".into()))?;
+drive.put(&[9]);                               // every bound coordinate
 let id = drive.kernel().pull("user_id");
+// The same binding on a fork of the kernel, nothing resolved again.
+let mut other = drive.fork();
+other.put_at(0, 10);
 ```
 
-A coordinate's reference and an extern's are different types, so
-neither is written as the other, and a reference is good for every
-kernel of the program it was resolved on. An `Assigner` holds its
-kernel and resolves its own references on it, so it writes to no
-other; `into_put` turns it into a closure of the coordinates' values.
-Its three lists are the `u64` coordinates, the register coordinates
-and the externs to bind.
+An `Assigner` holds its kernel and resolves its references to the
+inputs on it, so it writes to no other kernel. The references it
+resolves are of each input's kind (`CoordinateRef`,
+`RegisterCoordinateRef`, `ExternRef`), so none is written as another,
+and none is a value a host hands in: `kernel.coordinate("cycle")` and
+the like describe an input, and no kernel method writes through one,
+so a reference resolved on a kernel of one program cannot write to a
+kernel of another, and this is checked when the host is compiled, not
+at each put. A kernel of the same program gets the binding by `fork`,
+which carries the references and plans to a fork of the kernel, or by
+binding it by name. An `Assigner` borrows its kernel
+(`kernel.as_mut()`) or owns it (the `Box<dyn Kernel>` itself, which
+`into_kernel` gives back), so a host can keep it in a struct or move it
+to another thread as it would the kernel; `into_put` turns it into a
+closure of the coordinates' values. Its three lists are the `u64`
+coordinates, the register coordinates and the externs to bind.
 
 A coordinate is a `u64` unless it is declared with a register type
 (`input packet: reg_i32x4`, `reg128`, and the other `reg_*` views). A
@@ -129,14 +137,12 @@ use polydat::ast::Bits128;
 
 // input cycle: u64
 // input packet: reg_i32x4
-let packet = kernel.register_coordinate("packet")?; // a RegisterCoordinateRef
-kernel.put_register(packet, Bits128::from_lanes_i32([1, 2, 3, 4]));
-kernel.assign(&[cycle.to(8), packet.to(Bits128([lo, hi]))])?;
 let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &["packet"], &[])?;
+drive.put_register_at(0, Bits128::from_lanes_i32([1, 2, 3, 4])); // the word alone
 drive.put(&[9]);                                    // the u64 coordinates
 drive.put_registers(&[Bits128::from_lanes_i32([5, 6, 7, 8])]);
 // The flat form: one value per u64 coordinate, two per word, low limb first.
-kernel.set_inputs(&[10, lo, hi]);
+drive.kernel().set_inputs(&[10, lo, hi]);
 ```
 
 It is one entry of `input_names` and one coordinate of `coord_count`,
@@ -144,9 +150,9 @@ and two values of the flat form `set_inputs` takes, whose length is
 `coord_slots()`. `input_value_at` reports it as a
 `Value::Reg128(limbs, lanes)` under the lanes of its declared type, and
 it starts as the zero word. The two kinds of coordinate are different
-types too: `coordinate("packet")` and `register_coordinate("cycle")`
-are errors that name the method to use, so a `put` cannot write one
-limb of a word. A put of the word alone leaves the steps that read
+types too: binding `packet` among the `u64` coordinates, or `cycle`
+among the register coordinates, is an error that names the kind, so a
+`u64` put cannot write one limb of a word. A put of the word alone leaves the steps that read
 only `cycle` current, and the reverse.
 When it is bound, the kernel's engine works out once everything the
 bound coordinates invalidate between them, so `drive.put(&[…])` writes
@@ -249,11 +255,14 @@ pulling the two outputs one after the other runs it twice. An output
 that is not in the set is not evaluated. The values are the ones `pull`
 returns, each an owned `Value`. A name the kernel does not bind is
 refused when the set is bound, with a `ReadError::UnknownOutput` that
-lists the kernel's outputs. A single output has a reference of its own
-as an input has: `kernel.output("label")?` gives an `OutputRef`, which
-carries the output's type, and `kernel.read(output)` reads it. While an
-`Accessor` or an `Assigner` lives it holds the kernel, which is reached
-through its `kernel()`.
+lists the kernel's outputs. A single output of the set is read alone
+with `read_at(position)`. The references an `Accessor` resolves are
+`OutputRef`s, each carrying its output's type (`outputs()`); like an
+input's, an output's reference describes the output and reads nothing
+by itself, so one resolved on a kernel of another program cannot be
+read here. While an `Accessor` or an `Assigner` lives it holds the
+kernel, which is reached through its `kernel()`; either borrows the
+kernel or owns it, and `fork()` gives the same binding on a fork.
 
 The other compile entry points differ from `compile_polydat_kernel` in
 what they take and what they return:

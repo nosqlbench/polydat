@@ -253,7 +253,8 @@ fn s10_from_raw_parts_tripwire() {
         // governed by SliceArc's owner-lifetime contract.
         ("polydat-core/src/ast.rs", "SliceArc as_slice"),
         // JIT extern helpers reading node-owned const tables baked
-        // at compile time (retain_nodes keeps them alive), and the
+        // at compile time (the kernel owns the nodes, so they live as long as
+        // its code), and the
         // slot-call helper's view of the native frame and the state's
         // scratch (compiled_handles.md §6).
         (

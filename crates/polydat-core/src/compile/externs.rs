@@ -70,7 +70,12 @@ pub(crate) struct ExternSlot {
     /// type is `ty` or one whose every value a `ty` slot reads
     /// (`WriteError::check_cell`), so the one check against it holds a
     /// written value to both.
-    pub writes: PortType,
+    ///
+    /// `None` when the slot is bound to a broadcast cell, which only the
+    /// kernel that made it writes: every write is refused
+    /// (`WriteError::ReadOnly`). Decided when the cell is bound
+    /// ([`Self::bind`]), so a write asks the cell nothing.
+    pub writes: Option<PortType>,
     /// The cell revision the slot last took its value from.
     pub seen: Option<u64>,
     /// The slot holds a `const` binding's value, which only
@@ -89,9 +94,10 @@ pub(crate) struct ExternSlot {
 
 impl ExternSlot {
     /// Make `cell` the slot's register: writes are held to the cell's
-    /// type from now on, and the next refresh takes its value.
+    /// type from now on, or refused for a broadcast cell, and the next
+    /// refresh takes its value.
     fn bind(&mut self, cell: crate::kernel::SharedCell) {
-        self.writes = cell.port_type();
+        self.writes = cell.writes();
         self.cell = Some(cell);
         self.seen = None;
     }
@@ -351,7 +357,7 @@ impl Externs {
                 default: def.default.clone(),
                 cell: None,
                 shared: false,
-                writes: def.port_type,
+                writes: Some(def.port_type),
                 seen: None,
                 is_const: def.kind == crate::kernel::InputKind::Const,
                 init_only: def.kind == crate::kernel::InputKind::Const,
@@ -625,7 +631,7 @@ impl Externs {
             if !self.slots[i].shared {
                 let s = &mut self.slots[i];
                 s.cell = None;
-                s.writes = s.ty;
+                s.writes = Some(s.ty);
                 s.seen = None;
                 continue;
             }
@@ -913,11 +919,15 @@ impl Externs {
         )
     }
 
-    /// The type a write to the extern `name` is held to: its slot's, or
-    /// the type of the cell the slot is bound to (`ExternSlot::writes`).
-    /// `None` for a name that is no extern.
-    pub(crate) fn write_type(&self, name: &str) -> Option<PortType> {
-        self.by_name.get(name).map(|&i| self.slots[i].writes)
+    /// Whether a write to the extern `name` is taken, and by which type
+    /// (`ExternSlot::writes`): its slot's, or the type of the cell the
+    /// slot is bound to, and refused for a slot bound to a broadcast
+    /// cell. `None` for a name that is no extern.
+    pub(crate) fn slot_writes(&self, name: &str) -> Option<crate::kernel::engines::SlotWrites> {
+        self.by_name.get(name).map(|&i| match self.slots[i].writes {
+            Some(ty) => crate::kernel::engines::SlotWrites::Typed(ty),
+            None => crate::kernel::engines::SlotWrites::ReadOnly,
+        })
     }
 
     /// How input `name`'s type was established (input_variance.md §3).
@@ -1169,16 +1179,10 @@ impl Externs {
     ) -> Result<(usize, bool), WriteError> {
         let s = &mut self.slots[i];
         // A slot bound to a parent's broadcast cell reads the parent's
-        // output, which only the parent's pulls write.
-        if s.cell
-            .as_ref()
-            .is_some_and(|cell| cell.role() == crate::kernel::CellRole::Broadcast)
-        {
-            return Err(WriteError::ReadOnly {
-                slot: s.name.clone(),
-            });
-        }
-        let value = WriteError::admit(&s.name, s.writes, value)?;
+        // output, which only the parent's pulls write: it has no type
+        // to write by, decided when the cell was bound, and is refused
+        // before the value is judged, by the path a type's refusal takes.
+        let value = crate::kernel::engines::admit_by(&s.name, s.writes, value)?;
         let was_counted = s.counted_unset();
         s.value = value;
         // A `shared` binding's slot writes through its cell, so every

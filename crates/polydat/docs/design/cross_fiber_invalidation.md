@@ -97,7 +97,8 @@ indicates change.
   `PortType` it was made with, the value under a `Mutex`,
   the revision (`AtomicU64`), the `Arc<AtomicU64>` of its
   scope's intent word, its bit within that word, its role
-  (`CellRole`), and whether it was made seeded. All
+  (`CellRole`) with the type a holder writes it by, which
+  the role decides (§4.1), and whether it was made seeded. All
   four engines use the same type. The type is fixed when
   the cell is made and never changes
   ([scope_model.md](scope_model.md) §6.1), and the value
@@ -417,6 +418,18 @@ every engine's write to it is `WriteError::ReadOnly`,
 before any check of the value, and a host's `publish` to
 the cell is refused the same way. Only the pulls of the
 kernel that made it publish to it (the last entry above).
+
+Whether a write is taken is decided once, not per write.
+A cell is made with the type its holders write it by: its
+own type for a register, and none for a broadcast cell.
+The binding carries that answer (the interpreter's slot
+holds the cell, a compiled slot copies it when the cell is
+bound, and a fork or snapshot carries both), and a write
+judges the value by it: a slot with no type to write by
+refuses with `WriteError::ReadOnly` on the path a type's
+refusal takes. A write to a writable cell-bound slot runs
+no more instructions than it would with no read-only rule
+at all.
 
 The interpreter's raw state write
 (`PolydatKernel::state().set_input`) is not a typed write

@@ -38,15 +38,19 @@ fn mul(input: u64, factor: Const<u64>) -> u64 {
     input.wrapping_mul(*factor)
 }
 
+/// `input / divisor` by a constant divisor. A zero divisor has no
+/// quotient for any input, so the program is refused when it is built
+/// (`divisor must be non-zero`).
 #[polydat::polydat_node(category = Arithmetic)]
-fn div(input: u64, divisor: Const<u64>) -> u64 {
-    // A zero divisor panics at cycle time (the body's `/`); the
-    // divisor declares no const constraint.
+fn div(input: u64, #[constraint(NonZeroU64)] divisor: Const<u64>) -> u64 {
     input / *divisor
 }
 
+/// `input % modulus` by a constant modulus. A zero modulus has no
+/// remainder for any input, so the program is refused when it is built
+/// (`modulus must be non-zero`).
 #[polydat::polydat_node(category = Arithmetic)]
-fn r#mod(input: u64, modulus: Const<u64>) -> u64 {
+fn r#mod(input: u64, #[constraint(NonZeroU64)] modulus: Const<u64>) -> u64 {
     input % *modulus
 }
 
@@ -91,9 +95,9 @@ fn div_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> u64 {
 /// Workload-author shorthand for "round this value up to the
 /// next whole multiple of base." Eliminates the
 /// `(v + m - 1) / m * m` / `div_ceil` idiom from bindings.
-/// `multiple == 0` is a soft no-op: returns `value` unchanged
-/// rather than trapping, so a transient zero from a wire-bound
-/// extern doesn't break a binding mid-evaluation.
+/// `None` when no such multiple exists: for `multiple == 0`, whose
+/// only multiple is 0, and when the multiple is past `u64::MAX`
+/// (none_semantics.md, "Nodes that answer None").
 ///
 /// Use cases:
 ///   - cycle counts: `ceil_to_multiple(min_cycles, base)` gives
@@ -102,17 +106,11 @@ fn div_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> u64 {
 ///   - bucketing: snap a value up to the next bin edge
 ///
 /// JIT level: P3 (`JitOp::CeilToMultiple`, inline).
-/// Smallest multiple of `multiple` that is ≥ `value`.
-/// `multiple == 0` is a soft no-op (returns value
-/// unchanged) so a transient zero from a wire-bound extern
-/// doesn't break a binding mid-evaluation.
 #[polydat::polydat_node(category = Arithmetic)]
-fn ceil_to_multiple(value: u64, multiple: u64) -> u64 {
-    if multiple == 0 {
-        value
-    } else {
-        value.div_ceil(multiple).saturating_mul(multiple)
-    }
+fn ceil_to_multiple(value: u64, multiple: u64) -> Option<u64> {
+    (multiple != 0)
+        .then(|| value.div_ceil(multiple))?
+        .checked_mul(multiple)
 }
 
 /// Count of multiples of `multiple` needed to cover `value`.
@@ -132,21 +130,14 @@ fn ceil_to_multiple(value: u64, multiple: u64) -> u64 {
 ///   - bucket arithmetic: count of fixed-size buckets needed
 ///     to hold N items
 ///
-/// `multiple == 0` returns `0` — there is no count that covers
-/// a positive value with zero-sized multiples; rather than
-/// trap, the function quietly yields the only honest answer.
+/// `None` for `multiple == 0`: no count of zero-sized multiples
+/// covers a value, and the count is a quotient by zero
+/// (none_semantics.md, "Nodes that answer None").
 ///
-/// JIT level: P3 (single `udiv_ceil`).
-/// Count of multiples needed to cover `value`.
-/// `multiple == 0` returns 0 (no count covers positive value
-/// with zero-sized multiples). JIT P3.
+/// JIT level: P3 (`JitOp::MultiplesAtLeast`, inline).
 #[polydat::polydat_node(category = Arithmetic)]
-fn multiples_at_least(value: u64, multiple: u64) -> u64 {
-    if multiple == 0 {
-        0
-    } else {
-        value.div_ceil(multiple)
-    }
+fn multiples_at_least(value: u64, multiple: u64) -> Option<u64> {
+    (multiple != 0).then(|| value.div_ceil(multiple))
 }
 
 /// "Set-or-get" memoizer: returns `current` if non-zero,
@@ -210,8 +201,8 @@ fn clamp(input: u64, min: Const<u64>, max: Const<u64>) -> u64 {
 /// Node-level because no per-parameter constraint can compare two
 /// parameters.
 fn clamp_validate(_name: &str, consts: &[polydat::dsl::factory::ConstArg]) -> Result<(), String> {
-    let min = consts.first().map(|c| c.as_u64()).unwrap_or(0);
-    let max = consts.get(1).map(|c| c.as_u64()).unwrap_or(u64::MAX);
+    let min = polydat::dsl::factory::const_or(consts, 0, "min", 0u64)?;
+    let max = polydat::dsl::factory::const_or(consts, 1, "max", u64::MAX)?;
     if min > max {
         return Err(format!("min ({min}) must be <= max ({max})"));
     }
@@ -301,7 +292,10 @@ fn mixed_radix_validate(
         .enumerate()
         .take(consts.len().saturating_sub(1))
     {
-        if c.as_u64() == 0 {
+        let radix = c
+            .as_u64()
+            .ok_or_else(|| c.mismatch(&format!("radix {i}"), polydat::ast::SlotType::ConstU64))?;
+        if radix == 0 {
             return Err(format!("radix {i} must be non-zero"));
         }
     }
@@ -334,12 +328,18 @@ fn product(values: &[u64]) -> u64 {
     values.iter().fold(1u64, |a, b| a.wrapping_mul(*b))
 }
 
-#[polydat::polydat_node(category = Variadic, identity = u64::MAX, commutativity = AllCommutative)]
+/// The least of one or more `u64` inputs. The least of no values does
+/// not exist, so `min()` is refused when the program is built
+/// (`variadic_min = 1`).
+#[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
 fn min(values: &[u64]) -> u64 {
     values.iter().copied().fold(u64::MAX, std::cmp::min)
 }
 
-#[polydat::polydat_node(category = Variadic, identity = 0u64, commutativity = AllCommutative)]
+/// The greatest of one or more `u64` inputs. The greatest of no values
+/// does not exist, so `max()` is refused when the program is built
+/// (`variadic_min = 1`).
+#[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
 fn max(values: &[u64]) -> u64 {
     values.iter().copied().fold(0u64, std::cmp::max)
 }
@@ -482,28 +482,20 @@ mod tests {
 
     #[test]
     fn min_variadic() {
-        // 0 inputs → identity = u64::MAX
-        let node = Min::new(0);
-        let mut out = [Value::None];
-        node.eval(&[], &mut out);
-        assert_eq!(out[0].as_u64(), u64::MAX);
-
-        // 3 inputs → min
+        // A call with no inputs is refused when it is built
+        // (`variadic_min = 1`); one or more answer the fold.
         let node = Min::new(3);
+        let mut out = [Value::None];
         node.eval(&[Value::U64(50), Value::U64(10), Value::U64(30)], &mut out);
         assert_eq!(out[0].as_u64(), 10);
     }
 
     #[test]
     fn max_variadic() {
-        // 0 inputs → identity = 0
-        let node = Max::new(0);
-        let mut out = [Value::None];
-        node.eval(&[], &mut out);
-        assert_eq!(out[0].as_u64(), 0);
-
-        // 3 inputs → max
+        // A call with no inputs is refused when it is built
+        // (`variadic_min = 1`); one or more answer the fold.
         let node = Max::new(3);
+        let mut out = [Value::None];
         node.eval(&[Value::U64(50), Value::U64(10), Value::U64(30)], &mut out);
         assert_eq!(out[0].as_u64(), 50);
     }
@@ -539,10 +531,15 @@ mod tests {
 
     // ── ceil_to_multiple ──────────────────────────────────
 
-    fn run_binary(node: &dyn PolydatNode, a: u64, b: u64) -> u64 {
+    fn run_answer(node: &dyn PolydatNode, a: u64, b: u64) -> Value {
         let mut out = [Value::None];
         node.eval(&[Value::U64(a), Value::U64(b)], &mut out);
-        out[0].as_u64()
+        let [answer] = out;
+        answer
+    }
+
+    fn run_binary(node: &dyn PolydatNode, a: u64, b: u64) -> u64 {
+        run_answer(node, a, b).as_u64()
     }
 
     #[test]
@@ -571,13 +568,13 @@ mod tests {
     }
 
     #[test]
-    fn ceil_to_multiple_zero_multiple_is_soft_no_op() {
+    fn ceil_to_multiple_with_no_multiple_is_none() {
         let n = CeilToMultiple::default();
-        assert_eq!(
-            run_binary(&n, 42, 0),
-            42,
-            "multiple=0 must not trap; passes value through"
-        );
+        // 0 has no multiple at least 42, and the multiple of 2 at least
+        // u64::MAX is past u64::MAX.
+        assert_eq!(run_answer(&n, 42, 0), Value::None);
+        assert_eq!(run_answer(&n, u64::MAX, 2), Value::None);
+        assert_eq!(run_answer(&n, u64::MAX, 1), Value::U64(u64::MAX));
     }
 
     // ── multiples_at_least ────────────────────────────────
@@ -602,9 +599,10 @@ mod tests {
     }
 
     #[test]
-    fn multiples_at_least_zero_multiple_is_zero() {
+    fn multiples_at_least_zero_multiple_is_none() {
         let n = MultiplesAtLeast::default();
-        assert_eq!(run_binary(&n, 42, 0), 0);
+        assert_eq!(run_answer(&n, 42, 0), Value::None);
+        assert_eq!(run_answer(&n, 0, 0), Value::None);
     }
 
     // ── set_or_get ────────────────────────────────────────

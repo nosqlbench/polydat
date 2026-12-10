@@ -190,8 +190,9 @@ fn a_cell_first_asked_after_a_write_holds_none() {
         let mut k = compile(PARENT, engine);
         k.set_inputs(&[1]);
         assert_eq!(k.pull("total"), Value::U64(21), "{engine}");
-        let cycle = k.coordinate("cycle").expect("a coordinate");
-        k.put(cycle, 5);
+        polydat::kernel::Assigner::bind(k.as_mut(), &["cycle"], &[], &[])
+            .expect("a coordinate")
+            .put_at(0, 5);
         let cell = k.output_cell("total").expect("a computed output's cell");
         assert_eq!(cell.snapshot().0, Value::None, "{engine}: after a put");
 
@@ -268,6 +269,56 @@ fn a_child_cannot_write_its_parent_s_output() {
                 "{pair}: a host"
             );
             assert_eq!(cell.snapshot().0, Value::U64(24), "{pair}");
+        }
+    }
+}
+
+/// Whether a slot writes its cell is decided when the cell is bound and
+/// travels with the binding: a fork of a child bound to its parent's
+/// output refuses a write as the child does, a value of the wrong type
+/// included (the read-only refusal precedes the type's), and a fork of
+/// a child bound to its parent's `shared` register writes it through,
+/// on every engine pair (cross_fiber_invalidation.md §4.1).
+#[test]
+fn a_fork_keeps_what_its_slots_may_write() {
+    let parent_src = "input cycle: u64\nshared reg := 3\ntotal := u64_add(cycle, 20)\n";
+    let child_src =
+        "input cycle: u64\nextern total: u64\nextern reg: u64\nnext := u64_add(total, reg)\n";
+    for parent_engine in engines() {
+        for child_engine in engines() {
+            let pair = format!("{parent_engine} → {child_engine}");
+            let mut root = compile(parent_src, parent_engine);
+            root.init().unwrap_or_else(|e| panic!("{pair}: {e}"));
+            root.set_inputs(&[4]);
+            assert_eq!(root.pull("total"), Value::U64(24), "{pair}");
+            let child = module(root.as_ref(), "op", child_src);
+            let bound = child
+                .instantiate_under(root.as_ref(), child_engine, &[])
+                .unwrap_or_else(|e| panic!("{pair}: {e}"));
+            let mut fork = bound.fork();
+            for value in [Value::U64(99), Value::Str("no".into())] {
+                assert_eq!(
+                    fork.set_input("total", value.clone()),
+                    Err(WriteError::ReadOnly {
+                        slot: "total".into()
+                    }),
+                    "{pair}: the fork, {value:?}"
+                );
+            }
+            assert_eq!(
+                fork.set_input("reg", Value::Str("no".into())),
+                Err(WriteError::TypeMismatch {
+                    slot: "reg".into(),
+                    expected: PortType::U64,
+                    got: PortType::Str,
+                }),
+                "{pair}: the register judges the value"
+            );
+            fork.set_input("reg", Value::U64(7))
+                .unwrap_or_else(|e| panic!("{pair}: {e}"));
+            assert_eq!(root.pull("reg"), Value::U64(7), "{pair}: written through");
+            fork.set_inputs(&[4]);
+            assert_eq!(fork.pull("next"), Value::U64(31), "{pair}");
         }
     }
 }

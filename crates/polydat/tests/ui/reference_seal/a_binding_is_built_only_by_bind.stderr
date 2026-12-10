@@ -1,0 +1,15 @@
+error[E0451]: fields `kernel` and `set` of struct `Accessor` are private
+  --> tests/ui/reference_seal/a_binding_is_built_only_by_bind.rs:10:9
+   |
+ 9 |     let _ = Accessor {
+   |             -------- in this type
+10 |         kernel: b.as_mut(),
+   |         ^^^^^^ private field
+11 |         set: Default::default(),
+   |         ^^^ private field
+
+error: type `kernel::access::ReadSet` is private
+  --> tests/ui/reference_seal/a_binding_is_built_only_by_bind.rs:11:14
+   |
+11 |         set: Default::default(),
+   |              ^^^^^^^^^^^^^^^^^^ private type

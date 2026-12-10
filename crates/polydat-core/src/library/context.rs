@@ -48,12 +48,15 @@ fn current_epoch_millis() -> u64 {
 fn thread_id() -> u64 {
     thread_local! {
         // `ThreadId` is opaque; the numeric id is extracted once per
-        // thread via the Debug formatter (`ThreadId(N)`).
+        // thread via the Debug formatter (`ThreadId(N)`). A form that
+        // does not read as a number fails by name rather than giving
+        // every thread the made-up id 0.
         static THREAD_ID: u64 = {
             let id = std::thread::current().id();
             let id_str = format!("{id:?}");
             let num = id_str.trim_start_matches("ThreadId(").trim_end_matches(')');
-            num.parse().unwrap_or(0)
+            num.parse()
+                .unwrap_or_else(|_| panic!("thread_id: cannot read a number from {id_str}"))
         };
     }
     THREAD_ID.with(|id| *id)
@@ -107,20 +110,22 @@ fn capture_env_opt(name: &str) -> Option<String> {
 
 /// System temp directory, frozen at construction.
 ///
-/// Signature: `tmp_dir() -> str`.
+/// Signature: `tmp_dir() -> str`. A temp directory whose path is not
+/// UTF-8 is refused when the node is built.
 #[crate::polydat_node(category = Context)]
 fn tmp_dir(#[poly_const(capture_tmp_dir, from = ())] path: &String) -> String {
     path.clone()
 }
 
 /// Setup helper for `tmp_dir`: capture `std::env::temp_dir()` as
-/// a UTF-8 string. Falls back to `/tmp` on non-UTF-8 paths
-/// (extremely rare on modern systems).
+/// a UTF-8 string. A temp directory whose path is not UTF-8 has no
+/// string to answer, so the node is refused when it is built, naming
+/// the path, rather than answering another directory.
 fn capture_tmp_dir() -> String {
-    std::env::temp_dir()
-        .to_str()
+    let dir = std::env::temp_dir();
+    dir.to_str()
         .map(String::from)
-        .unwrap_or_else(|| "/tmp".to_string())
+        .unwrap_or_else(|| panic!("tmp_dir: the temp directory {} is not UTF-8", dir.display()))
 }
 
 /// Monotonic counter (non-deterministic).

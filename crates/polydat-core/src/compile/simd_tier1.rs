@@ -71,7 +71,8 @@ pub enum Tier1SimdError {
     },
     /// An input other than the driving ordinal is externally writable.
     MutableBroadcast(String),
-    /// A node accepts `None` inputs, for which packets have no validity semantics.
+    /// A node accepts `None` inputs, or may answer `None` for inputs
+    /// that have values, for which packets have no validity semantics.
     NoneAwareNode(String),
     /// The output has a visibility modifier and cannot be packetized speculatively.
     OutputModifierUnsupported(String),
@@ -167,7 +168,8 @@ impl fmt::Display for Tier1SimdError {
             ),
             Self::NoneAwareNode(node) => write!(
                 f,
-                "node '{node}' accepts None inputs and needs explicit packet validity semantics"
+                "node '{node}' accepts None inputs or may answer None, and needs explicit packet \
+                 validity semantics"
             ),
             Self::OutputModifierUnsupported(name) => write!(
                 f,
@@ -740,7 +742,7 @@ pub(crate) fn compile_tier1_ordinal(
     let mut member_names = Vec::with_capacity(members.len());
     for &node_idx in &members {
         let node = &resolved.nodes[node_idx];
-        if node.accepts_none_inputs() {
+        if node.accepts_none_inputs() || node.may_answer_none() {
             return Err(Tier1SimdError::NoneAwareNode(node.meta().name.clone()));
         }
         let validated = validate_simd_variant(node.as_ref()).map_err(|reason| {

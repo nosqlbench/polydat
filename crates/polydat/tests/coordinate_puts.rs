@@ -1,7 +1,7 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Putting one coordinate (`Kernel::put`) changes that
+//! Putting one coordinate (`Assigner::put_at`) changes that
 //! register and no other, on every engine and in every provenance
 //! mode (runtime_model.md, Terms, "Change"): the steps that read it
 //! are not current, and the steps that read only another coordinate
@@ -14,7 +14,7 @@
 
 use polydat::ast::Value;
 use polydat::dsl::compile::compile_polydat_with;
-use polydat::kernel::{Assigner, Assignment, WriteError};
+use polydat::kernel::{Assigner, WriteError};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 const SOURCE: &str = "input a: u64\ninput b: u64\ninput c: u64\nextern e: u64 = 7\n\
@@ -87,84 +87,138 @@ fn build(engine: Engine) -> Box<dyn Kernel> {
 fn a_coordinate_put_alone_changes_only_what_reads_it() {
     for engine in engines() {
         let mut k = build(engine);
-        let k = k.as_mut();
         assert_eq!(k.coord_count(), 3, "{engine}");
-        let [a, b, c] = ["a", "b", "c"].map(|n| k.coordinate(n).expect("a coordinate"));
-        k.set_inputs(&[1, 2, 3]);
-        assert_eq!(ran(k), ["za", "zb", "zc"], "{engine}: all three put");
-        assert_eq!(ran(k), [] as [&str; 0], "{engine}: nothing put");
+        let mut drive = Assigner::bind(k.as_mut(), &["a", "b", "c"], &[], &[]).expect("its inputs");
+        drive.kernel().set_inputs(&[1, 2, 3]);
+        assert_eq!(
+            ran(drive.kernel()),
+            ["za", "zb", "zc"],
+            "{engine}: all three put"
+        );
+        assert_eq!(
+            ran(drive.kernel()),
+            [] as [&str; 0],
+            "{engine}: nothing put"
+        );
 
-        k.put([a, b, c][1], 20);
-        assert_eq!(k.input_value_at(1), Some(Value::U64(20)), "{engine}");
-        assert_eq!(k.input_value("b"), Some(Value::U64(20)), "{engine}");
-        assert_eq!(ran(k), ["zb"], "{engine}: b put alone");
-        assert_eq!(k.input_value_at(0), Some(Value::U64(1)), "{engine}");
-        assert_eq!(k.input_value_at(2), Some(Value::U64(3)), "{engine}");
+        drive.put_at(1, 20);
+        assert_eq!(
+            drive.kernel().input_value_at(1),
+            Some(Value::U64(20)),
+            "{engine}"
+        );
+        assert_eq!(
+            drive.kernel().input_value("b"),
+            Some(Value::U64(20)),
+            "{engine}"
+        );
+        assert_eq!(ran(drive.kernel()), ["zb"], "{engine}: b put alone");
+        assert_eq!(
+            drive.kernel().input_value_at(0),
+            Some(Value::U64(1)),
+            "{engine}"
+        );
+        assert_eq!(
+            drive.kernel().input_value_at(2),
+            Some(Value::U64(3)),
+            "{engine}"
+        );
 
         // A put is a change whatever the value.
-        k.put([a, b, c][1], 20);
+        drive.put_at(1, 20);
         assert_eq!(
-            ran(k),
+            ran(drive.kernel()),
             ["zb"],
             "{engine}: b put again with the value it holds"
         );
 
         // Two put alone before one read; a third untouched.
-        k.put([a, b, c][0], 10);
-        k.put([a, b, c][2], 30);
-        assert_eq!(ran(k), ["za", "zc"], "{engine}: a and c put alone");
+        drive.put_at(0, 10);
+        drive.put_at(2, 30);
+        assert_eq!(
+            ran(drive.kernel()),
+            ["za", "zc"],
+            "{engine}: a and c put alone"
+        );
 
         // The later of two puts to one coordinate is the value it holds.
-        k.put([a, b, c][0], 11);
-        k.put([a, b, c][0], 12);
-        assert_eq!(k.input_value_at(0), Some(Value::U64(12)), "{engine}");
-        assert_eq!(ran(k), ["za"], "{engine}: a put twice before one read");
-        assert_eq!(k.pull("za"), reference(&[12, 20, 30], "za"), "{engine}");
+        drive.put_at(0, 11);
+        drive.put_at(0, 12);
+        assert_eq!(
+            drive.kernel().input_value_at(0),
+            Some(Value::U64(12)),
+            "{engine}"
+        );
+        assert_eq!(
+            ran(drive.kernel()),
+            ["za"],
+            "{engine}: a put twice before one read"
+        );
+        assert_eq!(
+            drive.kernel().pull("za"),
+            reference(&[12, 20, 30], "za"),
+            "{engine}"
+        );
 
         // An extern write puts no coordinate.
-        k.set_input("e", Value::U64(8)).expect("e takes a u64");
-        assert_eq!(ran(k), ["zc"], "{engine}: the extern written");
+        drive
+            .kernel()
+            .set_input("e", Value::U64(8))
+            .expect("e takes a u64");
+        assert_eq!(ran(drive.kernel()), ["zc"], "{engine}: the extern written");
         // Nor does an eval with nothing written.
-        k.eval();
-        assert_eq!(ran(k), [] as [&str; 0], "{engine}: eval with nothing put");
+        drive.kernel().eval();
+        assert_eq!(
+            ran(drive.kernel()),
+            [] as [&str; 0],
+            "{engine}: eval with nothing put"
+        );
 
         // A put of a prefix, then one alone past it, then all of them.
-        k.set_inputs(&[13]);
-        k.put([a, b, c][2], 31);
-        assert_eq!(ran(k), ["za", "zc"], "{engine}: a prefix and c alone");
-        k.put([a, b, c][1], 21);
-        k.set_inputs(&[14, 22, 32]);
+        drive.kernel().set_inputs(&[13]);
+        drive.put_at(2, 31);
         assert_eq!(
-            ran(k),
+            ran(drive.kernel()),
+            ["za", "zc"],
+            "{engine}: a prefix and c alone"
+        );
+        drive.put_at(1, 21);
+        drive.kernel().set_inputs(&[14, 22, 32]);
+        assert_eq!(
+            ran(drive.kernel()),
             ["za", "zb", "zc"],
             "{engine}: one alone, then all three"
         );
         for name in ["za", "zb", "zc"] {
             assert_eq!(
-                k.pull(name),
+                drive.kernel().pull(name),
                 reference(&[14, 22, 32], name),
                 "{engine}: {name}"
             );
         }
         // One alone joining a pending put of all of them.
-        k.set_inputs(&[15, 23, 33]);
-        k.put([a, b, c][1], 24);
+        drive.kernel().set_inputs(&[15, 23, 33]);
+        drive.put_at(1, 24);
         assert_eq!(
-            ran(k),
+            ran(drive.kernel()),
             ["za", "zb", "zc"],
             "{engine}: all three, then one alone"
         );
         for name in ["za", "zb", "zc"] {
             assert_eq!(
-                k.pull(name),
+                drive.kernel().pull(name),
                 reference(&[15, 24, 33], name),
                 "{engine}: {name}"
             );
         }
         // And through `eval`, which runs every step.
-        k.put([a, b, c][2], 34);
-        k.eval();
-        assert_eq!(k.pull("zc"), reference(&[15, 24, 34], "zc"), "{engine}");
+        drive.put_at(2, 34);
+        drive.kernel().eval();
+        assert_eq!(
+            drive.kernel().pull("zc"),
+            reference(&[15, 24, 34], "zc"),
+            "{engine}"
+        );
         let _ = polydat::library::emit::take_rows();
     }
 }
@@ -224,37 +278,58 @@ fn a_reference_is_of_its_input_s_kind() {
     }
 }
 
-/// A list of assignments writes each input it names and no other: a
-/// coordinate is put, an extern is set, and an extern's refusal is the
-/// error, with the assignments before it written.
+/// An assigner carries to a fork of its kernel whole: the fork's
+/// assigner puts and sets the same inputs, through the references and
+/// plans resolved on the original, and neither kernel's writes reach
+/// the other's inputs. An owned binding gives its kernel back.
 #[test]
-fn a_list_of_assignments_writes_what_it_names() {
+fn an_assigner_carries_to_a_fork_of_its_kernel() {
     for engine in engines() {
-        let mut k = build(engine);
-        let k = k.as_mut();
-        let (a, c) = (k.coordinate("a").unwrap(), k.coordinate("c").unwrap());
-        let e = k.extern_ref("e").unwrap();
-        k.set_inputs(&[1, 2, 3]);
-        assert_eq!(ran(k), ["za", "zb", "zc"], "{engine}");
+        let k = build(engine);
+        let mut drive = Assigner::bind(k, &["c", "a"], &[], &["e"]).expect("its inputs");
+        drive.kernel().set_inputs(&[1, 2, 3]);
+        assert_eq!(ran(drive.kernel()), ["za", "zb", "zc"], "{engine}");
 
-        let all: Vec<Assignment> = vec![a.to(10), e.to(Value::U64(8))];
-        k.assign(&all).expect("both are written");
+        let mut fork = drive.fork();
         assert_eq!(
-            ran(k),
+            ran(fork.kernel()),
+            [] as [&str; 0],
+            "{engine}: fork current"
+        );
+        fork.put(&[30, 10]);
+        fork.set_at(0, Value::U64(8)).expect("e takes a u64");
+        assert_eq!(
+            ran(fork.kernel()),
             ["za", "zc"],
-            "{engine}: a put and e set; b untouched"
+            "{engine}: the fork's puts"
         );
-        assert_eq!(k.pull("za"), reference(&[10, 2, 3], "za"), "{engine}");
-        assert_eq!(k.pull("zc"), reference(&[10, 2, 3], "zc"), "{engine}");
+        for name in ["za", "zb", "zc"] {
+            assert_eq!(
+                fork.kernel().pull(name),
+                reference(&[10, 2, 30], name),
+                "{engine}: {name} on the fork"
+            );
+        }
+        assert_eq!(
+            ran(drive.kernel()),
+            [] as [&str; 0],
+            "{engine}: original untouched"
+        );
+        assert_eq!(
+            drive.kernel().input_value("a"),
+            Some(Value::U64(1)),
+            "{engine}"
+        );
+        drive.put_at(1, 12);
+        assert_eq!(ran(drive.kernel()), ["za"], "{engine}: the original's put");
+        assert_eq!(
+            ran(fork.kernel()),
+            [] as [&str; 0],
+            "{engine}: fork untouched"
+        );
 
-        // The extern refuses a string; the coordinate before it is put.
-        let refused = k.assign(&[c.to(30), e.to(Value::Str("x".into())), a.to(11)]);
-        assert!(
-            matches!(refused, Err(WriteError::TypeMismatch { ref slot, .. }) if slot == "e"),
-            "{engine}: {refused:?}"
-        );
-        assert_eq!(ran(k), ["zc"], "{engine}: c was put, a was not reached");
-        assert_eq!(k.input_value("a"), Some(Value::U64(10)), "{engine}");
+        let back = drive.into_kernel();
+        assert_eq!(back.input_value("a"), Some(Value::U64(12)), "{engine}");
         let _ = polydat::library::emit::take_rows();
     }
 }
@@ -386,9 +461,10 @@ fn an_assigner_s_put_marks_the_union_of_its_coordinates_readers() {
         // The same coordinates put one by one, on a kernel of its own.
         let mut one = compile_polydat_with(SHARED, engine).expect("builds");
         one.set_inputs(&[1, 2, 3]);
-        let (a, b) = (one.coordinate("a").unwrap(), one.coordinate("b").unwrap());
-        one.put(a, 10);
-        one.put(b, 20);
+        let mut singly = Assigner::bind(one.as_mut(), &["a", "b"], &[], &[]).expect("its inputs");
+        singly.put_at(0, 10);
+        singly.put_at(1, 20);
+        drop(singly);
         let singly: Vec<Value> = ["zab", "zbc", "zc"].map(|n| one.pull(n)).to_vec();
         assert_eq!(together, singly, "{engine}");
         let _ = polydat::library::emit::take_rows();

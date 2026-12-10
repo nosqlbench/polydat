@@ -99,8 +99,8 @@ fn in_range_validate(
     _name: &str,
     consts: &[polydat::dsl::factory::ConstArg],
 ) -> Result<(), String> {
-    let lo = consts.first().map(|c| c.as_u64()).unwrap_or(0);
-    let hi = consts.get(1).map(|c| c.as_u64()).unwrap_or(u64::MAX);
+    let lo = polydat::dsl::factory::const_or(consts, 0, "lo", 0u64)?;
+    let hi = polydat::dsl::factory::const_or(consts, 1, "hi", u64::MAX)?;
     if lo > hi {
         return Err(format!("lo ({lo}) must be <= hi ({hi})"));
     }

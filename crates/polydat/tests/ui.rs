@@ -47,6 +47,19 @@ fn plan_seal() {
     t.compile_fail("tests/ui/plan_seal/*.rs");
 }
 
+/// The reference seal (engines.md §3.5): a reference to an input or an
+/// output describes the kernel that resolved it and writes or reads
+/// nothing by itself. No public method of a kernel takes one, a binding
+/// resolves its own and takes none from outside, and only polydat's own
+/// forms hold a binding's kernel, so a reference resolved on a kernel
+/// of one program cannot be used on a kernel of another. Seven
+/// compiles, so this one runs by default.
+#[test]
+fn reference_seal() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("tests/ui/reference_seal/*.rs");
+}
+
 /// The comprehension seal (comprehension_forms.md §9.6): an evaluator
 /// and the IR compiler take a validated tree, a `Validated` is built
 /// only by `validate`, and an `ir::Program` only by the compiler. Each

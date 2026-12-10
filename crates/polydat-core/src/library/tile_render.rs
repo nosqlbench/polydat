@@ -1215,8 +1215,10 @@ pub fn encode<W: std::fmt::Write>(value: &Value, enc: &HoleEncoding, out: &mut W
 /// closure calls this on its slot without owning a `Value`, and a
 /// string hole is encoded from its producer's scratch in place.
 ///
-/// A `None` at a JSON value position writes `null`, raw or not; every
-/// other value of a raw hole is written as its formatted text, unescaped.
+/// A `None` at a JSON value position writes `null`, raw or not, and
+/// anywhere else nothing, whatever the hole's declared type and format;
+/// every other value of a raw hole is written as its formatted text,
+/// unescaped.
 pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, out: &mut W) {
     if enc.cond {
         out.put_char(if truthy_of(value) { '1' } else { '0' });
@@ -1259,15 +1261,14 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
     }
     // A `None` at a JSON value position is `null`, raw or not, under
     // any declared type and format (polytile.md §4.3): the one place a
-    // `None` writes anything. Everywhere else it writes its display
-    // text under the hole's type and format, which holds nothing the
-    // encoding escapes, so a raw hole and an encoded one agree there
-    // too.
-    if matches!(value, ValueRef::None)
-        && enc.encoding == "json"
-        && enc.position == HolePosition::Value
-    {
-        out.put("null");
+    // `None` writes anything. Everywhere else it writes nothing, raw or
+    // not, under any declared type and format: a format never applies
+    // to `None`, so `${u | 05}` is not `00000` and `${u: bool}` is not
+    // `false` for a `u` that has no value.
+    if matches!(value, ValueRef::None) {
+        if enc.encoding == "json" && enc.position == HolePosition::Value {
+            out.put("null");
+        }
         return;
     }
     let text = formatted_text(value, ty, enc.format.as_deref());
@@ -1337,14 +1338,76 @@ fn put_u64<W: std::fmt::Write>(mut n: u64, out: &mut W) {
     out.put(std::str::from_utf8(&buf[i..]).expect("ascii digits"));
 }
 
-fn truthy_of(v: ValueRef<'_>) -> bool {
+/// A value's truth (polytile.md §5.8): the one rule a tile branch's
+/// condition, a `cond` hole's `1` or `0`, a hole typed `bool`, and
+/// `ExprStub::is_true` are decided by, on every engine, since every
+/// engine renders through [`TileProgram::render_into`] and
+/// [`encode_ref`].
+///
+/// False are `None`, `false`, a zero number of any width (`0.0` and
+/// `-0.0` among them), the strings `""`, `"0"` and `"false"`, and an
+/// empty byte string, JSON array, JSON object or vector. A JSON value
+/// is read as the value it holds: `null` is false, and a JSON boolean,
+/// number or string is false where the same scalar is. Everything else
+/// is true, `NaN` among them.
+pub(crate) fn truthy_of(v: ValueRef<'_>) -> bool {
     match v {
         ValueRef::Bool(b) => b,
         ValueRef::U64(n) => n != 0,
+        ValueRef::I64(n) => n != 0,
         ValueRef::F64(f) => f != 0.0,
-        ValueRef::Str(s) => !s.is_empty() && s != "0" && s != "false",
+        ValueRef::Str(s) => str_truth(s),
+        ValueRef::Bytes(b) => !b.is_empty(),
+        ValueRef::Json(j) => json_truth(j),
         ValueRef::None => false,
-        _ => true,
+        ValueRef::Other(v) => match v {
+            Value::U128(b) | Value::I128(b) => b.0 != [0, 0],
+            Value::VecF32(x) => !x.is_empty(),
+            Value::VecI32(x) => !x.is_empty(),
+            Value::VecF64(x) => !x.is_empty(),
+            Value::VecI64(x) => !x.is_empty(),
+            Value::VecF16(x) => !x.is_empty(),
+            Value::VecI16(x) => !x.is_empty(),
+            Value::VecI8(x) => !x.is_empty(),
+            // The views above are taken for these kinds, so an `Other`
+            // never holds one; each answers as its view does.
+            Value::U64(_)
+            | Value::I64(_)
+            | Value::F64(_)
+            | Value::Bool(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Json(_)
+            | Value::None => truthy_of(ValueRef::from(v)),
+            // A carrier with no text form never reaches a tile
+            // (`tile_lower`'s `type_hole` refuses it); one that a host
+            // hands the node directly holds something, so it is true.
+            Value::Reg128(..) | Value::Ext(_) | Value::Handle(_) | Value::Dataset(_) => true,
+        },
+    }
+}
+
+/// A string's truth: false when empty, `"0"`, or `"false"`.
+fn str_truth(s: &str) -> bool {
+    !s.is_empty() && s != "0" && s != "false"
+}
+
+/// A JSON value's truth, read as the value it holds.
+fn json_truth(j: &serde_json::Value) -> bool {
+    match j {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => match (n.as_u64(), n.as_i64(), n.as_f64()) {
+            (Some(u), _, _) => u != 0,
+            (_, Some(i), _) => i != 0,
+            (_, _, Some(f)) => f != 0.0,
+            // An arbitrary-precision number serde cannot read as any
+            // of the three is not zero, which all three can read.
+            _ => true,
+        },
+        serde_json::Value::String(s) => str_truth(s),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
     }
 }
 
@@ -1505,7 +1568,7 @@ fn tile_render_compiled(
             crate::ast::ScratchElem::Str,
             crate::ast::ScratchElem::Kernels,
         ],
-        op: Box::new(
+        op: crate::ast::SlotOp::Always(Box::new(
             move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [crate::ast::ScratchBuf]| {
                 // Owned values only for the kinds without a view; they
                 // keep their positions, so the views are built once they
@@ -1550,7 +1613,7 @@ fn tile_render_compiled(
                 outputs[0] = p;
                 outputs[1] = l;
             },
-        ),
+        )),
     }
 }
 
@@ -1790,7 +1853,10 @@ mod tests {
     /// A raw hole that reads `None` writes what an encoded one writes
     /// at its position (polytile.md §4.3): `null` at a JSON value
     /// position under any type and format, and nothing inside a JSON
-    /// string or under the `text` and `csv` encodings.
+    /// string or under the `text` and `csv` encodings, whatever its
+    /// type and format: no format applies to `None`, so a zero-padded
+    /// width writes no zeros, a precision no `0.00`, a width no spaces,
+    /// and a `bool` hole no `false`.
     #[test]
     fn a_raw_none_writes_what_an_encoded_none_writes() {
         let positions = [
@@ -1799,8 +1865,21 @@ mod tests {
             ("text", HolePosition::Text, ""),
             ("csv", HolePosition::Text, ""),
         ];
+        let typed = [
+            (None, None),
+            (Some("str"), None),
+            (Some("u64"), Some("x")),
+            (None, Some("05")),
+            (Some("u64"), Some("05")),
+            (None, Some(".2")),
+            (Some("f64"), Some(".2")),
+            (None, Some(">4")),
+            (Some("str"), Some("<4")),
+            (None, Some("6")),
+            (Some("bool"), None),
+        ];
         for (encoding, position, want) in positions {
-            for (ty, format) in [(None, None), (Some("str"), None), (Some("u64"), Some("x"))] {
+            for (ty, format) in typed {
                 let mut written = [String::new(), String::new()];
                 for (raw, out) in [false, true].into_iter().zip(written.iter_mut()) {
                     encode(&Value::None, &enc(encoding, position, ty, format, raw), out);
@@ -1864,6 +1943,87 @@ mod tests {
             serde_json::from_str::<GeneratorRef>(&json).unwrap(),
             refs[1]
         );
+    }
+
+    /// Every kind a value takes has its truth by one rule (polytile.md
+    /// §5.8), and the `cond` encoding and a `bool` hole write it.
+    #[test]
+    fn every_value_kind_has_one_truth() {
+        use crate::ast::{Bits128, SliceArc};
+        use serde_json::json;
+        let j = |v: serde_json::Value| Value::Json(Arc::new(v));
+        let cases: Vec<(Value, bool)> = vec![
+            (Value::None, false),
+            (Value::Bool(false), false),
+            (Value::Bool(true), true),
+            (Value::U64(0), false),
+            (Value::U64(3), true),
+            (Value::I64(0), false),
+            (Value::I64(-3), true),
+            (Value::F64(0.0), false),
+            (Value::F64(-0.0), false),
+            (Value::F64(0.25), true),
+            (Value::F64(f64::NAN), true),
+            (Value::U128(Bits128::from_u128(0)), false),
+            (Value::U128(Bits128::from_u128(1 << 70)), true),
+            (Value::I128(Bits128::from_i128(0)), false),
+            (Value::I128(Bits128::from_i128(-1)), true),
+            (Value::Str("".into()), false),
+            (Value::Str("0".into()), false),
+            (Value::Str("false".into()), false),
+            (Value::Str("False".into()), true),
+            (Value::Str(" ".into()), true),
+            (Value::Bytes(Arc::from(&[][..])), false),
+            (Value::Bytes(Arc::from(&[0u8][..])), true),
+            (j(json!(null)), false),
+            (j(json!(false)), false),
+            (j(json!(true)), true),
+            (j(json!(0)), false),
+            (j(json!(-0.0)), false),
+            (j(json!(-2)), true),
+            (j(json!(0.5)), true),
+            (j(json!("")), false),
+            (j(json!("0")), false),
+            (j(json!("false")), false),
+            (j(json!("x")), true),
+            (j(json!([])), false),
+            (j(json!([null])), true),
+            (j(json!({})), false),
+            (j(json!({"k": null})), true),
+            (Value::VecF32(SliceArc::from_vec(vec![])), false),
+            (Value::VecF32(SliceArc::from_vec(vec![0.0])), true),
+            (Value::VecF64(SliceArc::from_vec(vec![])), false),
+            (Value::VecF64(SliceArc::from_vec(vec![0.0])), true),
+            (Value::VecF16(SliceArc::from_vec(vec![])), false),
+            (
+                Value::VecF16(SliceArc::from_vec(vec![half::f16::ZERO])),
+                true,
+            ),
+            (Value::VecI8(SliceArc::from_vec(vec![])), false),
+            (Value::VecI8(SliceArc::from_vec(vec![0])), true),
+            (Value::VecI16(SliceArc::from_vec(vec![])), false),
+            (Value::VecI16(SliceArc::from_vec(vec![0])), true),
+            (Value::VecI32(SliceArc::from_vec(vec![])), false),
+            (Value::VecI32(SliceArc::from_vec(vec![0])), true),
+            (Value::VecI64(SliceArc::from_vec(vec![])), false),
+            (Value::VecI64(SliceArc::from_vec(vec![0])), true),
+        ];
+        let cond = HoleEncoding::from_spec("text|text|||c");
+        let as_bool = HoleEncoding::from_spec("json|value|bool||");
+        for (value, truth) in &cases {
+            assert_eq!(truthy_of(ValueRef::from(value)), *truth, "{value:?}");
+            // An `Other` view of a kind that has a view of its own
+            // answers as that view does.
+            assert_eq!(truthy_of(ValueRef::Other(value)), *truth, "{value:?}");
+            let mut out = String::new();
+            encode(value, &cond, &mut out);
+            assert_eq!(out, if *truth { "1" } else { "0" }, "{value:?}");
+            if !matches!(value, Value::None) {
+                let mut out = String::new();
+                encode(value, &as_bool, &mut out);
+                assert_eq!(out, truth.to_string(), "{value:?}");
+            }
+        }
     }
 
     #[test]

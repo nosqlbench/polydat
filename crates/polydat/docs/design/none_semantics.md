@@ -128,6 +128,29 @@ Once the extern has a value again the run runs its native code.
 `Kernel::pull` returns `None` for a slot that holds None on the
 interpreter, the closure tier, and native.
 
+A `None` also enters where a node answers one for inputs that all have
+a value, because the value it reads does not exist (below, "Nodes that
+answer None"). Such a node's kit says so: its closure returns `false`
+for a `None` (`SlotOp::MayAnswerNone`), so the node runs in native code
+like any other, in a cone and in a segment, and as a closure step. A
+closure step writes the `None` into the mask. A native run leaves at
+the member that answered it, and the members after it are evaluated
+one by one over typed values, as for a cleared extern above, so each
+answers as it does un-fused. A cone or a segment that reads such a
+node across its boundary does the same for its `None`, since it need
+not reach every member. While no node's last answer is `None` and no
+extern is unset, the kernel's steps run on their none-free path and
+the mask costs nothing ([engines.md](engines.md) §3.3). A
+compile-constant step is folded through its node's `eval` on every
+engine ([engines.md](engines.md) §3.1), so a constant is `None` exactly
+when `eval` answers `None` for it, whatever the node's compiled form
+would write, and keeps it: a kernel the program creates starts with
+that `None` in its mask, and a later build of the same source takes it
+from the source's fold record. Pure native keeps no `None`: a node's
+`None` there fails by name, as a read of an unset extern does below,
+and a constant that is `None` refuses the program when it is built,
+naming the node, where a step a run runs or the host could read it.
+
 A kernel a program creates (`create_kernel`) starts with the program's
 `None`s: an extern with a default holds it and is not `None`, and one
 without holds `None`, whatever the kernel that became the program was
@@ -205,6 +228,104 @@ form.
 Structural omission of an op-template segment is not a bind-point
 operation. The host must construct or select the complete segment
 explicitly before rendering.
+
+## Nodes that answer None
+
+A value that does not exist is `None`, never a value made up for it. A
+`0`, `0.0`, `""` or `[]` is a real value that a comparison finds equal
+to another real one, so a check over a made-up value passes for data
+that never arrived. A count or a sum of nothing is a real `0`, and is
+answered as one. These library nodes answer `None` for inputs that all
+have a value, and declare it
+([`may_answer_none`](../../../polydat-core/src/ast.rs); a
+`#[polydat_node]` body that returns `Option<T>`):
+
+| Node | `None` when |
+|---|---|
+| `vec_at_i8`, `vec_at_i16`, `vec_at_i32`, `vec_at_i64`, `vec_at_f16`, `vec_at_f32`, `vec_at_f64` | the index is past the end |
+| `vec_min_i32`, `vec_min_i64`, `vec_max_i32`, `vec_max_i64` | the list is empty |
+| `body_column_i32` | the body is not JSON or holds no rows, or a row's column is absent, `null`, or not an integer in the i32 range: the whole column is `None`, never a list short one entry |
+| `json_field` | the object has no field of that name, or the input is not an object; a field holding `null` is `null` |
+| `str_to_json` | the text is not JSON; the text `null` is `null` |
+| `array_len` | the text is not a bracketed array; `[]` is `0` |
+| `array_at` | the array is empty, or the text is not a bracketed array |
+| `str_to_u64` | the text is not a whole `u64` |
+| `str_digit_suffix` | the text does not end in a digit, or the run of digits is too long for a `u64` |
+| `normalize_vector` | the text is not a bracketed list of numbers |
+| `regex_extract` | the pattern does not match |
+| `from_base64`, `from_base32` | the text is not base64 (base32); the empty text is the empty byte string |
+| `dynamic_weighted_select` | the spec names no values |
+| `is_stable` | the window is empty: both outputs, the level and the signal |
+| `csv_field` | the row is too short to hold the column; an empty field is `""` |
+| `jsonl_field` | the path reaches nothing, or `null`, in the line |
+| `vector_at`, `query_vector_at`, the `*neighbor_indices_at` and `*neighbor_distances_at` accessors, `metadata_results_at`, `metadata_results_len_at`, the `*_live_indices_at` and `*_live_depth_at` accessors | the facet has no records |
+| `metadata_value_at`, `predicate_value_at` | the facet has no records, or the record is empty |
+| `dataset_distance_function` | the dataset declares no `distance_function` |
+| `dataset_facets`, `dataset_profile_name_at`, `profile_facets`, `profile_base_count` | the group has no profile; for `profile_base_count`, also a profile that declares no base count |
+| `matching_profile_name_at` | no profile matches |
+| `predicate_band_at` | no band is read from the predicate's selectivity |
+| `u64_div`, `u64_mod`, `f64_div`, `f64_mod` (the `/` and `%` operators) | the divisor is zero |
+| `checked_add`, `checked_sub`, `checked_mul` | the exact result is outside `u64`: past `u64::MAX`, or below zero |
+| `trunc_u64`, `round_u64`, `f64_to_u64`, `round_to_u64`, `floor_to_u64`, `ceil_to_u64` | the input is NaN; a number out of range saturates at `0` or `u64::MAX` |
+| `ceil_to_multiple` | the multiple is zero, or the least multiple at or above the value is past `u64::MAX` |
+| `multiples_at_least` | the multiple is zero |
+| the `floor_`, `ceiling_` and `closest_` selectors of `base10`, `decade`, `binomial` and `fibonacci` | the input is not a positive finite number; for `floor_fibonacci`, also below 1 |
+
+A `#[polydat_node]` whose body returns `Option` of a tuple answers
+`None` on every output at once, as `is_stable` does: a kit's `false`
+marks every output of its step.
+
+A `None` input of these nodes is `None` by Rule 1. `json_text` and
+`body_column_i32` take a `Value` argument and still follow Rule 1
+(`#[polydat_node(propagates_none)]`): the text of a document that is not
+there is `None`, not the empty string, so `str_eq(json_text(doc), "")`
+is `None` for a document never set. The counts `vec_len_*`,
+`vec_count_below_*` and `vec_intersect_count_*` answer `0` for an empty
+list, and `vec_position_*` the length.
+
+The other text and JSON readers were checked against this rule:
+`json_to_str`, `json_to_str_pretty`, `json_merge`, `escape_json`,
+`str_concat` and `printf` follow Rule 1 and never see a `None`, and
+answer a value for every value they read; `to_json(None)` and
+`json_with(key, None)` write JSON's `null`, the explicit rendering of
+absence; and `exactly_one_value(None)` fails by name.
+
+A failure is not a missing value, and is not answered with one either:
+a dataset record its reader cannot read, a dataset handle of another
+kind than the node reads (`vector_dim` of a metadata facet), and a
+temp directory whose path is not UTF-8 fail by name, where they read
+as an empty vector, `0`, `""` or `/tmp`. A constant that names nothing
+to draw from, a `char_buf` or `random_string` charset with no
+characters, or an `emit_row` format no emitter writes, is refused when
+the program is built.
+
+The arithmetic nodes in the table are lowered to dedicated native
+operations rather than kits: each tests for its `None` with one compare
+and branch and leaves the code there, as a kit's `None` does
+([engines.md](engines.md) §3.3). A node whose documented contract
+defines the answer keeps it: `u64_add`, `u64_sub` and `u64_mul` wrap,
+the float-to-integer conversions saturate a number out of range, the
+interval rounders (`round_floor` and its kin) answer `x` for an
+interval that is not positive, and `vec_cosine_f32` and
+`vec_cosine_f64` of a zero vector answer `0.0`, the catalog's stated
+convention for a vector with no direction. A division of two `u64`s by
+an integer literal is built as `div` or `mod` by the constant, which
+cannot answer `None` and pays no test.
+
+A call that has no answer for any input is refused when the program
+is built, where it answered a made-up value on every cycle: `min()` and
+`max()` with no argument (a variadic node's declared minimum,
+`variadic_min`, is enforced when the call is built), a `shuffle` with
+no `size` or a `size` of 0, a `hash_range` with a `max` of 0 (the empty
+range `[0, 0)`), `div` and `mod` by the constant 0, and
+`u64_div`, `u64_mod`, `f64_div` and `f64_mod`, or the `/` and `%`
+operators, by the literal `0` or `0.0`.
+
+A constant argument is not stood in for either. One whose literal is
+of another kind than its parameter's type is refused when the program
+is built, naming the function, the parameter, the type and the literal
+([library_catalog.md](library_catalog.md), "Parameter resolution and
+validation"); it was read as `0`, `0.0` or `""`.
 
 ## Interaction with `set:` and the grammar invariant
 

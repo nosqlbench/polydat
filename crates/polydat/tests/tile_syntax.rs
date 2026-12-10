@@ -215,6 +215,22 @@ fn custom_delimiters_and_sigil() {
     );
 }
 
+/// Under the delimiters `{{` and `}}` a block that begins with a hole
+/// runs its brace into the hole's, `{{{x}}}`. What follows the block
+/// does not make it part of the header: a closing bracket closes
+/// nothing of the header, and the sigil begins the next directive
+/// (polytile.md §2).
+#[test]
+fn a_block_that_begins_with_a_hole_under_brace_delimiters_ends_the_header() {
+    let t = tile(
+        "tile t : text (delims \"{{\" \"}}\", sigil \"%%\") := <<<\n[%%for k in 1..3 {{{k}}}] [%%for k in 1..3 sep \", \" {{{k}}}%%if c {{{c}}}]\n>>>\n",
+    );
+    assert_eq!(
+        shape(&t.pieces),
+        "S(\"[\") P(k in 1..3 [H(k)]) S(\"] [\") P(k in 1..3 sep \", \" [H(k)]) B([H(c)]) S(\"]\")"
+    );
+}
+
 #[test]
 fn doubled_open_delimiter_is_a_literal() {
     let t = tile("tile t := \"cost ${${amount} is ${amount}\"\n");

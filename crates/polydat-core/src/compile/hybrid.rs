@@ -56,12 +56,22 @@ struct JitSegment {
     /// The program nodes in the segment, in step order; the tracker
     /// slot names the one a failure belongs to.
     nodes: Vec<usize>,
-    /// A member takes `None` inputs itself (none_semantics.md Rule 2):
-    /// how the segment evaluates its members, in place of its native
-    /// code, when a `None` is on one of its boundary inputs. Absent
-    /// for a segment whose members all propagate a `None`, which
-    /// answers `None` on every output without running.
+    /// How the segment evaluates its members over typed values, one by
+    /// one, in place of its native code: when a `None` is on one of its
+    /// boundary inputs and a member takes `None` inputs itself
+    /// (none_semantics.md Rule 2) or the `None` is one a step answered,
+    /// and after its native code left at a member that answered `None`
+    /// (`answers`). Absent for a segment of members that all propagate
+    /// a `None` and that sees only an extern's, which answers `None` on
+    /// every output without running.
     none_path: Option<crate::compile::none_path::SegmentPath>,
+    /// A member's kit may answer `None` for present inputs. Its native
+    /// code then leaves at that member and returns the member's
+    /// position plus one; `none_path` evaluates the members after it.
+    answers: bool,
+    /// A boundary input may hold a `None` a step upstream answered: the
+    /// segment reads its inputs' mask on every run.
+    sees_answer: bool,
 }
 
 /// A native segment planned and not yet compiled: its place in the step
@@ -74,6 +84,8 @@ struct PendingSegment {
     output_slots: Vec<usize>,
     nodes: Vec<usize>,
     none_path: Option<crate::compile::none_path::SegmentPath>,
+    answers: bool,
+    sees_answer: bool,
 }
 
 impl HybridStep {
@@ -89,6 +101,24 @@ impl HybridStep {
             #[cfg(feature = "jit")]
             HybridStep::Jit(seg) => &seg.output_slots,
             HybridStep::Closure(cs) => &cs.output_slots,
+        }
+    }
+    /// A node of the step may answer `None` for inputs that all have a
+    /// value: what the step answered is noted (`compile::note_answer`).
+    fn answers(&self) -> bool {
+        match self {
+            #[cfg(feature = "jit")]
+            HybridStep::Jit(seg) => seg.answers,
+            HybridStep::Closure(cs) => cs.answers,
+        }
+    }
+    /// The step's outputs may hold a `None` a step answered for present
+    /// inputs: it may answer one, or an input may hold one.
+    fn keeps_mask(&self) -> bool {
+        match self {
+            #[cfg(feature = "jit")]
+            HybridStep::Jit(seg) => seg.answers || seg.sees_answer,
+            HybridStep::Closure(cs) => cs.answers || cs.sees_answer,
         }
     }
     /// The program node a failure in this step belongs to: a closure's
@@ -113,6 +143,12 @@ impl HybridStep {
 enum ClosureOp {
     U64(CompiledU64Op),
     Slot(crate::ast::CompiledSlotOp),
+    /// A slot op that may answer `None` for present inputs: `false`
+    /// when it does ([`crate::ast::SlotOp::MayAnswerNone`]).
+    Maybe(crate::ast::CompiledSlotMaybeOp),
+    /// A u64 op that may answer `None` for present inputs, with no
+    /// scratch ([`crate::ast::PolydatNode::compiled_u64_maybe`]).
+    U64Maybe(crate::ast::CompiledU64MaybeOp),
 }
 
 struct ClosureStep {
@@ -121,9 +157,21 @@ struct ClosureStep {
     output_slots: Vec<usize>,
     /// `[start, end)` into the kernel's scratch arena.
     scratch_range: (usize, usize),
-    /// The node takes `None` inputs itself (none_semantics.md Rule 2):
-    /// how the step evaluates it when one is present.
+    /// The node's evaluation over typed values, for a node that takes
+    /// `None` inputs itself (none_semantics.md Rule 2), which runs it
+    /// when one is present, or that may answer `None` and whose op
+    /// cannot say so, which runs it always.
     none_path: Option<crate::compile::none_path::NonePath>,
+    /// The node takes a `None` input itself.
+    takes_none: bool,
+    /// The node may answer `None` for present inputs, through its op
+    /// ([`ClosureOp::Maybe`]) or, when the op cannot say so, through
+    /// `none_path`, which the step then runs in place of its op.
+    answers: bool,
+    /// The node may answer `None` and its op cannot say so.
+    answers_typed: bool,
+    /// An input may hold a `None` a step upstream answered.
+    sees_answer: bool,
     /// The program node, for the failure path.
     node: usize,
 }
@@ -206,9 +254,12 @@ struct HybridCore {
     plan: std::sync::Arc<crate::compile::Invalidation>,
     /// Per step: nondeterministic or downstream of one, never current.
     volatile: std::sync::Arc<[bool]>,
-    /// Per step: a side channel, skipped when current in every mode
-    /// ([`crate::compile::is_side_channel`]).
-    side: std::sync::Arc<[bool]>,
+    /// Per step: skipped when current in every provenance mode. A side
+    /// channel ([`crate::compile::is_side_channel`]), since a redundant
+    /// run would be observed, and a compile-constant step, whose value
+    /// the build folded through its nodes' `eval` and seeded
+    /// (`compile::fold`), and which no run writes again.
+    guarded: std::sync::Arc<[bool]>,
     /// Per slot: the step that writes it.
     slot_step: std::sync::Arc<[Option<usize>]>,
     /// Where each step came from, for the failure path (engines.md §3.4).
@@ -226,10 +277,33 @@ struct HybridCore {
     /// channels among them (an optimization over the plan, not a change
     /// to it).
     dirty: std::sync::Arc<[Vec<usize>]>,
-    /// Some slot holds `None`: an unset extern, which is the only way
-    /// one enters (engines.md §3.3). When none does, the steps run
-    /// without the mask.
+    /// An extern is unset, so any slot downstream of it may hold `None`
+    /// (engines.md §3.3).
     any_none: bool,
+    /// Per step: a node of it answered `None` for present inputs on
+    /// its last run (`compile::note_answer`).
+    answered: Vec<bool>,
+    /// How many steps of `answered` hold `true`: while any does, or an
+    /// extern is unset, or a step answers over typed values, the steps
+    /// run under the mask; otherwise no slot holds `None`, and they run
+    /// on the none-free path ([`HybridCore::masked`]).
+    answered_count: usize,
+    /// A closure step answers `None` over typed values, which writes
+    /// the mask on every run: the steps always run under it.
+    typed_answers: bool,
+    /// Per slot: a step that may answer `None` for present inputs, or
+    /// is downstream of one, writes it, so its bit stays when the last
+    /// unset extern leaves while some step's answer is `None`. Empty
+    /// when no step may answer one.
+    kept_none: std::sync::Arc<[bool]>,
+    /// The output slots of the compile-constant steps that answered
+    /// `None` when the build folded them: what a kernel created from
+    /// the program keeps in its mask, since those steps do not run
+    /// again.
+    folded_none: std::sync::Arc<[usize]>,
+    /// The compile-constant steps that answered `None` when the build
+    /// folded them, which `answered` holds for the kernel's life.
+    folded_answered: std::sync::Arc<[usize]>,
     /// The steps that are never current, invalidated at every round.
     volatile_steps: std::sync::Arc<[usize]>,
     /// The compile-constant steps: run when the program was built, and
@@ -265,7 +339,7 @@ impl Clone for HybridCore {
             use_clean: self.use_clean,
             plan: self.plan.clone(),
             volatile: self.volatile.clone(),
-            side: self.side.clone(),
+            guarded: self.guarded.clone(),
             slot_step: self.slot_step.clone(),
             sites: self.sites.clone(),
             cur_step: self.cur_step,
@@ -273,6 +347,12 @@ impl Clone for HybridCore {
             all: self.all.clone(),
             dirty: self.dirty.clone(),
             any_none: self.any_none,
+            answered: self.answered.clone(),
+            answered_count: self.answered_count,
+            typed_answers: self.typed_answers,
+            kept_none: self.kept_none.clone(),
+            folded_none: self.folded_none.clone(),
+            folded_answered: self.folded_answered.clone(),
             volatile_steps: self.volatile_steps.clone(),
             constant_steps: self.constant_steps.clone(),
         };
@@ -291,7 +371,7 @@ impl HybridCore {
     /// channels when a pure step's currency is never consulted.
     fn set_use_clean(&mut self, on: bool) {
         self.use_clean = on;
-        let side = std::sync::Arc::clone(&self.side);
+        let guarded = std::sync::Arc::clone(&self.guarded);
         self.dirty = self
             .plan
             .input_dependents
@@ -300,7 +380,7 @@ impl HybridCore {
                 if on {
                     deps.clone()
                 } else {
-                    deps.iter().copied().filter(|&i| side[i]).collect()
+                    deps.iter().copied().filter(|&i| guarded[i]).collect()
                 }
             })
             .collect::<Vec<_>>()
@@ -315,9 +395,10 @@ impl HybridCore {
 
     /// Whether step `i` can fail: a closure runs a node's Rust body,
     /// which may panic, and a native segment can fail when it calls a
-    /// helper (`JitCode::fallible`), or, while some slot holds `None`,
-    /// when it has a typed evaluation, which runs its members' Rust
-    /// bodies.
+    /// helper (`JitCode::fallible`), or, while some slot may hold
+    /// `None` (an extern is unset, or the segment sees a `None` a step
+    /// answered), when it has a typed evaluation, which runs its
+    /// members' Rust bodies.
     #[inline]
     fn step_can_fail(&self, i: usize) -> bool {
         self.step_can_fail_when(i, self.any_none)
@@ -334,7 +415,9 @@ impl HybridCore {
         let _ = any_none;
         match &self.steps[i] {
             #[cfg(feature = "jit")]
-            HybridStep::Jit(seg) => seg.fallible || (any_none && seg.none_path.is_some()),
+            HybridStep::Jit(seg) => {
+                seg.fallible || ((any_none || seg.sees_answer) && seg.none_path.is_some())
+            }
             _ => true,
         }
     }
@@ -358,32 +441,53 @@ impl HybridCore {
     /// The program node the step now running belongs to, for the
     /// failure path (engines.md §3.4). A step here can be a run of native code over
     /// several nodes, so the tracker slot names the member. Read by
-    /// `run_guarded` and by the build-time `fold_steps`, so the two
-    /// always name the same node.
+    /// `run_guarded`.
     #[inline]
     fn failing_node(&self) -> usize {
         self.steps[self.cur_step].failing_node(&self.buffer, self.tracker)
     }
 
-    /// The steps of `order` that have not run in the round, in order.
+    /// The steps of `order` that have not run in the round, in order:
+    /// under the mask while a slot may hold `None` ([`Self::masked`]),
+    /// and on the none-free path otherwise, chosen once for the order
+    /// rather than per step.
     #[inline]
     fn run_order(&mut self, order: &[usize]) {
+        if self.masked() {
+            self.run_order_masked(order);
+        } else {
+            self.run_order_in::<false>(order);
+        }
+    }
+
+    /// [`Self::run_order`] under the mask, out of line: the none-free
+    /// loop, which every kernel with no `None` in it runs, holds
+    /// nothing for it.
+    #[inline(never)]
+    fn run_order_masked(&mut self, order: &[usize]) {
+        self.run_order_in::<true>(order);
+    }
+
+    /// [`Self::run_order`] with every step under the mask (`MASKED`) or
+    /// on the none-free path. On the none-free path a step that answers
+    /// `None` puts the first `None` in the kernel, and the steps after
+    /// it in `order` run under the mask.
+    #[inline(always)]
+    fn run_order_in<const MASKED: bool>(&mut self, order: &[usize]) {
         let steps = &self.steps;
-        let none_free = !self.any_none;
         for &i in order {
             if self.all_ran || self.ran[i] == self.epoch {
                 continue;
             }
             let never = self.volatile[i];
-            if (self.use_clean || self.side[i]) && self.clean[i] && !never {
+            if (self.use_clean || self.guarded[i]) && self.clean[i] && !never {
                 self.ran[i] = self.epoch;
                 continue;
             }
             self.cur_step = i;
-            run_hybrid_step(
+            let answer = run_hybrid_step::<MASKED>(
                 &steps[i],
                 &self.nodes,
-                none_free,
                 &mut self.buffer,
                 &mut self.none,
                 &mut self.gather_buf,
@@ -392,28 +496,69 @@ impl HybridCore {
             );
             self.ran[i] = self.epoch;
             self.clean[i] = !never;
+            if MASKED {
+                if steps[i].answers() {
+                    crate::compile::note_answer(
+                        &mut self.answered,
+                        &mut self.answered_count,
+                        &mut self.none,
+                        self.any_none,
+                        i,
+                        answer,
+                    );
+                }
+            } else if answer == Some(true) {
+                self.answered_none(i);
+                return self.run_order_masked(order);
+            }
         }
     }
 
+    /// Step `i` answered `None` on the none-free path, and put its bits
+    /// in the mask: the answer is noted, so the kernel runs under the
+    /// mask from here on, until no step's answer is `None`.
+    #[cold]
+    #[inline(never)]
+    fn answered_none(&mut self, i: usize) {
+        crate::compile::note_answer(
+            &mut self.answered,
+            &mut self.answered_count,
+            &mut self.none,
+            self.any_none,
+            i,
+            Some(true),
+        );
+    }
+
+    /// Whether the steps run under the mask: an extern is unset, a
+    /// step's last answer is `None`, or a step answers over typed
+    /// values. Otherwise no slot holds `None`.
+    #[inline(always)]
+    fn masked(&self) -> bool {
+        self.any_none | (self.answered_count != 0) | self.typed_answers
+    }
+
     /// Every step, in order, in a round just begun, in a mode without
-    /// per-step skipping and with no `None` in play: the same steps the
-    /// general loop would run, without the bookkeeping a partial round
-    /// needs. A current side channel is still skipped, since its run is
-    /// observed.
+    /// per-step skipping and with no slot holding `None`: the same
+    /// steps the general loop would run, without the bookkeeping a
+    /// partial round needs. A current side channel is still skipped,
+    /// since its run is observed, and so is a folded constant, which is
+    /// current for good. A step that answers `None` puts the
+    /// first `None` in the kernel, and the steps after it run under the
+    /// mask.
     #[inline]
     fn run_fresh(&mut self) {
         let steps = &self.steps;
         for (i, step) in steps.iter().enumerate() {
-            if self.side[i] {
+            if self.guarded[i] {
                 let never = self.volatile[i];
                 if self.clean[i] && !never {
                     continue;
                 }
                 self.cur_step = i;
-                run_hybrid_step(
+                let answer = run_hybrid_step::<false>(
                     step,
                     &self.nodes,
-                    true,
                     &mut self.buffer,
                     &mut self.none,
                     &mut self.gather_buf,
@@ -424,20 +569,39 @@ impl HybridCore {
                 // stays not current and runs again at the next read
                 // (engines.md §3.5).
                 self.clean[i] = !never;
+                if answer == Some(true) {
+                    return self.fresh_answered_none(i);
+                }
             } else {
                 self.cur_step = i;
-                run_hybrid_step(
+                let answer = run_hybrid_step::<false>(
                     step,
                     &self.nodes,
-                    true,
                     &mut self.buffer,
                     &mut self.none,
                     &mut self.gather_buf,
                     &mut self.scatter_buf,
                     &mut self.scratch,
                 );
+                if answer == Some(true) {
+                    return self.fresh_answered_none(i);
+                }
             }
         }
+        self.all_ran = true;
+    }
+
+    /// Step `i` answered `None` in [`Self::run_fresh`]: the steps up to
+    /// it have run in the round, and the rest run under the mask.
+    #[cold]
+    #[inline(never)]
+    fn fresh_answered_none(&mut self, i: usize) {
+        for j in 0..=i {
+            self.ran[j] = self.epoch;
+        }
+        self.answered_none(i);
+        let all = std::sync::Arc::clone(&self.all);
+        self.run_order_masked(&all);
         self.all_ran = true;
     }
 
@@ -560,11 +724,6 @@ impl HybridKernelRaw {
     pub fn engine_counts(&self) -> (usize, usize) {
         self.core.engine_counts()
     }
-
-    /// Store owned nodes to keep JIT-baked pointers valid.
-    pub fn retain_nodes(&mut self, nodes: Vec<Box<dyn PolydatNode>>) {
-        self.core.nodes = std::sync::Arc::new(nodes);
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -672,11 +831,6 @@ impl HybridKernelPull {
     /// kernel, in that order: what the per-node engine choice decided.
     pub fn engine_counts(&self) -> (usize, usize) {
         self.core.engine_counts()
-    }
-
-    /// Store owned nodes to keep JIT-baked pointers valid.
-    pub fn retain_nodes(&mut self, nodes: Vec<Box<dyn PolydatNode>>) {
-        self.core.nodes = std::sync::Arc::new(nodes);
     }
 }
 
@@ -789,11 +943,6 @@ impl HybridKernelPushPull {
     pub fn engine_counts(&self) -> (usize, usize) {
         self.core.engine_counts()
     }
-
-    /// Store owned nodes to keep JIT-baked pointers valid.
-    pub fn retain_nodes(&mut self, nodes: Vec<Box<dyn PolydatNode>>) {
-        self.core.nodes = std::sync::Arc::new(nodes);
-    }
 }
 
 /// Type alias for the default hybrid kernel (PushPull — full optimization).
@@ -882,7 +1031,7 @@ fn refused(reason: String) -> crate::KernelError {
 #[cfg(feature = "jit")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_hybrid(
-    nodes: &[Box<dyn PolydatNode>],
+    nodes: Vec<Box<dyn PolydatNode>>,
     wiring: &[Vec<WireSource>],
     coord_count: usize,
     total_slots: usize,
@@ -896,8 +1045,13 @@ pub(crate) fn build_hybrid(
     constant: Vec<bool>,
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
-    folds: Option<crate::compile::fold::FoldSites>,
+    folds: crate::compile::fold::FoldSites,
 ) -> Result<HybridKernelPushPull, crate::KernelError> {
+    // The kernel owns the nodes from its build on: the fold may
+    // evaluate one over typed values, and native code holds pointers
+    // into them. Everything before that borrows them.
+    let owned_nodes = nodes;
+    let nodes: &[Box<dyn PolydatNode>] = &owned_nodes;
     // A native segment's place is taken in step order and filled once
     // every segment is compiled, all of them into one module.
     let mut steps: Vec<Option<HybridStep>> = Vec::new();
@@ -955,6 +1109,16 @@ pub(crate) fn build_hybrid(
     for (node_idx, node) in nodes.iter().enumerate() {
         if matches!(classifications[node_idx].0, JitOp::Fallback) {
             not_native[node_idx] = Some(crate::NotNative::NoNativeForm);
+            continue;
+        }
+        // A node that may answer `None` for present inputs joins native
+        // code through a kit that says so: the code leaves the segment
+        // at it, and the segment's typed evaluation goes on from there.
+        // One whose native form cannot say so runs as a closure step,
+        // which evaluates it over typed values.
+        if node.may_answer_none() && !classifications[node_idx].0.says_none() {
+            classifications[node_idx].0 = JitOp::Fallback;
+            not_native[node_idx] = Some(crate::NotNative::AnswersNone);
             continue;
         }
         if !crate::compile::none_rule_admits(
@@ -1069,6 +1233,10 @@ pub(crate) fn build_hybrid(
     );
     // The regions, in step order.
     let mut groups: Vec<(crate::RegionKind, Vec<usize>)> = Vec::new();
+    // Per slot: the step that writes it keeps the mask, because it may
+    // answer `None` for present inputs or reads a slot such a step
+    // wrote. Filled in step order, which is topological.
+    let mut kept = vec![false; total_slots];
     for members in plan.units {
         let i = members[0];
         groups.push((
@@ -1089,9 +1257,15 @@ pub(crate) fn build_hybrid(
                 i,
                 input_slots.clone(),
                 output_slots.clone(),
+                &kept,
                 &mut scratch,
                 &mut ref_scratch,
             )?;
+            if step.answers || step.sees_answer {
+                for &s in &step.output_slots {
+                    kept[s] = true;
+                }
+            }
             node_step[i] = steps.len();
             steps.push(Some(HybridStep::Closure(step)));
         } else {
@@ -1140,9 +1314,17 @@ pub(crate) fn build_hybrid(
                 .iter()
                 .flat_map(|(_, _, o)| o.iter().copied())
                 .collect();
-            // A segment that reads nothing has no boundary a `None`
-            // could arrive on.
-            let none_path = if input_slots.is_empty() {
+            // A member whose kit may answer `None` ends the segment's
+            // native run when it does, and the typed evaluation goes on
+            // from the member after it. A `None` a step upstream
+            // answered may reach some members and not others, so the
+            // segment evaluates its members one by one for it, as for a
+            // member that takes a `None` itself.
+            let answers = batch.iter().any(|(op, _, _)| op.says_none());
+            let sees_answer = input_slots.iter().any(|&s| kept[s]);
+            // A segment that reads nothing and answers nothing has no
+            // way for a `None` to reach it.
+            let none_path = if input_slots.is_empty() && !answers {
                 None
             } else {
                 segment_none_path(
@@ -1151,8 +1333,26 @@ pub(crate) fn build_hybrid(
                     &classifications,
                     &member_pairs,
                     total_slots,
+                    answers || sees_answer,
                 )
             };
+            if answers && none_path.is_none() {
+                return Err(refused(format!(
+                    "the native segment of {} has a member that may answer None, and a member \
+                     whose output has no storage of the step's own to hold its typed answer \
+                     (docs/design/engines.md §3.3)",
+                    members
+                        .iter()
+                        .map(|&k| nodes[k].meta().name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            if answers || sees_answer {
+                for &s in &output_slots {
+                    kept[s] = true;
+                }
+            }
             let segment = steps.len();
             for &k in &members {
                 node_step[k] = segment;
@@ -1165,6 +1365,8 @@ pub(crate) fn build_hybrid(
                 output_slots,
                 nodes: members,
                 none_path,
+                answers,
+                sees_answer,
             });
         }
     }
@@ -1189,6 +1391,8 @@ pub(crate) fn build_hybrid(
             output_slots: p.output_slots,
             nodes: p.nodes,
             none_path: p.none_path,
+            answers: p.answers,
+            sees_answer: p.sees_answer,
         }));
     }
     let steps: Vec<HybridStep> = steps
@@ -1203,7 +1407,7 @@ pub(crate) fn build_hybrid(
         ref_scratch,
         ref_slots,
         wiring,
-        nodes,
+        owned_nodes,
         coord_count,
         total_slots,
         output_map,
@@ -1222,14 +1426,19 @@ pub(crate) fn build_hybrid(
 }
 
 /// The typed evaluation of the segment of `members`, for a segment
-/// with a member that takes a `None` input itself, and `None` for any
-/// other, whose answer to a `None` is `None` on every output
-/// (engines.md §3.3).
+/// with a member that takes a `None` input itself, or one that
+/// `answers` asks for (a member may answer `None`, or a boundary input
+/// may hold a `None` a step answered); and `None` for any other, whose
+/// answer to a `None` is `None` on every output (engines.md §3.3).
 ///
-/// A segment with a member whose by-reference output no scratch entry
-/// of the step's own backs has no typed evaluation either: there is
-/// nowhere for that member's answer to live, so the segment keeps the
-/// all-`None` answer and the program still builds.
+/// A member whose by-reference output no scratch entry of the step's
+/// own backs (a kit that publishes interned bytes) has nowhere for a
+/// typed answer to live, and runs its kit instead, which it does only
+/// with every input present. One that has no kit, or takes a `None`
+/// input itself, leaves the segment with no typed evaluation: the
+/// segment keeps the all-`None` answer and the program still builds,
+/// and a segment with a member that may answer `None` is then refused
+/// by the caller.
 ///
 /// `classifications` holds every node's input and output slots,
 /// `member_pairs` the `(first slot, arena index)` pairs of each
@@ -1242,28 +1451,40 @@ fn segment_none_path(
     classifications: &[(JitOp, Vec<usize>, Vec<usize>)],
     member_pairs: &[Vec<(usize, usize)>],
     tracker: usize,
+    answers: bool,
 ) -> Option<crate::compile::none_path::SegmentPath> {
-    use crate::compile::none_path::{NonePath, SegmentMember, SegmentPath};
+    use crate::compile::none_path::{MemberEval, NonePath, SegmentMember, SegmentPath};
     let nodes = graph.nodes;
-    if !members.iter().any(|&k| nodes[k].accepts_none_inputs()) {
+    if !answers && !members.iter().any(|&k| nodes[k].accepts_none_inputs()) {
         return None;
     }
     let mut paths = Vec::with_capacity(members.len());
     for (&k, pairs) in members.iter().zip(member_pairs) {
-        let (_, input_slots, output_slots) = &classifications[k];
-        let path = NonePath::new(
+        let (op, input_slots, output_slots) = &classifications[k];
+        let takes_none = nodes[k].accepts_none_inputs();
+        let typed = NonePath::new(
             nodes[k].as_ref(),
             k,
             &graph.wire_types(k),
             output_slots,
             pairs,
-        )
-        .ok()?;
+        );
+        // A member with nowhere of its own for a typed answer to live
+        // runs its kit, which it does only with every input present;
+        // one that takes a `None` needs its typed evaluation.
+        let eval = match (typed, op) {
+            (Ok(path), _) => MemberEval::Typed(path),
+            (Err(_), JitOp::SlotCall { kit, scratch_base }) if !takes_none => MemberEval::Kit {
+                kit: std::sync::Arc::clone(&kit.kit),
+                scratch: (*scratch_base, scratch_base + kit.kit.scratch.len()),
+            },
+            (Err(_), _) => return None,
+        };
         paths.push(SegmentMember {
-            path,
+            eval,
             input_slots: input_slots.clone(),
             output_slots: output_slots.clone(),
-            takes_none: nodes[k].accepts_none_inputs(),
+            takes_none,
         });
     }
     Some(SegmentPath::new(paths, tracker))
@@ -1305,7 +1526,7 @@ fn output_types_of(
 #[cfg(not(feature = "jit"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_hybrid(
-    nodes: &[Box<dyn PolydatNode>],
+    nodes: Vec<Box<dyn PolydatNode>>,
     wiring: &[Vec<WireSource>],
     coord_count: usize,
     total_slots: usize,
@@ -1319,8 +1540,13 @@ pub(crate) fn build_hybrid(
     constant: Vec<bool>,
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
-    folds: Option<crate::compile::fold::FoldSites>,
+    folds: crate::compile::fold::FoldSites,
 ) -> Result<HybridKernelPushPull, crate::KernelError> {
+    // The kernel owns the nodes from its build on: the fold may
+    // evaluate one over typed values, and native code holds pointers
+    // into them. Everything before that borrows them.
+    let owned_nodes = nodes;
+    let nodes: &[Box<dyn PolydatNode>] = &owned_nodes;
     let mut steps: Vec<HybridStep> = Vec::new();
     let mut scratch: Vec<crate::ast::ScratchBuf> = Vec::new();
     let mut ref_scratch: Vec<(usize, usize)> = Vec::new();
@@ -1332,6 +1558,9 @@ pub(crate) fn build_hybrid(
         port_offsets,
         input_types,
     };
+    // Per slot: the step that writes it keeps the mask (as in the
+    // build with native code).
+    let mut kept = vec![false; total_slots];
 
     for node_idx in 0..nodes.len() {
         let input_slots = flatten_input_slots(
@@ -1352,9 +1581,15 @@ pub(crate) fn build_hybrid(
             node_idx,
             input_slots,
             output_slots,
+            &kept,
             &mut scratch,
             &mut ref_scratch,
         )?;
+        if step.answers || step.sees_answer {
+            for &s in &step.output_slots {
+                kept[s] = true;
+            }
+        }
         steps.push(HybridStep::Closure(step));
     }
     let node_step: Vec<usize> = (0..nodes.len()).collect();
@@ -1374,7 +1609,7 @@ pub(crate) fn build_hybrid(
         ref_scratch,
         ref_slots,
         wiring,
-        nodes,
+        owned_nodes,
         coord_count,
         total_slots,
         output_map,
@@ -1434,11 +1669,15 @@ impl GraphView<'_> {
 /// for every node, since without the feature there is nothing else a
 /// node can be. They had the block twice, differing in where the slots
 /// came from, which is why it is a parameter.
+///
+/// `kept` says per slot whether the step that writes it keeps the
+/// mask, which decides whether this step sees an answered `None`.
 fn closure_step_for(
     graph: &GraphView<'_>,
     node_idx: usize,
     input_slots: Vec<usize>,
     output_slots: Vec<usize>,
+    kept: &[bool],
     scratch: &mut Vec<crate::ast::ScratchBuf>,
     ref_scratch: &mut Vec<(usize, usize)>,
 ) -> Result<ClosureStep, crate::KernelError> {
@@ -1453,6 +1692,8 @@ fn closure_step_for(
     let mut pairs = Vec::new();
     let op = if let Some(op) = node.compiled_u64() {
         ClosureOp::U64(op)
+    } else if let Some(op) = node.compiled_u64_maybe() {
+        ClosureOp::U64Maybe(op)
     } else if let Some(op) = crate::compile::assembly::identity_op(node.as_ref()) {
         ClosureOp::U64(op)
     } else if let Some(kit) = ref_copy_or_slot(node.as_ref(), &wire_types) {
@@ -1464,7 +1705,10 @@ fn closure_step_for(
             &kit.scratch,
             scratch_start,
         );
-        ClosureOp::Slot(kit.op)
+        match kit.op {
+            crate::ast::SlotOp::Always(op) => ClosureOp::Slot(op),
+            crate::ast::SlotOp::MayAnswerNone(op) => ClosureOp::Maybe(op),
+        }
     } else {
         return Err(refused(format!(
             "node '{}' has no compiled form (docs/design/engines.md §8)",
@@ -1472,8 +1716,12 @@ fn closure_step_for(
         )));
     };
     // A node that takes a `None` input itself is evaluated over typed
-    // values when one is present (`compile::none_path`).
-    let none_path = if node.accepts_none_inputs() {
+    // values when one is present, and one that may answer `None` and
+    // whose op cannot say so on every run (`compile::none_path`).
+    let says_none = matches!(op, ClosureOp::Maybe(_) | ClosureOp::U64Maybe(_));
+    let takes_none = node.accepts_none_inputs();
+    let answers_typed = node.may_answer_none() && !says_none;
+    let none_path = if takes_none || answers_typed {
         Some(
             crate::compile::none_path::NonePath::new(
                 node.as_ref(),
@@ -1488,12 +1736,17 @@ fn closure_step_for(
         None
     };
     ref_scratch.extend(pairs);
+    let sees_answer = input_slots.iter().any(|&s| kept[s]);
     Ok(ClosureStep {
         op,
+        sees_answer,
         input_slots,
         output_slots,
         scratch_range: (scratch_start, scratch.len()),
         none_path,
+        takes_none,
+        answers: says_none || answers_typed,
+        answers_typed,
         node: node_idx,
     })
 }
@@ -1510,7 +1763,7 @@ fn build_pushpull_from_steps(
     ref_scratch: Vec<(usize, usize)>,
     ref_slots: Vec<bool>,
     wiring: &[Vec<WireSource>],
-    nodes: &[Box<dyn PolydatNode>],
+    nodes: Vec<Box<dyn PolydatNode>>,
     coord_count: usize,
     total_slots: usize,
     output_map: HashMap<String, usize>,
@@ -1524,7 +1777,7 @@ fn build_pushpull_from_steps(
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
     node_step: Vec<usize>,
-    folds: Option<crate::compile::fold::FoldSites>,
+    mut folds: crate::compile::fold::FoldSites,
 ) -> Result<HybridKernelPushPull, crate::KernelError> {
     let step_count = steps.len();
     debug_assert_eq!(node_step.len(), nodes.len());
@@ -1541,6 +1794,21 @@ fn build_pushpull_from_steps(
     let mut buffer = vec![0u64; total_slots + 1];
     let mut none = vec![false; total_slots];
     let any_none = externs.seed(&mut buffer, Some(&mut none));
+    let keeps_mask = steps.iter().any(HybridStep::keeps_mask);
+    let kept_none: std::sync::Arc<[bool]> = if keeps_mask {
+        let mut kept = vec![false; total_slots];
+        for step in steps.iter().filter(|s| s.keeps_mask()) {
+            for &s in step.output_slots() {
+                kept[s] = true;
+            }
+        }
+        kept.into()
+    } else {
+        Vec::new().into()
+    };
+    let typed_answers = steps
+        .iter()
+        .any(|s| matches!(s, HybridStep::Closure(cs) if cs.answers_typed));
 
     // Compute per-node provenance and invert into per-input step dependents.
     // Dependents come back per node; `to_steps` folds them onto steps (a
@@ -1548,7 +1816,7 @@ fn build_pushpull_from_steps(
     // per-INPUT; expand to per-SLOT so the kernels' slot-indexed dirty
     // tracking / changed-mask bits stay coherent under multi-slot inputs
     // (type_system_alignment.md §6). Identity for all-scalar inputs.
-    let node_provenance = crate::kernel::PolydatProgram::compute_provenance(nodes, wiring);
+    let node_provenance = crate::kernel::PolydatProgram::compute_provenance(&nodes, wiring);
     let input_dependents: Vec<Vec<usize>> =
         crate::kernel::PolydatProgram::compute_dependents(&node_provenance, input_widths.len())
             .iter()
@@ -1574,15 +1842,18 @@ fn build_pushpull_from_steps(
     debug_assert_eq!(volatile.len(), nodes.len());
     let mut step_constant = vec![true; step_count];
     let mut step_volatile = vec![false; step_count];
-    let mut side = vec![false; step_count];
+    let mut guarded = vec![false; step_count];
     for (n, node) in nodes.iter().enumerate() {
         let s = node_step[n];
         step_constant[s] &= constant[n];
         step_volatile[s] |= volatile[n];
-        side[s] |= crate::compile::is_side_channel(node.as_ref());
+        guarded[s] |= crate::compile::is_side_channel(node.as_ref());
     }
     let volatile = step_volatile;
     let constants: Vec<usize> = (0..step_count).filter(|&i| step_constant[i]).collect();
+    for &i in &constants {
+        guarded[i] = true;
+    }
     let step_inputs: Vec<&[usize]> = steps.iter().map(|s| s.input_slots()).collect();
     let step_outputs: Vec<&[usize]> = steps.iter().map(|s| s.output_slots()).collect();
     let plan = crate::compile::Invalidation::from_provenance(
@@ -1620,7 +1891,10 @@ fn build_pushpull_from_steps(
             traversals: Vec::new().into(),
             resolved_outputs: Vec::new(),
             output_positions: std::collections::HashMap::new(),
-            nodes: std::sync::Arc::new(Vec::new()),
+            // Kept before the fold, which may evaluate a step over
+            // typed values, and for the native code's pointers into
+            // them.
+            nodes: std::sync::Arc::new(nodes),
             drive: crate::compile::Drive {
                 coords: Vec::new(),
                 stale: true,
@@ -1634,7 +1908,7 @@ fn build_pushpull_from_steps(
             use_clean: true,
             plan: std::sync::Arc::new(plan),
             volatile: volatile.into(),
-            side: side.into(),
+            guarded: guarded.into(),
             slot_step: slot_step.into(),
             sites: attribution,
             cur_step: 0,
@@ -1642,6 +1916,12 @@ fn build_pushpull_from_steps(
             all: (0..step_count).collect::<Vec<usize>>().into(),
             dirty: dirty.into(),
             any_none,
+            answered: vec![false; step_count],
+            answered_count: 0,
+            typed_answers,
+            kept_none,
+            folded_none: Vec::new().into(),
+            folded_answered: Vec::new().into(),
             volatile_steps: volatile_steps.into(),
             constant_steps: constants.as_slice().into(),
         },
@@ -1650,46 +1930,66 @@ fn build_pushpull_from_steps(
         force_run: true,
     };
     kernel.core.publish_scratch_refs();
-    // The compile-constant fold of the runtime model, on this engine: a
-    // step no input reaches runs at build, once, and is current from
-    // then on, so what is knowable at build is known at build and fails
-    // at build.
-    //
-    // A source is folded once, by the first program built from it: a
-    // step whose every node the source's fold record holds takes the
-    // recorded values and does not run, and the nodes of a step that
-    // does run are recorded. A constant step is a closure step of one
-    // node or a native segment of constant nodes alone.
-    kernel.core.begin_epoch();
-    let mut run: Vec<usize> = Vec::with_capacity(constants.len());
-    if let Some(folds) = &folds {
-        let mut step_nodes: Vec<Vec<usize>> = vec![Vec::new(); step_count];
-        for (n, &s) in node_step.iter().enumerate() {
-            step_nodes[s].push(n);
-        }
-        for &i in &constants {
-            let core = &mut kernel.core;
-            if folds.seed(
-                &step_nodes[i],
-                &mut core.buffer,
-                &mut core.scratch,
-                &core.ref_scratch,
-            ) {
-                core.ran[i] = core.epoch;
-                core.clean[i] = true;
-            } else {
-                run.push(i);
-            }
-        }
-        kernel.core.fold_steps(&run)?;
-        for &i in &run {
-            for &n in &step_nodes[i] {
-                folds.record(n, &kernel.core.buffer, Some(&kernel.core.none));
-            }
-        }
-    } else {
-        kernel.core.fold_steps(&constants)?;
+    // The compile-constant fold of the runtime model, on this engine:
+    // every compile-constant node is folded at build, once per source,
+    // through its node's `eval` (`compile::fold`), so what is knowable
+    // at build is known at build and fails at build. A constant step,
+    // a closure step of one node or a native segment of constant nodes
+    // alone, is seeded with its nodes' values and is current from then
+    // on: no run of any kernel of the program runs it (`guarded`).
+    let core = &mut kernel.core;
+    folds.fold(&core.nodes, &core.sites)?;
+    let mut step_nodes: Vec<Vec<usize>> = vec![Vec::new(); step_count];
+    for (n, &s) in node_step.iter().enumerate() {
+        step_nodes[s].push(n);
     }
+    let mut folded_none: Vec<usize> = Vec::new();
+    let mut folded_answered: Vec<usize> = Vec::new();
+    for &i in &constants {
+        let none = folds.seed(
+            &step_nodes[i],
+            &mut core.buffer,
+            &mut core.scratch,
+            &mut core.ref_scratch,
+        );
+        core.clean[i] = true;
+        if !none.is_empty() {
+            for &slot in &none {
+                core.none[slot] = true;
+            }
+            folded_none.extend(none);
+            folded_answered.push(i);
+        }
+    }
+    if !folded_answered.is_empty() {
+        // A `None` the fold seeded reaches the steps downstream of it,
+        // and only those: their slots keep their bits when the last
+        // unset extern leaves, as a `None` a step answers does.
+        let mut sources = vec![false; step_count];
+        for &i in &folded_answered {
+            sources[i] = true;
+            core.answered[i] = true;
+        }
+        let inputs: Vec<&[usize]> = core.steps.iter().map(|s| s.input_slots()).collect();
+        let outputs: Vec<&[usize]> = core.steps.iter().map(|s| s.output_slots()).collect();
+        let reached =
+            crate::compile::fold::downstream_slots(&inputs, &outputs, &sources, total_slots);
+        let kept: Vec<bool> = if core.kept_none.is_empty() {
+            reached
+        } else {
+            reached
+                .iter()
+                .zip(core.kept_none.iter())
+                .map(|(a, b)| *a || *b)
+                .collect()
+        };
+        core.kept_none = kept.into();
+        // A constant `None` is held in the mask for the kernel's life,
+        // as an answer its step does not give again.
+        core.answered_count = folded_answered.len();
+    }
+    core.folded_none = folded_none.into();
+    core.folded_answered = folded_answered.into();
     kernel.core.drive.stale = true;
     Ok(kernel)
 }
@@ -1767,40 +2067,52 @@ crate::compile::impl_slot_kernel!(HybridKernelPull);
 crate::compile::impl_slot_kernel!(HybridKernelPushPull);
 
 /// One step: none_semantics.md Rules 1 and 2, then the segment or the
-/// closure. With a `None` among its inputs:
+/// closure.
+///
+/// Under the mask (`MASKED`: an extern is unset, a step's last answer
+/// is `None`, or a step answers over typed values), with a `None` among
+/// its inputs:
 ///
 /// - A closure step whose node does not accept one emits `None` on
 ///   every output without running, and one whose node does is
 ///   evaluated over typed values, since a closure cannot be told which
 ///   of its slots is `None`.
 /// - A segment cannot run its native code, which cannot carry a
-///   `None`. One whose members all propagate a `None` emits `None` on
-///   every output, which is what each member answers un-fused. One
-///   with a member that takes a `None` itself evaluates its members
-///   one by one over typed values (`none_path::SegmentPath`), so each
-///   answers as it does un-fused.
+///   `None`. One whose members all propagate a `None` and that sees
+///   only an extern's emits `None` on every output, which is what each
+///   member answers un-fused, since every member depends on the extern.
+///   Any other evaluates its members one by one over typed values
+///   (`none_path::SegmentPath`), so each answers as it does un-fused.
 ///
-/// A `None` reaches a segment only when a host cleared an extern after
-/// the build: an extern unset at build keeps the nodes downstream of it
-/// out of segments.
+/// A step that may answer `None` for present inputs says so: a closure
+/// through its op ([`ClosureOp::Maybe`]), and a segment through the
+/// position its native code returns when it leaves at a member that
+/// answered one ([`segment_answered_none`]). A closure step whose op
+/// cannot say so is evaluated over typed values. Either way the `None`
+/// goes into the mask, and the answer is returned: `Some(true)` for
+/// `None`, `Some(false)` for a value, and `None` when the step did not
+/// answer for present inputs or cannot answer `None`
+/// (`compile::note_answer`).
 ///
-/// With `none_free` the mask is known clear and is not read.
+/// On the none-free path no slot holds `None`: no input's bit is read,
+/// and no bit is written but a step's own when it answers `None`, which
+/// is rare and out of line.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn run_hybrid_step(
+fn run_hybrid_step<const MASKED: bool>(
     step: &HybridStep,
     nodes: &[Box<dyn PolydatNode>],
-    none_free: bool,
     buffer: &mut [u64],
     none: &mut [bool],
     gather: &mut [u64],
     scatter: &mut [u64],
     scratch: &mut [crate::ast::ScratchBuf],
-) {
-    if !none_free && step.input_slots().iter().any(|&s| none[s]) {
+) -> Option<bool> {
+    if MASKED && step.input_slots().iter().any(|&s| none[s]) {
         match step {
             HybridStep::Closure(ClosureStep {
                 none_path: Some(path),
+                takes_none: true,
                 input_slots,
                 output_slots,
                 ..
@@ -1825,9 +2137,9 @@ fn run_hybrid_step(
                 }
             }
         }
-        return;
+        return None;
     }
-    match step {
+    let answer = match step {
         #[cfg(feature = "jit")]
         HybridStep::Jit(seg) => {
             // Through the setjmp wrapper when the code calls a helper,
@@ -1837,37 +2149,144 @@ fn run_hybrid_step(
             let buf_const = buffer.as_ptr();
             let buf_mut = buffer.as_mut_ptr();
             let sc = scratch.as_mut_ptr();
-            if seg.fallible {
+            let left = if seg.fallible {
                 crate::compile::jit::invoke_with_catch(move || unsafe {
-                    (code_fn)(buf_const, buf_mut, sc);
-                });
+                    (code_fn)(buf_const, buf_mut, sc)
+                })
             } else {
-                unsafe { (code_fn)(buf_const, buf_mut, sc) };
+                unsafe { (code_fn)(buf_const, buf_mut, sc) }
+            };
+            // Only a segment with a member that may answer `None`
+            // leaves before its end.
+            if left != 0 {
+                segment_answered_none(
+                    seg,
+                    left as usize - 1,
+                    nodes,
+                    buffer,
+                    none,
+                    gather,
+                    scatter,
+                    scratch,
+                );
+                return Some(true);
             }
+            seg.answers.then_some(false)
         }
         HybridStep::Closure(cs) => {
+            // Such a step makes the kernel run under the mask.
+            if MASKED
+                && cs.answers_typed
+                && let Some(path) = &cs.none_path
+            {
+                path.run_over(
+                    nodes,
+                    &cs.input_slots,
+                    &cs.output_slots,
+                    buffer,
+                    none,
+                    gather,
+                    scatter,
+                    scratch,
+                );
+                // Every output of a node is `None` together.
+                return Some(cs.output_slots.first().is_some_and(|&s| none[s]));
+            }
             for (i, &slot) in cs.input_slots.iter().enumerate() {
                 gather[i] = buffer[slot];
             }
-            match &cs.op {
-                ClosureOp::U64(op) => op(
-                    &gather[..cs.input_slots.len()],
-                    &mut scatter[..cs.output_slots.len()],
-                ),
-                ClosureOp::Slot(op) => op(
-                    &gather[..cs.input_slots.len()],
-                    &mut scatter[..cs.output_slots.len()],
-                    &mut scratch[cs.scratch_range.0..cs.scratch_range.1],
-                ),
-            }
+            let answer = match &cs.op {
+                ClosureOp::U64(op) => {
+                    op(
+                        &gather[..cs.input_slots.len()],
+                        &mut scatter[..cs.output_slots.len()],
+                    );
+                    None
+                }
+                ClosureOp::Slot(op) => {
+                    op(
+                        &gather[..cs.input_slots.len()],
+                        &mut scatter[..cs.output_slots.len()],
+                        &mut scratch[cs.scratch_range.0..cs.scratch_range.1],
+                    );
+                    None
+                }
+                ClosureOp::Maybe(op) => {
+                    let answered = op(
+                        &gather[..cs.input_slots.len()],
+                        &mut scatter[..cs.output_slots.len()],
+                        &mut scratch[cs.scratch_range.0..cs.scratch_range.1],
+                    );
+                    if !answered {
+                        // The answer is `None`: the op wrote nothing,
+                        // and the slots keep their bits under the mask.
+                        set_none(&cs.output_slots, none);
+                        return Some(true);
+                    }
+                    Some(false)
+                }
+                ClosureOp::U64Maybe(op) => {
+                    if !op(
+                        &gather[..cs.input_slots.len()],
+                        &mut scatter[..cs.output_slots.len()],
+                    ) {
+                        set_none(&cs.output_slots, none);
+                        return Some(true);
+                    }
+                    Some(false)
+                }
+            };
             for (i, &slot) in cs.output_slots.iter().enumerate() {
                 buffer[slot] = scatter[i];
             }
+            answer
         }
-    }
-    if !none_free {
+    };
+    if MASKED {
         for &s in step.output_slots() {
             none[s] = false;
         }
     }
+    answer
+}
+
+/// A step answered `None` for present inputs: every output's bit is
+/// set, and the slots keep their bits.
+#[cold]
+#[inline(never)]
+fn set_none(outputs: &[usize], none: &mut [bool]) {
+    for &s in outputs {
+        none[s] = true;
+    }
+}
+
+/// A segment's native code left at the member at `position`, whose kit
+/// answered `None`: the members before it ran and hold values, it
+/// answers `None` on every output, and the members after it are
+/// evaluated one by one over typed values
+/// ([`SegmentPath::answered_none`](crate::compile::none_path::SegmentPath::answered_none)),
+/// so each answers as it does un-fused.
+///
+/// Kept out of line: it runs only when a member answers `None`.
+#[cfg(feature = "jit")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn segment_answered_none(
+    seg: &JitSegment,
+    position: usize,
+    nodes: &[Box<dyn PolydatNode>],
+    buffer: &mut [u64],
+    none: &mut [bool],
+    gather: &mut [u64],
+    scatter: &mut [u64],
+    scratch: &mut [crate::ast::ScratchBuf],
+) {
+    for &s in &seg.output_slots {
+        none[s] = false;
+    }
+    seg.none_path
+        .as_ref()
+        .expect("a segment with a member that may answer None has a typed evaluation")
+        .answered_none(position, nodes, buffer, none, gather, scatter, scratch);
 }
