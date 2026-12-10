@@ -395,13 +395,15 @@ pub enum TraversalOrder {
         /// Strata to keep, from the extrema inward; all when absent.
         strata: Option<usize>,
     },
-    /// Concentric L∞ shells from a chosen origin.
+    /// Concentric L∞ shells around the lattice center, outermost
+    /// first.
     Shells {
         #[serde(default)]
         /// The shell origin.
         origin: ShellOrigin,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        /// Shells to keep, from the origin outward; all when absent.
+        /// Tuples to keep, taken shell by shell from the first; all
+        /// when absent.
         depth: Option<usize>,
     },
     /// Halton low-discrepancy sequence.
@@ -436,19 +438,23 @@ pub enum TraversalOrder {
     },
 }
 
-/// Origin for shell stratification.
+/// Origin for shell stratification: where the walk over the shells
+/// starts.
+///
+/// The set is closed and has one member, the order the `Shells`
+/// strategy defines (comprehension_forms.md §3.6). An origin is a
+/// variant here only once the strategy walks it, so a comprehension
+/// cannot name an origin that its order then ignores: the text form
+/// `shells(origin=<name>)` and the serialized form both refuse any
+/// other name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellOrigin {
-    /// Shells from the boundary inward. Shell 0 = boundary,
-    /// shell N = deepest interior.
+    /// The shells around the lattice center, from the outermost
+    /// inward: the first shell holds the points at the greatest L∞
+    /// distance from the center, the last the points nearest it.
     #[default]
     Outer,
-    /// Shells from the center outward. Shell 0 = center,
-    /// shell N = boundary.
-    Center,
-    /// Shells from the (0, …, 0) corner outward.
-    Corner,
 }
 
 /// The static shape of an iteration scope. See module doc.
@@ -723,14 +729,10 @@ fn format_order(order: &TraversalOrder) -> String {
         TraversalOrder::Diagonal { count } => format!("diagonal{}", count_suffix(*count)),
         TraversalOrder::Antidiagonal { count } => format!("antidiagonal{}", count_suffix(*count)),
         TraversalOrder::Extrema { strata } => format!("extrema{}", count_suffix(*strata)),
-        TraversalOrder::Shells { origin, depth } => {
-            let origin_part = match origin {
-                ShellOrigin::Outer => "",
-                ShellOrigin::Center => "/center",
-                ShellOrigin::Corner => "/corner",
-            };
-            format!("shells{}{}", origin_part, count_suffix(*depth))
-        }
+        TraversalOrder::Shells {
+            origin: ShellOrigin::Outer,
+            depth,
+        } => format!("shells{}", count_suffix(*depth)),
         TraversalOrder::Halton { count } => format!("halton{}", count_suffix(*count)),
         TraversalOrder::Sobol { count } => format!("sobol{}", count_suffix(*count)),
         TraversalOrder::Lhs { count, seed } => seeded_text("lhs", *count, *seed),

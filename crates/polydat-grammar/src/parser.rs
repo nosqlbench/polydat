@@ -220,7 +220,7 @@ pub fn parse_expression(tokens: Vec<Token>) -> Result<Expr, String> {
 
 /// Parse one statement and append the resulting AST node(s) to
 /// `out`. Most statement kinds map 1-to-1, but the tuple form of
-/// `input (a: u64, b: f64)` desugars into N `InputDecl` statements
+/// `input (a: u64, b: u64)` desugars into N `InputDecl` statements
 /// at parse time — hence the `Vec` sink rather than a single
 /// return value.
 fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), String> {
@@ -675,7 +675,7 @@ fn parse_input_decl(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), Stri
     p.advance(); // consume 'input'
 
     if matches!(p.peek(), TokenKind::LParen) {
-        // Tuple form: input (a: u64, b: f64, ...)
+        // Tuple form: input (a: u64, b: u64, ...)
         p.advance(); // consume '('
         if matches!(p.peek(), TokenKind::RParen) {
             return Err(format!(

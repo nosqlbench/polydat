@@ -32,11 +32,22 @@
 //!    node, every fuzzable registry signature; the module size, 3 to
 //!    10 bindings with the anchor last; the anchor's optional
 //!    parameters, all or none; its extra variadic repetitions, 0 to 5
-//!    taken modulo each arity's own range; and its wire arguments,
-//!    from `cycle` or from earlier bindings. The bindings before the
-//!    anchor are random from the combination's seed. Each module goes
-//!    through invariants 1 to 3 and, on every combination, the engine
-//!    sweep of invariants 4 and 5.
+//!    taken modulo each arity's own range; and its wire arguments, one
+//!    of [`WIRES`]: `cycle`, earlier bindings, a `u64` or a `str`
+//!    extern with no value, or a binding computed over one, which is
+//!    `None` as well. The bindings before the anchor are random from
+//!    the combination's seed. Each module goes through invariants 1 to
+//!    3 and, on every combination, the engine sweep of invariants 4
+//!    and 5.
+//!
+//! 4. **Registry sweeps**, in the default suite, of two of those
+//!    dimensions over every fuzzable node, since the superfuzz's
+//!    budget pairs a given node with a given value only now and then:
+//!    [`nodes_that_take_none_agree_on_every_engine`] gives each node
+//!    each `None` wire and sweeps the engines over the ones that answer
+//!    for a `None` themselves, and
+//!    [`split_halves_nodes_refuse_an_odd_argument_count`] gives each
+//!    variadic node each count of extra arguments.
 //!
 //!    The combinations run in the stratified order of
 //!    `common::superfuzz`, which reaches every value of every
@@ -360,9 +371,31 @@ struct AnchorPlan {
     /// each arity's own range (wires 0..=5, constants 0..=3, groups
     /// 0..=2).
     extra: usize,
-    /// Wire arguments from earlier bindings, or all from `cycle`.
-    wires_from_bindings: bool,
+    /// Index into [`WIRES`], where the wire arguments come from.
+    wires: usize,
 }
+
+/// Where an anchor's wire arguments come from. Under the last three
+/// the first wire argument is `None` and the others have a value, so
+/// that a node which answers for a `None` has something to answer
+/// with: a module that reads one declares the externs of
+/// [`NONE_WIRES`] with no value, and a binding computed over one.
+const WIRES: &[&str] = &[
+    "cycle",
+    "earlier bindings",
+    "a u64 extern with no value, then cycle",
+    "a str extern with no value, then a string literal",
+    "a binding computed over an extern with no value, then cycle",
+];
+/// For each `None` entry of [`WIRES`], from index 2: the wire the
+/// first wire argument names, and what the other wire arguments are.
+const NONE_WIRES: &[(&str, &str)] = &[
+    ("unset_u", "cycle"),
+    ("unset_s", "\"fz\""),
+    ("none_c", "cycle"),
+];
+/// The declarations of [`NONE_WIRES`].
+const NONE_DECLS: &str = "extern unset_u: u64\nextern unset_s: str\nnone_c := add(unset_u, 1)\n";
 
 /// The widest range of extra variadic repetitions the generator draws.
 const VARIADIC_EXTRA: usize = 6;
@@ -380,6 +413,9 @@ fn generate_anchored_module(
     plan: AnchorPlan,
 ) -> String {
     let mut out = String::from("input cycle: u64\n");
+    if plan.wires >= 2 {
+        out.push_str(NONE_DECLS);
+    }
     let mut defined: Vec<String> = Vec::new();
     for i in 0..n_bindings - 1 {
         let sig = &sigs[rng.range(sigs.len())];
@@ -409,9 +445,15 @@ fn binding(
     let name = format!("b{i}");
     let mut args: Vec<String> = Vec::new();
 
+    let wires_picked = std::cell::Cell::new(0usize);
     let pick_wire = |rng: &mut Rng, defined: &[String]| -> String {
+        if let Some(none) = plan.and_then(|p| p.wires.checked_sub(2)) {
+            let (first, rest) = NONE_WIRES[none];
+            let nth = wires_picked.replace(wires_picked.get() + 1);
+            return if nth == 0 { first } else { rest }.to_string();
+        }
         let from_cycle = match plan {
-            Some(p) => !p.wires_from_bindings || defined.is_empty(),
+            Some(p) => p.wires == 0 || defined.is_empty(),
             None => defined.is_empty() || rng.range(3) == 0,
         };
         if from_cycle {
@@ -657,6 +699,12 @@ fn engine_sweep_failures(source: &str) -> Vec<String> {
         match (&want, &got) {
             (Ok(a), Ok(b)) if values_agree(a, b) => {}
             (Err(_), Err(_)) => {}
+            // Pure native carries no `None`: a read of an extern with
+            // no value is its tripwire, a panic naming the extern and
+            // never a wrong value (engines.md §3.3 and §8).
+            (_, Err(e))
+                if matches!(engine, polydat::Engine::PureNative(_))
+                    && e.contains("cannot carry a `None`") => {}
             (a, b) => out.push(format!(
                 "I5: {engine} disagrees with the interpreter on a deterministic \
                  program:\n  interpreter: {a:?}\n  {engine}: {b:?}"
@@ -818,6 +866,180 @@ fn random_dags_compile_or_fail_cleanly() {
     );
 }
 
+/// The module of one call of `sig` under `plan`, with the `None`
+/// wires declared when the plan reads one.
+fn anchor_alone(sig: &FuncSig, plan: AnchorPlan) -> String {
+    generate_anchored_module(&mut Rng::new(plan.extra as u64), &[], sig, 1, plan)
+}
+
+/// Every fuzzable node over each `None` wire of [`WIRES`], alone: the
+/// one binding of its module. A node the interpreter builds and that
+/// answers for a `None` itself, with a value that is not `None`, goes
+/// through the engine sweep, so the closure tier and native must give
+/// the interpreter's answer and pure native refuse the read. `identity`
+/// answers `None` for `None` and is swept too. `default_or` and
+/// `to_json` must be among the nodes found, over the extern and over
+/// the binding computed from it.
+#[test]
+fn nodes_that_take_none_agree_on_every_engine() {
+    let sigs = fuzzable_sigs();
+    let mut failures = Vec::new();
+    let mut takers: Vec<(String, usize)> = Vec::new();
+    for sig in &sigs {
+        for wires in 2..WIRES.len() {
+            let plan = AnchorPlan {
+                optionals: false,
+                extra: 0,
+                wires,
+            };
+            let source = anchor_alone(sig, plan);
+            // A node with no wire argument reads no `None`.
+            if !source
+                .lines()
+                .last()
+                .is_some_and(|call| call.contains(NONE_WIRES[wires - 2].0))
+            {
+                continue;
+            }
+            // What the node answers on the interpreter with no cones.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut k = compile_polydat_with(&source, sweep_engines()[0]).ok()?;
+                drive_once(k.as_mut()).ok()
+            }))
+            .ok()
+            .flatten();
+            let Some(values) = answer else { continue };
+            // The anchor's outputs are the last the module declares;
+            // `none_c` before them is `None` by construction.
+            let answered = values
+                .iter()
+                .rev()
+                .take(sig.outputs)
+                .any(|v| !matches!(v, polydat::ast::Value::None));
+            if !(answered || sig.name == "identity") {
+                continue;
+            }
+            takers.push((sig.name.to_string(), wires));
+            let tag = format!("[{} over {}]", sig.name, WIRES[wires]);
+            failures.extend(check_module(&source, true, &tag, ""));
+        }
+    }
+    let mut names: Vec<&str> = takers.iter().map(|(n, _)| n.as_str()).collect();
+    names.dedup();
+    eprintln!(
+        "nodes_that_take_none: {} node(s) swept over a `None` wire, in {} module(s): {}",
+        names.len(),
+        takers.len(),
+        names.join(", ")
+    );
+    for name in ["default_or", "to_json", "identity"] {
+        for wires in [2, 4] {
+            assert!(
+                takers.iter().any(|(n, w)| n == name && *w == wires),
+                "`{name}` over {} was not found among the nodes that take a `None`: {takers:?}",
+                WIRES[wires]
+            );
+        }
+    }
+    assert!(
+        takers.iter().any(|(n, w)| n == "default_or" && *w == 3),
+        "`default_or` over a str extern with no value was not found: {takers:?}"
+    );
+    assert!(
+        failures.is_empty(),
+        "nodes over a `None` disagree across engines ({} failures):\n\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+/// Every variadic node at each count of extra arguments, alone. A node
+/// whose arguments pair by index (two lists of one length, as `pick`'s
+/// selectors and values) refuses a call that leaves one without its
+/// pair: when a node gives that refusal at any count, it gives it at
+/// every odd total and at no even one, naming the count, on every
+/// engine. `pick` must be among those nodes.
+#[test]
+fn split_halves_nodes_refuse_an_odd_argument_count() {
+    const PAIRS: &str = "an odd total, which leaves one without its pair";
+    let sigs = fuzzable_sigs();
+    let mut failures = Vec::new();
+    let mut paired: Vec<&str> = Vec::new();
+    for sig in &sigs {
+        if !matches!(sig.arity, registry::Arity::VariadicWires { .. }) {
+            continue;
+        }
+        // The argument count of each module, and what the build said.
+        let outcomes: Vec<(usize, String, Result<(), String>)> = (0..VARIADIC_EXTRA)
+            .map(|extra| {
+                let plan = AnchorPlan {
+                    optionals: true,
+                    extra,
+                    wires: 0,
+                };
+                let source = anchor_alone(sig, plan);
+                // Every argument is `cycle`, which the input's
+                // declaration names once more.
+                let total = source.matches("cycle").count() - 1;
+                let built = compile_polydat_interpreter(&source)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                (total, source, built)
+            })
+            .collect();
+        let refuses = |built: &Result<(), String>| matches!(built, Err(e) if e.contains(PAIRS));
+        if !outcomes.iter().any(|(_, _, built)| refuses(built)) {
+            continue;
+        }
+        paired.push(sig.name);
+        for (total, source, built) in &outcomes {
+            let odd = total % 2 == 1;
+            let named = matches!(built, Err(e) if e.contains(&format!("it got {total}, {PAIRS}")));
+            if odd != refuses(built) || (odd && !named) {
+                failures.push(format!(
+                    "`{}` with {total} arguments: an odd total, and only an odd total, is \
+                     refused for its missing pair, naming the count; got {built:?}\n  \
+                     source:\n{source}",
+                    sig.name
+                ));
+            }
+            if !odd {
+                continue;
+            }
+            for engine in sweep_engines() {
+                match compile_polydat_with(source, engine) {
+                    Err(e) if e.to_string().contains(PAIRS) => {}
+                    Err(e) => failures.push(format!(
+                        "`{}` with {total} arguments on {engine}: refused, and not for its \
+                         missing pair: {e}\n  source:\n{source}",
+                        sig.name
+                    )),
+                    Ok(_) => failures.push(format!(
+                        "`{}` with {total} arguments on {engine}: built\n  source:\n{source}",
+                        sig.name
+                    )),
+                }
+            }
+        }
+    }
+    eprintln!(
+        "split_halves: {} node(s) refuse an odd argument count for its missing pair: {}",
+        paired.len(),
+        paired.join(", ")
+    );
+    assert!(
+        paired.contains(&"pick"),
+        "`pick` did not refuse an odd argument count for its missing pair; the nodes that \
+         did: {paired:?}"
+    );
+    assert!(
+        failures.is_empty(),
+        "split-halves arity is not checked alike ({} failures):\n\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
 /// MANUAL SUPERFUZZ — every fuzzable node as the anchor of a module,
 /// at every module size, under the shared budget:
 ///
@@ -852,7 +1074,7 @@ fn superfuzz_sampler() {
             ("bindings", MAX_BINDINGS - MIN_BINDINGS + 1),
             ("optionals", 2),
             ("extra", VARIADIC_EXTRA),
-            ("wires", 2),
+            ("wires", WIRES.len()),
         ],
         |v, index| {
             let anchor = &sigs[v[0]];
@@ -860,7 +1082,7 @@ fn superfuzz_sampler() {
             let plan = AnchorPlan {
                 optionals: v[2] == 1,
                 extra: v[3],
-                wires_from_bindings: v[4] == 1,
+                wires: v[4],
             };
             let sweep = stride != 0 && index % stride == 0;
             let mut failures = Vec::new();

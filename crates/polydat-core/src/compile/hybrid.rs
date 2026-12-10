@@ -202,7 +202,8 @@ struct HybridCore {
     plan: std::sync::Arc<crate::compile::Invalidation>,
     /// Per step: nondeterministic or downstream of one, never current.
     volatile: std::sync::Arc<[bool]>,
-    /// Per step: a side channel, skipped when current in every mode.
+    /// Per step: a side channel, skipped when current in every mode
+    /// ([`crate::compile::is_side_channel`]).
     side: std::sync::Arc<[bool]>,
     /// Per slot: the step that writes it.
     slot_step: std::sync::Arc<[Option<usize>]>,
@@ -227,6 +228,9 @@ struct HybridCore {
     any_none: bool,
     /// The steps that are never current, invalidated at every round.
     volatile_steps: std::sync::Arc<[usize]>,
+    /// The compile-constant steps: run when the program was built, and
+    /// current from then on in every kernel of it.
+    constant_steps: std::sync::Arc<[usize]>,
 }
 
 impl Clone for HybridCore {
@@ -265,6 +269,7 @@ impl Clone for HybridCore {
             dirty: self.dirty.clone(),
             any_none: self.any_none,
             volatile_steps: self.volatile_steps.clone(),
+            constant_steps: self.constant_steps.clone(),
         };
         core.republish_refs();
         core
@@ -472,8 +477,25 @@ pub struct HybridKernelRaw {
 
 impl HybridKernelRaw {
     crate::compile::kernel_accessors!(set_coords);
-    /// The coordinates, written; a changed one invalidates
-    /// its dependents through the plan, as in every mode.
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put. This kernel keeps no
+    /// changed-input mask, so there is nothing to note.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        let _ = mask;
+    }
+
+    /// The coordinates, written. Putting a value is a change of the
+    /// register whatever the value, so each one written invalidates its
+    /// dependents through the plan, with no comparison against the
+    /// value replaced.
     #[inline]
     fn set_coords(&mut self, coords: &[u64]) {
         for (i, &c) in coords
@@ -481,10 +503,7 @@ impl HybridKernelRaw {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 
@@ -558,8 +577,25 @@ pub struct HybridKernelPull {
 
 impl HybridKernelPull {
     crate::compile::kernel_accessors!(set_inputs);
-    /// Track which inputs changed (for the cone guard), and invalidate
-    /// their dependents through the plan, as in every mode.
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.changed_mask.set(i);
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put: they join the changed-input
+    /// mask.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        self.changed_mask.union_with(mask);
+    }
+
+    /// Track which inputs were written (for the cone guard), and
+    /// invalidate their dependents through the plan, as in every mode.
+    /// A write is a change whatever the value.
     #[inline]
     fn set_inputs(&mut self, coords: &[u64]) {
         self.changed_mask.clear();
@@ -568,11 +604,7 @@ impl HybridKernelPull {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.changed_mask.set(i);
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 
@@ -687,6 +719,22 @@ impl HybridKernelPushPull {
         Ok(())
     }
 
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.changed_mask.set(i);
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put: they join the changed-input
+    /// mask.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        self.changed_mask.union_with(mask);
+    }
+
     /// Track which inputs changed and dirty affected steps.
     #[inline]
     fn set_inputs(&mut self, coords: &[u64]) {
@@ -696,11 +744,7 @@ impl HybridKernelPushPull {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.changed_mask.set(i);
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 
@@ -964,7 +1008,7 @@ pub(crate) fn build_hybrid(
     // does not depend on it: a `None` on a segment's boundary makes every
     // output of the segment `None`, and it must reach only the outputs
     // that depend on the extern.
-    let is_side = |k: usize| matches!(nodes[k].purity(), crate::ast::Purity::SideChannel { .. });
+    let is_side = |k: usize| crate::compile::is_side_channel(nodes[k].as_ref());
     let preds: Vec<Vec<usize>> = wiring
         .iter()
         .map(|w| {
@@ -1520,7 +1564,7 @@ fn build_pushpull_from_steps(
         let s = node_step[n];
         step_constant[s] &= constant[n];
         step_volatile[s] |= volatile[n];
-        side[s] |= matches!(node.purity(), crate::ast::Purity::SideChannel { .. });
+        side[s] |= crate::compile::is_side_channel(node.as_ref());
     }
     let volatile = step_volatile;
     let constants: Vec<usize> = (0..step_count).filter(|&i| step_constant[i]).collect();
@@ -1564,6 +1608,7 @@ fn build_pushpull_from_steps(
             drive: crate::compile::Drive {
                 coords: Vec::new(),
                 stale: true,
+                put: false,
             },
             none,
             ran: vec![0; step_count],
@@ -1582,11 +1627,13 @@ fn build_pushpull_from_steps(
             dirty: dirty.into(),
             any_none,
             volatile_steps: volatile_steps.into(),
+            constant_steps: constants.as_slice().into(),
         },
         slot_provenance,
         changed_mask: crate::kernel::ProvMask::all_below(coord_count), // all dirty on first eval
         force_run: false,
     };
+    kernel.core.publish_scratch_refs();
     // The compile-constant fold of the runtime model, on this engine: a
     // step no input reaches runs at build, once, and is current from
     // then on, so what is knowable at build is known at build and fails
@@ -1633,9 +1680,9 @@ impl HybridKernelPull {
 }
 
 impl HybridKernelPushPull {
-    /// Every step reruns at the next evaluation.
+    /// The next evaluation runs whatever the cone guard says; the
+    /// caller marks the steps not current (`HybridCore::invalidate_all`).
     fn mark_all_dirty(&mut self) {
-        self.core.clean.fill(false);
         self.changed_mask = crate::kernel::ProvMask::all_below(self.core.coord_count);
         self.force_run = true;
     }

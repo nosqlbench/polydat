@@ -105,6 +105,50 @@ fn set_refuses_what_set_input_refuses() {
     }
 }
 
+/// `set` on a narrow wire takes a carrier that fits the wire's type and
+/// refuses one that does not with the write's own error, which holds
+/// the value, as `set_input` does (input_variance.md §6).
+#[test]
+fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
+    for engine in every_engine() {
+        let parent = parent(engine);
+        let mut matter = GraphMatter::new();
+        matter.extern_wire_typed("small", PortType::U8).bind(
+            ExprStub::parse("__wide", "__u8_to_u64(small)")
+                .expect("parse")
+                .returning::<u64>(),
+        );
+        let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        scoped.set("small", Value::U64(255)).unwrap();
+        assert_eq!(scoped.eval(), Value::U64(255), "{engine}");
+        // Text converts by the one conversion rule, into the range.
+        scoped.set("small", Value::Str("7".into())).unwrap();
+        assert_eq!(scoped.eval(), Value::U64(7), "{engine}");
+        assert_eq!(
+            scoped.set("small", Value::U64(256)).err(),
+            Some(WriteError::OutOfRange {
+                slot: "small".into(),
+                expected: PortType::U8,
+                value: 256,
+            }),
+            "{engine}"
+        );
+        assert!(
+            matches!(
+                scoped.set("small", Value::Str("256".into())),
+                Err(WriteError::TypeMismatch {
+                    expected: PortType::U8,
+                    got: PortType::Str,
+                    ..
+                })
+            ),
+            "{engine}: text past the range does not convert"
+        );
+        assert_eq!(scoped.eval(), Value::U64(7), "{engine}: after the refusals");
+    }
+}
+
 #[test]
 fn a_typed_extern_starts_at_its_own_types_zero() {
     for engine in every_engine() {

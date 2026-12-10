@@ -41,6 +41,8 @@ mod compile_events;
 mod const_init;
 #[path = "constraint_catalog.rs"]
 mod constraint_catalog;
+#[path = "coordinate_puts.rs"]
+mod coordinate_puts;
 #[path = "core_with_library.rs"]
 mod core_with_library;
 #[path = "cursor_tiers.rs"]
@@ -109,6 +111,8 @@ mod handle_boundaries;
 mod hybrid_test;
 #[path = "indexed_equivalence.rs"]
 mod indexed_equivalence;
+#[path = "input_carriers.rs"]
+mod input_carriers;
 #[path = "input_variance.rs"]
 mod input_variance;
 #[path = "ir_end_to_end.rs"]
@@ -117,6 +121,8 @@ mod ir_end_to_end;
 mod lint_pragmas;
 #[path = "local_modules.rs"]
 mod local_modules;
+#[path = "narrow_inputs.rs"]
+mod narrow_inputs;
 #[path = "nodes_reference.rs"]
 mod nodes_reference;
 #[path = "none_source_reads.rs"]
@@ -147,6 +153,8 @@ mod scope_trees;
 mod scoped_expr;
 #[path = "shared_tiers.rs"]
 mod shared_tiers;
+#[path = "side_channel_parity.rs"]
+mod side_channel_parity;
 #[path = "slot_state_axioms.rs"]
 mod slot_state_axioms;
 #[path = "source_tests.rs"]
@@ -167,6 +175,8 @@ mod tile_pragmas;
 mod tile_projections;
 #[path = "tile_render.rs"]
 mod tile_render;
+#[path = "tile_scope.rs"]
+mod tile_scope;
 #[path = "tile_structural.rs"]
 mod tile_structural;
 #[path = "tile_syntax.rs"]

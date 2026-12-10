@@ -54,7 +54,7 @@ pub struct ComprehensionSpec {
     /// Optional traversal-order spec. See
     /// the crate-internal `parse_order_spec` for
     /// the accepted syntax (`lex`, `halton/50`,
-    /// `shells(origin=center, depth=3)`, etc.).
+    /// `shells(origin=outer, depth=3)`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
 }

@@ -137,6 +137,9 @@ The evaluation rule is the same on all four engines
   it, and at most once within one read.
 - Compile-constant nodes are folded once at build.
 - A `const` is evaluated once, at initialization.
+- A side channel runs only when it is not current, in every
+  provenance mode; a compile-constant one runs once, at build
+  ([engines.md](engines.md) §3.1).
 - `set_inputs` writes the coordinate prefix.
 - `pull` evaluates the named output's cone and nothing else.
 

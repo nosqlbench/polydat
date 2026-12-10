@@ -2402,7 +2402,7 @@ impl Compiler {
         if self.input_names.is_empty() && self.strict {
             return Err(
                 "strict mode: no `input` declaration — add `input <name>: <type>` \
-                 (or the tuple form `input (a: u64, b: f64)`) to declare graph \
+                 (or the tuple form `input (a: u64, b: u64)`) to declare graph \
                  inputs explicitly"
                     .into(),
             );
@@ -2479,8 +2479,22 @@ impl Compiler {
             asm.add_output(&input_name, WireRef::node(&passthrough_name));
         }
 
-        // Second pass: process all bindings into the assembler
-        for stmt in &file.statements {
+        // Second pass: process all bindings into the assembler. A tile
+        // is lowered once the wires it reads are bound, which is where
+        // it stands unless it reads one declared after it.
+        let mut tiles = super::tile_lower::TileOrder::of(&file.statements, &self.producers_seen);
+        let mut lower_tile =
+            |compiler: &mut Compiler, asm: &mut PolydatAssembler, tile: &super::ast::TileDef| {
+                compiler.compile_tile(asm, tile)
+            };
+        for (index, stmt) in file.statements.iter().enumerate() {
+            self.lower_due_tiles(
+                &mut asm,
+                &file.statements,
+                &mut tiles,
+                index,
+                &mut lower_tile,
+            )?;
             match stmt {
                 Statement::InputDecl(_) => {}
                 Statement::Binding(b) => {
@@ -2659,11 +2673,16 @@ impl Compiler {
                         "a `for` traversal compiles through `compile_polydat` and runs through `PolydatKernel::traverse`; the assembler entry point builds one program and cannot carry a traversal (docs/design/for_traversal.md §5)"
                     ));
                 }
-                Statement::Tile(t) => {
-                    self.compile_tile(&mut asm, t)?;
-                }
+                Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
             }
         }
+        self.lower_due_tiles(
+            &mut asm,
+            &file.statements,
+            &mut tiles,
+            file.statements.len(),
+            &mut lower_tile,
+        )?;
 
         // Every projection the statements read names a wire now, or is
         // refused with what it was taken of.

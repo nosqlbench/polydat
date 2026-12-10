@@ -310,7 +310,9 @@ every cell it holds:
    write, as a write to the slot does. Pure native marks
    fusion units rather than steps: in `PushPull` mode the
    units that depend on each refreshed slot, and in `Raw`
-   mode, which keeps no dependents lists, every unit
+   mode, which keeps dependents lists only for its side
+   channels, every other unit and the side channels that
+   depend on a refreshed slot
    ([engines.md](engines.md) §1).
 4. On pure native, the refresh also updates the count of
    unset externs native code reads, so a cell that

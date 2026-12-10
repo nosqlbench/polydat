@@ -84,14 +84,28 @@ pub struct Hybrid {
 /// whether such intervals are valid given the measure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Interval {
-    /// The lower end.
+    /// The lower end. JSON has no infinity and writes one as `null`,
+    /// so a `null` lower end reads back as `f64::NEG_INFINITY`.
+    #[serde(deserialize_with = "lower_end")]
     pub lo: f64,
-    /// The upper end.
+    /// The upper end; a `null` reads back as `f64::INFINITY`.
+    #[serde(deserialize_with = "upper_end")]
     pub hi: f64,
     /// Whether the lower end is excluded.
     pub lo_open: bool,
     /// Whether the upper end is excluded.
     pub hi_open: bool,
+}
+
+/// An interval's lower end as serialized: a number, or the `null` a
+/// JSON writer makes of an unbounded end.
+fn lower_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NEG_INFINITY))
+}
+
+/// An interval's upper end as serialized, `null` being unbounded.
+fn upper_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::INFINITY))
 }
 
 impl Interval {
@@ -331,6 +345,22 @@ impl MeasureName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unbounded interval, the support of `normal` or of
+    /// `exponential`, survives the JSON a producer binding and a tile
+    /// skeleton carry it in.
+    #[test]
+    fn an_unbounded_interval_round_trips_through_json() {
+        for interval in [
+            Interval::open(f64::NEG_INFINITY, f64::INFINITY),
+            Interval::half_open(0.0, f64::INFINITY),
+            Interval::closed(-1.5, 2.5),
+        ] {
+            let json = serde_json::to_string(&interval).unwrap();
+            let back: Interval = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, interval, "{json}");
+        }
+    }
 
     #[test]
     fn bounded_interval_is_bounded() {

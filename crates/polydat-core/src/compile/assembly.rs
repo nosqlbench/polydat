@@ -115,6 +115,20 @@ pub enum AssemblyError {
     /// types were inferred rather than declared, as `(name, inferred
     /// type)` (input_variance.md §4).
     OpenInputs(Vec<(String, PortType)>),
+    /// These coordinates were declared with a type other than `u64`, as
+    /// `(name, declared type)`. A coordinate is positioned with
+    /// `set_inputs` and is always a `u64`: it has no stored value of
+    /// another type, so a reader typed by such a declaration would read
+    /// the coordinate's number as something it is not. A value of
+    /// another type is an extern's, and only an extern can be `dyn`
+    /// (input_variance.md §3). The one exception is a register word, the
+    /// packet of an explicit register graph, which the slot surface
+    /// positions as two `u64` slots.
+    TypedCoordinates(Vec<(String, PortType)>),
+    /// This input's declared default is not a value its declared type
+    /// holds: a value of another type, or a carrier outside a narrow
+    /// type's range (`WriteError::check`, the rule of every write).
+    InputDefault(crate::kernel::WriteError),
     /// Native code generation failed for an interpreter cone under
     /// `JitMode::Force`, which builds native code or fails (engines.md
     /// §2.1).
@@ -239,6 +253,25 @@ impl std::fmt::Display for AssemblyError {
                     f,
                     "Declare each one's type (`extern name: <type>`), or set \
                      `input_variance` to `Warn` or `Info` to convert what is written to them."
+                )
+            }
+            AssemblyError::InputDefault(error) => write!(f, "an input's default: {error}"),
+            AssemblyError::TypedCoordinates(inputs) => {
+                writeln!(
+                    f,
+                    "these inputs are coordinates and are declared with a type other than \
+                     u64, and a coordinate is always a u64:"
+                )?;
+                for (name, ty) in inputs {
+                    writeln!(f, "  {name} (declared `{}`)", ty.to_keyword())?;
+                }
+                write!(
+                    f,
+                    "A coordinate is positioned with `set_inputs` and never varies in type. \
+                     Declare it `input name: u64` and convert it in the program, or, for a \
+                     value of another type that the host writes by name with `set_input`, \
+                     declare an extern: `extern name: <type>`, or `extern name: dyn` where \
+                     the type may vary."
                 )
             }
             AssemblyError::NativeCone { cone, reason } => write!(
@@ -1480,10 +1513,7 @@ impl PolydatAssembler {
                     .then(|| wire_types_of(resolved, node_idx)),
                 volatile: classes.nondeterministic[node_idx],
                 constant: classes.lifecycle[node_idx] == crate::kernel::EvalLifecycle::CompileConst,
-                side: matches!(
-                    resolved.nodes[node_idx].purity(),
-                    crate::ast::Purity::SideChannel { .. }
-                ),
+                side: crate::compile::is_side_channel(resolved.nodes[node_idx].as_ref()),
             });
         }
         let output_map = layout.named_outputs(resolved);
@@ -1584,13 +1614,7 @@ impl PolydatAssembler {
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
             Self::build_jit_layout(&resolved).map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
-        let deps = slot_layout(&resolved).expand_dependents(
-            &resolved,
-            &PolydatProgram::compute_dependents(
-                &PolydatProgram::compute_provenance(&resolved.nodes, &resolved.wiring),
-                resolved.input_defs.len(),
-            ),
-        );
+        let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
         let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
@@ -1651,6 +1675,20 @@ impl PolydatAssembler {
             .unzip()
     }
 
+    /// Per input slot, the pure-native steps that read it, directly or
+    /// not, from the program's provenance: what a write to the slot
+    /// makes not current.
+    #[cfg(feature = "jit")]
+    fn pure_native_dependents(resolved: &ResolvedDag) -> Vec<Vec<usize>> {
+        slot_layout(resolved).expand_dependents(
+            resolved,
+            &PolydatProgram::compute_dependents(
+                &PolydatProgram::compute_provenance(&resolved.nodes, &resolved.wiring),
+                resolved.input_defs.len(),
+            ),
+        )
+    }
+
     /// Per node, and so per pure-native step, whether it is a side
     /// channel: such a step is a fusion unit of its own, so it fires
     /// when its own inputs change and not whenever a neighbor runs.
@@ -1659,7 +1697,7 @@ impl PolydatAssembler {
         resolved
             .nodes
             .iter()
-            .map(|n| matches!(n.purity(), crate::ast::Purity::SideChannel { .. }))
+            .map(|n| crate::compile::is_side_channel(n.as_ref()))
             .collect()
     }
 
@@ -1859,6 +1897,7 @@ impl PolydatAssembler {
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
             Self::build_jit_layout(&resolved).map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
+        let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
         let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
@@ -1869,6 +1908,7 @@ impl PolydatAssembler {
             jit_steps,
             output_map,
             resolved.nodes,
+            deps,
             externs,
             scratch,
             volatile,
@@ -2035,6 +2075,27 @@ impl PolydatAssembler {
         // Consts first: a captured const adds inputs, which the variance
         // and extern passes below see like any other.
         self.capture_consts()?;
+        // A coordinate is a `u64` the host positions with `set_inputs`,
+        // and holds no value of another type. Typed otherwise, its
+        // readers would take the number for what it is not, each engine
+        // in its own way: a node body truncates it to a narrow type or
+        // refuses it as a float, native code reads the word as it is,
+        // and a by-reference type reads it as a pointer. A register
+        // word is the exception: the packet of an explicit register
+        // graph, two `u64` slots the slot surface positions.
+        let typed_coordinates: Vec<(String, PortType)> = self
+            .input_defs
+            .iter()
+            .filter(|d| {
+                d.kind == crate::kernel::InputKind::Coordinate
+                    && d.port_type != PortType::U64
+                    && !crate::library::register_view::is_reg_port(d.port_type)
+            })
+            .map(|d| (d.name.clone(), d.port_type))
+            .collect();
+        if !typed_coordinates.is_empty() {
+            return Err(AssemblyError::TypedCoordinates(typed_coordinates));
+        }
         // Input variance (input_variance.md §4). An input whose type the
         // compiler inferred rather than the author declared is *open*:
         // by the host's setting it keeps its inferred type, stops the
@@ -2082,6 +2143,16 @@ impl PolydatAssembler {
                 let def = &mut self.input_defs[i];
                 def.converts_to = Some(def.port_type);
                 def.port_type = PortType::Dyn;
+            }
+        }
+        // An input starts with its default, which enters the slot as a
+        // write does and is held to the same rule, by the slot's type:
+        // an opened input's `dyn` slot takes any default, and its
+        // converter converts it.
+        for d in &self.input_defs {
+            if d.kind != crate::kernel::InputKind::Coordinate {
+                crate::kernel::WriteError::check(&d.name, d.port_type, &d.default)
+                    .map_err(AssemblyError::InputDefault)?;
             }
         }
         // An extern without a default is `None` until the host sets it,

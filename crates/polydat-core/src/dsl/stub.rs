@@ -198,7 +198,9 @@ impl ScopedExpr {
     /// name the expression has no input for,
     /// [`WriteError::CoordinateSlot`](crate::kernel::WriteError) for a
     /// coordinate, [`WriteError::TypeMismatch`](crate::kernel::WriteError)
-    /// for a value that does not convert to the wire's type, and
+    /// for a value that does not convert to the wire's type,
+    /// [`WriteError::OutOfRange`](crate::kernel::WriteError) for a
+    /// carrier of the wire's type outside its range, and
     /// [`WriteError::ConstSlot`](crate::kernel::WriteError) for a const.
     pub fn set(
         &mut self,
@@ -219,6 +221,13 @@ impl ScopedExpr {
         }
         let value = match self.kernel.input_port_type(name) {
             Some(ty) => {
+                // A stored form of the type that does not fit it is the
+                // write's own refusal, naming the value; the conversion
+                // refuses it too, and would report it as a type.
+                WriteError::check(name, ty, &value).or_else(|e| match e {
+                    WriteError::OutOfRange { .. } => Err(e),
+                    _ => Ok(()),
+                })?;
                 let got = value.port_type();
                 crate::convert::to_port(value, ty).map_err(|_| WriteError::TypeMismatch {
                     slot: name.to_string(),

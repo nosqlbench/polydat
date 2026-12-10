@@ -27,8 +27,8 @@ use polydat::kernel::Metadata;
 #[test]
 fn dataset_accessor_export_is_native_vec_f32() {
     let src = r#"
-input prebuffered: handle
 input q: u64
+extern prebuffered: handle
 query_vector := query_vector_at(prebuffered, q)
 "#;
     let kernel = compile_polydat_interpreter(src).expect("compile");
@@ -47,8 +47,8 @@ query_vector := query_vector_at(prebuffered, q)
 #[test]
 fn text_consumer_does_not_downgrade_the_export() {
     let src = r#"
-input prebuffered: handle
 input q: u64
+extern prebuffered: handle
 query_vector := query_vector_at(prebuffered, q)
 normed := vec_norm(query_vector)
 rendered := printf("ann of {}", query_vector)

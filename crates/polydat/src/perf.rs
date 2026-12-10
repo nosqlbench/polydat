@@ -359,16 +359,21 @@ struct Rung {
     kernel: Box<dyn Kernel>,
     coords: Vec<u64>,
     cycle_at: usize,
+    /// The cycle input, resolved once: the one coordinate a cycle puts.
+    cycle: polydat::kernel::CoordinateRef,
     outputs: Vec<usize>,
 }
 
 impl Rung {
     /// One cycle: advance the cycle input and pull every measured
-    /// output, as a host does.
+    /// output, as a host does. Only the cycle is put: a put is a
+    /// change of the register whatever the value, so writing the
+    /// coordinates that did not move would mark everything that reads
+    /// them as changed.
     #[inline]
     fn step(&mut self) {
         self.coords[self.cycle_at] = self.coords[self.cycle_at].wrapping_add(1);
-        self.kernel.set_inputs(&self.coords);
+        self.kernel.put(self.cycle, self.coords[self.cycle_at]);
         for &o in &self.outputs {
             black_box(self.kernel.pull_at(o));
         }
@@ -558,7 +563,7 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
                     return Err(format!("group `{}`: no input named `{name}`", g.name));
                 }
             }
-            let coords = names
+            let coords: Vec<u64> = names
                 .iter()
                 .map(|n| g.inputs.get(n).copied().unwrap_or(0))
                 .collect();
@@ -578,12 +583,20 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
                         .ok_or_else(|| format!("group `{}`: no output named `{n}`", g.name))
                 })
                 .collect::<Result<_, _>>()?;
+            // Every coordinate once, here; a cycle then puts only the
+            // one that moves.
+            let mut kernel = kernel;
+            kernel.set_inputs(&coords);
+            let cycle = kernel
+                .coordinate(&g.cycle)
+                .map_err(|e| format!("group `{}`: the input to cycle: {e}", g.name))?;
             rungs.push(Rung {
                 group: g.name.clone(),
                 engine: e.clone(),
                 kernel,
                 coords,
                 cycle_at,
+                cycle,
                 outputs,
             });
         }

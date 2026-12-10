@@ -481,7 +481,7 @@ pub fn reference_element(ty: PortType) -> Option<PortType> {
 }
 
 /// Whether `text` is one identifier.
-fn is_plain_name(text: &str) -> bool {
+pub(super) fn is_plain_name(text: &str) -> bool {
     let mut chars = text.chars();
     chars
         .next()

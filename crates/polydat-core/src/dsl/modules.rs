@@ -331,7 +331,23 @@ impl Compiler {
         // the module's pragma scope.
         let host_pragmas = std::mem::replace(&mut self.pragmas, module_pragmas);
         let host_mark = asm.set_scope_strict_values(Some(self.pragmas.strict_values()));
-        for stmt in &module_stmts {
+        // A tile inlines like a binding: its name takes the module
+        // prefix and every expression in its pieces is rewritten
+        // against the caller's arguments. It is lowered once the wires
+        // it reads are bound, as a tile of a program is.
+        let mut tiles = super::tile_lower::TileOrder::of(&module_stmts, &self.producers_seen);
+        let mut lower_tile = |compiler: &mut Compiler,
+                              asm: &mut PolydatAssembler,
+                              t: &crate::dsl::ast::TileDef| {
+            let mut tile = t.clone();
+            tile.name = format!("{prefix}{}", t.name);
+            tile.pieces = compiler
+                .rewrite_module_pieces(&t.pieces, &prefix, &module_inputs, &arg_map, &module_stmts)
+                .map_err(|e| format!("tile '{}' inside module '{}': {e}", t.name, func_name))?;
+            compiler.compile_tile(asm, &tile)
+        };
+        for (index, stmt) in module_stmts.iter().enumerate() {
+            self.lower_due_tiles(asm, &module_stmts, &mut tiles, index, &mut lower_tile)?;
             match stmt {
                 Statement::InputDecl(_) => {} // skip — kernel inputs handled by caller
                 Statement::Binding(b) if matches!(b.value, Expr::For(_)) => {
@@ -471,27 +487,16 @@ impl Compiler {
                         "a `for` traversal statement does not compile inside a module body (for_traversal.md §4)"
                     ));
                 }
-                Statement::Tile(t) => {
-                    // A tile inlines like a binding: its name takes the
-                    // module prefix and every expression in its pieces
-                    // is rewritten against the caller's arguments.
-                    let mut tile = t.clone();
-                    tile.name = format!("{prefix}{}", t.name);
-                    tile.pieces = self
-                        .rewrite_module_pieces(
-                            &t.pieces,
-                            &prefix,
-                            &module_inputs,
-                            &arg_map,
-                            &module_stmts,
-                        )
-                        .map_err(|e| {
-                            format!("tile '{}' inside module '{}': {e}", t.name, func_name)
-                        })?;
-                    self.compile_tile(asm, &tile)?;
-                }
+                Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
             }
         }
+        self.lower_due_tiles(
+            asm,
+            &module_stmts,
+            &mut tiles,
+            module_stmts.len(),
+            &mut lower_tile,
+        )?;
 
         // The target nodes below are the host's bindings.
         asm.set_scope_strict_values(host_mark);

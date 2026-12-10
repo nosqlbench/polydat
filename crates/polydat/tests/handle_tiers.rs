@@ -945,9 +945,8 @@ fn check(src: &str, outputs: &[&str], cycles: u64) -> bool {
 /// `check` for a program with externs the host sets: every kernel gets
 /// the same values before it runs.
 fn check_with(src: &str, outputs: &[&str], cycles: u64, externs: &[(String, Value)]) -> bool {
-    // A constant side channel fires when its step is flattened: at
-    // construction on a compiled kernel, at the first pull on the
-    // interpreter (engines.md §3.1). Each engine's construction
+    // A constant side channel fires once, when its program is built, on
+    // every engine (engines.md §3.1). Each engine's construction
     // rows count toward its first cycle.
     let _ = polydat::library::emit::take_rows();
     let built = || polydat::library::emit::take_rows().len();

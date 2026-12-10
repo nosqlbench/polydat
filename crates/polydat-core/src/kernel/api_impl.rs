@@ -129,9 +129,15 @@ impl Construction for PolydatKernel {
                     ))
                 })?;
                 let mut k = PolydatKernel::from_program(program);
+                // Each binding is a typed write, refused as
+                // `kernel::bind_under` refuses it.
                 for (var, value) in p.iter_bindings {
                     if let Some(idx) = k.program().find_input(var) {
-                        k.state().set_input(idx, value.clone());
+                        k.set_input_at(idx, value.clone()).map_err(|e| {
+                            crate::kernel::subcontext::ContractViolation::Bind(std::sync::Arc::new(
+                                crate::KernelError::Write(e),
+                            ))
+                        })?;
                     }
                 }
                 Ok(k)
@@ -155,6 +161,9 @@ impl crate::kernel::Kernel for PolydatKernel {
     }
     fn set_inputs(&mut self, coords: &[u64]) {
         PolydatKernel::set_inputs(self, coords);
+    }
+    fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
+        PolydatKernel::put(self, coordinate, value);
     }
     fn set_input(&mut self, name: &str, value: Value) -> Result<(), crate::kernel::WriteError> {
         PolydatKernel::set_input(self, name, value)
@@ -275,16 +284,24 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn input_port_type(&self, name: &str) -> Option<crate::ast::PortType> {
         self.program().input_port_type(name)
     }
-    fn bind_input_cell(&mut self, name: &str, cell: crate::kernel::SharedCell) -> bool {
+    fn bind_input_cell(
+        &mut self,
+        name: &str,
+        cell: crate::kernel::SharedCell,
+        holds: crate::ast::PortType,
+    ) -> Result<bool, crate::kernel::WriteError> {
         // The state's own attach does not require the slot to be
         // `shared`: the filter is on the host-facing
         // `attach_shared_cell` above, and the binder binds through
         // here.
         let Some(idx) = self.program().find_input(name) else {
-            return false;
+            return Ok(false);
         };
+        if let Some(declared) = self.program().input_slot_type_by_idx(idx) {
+            crate::kernel::WriteError::check_cell(name, declared, holds)?;
+        }
         self.state().attach_shared_cell(idx, cell);
-        true
+        Ok(true)
     }
     fn attach_shared_cell(
         &mut self,
@@ -362,6 +379,12 @@ impl crate::kernel::Kernel for PolydatKernel {
 }
 
 impl crate::kernel::KernelInternals for PolydatKernel {
+    fn plan_put(&self, slots: &[usize]) -> crate::kernel::PutPlan {
+        self.state_ref().plan_put(slots)
+    }
+    fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+        self.state().put_planned(plan, values);
+    }
     fn set_inherited_outputs(&mut self, names: Vec<String>) {
         PolydatKernel::mark_inherited_outputs(self, names);
     }

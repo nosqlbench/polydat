@@ -425,15 +425,43 @@ expression's type decides the encoder per §4. A format spec applies
 first, then the encoder, then the raw flag decides whether escaping
 applies.
 
+**Declaration order does not matter.** A tile reads the wires of its
+scope wherever they are declared: a hole, a branch condition, a
+projection's source and a projection's body read a binding, an extern,
+a cursor or another tile written after the tile exactly as they read
+one written before it, with the wire's own type, in a program, in a
+`for` body and in a module body. The compiler lowers a tile once every
+statement that declares a name it reads has been assembled (§6), and
+the tile keeps its own place among the outputs of its scope. A binding
+that reads a tile is an ordinary binding: it reads the tile's wire by
+name wherever the tile is lowered.
+
 ### 5.4 Projections
 
 A projection's comprehension must have bounded cardinality; an unbounded
 source is a compile error. The body's holes may reference the
 comprehension's element names and any wire of the enclosing scope. The
 body renders once per tuple with the elements bound, separated by the
-encoding's default separator or `sep`. Element names are typed from the
-comprehension's sources by the same table as [The `for`
-Construct](for_traversal.md) §3.3.
+encoding's default separator or `sep`. The scope a body reads is the
+scope of the tile, in any declaration order (§5.3).
+
+Element names are typed from the comprehension's sources by the same
+table as [The `for` Construct](for_traversal.md) §3.3, and an element
+reaches its body with that type and the value its source yields, on
+every engine, as a `for` statement over the same comprehension binds
+it: an integer range `u64`; a continuous source under a sampling order
+`f64`; a literal list the type of its values, a list that mixes
+integers with floats `f64` with each integer bound as a float; a
+partition list, from `partitions(...)`, `subdivide(...)` or a cursor's
+`partitions` projection (`p in rows.partitions`), `ext`, each element
+the partition it is; a source that is one name of the scope, written
+bare (`k in words`) or as a whole placeholder (`k in {words}`), the
+type its wire gives its values, which is the wire's own for a scalar,
+`f64` for the lanes of a float vector, `i64` for the lanes of an
+integer vector, and `dyn` for a string, whose tokens are each typed as
+they are read, a number as a number and a word as a string. A `dyn`
+element is encoded by the value it holds. Any other generator call is
+typed by the type its expression has in the scope.
 
 A body may contain further projections; each nests as one compiled
 program per lexical position, exactly as the `for` construct nests
@@ -442,10 +470,18 @@ through the `for` construct's resolver and tuples are evaluated with the
 `for` runtime's evaluator, so order strategies, truncation, and
 predicates behave exactly as in `for`. A generator-call source is an
 expression over the enclosing scope: it compiles as a wire there, so it
-may read any wire in scope, and its value is bound into the
-comprehension as the clause's element list, one tuple for a scalar and
-one per item for a list; a projection therefore never needs a kernel of
-its own to evaluate its sources. The body's own input is the tuple
+may read any wire in scope, and the clause reads that wire's value as a
+`for` source that names a wire reads it
+([comprehension_forms.md](comprehension_forms.md) §3.1.2): one tuple
+for a scalar and one per item for a list (a stream, a vector, a JSON
+array, a partition list, the tokens of a string), each item the value
+it is, and no tuple when the value is `None`; a projection therefore
+never needs a kernel of its own to evaluate its sources. A placeholder
+that is a whole source and names a wire of the scope (`k in {words}`)
+is read the same way, and one that names nothing in the scope reads
+`None`. A source that is one name an earlier clause of the same product
+binds, bare or as a placeholder (`a in 1..3, b in a`), reads that
+element, as it does in a `for`. The body's own input is the tuple
 index. The enclosing program's `cycle`, like any other outer wire the
 body references, is passed into the body as an extern input (a
 **cascade** extern, as in [The `for` Construct](for_traversal.md) §3.2).
@@ -465,7 +501,8 @@ render time. Two renders of the same tile never share dispense state.
 
 ### 5.5 Splicing
 
-`${name}` where `name` is a tile in scope splices that tile's skeleton
+`${name}` where `name` is a tile in scope, written before this tile or
+after it, splices that tile's skeleton
 into this one at compile time. Its holes join this tile's holes; its
 static bytes join this tile's static bytes; adjacent statics coalesce.
 Splicing is transitive and must be acyclic. Only a tile of the same
@@ -603,6 +640,15 @@ Tiles declared inside a `for` body compile inside that body's program.
 A tile declared inside a module body inlines with the call under the
 module prefix ([Module System](module_system.md) §7).
 
+Lowering types every hole and every projection element from the wire
+it reads, so a tile is lowered once those wires are assembled
+(`TileOrder`, `polydat-core/src/dsl/tile_lower.rs`): where it stands
+when it reads nothing declared after it, and otherwise after the last
+statement that declares a name it reads. A tile that reads another
+tile waits for that one. Tiles that read each other in a cycle are
+lowered in statement order, and the cycle is reported as any wire
+cycle is.
+
 A projection body compiles under the settings of the enclosing program,
 as a `for` body does: its source directory and library paths, its
 strict flag, its pragmas, and the modules it has resolved
@@ -646,13 +692,17 @@ and one copy, and no spec is parsed at render time.
 clause and no `{name}` placeholder in its sources has the same tuples
 every render. They are evaluated once, when the `TileProgram` is
 constructed, and reused. Any other projection evaluates its tuples at
-render time with the evaluator the `for` runtime opens a traversal with,
-after binding its generator clauses from the render node's inputs.
+render time with the evaluator the `for` runtime opens a traversal with.
+Each generator clause is, in the `TileProgram`, a reference to the
+render input that carries its value, and a render evaluates the
+comprehension in a scope that holds this render's values under those
+names, so a generator's value yields its elements as any wire a source
+names does.
 That evaluator takes only a validated comprehension
 (comprehension_forms.md §9.6), and the skeleton carries the
 projection's comprehension serialized, so the `TileProgram` validates
-it when it reads the skeleton, and validates the tree again once a
-render's generator values are bound into it.
+it, with its generator clauses as references, when it reads the
+skeleton.
 
 **Bodies.** Every projection body renders in a kernel of its own over
 the body's program, kept by the rendering state in the render step's
@@ -719,7 +769,9 @@ result goes, per [Compiled By-Reference Slots](compiled_handles.md):
   node runs its own closure over the slots
   (`compiled_slot = tile_render_compiled`): each hole is read as a
   borrowed view through its pair, a string or byte string as its
-  bytes and a JSON or extension value as the `Value` the pair names,
+  bytes and a JSON or extension value as the `Value` the pair names;
+  a wire with no such view, a vector or a 128-bit value, is decoded
+  into the value its type names;
   and the rendered document is written straight into the step's own
   string scratch, with no intermediate `String`; the step publishes
   the pair and a downstream adapter or `emit_row` reads it there. The

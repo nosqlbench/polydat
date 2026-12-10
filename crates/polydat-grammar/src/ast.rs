@@ -24,7 +24,7 @@ pub enum Statement {
     /// a host-provided cycle module):
     /// ```text
     /// input cycle: u64
-    /// input (cycle: u64, q: f64)
+    /// input (cycle: u64, thread: u64)
     /// ```
     InputDecl(InputDecl),
     /// A name-to-expression binding. The modifier on the
@@ -466,9 +466,10 @@ pub struct ExternPort {
 /// driven by the runtime cycle pump (cursors, captures, etc.)
 /// rather than by external port writes.
 ///
-/// `ty` is `None` when the author omitted the annotation; typed
-/// downstream by inference. Authors are encouraged to declare
-/// the type for clarity and editor support.
+/// `ty` is `None` when the author omitted the annotation. The input
+/// is a `u64` either way: the parser takes any type keyword, and the
+/// compiler refuses a program that declares a coordinate anything but
+/// `u64` (or a register word, for an explicit register graph).
 #[derive(Debug, Clone)]
 pub struct InputDecl {
     /// The input's name.

@@ -26,13 +26,29 @@
 //! - `random_conversion_chains_agree_on_every_engine` walks seeded
 //!   random chains through the table (`FUZZ_SEED`, `FUZZ_ITERATIONS`),
 //!   so a value crosses several representations before it is read.
+//!   Every third chain is also read through an input, the entries of
+//!   [`ENTRIES`] taken in turn.
+//! - `a_converter_agrees_with_to_port_*` writes a value of every type
+//!   the table reaches to an opened input of every type the table
+//!   converts into, on every engine and in every provenance mode, and
+//!   holds each read to `convert::to_port`: the same value, or the same
+//!   refusal. Dealt over six tests.
 //! - `conversion_superfuzz` is the manual deep run of the chains. Its
 //!   dimensions are the anchor conversion, every table entry whose
-//!   source type a chain from `u64` reaches, and the tail depth, zero
-//!   to five further random conversions after the anchor. A
-//!   combination builds the table's path from `u64` to the anchor's
-//!   source, applies the anchor, walks the tail, and reads the chain
-//!   at the edge inputs and eight random ones on every engine. The
+//!   source type a chain from `u64` reaches; the tail depth, zero
+//!   to five further random conversions after the anchor; and the
+//!   entry, how the anchor's source value reaches it, one of
+//!   [`ENTRIES`]. A combination builds the table's path from `u64` to
+//!   the anchor's source, applies the anchor, walks the tail, and
+//!   reads the chain at the edge inputs and eight random ones on every
+//!   engine. Under an entry other than the computed wire it then
+//!   reads the anchor and the tail again over an input the host
+//!   writes ([`through_an_input`]): a declared `dyn` extern with one
+//!   reader or two of different types, or an extern whose type the
+//!   compiler is told it inferred, under each `input_variance`
+//!   setting, or a declared extern the chain is read over before the
+//!   host first writes it. What the chain reads over the input must
+//!   be what it reads over the wire, on every engine. The
 //!   combinations run in the stratified order of
 //!   `common::superfuzz`, which reaches every anchor and every depth
 //!   within the first round, as many combinations as the table has
@@ -47,7 +63,9 @@
 
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::{auto_adapter, boundary_adapter};
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{
+    CompileOptions, InputVariance, compile_polydat_with, compile_polydat_with_engine,
+};
 use polydat::{Engine, JitMode, KernelError, Provenance};
 use std::collections::{HashMap, VecDeque};
 
@@ -88,12 +106,15 @@ fn table() -> Vec<Conversion> {
 #[derive(Clone, Debug)]
 struct Step {
     node: String,
+    /// Whether the node is a conversion of the table, and not a seed.
+    converts: bool,
 }
 
 impl From<&Conversion> for Step {
     fn from(c: &Conversion) -> Self {
         Step {
             node: c.node.clone(),
+            converts: true,
         }
     }
 }
@@ -119,6 +140,7 @@ fn seed_for(ty: PortType) -> Option<Step> {
             let made = polydat::Kernel::output_type(&k, "v")?;
             (made == ty && k.program().is_deterministic()).then(|| Step {
                 node: s.name.to_string(),
+                converts: false,
             })
         })
 }
@@ -289,6 +311,277 @@ fn disagreements(src: &str, inputs: &[u64]) -> Vec<String> {
     out
 }
 
+/// How the anchor's source value reaches the anchor.
+const ENTRIES: &[&str] = &[
+    "a computed wire",
+    "a declared dyn extern, written the anchor's source type",
+    "a declared dyn extern, written one conversion early",
+    "a declared dyn extern read as two types",
+    "an inferred extern under input_variance Fixed",
+    "an inferred extern under input_variance Error",
+    "an inferred extern under input_variance Warn, written one conversion early",
+    "an inferred extern under input_variance Info, written one conversion early",
+    "a declared extern read with no value before it is first written",
+];
+/// The entry that reads the chain before the first write.
+const READ_UNSET_FIRST: usize = 8;
+
+/// Each of `names` pulled at `cycle = c`, a failure in its own slot: a
+/// failed pull leaves a kernel usable for the next (engines.md §3.5).
+fn pull_each(k: &mut dyn polydat::Kernel, names: &[String], c: u64) -> Vec<Result<Value, String>> {
+    k.set_inputs(&[c]);
+    names
+        .iter()
+        .map(|n| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull(n)))
+                .map_err(payload_text)
+        })
+        .collect()
+}
+
+/// The chain read through an input (input_variance.md §2 to §5).
+///
+/// `prefix` makes a value of the anchor's source type `from` out of
+/// `cycle`, and `chain` is the anchor and its tail. The chain is built
+/// a second time over an extern `d` in place of the prefix's last
+/// wire, and the host writes into `d`, at each input, what the prefix
+/// computes there: its last value, or under an entry written one
+/// conversion early the value before the prefix's last conversion,
+/// which the input's converter then has to make itself.
+///
+/// What every engine reads over `d` is held to one of two references.
+/// Where the written value is the wire's own, or one the slot does not
+/// take as it is (`Value::satisfies_slot`), so that the converter goes
+/// through the conversion table, the reference is what the interpreter
+/// reads over the wire, value for value and failure for failure. A
+/// value of another type that is a stored form of the slot's type, a
+/// `u64` for a narrower integer or for an `f32`'s bit pattern, does not
+/// go through the table: the converter passes it on where it fits the
+/// type and refuses it where it does not, which is the wire's
+/// conversion for some source types and not for others (the wire casts
+/// an `f32` to a `u8`, where the converter reads the written `u64` as
+/// the number it is). There the reference is the interpreter's own
+/// reading over the input, a refusal included: every engine must refuse
+/// what the interpreter's converter refuses. Once the host has cleared
+/// `d` the chain reads `None`, which pure native refuses to read.
+///
+/// `d` is declared `dyn`, with `second` as another reader of another
+/// type where the entry asks for two, or declared `from` and named to
+/// the compiler as inferred: `Fixed` keeps the inferred type, `Error`
+/// refuses the build naming `d`, and `Warn` and `Info` convert. Under
+/// the last entry `d` is declared `from` and the chain is read once
+/// before anything is written, so its first evaluation on each engine
+/// is of a `None`, and the values written after must read as they do
+/// on a kernel that never read one.
+///
+/// Returns the findings, one for each way the engines differ from the
+/// reference at the first input they do, and whether a value was read
+/// over the input.
+fn through_an_input(
+    prefix: &[Step],
+    chain: &[Step],
+    from: PortType,
+    entry: usize,
+    second: Option<&Conversion>,
+    inputs: &[u64],
+) -> (Vec<String>, bool) {
+    let oracle = Engine::Interpreter(JitMode::Off);
+    let mut out = Vec::new();
+
+    // The chain over the wire, on the interpreter: every value on the
+    // way, so the host has the one to write and the ones to expect.
+    let full: Vec<Step> = prefix.iter().chain(chain).cloned().collect();
+    let Ok(mut wire) = compile_polydat_with(&program(&full), oracle) else {
+        // `disagreements` reports a chain the interpreter does not build.
+        return (out, false);
+    };
+    let wire_names: Vec<String> = (0..full.len()).map(|i| format!("v{i}")).collect();
+
+    let declared = if entry <= 3 { "dyn" } else { from.to_keyword() };
+    let unset_first = entry == READ_UNSET_FIRST;
+    let mut src = format!("input cycle: u64\nextern d: {declared}\n");
+    let mut prev = "d".to_string();
+    for (i, step) in chain.iter().enumerate() {
+        src.push_str(&format!("w{i} := {}({prev})\n", step.node));
+        prev = format!("w{i}");
+    }
+    let names: Vec<String> = (0..chain.len()).map(|i| format!("w{i}")).collect();
+    // The second reader is read on its own: it may fail where the
+    // chain does not, a value its type has no conversion from.
+    let second_name: Vec<String> = second
+        .map(|other| {
+            src.push_str(&format!("x0 := {}(d)\n", other.node));
+            "x0".to_string()
+        })
+        .into_iter()
+        .collect();
+    let about = |what: String| format!("{}: {what}\n    source:\n{src}", ENTRIES[entry]);
+
+    let build = |engine: Engine| {
+        let options = CompileOptions {
+            engine,
+            input_variance: match entry {
+                5 => InputVariance::Error,
+                6 => InputVariance::Warn,
+                7 => InputVariance::Info,
+                _ => InputVariance::Fixed,
+            },
+            inferred_externs: if (4..=7).contains(&entry) {
+                vec!["d".to_string()]
+            } else {
+                Vec::new()
+            },
+            ..CompileOptions::default()
+        };
+        compile_polydat_with_engine(&src, engine, &options, None)
+    };
+    let all: Vec<Engine> = std::iter::once(oracle).chain(engines()).collect();
+
+    if entry == 5 {
+        // `Error` stops the build and names the open input.
+        for engine in all {
+            match build(engine) {
+                Err(e) if e.to_string().contains("d (inferred") => {}
+                Err(e) => out.push(about(format!(
+                    "{engine}: refused, and not for the open input `d`: {e}"
+                ))),
+                Ok(_) => out.push(about(format!("{engine}: built with an open input"))),
+            }
+        }
+        return (out, true);
+    }
+
+    // At each input: the value to write, and what the chain reads over
+    // the wire where that is the reference. A prefix that ends in a
+    // seed has no conversion to leave to the converter.
+    let early = matches!(entry, 2 | 6 | 7) && prefix.last().is_some_and(|step| step.converts);
+    let cases: Vec<(u64, Value, Option<Read>)> = inputs
+        .iter()
+        .filter_map(|&c| {
+            let each = pull_each(wire.as_mut(), &wire_names, c);
+            // The value after `i` steps of the prefix.
+            let after = |i: usize| match i {
+                0 => Ok(Value::U64(c)),
+                i => each[i - 1].clone(),
+            };
+            let written = after(prefix.len() - usize::from(early)).ok()?;
+            let over_wire: Read = each[prefix.len()..].iter().cloned().collect();
+            let converted = !early || !written.satisfies_slot(from);
+            Some((c, written, converted.then_some(over_wire)))
+        })
+        .collect();
+
+    let mut effective = false;
+    // The interpreter's reading over the input, of the chain and of
+    // the second reader: the reference where the wire is none, and the
+    // only one a second reader has.
+    let mut over_input: Vec<(Read, Read)> = Vec::new();
+    // Each way an engine differs from the reference, at the first
+    // input it does, with the engines that differ that way.
+    let mut differing: Vec<(String, Vec<String>)> = Vec::new();
+    for engine in all {
+        let mut k = match build(engine) {
+            Ok(k) => k,
+            Err(KernelError::Refused { .. }) => continue,
+            Err(e) => {
+                out.push(about(format!("{engine}: does not build: {e}")));
+                continue;
+            }
+        };
+        let pure = matches!(engine, Engine::PureNative(_));
+        // With no value in `d`, `None` passes through the converter
+        // and through every conversion after it.
+        let reads_none = |k: &mut dyn polydat::Kernel, when: &str| -> Option<String> {
+            match read(k, &names, 0) {
+                Ok(values) if values.iter().all(|v| matches!(v, Value::None)) => None,
+                Err(e) if pure && e.contains("cannot carry a `None`") => None,
+                other => Some(about(format!(
+                    "{engine}: with `d` {when} the chain must read None: {other:?}"
+                ))),
+            }
+        };
+        if unset_first {
+            out.extend(reads_none(k.as_mut(), "never written"));
+        }
+        let mut differs: Option<String> = None;
+        for (i, (c, written, over_wire)) in cases.iter().enumerate() {
+            if let Err(e) = k.set_input("d", written.clone()) {
+                differs.get_or_insert(format!("at cycle={c}, `d` refused {written:?}: {e}"));
+                continue;
+            }
+            let got = read(k.as_mut(), &names, *c);
+            let got_second = read(k.as_mut(), &second_name, *c);
+            if over_input.len() == i {
+                over_input.push((got.clone(), got_second.clone()));
+            }
+            let same = |a: &Read, b: &Read| match (a, b) {
+                (Ok(a), Ok(b)) => agree(a, b),
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            // The chain against the wire where the wire is the
+            // reference, and against the interpreter's reading over
+            // the input elsewhere; the second reader against the
+            // interpreter's.
+            let (reference, want) = match over_wire {
+                Some(want) => ("over the wire", want),
+                None => (
+                    "over the input on the interpreter with no cones",
+                    &over_input[i].0,
+                ),
+            };
+            effective |= matches!((want, &got), (Ok(a), Ok(b)) if agree(a, b));
+            let after_unset = if unset_first {
+                ", after the chain was read with `d` never written"
+            } else {
+                ""
+            };
+            if !same(want, &got) {
+                differs.get_or_insert(format!(
+                    "at cycle={c}, `d` written {written:?}{after_unset}:\n      \
+                     {reference}: {want:?}\n      over the input: {got:?}"
+                ));
+            } else if !same(&over_input[i].1, &got_second) {
+                differs.get_or_insert(format!(
+                    "at cycle={c}, `d` written {written:?}, the second reader:\n      on the \
+                     interpreter with no cones: {:?}\n      here: {got_second:?}",
+                    over_input[i].1
+                ));
+            }
+        }
+        if let Some(how) = differs {
+            match differing.iter_mut().find(|(known, _)| *known == how) {
+                Some((_, engines)) => engines.push(engine.to_string()),
+                None => differing.push((how, vec![engine.to_string()])),
+            }
+        }
+        // The host clears `d`, and the chain reads `None` again.
+        if !unset_first {
+            match k.set_input("d", Value::None) {
+                Ok(()) => out.extend(reads_none(k.as_mut(), "cleared")),
+                Err(e) => out.push(about(format!("{engine}: `d` refused None: {e}"))),
+            }
+        }
+    }
+    out.extend(
+        differing
+            .into_iter()
+            .map(|(how, engines)| about(format!("on {}, {how}", engines.join(", ")))),
+    );
+    (out, effective)
+}
+
+/// A conversion out of another type than `anchor`'s source, as a
+/// second reader of one input, drawn by `rng`.
+fn second_reader<'a>(
+    table: &'a [Conversion],
+    anchor: &Conversion,
+    rng: &mut Rng,
+) -> Option<&'a Conversion> {
+    let others: Vec<&Conversion> = table.iter().filter(|c| c.from != anchor.from).collect();
+    (!others.is_empty()).then(|| others[rng.below(others.len())])
+}
+
 fn report(findings: Vec<String>, what: &str) {
     const SHOWN: usize = 40;
     assert!(
@@ -412,19 +705,49 @@ fn chain_pass(seed: u64, iterations: usize) -> Vec<String> {
         } else {
             starts[rng.below(starts.len())]
         };
-        let mut chain: Vec<Step> = paths[&at].clone();
+        let prefix: Vec<Step> = paths[&at].clone();
+        let mut chain = prefix.clone();
+        let mut anchor: Option<&Conversion> = None;
         for _ in 0..steps {
             let next: Vec<&Conversion> = table.iter().filter(|c| c.from == at).collect();
             if next.is_empty() {
                 break;
             }
             let c = next[rng.below(next.len())];
+            anchor.get_or_insert(c);
             at = c.to;
             chain.push(c.into());
         }
         let mut inputs = EDGES.to_vec();
         inputs.extend((0..8).map(|_| rng.input()));
         let src = program(&chain);
+        // Every third chain again through an input, the entries in turn.
+        if i % 3 == 0
+            && let Some(anchor) = anchor
+        {
+            let entry = 1 + (i / 3) % (ENTRIES.len() - 1);
+            // Drawn apart from the walk, so a seed walks the chains it
+            // always walked.
+            let second = (entry == 3)
+                .then(|| second_reader(&table, anchor, &mut Rng(seed ^ i as u64)))
+                .flatten();
+            let (found, _) = through_an_input(
+                &prefix,
+                &chain[prefix.len()..],
+                anchor.from,
+                entry,
+                second,
+                &inputs,
+            );
+            findings.extend(found.into_iter().map(|d| {
+                format!(
+                    "[seed {seed:#x}] chain {i}: {d}    reproduce: FUZZ_SEED={seed} \
+                     FUZZ_ITERATIONS={} cargo test --test suite \
+                     fuzz_conversions::random_conversion_chains",
+                    i + 1
+                )
+            }));
+        }
         for d in disagreements(&src, &inputs) {
             findings.push(format!(
                 "[seed {seed:#x}] chain {i}: {d}\n    source:\n{src}    reproduce: \
@@ -449,6 +772,174 @@ fn random_conversion_chains_agree_on_every_engine() {
         .unwrap_or(60);
     report(chain_pass(seed, iterations), "conversion chains");
 }
+
+/// Every engine in every provenance mode, the interpreter with cones
+/// off, automatic and forced. A mode an engine does not have is refused
+/// at the build.
+fn every_engine_and_mode() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for mode in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ] {
+        all.push(Engine::Closures(mode));
+        all.push(Engine::Native(mode));
+        all.push(Engine::PureNative(mode));
+    }
+    all
+}
+
+/// A value of each type a chain from `u64` reaches, at every edge input
+/// where the table's own path to the type makes one: what a host could
+/// hold of that type. In type order, so the walk is stable.
+fn samples(paths: &HashMap<PortType, Vec<Step>>) -> Vec<Value> {
+    let mut types: Vec<&PortType> = paths.keys().collect();
+    types.sort_by_key(|t| format!("{t:?}"));
+    let mut out = Vec::new();
+    for ty in types {
+        let path = &paths[ty];
+        if path.is_empty() {
+            out.extend(EDGES.iter().map(|&c| Value::U64(c)));
+            continue;
+        }
+        let mut k = compile_polydat_with(&program(path), Engine::Interpreter(JitMode::Off))
+            .unwrap_or_else(|e| panic!("the path to {ty:?} does not compile: {e}"));
+        let last = vec![format!("v{}", path.len() - 1)];
+        for &c in EDGES {
+            if let Some(Ok(v)) = pull_each(k.as_mut(), &last, c).pop() {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// `convert::to_port` agrees with a converter node on every catalog
+/// entry, on every engine (input_variance.md §10).
+///
+/// For each type the table converts into, an extern `d` of that type is
+/// opened (`input_variance: Warn`), so `d` reads its converter's
+/// output. Every sample value of every type is written to it: the
+/// values the table's own paths make at the edge inputs, which hold
+/// each source type and, for the integer carriers, numbers past every
+/// narrower type's range. The write is taken as it is. The read is then
+/// what `to_port` returns for that value and that type, or fails with
+/// the error `to_port` returns, on every engine and in every provenance
+/// mode: a pair the catalog has no entry for, an adapter that refuses
+/// the value, and a carrier outside the type's range among them.
+fn a_converter_agrees_with_to_port(shard: usize) {
+    let table = table();
+    let paths = paths_from_u64(&table);
+    let samples = samples(&paths);
+    // The narrow types are held in their carriers, so the values have
+    // fewer variants than the paths have types.
+    let variants: std::collections::HashSet<PortType> =
+        samples.iter().map(Value::port_type).collect();
+    assert!(
+        samples.len() > 300 && variants.len() >= 15,
+        "{} sample values of {} variants: is the table reachable?",
+        samples.len(),
+        variants.len()
+    );
+    let mut targets: Vec<PortType> = PortType::ALL
+        .iter()
+        .copied()
+        .filter(|t| table.iter().any(|c| c.to == *t))
+        .collect();
+    targets.sort_by_key(|t| format!("{t:?}"));
+    assert!(
+        targets.len() > 20,
+        "the table converts into {} types",
+        targets.len()
+    );
+    // A refused conversion is a caught panic; the default hook would
+    // print each one.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut findings = Vec::new();
+    let mut read = 0usize;
+    let mut refused = 0usize;
+    for &to in targets.iter().skip(shard).step_by(SHARDS) {
+        let src = format!("input cycle: u64\nextern d: {}\n", to.to_keyword());
+        let name = vec!["d".to_string()];
+        let mut built = 0usize;
+        for engine in every_engine_and_mode() {
+            let options = CompileOptions {
+                engine,
+                input_variance: InputVariance::Warn,
+                inferred_externs: name.clone(),
+                ..CompileOptions::default()
+            };
+            let mut k = match compile_polydat_with_engine(&src, engine, &options, None) {
+                Ok(k) => k,
+                Err(KernelError::Refused { .. }) => continue,
+                Err(e) => {
+                    findings.push(format!("{engine}: `d: {to}` does not build: {e}"));
+                    continue;
+                }
+            };
+            built += 1;
+            let mut differs: Option<String> = None;
+            for value in &samples {
+                let want = polydat::convert::to_port(value.clone(), to);
+                if let Err(e) = k.set_input("d", value.clone()) {
+                    differs.get_or_insert(format!("the open input refused {value:?}: {e}"));
+                    continue;
+                }
+                let got = pull_each(k.as_mut(), &name, 0).pop().expect("one output");
+                match (&want, &got) {
+                    (Ok(a), Ok(b)) if agree(std::slice::from_ref(a), std::slice::from_ref(b)) => {
+                        read += 1;
+                    }
+                    (Err(e), Err(text)) if text.contains(&format!("input 'd': {e}")) => {
+                        refused += 1;
+                    }
+                    _ => {
+                        differs.get_or_insert(format!(
+                            "written {value:?}:\n      to_port: {want:?}\n      the converter: \
+                             {got:?}"
+                        ));
+                    }
+                }
+            }
+            if let Some(how) = differs {
+                findings.push(format!("{engine}: `d: {to}`, {how}"));
+            }
+        }
+        assert!(built >= 6, "`d: {to}` built on {built} engines");
+    }
+    std::panic::set_hook(hook);
+    assert!(
+        read > 1000 && refused > 1000,
+        "{read} values read and {refused} refused: both must be exercised"
+    );
+    report(findings, "converters and `to_port`");
+}
+
+macro_rules! converter_shards {
+    ($($name:ident = $shard:expr),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            a_converter_agrees_with_to_port($shard);
+        }
+    )*};
+}
+
+converter_shards!(
+    a_converter_agrees_with_to_port_0 = 0,
+    a_converter_agrees_with_to_port_1 = 1,
+    a_converter_agrees_with_to_port_2 = 2,
+    a_converter_agrees_with_to_port_3 = 3,
+    a_converter_agrees_with_to_port_4 = 4,
+    a_converter_agrees_with_to_port_5 = 5,
+);
 
 /// The longest walk, in conversions, the superfuzz takes past the
 /// anchor; the chain pass above takes two to six steps in all.
@@ -482,20 +973,24 @@ fn conversion_superfuzz() {
         anchors.len(),
         table.len()
     );
-    superfuzz::run(
+    superfuzz::run_effective(
         "conversion_superfuzz",
         &[
             ("conversion", anchors.len()),
             ("tail", SUPERFUZZ_MAX_TAIL + 1),
+            ("entry", ENTRIES.len()),
         ],
         |v, index| {
             let anchor = anchors[v[0]];
             let tail = v[1];
+            let entry = v[2];
             let mut findings = Vec::new();
+            let mut read_over_input = entry == 0;
             for k in 0..seeds {
                 let seed = superfuzz::seed_for(base, index, k);
                 let mut rng = Rng(seed);
-                let mut chain = paths[&anchor.from].clone();
+                let prefix = &paths[&anchor.from];
+                let mut chain = prefix.clone();
                 chain.push(anchor.into());
                 let mut at = anchor.to;
                 for _ in 0..tail {
@@ -517,8 +1012,36 @@ fn conversion_superfuzz() {
                         anchor.node, anchor.from, anchor.to
                     ));
                 }
+                if entry > 0 {
+                    let second = (entry == 3)
+                        .then(|| second_reader(&table, anchor, &mut rng))
+                        .flatten();
+                    let (found, read) = through_an_input(
+                        prefix,
+                        &chain[prefix.len()..],
+                        anchor.from,
+                        entry,
+                        second,
+                        &inputs,
+                    );
+                    read_over_input |= read;
+                    findings.extend(found.into_iter().map(|d| {
+                        format!(
+                            "{} ({:?} -> {:?}) then {tail} step(s), seed {seed:#x}: {d}",
+                            anchor.node, anchor.from, anchor.to
+                        )
+                    }));
+                }
             }
-            findings
+            superfuzz::Outcome {
+                violations: findings,
+                // The wire's sweep exercises the anchor and the tail
+                // whatever the entry; the entry (dimension 2) is
+                // exercised when a value was read over the input.
+                effective: true,
+                idle: if read_over_input { Vec::new() } else { vec![2] },
+                checks: vec![ENTRIES[entry]],
+            }
         },
     );
 }

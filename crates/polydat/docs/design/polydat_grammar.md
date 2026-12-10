@@ -328,9 +328,22 @@ radix of `0` means unbounded. Paired AST builder:
 ## 4. Inputs
 
 `input name: type` declares a per-cycle coordinate slot driven by
-`set_inputs`. The type annotation is **optional and advisory** — every
-coordinate input is held as a `u64` at runtime regardless of the annotation;
-the annotation aids inference and documents intent.
+`set_inputs`. Every coordinate is a `u64`: `set_inputs` positions it
+with one, and it holds no value of another type. The type annotation is
+**optional**, and where it is written it is `u64`; it documents the
+declaration and changes nothing. Any other annotation (`input d: u8`,
+`input d: f64`, `input d: str`, `input d: dyn`) is refused when the
+program is built, naming the input and the type
+([input_variance.md](input_variance.md) §3): a reader typed by it would
+take the coordinate's `u64` for a value of that type. A program that
+wants a coordinate as another type converts it
+(`d8 := __u64_to_u8(d)`, which fails on a value past the type's range),
+and a value of another type that a host writes by name is an `extern`
+(§[12](#sec-externs)). The parser accepts any type keyword here; the
+refusal is the compiler's. One annotation besides `u64` builds: a
+register word (`input packet: reg_i32x4`), the packet of an explicit
+register graph, which the slot surface positions as two `u64` slots
+([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5).
 
 ```polydat
 input cycle: u64
@@ -1243,7 +1256,11 @@ strategies derive their permutation from; any other strategy refuses a
 seed. The keyword arguments are checked: `count` for `lex`,
 `reverse_lex`, `diagonal`, `antidiagonal`, `halton`, and `sobol`;
 `strata` for `extrema`; `origin` and `depth` for `shells`; `count` and
-`seed` for `shuffle`, `lhs`, and `space_filling`. A keyword the
+`seed` for `shuffle`, `lhs`, and `space_filling`. `origin` takes one
+value, `outer`, which is the order `shells` walks when no origin is
+written (the shells around the lattice center, from the outermost
+inward; comprehension_forms.md §3.6), so `shells(origin=outer, depth=3)`
+is `shells/3`; any other origin is a parse error. A keyword the
 strategy does not read, or a value that is not a whole number where
 one is expected, is a parse error and never dropped. The set is closed: a name outside it is a parse error that lists
 the set and says so, and there is no form that names a function of the

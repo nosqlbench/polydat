@@ -685,58 +685,79 @@ impl Value {
         }
     }
 
-    /// Test whether this value's runtime variant is acceptable
-    /// to a slot declaring `slot_type`. `port_type() == slot_type`
-    /// is the strict case; this method also accepts the
-    /// **bit-stuffing equivalences** documented in
-    /// `polydat/docs/design/type_system.md` §1:
+    /// Whether this value is one of the stored forms of a slot declaring
+    /// `slot_type` (type_system.md §4): the question of the value's
+    /// variant, which [`Self::out_of_range`] completes with the question
+    /// of its magnitude.
     ///
-    /// - `Value::U64` is the runtime storage for `PortType` `U64`,
-    ///   `U32`, `I64`, and `I32` (narrow integers carry their
-    ///   bits in the low part of the u64; sign-extension for
-    ///   `I32` is part of the producer convention).
-    /// - `Value::F64` is the runtime storage for `PortType` `F64`
-    ///   and `F32` (`F32` carries its bits in the low 32 via
-    ///   `f32::to_bits() as u64`-style stuffing — but float
-    ///   stuffing uses `Value::F64` for the materialised float
-    ///   value, not the bit pattern).
-    /// - `Value::None` is acceptable for every slot type
-    ///   (the absent sentinel, none_semantics.md).
+    /// The stored forms are:
     ///
-    /// Every typed input write checks a value with it. The check in
-    /// `adapt_boundary_value` stays strict (`port_type == slot_type`)
-    /// so an unadapted Value::U64 can never silently truncate into a
-    /// narrower slot.
+    /// - the type's own variant (`port_type() == slot_type`);
+    /// - `Value::U64` for the narrower unsigned integers, zero-extended,
+    ///   and for the `f32` and `f16` bit patterns, which is how a node
+    ///   produces them (`Wire for f32`, `Wire for f16`);
+    /// - `Value::I64` for the narrower signed integers, sign-extended,
+    ///   and `Value::U64` for any signed integer, read as the `i64` with
+    ///   those bits ([`Self::as_i64`]);
+    /// - a register word under any lane view for a slot declaring any
+    ///   other, a free retag of the same sixteen bytes;
+    /// - `Value::None`, the absent value, for every type
+    ///   (none_semantics.md), and any value for a `dyn` slot.
+    ///
+    /// An `f64` is not a stored form of an `f32` or `f16` slot: the slot
+    /// holds the narrow bit pattern, which an `f64`'s bits are not, so
+    /// the value is converted first (`convert::to_port`, or a converter
+    /// node) and never written as it is.
     #[inline]
     pub fn satisfies_slot(&self, slot_type: PortType) -> bool {
-        // A `Dyn` slot takes any value as written; its converter node
-        // decides what the value becomes (input_variance.md §5).
-        if matches!(self, Value::None) || slot_type == PortType::Dyn {
-            return true;
-        }
-        let value_type = self.port_type();
-        if value_type == slot_type {
-            return true;
-        }
+        self.is_own_form_of(slot_type) || self.is_stuffed_form_of(slot_type)
+    }
+
+    /// Whether this value may be written to a slot declaring
+    /// `slot_type`: one of the type's stored forms
+    /// ([`Self::satisfies_slot`]) that fits the type
+    /// ([`Self::out_of_range`]). The test of every typed write.
+    ///
+    /// A value under the type's own variant is taken on that comparison
+    /// alone: no narrow type has a variant of its own, so only a
+    /// bit-stuffed form has a range to be held to.
+    #[inline]
+    pub(crate) fn fits_slot(&self, slot_type: PortType) -> bool {
+        self.is_own_form_of(slot_type) || self.fits_as_stuffed_form_of(slot_type)
+    }
+
+    /// A bit-stuffed form of `slot_type` that fits it. Kept out of line,
+    /// so that a write inlines the one comparison most writes are
+    /// decided by.
+    #[inline(never)]
+    fn fits_as_stuffed_form_of(&self, slot_type: PortType) -> bool {
+        self.is_stuffed_form_of(slot_type) && self.fits_range(slot_type)
+    }
+
+    /// The forms with nothing further to check: no value, a `dyn` slot,
+    /// which takes any value as written for its converter node to decide
+    /// (input_variance.md §5), and the type's own variant.
+    #[inline]
+    fn is_own_form_of(&self, slot_type: PortType) -> bool {
+        matches!(self, Value::None) || slot_type == PortType::Dyn || self.port_type() == slot_type
+    }
+
+    /// The bit-stuffed forms: a carrier that serves a type with no
+    /// variant of its own, and a register word under another view.
+    #[inline]
+    fn is_stuffed_form_of(&self, slot_type: PortType) -> bool {
         matches!(
-            (value_type, slot_type),
-            // Bit-stuffed forms: U8/U16/U32 zero-extend into U64
-            // storage, the signed narrow types may still arrive as
-            // U64 storage from a pre-alignment producer, and F32 and
-            // F16 ride their bit patterns in U64 (`Wire for f32` and
-            // `Wire for f16` inject them so).
+            (self.port_type(), slot_type),
+            // `u64` storage: the narrower unsigned integers, the signed
+            // integers read by their bits, and the `f32` and `f16` bit
+            // patterns.
             (PortType::U64, PortType::U32 | PortType::I64 | PortType::I32
                 | PortType::U8 | PortType::U16 | PortType::I8 | PortType::I16
                 | PortType::F32 | PortType::F16)
-                | (PortType::F64, PortType::F32 | PortType::F16)
-                // Honest signed carrier: I64 storage serves the
-                // I64 slot and the sign-extended narrow signed
-                // projections.
+                // The signed carrier serves the narrower signed types.
                 | (PortType::I64, PortType::I32 | PortType::I8 | PortType::I16)
-                // Register views are free bitcasts: a word under
-                // any view satisfies a slot declaring any other
-                // (the consumer's declared lane typing IS the
-                // bitcast).
+                // A register word under any view serves a slot
+                // declaring any other.
                 | (
                     PortType::Reg128 | PortType::RegI8x16 | PortType::RegI16x8
                         | PortType::RegI32x4 | PortType::RegI64x2
@@ -746,6 +767,110 @@ impl Value {
                         | PortType::RegF16x8 | PortType::RegF32x4 | PortType::RegF64x2,
                 )
         )
+    }
+
+    /// Why this value, held in a `u64` or `i64` carrier, does not fit a
+    /// slot of the narrower type `slot_type`; `None` when it fits, and
+    /// for every type whose carrier has no narrower range.
+    ///
+    /// A narrow type shares its carrier with the widest type of its
+    /// kind (type_system.md §1.1), and everything that reads a narrow
+    /// wire relies on the carrier holding a value of the narrow type: a
+    /// node body truncates it, and native code reads the whole word. A
+    /// value outside the range would be read as two different numbers,
+    /// so it is refused wherever a value enters a narrow slot: a host
+    /// write, a binder's copy, a converter. This is the one test all of
+    /// them apply.
+    ///
+    /// - `u8`, `u16`, `u32`: a `u64` above the type's maximum.
+    /// - `i8`, `i16`, `i32`: an `i64` outside the type's range. `u64`
+    ///   storage is read as the `i64` with the same bits, as a signed
+    ///   port reads it.
+    /// - `f32`, `f16`: a `u64` that is not a bit pattern of the type,
+    ///   one above `u32::MAX` or `u16::MAX`.
+    ///
+    /// The text is the one the catalog's narrowing adapter fails with,
+    /// less the adapter's name: `__u64_to_u8` says "value 256 exceeds
+    /// u8::MAX (255)", and `__i64_to_i8` "value -129 out of i8 range
+    /// [-128, 127]".
+    pub fn out_of_range(&self, slot_type: PortType) -> Option<String> {
+        if self.fits_range(slot_type) {
+            None
+        } else {
+            Some(self.range_refusal(slot_type))
+        }
+    }
+
+    /// Whether this value fits a slot of type `slot_type`, by the rule
+    /// of [`Self::out_of_range`], as the one comparison a write makes:
+    /// true for every value but a `u64` or `i64` carrier outside a
+    /// narrower type's range.
+    #[inline]
+    pub(crate) fn fits_range(&self, slot_type: PortType) -> bool {
+        // `u64` storage of a signed type is the `i64` with its bits.
+        let (unsigned, signed) = match self {
+            Value::U64(n) => (Some(*n), *n as i64),
+            Value::I64(n) => (None, *n),
+            _ => return true,
+        };
+        match slot_type {
+            PortType::U8 => unsigned.is_none_or(|n| n <= u64::from(u8::MAX)),
+            PortType::U16 | PortType::F16 => unsigned.is_none_or(|n| n <= u64::from(u16::MAX)),
+            PortType::U32 | PortType::F32 => unsigned.is_none_or(|n| n <= u64::from(u32::MAX)),
+            PortType::I8 => i8::try_from(signed).is_ok(),
+            PortType::I16 => i16::try_from(signed).is_ok(),
+            PortType::I32 => i32::try_from(signed).is_ok(),
+            _ => true,
+        }
+    }
+
+    /// The text of [`Self::out_of_range`] for a value that does not fit.
+    #[cold]
+    #[inline(never)]
+    fn range_refusal(&self, slot_type: PortType) -> String {
+        Self::range_reason(slot_type, self.carried_number(slot_type))
+    }
+
+    /// Why the number `n` does not fit the narrow type `slot_type`, in
+    /// the words of the catalog's narrowing adapter
+    /// ([`Self::out_of_range`]).
+    #[cold]
+    pub(crate) fn range_reason(slot_type: PortType, n: i128) -> String {
+        let keyword = slot_type.to_keyword();
+        let above = |max: u64| format!("value {n} exceeds {keyword}::MAX ({max})");
+        let pattern = |bits: &str, max: u64| {
+            format!("value {n} is not an {keyword} bit pattern: it exceeds {bits}::MAX ({max})")
+        };
+        let outside =
+            |min: i64, max: i64| format!("value {n} out of {keyword} range [{min}, {max}]");
+        match slot_type {
+            PortType::U8 => above(u64::from(u8::MAX)),
+            PortType::U16 => above(u64::from(u16::MAX)),
+            PortType::U32 => above(u64::from(u32::MAX)),
+            PortType::F16 => pattern("u16", u64::from(u16::MAX)),
+            PortType::F32 => pattern("u32", u64::from(u32::MAX)),
+            PortType::I8 => outside(i64::from(i8::MIN), i64::from(i8::MAX)),
+            PortType::I16 => outside(i64::from(i16::MIN), i64::from(i16::MAX)),
+            PortType::I32 => outside(i64::from(i32::MIN), i64::from(i32::MAX)),
+            _ => format!("value {n} does not fit {keyword}"),
+        }
+    }
+
+    /// The number this carrier holds as a slot of type `slot_type` reads
+    /// it: the `i64` for a signed type, with `u64` storage read by its
+    /// bits, and the `u64` for every other, a narrow float's bit pattern
+    /// included. Zero for a value that is no integer carrier.
+    pub(crate) fn carried_number(&self, slot_type: PortType) -> i128 {
+        let signed = matches!(
+            slot_type,
+            PortType::I8 | PortType::I16 | PortType::I32 | PortType::I64
+        );
+        match self {
+            Value::U64(n) if signed => i128::from(*n as i64),
+            Value::U64(n) => i128::from(*n),
+            Value::I64(n) => i128::from(*n),
+            _ => 0,
+        }
     }
 
     /// Borrow a `VecI32` value as `&[i32]`. Panics on type mismatch.
@@ -2217,7 +2342,10 @@ pub trait PolydatNode: Send + Sync {
     ///   subsequent pulls with identical inputs reuse the
     ///   cache. For `SideChannel` nodes, this means the
     ///   side channel fires once per dirty-to-clean
-    ///   transition (not on every pull).
+    ///   transition (not on every pull), on every engine and
+    ///   in every provenance mode; one no input reaches is
+    ///   compile-constant and fires once, when its program is
+    ///   built (engines.md §3.1).
     /// - `Purity::Nondeterministic` nodes opt out of `node_clean`
     ///   caching at the construction tier (the assembler's
     ///   lifecycle classes mark them as nondeterministic,
@@ -2531,19 +2659,61 @@ impl<'a> ValueRef<'a> {
 mod satisfies_slot_tests {
     use super::*;
 
-    /// A float node output rides its bit pattern in `Value::U64`
-    /// (`Wire for f32` / `Wire for f16` inject it so), and a host may
-    /// write the materialised `Value::F64` instead; a float slot
-    /// accepts both, and a `U64` slot does not accept a float.
+    /// A narrow float slot holds its bit pattern in `Value::U64`
+    /// (`Wire for f32` / `Wire for f16` inject it so). An `f64` is not
+    /// one of its stored forms: its bits are not the narrow pattern.
     #[test]
-    fn float_slots_accept_the_bit_stuffed_and_materialised_forms() {
+    fn a_narrow_float_slot_takes_its_bit_pattern_and_not_an_f64() {
         let f32_bits = Value::U64(1.5f32.to_bits() as u64);
         let f16_bits = Value::U64(half::f16::from_f32(1.5).to_bits() as u64);
         assert!(f32_bits.satisfies_slot(PortType::F32));
         assert!(f16_bits.satisfies_slot(PortType::F16));
-        assert!(Value::F64(1.5).satisfies_slot(PortType::F32));
-        assert!(Value::F64(1.5).satisfies_slot(PortType::F16));
+        assert!(!Value::F64(1.5).satisfies_slot(PortType::F32));
+        assert!(!Value::F64(1.5).satisfies_slot(PortType::F16));
+        assert!(Value::F64(1.5).satisfies_slot(PortType::F64));
         assert!(!Value::F64(1.5).satisfies_slot(PortType::U64));
         assert!(!Value::Str("1.5".into()).satisfies_slot(PortType::F32));
+    }
+
+    /// A carrier fits a narrow slot up to the narrow type's edge and
+    /// not past it, and the refusal names the value and the type.
+    #[test]
+    fn a_carrier_fits_a_narrow_slot_up_to_its_edges() {
+        let fits = |v: Value, t: PortType| v.out_of_range(t).is_none();
+        assert!(fits(Value::U64(255), PortType::U8));
+        assert!(!fits(Value::U64(256), PortType::U8));
+        assert!(fits(Value::U64(65_535), PortType::U16));
+        assert!(!fits(Value::U64(65_536), PortType::U16));
+        assert!(fits(Value::U64(u64::from(u32::MAX)), PortType::U32));
+        assert!(!fits(Value::U64(u64::from(u32::MAX) + 1), PortType::U32));
+        assert!(fits(Value::I64(-128), PortType::I8));
+        assert!(!fits(Value::I64(-129), PortType::I8));
+        assert!(fits(Value::I64(127), PortType::I8));
+        assert!(!fits(Value::I64(128), PortType::I8));
+        assert!(fits(Value::I64(-32_768), PortType::I16));
+        assert!(!fits(Value::I64(-32_769), PortType::I16));
+        assert!(fits(Value::I64(i64::from(i32::MIN)), PortType::I32));
+        assert!(!fits(Value::I64(i64::from(i32::MIN) - 1), PortType::I32));
+        // `u64` storage of a signed type is read by its bits.
+        assert!(fits(Value::U64(u64::MAX), PortType::I8));
+        assert!(!fits(Value::U64(128), PortType::I8));
+        // The bit patterns of the narrow floats.
+        assert!(fits(Value::U64(u64::from(u32::MAX)), PortType::F32));
+        assert!(!fits(Value::U64(1 << 32), PortType::F32));
+        assert!(fits(Value::U64(u64::from(u16::MAX)), PortType::F16));
+        assert!(!fits(Value::U64(1 << 16), PortType::F16));
+        // The wide types, and a value that is no carrier of the type.
+        assert!(fits(Value::U64(u64::MAX), PortType::U64));
+        assert!(fits(Value::I64(i64::MIN), PortType::I64));
+        assert!(fits(Value::None, PortType::U8));
+        assert!(fits(Value::Str("x".into()), PortType::U8));
+        assert_eq!(
+            Value::U64(256).out_of_range(PortType::U8).as_deref(),
+            Some("value 256 exceeds u8::MAX (255)")
+        );
+        assert_eq!(
+            Value::I64(-129).out_of_range(PortType::I8).as_deref(),
+            Some("value -129 out of i8 range [-128, 127]")
+        );
     }
 }

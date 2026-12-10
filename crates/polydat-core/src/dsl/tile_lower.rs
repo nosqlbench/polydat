@@ -14,6 +14,11 @@
 //! compiles that body once at setup and re-runs it per tuple. The tile
 //! itself becomes a `tile_render` call over the hole wires and any
 //! wires a body imports.
+//!
+//! A tile reads the wires of the scope it is written in wherever they
+//! are declared (polytile.md §5.3), so the tiles of a statement list
+//! are lowered in the order `TileOrder` gives: each once every
+//! statement that declares a name it reads has been assembled.
 
 use std::collections::BTreeSet;
 
@@ -24,15 +29,16 @@ use crate::library::tile_render::{
     ChildSpec, HoleEncoding, HolePosition, HoleSource, TileOp, TileSpec,
 };
 
-use super::ast::{Expr, ForSource, ForSourceKind, TileDef, TileOptions, TilePiece};
+use super::ast::{Expr, ForSource, ForSourceKind, Statement, TileDef, TileOptions, TilePiece};
 use super::compile::Compiler;
-use super::refs::collect_expr_refs;
+use super::refs::{ProjectionRef, collect_expr_refs, collect_projection_refs};
 use super::tile::render_template;
 
 impl Compiler {
-    /// Lower a tile into encode bindings and a `tile_render` binding
-    /// named after the tile. Records the tile so later tiles can splice
-    /// it.
+    /// Lower a tile into hole bindings and a `tile_render` binding
+    /// named after the tile. Records the tile so the tiles lowered
+    /// after it, which are those that read it ([`TileOrder`]), can
+    /// splice it.
     pub(super) fn compile_tile(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -161,8 +167,10 @@ impl Compiler {
         }
     }
 
-    /// Replace splice holes, `${name}` where `name` is an earlier tile,
-    /// with that tile's pieces, recursively.
+    /// Replace splice holes, `${name}` where `name` is a tile already
+    /// lowered, with that tile's pieces, recursively. A tile is lowered
+    /// after every tile it reads ([`TileOrder`]), so the tile a hole
+    /// names is found wherever it is written.
     fn splice_tiles(
         &self,
         pieces: &[TilePiece],
@@ -235,6 +243,167 @@ impl Compiler {
             }
         }
         Ok(out)
+    }
+}
+
+/// When each tile of a statement list is lowered (polytile.md §5.3).
+///
+/// A hole, a branch condition and a projection, source and body, read
+/// the wires of the scope the tile is written in, and lowering types
+/// each of them from the wire it reads. A tile is therefore lowered
+/// once every statement that declares a name it reads has been
+/// assembled: where it stands when it reads nothing declared after it,
+/// and otherwise after the last such statement. A tile that reads
+/// another tile waits for that one, so a splice finds the tile it
+/// names wherever that tile is written. Tiles that read each other in
+/// a cycle are lowered in statement order, and the wire cycle is
+/// reported as any other is.
+///
+/// The names a tile binds keep the tile's own place among the scope's
+/// names, which the output pass declares in order, whenever it is
+/// lowered.
+pub(super) struct TileOrder {
+    /// `slots[i]` holds the statement indices of the tiles lowered
+    /// before statement `i` is assembled; the last slot is the end of
+    /// the list.
+    slots: Vec<Vec<usize>>,
+    /// For each tile whose own statement has been reached and which is
+    /// not lowered yet: its statement index, and the count of the
+    /// scope's names when the statement was reached.
+    marks: Vec<(usize, usize)>,
+}
+
+impl TileOrder {
+    /// The order for `statements`, with `producers` the producers a
+    /// projection source may name.
+    pub(super) fn of(statements: &[Statement], producers: &[super::traversal::Producer]) -> Self {
+        let tiles: Vec<(usize, &TileDef, BTreeSet<String>)> = statements
+            .iter()
+            .enumerate()
+            .filter_map(|(at, stmt)| match stmt {
+                Statement::Tile(tile) => {
+                    let mut reads = BTreeSet::new();
+                    collect_piece_refs(&tile.pieces, producers, &mut reads);
+                    Some((at, tile, reads))
+                }
+                _ => None,
+            })
+            .collect();
+        // The statement after which each tile can be lowered: its own
+        // to begin with, then the latest statement that declares a
+        // name it reads, and for a tile among those the statement that
+        // one waits for, until nothing moves.
+        let mut ready: Vec<usize> = tiles.iter().map(|(at, _, _)| *at).collect();
+        loop {
+            let mut moved = false;
+            for (k, (at, _, reads)) in tiles.iter().enumerate() {
+                let mut latest = ready[k];
+                for (j, stmt) in statements.iter().enumerate() {
+                    if j == *at || !reads.iter().any(|name| declares(stmt, name)) {
+                        continue;
+                    }
+                    let when = match tiles.iter().position(|(other, _, _)| *other == j) {
+                        Some(other) => ready[other],
+                        None => j,
+                    };
+                    latest = latest.max(when);
+                }
+                if latest != ready[k] {
+                    ready[k] = latest;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        // Within a slot a tile follows the tiles it reads, and
+        // statement order decides the rest.
+        let mut slots = vec![Vec::new(); statements.len() + 1];
+        let mut pending: Vec<usize> = (0..tiles.len()).collect();
+        while !pending.is_empty() {
+            let pick = pending
+                .iter()
+                .position(|&k| {
+                    !pending
+                        .iter()
+                        .any(|&other| other != k && tiles[k].2.contains(&tiles[other].1.name))
+                })
+                .unwrap_or(0);
+            let k = pending.remove(pick);
+            slots[ready[k] + 1].push(tiles[k].0);
+        }
+        TileOrder {
+            slots,
+            marks: Vec::new(),
+        }
+    }
+
+    /// Record that the tile statement at `at` has been reached with
+    /// `names` names bound in the scope so far.
+    pub(super) fn reach(&mut self, at: usize, names: usize) {
+        self.marks.push((at, names));
+    }
+
+    /// Move the names the tile at `at` bound, those from `start` on,
+    /// to where the tile's statement stands among `names`.
+    fn place(&mut self, at: usize, start: usize, names: &mut Vec<String>) {
+        let Some(pos) = self.marks.iter().position(|(tile, _)| *tile == at) else {
+            return;
+        };
+        let (_, mark) = self.marks.remove(pos);
+        if mark >= start {
+            return;
+        }
+        let bound = names.split_off(start);
+        for (tile, other) in &mut self.marks {
+            if *other > mark || (*other == mark && *tile > at) {
+                *other += bound.len();
+            }
+        }
+        names.splice(mark..mark, bound);
+    }
+}
+
+/// Whether `stmt` declares the wire `name`: a binding its targets, an
+/// extern and a tile their names, and a cursor its name and the wires
+/// its projections flatten to (`rows__partitions`).
+fn declares(stmt: &Statement, name: &str) -> bool {
+    match stmt {
+        Statement::Binding(b) => b.targets.iter().any(|t| t == name),
+        Statement::ExternPort(p) => p.name == name,
+        Statement::Tile(t) => t.name == name,
+        Statement::Cursor(c) => name
+            .strip_prefix(c.name.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("__")),
+        Statement::InputDecl(_)
+        | Statement::ModuleDef(_)
+        | Statement::Pragma { .. }
+        | Statement::For(_) => false,
+    }
+}
+
+impl Compiler {
+    /// Lower the tiles of `statements` that `order` places before
+    /// statement `slot`, each through `lower`, which a module body
+    /// uses to rewrite the tile against its caller first.
+    pub(super) fn lower_due_tiles(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        statements: &[Statement],
+        order: &mut TileOrder,
+        slot: usize,
+        lower: &mut dyn FnMut(&mut Compiler, &mut PolydatAssembler, &TileDef) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for at in std::mem::take(&mut order.slots[slot]) {
+            let Statement::Tile(tile) = &statements[at] else {
+                continue;
+            };
+            let start = self.all_names.len();
+            lower(self, asm, tile)?;
+            order.place(at, start, &mut self.all_names);
+        }
+        Ok(())
     }
 }
 
@@ -385,8 +554,9 @@ impl TileLowering {
                     let stream = StreamerValue::new(source.to_text(), comprehension.tree().clone())
                         .to_json();
                     let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, None);
+                    let reference = |name: &str| self.reference_type(asm, name, None);
                     let elements =
-                        super::traversal::element_types(&comprehension, &mut probe, &|_| None)
+                        super::traversal::element_types(&comprehension, &mut probe, &reference)
                             .map_err(|e| {
                                 format!(
                                     "tile '{}': projection `for {}`: {e}",
@@ -397,9 +567,21 @@ impl TileLowering {
                     // Generator-call sources are expressions over the
                     // enclosing scope: each compiles to a wire here and
                     // its value reaches the render node as an input, so
-                    // the projection needs no kernel of its own.
+                    // the projection needs no kernel of its own. A
+                    // placeholder that is a whole source and names a
+                    // wire of the scope reads that wire the same way;
+                    // one that names nothing here is left to the
+                    // evaluator, which reads it as None.
                     let mut generators = Vec::new();
-                    for (name, expr_text) in generator_clauses(&comprehension) {
+                    for ScopeClause {
+                        element: name,
+                        expr: expr_text,
+                        placeholder,
+                    } in generator_clauses(&comprehension)
+                    {
+                        if placeholder && scope_wire_type(asm, &expr_text).is_none() {
+                            continue;
+                        }
                         if expr_text.contains('{') {
                             return Err(format!(
                                 "tile '{}': projection `for {}`: generator `{expr_text}` uses a `{{name}}` placeholder; \
@@ -426,12 +608,7 @@ impl TileLowering {
                                 )
                             })?;
                         let idx = self.push_input(wire);
-                        let ty = elements
-                            .iter()
-                            .find(|(n, _)| *n == name)
-                            .map(|(_, t)| t.to_keyword())
-                            .unwrap_or("str");
-                        generators.push((name, idx, ty.to_string()));
+                        generators.push((name, idx));
                     }
                     let mut ctx = BodyContext {
                         elements,
@@ -538,6 +715,36 @@ impl TileLowering {
             Ok(e) => Ok(self.infer_type(compiler, asm, &e, ctx)),
             Err(_) => compiler.probe_element_type(expr),
         }
+    }
+
+    /// The element type of a projection source that is one name of the
+    /// scope the projection is written in (for_traversal.md §3.3), as a
+    /// `for` statement types the same source: by the wire the name
+    /// reads ([`super::traversal::reference_element`]), which inside a
+    /// projection body is an element of the enclosing projection or a
+    /// wire of the enclosing scope. `None` for a name the scope does
+    /// not have, and for a wire whose values are typed by the probe.
+    fn reference_type(
+        &self,
+        asm: &PolydatAssembler,
+        name: &str,
+        ctx: Option<&BodyContext>,
+    ) -> Option<PortType> {
+        let enclosing = ctx.and_then(|ctx| {
+            ctx.elements
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, t)| *t)
+                .or_else(|| {
+                    ctx.cascade
+                        .iter()
+                        .find(|(n, _, _)| n == name)
+                        .and_then(|(_, _, t)| PortType::from_keyword(t))
+                })
+        });
+        enclosing
+            .or_else(|| scope_wire_type(asm, name))
+            .and_then(super::traversal::reference_element)
     }
 
     /// Type one hole (polytile.md §4): the declared type wins and must be
@@ -720,7 +927,9 @@ impl TileLowering {
     /// A hole inside a projection body: a binding of the child program
     /// whose value the render node encodes at the hole. Outer names it
     /// references cascade in as render node inputs, typed by the
-    /// parent's wire.
+    /// parent's wire; a projection it reads of a cursor outside the
+    /// body (`rows.partitions`) cascades by the wire its levels flatten
+    /// to, as it does into a `for` body.
     fn body_hole(
         &mut self,
         compiler: &mut Compiler,
@@ -732,6 +941,7 @@ impl TileLowering {
     ) -> Result<HoleSource, String> {
         let mut refs = BTreeSet::new();
         collect_expr_refs(expr, &mut refs);
+        refs.extend(projection_wires(expr));
         for r in refs {
             self.cascade_ref(asm, r, ctx);
         }
@@ -768,15 +978,7 @@ impl TileLowering {
         {
             return;
         }
-        // An extern carries its declared type; a coordinate input is u64.
-        let ty = asm.node_output_type(&r).or_else(|| {
-            if asm.input_names().iter().any(|n| *n == r) {
-                Some(asm.input_type(&r).unwrap_or(PortType::U64))
-            } else {
-                None
-            }
-        });
-        if let Some(ty) = ty {
+        if let Some(ty) = scope_wire_type(asm, &r) {
             let idx = self.push_input(r.clone());
             ctx.cascade.push((r, idx, ty.to_keyword().to_string()));
         }
@@ -882,8 +1084,9 @@ impl TileLowering {
         self.check_bounded(&comprehension, &source.to_text())?;
         self.check_predicates(&comprehension, &source.to_text())?;
         let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, Some(&*ctx));
+        let reference = |name: &str| self.reference_type(asm, name, Some(&*ctx));
         let nested_elements =
-            super::traversal::element_types(&comprehension, &mut probe, &|_| None).map_err(
+            super::traversal::element_types(&comprehension, &mut probe, &reference).map_err(
                 |e| {
                     format!(
                         "tile '{}': nested projection `for {}`: {e}",
@@ -893,9 +1096,13 @@ impl TileLowering {
                 },
             )?;
         // Generator expressions of the nested source read the scope's
-        // wires; they must reach the body program too.
-        for (_, expr_text) in generator_clauses(&comprehension) {
-            if let Ok(expr) = super::tile::parse_hole_expr(&expr_text) {
+        // wires; they must reach the body program too, and so must the
+        // wire of a projection that is a whole source.
+        for projection in comprehension.source_projections() {
+            self.cascade_ref(asm, projection.wire(), ctx);
+        }
+        for clause in generator_clauses(&comprehension) {
+            if let Ok(expr) = super::tile::parse_hole_expr(&clause.expr) {
                 let mut refs = BTreeSet::new();
                 collect_expr_refs(&expr, &mut refs);
                 for r in refs {
@@ -1047,6 +1254,17 @@ impl TileLowering {
     }
 }
 
+/// The type of the wire `name` in the program `asm` assembles: a node's
+/// output type, an extern's declared type, and `u64` for a coordinate
+/// input. `None` when the program has no such wire.
+fn scope_wire_type(asm: &PolydatAssembler, name: &str) -> Option<PortType> {
+    asm.node_output_type(name).or_else(|| {
+        asm.input_names()
+            .contains(&name)
+            .then(|| asm.input_type(name).unwrap_or(PortType::U64))
+    })
+}
+
 /// Counts over a skeleton for `explain tiles`.
 #[derive(Default)]
 struct SkeletonShape {
@@ -1082,9 +1300,18 @@ impl SkeletonShape {
     }
 }
 
+/// The wires the projections `expr` reads flatten to
+/// (`rows.partitions` reads `rows__partitions`).
+fn projection_wires(expr: &Expr) -> Vec<String> {
+    let mut projections = Vec::new();
+    collect_projection_refs(expr, &mut projections);
+    projections.iter().map(ProjectionRef::wire).collect()
+}
+
 /// Wire names a run of pieces references: hole expressions, branch
-/// conditions, `{name}` placeholders in nested projection sources, and
-/// the wires their generator expressions read.
+/// conditions, `{name}` placeholders in nested projection sources, the
+/// wires their generator expressions read, and the wire of each
+/// projection read anywhere among them.
 fn collect_piece_refs(
     pieces: &[TilePiece],
     producers: &[super::traversal::Producer],
@@ -1093,7 +1320,10 @@ fn collect_piece_refs(
     for p in pieces {
         match p {
             TilePiece::Static(_) => {}
-            TilePiece::Hole(h) => collect_expr_refs(&h.expr, out),
+            TilePiece::Hole(h) => {
+                collect_expr_refs(&h.expr, out);
+                out.extend(projection_wires(&h.expr));
+            }
             TilePiece::Branch {
                 cond,
                 then,
@@ -1101,6 +1331,7 @@ fn collect_piece_refs(
                 ..
             } => {
                 collect_expr_refs(cond, out);
+                out.extend(projection_wires(cond));
                 collect_piece_refs(then, producers, out);
                 if let Some(o) = otherwise {
                     collect_piece_refs(o, producers, out);
@@ -1114,8 +1345,9 @@ fn collect_piece_refs(
                     out.insert(n.clone());
                 }
                 if let Ok(c) = super::traversal::resolve_source(source, producers) {
-                    for (_, expr_text) in generator_clauses(&c) {
-                        if let Ok(expr) = super::tile::parse_hole_expr(&expr_text) {
+                    out.extend(c.source_projections().iter().map(ProjectionRef::wire));
+                    for clause in generator_clauses(&c) {
+                        if let Ok(expr) = super::tile::parse_hole_expr(&clause.expr) {
                             collect_expr_refs(&expr, out);
                         }
                     }
@@ -1126,25 +1358,88 @@ fn collect_piece_refs(
     }
 }
 
-/// `(element, expression)` for each generator-call clause.
-fn generator_clauses(c: &crate::iteration::comprehension::Comprehension) -> Vec<(String, String)> {
+/// A clause whose source is an expression over the scope a projection
+/// is written in.
+struct ScopeClause {
+    /// The element the clause binds.
+    element: String,
+    /// The expression: a generator call, or the name a placeholder
+    /// reads.
+    expr: String,
+    /// Whether the source is a placeholder (`{name}`) rather than a
+    /// generator call.
+    placeholder: bool,
+}
+
+/// The clauses of `c` that read the scope the projection is written
+/// in: each generator-call clause, and each clause whose whole source
+/// is a placeholder of one plain name, which reads what the bare name
+/// reads (comprehension_forms.md §3.1.5). A source that is one name an
+/// earlier clause of the same product binds reads that element, bare
+/// or as a placeholder, so it is the evaluator's, as it is in a `for`;
+/// so is a placeholder of a composed name.
+fn generator_clauses(c: &crate::iteration::comprehension::Comprehension) -> Vec<ScopeClause> {
+    let mut out = Vec::new();
+    collect_scope_clauses(c, &[], &mut out);
+    out
+}
+
+/// [`generator_clauses`] under `prior`, the names the clauses before
+/// `c` in the products around it bind: what the evaluator holds in
+/// front of the scope when it reads `c`'s sources.
+fn collect_scope_clauses(
+    c: &crate::iteration::comprehension::Comprehension,
+    prior: &[String],
+    out: &mut Vec<ScopeClause>,
+) {
     use crate::iteration::comprehension::Comprehension as K;
     use crate::iteration::comprehension::source::Source;
-    let mut out = Vec::new();
+    let element = |read: &str| prior.iter().any(|name| name == read);
     match c {
         K::Clause {
             name,
             source: Source::Generator { expr, .. },
-        } => out.push((name.clone(), expr.clone())),
-        K::Clause { .. } => {}
-        K::Cartesian { children } | K::Zip { children, .. } | K::Union { children } => {
-            for ch in children {
-                out.extend(generator_clauses(ch));
+        } => {
+            if !element(expr.trim()) {
+                out.push(ScopeClause {
+                    element: name.clone(),
+                    expr: expr.clone(),
+                    placeholder: false,
+                });
             }
         }
-        K::Filter { child, .. } | K::Order { child, .. } => out.extend(generator_clauses(child)),
+        K::Clause {
+            name,
+            source: Source::WorkloadParamList { name: read, .. },
+        } => {
+            let read = read.trim();
+            if super::traversal::is_plain_name(read) && !element(read) {
+                out.push(ScopeClause {
+                    element: name.clone(),
+                    expr: read.to_string(),
+                    placeholder: true,
+                });
+            }
+        }
+        K::Clause { .. } => {}
+        // Each child of a product is read with the elements of the
+        // children before it bound.
+        K::Cartesian { children } => {
+            let mut bound = prior.to_vec();
+            for ch in children {
+                collect_scope_clauses(ch, &bound, out);
+                bound.extend(ch.coordinate_names());
+            }
+        }
+        K::Zip { children, .. } | K::Union { children } => {
+            for ch in children {
+                collect_scope_clauses(ch, prior, out);
+            }
+        }
+        K::Filter { child, .. } | K::Order { child, .. } => {
+            collect_scope_clauses(child, prior, out)
+        }
     }
-    out
 }
 
 /// Every filter predicate in a comprehension.

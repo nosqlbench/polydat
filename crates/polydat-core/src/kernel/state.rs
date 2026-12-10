@@ -642,6 +642,18 @@ impl PolydatKernel {
         self.state.set_inputs(&coords[..n]);
     }
 
+    /// Put one coordinate and leave the others unwritten
+    /// ([`Kernel::put`](crate::kernel::Kernel::put)).
+    pub fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
+        let index = coordinate.index();
+        assert!(
+            index < self.program.coord_count(),
+            "coordinate {index} is not one of this kernel's {}",
+            self.program.coord_count()
+        );
+        self.state.set_coordinate(index, value);
+    }
+
     /// Set an extern by name on the owned state. The compiled kernels
     /// offer the same call, so a host drives every engine alike.
     pub fn set_input(&mut self, name: &str, value: Value) -> Result<(), crate::kernel::WriteError> {
@@ -655,8 +667,9 @@ impl PolydatKernel {
     }
 
     /// [`Self::set_input`] by input index, as `find_input` numbers them.
-    /// The one write rule of every engine: the value satisfies the
-    /// declared type or is `None`, and a coordinate is not written here.
+    /// The one write rule of every engine (`WriteError::check`): the
+    /// value is a stored form of the declared type and fits it, or is
+    /// `None`, and a coordinate is not written here.
     pub fn set_input_at(
         &mut self,
         idx: usize,
@@ -702,14 +715,8 @@ impl PolydatKernel {
                 slot: name.to_string(),
             });
         }
-        if let Some(declared) = self.program.input_slot_type_by_idx(idx)
-            && !value.satisfies_slot(declared)
-        {
-            return Err(WriteError::TypeMismatch {
-                slot: name.to_string(),
-                expected: declared,
-                got: value.port_type(),
-            });
+        if let Some(declared) = self.program.input_slot_type_by_idx(idx) {
+            WriteError::check(name, declared, &value)?;
         }
         self.state.set_input(idx, value);
         Ok(())
@@ -1064,10 +1071,17 @@ impl PolydatKernel {
     /// rest from `outer`. The order matters: the values must be in
     /// before `refresh_scope_coordinates` runs, so the own-coord
     /// snapshot sees them.
+    ///
+    /// Each binding is a typed write (`set_input_at`), as
+    /// `kernel::bind_under` makes it on every engine. This path cannot
+    /// return an error, so a binding its input refuses fails the
+    /// construction here, as a failed wiring does.
     fn bind_under(&mut self, outer: &dyn crate::kernel::Kernel, iter_bindings: &[(String, Value)]) {
         for (var, value) in iter_bindings {
-            if let Some(idx) = self.program.find_input(var) {
-                self.state.set_input(idx, value.clone());
+            if let Some(idx) = self.program.find_input(var)
+                && let Err(e) = self.set_input_at(idx, value.clone())
+            {
+                panic!("{e}");
             }
         }
         self.materialize_wiring_from_outer(outer);
@@ -1165,7 +1179,9 @@ impl PolydatKernel {
                 continue;
             }
             if child.input_index(&entry.name).is_some() {
-                child.bind_input_cell(&entry.name, entry.cell.clone());
+                child
+                    .bind_input_cell(&entry.name, entry.cell.clone(), entry.port_type)
+                    .map_err(crate::KernelError::Write)?;
                 attached_names.insert(entry.name);
             } else {
                 transit_forward.push(entry);
@@ -1240,7 +1256,16 @@ impl PolydatKernel {
                         .map_err(crate::KernelError::Write)?;
                 }
             } else if let Some(cell) = outer.output_cell(&name) {
-                child.bind_input_cell(&name, cell);
+                // The cell carries the output's values, of the type the
+                // parent's program gives the output. A `dyn` type is
+                // given where the parent reports none, which no narrow
+                // slot admits.
+                let holds = outer
+                    .output_type(&name)
+                    .unwrap_or(crate::ast::PortType::Dyn);
+                child
+                    .bind_input_cell(&name, cell, holds)
+                    .map_err(crate::KernelError::Write)?;
                 attached_names.insert(name.to_string());
             } else if let Some(value) = outer_scope.lookup(&name) {
                 copy_from_parent(child, inner_idx, &name, value)

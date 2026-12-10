@@ -37,9 +37,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
-/// Finalized SIMD kernel entry points. The owning [`JITModule`] is
-/// kept alive alongside the pointers (dropping it would unmap the
-/// code pages).
+/// Finalized SIMD kernel entry points, with the [`JITModule`] that
+/// owns their code. The set is built once per process and lives in a
+/// static, so its code stays mapped for the life of the process.
 pub struct SimdKernels {
     /// Dot product of two `f32` slices of the given length.
     pub dot_f32: unsafe extern "C" fn(*const f32, *const f32, u64) -> f32,

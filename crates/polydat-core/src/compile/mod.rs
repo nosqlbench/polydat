@@ -199,25 +199,79 @@ macro_rules! kernel_accessors {
             self.core.pull_at(index)
         }
 
-        /// The coordinates of a pending write, applied once: a pull
-        /// after the first in a round finds nothing written and skips
-        /// the comparison. The round itself begins in the core, which
-        /// clears the pending flag.
+        /// The coordinates the host put, applied once per put: each
+        /// one written is a change, with no comparison of values. A
+        /// write of something else (an extern, a cursor) leaves the
+        /// coordinates as they are and writes none of them. The round
+        /// itself begins in the core, which clears the pending flag.
         #[inline]
         fn apply_pending_coords(&mut self) {
-            if self.core.drive.stale {
-                let coords = std::mem::take(&mut self.core.drive.coords);
-                self.$set_coords(&coords);
-                self.core.drive.coords = coords;
+            if self.core.drive.stale && self.core.drive.put {
+                self.put_pending();
             }
         }
 
-        /// `eval` through the `Kernel` trait: the pending coordinates,
-        /// then every step.
+        /// Write the coordinates the host put together, each read from
+        /// the pending record by index: the record is not moved out and
+        /// back, which would leave a vector to drop on the pull path.
+        #[inline]
+        fn put_pending(&mut self) {
+            self.core.drive.put = false;
+            // Begins the put: a kernel with a changed-input mask
+            // clears it here, and writes nothing.
+            self.$set_coords(&[]);
+            let count = self
+                .core
+                .drive
+                .coords
+                .len()
+                .min(self.core.externs.coordinate_slots());
+            for i in 0..count {
+                let c = self.core.drive.coords[i];
+                self.put_coord(i, c);
+            }
+        }
+
+        /// Put one coordinate now: its register is written and its
+        /// dependents are not current, and no other coordinate is
+        /// touched (`Kernel::put`).
+        #[inline]
+        fn put_coordinate(&mut self, index: usize, value: u64) {
+            self.put_coord(index, value);
+            self.core.drive.put_one(index, value);
+        }
+
+        /// The plan for putting the coordinates at `slots` together:
+        /// the steps that read any of them, each once.
+        fn put_plan(&self, slots: &[usize]) -> crate::kernel::PutPlan {
+            crate::kernel::PutPlan::over(slots, |slot| {
+                self.core.dirty.get(slot).map_or(&[], Vec::as_slice)
+            })
+        }
+
+        /// Put a plan's coordinates: the registers, then the plan's
+        /// steps marked not current, once, and the coordinates noted
+        /// as written where the kernel keeps a changed-input mask.
+        #[inline]
+        fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+            for (&slot, &value) in plan.slots.iter().zip(values) {
+                self.core.buffer[slot] = value;
+                self.core.drive.put_one(slot, value);
+            }
+            for &step in &plan.dependents {
+                self.core.clean[step] = false;
+            }
+            self.note_put(&plan.mask);
+        }
+
+        /// `eval` through the `Kernel` trait: the coordinates the host
+        /// put, if it put any since they were last applied, then every
+        /// step.
         fn eval_pending(&mut self) {
-            let coords = std::mem::take(&mut self.core.drive.coords);
-            self.eval(&coords);
-            self.core.drive.coords = coords;
+            if self.core.drive.put {
+                self.put_pending();
+            }
+            self.eval(&[]);
         }
 
         /// The kernel's externs by name and declared type.
@@ -317,6 +371,43 @@ pub(crate) fn is_literal_constant(node: &dyn crate::ast::PolydatNode) -> bool {
     meta.name.starts_with("const_") && meta.wire_inputs().is_empty()
 }
 
+/// Whether `node` is a side channel: it declares
+/// [`Purity::SideChannel`](crate::ast::Purity::SideChannel), so a run
+/// of it is observed outside the kernel.
+///
+/// # When a side channel runs
+///
+/// Every engine, in every provenance mode, runs a side channel by the
+/// one evaluation rule (engines.md §3.1, runtime_model.md R1) and by
+/// nothing else, because a run more or a run fewer is seen:
+///
+/// - A side channel no input reaches is compile-constant. It runs once,
+///   when its program is built, as every compile-constant step does,
+///   and no kernel of the program runs it again: not a pull, an `eval`,
+///   a write, `invalidate_all`, a kernel created from the program, or a
+///   fork.
+/// - Any other side channel is not current in a new kernel, and stops
+///   being current when an input in its provenance changes or the host
+///   calls `invalidate_all`. It runs once at the first read, a `pull`
+///   or an `eval`, whose cone contains it while it is not current, and
+///   is current from then on.
+/// - A volatile side channel, one under a `volatile` binding or
+///   downstream of a nondeterministic node, is never current across
+///   reads, so it runs once in every read whose cone contains it.
+///
+/// A provenance mode may rerun a current *pure* step, since nothing
+/// sees that. It may not rerun a current side channel, so each
+/// compiled engine keeps a side channel's currency in every mode: the
+/// closure tier and the hybrid consult a side channel's clean flag
+/// even where they consult no pure step's (`run_order`, `run_fresh`),
+/// and pure native keeps a side channel in a fusion unit of its own
+/// whose flag only a write to an input it depends on, or
+/// `invalidate_all`, clears (`jit::kernels`). The interpreter keeps a
+/// clean flag per node in its one mode.
+pub(crate) fn is_side_channel(node: &dyn crate::ast::PolydatNode) -> bool {
+    matches!(node.purity(), crate::ast::Purity::SideChannel { .. })
+}
+
 /// The highest tier a node can reach, given the types of the wires
 /// feeding it: the one answer to a question four places were asking
 /// separately.
@@ -403,6 +494,36 @@ pub(crate) fn slot_provenance(
 pub(crate) struct Drive {
     pub(crate) coords: Vec<u64>,
     pub(crate) stale: bool,
+    /// The host put the coordinates and the kernel has not applied
+    /// them yet. A put is a change of each register it writes,
+    /// whatever the value, so the coordinates are applied once per
+    /// put and never again: applying them a second time would be a
+    /// put the host did not make.
+    pub(crate) put: bool,
+}
+
+impl Drive {
+    /// The host put the leading coordinates: they are pending until the
+    /// next read applies them.
+    #[inline]
+    pub(crate) fn put_all(&mut self, coords: &[u64]) {
+        self.coords.clear();
+        self.coords.extend_from_slice(coords);
+        self.stale = true;
+        self.put = true;
+    }
+
+    /// The host put coordinate `index` alone, and the kernel has
+    /// written its register: a write is pending evaluation, and the
+    /// record of the coordinates last put together follows the
+    /// register, so a pending put of them all carries this value.
+    #[inline]
+    pub(crate) fn put_one(&mut self, index: usize, value: u64) {
+        self.stale = true;
+        if let Some(pending) = self.coords.get_mut(index) {
+            *pending = value;
+        }
+    }
 }
 
 /// The slot surface of a compiled kernel: the extended API, over and
@@ -546,9 +667,16 @@ macro_rules! impl_kernel_trait {
                 self.core.engine
             }
             fn set_inputs(&mut self, coords: &[u64]) {
-                self.core.drive.coords.clear();
-                self.core.drive.coords.extend_from_slice(coords);
-                self.core.drive.stale = true;
+                self.core.drive.put_all(coords);
+            }
+            fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
+                let index = coordinate.index();
+                assert!(
+                    index < self.core.externs.coordinate_count(),
+                    "coordinate {index} is not one of this kernel's {}",
+                    self.core.externs.coordinate_count()
+                );
+                self.put_coordinate(index, value);
             }
             fn set_input(
                 &mut self,
@@ -707,14 +835,19 @@ macro_rules! impl_kernel_trait {
             fn input_port_type(&self, name: &str) -> Option<crate::ast::PortType> {
                 self.core.externs.input_port_type(name)
             }
-            fn bind_input_cell(&mut self, name: &str, cell: crate::kernel::SharedCell) -> bool {
-                let Some(slot) = self.core.externs.bind_cell(name, cell) else {
-                    return false;
+            fn bind_input_cell(
+                &mut self,
+                name: &str,
+                cell: crate::kernel::SharedCell,
+                holds: crate::ast::PortType,
+            ) -> Result<bool, crate::kernel::WriteError> {
+                let Some(slot) = self.core.externs.bind_cell(name, cell, holds)? else {
+                    return Ok(false);
                 };
                 // The slot's value is the cell's from the next refresh,
                 // so everything downstream of it reruns.
                 self.core.dirty_input(slot);
-                true
+                Ok(true)
             }
             fn attach_shared_cell(
                 &mut self,
@@ -727,7 +860,7 @@ macro_rules! impl_kernel_trait {
                 mut self: Box<Self>,
             ) -> std::sync::Arc<dyn crate::kernel::KernelProgram> {
                 self.mark_all_dirty();
-                self.core.drive.stale = true;
+                self.core.invalidate_all();
                 std::sync::Arc::new(crate::kernel::SharedKernel(*self))
             }
             fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
@@ -842,6 +975,13 @@ macro_rules! impl_kernel_trait {
         }
 
         impl crate::kernel::KernelInternals for $ty {
+            fn plan_put(&self, slots: &[usize]) -> crate::kernel::PutPlan {
+                self.put_plan(slots)
+            }
+            #[inline]
+            fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+                $ty::put_planned(self, plan, values);
+            }
             fn set_write_throughs(&mut self, pairs: Vec<(String, String)>) {
                 self.core.externs.set_write_throughs(pairs);
             }
@@ -890,6 +1030,9 @@ macro_rules! impl_kernel_trait {
             fn reset_to_program(&mut self) {
                 self.core.externs.reset_to_program(&mut self.core.buffer);
                 self.mark_all_dirty();
+                // Nothing is current but what the build folded, whatever
+                // the kernel that became the program had run.
+                self.core.invalidate_all();
             }
         }
     };
@@ -947,21 +1090,18 @@ macro_rules! shared_core_methods {
             self.validate_refs();
         }
 
-        /// Axiom S9: every reference pair in the buffer names the
-        /// scratch entry that owns it. A slot is skipped when nothing
-        /// has been published into it — its step has not run, or it
-        /// carries `None`.
+        /// Axiom S9(a): every scratch-backed reference pair in the
+        /// buffer names the scratch entry that owns it. The pairs are
+        /// published when the core is built (`publish_scratch_refs`)
+        /// and again by every step that writes its entry, so this holds
+        /// for a step that has not run and for one whose output is
+        /// `None`, which leaves its entry and its pair as they were.
         ///
         /// Gated to `debug_assertions` to match its call sites, which
         /// compile out in release.
         #[cfg(debug_assertions)]
         fn validate_refs(&self) {
             for &(slot, idx) in &self.ref_scratch {
-                let unpublished = self.none[slot]
-                    || matches!(self.slot_step.get(slot), Some(Some(step)) if self.ran[*step] == 0);
-                if unpublished {
-                    continue;
-                }
                 let (p, l) = self.scratch[idx].ptr_len();
                 assert!(
                     self.buffer[slot] == p && self.buffer[slot + 1] == l,
@@ -1112,8 +1252,17 @@ macro_rules! shared_core_methods {
             }
         }
 
+        /// Every step is not current, except the compile-constant
+        /// ones: those ran when the program was built and are current
+        /// for good, so nothing a host does to a kernel runs a constant
+        /// side channel again ([`crate::compile::is_side_channel`]).
+        /// What a host's `invalidate_all` does, and the state a kernel
+        /// created from a shared program starts in.
         fn invalidate_all(&mut self) {
             self.clean.fill(false);
+            for &i in self.constant_steps.iter() {
+                self.clean[i] = true;
+            }
             self.all_ran = false;
             self.drive.stale = true;
         }
@@ -1275,12 +1424,27 @@ macro_rules! shared_core_methods {
             }
         }
 
-        fn republish_refs(&mut self) {
+        /// Point every scratch-backed reference pair at the scratch
+        /// entry that owns it (axiom S3). A core does this when it is
+        /// built, so a pair names its entry before its step first
+        /// writes it: empty until then, and never a null pointer. A
+        /// step whose first evaluation answers `None` publishes
+        /// nothing, and the mask that says so is cleared whole when the
+        /// last `None` leaves the kernel (`refresh_any_none`); the pair
+        /// such a slot is left holding is this one.
+        fn publish_scratch_refs(&mut self) {
             for &(slot, idx) in &self.ref_scratch {
                 let (p, l) = self.scratch[idx].ptr_len();
                 self.buffer[slot] = p;
                 self.buffer[slot + 1] = l;
             }
+        }
+
+        /// Every pair into storage this core owns, published again: a
+        /// clone's scratch entries and stored extern values are its
+        /// own, at other addresses than the original's.
+        fn republish_refs(&mut self) {
+            self.publish_scratch_refs();
             self.externs.seed(&mut self.buffer, None);
         }
 

@@ -1014,16 +1014,46 @@ impl PolydatState {
         self.write_coordinates(coords);
     }
 
+    /// A write of the coordinates. Putting a value is a change of the
+    /// register whatever the value: the dependents of every coordinate
+    /// written are not current, with no comparison against the value
+    /// replaced. The dependent lists are the signal, on every engine
+    /// (runtime_model.md, Terms, "Change").
     fn write_coordinates(&mut self, coords: &[u64]) {
         for (i, &c) in coords.iter().enumerate().take(self.core.inputs.len()) {
-            self.core.inputs[i] = Value::U64(c);
-            // Unconditional invalidation: the write itself is the
-            // signal — see `set_input` for the rationale.
-            if i < self.input_dependents.len() {
-                for &node_idx in &self.input_dependents[i] {
-                    self.core.node_clean[node_idx] = false;
-                }
+            self.set_coordinate(i, c);
+        }
+    }
+
+    /// Put coordinate `index` alone: its register takes `value` and
+    /// its dependents are not current; no other coordinate is written.
+    #[inline]
+    pub(crate) fn set_coordinate(&mut self, index: usize, value: u64) {
+        self.core.inputs[index] = Value::U64(value);
+        if let Some(dependents) = self.input_dependents.get(index) {
+            for &node_idx in dependents {
+                self.core.node_clean[node_idx] = false;
             }
+        }
+    }
+
+    /// The plan for putting the coordinates at `slots` together: the
+    /// nodes that read any of them, each once.
+    pub(crate) fn plan_put(&self, slots: &[usize]) -> crate::kernel::PutPlan {
+        crate::kernel::PutPlan::over(slots, |slot| {
+            self.input_dependents.get(slot).map_or(&[], Vec::as_slice)
+        })
+    }
+
+    /// Put a plan's coordinates: the registers, then the plan's nodes
+    /// marked not current, once.
+    #[inline]
+    pub(crate) fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+        for (&slot, &value) in plan.slots.iter().zip(values) {
+            self.core.inputs[slot] = Value::U64(value);
+        }
+        for &node in &plan.dependents {
+            self.core.node_clean[node] = false;
         }
     }
 
@@ -1344,8 +1374,8 @@ impl ProvScanState {
         let mut mask = crate::kernel::ProvMask::empty();
         for (i, &c) in coords.iter().enumerate().take(self.core.inputs.len()) {
             self.core.inputs[i] = Value::U64(c);
-            // Unconditional: writing the input IS the
-            // invalidation signal regardless of value equality.
+            // The write is the signal: the mask takes every
+            // coordinate written, whatever its value.
             mask.set(i);
         }
         if !mask.is_zero() {

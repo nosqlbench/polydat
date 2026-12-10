@@ -361,12 +361,17 @@ rerun of one. On pure native code a side channel is a fusion unit by
 itself as well, and a volatile node never shares a unit with a
 non-volatile one; a volatile step's unit is cleared at every read and
 at every write (R1.v). A side
-channel runs at every evaluation in which it is not current, which on
-that tier means every pull of a cone containing it. A node with no kit
+channel runs at the first read whose cone contains it while it is not
+current, on that tier as on the others and in both of its provenance
+modes ([engines.md](engines.md) §3.1). A node with no kit
 stays interpreted, and only such a node keeps a program off pure
 native code. The kits a function calls are
 kept alive beside its code (`JitCode`), shared by every kernel
-compiled from the program.
+compiled from the program. The code itself is mapped as long as
+something holds an entry point into it, a kernel, a fork, or a cone
+node of an interpreter program, and is unmapped when the last of them
+is dropped: a process that builds and drops kernels keeps the code of
+the kernels it still has.
 
 A slot call costs what the closure step it replaces cost, less the
 step runner: one helper call, a gather and a scatter through the frame.
@@ -435,7 +440,10 @@ citations a SAFETY comment or a test needs are:
 - **S9(a)** — after every run, every scratch-backed `Ref2` slot equals
   its entry's current `(ptr, len)`, in debug builds. A pair into
   interned bytes or a borrowed boundary value is not scratch-backed and
-  is not checked.
+  is not checked. Every kernel publishes each pair when it is built, so
+  the slot of a step that has not run, or whose only evaluations
+  answered `None`, names its own empty entry and never holds a null
+  pointer.
 
 ## 8. Boundaries
 

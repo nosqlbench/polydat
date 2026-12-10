@@ -593,16 +593,24 @@ impl Externs {
     /// `shared` outputs and its binder calls the state directly.
     ///
     /// `seen` is cleared, so the next refresh takes the cell's value.
+    ///
+    /// `holds` is the type of the values the cell carries. A refresh
+    /// takes them unchecked, so a narrow slot refuses here a cell whose
+    /// values it cannot hold (`WriteError::check_cell`).
     pub(crate) fn bind_cell(
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-    ) -> Option<usize> {
-        let &i = self.by_name.get(name)?;
+        holds: PortType,
+    ) -> Result<Option<usize>, WriteError> {
+        let Some(&i) = self.by_name.get(name) else {
+            return Ok(None);
+        };
         let s = &mut self.slots[i];
+        WriteError::check_cell(&s.name, s.ty, holds)?;
         s.cell = Some(cell);
         s.seen = None;
-        Some(s.slot)
+        Ok(Some(s.slot))
     }
 
     /// The cells this kernel's `shared` bindings are bound to.
@@ -1008,9 +1016,10 @@ impl Externs {
         }
     }
 
-    /// The one write rule of every engine: the value satisfies the
-    /// declared type (a carrier's bit-stuffed forms included) or is
-    /// `None`, which clears the extern.
+    /// The one write rule of every engine (`WriteError::check`): the
+    /// value is a stored form of the declared type (a carrier's
+    /// bit-stuffed forms included) and fits it, or is `None`, which
+    /// clears the extern.
     fn set_slot(
         &mut self,
         i: usize,
@@ -1018,13 +1027,7 @@ impl Externs {
         buffer: &mut [u64],
     ) -> Result<(usize, bool), WriteError> {
         let s = &mut self.slots[i];
-        if !value.satisfies_slot(s.ty) {
-            return Err(WriteError::TypeMismatch {
-                slot: s.name.clone(),
-                expected: s.ty,
-                got: value.port_type(),
-            });
-        }
+        WriteError::check(&s.name, s.ty, &value)?;
         let was_counted = s.counted_unset();
         s.value = value;
         // A `shared` binding's slot writes through its cell, so every

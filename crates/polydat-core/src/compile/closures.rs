@@ -77,9 +77,10 @@ pub(crate) struct P2Step {
     /// No input reaches the node and it is not volatile: the runtime
     /// model's compile-constant lifecycle, folded at build.
     pub(crate) constant: bool,
-    /// The node is a side channel: it runs exactly when the interpreter
-    /// would run it, in every provenance mode, because its run is
-    /// observable.
+    /// The node is a side channel
+    /// ([`crate::compile::is_side_channel`]): it runs only when it is
+    /// not current, in every provenance mode, because its run is
+    /// observed.
     pub(crate) side: bool,
 }
 
@@ -178,7 +179,8 @@ struct KernelCore {
     /// The dirty-register plan: what each input invalidates, what each
     /// output needs.
     plan: std::sync::Arc<crate::compile::Invalidation>,
-    /// Per slot: the step that writes it, for the validator.
+    /// Per slot: the step that writes it, which says whether an output
+    /// has been computed yet (`output_cell_for`).
     slot_step: std::sync::Arc<[Option<usize>]>,
     /// Where each step came from, for the failure path (engines.md §3.4).
     sites: std::sync::Arc<crate::compile::Attribution>,
@@ -194,6 +196,9 @@ struct KernelCore {
     dirty: std::sync::Arc<[Vec<usize>]>,
     /// The steps that are never current.
     volatile_steps: std::sync::Arc<[usize]>,
+    /// The compile-constant steps: run when the program was built, and
+    /// current from then on in every kernel of it.
+    constant_steps: std::sync::Arc<[usize]>,
     /// Some slot holds `None`: an unset extern, which is the only way
     /// one enters (engines.md §3.3). When none does, the steps run
     /// without the mask.
@@ -232,6 +237,7 @@ impl Clone for KernelCore {
             all: self.all.clone(),
             dirty: self.dirty.clone(),
             volatile_steps: self.volatile_steps.clone(),
+            constant_steps: self.constant_steps.clone(),
             any_none: self.any_none,
         };
         core.republish_refs();
@@ -479,6 +485,7 @@ fn build_core(
         drive: crate::compile::Drive {
             coords: Vec::new(),
             stale: true,
+            put: false,
         },
         none,
         ran: vec![0; step_count],
@@ -493,8 +500,10 @@ fn build_core(
         all: (0..step_count).collect::<Vec<usize>>().into(),
         dirty: dirty.into(),
         volatile_steps: volatile_steps.into(),
+        constant_steps: constants.as_slice().into(),
         any_none,
     };
+    core.publish_scratch_refs();
     // The compile-constant fold of the runtime model, on this engine: a
     // step no input reaches runs at build, once, and is current from
     // then on, so what is knowable at build is known at build and fails
@@ -602,8 +611,25 @@ impl CompiledKernelRaw {
         self.core.dirty_input(slot);
     }
 
-    /// The coordinates, written; a changed one invalidates
-    /// its dependents through the plan, as in every mode.
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put. This kernel keeps no
+    /// changed-input mask, so there is nothing to note.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        let _ = mask;
+    }
+
+    /// The coordinates, written. Putting a value is a change of the
+    /// register whatever the value, so each one written invalidates its
+    /// dependents through the plan, with no comparison against the
+    /// value replaced.
     #[inline]
     fn set_coords(&mut self, coords: &[u64]) {
         for (i, &c) in coords
@@ -611,10 +637,7 @@ impl CompiledKernelRaw {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 
@@ -676,6 +699,21 @@ impl CompiledKernelPush {
         })
     }
 
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put. This kernel keeps no
+    /// changed-input mask, so there is nothing to note.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        let _ = mask;
+    }
+
     #[inline]
     fn set_coords(&mut self, coords: &[u64]) {
         for (i, &c) in coords
@@ -683,10 +721,7 @@ impl CompiledKernelPush {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 
@@ -763,8 +798,25 @@ impl CompiledKernelPull {
         })
     }
 
-    /// Track which inputs changed (for the cone guard), and invalidate
-    /// their dependents through the plan, as in every mode.
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.changed_mask.set(i);
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put: they join the changed-input
+    /// mask.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        self.changed_mask.union_with(mask);
+    }
+
+    /// Track which inputs were written (for the cone guard), and
+    /// invalidate their dependents through the plan, as in every mode.
+    /// A write is a change whatever the value.
     #[inline]
     fn set_coords(&mut self, coords: &[u64]) {
         self.changed_mask.clear();
@@ -773,11 +825,7 @@ impl CompiledKernelPull {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.changed_mask.set(i);
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 
@@ -865,6 +913,22 @@ impl CompiledKernelPushPull {
         })
     }
 
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.changed_mask.set(i);
+        self.core.dirty_input(i);
+    }
+
+    /// The coordinates in `mask` were put: they join the changed-input
+    /// mask.
+    #[inline]
+    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
+        self.changed_mask.union_with(mask);
+    }
+
     #[inline]
     fn set_coords(&mut self, coords: &[u64]) {
         self.changed_mask.clear();
@@ -873,11 +937,7 @@ impl CompiledKernelPushPull {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.changed_mask.set(i);
-                self.core.dirty_input(i);
-            }
+            self.put_coord(i, c);
         }
     }
 

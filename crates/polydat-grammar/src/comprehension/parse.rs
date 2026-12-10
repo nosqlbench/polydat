@@ -288,7 +288,7 @@ pub fn parse_comprehension_text(text: &str) -> Result<Comprehension, String> {
 ///   truncation parameter (count, strata, or depth).
 /// - **Keyword form `name(arg=val, …)`**: full parameter
 ///   surface for strategies with multiple knobs.
-///   `shells(origin=center, depth=3)`,
+///   `shells(origin=outer, depth=3)`,
 ///   `lhs(count=20, seed=42)`,
 ///   `space_filling(sobol, count=64)`.
 pub fn parse_order_spec(text: &str) -> Result<TraversalOrder, String> {
@@ -427,11 +427,14 @@ fn build_order_from_keyword(name: &str, body: &str) -> Result<TraversalOrder, St
                 .find_map(|(k, v)| (k == "origin").then_some(v.as_str()))
             {
                 Some("outer") | None => ShellOrigin::Outer,
-                Some("center") => ShellOrigin::Center,
-                Some("corner") => ShellOrigin::Corner,
+                // The shells have one origin (comprehension_forms.md
+                // §3.6). Any other is refused: accepting a name and
+                // running the `outer` order under it would run an
+                // order other than the one written.
                 Some(other) => {
                     return Err(format!(
-                        "order shells: unknown origin '{other}' — expected outer/center/corner"
+                        "order shells: unknown origin '{other}' — the only origin is outer, \
+                         the shells around the lattice center from the outermost inward"
                     ));
                 }
             };
@@ -1009,12 +1012,12 @@ mod tests {
 
     #[test]
     fn parse_order_spec_keyword() {
-        match parse_order_spec("shells(origin=center, depth=3)").unwrap() {
+        match parse_order_spec("shells(origin=outer, depth=3)").unwrap() {
             TraversalOrder::Shells {
-                origin: ShellOrigin::Center,
+                origin: ShellOrigin::Outer,
                 depth: Some(3),
             } => {}
-            other => panic!("expected Shells center/3, got {other:?}"),
+            other => panic!("expected Shells outer/3, got {other:?}"),
         }
         match parse_order_spec("lhs(count=20, seed=42)").unwrap() {
             TraversalOrder::Lhs {
@@ -1027,6 +1030,61 @@ mod tests {
             TraversalOrder::Sobol { count: Some(64) } => {}
             other => panic!("expected Sobol count=64, got {other:?}"),
         }
+    }
+
+    /// `shells` has one origin, `outer`, the order the strategy walks.
+    /// A name for any other order is refused where it is written: the
+    /// conversion to the algebra carries no origin, so an accepted
+    /// `center` or `corner` would run the `outer` order under another
+    /// name.
+    #[test]
+    fn parse_order_spec_refuses_a_shell_origin_other_than_outer() {
+        for origin in ["center", "corner", "middle", ""] {
+            let err = parse_order_spec(&format!("shells(origin={origin}, depth=3)")).unwrap_err();
+            assert!(
+                err.contains(&format!("order shells: unknown origin '{origin}'"))
+                    && err.contains("the only origin is outer"),
+                "origin={origin}: {err}"
+            );
+        }
+        // The serialized form names the origin, and refuses the same
+        // names.
+        let outer = serde_json::to_string(&parse_order_spec("shells/3").unwrap()).unwrap();
+        assert!(outer.contains(r#""origin":"outer""#), "{outer}");
+        assert_eq!(
+            serde_json::from_str::<TraversalOrder>(&outer).unwrap(),
+            parse_order_spec("shells/3").unwrap()
+        );
+        let center = outer.replace(r#""origin":"outer""#, r#""origin":"center""#);
+        let err = serde_json::from_str::<TraversalOrder>(&center)
+            .map(|order| format!("{order:?}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown variant `center`"),
+            "the serialized form: {err}"
+        );
+    }
+
+    /// The origin that exists is the default, so naming it changes
+    /// nothing: the keyword form, the terse form and the printed form
+    /// are one order.
+    #[test]
+    fn parse_order_spec_shell_origin_outer_is_the_bare_order() {
+        let keyword =
+            parse_comprehension_text("a in 5, b in 5 order shells(origin=outer, depth=3)").unwrap();
+        let terse = parse_comprehension_text("a in 5, b in 5 order shells/3").unwrap();
+        assert_eq!(keyword, terse);
+        assert_eq!(keyword.to_string(), terse.to_string());
+        assert!(keyword.to_string().ends_with("order shells/3"), "{keyword}");
+        assert_eq!(
+            parse_comprehension_text(&keyword.to_string()).unwrap(),
+            terse
+        );
+        assert_eq!(
+            parse_order_spec("shells(origin=outer)").unwrap(),
+            parse_order_spec("shells").unwrap()
+        );
     }
 
     #[test]

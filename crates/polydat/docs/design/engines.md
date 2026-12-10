@@ -159,7 +159,9 @@ reports a failure as a `String`. A write that cannot be made returns
 `WriteError`, which names what went wrong and holds the facts rather
 than a sentence: the wire was not found (with the names that would have
 resolved), the value did not satisfy the slot's declared type (with both
-types), the slot is a coordinate and is written through `set_inputs`
+types), the value is a carrier outside the declared narrow type's range
+(with the type and the value), the slot is a coordinate and is written
+through `set_inputs`
 instead, the slot is a `const` and is not written at all, or the value
 was one a binder copied from a parent (with the parent as its source).
 A traversal that does not open returns `TraverseError` (no traversal at
@@ -217,11 +219,16 @@ function, a run does not execute the whole program:
   that depend on what changed. In both modes every pull and every `eval`
   first dirties the units holding volatile steps (`volatile_units`), so each
   read runs them again.
+- A side channel's unit is the exception in `Raw`: a write dirties it only
+  when the written input is one it depends on, as in `PushPull`, because a
+  rerun of a current side channel is observed (§3.1). `Raw` keeps a
+  dependents list for those units and for no others.
 - A shared-cell refresh (cross_fiber_invalidation.md §5.2) is taken before
   the run and dirties units as a write does. In `PushPull` it dirties only
   the units that depend on each refreshed slot, through the same dependents
-  lists a write uses. `Raw` keeps no dependents lists, so a refresh there
-  dirties every unit.
+  lists a write uses. `Raw` keeps dependents lists only for its side
+  channels, so a refresh there dirties every other unit, and the side
+  channels that depend on a refreshed slot.
 - Before running, the kernel checks one count, the unset externs its native
   code reads (`Externs::unset_read`), and consults the pulled output's own
   inputs only when that count is nonzero (§3.3).
@@ -373,6 +380,35 @@ R1):
   compiles its constants a second time into a separate entry point and runs
   that once over the same buffer.
 - A side channel runs when it is not current, and is observed when it runs.
+  Nothing else runs one, so for the same changes and the same reads it runs
+  the same number of times on all four engines and in every provenance mode
+  of §4:
+  - A compile-constant side channel, one with no input in its provenance
+    and nothing volatile upstream, runs once, when its program is built,
+    with the other compile-constant steps. No kernel of the program runs it
+    again: not a `pull`, an `eval`, a write, `invalidate_all`,
+    `create_kernel`, a `for` activation, or `fork`.
+  - Any other side channel is not current in a new kernel, and stops being
+    current when an input in its provenance changes or the host calls
+    `invalidate_all`. It runs once, at the first read whose cone contains
+    it while it is not current, and is current from then on. A kernel from
+    `create_kernel` is a new kernel whatever the kernel that became the
+    program had run; a fork has the currency of the kernel it copies.
+  - A volatile side channel, one under a `volatile` binding or downstream
+    of a nondeterministic node, runs once in every read whose cone contains
+    it, as the second rule says of any volatile step.
+
+  A program is built once per engine, so a compile-constant side channel
+  runs once per program built. A root is one program. A `for` body is one
+  program per engine (§3.6), and the interpreter's is built with the root on
+  every engine, as the traversal's record: a compile-constant side channel
+  in a body runs once when the root is built, and once more when the body
+  is first built for a compiled engine. No activation runs it.
+
+  What counts as a change is defined in runtime_model.md (Terms), and is
+  the same on every engine: putting a value is a change, of a coordinate
+  or an extern, whatever the value. `tests/side_channel_parity.rs` holds
+  the counts on every engine and mode.
 - `pull` runs the requested output's cone and nothing else; `eval` runs every
   step.
 - An unset extern is `None` and propagates as the None rule (§3.3) says,
@@ -380,9 +416,12 @@ R1):
   (§3.3).
 
 The provenance modes of §4 are optimizations over this rule: they change
-what is recomputed, never a result. No step is exempt, and nothing but a
+what is recomputed, never a result. A mode without per-step currency may
+run a current pure step again, which nothing observes; no mode runs a
+current side channel again. No step is exempt, and nothing but a
 write to an input invalidates anything, except that a read makes the
-volatile steps not current; no evaluation round or thread boundary
+volatile steps not current and `invalidate_all` makes every step that is
+not compile-constant not current; no evaluation round or thread boundary
 invalidates anything (runtime_model.md, R4).
 
 A compile-constant step that cannot be computed is a **build error on all
@@ -555,12 +594,48 @@ the node's input values decoded as the typed readers decode them.
 The `Kernel` trait has the same meaning on all four engines:
 
 - `set_input` writes one extern. It takes a value that satisfies the
-  declared type, including a carrier's bit-stuffed forms, or `None`, which
-  clears the extern. A value of another type is refused at the write with one
-  message and is never converted. A coordinate is set with `set_inputs`,
-  never as an extern. An input whose type may vary is converted by a node in
-  the program, placed at assembly and only when the host asks
-  ([input_variance.md](input_variance.md)).
+  declared type, including a carrier's bit-stuffed forms, and that fits it,
+  or `None`, which clears the extern. A value of another type is refused at
+  the write with one message (`WriteError::TypeMismatch`) and is never
+  converted. A carrier that does not fit a narrow declared type is refused
+  the same way (`WriteError::OutOfRange`, with the slot, the type and the
+  value) and is never wrapped or truncated: `U64(256)` written to
+  `extern d: u8` returns "out of range writing to slot 'd', declared u8:
+  value 256 exceeds u8::MAX (255)" on every engine, and the extern keeps
+  what it held. The narrow types are `u8`, `u16`, `u32`, `i8`, `i16`, `i32`,
+  and `f32` and `f16`, whose stored form is the bit pattern in a `u64`, so
+  an `f64` written to one is a value of another type
+  ([type_system.md](type_system.md) §4). The engines share the rule as one
+  function, so no node that reads a narrow input checks its value, on any
+  engine. `set_input_at` is the same write by index. A coordinate is always
+  a `u64`: a program that declares one with another type is refused at the
+  build ([input_variance.md](input_variance.md) §3). It is set with
+  `set_inputs`, or alone with `put`, never as an extern. An input whose type
+  may vary is converted by a node in the program, placed at assembly and
+  only when the host asks ([input_variance.md](input_variance.md)); the
+  converter refuses a carrier outside its readers' type as the write does.
+  Either write of a coordinate is a change of each coordinate it writes,
+  whatever the value (§4.1), and `put` writes one and leaves the others as
+  they are, so the steps that read only the others are not recomputed. Either is a change of each
+  coordinate it writes, whatever the value (§4.1), and `put` writes one and
+  leaves the others as they are, so the steps that read only the others are
+  not recomputed.
+- An input is referred to by a reference of its kind, resolved once from its
+  name: `coordinate(name)` gives a `CoordinateRef`, which `put` takes with a
+  `u64`, and `extern_ref(name)` gives an `ExternRef`, which `set` takes with a
+  typed value. The kinds are two types, so a coordinate is not written as an
+  extern or the reverse, and a reference is good for every kernel of the
+  program it was resolved on. `assign` takes a list of `Assignment`s, each a
+  reference with its value, and writes exactly the inputs named. An
+  `Assigner` is bound to one kernel and to a fixed set of its inputs: it
+  holds the kernel and resolves the references on it, so it can write to no
+  other, and no check of where a reference came from is made or needed.
+  Binding it has the engine work out a `PutPlan` for its coordinates: the
+  union of what they invalidate, in the engine's own unit (a node on the
+  interpreter, a step on the closure tier and native, a fusion unit on pure
+  native; on a raw pure-native kernel, the side channels alone), each listed
+  once. Its `put` writes the registers and marks that union in one pass,
+  which is the same change as putting the coordinates one by one.
 - A failed pull or evaluation (a node's panic, caught and attributed as §3.4
   states) leaves the kernel usable. The step that failed, and every step its
   failure prevented from running, stay not current, so after the next write
@@ -569,7 +644,9 @@ The `Kernel` trait has the same meaning on all four engines:
   checks this on all four engines, reading each program's kernel across the
   inputs its conversions refuse.
 - `invalidate_all` marks every step not current and keeps the inputs, so
-  every step reruns at the next pull. It does not re-evaluate a `const`.
+  every step reruns at the next pull. It does not re-evaluate a `const`,
+  and it does not run a compile-constant step again, which was folded at
+  build and has no input to have been written (§3.1).
 - `init` initializes the kernel: it evaluates every `const` once, in
   dependency order, from the inputs as they are now, and fixes each value
   until `init` runs again. Every kernel a build, `create_kernel`, a binder,
@@ -663,14 +740,16 @@ choice; automatic selection returns only `Raw`, `Pull`, or `PushPull`.
 ### 4.1 Push-side invalidation
 
 Compiled push kernels store a dependent-step list for each graph input and a
-clean flag for each compiled step. `set_inputs` compares the new coordinate
-values with the previous ones and marks the dependent steps of changed inputs
-dirty. Evaluation skips clean steps inside an otherwise-entered cone.
+clean flag for each compiled step. `set_inputs` marks the dependent steps of
+every coordinate it writes dirty, with no comparison against the value
+replaced, and the kernel applies the coordinates once per `set_inputs`: a
+write of something else, or an `eval` with nothing written, puts none of
+them. Evaluation skips clean steps inside an otherwise-entered cone.
 
-The interpreter uses the same dependency relation but treats the act of
-`set_input` as the invalidation signal: it does not require the value to
-differ before dirtying dependents. This preserves side-channel and
-explicit-write semantics.
+The interpreter uses the same dependency relation and the same rule: the act
+of writing an input is the invalidation signal, and the value is not required
+to differ before its dependents are dirtied. This preserves side-channel and
+explicit-write semantics, and spares the comparison.
 
 ### 4.2 Pull-side guard
 
@@ -842,9 +921,10 @@ inside an engine, not refusals:
 - A node without a named native lowering runs its kit from native code,
   called in place over the state's own scratch
   ([Compiled By-Reference Slots](compiled_handles.md) §6). A
-  nondeterministic node or a side channel does too, as a segment of its
-  own on the P3 kernel and a unit of volatile steps on pure native code, so
-  its currency is its own. A node with no kit runs only on the
+  nondeterministic node or a side channel does too. On the P3 kernel each
+  is a segment of its own; on pure native code a nondeterministic node is
+  in a unit of volatile steps and a side channel is a unit of its own. Its
+  currency is therefore its own. A node with no kit runs only on the
   interpreter; the closure tier, P3, and pure native refuse a program
   containing one, naming the node (`KernelError::Refused`). Every node
   registered in this library has a kit, without exception, so no library
@@ -893,7 +973,8 @@ inside an engine, not refusals:
     answers for exactly its dependents (§3.3). A program with
     no such externs forms the same units as without the rule.
   - A side channel never shares a fusion unit with another node, so it fires
-    under its own currency on all four engines: on native it is a step of
+    under its own currency on all four engines (§3.1 states when): on native
+    it is a step of
     its own (`fusible` in `compile/hybrid.rs` keeps it from joining another
     node), a one-node native segment when it has a native form and a closure
     step otherwise, and on pure native a unit of its own (`side_channels` in

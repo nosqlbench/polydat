@@ -233,3 +233,172 @@ fn a_fold_failure_reads_the_same_on_every_engine() {
         assert_eq!(msg, first, "{name} differs from {first_name}");
     }
 }
+
+/// Every engine a clamp test runs: the interpreter with cones off,
+/// automatic and forced, the closure tier, native code, and pure
+/// native code.
+fn clamp_engines() -> Vec<(Engine, JitMode)> {
+    let mut all = vec![
+        (Engine::Interpreter(JitMode::Off), JitMode::Off),
+        (Engine::Closures(Provenance::Raw), JitMode::Off),
+        (Engine::Closures(Provenance::PushPull), JitMode::Off),
+    ];
+    if cfg!(feature = "jit") {
+        all.extend([
+            (Engine::Interpreter(JitMode::Auto), JitMode::Auto),
+            (Engine::Interpreter(JitMode::Force), JitMode::Force),
+            (Engine::Native(Provenance::Raw), JitMode::Off),
+            (Engine::Native(Provenance::PushPull), JitMode::Off),
+            (Engine::PureNative(Provenance::Raw), JitMode::Off),
+            (Engine::PureNative(Provenance::PushPull), JitMode::Off),
+        ]);
+    }
+    all
+}
+
+/// A clamp whose literal bounds are inverted is refused when the
+/// program is built, with the same sentence on every engine. The rule
+/// is the node's validator, which the factory runs before any engine
+/// sees the node: as a body assertion it fired on the interpreter and
+/// the closure tier, and native code, which does not run the body,
+/// answered `min` instead.
+#[test]
+fn inverted_literal_clamp_bounds_are_refused_on_every_engine() {
+    for (src, reason) in [
+        (
+            "input cycle: u64\nb := clamp_f64(cycle, 53.50, 20.60)\n",
+            "bad constant clamp_f64: min (53.5) must be <= max (20.6)",
+        ),
+        (
+            "input cycle: u64\nb := clamp_f64(unit_interval(cycle), 2.0)\nc := clamp_f64(b, 3.0, 1.0)\n",
+            "bad constant clamp_f64: min (3) must be <= max (1)",
+        ),
+        (
+            "input cycle: u64\nb := clamp(cycle, 53, 20)\n",
+            "bad constant clamp: min (53) must be <= max (20)",
+        ),
+    ] {
+        for (engine, mode) in clamp_engines() {
+            let msg = match polydat::dsl::compile::compile_polydat_with(src, engine) {
+                Ok(_) => panic!("{engine} ({mode:?}) built inverted bounds:\n{src}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                msg.contains(reason),
+                "{engine} ({mode:?}) refuses differently: {msg}"
+            );
+        }
+    }
+}
+
+/// Bounds in order build and clamp alike on every engine, the equal
+/// pair and the one-sided default included.
+#[test]
+fn ordered_clamp_bounds_answer_alike_on_every_engine() {
+    let src = "input cycle: u64\n\
+               f := to_f64(cycle)\n\
+               a := clamp_f64(f, 20.60, 53.50)\n\
+               b := clamp_f64(f, 5.0, 5.0)\n\
+               c := clamp_f64(f, 60.0)\n\
+               d := clamp(cycle, 20, 53)\n\
+               e := clamp(cycle, 7, 7)\n";
+    for cycle in [0u64, 30, 100] {
+        let mut want: Option<Vec<String>> = None;
+        for (engine, mode) in clamp_engines() {
+            let mut asm = compile_polydat_to_assembler(src).expect("the program compiles");
+            asm.set_jit_mode(mode);
+            let mut k = asm
+                .compile_with(engine)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            k.set_inputs(&[cycle]);
+            let got: Vec<String> = ["a", "b", "c", "d", "e"]
+                .iter()
+                .map(|o| format!("{:?}", k.pull(o)))
+                .collect();
+            match &want {
+                None => want = Some(got),
+                Some(w) => assert_eq!(&got, w, "{engine} ({mode:?}) at cycle {cycle}"),
+            }
+        }
+    }
+}
+
+/// A clamp node constructed directly, past the factory and its
+/// validator, with bounds `clamp` cannot honour fails at evaluation
+/// with the same attributed message on every engine: native code does
+/// not lower such a pair, so the body that raises is the one that
+/// runs everywhere.
+#[test]
+fn a_directly_built_clamp_with_inverted_bounds_fails_alike_on_every_engine() {
+    use polydat::compile::assembly::{PolydatAssembler, WireRef};
+    use polydat::library::arithmetic::Clamp;
+    use polydat::library::sampling::icd::{ClampF64, UnitInterval};
+
+    type Build = fn() -> PolydatAssembler;
+    fn float_inverted() -> PolydatAssembler {
+        float_clamp(53.5, 20.6)
+    }
+    fn float_nan() -> PolydatAssembler {
+        float_clamp(0.0, f64::NAN)
+    }
+    fn float_clamp(min: f64, max: f64) -> PolydatAssembler {
+        let mut asm = PolydatAssembler::new(vec!["cycle".into()]);
+        asm.add_node(
+            "u",
+            Box::new(UnitInterval::new()),
+            vec![WireRef::input("cycle")],
+        );
+        asm.add_node(
+            "c",
+            Box::new(ClampF64::new(min, max)),
+            vec![WireRef::node("u")],
+        );
+        asm.add_output("out", WireRef::node("c"));
+        asm
+    }
+    fn integer_inverted() -> PolydatAssembler {
+        let mut asm = PolydatAssembler::new(vec!["cycle".into()]);
+        asm.add_node(
+            "c",
+            Box::new(Clamp::new(53, 20)),
+            vec![WireRef::input("cycle")],
+        );
+        asm.add_output("out", WireRef::node("c"));
+        asm
+    }
+
+    let cases: [(&str, Build, &str); 3] = [
+        ("clamp_f64 inverted", float_inverted, "min > max"),
+        ("clamp_f64 NaN bound", float_nan, "NaN"),
+        ("clamp inverted", integer_inverted, "min > max"),
+    ];
+    for (label, build, expect) in cases {
+        let mut want: Option<String> = None;
+        for (engine, mode) in clamp_engines() {
+            let mut asm = build();
+            asm.set_jit_mode(mode);
+            let mut k = asm
+                .compile_with(engine)
+                .unwrap_or_else(|e| panic!("{label} on {engine}: {e}"));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                k.set_inputs(&[3]);
+                k.pull("out")
+            }));
+            let got = match r {
+                Ok(v) => panic!("{label} on {engine} ({mode:?}) answered {v:?}"),
+                Err(p) => without_location(&payload_text(p)),
+            };
+            assert!(
+                got.contains(expect),
+                "{label} on {engine} ({mode:?}) lacks {expect:?}:\n{got}"
+            );
+            match &want {
+                None => want = Some(got),
+                Some(w) => assert_eq!(
+                    &got, w,
+                    "{label}: {engine} ({mode:?}) reports the failure differently"
+                ),
+            }
+        }
+    }
+}

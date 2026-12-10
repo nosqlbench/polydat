@@ -20,6 +20,13 @@ use crate::kernel::ProvMask;
 /// so sharing it across threads is sound; the wrapper exists so a
 /// kernel clone is a new state over the same code. The slot kits the
 /// code calls by address live beside it, for as long as it does.
+///
+/// The code is mapped exactly as long as some clone of this handle
+/// exists. Everything that holds an entry point into the code holds a
+/// clone beside it (a pure native kernel, a hybrid kernel's segment, a
+/// cone node of an interpreter program, and so every fork and every
+/// kernel bound from a program that owns one of those), and dropping
+/// the last clone returns the pages to the allocator.
 #[derive(Clone)]
 pub struct JitCode(std::sync::Arc<FinalizedModule>);
 
@@ -27,10 +34,58 @@ pub struct JitCode(std::sync::Arc<FinalizedModule>);
 /// kits its code calls, and whether the code calls anything at all.
 struct FinalizedModule {
     #[allow(dead_code)]
-    module: JITModule,
+    module: MappedModule,
     #[allow(dead_code)]
     kits: Vec<super::codegen::SlotKitRef>,
     fallible: bool,
+}
+
+/// A [`JITModule`] that owns its memory: dropping it frees the code
+/// and data pages the module allocated.
+///
+/// A `JITModule` dropped on its own leaks every page it allocated, so
+/// that function pointers taken from it stay valid for the life of the
+/// process; a process that builds kernels for as long as it runs then
+/// accumulates one executable mapping per build until the operating
+/// system refuses another (`vm.max_map_count` on Linux). This wrapper
+/// is the owner instead: while the module is being built it frees what
+/// a refused build allocated, and inside a [`JitCode`] it frees the
+/// finalized code when the last holder of an entry point is gone.
+pub(super) struct MappedModule(std::mem::ManuallyDrop<JITModule>);
+
+impl MappedModule {
+    /// Takes ownership of `module` and of the memory it allocates.
+    pub(super) fn new(module: JITModule) -> Self {
+        MappedModule(std::mem::ManuallyDrop::new(module))
+    }
+}
+
+impl std::ops::Deref for MappedModule {
+    type Target = JITModule;
+
+    fn deref(&self) -> &JITModule {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for MappedModule {
+    fn deref_mut(&mut self) -> &mut JITModule {
+        &mut self.0
+    }
+}
+
+impl Drop for MappedModule {
+    fn drop(&mut self) {
+        // SAFETY: the module is taken exactly once, here, and never
+        // used again. `free_memory` requires that no function of the
+        // module is executing and that none of its pointers is called
+        // afterwards: before finalization no pointer has been handed
+        // out, and after it the module lives in a `JitCode`, a clone of
+        // which sits beside every entry point taken from it, so this
+        // drop runs only once the last such holder is itself being
+        // dropped, which nothing can be evaluating.
+        unsafe { std::mem::ManuallyDrop::take(&mut self.0).free_memory() }
+    }
 }
 
 /// The scratch a native kernel's state owns: one entry per entry the
@@ -48,8 +103,8 @@ unsafe impl Send for FinalizedModule {}
 unsafe impl Sync for FinalizedModule {}
 
 impl JitCode {
-    pub(crate) fn new(
-        module: JITModule,
+    pub(super) fn new(
+        module: MappedModule,
         kits: Vec<super::codegen::SlotKitRef>,
         fallible: bool,
     ) -> Self {
@@ -133,6 +188,33 @@ pub(super) struct JitCore {
     /// filled on the first pull by index so a pull does not look an
     /// output up by name.
     pub(super) outputs_at: Vec<(usize, crate::ast::PortType)>,
+    /// The units that are side channels and not volatile, sorted. A
+    /// side channel is a unit of its own, and its run is observed, so
+    /// its flag is cleared only by a write to an input it depends on or
+    /// by `invalidate_all`, in both provenance modes
+    /// ([`crate::compile::is_side_channel`]). A volatile side channel
+    /// is not here: every read clears its flag, as any volatile unit's.
+    pub(super) side_units: Vec<usize>,
+    /// Those of `side_units` that are compile-constant, sorted: the
+    /// build ran them, and they are current in every kernel of the
+    /// program from then on.
+    pub(super) folded_side_units: Vec<usize>,
+    /// Per input slot, the units of `side_units` that read it, directly
+    /// or not: what a write to the slot clears on the raw kernel, which
+    /// keeps no other dependents list. Empty when the program has no
+    /// such unit, and on the push-pull kernel, whose own dependents
+    /// lists hold every unit.
+    pub(super) side_dependents: Vec<Vec<usize>>,
+}
+
+/// Clear every flag but those at the sorted indices `kept`.
+fn clear_except(flags: &mut [u8], kept: &[usize]) {
+    let mut from = 0;
+    for &k in kept {
+        flags[from..k].fill(0);
+        from = k + 1;
+    }
+    flags[from..].fill(0);
 }
 
 /// What a pull on this tier runs: the fusion units of its output's
@@ -324,6 +406,9 @@ impl Clone for JitCore {
             volatile_units: self.volatile_units.clone(),
             entry: self.entry,
             outputs_at: self.outputs_at.clone(),
+            side_units: self.side_units.clone(),
+            folded_side_units: self.folded_side_units.clone(),
+            side_dependents: self.side_dependents.clone(),
         };
         // Every pair points into this state's own storage (axiom S3):
         // a step's scratch entry, the value an extern stores.
@@ -412,9 +497,56 @@ impl JitCore {
         }
     }
 
-    /// The next pull or evaluation applies the pending write first.
+    /// Every unit is not current, except a compile-constant side
+    /// channel, which ran when the program was built and never runs
+    /// again ([`crate::compile::is_side_channel`]); the next pull or
+    /// evaluation applies the pending write first. What a host's
+    /// `invalidate_all` does, and the state a kernel created from a
+    /// shared program starts in.
     pub(super) fn invalidate_all(&mut self) {
+        clear_except(&mut self.unit_clean, &self.folded_side_units);
         self.drive.stale = true;
+    }
+
+    /// Record which steps are side channels (`alone`, per step) and,
+    /// for the raw kernel, per input slot the units that read the slot
+    /// (`dependents`; empty for push-pull). Called by the builder once,
+    /// before the constant fold.
+    pub(super) fn set_side_channels(&mut self, alone: &[bool], dependents: &[Vec<usize>]) {
+        let mut side: Vec<usize> = alone
+            .iter()
+            .enumerate()
+            .filter(|&(_, &a)| a)
+            .map(|(step, _)| self.cones.unit_of(step))
+            .filter(|u| self.volatile_units.binary_search(u).is_err())
+            .collect();
+        side.sort_unstable();
+        side.dedup();
+        self.side_dependents = if side.is_empty() {
+            Vec::new()
+        } else {
+            dependents
+                .iter()
+                .map(|units| {
+                    units
+                        .iter()
+                        .copied()
+                        .filter(|u| side.binary_search(u).is_ok())
+                        .collect()
+                })
+                .collect()
+        };
+        self.side_units = side;
+    }
+
+    /// The side channels that read input `slot` are not current.
+    #[inline]
+    pub(super) fn dirty_side_dependents(&mut self, slot: usize) {
+        if let Some(units) = self.side_dependents.get(slot) {
+            for &u in units {
+                self.unit_clean[u] = 0;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -467,6 +599,9 @@ impl JitCore {
             volatile_units,
             entry,
             outputs_at: Vec::new(),
+            side_units: Vec::new(),
+            folded_side_units: Vec::new(),
+            side_dependents: Vec::new(),
         };
         // Every pair names its own entry from the start (axiom S3), as
         // a clone's do. A pull runs only its cone, so a step outside
@@ -512,10 +647,18 @@ impl JitCore {
         });
     }
 
-    /// Every unit is dirty: a new round on the raw kernel, which keeps
-    /// no dependents lists.
+    /// A new round on the raw kernel, which keeps no dependents lists
+    /// for pure units: every unit is dirty, except a side channel, whose
+    /// flag only a write to an input it depends on clears
+    /// (`dirty_side_dependents`). Rerunning a current pure unit is not
+    /// observed; rerunning a current side channel is.
+    #[inline]
     pub(super) fn dirty_all_units(&mut self) {
-        self.unit_clean.fill(0);
+        if self.side_units.is_empty() {
+            self.unit_clean.fill(0);
+        } else {
+            clear_except(&mut self.unit_clean, &self.side_units);
+        }
     }
 
     /// The units that hold volatile steps are dirty again: every read
@@ -711,6 +854,17 @@ impl JitCore {
         if folded.is_empty() {
             return Ok(());
         }
+        // A constant side channel is observed here, once, and its unit
+        // is current from now on, so no pull runs it a second time.
+        // Other constant steps may share a unit with steps that are not
+        // constant, so their units run as the rest do.
+        let mut ran: Vec<usize> = origin
+            .iter()
+            .map(|&step| self.cones.unit_of(step))
+            .filter(|u| self.side_units.binary_search(u).is_ok())
+            .collect();
+        ran.sort_unstable();
+        ran.dedup();
         // Graph order is topological and a constant depends on
         // constants alone, so the filtered order is a valid order.
         let (code_fn, code) = super::codegen::compile_jit_entry(folded, Some(total_slots))
@@ -745,6 +899,10 @@ impl JitCore {
         // `code` owns the executable memory the call ran in, so it is
         // kept alive to here and dropped after, not before.
         drop(code);
+        for &u in &ran {
+            self.unit_clean[u] = 1;
+        }
+        self.folded_side_units = ran;
         Ok(())
     }
 }
@@ -904,11 +1062,41 @@ macro_rules! jit_accessors {
             self.pull_slot(slot, ty)
         }
 
-        /// `eval` through the `Kernel` trait: the pending coordinates.
+        /// `eval` through the `Kernel` trait: the coordinates the host
+        /// put, if it put any since they were last applied, then every
+        /// unit.
         fn eval_pending(&mut self) {
-            let coords = std::mem::take(&mut self.core.drive.coords);
-            self.eval(&coords);
-            self.core.drive.coords = coords;
+            if self.core.drive.put {
+                self.put_pending();
+            }
+            self.eval(&[]);
+        }
+
+        /// Write the coordinates the host put together, each read from
+        /// the pending record by index: the record is not moved out and
+        /// back, which would leave a vector to drop on the pull path.
+        #[inline]
+        fn put_pending(&mut self) {
+            self.core.drive.put = false;
+            let count = self
+                .core
+                .drive
+                .coords
+                .len()
+                .min(self.core.externs.coordinate_slots());
+            for i in 0..count {
+                let c = self.core.drive.coords[i];
+                self.put_coord(i, c);
+            }
+        }
+
+        /// Put one coordinate now: its register is written and its
+        /// dependents are not current, and no other coordinate is
+        /// touched (`Kernel::put`).
+        #[inline]
+        fn put_coordinate(&mut self, index: usize, value: u64) {
+            self.put_coord(index, value);
+            self.core.drive.put_one(index, value);
         }
 
         /// The cursors the program declares, with the partitions the
@@ -937,8 +1125,11 @@ macro_rules! jit_accessors {
 // ── JitKernelRaw ───────────────────────────────────────────
 
 /// Raw JIT kernel: no provenance. Every write begins a round in which
-/// every unit is dirty; `eval` runs them all, and a pull runs its
-/// output's cone, each unit at most once in the round.
+/// every pure unit is dirty; `eval` runs them all, and a pull runs its
+/// output's cone, each unit at most once in the round. A side channel
+/// is the exception: it keeps its currency across rounds, and runs only
+/// after a write to an input it depends on
+/// ([`crate::compile::is_side_channel`]).
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct JitKernelRaw {
@@ -950,9 +1141,10 @@ impl JitKernelRaw {
     /// round, then the output's cone runs.
     fn pull_slot(&mut self, slot: usize, ty: crate::ast::PortType) -> crate::ast::Value {
         if self.core.drive.stale || self.core.externs.cells_dirty() {
-            let coords = std::mem::take(&mut self.core.drive.coords);
-            self.write_coords(&coords);
-            self.core.drive.coords = coords;
+            // The coordinates are written once per put by the host.
+            if self.core.drive.put {
+                self.put_pending();
+            }
             self.core.drive.stale = false;
             self.refresh_cells();
             self.core.dirty_all_units();
@@ -963,9 +1155,49 @@ impl JitKernelRaw {
         self.core.slot_value(slot, ty)
     }
 
-    /// The coordinates, written into the buffer.
+    /// Put coordinate `i`: the register takes `c`, and the side
+    /// channels that read it are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        if !self.core.side_units.is_empty() {
+            self.core.dirty_side_dependents(i);
+        }
+    }
+
+    /// The plan for putting the coordinates at `slots` together. A raw
+    /// kernel runs every pure unit of a cone at each round, so what a
+    /// put invalidates is the side channels that read the coordinates,
+    /// each once.
+    fn put_plan(&self, slots: &[usize]) -> crate::kernel::PutPlan {
+        crate::kernel::PutPlan::over(slots, |slot| {
+            self.core
+                .side_dependents
+                .get(slot)
+                .map_or(&[], Vec::as_slice)
+        })
+    }
+
+    /// Put a plan's coordinates: the registers, then the plan's side
+    /// channels marked not current, once.
+    #[inline]
+    fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+        for (&slot, &value) in plan.slots.iter().zip(values) {
+            self.core.buffer[slot] = value;
+            self.core.drive.put_one(slot, value);
+        }
+        for &unit in &plan.dependents {
+            self.core.unit_clean[unit] = 0;
+        }
+    }
+
+    /// The coordinates, written into the buffer. Each one written makes
+    /// the side channels that read it not current, whatever its value.
     #[inline]
     fn write_coords(&mut self, coords: &[u64]) {
+        if !self.core.side_units.is_empty() {
+            return self.write_coords_observed(coords);
+        }
         // Written one by one, as the other kernels write them: a slice
         // copy of a runtime length is a call to memcpy, which costs
         // more than the three stores it replaces.
@@ -974,9 +1206,22 @@ impl JitKernelRaw {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-            }
+            self.core.buffer[i] = c;
+        }
+    }
+
+    /// `write_coords` for a program with a side channel. Out of line, so
+    /// a program without one keeps the loop above as it is.
+    #[cold]
+    #[inline(never)]
+    fn write_coords_observed(&mut self, coords: &[u64]) {
+        for (i, &c) in coords
+            .iter()
+            .enumerate()
+            .take(self.core.externs.coordinate_slots())
+        {
+            self.core.buffer[i] = c;
+            self.core.dirty_side_dependents(i);
         }
     }
     /// Evaluate the kernel with the given coordinate values.
@@ -996,13 +1241,16 @@ impl JitKernelRaw {
         self.core.run_units(None);
     }
 
-    /// Take what cells other holders published. Raw keeps no dependents
-    /// lists, and every caller begins a round that dirties every unit,
-    /// so the changed slots are only drained.
+    /// Take what cells other holders published. Every caller begins a
+    /// round that dirties every pure unit, so a changed slot dirties
+    /// only the side channels that read it.
     #[inline]
     fn refresh_cells(&mut self) {
         if self.core.externs.cells_dirty() {
             let changed = self.core.take_refreshed();
+            for &slot in &changed {
+                self.core.dirty_side_dependents(slot);
+            }
             self.core.externs.return_changed(changed);
         }
     }
@@ -1014,9 +1262,11 @@ impl JitKernelRaw {
         self.core.buffer[slot]
     }
 
-    /// A write begins a round: every unit is dirty again.
-    fn mark_input_changed(&mut self, _slot: usize) {
+    /// A write begins a round: every pure unit is dirty again, and so
+    /// are the side channels that read the slot.
+    fn mark_input_changed(&mut self, slot: usize) {
         self.core.dirty_all_units();
+        self.core.dirty_side_dependents(slot);
     }
 
     jit_accessors!();
@@ -1039,6 +1289,38 @@ pub struct JitKernelPushPull {
 }
 
 impl JitKernelPushPull {
+    /// Put coordinate `i`: the register takes `c` and its dependents
+    /// are not current, whatever value it held.
+    #[inline]
+    fn put_coord(&mut self, i: usize, c: u64) {
+        self.core.buffer[i] = c;
+        self.changed_mask.set(i);
+        self.dirty_dependents(i);
+    }
+
+    /// The plan for putting the coordinates at `slots` together: the
+    /// fusion units that read any of them, each once.
+    fn put_plan(&self, slots: &[usize]) -> crate::kernel::PutPlan {
+        crate::kernel::PutPlan::over(slots, |slot| {
+            self.input_dependents.get(slot).map_or(&[], Vec::as_slice)
+        })
+    }
+
+    /// Put a plan's coordinates: the registers, then the plan's units
+    /// marked not current, once, and the coordinates joined to the
+    /// changed-input mask.
+    #[inline]
+    fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+        for (&slot, &value) in plan.slots.iter().zip(values) {
+            self.core.buffer[slot] = value;
+            self.core.drive.put_one(slot, value);
+        }
+        for &unit in &plan.dependents {
+            self.core.unit_clean[unit] = 0;
+        }
+        self.changed_mask.union_with(&plan.mask);
+    }
+
     #[inline]
     fn set_inputs(&mut self, coords: &[u64]) {
         self.changed_mask.clear();
@@ -1047,14 +1329,15 @@ impl JitKernelPushPull {
             .enumerate()
             .take(self.core.externs.coordinate_slots())
         {
-            if self.core.buffer[i] != c {
-                self.core.buffer[i] = c;
-                self.changed_mask.set(i);
-                self.dirty_dependents(i);
-            }
+            self.put_coord(i, c);
         }
-        // A write makes every never-current unit run again (R1.v),
-        // whatever the cone guard would say of the pulled output.
+        self.after_write();
+    }
+
+    /// A write makes every never-current unit run again (R1.v),
+    /// whatever the cone guard would say of the pulled output.
+    #[inline]
+    fn after_write(&mut self) {
         if self.core.has_volatile() {
             self.core.dirty_volatile_units();
             self.force_run = true;
@@ -1083,9 +1366,15 @@ impl JitKernelPushPull {
     /// their dependents, then the output's cone runs its dirty units.
     fn pull_slot(&mut self, slot: usize, ty: crate::ast::PortType) -> crate::ast::Value {
         if self.core.drive.stale {
-            let coords = std::mem::take(&mut self.core.drive.coords);
-            self.set_inputs(&coords);
-            self.core.drive.coords = coords;
+            // The coordinates are written once per put by the host; a
+            // write of something else writes none of them.
+            // The coordinates the host put together, once per put,
+            // under a changed-input mask that begins empty.
+            if self.core.drive.put {
+                self.changed_mask.clear();
+                self.put_pending();
+            }
+            self.after_write();
             self.core.drive.stale = false;
         }
         self.refresh_cells();

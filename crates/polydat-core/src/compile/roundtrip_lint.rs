@@ -341,7 +341,7 @@ mod tests {
         asm.compile().expect("Json hand-off must be sanctioned");
     }
 
-    /// A parser fed from a genuine text ORIGIN (a Str input) is not a
+    /// A parser fed from a genuine text ORIGIN (a Str extern) is not a
     /// round trip — nothing left the native domain. Clean under strict.
     #[test]
     fn parse_from_text_origin_is_clean() {
@@ -351,7 +351,7 @@ mod tests {
             "s",
             Value::Str("1".into()),
             PortType::Str,
-            InputKind::Coordinate,
+            InputKind::ExternalWrite,
         );
         asm.add_node(
             "parse",

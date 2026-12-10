@@ -11,8 +11,9 @@
 //! collide with. Invariants: the front end accepts the program, the
 //! parsed pieces match what was emitted, the pretty-printer reaches a
 //! fixed point, the template renderer inverts the template parser, and
-//! the compiler declines by name. A mutation pass checks that no stage
-//! panics on damaged input and that every error is a sentence.
+//! the compiler lowers the tile to a wire that renders the same on
+//! every engine, or declines by name. A mutation pass checks that no
+//! stage panics on damaged input and that every error is a sentence.
 //!
 //! `FUZZ_SEED` and `FUZZ_ITERATIONS` follow the other fuzzers.
 //!
@@ -20,25 +21,53 @@
 //! dimensions instead of drawing them: the six delimiter pairs, the
 //! four sigils, strict and instring each on or off, the four
 //! encodings, the three body forms, the directive nesting depth 0 to
-//! 2, projection or branch as the nesting directive, the four
-//! comprehension shapes, a separator or none, an else or none, the
-//! nine hole expressions, no type or each of six, no format or each of
-//! six, raw or not, the eight static words, and a doubled-open escape
-//! or none. A combination fixes each of those choices everywhere the
-//! generator makes it, and the tile nests to exactly the planned
-//! depth; the remaining choices (extra static words, piece order,
-//! literals) come from the combination's seed. Both generators keep
-//! the escape out of a block body whose open delimiter holds a
+//! 2, projection or branch as the nesting directive, the projection
+//! comprehensions of [`COMPREHENSIONS`] (literal, zipped, united,
+//! generator, wire, continuous and producer sources, with filters and
+//! orders), a separator or none, an else or none, the hole expressions
+//! of [`EXPRS`] (coordinates, computed wires, literal constants, a
+//! `const`, and externs with no value), no type or each of six, no
+//! format or each of six, raw or not, the eight static words, a
+//! doubled-open escape or none, the layout of [`LAYOUTS`] (free text,
+//! or under the `json` encoding a JSON document with each hole at a
+//! value position or inside a string), and the refusal of
+//! [`REFUSALS`], or none. A combination fixes each of those choices
+//! everywhere the generator makes it, and the tile nests to exactly
+//! the planned depth; the remaining choices (extra static words, piece
+//! order, literals) come from the combination's seed. Both generators
+//! keep the escape out of a block body whose open delimiter holds a
 //! bracket, since a block body must balance. Each combination's
 //! program goes through the well-formed invariants, the engine sweep,
-//! and one mutation.
+//! and one mutation, and through three checks of its own:
+//!
+//! - **A declared wire is known.** Every wire the program declares is
+//!   a wire of the tile's scope, which a hole reads wherever it
+//!   stands, in a projection body too (polytile.md §5.3, §5.4): a
+//!   program that ends at `unknown wire` naming one is a violation.
+//!   `x`, which the program declares after the tile, is one of them.
+//! - **A hole whose wire is `None`** (polytile.md §4.3, §7.2). When
+//!   the planned hole reads an extern with no value, bare, the tile is
+//!   rendered again with the extern set, and the two renderings must
+//!   differ only at the hole: `null` at a JSON value position, nothing
+//!   inside a JSON string or under another encoding. A hole at a JSON
+//!   value position is `null` under any declared type and format; a
+//!   raw hole, and one of a tile declared `instring`, is text and
+//!   writes nothing. The interpreter,
+//!   the closure tier and native agree by the sweep, and pure native,
+//!   which carries no `None`, must refuse the read and render nothing.
+//! - **A refusal.** When the program renders, the combination's
+//!   refused hole replaces the planned one, and every engine must then
+//!   refuse the program with the message the hole earns.
 //!
 //! The combinations run in the stratified order of `common::superfuzz`,
 //! which reaches every value of every dimension, depths included,
-//! within the first nine combinations. The run stops at 1000
-//! combinations or 60 seconds, whichever comes first;
-//! `SUPERFUZZ_MAX_COMBINATIONS` and `SUPERFUZZ_MAX_SECONDS` change the
-//! limits (0 keeps the default, a large number lifts the limit).
+//! within the first 17 combinations, the count of projection
+//! comprehensions. The run stops at 1000 combinations or 60 seconds,
+//! whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
+//! `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default, a
+//! large number lifts the limit). A run whose combination limit allows
+//! a full first round fails when it leaves a dimension value unreached
+//! or reaches one only in programs that did not compile and render.
 //! `SUPERFUZZ_SEEDS` is the number of seeds run per combination
 //! (default 1), `FUZZ_SEED` is the base seed, and `FUZZ_ENGINE_SWEEP`
 //! is the stride over combinations of the engine sweep (default 1,
@@ -107,6 +136,11 @@ const DELIMS: &[(&str, &str)] = &[
 const SIGILS: &[&str] = &["@", "#", "%%", "::"];
 const TYPES: &[&str] = &["u64", "f64", "str", "bool", "i64", "json"];
 const FORMATS: &[&str] = &[".2", "05", ">8", "<4", ".3", "x"];
+/// Hole expressions over the wires [`Gen::program`] declares: the
+/// coordinate, computed wires, a string and a number literal, a
+/// `const`, a projection's element, externs with no value, bare and
+/// under a node that takes a `None` itself, and a signed number, the
+/// one wire a hole declared `i64` takes.
 const EXPRS: &[&str] = &[
     "cycle",
     "hash(cycle)",
@@ -117,7 +151,21 @@ const EXPRS: &[&str] = &[
     "if x > 1 { 1 } else { 2 }",
     "temp_c + s",
     "k",
+    "7",
+    "limit",
+    UNSET,
+    UNSET_STR,
+    "default_or(unset, 9)",
+    "to_i64(cycle)",
 ];
+/// The hole that reads a `u64` extern with no value.
+const UNSET: &str = "unset";
+/// The hole that reads a `str` extern with no value.
+const UNSET_STR: &str = "unset_s";
+/// The values the None check sets the two externs to, each text that
+/// nothing else in a generated tile holds.
+const SENTINEL: u64 = 424_242;
+const SENTINEL_STR: &str = "QZQZ";
 const STATIC_WORDS: &[&str] = &[
     "plain",
     "INSERT INTO t",
@@ -133,8 +181,70 @@ const STATIC_WORDS: &[&str] = &[
 const ENCODINGS: &[Option<&str>] = &[None, Some("json"), Some("text"), Some("csv")];
 /// Body forms: a brace block, a heredoc, a quoted string.
 const BODY_FORMS: &[&str] = &["block", "heredoc", "string"];
-/// Comprehension shapes a projection draws from.
-const COMPREHENSIONS: usize = 4;
+/// The comprehensions a projection draws from. Each binds `k`, which
+/// a hole may read, but for the second. `{n}` is a small number the
+/// seed picks.
+const COMPREHENSIONS: &[&str] = &[
+    // The four the generator has always drawn: a range, a cartesian,
+    // a filter, a producer.
+    "k in 1..{n}",
+    "s in 0..4, t in 10,20",
+    "k in 1..9 where {k} > {n}",
+    "sweep",
+    // A generator source: an expression over the enclosing scope.
+    "k in hash_range(cycle, 100)",
+    "k in json_array(\"a\", \"b\"), j in 0..2",
+    // A wire of the enclosing scope, a string of tokens.
+    "k in words",
+    // Lists: words, and integers mixed with floats.
+    "k in load,read,warm",
+    "k in [1, 2.5, {n}]",
+    // A zip, a bracketed union, and repeated names.
+    "(k, j) in (0..3, 5..8)",
+    "[ for k in 1..3, for k in 7..9 ]",
+    "k in 10, j in 1..3, k in 100, j in 5..7",
+    // Explicit orders: keyword and seeded, and chained modifiers.
+    "k in 1..9 order shuffle(count=3, seed={n})",
+    "k in 1..9 where {k} > 2 where {k} < 8 order reverse_lex",
+    // Continuous sources under a sampling order.
+    "k in 0.0..1.0 order halton/3",
+    "k in normal(0, 1) order lhs(count=2, seed={n})",
+    // A derivation of a producer.
+    "sweep where {k} > 1 order lex/2",
+];
+/// How the planned pieces are laid out: as free text, or, under the
+/// `json` encoding, as the members of a JSON object with each hole at
+/// a value position, or inside a string. Under another encoding the
+/// two JSON layouts are the free one.
+const LAYOUTS: &[&str] = &["free text", "json value position", "inside a json string"];
+/// Holes the compiler refuses, each with a part of the message it must
+/// be refused with: a declared type (`true`) or an expression that
+/// replaces the planned one.
+const REFUSALS: &[(bool, &str, &str)] = &[
+    (
+        true,
+        "String",
+        "`String` is no longer a type keyword; write `str`",
+    ),
+    (
+        true,
+        "Str",
+        "`Str` is no longer a type keyword; write `str`",
+    ),
+    (
+        true,
+        "Json",
+        "`Json` is no longer a type keyword; write `json`",
+    ),
+    (
+        true,
+        "Ext",
+        "`Ext` is no longer a type keyword; write `ext`",
+    ),
+    (true, "bogus", "unknown type 'bogus'"),
+    (false, "nowhere", "unknown wire"),
+    (false, "nofn(cycle)", "unknown function"),
+];
 /// The deepest directive nesting the generator emits.
 const MAX_DEPTH: usize = 2;
 /// Directives that nest: a projection and a branch.
@@ -150,6 +260,8 @@ struct Gen {
     /// The superfuzz's fixed choices, or `None` for the random
     /// generator.
     plan: Option<TilePlan>,
+    /// Whether every hole is the plan's refused one.
+    refusing: bool,
 }
 
 /// One combination of the superfuzz's dimensions. Each field fixes a
@@ -172,7 +284,7 @@ struct TilePlan {
     depth: usize,
     /// Index into [`DIRECTIVES`], the directive on the nesting spine.
     directive: usize,
-    /// Comprehension shape, `0..COMPREHENSIONS`.
+    /// Index into [`COMPREHENSIONS`].
     comprehension: usize,
     sep: bool,
     has_else: bool,
@@ -187,6 +299,17 @@ struct TilePlan {
     word: usize,
     /// Whether every static carries a doubled-open escape.
     escape: bool,
+    /// Index into [`LAYOUTS`].
+    layout: usize,
+    /// 0 no refusal, else `REFUSALS[refusal - 1]`.
+    refusal: usize,
+}
+
+impl TilePlan {
+    /// Whether the tile is laid out as a JSON document.
+    fn json_layout(&self) -> bool {
+        self.layout > 0 && ENCODINGS[self.encoding] == Some("json")
+    }
 }
 
 impl Gen {
@@ -210,6 +333,7 @@ impl Gen {
             encoding,
             body_form,
             plan: None,
+            refusing: false,
         }
     }
 
@@ -227,6 +351,17 @@ impl Gen {
             encoding: ENCODINGS[plan.encoding],
             body_form: plan.body_form,
             plan: Some(plan),
+            refusing: false,
+        }
+    }
+
+    /// A planned generator whose every hole is `REFUSALS[refusal - 1]`.
+    /// It draws nothing for the change, so the rest of the program is
+    /// the one [`Gen::planned`] makes.
+    fn refusing(seed: u64, plan: TilePlan) -> Self {
+        Gen {
+            refusing: plan.refusal > 0,
+            ..Gen::planned(seed, plan)
         }
     }
 
@@ -287,6 +422,15 @@ impl Gen {
                 (expr, ty, format, raw)
             }
         };
+        let (expr, ty) = match self.plan {
+            Some(p) if self.refusing => match REFUSALS[p.refusal - 1] {
+                (true, keyword, _) => (expr, Some(keyword)),
+                // Bare, so that no declared type is judged before
+                // the expression is.
+                (false, refused, _) => (refused, None),
+            },
+            _ => (expr, ty),
+        };
         let (typed, formatted) = (ty.is_some(), format.is_some());
         let mut inner = expr.to_string();
         if let Some(ty) = ty {
@@ -311,14 +455,9 @@ impl Gen {
     fn comprehension(&mut self) -> String {
         let kind = match self.plan {
             Some(p) => p.comprehension,
-            None => self.rng.range(COMPREHENSIONS),
+            None => self.rng.range(COMPREHENSIONS.len()),
         };
-        match kind {
-            0 => format!("k in 1..{}", 2 + self.rng.range(5)),
-            1 => "s in 0..4, t in 10,20".to_string(),
-            2 => format!("k in 1..9 where {{k}} > {}", self.rng.range(5)),
-            _ => "sweep".to_string(),
-        }
+        COMPREHENSIONS[kind].replace("{n}", &(2 + self.rng.range(5)).to_string())
     }
 
     fn pieces(&mut self, depth: usize) -> (String, Vec<Shape>) {
@@ -422,9 +561,87 @@ impl Gen {
         (text, shapes)
     }
 
-    /// A whole program with one tile and a few plain statements.
+    /// The planned pieces `depth` levels above the innermost as the
+    /// members of a JSON object, without its braces: a string holding
+    /// a static, the hole at a value position or inside a string as
+    /// the layout says, and while `depth` allows, the planned
+    /// directive over an object of the next level, in a rotation the
+    /// seed picks.
+    fn planned_members(&mut self, plan: TilePlan, depth: usize) -> (String, Vec<Shape>) {
+        let slots = if depth > 0 { 3 } else { 2 };
+        let first = self.rng.range(slots);
+        let sigil = self.opts.sigil.clone();
+        let mut members = Vec::new();
+        let mut shapes = Vec::new();
+        for k in 0..slots {
+            match (first + k) % slots {
+                0 => {
+                    let text = self
+                        .static_text()
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"");
+                    members.push(format!("\"s{k}\": \"{text}\""));
+                    shapes.push(Shape::Static);
+                }
+                1 => {
+                    // A hole whose expression holds a quote would end
+                    // the string around it, so it stays at a value
+                    // position.
+                    let (hole, shape) = self.hole();
+                    members.push(if plan.layout == 2 && !hole.contains('"') {
+                        format!("\"h{k}\": \"in {hole} string\"")
+                    } else {
+                        format!("\"h{k}\": {hole}")
+                    });
+                    shapes.push(shape);
+                }
+                _ if plan.directive == 0 => {
+                    let comp = self.comprehension();
+                    let (body, body_shapes) = self.planned_members(plan, depth - 1);
+                    let sep = if plan.sep { " sep \", \"" } else { "" };
+                    members.push(format!(
+                        "\"d{k}\": [ {sigil}for {comp}{sep} {{ {{ {body} }} }} ]"
+                    ));
+                    shapes.push(Shape::Projection {
+                        sep: plan.sep,
+                        body: body_shapes,
+                    });
+                }
+                _ => {
+                    let (then, then_shapes) = self.planned_members(plan, depth - 1);
+                    let mut text = format!("\"d{k}\": {sigil}if x > 1 {{ {{ {then} }} }}");
+                    let else_shapes = if plan.has_else {
+                        let (otherwise, else_shapes) = self.planned_members(plan, depth - 1);
+                        text.push_str(&format!(" {sigil}else {{ {{ {otherwise} }} }}"));
+                        else_shapes
+                    } else {
+                        Vec::new()
+                    };
+                    members.push(text);
+                    shapes.push(Shape::Branch {
+                        has_else: plan.has_else,
+                        then: then_shapes,
+                        otherwise: else_shapes,
+                    });
+                }
+            }
+        }
+        (members.join(", "), shapes)
+    }
+
+    /// A whole program with one tile and the wires its holes and
+    /// projections read.
     fn program(&mut self) -> (String, Vec<Shape>) {
         let (body, shapes) = match self.plan {
+            Some(p) if p.json_layout() => {
+                let (members, shapes) = self.planned_members(p, p.depth);
+                // A block body's braces are the object's own.
+                if BODY_FORMS[self.body_form] == "block" && !members.contains('\n') {
+                    (members, shapes)
+                } else {
+                    (format!("{{ {members} }}"), shapes)
+                }
+            }
             Some(p) => self.planned_pieces(p.depth),
             None => self.pieces(MAX_DEPTH),
         };
@@ -467,12 +684,33 @@ impl Gen {
         } else {
             shapes
         };
-        let src = format!(
-            "input cycle: u64\nsweep := for k in 1..3\n{header} := {body_form}\nx := hash(cycle)\n"
-        );
+        let src = format!("{PREAMBLE}{header} := {body_form}\nx := hash(cycle)\n");
         (src, shapes)
     }
 }
+
+/// The wires every generated program declares before its tile, so
+/// that each expression of [`EXPRS`] and each comprehension of
+/// [`COMPREHENSIONS`] resolves: the two externs with no value, a
+/// string wire, a `const`, the operands, and a producer. A projection
+/// that binds `k` or `s` shadows the wire of that name.
+const PREAMBLE: &str = "input cycle: u64\n\
+    extern unset: u64\n\
+    extern unset_s: str\n\
+    extern words: str = \"a, b\"\n\
+    const limit := 42\n\
+    a := mod(cycle, 7)\n\
+    b := 3\n\
+    s := 2\n\
+    temp_c := 20\n\
+    k := 5\n\
+    sweep := for k in 1..3\n";
+
+/// The wires a generated program declares: [`PREAMBLE`]'s, and `x`,
+/// which follows the tile.
+const DECLARED: &[&str] = &[
+    "cycle", "unset", "unset_s", "words", "limit", "a", "b", "s", "temp_c", "k", "sweep", "x",
+];
 
 fn parse(src: &str) -> Result<PolydatFile, String> {
     let tokens = polydat::dsl::lexer::lex(src)?;
@@ -594,9 +832,22 @@ fn run_wellformed_pass(seed: u64, iterations: usize) -> Vec<String> {
             i + 1
         );
         let sweep = stride != 0 && i % stride == 0;
-        failures.extend(check_wellformed(&source, &expected, sweep, &tag, &repro));
+        failures.extend(check_wellformed(&source, &expected, sweep, &tag, &repro).failures);
     }
     failures
+}
+
+/// What [`check_wellformed`] found.
+struct Checked {
+    failures: Vec<String>,
+    /// The tile's text on the default engine, when the program
+    /// compiled and rendered, or the sentence it ended at.
+    rendered: Result<String, String>,
+    /// The further checks made, by the names the superfuzz reports.
+    checks: Vec<&'static str>,
+    /// The dimensions of [`tile_dimensions`], by index, whose value
+    /// the tile holds no construct for.
+    idle: Vec<usize>,
 }
 
 /// The well-formed invariants over one tile program and the shapes the
@@ -608,8 +859,25 @@ fn check_wellformed(
     sweep: bool,
     tag: &str,
     repro: &str,
-) -> Vec<String> {
+) -> Checked {
+    let (failures, rendered) = wellformed_failures(source, expected, sweep, tag, repro);
+    Checked {
+        failures,
+        rendered,
+        checks: Vec::new(),
+        idle: Vec::new(),
+    }
+}
+
+fn wellformed_failures(
+    source: &str,
+    expected: &[Shape],
+    sweep: bool,
+    tag: &str,
+    repro: &str,
+) -> (Vec<String>, Result<String, String>) {
     let mut failures = Vec::new();
+    let stopped = || Err("stopped at a violation".to_string());
     let parsed = match std::panic::catch_unwind(|| parse(source)) {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => {
@@ -617,7 +885,7 @@ fn check_wellformed(
                 "{tag}parse rejected a well-formed tile:\n  {e}\n  source:\n{source}\n  {}",
                 repro
             ));
-            return failures;
+            return (failures, stopped());
         }
         Err(p) => {
             failures.push(format!(
@@ -625,7 +893,7 @@ fn check_wellformed(
                 panic_text(&p),
                 repro
             ));
-            return failures;
+            return (failures, stopped());
         }
     };
     let Some(Statement::Tile(t)) = parsed
@@ -637,13 +905,13 @@ fn check_wellformed(
             "{tag}no tile statement parsed.\n  source:\n{source}\n  {}",
             repro
         ));
-        return failures;
+        return (failures, stopped());
     };
     let got = strip_statics(&shapes_of(&t.pieces));
     let want = strip_statics(&normalize(expected));
     if got != want {
         failures.push(format!("{tag}pieces differ.\n  expected: {want:?}\n  got:      {got:?}\n  source:\n{source}\n  {}", repro));
-        return failures;
+        return (failures, stopped());
     }
     // Printer fixed point.
     let printed = pp_file(&parsed);
@@ -654,7 +922,7 @@ fn check_wellformed(
                     "{tag}pretty-printer is not a fixed point.\n  printed:\n{printed}\n  {}",
                     repro
                 ));
-                return failures;
+                return (failures, stopped());
             }
         }
         Err(e) => {
@@ -662,7 +930,7 @@ fn check_wellformed(
                 "{tag}printed form does not parse: {e}\n  printed:\n{printed}\n  {}",
                 repro
             ));
-            return failures;
+            return (failures, stopped());
         }
     }
     // Template renderer inverts the template parser.
@@ -672,7 +940,7 @@ fn check_wellformed(
         Ok(pieces) => {
             if render_template(&pieces, &t.options) != rendered {
                 failures.push(format!("{tag}render/parse of template is not a fixed point.\n  rendered:\n{rendered}\n  {}", repro));
-                return failures;
+                return (failures, stopped());
             }
         }
         Err(e) => {
@@ -680,20 +948,22 @@ fn check_wellformed(
                 "{tag}rendered template does not parse: {e}\n  rendered:\n{rendered}\n  {}",
                 repro
             ));
-            return failures;
+            return (failures, stopped());
         }
     }
     // The compiler either lowers the tile to a wire that renders, or
-    // errors in a sentence naming the tile. It never panics. Holes
-    // reference names the generator does not define, so most
-    // programs take the error path; the ones that compile must
-    // render without panicking.
+    // errors in a sentence naming the tile. It never panics. A hole
+    // whose declared type or format its expression cannot take, and a
+    // `json` body that is no JSON document, take the error path; a
+    // program that compiles must render without panicking.
+    let mut rendered = stopped();
     match std::panic::catch_unwind(|| {
         let mut k = polydat::dsl::compile_polydat(source).map_err(|e| e.to_string())?;
         k.set_inputs(&[1]);
         Ok::<String, String>(k.pull("t").to_display_string())
     }) {
-        Ok(Ok(_)) => {
+        Ok(Ok(text)) => {
+            rendered = Ok(text);
             // And the same text on every engine, when the caller
             // asks for the sweep.
             if sweep {
@@ -710,6 +980,7 @@ fn check_wellformed(
             {
                 failures.push(format!("{tag}compiler error is cryptic or does not name the tile: {e}\n  source:\n{source}\n  {}", repro));
             }
+            rendered = Err(e);
         }
         Err(p) => failures.push(format!(
             "{tag}compiler or renderer panicked: {}\n  source:\n{source}\n  {}",
@@ -717,7 +988,7 @@ fn check_wellformed(
             repro
         )),
     }
-    failures
+    (failures, rendered)
 }
 
 /// A tile renders the same on every engine.
@@ -734,7 +1005,7 @@ fn check_wellformed(
 /// which is the `None` rule holding rather than a disagreement
 /// (engines.md §3.3 and §8's runtime exception).
 fn engine_render_failures(source: &str) -> Vec<String> {
-    use polydat::{Engine, JitMode, KernelError, Provenance};
+    use polydat::{Engine, JitMode, KernelError};
     let mut out = Vec::new();
 
     let deterministic = match polydat::dsl::compile_polydat_interpreter(source) {
@@ -763,17 +1034,7 @@ fn engine_render_failures(source: &str) -> Vec<String> {
         _ => return out,
     };
 
-    let mut engines = vec![
-        Engine::Interpreter(JitMode::Auto),
-        Engine::Closures(Provenance::Raw),
-        Engine::Closures(Provenance::Auto),
-    ];
-    if cfg!(feature = "jit") {
-        engines.push(Engine::Native(Provenance::Raw));
-        engines.push(Engine::PureNative(Provenance::Auto));
-    }
-
-    for engine in engines {
+    for engine in sweep_engines() {
         match render_on(engine) {
             Ok(Ok(got)) if got == want => {}
             Ok(Err(_)) => {}
@@ -789,6 +1050,200 @@ fn engine_render_failures(source: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The engines a sweep compares with the interpreter running every
+/// node's own body (cones off), which is the oracle.
+fn sweep_engines() -> Vec<polydat::Engine> {
+    use polydat::{Engine, JitMode, Provenance};
+    let mut engines = vec![
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Closures(Provenance::Raw),
+        Engine::Closures(Provenance::Auto),
+    ];
+    if cfg!(feature = "jit") {
+        engines.push(Engine::Native(Provenance::Raw));
+        engines.push(Engine::PureNative(Provenance::Auto));
+    }
+    engines
+}
+
+/// Every value of a member whose key starts with `h`, at any depth of
+/// a JSON document: the holes of a tile laid out by
+/// [`Gen::planned_members`].
+fn hole_values<'a>(doc: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    match doc {
+        serde_json::Value::Object(members) => {
+            for (key, value) in members {
+                if key.starts_with('h') {
+                    out.push(value);
+                } else {
+                    hole_values(value, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| hole_values(v, out)),
+        _ => {}
+    }
+}
+
+/// A hole whose wire is `None` (the module's header describes the
+/// invariant). `None` when the plan's hole is not a bare read of an
+/// extern with no value, or no rule here says what it writes: in a
+/// `json` tile laid out as free text its position is not known, and
+/// outside a JSON value position a format or a declared type shapes
+/// the text. Each failure starts with `tag`.
+fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Option<Vec<String>> {
+    use polydat::ast::Value;
+    use polydat::{Engine, JitMode, Provenance};
+    let (name, sentinel, shown) = match EXPRS[plan.expr] {
+        UNSET => ("unset", Value::U64(SENTINEL), SENTINEL.to_string()),
+        UNSET_STR => (
+            "unset_s",
+            Value::Str(SENTINEL_STR.into()),
+            SENTINEL_STR.to_string(),
+        ),
+        _ => return None,
+    };
+    let json = ENCODINGS[plan.encoding] == Some("json");
+    // A hole is encoded as a JSON value unless it is raw, which skips
+    // the encoder, or the tile says it sits inside a string of
+    // another grammar (`instring`), where every hole is text.
+    let at_value = json && plan.layout == 1 && !plan.raw && !plan.in_string;
+    let plain = plan.ty == 0 && plan.format == 0;
+    if (json && plan.layout == 0) || !(at_value || plain) {
+        return None;
+    }
+    // The tile on `engine`, with the extern set to the sentinel or
+    // left with no value. The outer error is a panic's text.
+    let render = |engine: Engine, set: bool| -> Result<Result<String, String>, String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut k =
+                polydat::dsl::compile_polydat_with(source, engine).map_err(|e| e.to_string())?;
+            if set {
+                k.set_input(name, sentinel.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            k.set_inputs(&[1]);
+            Ok(k.pull("t").to_display_string())
+        }))
+        .map_err(|p| panic_text(&p))
+    };
+    let oracle = Engine::Interpreter(JitMode::Off);
+    let mut failures = Vec::new();
+    let unset = render(oracle, false);
+    match &unset {
+        // At a JSON value position the hole is `null`, whatever its
+        // declared type and its format: the document says so itself.
+        Ok(Ok(none)) if at_value => match serde_json::from_str::<serde_json::Value>(none) {
+            Ok(doc) => {
+                let mut holes = Vec::new();
+                hole_values(&doc, &mut holes);
+                if holes.is_empty() || holes.iter().any(|v| !v.is_null()) {
+                    failures.push(format!(
+                        "{tag}none hole: with `{name}` unset every hole at a JSON value \
+                         position must be `null`; the holes read {holes:?} in {none:?}\n  \
+                         source:\n{source}"
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!(
+                "{tag}none hole: with `{name}` unset the tile is not a JSON document: {e}: \
+                 {none:?}\n  source:\n{source}"
+            )),
+        },
+        Ok(Ok(_)) => {}
+        other => failures.push(format!(
+            "{tag}none hole: the tile rendered, and not with `{name}` unset on the \
+             interpreter with no cones: {other:?}\n  source:\n{source}"
+        )),
+    }
+    // Elsewhere the tile reads as it does with the extern set, less
+    // the value: nothing inside a JSON string or under another
+    // encoding, and `null` at a value position.
+    if let (true, Ok(Ok(none))) = (plain, &unset) {
+        match render(oracle, true) {
+            Ok(Ok(set)) => {
+                let fill = if at_value { "null" } else { "" };
+                let want = set
+                    .replace(&format!("\"{shown}\""), fill)
+                    .replace(&shown, fill);
+                if !set.contains(&shown) {
+                    failures.push(format!(
+                        "{tag}none hole: `{name}` set to {shown} does not show in the tile: \
+                         {set:?}\n  source:\n{source}"
+                    ));
+                } else if *none != want {
+                    failures.push(format!(
+                        "{tag}none hole: with `{name}` unset the tile must read as it does \
+                         with it set, `{fill}` in place of the value.\n  set:      {set:?}\n  \
+                         expected: {want:?}\n  unset:    {none:?}\n  source:\n{source}"
+                    ));
+                }
+            }
+            other => failures.push(format!(
+                "{tag}none hole: the tile rendered with `{name}` unset and not with it set \
+                 to {shown}: {other:?}\n  source:\n{source}"
+            )),
+        }
+    }
+    // Pure native carries no `None`: it refuses the build or the read.
+    if sweep
+        && cfg!(feature = "jit")
+        && let Ok(Ok(text)) = render(Engine::PureNative(Provenance::Auto), false)
+    {
+        failures.push(format!(
+            "{tag}none hole: pure native rendered a tile whose hole reads `{name}`, which \
+             has no value: {text:?}\n  source:\n{source}"
+        ));
+    }
+    Some(failures)
+}
+
+/// A program holding a refused hole is refused with the message the
+/// hole earns: by the interpreter's front end, without a panic, and
+/// under `sweep` by every other engine's build too. Each failure
+/// starts with `tag`.
+fn check_refusal(source: &str, needle: &str, sweep: bool, tag: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut judge = |who: &str, outcome: Result<Result<(), String>, String>| match outcome {
+        Ok(Err(e)) if e.contains(needle) && !cryptic(&e) => {}
+        Ok(Err(e)) => failures.push(format!(
+            "{tag}refusal: {who} refused the program, but not with `{needle}`: {e}\n  \
+             source:\n{source}"
+        )),
+        Ok(Ok(())) => failures.push(format!(
+            "{tag}refusal: {who} accepted a program that must be refused with \
+             `{needle}`\n  source:\n{source}"
+        )),
+        Err(p) => failures.push(format!(
+            "{tag}refusal: {who} panicked on a program that must be refused with \
+             `{needle}`: {p}\n  source:\n{source}"
+        )),
+    };
+    judge(
+        "the interpreter",
+        std::panic::catch_unwind(|| {
+            polydat::dsl::compile_polydat_interpreter(source)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|p| panic_text(&p)),
+    );
+    if sweep {
+        for engine in sweep_engines() {
+            judge(
+                &engine.to_string(),
+                std::panic::catch_unwind(|| {
+                    polydat::dsl::compile_polydat_with(source, engine)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(|p| panic_text(&p)),
+            );
+        }
+    }
+    failures
 }
 
 fn mutate(rng: &mut Rng, src: &str) -> String {
@@ -1019,7 +1474,7 @@ fn tile_dimensions() -> Vec<(&'static str, usize)> {
         ("body_form", BODY_FORMS.len()),
         ("depth", MAX_DEPTH + 1),
         ("directive", DIRECTIVES.len()),
-        ("comprehension", COMPREHENSIONS),
+        ("comprehension", COMPREHENSIONS.len()),
         ("sep", 2),
         ("else", 2),
         ("expr", EXPRS.len()),
@@ -1028,6 +1483,8 @@ fn tile_dimensions() -> Vec<(&'static str, usize)> {
         ("raw", 2),
         ("word", STATIC_WORDS.len()),
         ("escape", 2),
+        ("layout", LAYOUTS.len()),
+        ("refusal", REFUSALS.len() + 1),
     ]
 }
 
@@ -1050,7 +1507,96 @@ fn plan_of(v: &[usize]) -> TilePlan {
         raw: v[14] == 1,
         word: v[15],
         escape: v[16] == 1,
+        layout: v[17],
+        refusal: v[18],
     }
+}
+
+/// Whether `shapes` hold a projection, and whether a branch.
+fn directives_in(shapes: &[Shape]) -> (bool, bool) {
+    shapes.iter().fold((false, false), |(p, b), s| match s {
+        Shape::Projection { body, .. } => {
+            let (_, inner) = directives_in(body);
+            (true, b || inner)
+        }
+        Shape::Branch {
+            then, otherwise, ..
+        } => {
+            let (in_then, _) = directives_in(then);
+            let (in_else, _) = directives_in(otherwise);
+            (p || in_then || in_else, true)
+        }
+        _ => (p, b),
+    })
+}
+
+/// Every check of one planned combination under `seed`: the
+/// well-formed invariants, the `None` hole, and the combination's
+/// refusal.
+fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
+    let (source, expected) = Gen::planned(seed, plan).program();
+    let tag = format!("seed {seed:#x}: ");
+    let mut checked = check_wellformed(&source, &expected, sweep, &tag, "");
+    // `FUZZ_TRACE` shows each planned program and whether it rendered.
+    if std::env::var_os("FUZZ_TRACE").is_some() {
+        eprintln!(
+            "fuzz_tile_syntax: {plan:?}\n{source}  -> {:?}",
+            checked.rendered
+        );
+    }
+    // The dimensions of `tile_dimensions` the tile has no construct
+    // for: `directive` (7) at depth 0, `comprehension` (8) and `sep`
+    // (9) without a projection, `else` (10) without a branch, and a
+    // JSON `layout` (17) under another encoding.
+    let (projection, branch) = directives_in(&expected);
+    if plan.depth == 0 {
+        checked.idle.push(7);
+    }
+    if !projection {
+        checked.idle.extend([8, 9]);
+    }
+    if !branch {
+        checked.idle.push(10);
+    }
+    if plan.layout > 0 && !plan.json_layout() {
+        checked.idle.push(17);
+    }
+    // Every wire the program declares is a wire of the tile's scope,
+    // which a hole sees wherever it stands (polytile.md §5.3, §5.4),
+    // so the compiler never calls one unknown.
+    if let Err(e) = &checked.rendered {
+        for wire in DECLARED {
+            if e.contains(&format!("unknown wire: '{wire}'")) {
+                // One line: the combination names the program, and
+                // `FUZZ_TRACE` prints it.
+                checked.failures.push(format!(
+                    "{tag}the program declares `{wire}` in the tile's scope and the compiler \
+                     calls it unknown: {}",
+                    e.lines().next().unwrap_or_default()
+                ));
+            }
+        }
+        return checked;
+    }
+    if let Some(failures) = check_none_hole(&source, plan, sweep, &tag) {
+        checked.failures.extend(failures);
+        checked
+            .checks
+            .push("none hole: the tile with the extern unset and set");
+    }
+    // The refused hole goes into a program that otherwise renders, so
+    // the refusal is the hole's.
+    if plan.refusal > 0 {
+        let (refused, _) = Gen::refusing(seed, plan).program();
+        let needle = REFUSALS[plan.refusal - 1].2;
+        checked
+            .failures
+            .extend(check_refusal(&refused, needle, sweep, &tag));
+        checked
+            .checks
+            .push("refusal: the hole refused by its message");
+    }
+    checked
 }
 
 #[test]
@@ -1064,9 +1610,81 @@ fn every_planned_form_parses_and_matches() {
     for i in 0..widest {
         let v: Vec<usize> = dims.iter().map(|d| i % d.1).collect();
         let plan = plan_of(&v);
-        let (source, expected) = Gen::planned(i as u64, plan).program();
         let tag = format!("{plan:?}: ");
-        failures.extend(check_wellformed(&source, &expected, false, &tag, ""));
+        for f in check_planned(plan, i as u64, false).failures {
+            failures.push(format!("{tag}{f}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn every_refusal_and_none_hole_is_checked_in_a_tile_that_renders() {
+    // Each refused hole, and each extern with no value in each layout
+    // and encoding, in a plain tile that is known to render, so these
+    // are checked whatever the planned combinations around them do.
+    let plain = TilePlan {
+        delims: 0,
+        sigil: 0,
+        strict: false,
+        in_string: false,
+        encoding: 0,
+        body_form: 1,
+        depth: 1,
+        directive: 0,
+        comprehension: 0,
+        sep: false,
+        has_else: false,
+        expr: 0,
+        ty: 0,
+        format: 0,
+        raw: false,
+        word: 0,
+        escape: false,
+        layout: 0,
+        refusal: 0,
+    };
+    let mut failures = Vec::new();
+    let mut run = |plan: TilePlan, seed: u64, wants: &str| {
+        let checked = check_planned(plan, seed, false);
+        let tag = format!("{plan:?}: ");
+        if !checked.checks.iter().any(|c| c.starts_with(wants)) {
+            failures.push(format!(
+                "{tag}the plain tile did not render, so no {wants} check was made"
+            ));
+        }
+        failures.extend(checked.failures.into_iter().map(|f| format!("{tag}{f}")));
+    };
+    for refusal in 1..=REFUSALS.len() {
+        let plan = TilePlan {
+            refusal,
+            depth: refusal % (MAX_DEPTH + 1),
+            ..plain
+        };
+        run(plan, refusal as u64, "refusal");
+    }
+    let unset = |expr: &str| EXPRS.iter().position(|e| *e == expr).expect("in EXPRS");
+    for expr in [unset(UNSET), unset(UNSET_STR)] {
+        for encoding in 0..ENCODINGS.len() {
+            for layout in 1..LAYOUTS.len() {
+                for depth in 0..=MAX_DEPTH {
+                    let plan = TilePlan {
+                        expr,
+                        encoding,
+                        layout,
+                        depth,
+                        directive: depth % DIRECTIVES.len(),
+                        has_else: true,
+                        ..plain
+                    };
+                    run(
+                        plan,
+                        (expr * 31 + encoding * 7 + layout) as u64,
+                        "none hole",
+                    );
+                }
+            }
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
@@ -1085,19 +1703,22 @@ fn superfuzz_tile_syntax() {
     // Every combination sweeps the engines unless `FUZZ_ENGINE_SWEEP`
     // sets a stride over combinations; 0 turns the sweep off.
     let stride = env_u64("FUZZ_ENGINE_SWEEP", 1);
-    superfuzz::run("superfuzz_tile_syntax", &tile_dimensions(), |v, index| {
+    superfuzz::run_effective("superfuzz_tile_syntax", &tile_dimensions(), |v, index| {
         let plan = plan_of(v);
         let sweep = stride != 0 && index % stride == 0;
-        let mut failures = Vec::new();
+        let mut outcome = superfuzz::Outcome::default();
         for k in 0..seeds {
             let seed = superfuzz::seed_for(base, index, k);
-            let (source, expected) = Gen::planned(seed, plan).program();
-            let tag = format!("seed {seed:#x}: ");
-            failures.extend(check_wellformed(&source, &expected, sweep, &tag, ""));
+            let checked = check_planned(plan, seed, sweep);
+            outcome.effective |= checked.rendered.is_ok();
+            outcome.idle = checked.idle;
+            outcome.violations.extend(checked.failures);
+            outcome.checks.extend(checked.checks);
+            let (source, _) = Gen::planned(seed, plan).program();
             let mutant = mutate(&mut Rng::new(seed ^ 0x71E5_71E5), &source);
             let tag = format!("seed {seed:#x} mutant: ");
-            failures.extend(check_mutant(&mutant, &tag, ""));
+            outcome.violations.extend(check_mutant(&mutant, &tag, ""));
         }
-        failures
+        outcome
     });
 }

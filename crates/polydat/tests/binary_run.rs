@@ -1049,3 +1049,43 @@ fn a_projection_with_no_wire_is_refused_with_what_the_name_is() {
         );
     }
 }
+
+/// `--emit tile:<name>` renders, on every engine, a tile whose
+/// projection body reads a wire declared after the tile, a projection
+/// over a partition list, and a projection over the `partitions` of a
+/// cursor declared after the tile (polytile.md §5.3, §5.4).
+#[test]
+fn a_tile_projection_reads_its_scope_and_binds_partitions_on_every_engine() {
+    for (name, program, args, want) in [
+        (
+            "tile_reads_later_wire",
+            "input cycle: u64\ntile t := { @for k in 1..3 { ${mod(x, 10) + cycle} } }\nx := 43\n",
+            &[][..],
+            "{ 33 }",
+        ),
+        (
+            "tile_over_partitions",
+            "input cycle: u64\ntile t := \"@for p in partitions(\\\"*/3\\\", 30) {${start_of(p)}}\"\n",
+            &[][..],
+            "01020",
+        ),
+        (
+            "tile_over_cursor_partitions",
+            "input cycle: u64\n\
+             tile t : json := [@for p in rows.partitions { [${start_of(p)}, ${end_of(p)}] }]\n\
+             cursor rows = range(0, 10) over \"*/4\"\n",
+            &["--partition", "1"][..],
+            "[[0, 3],[3, 5],[5, 8],[8, 10]]",
+        ),
+    ] {
+        let path = write_temp(name, program);
+        for engine in run_engines() {
+            let mut all = vec!["run", path.to_str().unwrap(), "--cycles", "1"];
+            all.extend(["--engine", engine, "--emit", "tile:t"]);
+            all.extend(args);
+            let (ok, stdout, stderr) = run_binary(&all);
+            assert!(ok, "{name} on {engine}: {stdout}{stderr}");
+            assert_eq!(rows(&stdout), [want], "{name} on {engine}: {stderr}");
+        }
+    }
+}

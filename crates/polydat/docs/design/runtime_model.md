@@ -57,10 +57,14 @@ section.
 - **Write.** A host act that sets one or more inputs:
   `set_inputs`, `set_input`, or a cell publication a kernel
   observes at its next evaluation.
-- **Change.** An input changes when it is written. On the
-  interpreter every write is a change; on the compiled engines a
-  coordinate written with the value it already holds does not
-  change.
+- **Change.** An input changes when it is written. Putting a value
+  is a change of the register whatever the value, a coordinate or an
+  extern alike, on every engine: no engine compares the value
+  written with the one it replaces. The mask of the inputs a write
+  put is the signal, which is what spares both the comparison and
+  the recomputation of every step that reads none of them. A host
+  puts the coordinates together with `set_inputs`, or one alone with
+  `put`, which leaves the others unwritten.
 - **Pull.** A host request for one named output. A pull
   evaluates what the output needs and returns its value.
 - **Cone.** The steps an output transitively depends on, in
@@ -180,9 +184,9 @@ engine, as the table shows, and never changes a result:
 
 | Engine | Realisation |
 |---|---|
-| Interpreter | A clean flag per node (`node_clean`); per-input dependent lists (`input_dependents`) cleared on every write; the volatile nodes' clean flags cleared at the start of every read (`PolydatState::rearm_volatile`); a cell-revision check at every memoized read (§5). A write is itself the change: the interpreter does not compare the new value with the old, so a same-value rewrite re-runs the dependents, which a side channel in the cone must observe. |
-| Closure tier and native tier | An `Invalidation` plan derived from provenance (per-input dependent steps and per-output cone orders); a clean flag per step; a mark per step recording the evaluation it last ran in, which never clears an output. At the start of every read the volatile steps' marks are reset (`rearm_volatile`), so each read runs them again. A coordinate counts as changed only when its value differs from the one it replaces. |
-| Pure native | A clean flag per fusion unit; per-input dependent units (`PushPull`) or every unit (`Raw`) cleared on a write; per-output cone orders of units, closed over each unit's producers; the units holding volatile steps (`volatile_units`) cleared at the start of every read. The program's single native function is entered with the pulled cone's precomputed order and the flags, tests each unit's flag in native code, and dispatches the stale ones. |
+| Interpreter | A clean flag per node (`node_clean`); per-input dependent lists (`input_dependents`) cleared on every write; the volatile nodes' clean flags cleared at the start of every read (`PolydatState::rearm_volatile`); a cell-revision check at every memoized read (§5). A write is itself the change: the interpreter does not compare the new value with the old, so a same-value rewrite re-runs the dependents, which a side channel in the cone observes. |
+| Closure tier and native tier | An `Invalidation` plan derived from provenance (per-input dependent steps and per-output cone orders); a clean flag per step; a mark per step recording the evaluation it last ran in, which never clears an output. At the start of every read the volatile steps' marks are reset (`rearm_volatile`), so each read runs them again. A coordinate the host put is changed, whatever its value, and the coordinates are applied once per put. A mode without push-side invalidation runs every pure step of a cone once per round and consults the clean flag of a side channel only, which it keeps in every mode. A compile-constant step's flag is set at build and never cleared. |
+| Pure native | A clean flag per fusion unit; per-input dependent units (`PushPull`) cleared on a write, or (`Raw`) every unit but the side channels, and the side channels that depend on the written input; the flag of a compile-constant side channel set at build and never cleared; per-output cone orders of units, closed over each unit's producers; the units holding volatile steps (`volatile_units`) cleared at the start of every read. The program's single native function is entered with the pulled cone's precomputed order and the flags, tests each unit's flag in native code, and dispatches the stale ones. |
 
 The rule depends on lifecycle classification, which has one
 classifier, `PolydatProgram::classify_lifecycle`, shared by the
@@ -561,7 +565,10 @@ trait, and each call below has the same meaning on all four.
 - **`invalidate_all()`** forces the next pulls to recompute
   everything while keeping every input value. It marks every
   step not current, so every step, a side channel included, runs
-  again at its next pull as if every input had been written. It
+  again at its next pull as if every input had been written. A
+  compile-constant step has no input: it was folded at build and
+  does not run again, so a compile-constant side channel is not
+  observed a second time. It
   does not re-evaluate a `const`; `init()` does. A host that
   wants the inputs back at their defaults resets them
   separately.
@@ -597,8 +604,11 @@ trait, and each call below has the same meaning on all four.
   A created kernel starts from the program, not from the kernel
   that became the program: every input at its declared default,
   every `shared` binding with a cell of its own, every reference
-  pair pointing into its own storage, and every const evaluated
-  from those defaults. `create_kernel` is `create_uninitialized`
+  pair pointing into its own storage, every const evaluated
+  from those defaults, and no step current but the
+  compile-constant ones, so a side channel runs at the created
+  kernel's first read of it whatever the kernel that became the
+  program had run. `create_kernel` is `create_uninitialized`
   followed by `init`, and panics when a const fails.
   `create_uninitialized()` returns the kernel before `init`, for
   a binder that writes the enclosing scope's values first and
@@ -670,9 +680,20 @@ Every node exposes `PolydatNode::purity()`.
 `Purity::SideChannel` names its sink; `Purity::Nondeterministic`
 names the reason that input-only determinism does not hold. A
 side channel never shares a fusion unit with another node, so it fires
-under its own currency on all four engines: on native it runs as a closure
-step, and on pure native as a unit of its own
+under its own currency on all four engines: on native it is a step of
+its own, and on pure native a unit of its own
 ([engines.md](engines.md) §8).
+
+How often a side channel runs follows from R1 and from nothing
+else, so for the same changes (Terms) and the same reads it is
+the same on all four engines and in every
+provenance mode: once when its program is built if it is
+compile-constant, and never after; otherwise once at the first
+read whose cone contains it while it is not current, which it is
+in a new kernel, after an input in its provenance changes, and
+after `invalidate_all`; and once in every read that reaches it if
+it is volatile (R1.v). [engines.md](engines.md) §3.1 states the
+cases, and `tests/side_channel_parity.rs` holds them.
 
 ### Axiom D3 — Cost Determinism
 

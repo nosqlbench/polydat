@@ -49,6 +49,7 @@
 pub mod activation;
 mod api;
 mod api_impl;
+mod assign;
 mod bind;
 pub(crate) mod engines;
 pub mod intern;
@@ -68,6 +69,7 @@ pub use api::{
     Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, SharedCellError,
     TraverseError, WireKey, WriteError, WriteThroughError,
 };
+pub use assign::{Assigner, Assignment, CoordinateRef, ExternRef, PutPlan};
 pub use engines::*;
 pub use intern::{StaticInterner, static_pair};
 pub use manifest::{ManifestEntry, extract_manifest};

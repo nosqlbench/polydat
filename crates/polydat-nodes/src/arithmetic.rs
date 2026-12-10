@@ -195,10 +195,27 @@ fn set_or_get(current: u64, fallback: u64) -> u64 {
 /// Unlike mod (which wraps), clamp saturates at the boundary. Use when
 /// you want values to pile up at the edges rather than wrap around.
 ///
+/// The bounds are constants and `min <= max` is required: a program
+/// that writes an inverted pair is refused when it is built, on every
+/// engine. A node constructed directly with an inverted pair fails at
+/// evaluation, as `Ord::clamp` does, also on every engine.
+///
 /// JIT level: P3 (`umax` + `umin`).
-#[polydat::polydat_node(category = Arithmetic)]
+#[polydat::polydat_node(category = Arithmetic, validate = clamp_validate)]
 fn clamp(input: u64, min: Const<u64>, max: Const<u64>) -> u64 {
     input.clamp(*min, *max)
+}
+
+/// `clamp`'s relation between its two constants, `min <= max`.
+/// Node-level because no per-parameter constraint can compare two
+/// parameters.
+fn clamp_validate(_name: &str, consts: &[polydat::dsl::factory::ConstArg]) -> Result<(), String> {
+    let min = consts.first().map(|c| c.as_u64()).unwrap_or(0);
+    let max = consts.get(1).map(|c| c.as_u64()).unwrap_or(u64::MAX);
+    if min > max {
+        return Err(format!("min ({min}) must be <= max ({max})"));
+    }
+    Ok(())
 }
 
 /// Decompose a u64 into mixed-radix digits.

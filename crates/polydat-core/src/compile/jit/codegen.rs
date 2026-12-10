@@ -1810,7 +1810,12 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         "floor_to_u64" => JitOp::FloorToU64,
         "ceil_to_u64" => JitOp::CeilToU64,
         "clamp_f64" => {
-            if consts.len() >= 2 {
+            // `f64::clamp` panics when `min <= max` does not hold (an
+            // inverted pair, or a NaN bound), and the two selects of
+            // `clamp_ir` quietly answer a bound instead. As for
+            // `clamp`, such a pair is not lowered, and the body says
+            // what it says on every other engine.
+            if consts.len() >= 2 && f64::from_bits(consts[0]) <= f64::from_bits(consts[1]) {
                 JitOp::ClampF64Const(consts[0], consts[1])
             } else {
                 JitOp::Fallback
@@ -2215,6 +2220,7 @@ pub fn compile_jit_raw(
         steps,
         output_map,
         nodes,
+        Vec::new(),
         crate::compile::externs::Externs::coordinates_only(coord_count),
         super::kernels::ScratchPlan::default(),
         Vec::new(),
@@ -2310,7 +2316,10 @@ fn unit_dependents(
 }
 
 /// `compile_jit_raw` for a graph with extern inputs: their defaults
-/// are written through into the buffer at build.
+/// are written through into the buffer at build. `input_dependents` is
+/// per input slot the steps that read it, directly or not; the raw
+/// kernel keeps of it only what a write clears on this mode, the side
+/// channels (`alone`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_jit_raw_with(
     coord_count: usize,
@@ -2318,6 +2327,7 @@ pub(crate) fn compile_jit_raw_with(
     steps: Vec<(JitOp, Vec<usize>, Vec<usize>)>,
     output_map: HashMap<String, usize>,
     nodes: Vec<Box<dyn PolydatNode>>,
+    input_dependents: Vec<Vec<usize>>,
     externs: crate::compile::externs::Externs,
     scratch: super::kernels::ScratchPlan,
     volatile: Vec<usize>,
@@ -2347,6 +2357,7 @@ pub(crate) fn compile_jit_raw_with(
         cones,
     );
     core.set_externs(externs);
+    core.set_side_channels(&alone, &unit_dependents(input_dependents, &plan));
     core.engine =
         crate::compile::select::Engine::PureNative(crate::compile::select::Provenance::Raw);
     Ok(JitKernelRaw { core })
@@ -2409,6 +2420,9 @@ pub(crate) fn compile_jit_push_pull(
         cones,
     );
     core.set_externs(externs);
+    // Push-pull dirties a side channel through `input_dependents`, as
+    // it does every unit, so the core keeps no second list.
+    core.set_side_channels(&alone, &[]);
     Ok(JitKernelPushPull {
         core,
         input_dependents,
@@ -2579,7 +2593,9 @@ fn compile_jit_module(
     jit_builder.symbol("jit_f64_mod", jit_f64_mod as *const u8);
     jit_builder.symbol("jit_div_zero_fail", jit_div_zero_fail as *const u8);
 
-    let mut module = JITModule::new(jit_builder);
+    // Owned from here on: a build refused below frees what it
+    // allocated, and a finished one frees its code with its last holder.
+    let mut module = super::kernels::MappedModule::new(JITModule::new(jit_builder));
 
     // Declare extern: hash(u64) -> u64
     let hash_func_id = {

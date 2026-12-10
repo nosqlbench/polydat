@@ -44,6 +44,15 @@ const FAILING: &str = "input cycle: u64\n\
                        q := default_or(format_u64(h, 10), \"nope\")\n\
                        p := __str_to_u64(q)\n";
 
+/// `d` has no value until a host writes one, so the first evaluation of
+/// every node is of a `None`; `text` and `tagged` are by-reference
+/// outputs.
+const UNSET_AT_BUILD: &str = "input cycle: u64\n\
+                              extern d: u64\n\
+                              n := add(d, 1)\n\
+                              text := format_u64(n, 10)\n\
+                              tagged := str_concat(text, \"-x\")\n";
+
 /// The interpreter with cones off: no run is fused, so its answers are
 /// the un-fused ones.
 const REFERENCE: Engine = Engine::Interpreter(JitMode::Off);
@@ -380,5 +389,64 @@ fn a_by_reference_output_survives_the_typed_evaluation_and_a_fork() {
             "on the fork, set",
         );
         assert_eq!(forked[0], Value::Str("c-x".into()), "{engine}");
+    }
+}
+
+/// A by-reference output whose first evaluation answered `None` reads
+/// its value once the extern has one. The scalar is pulled first: its
+/// cone leaves the by-reference steps unrun, with the `None` gone from
+/// the kernel, and their slots must still name storage of their own
+/// (compiled_handles.md S9(a)). The same holds on a fork taken while
+/// the outputs were `None`, and after the extern is cleared and set
+/// again.
+#[test]
+fn a_by_reference_output_first_read_as_none_reads_its_value_after() {
+    let outputs = ["n", "text", "tagged"];
+    for engine in engines() {
+        let mut want = kernel(UNSET_AT_BUILD, REFERENCE);
+        let mut got = kernel(UNSET_AT_BUILD, engine);
+        let unset = same(want.as_mut(), got.as_mut(), &outputs, engine, "unset");
+        assert_eq!(unset, vec![Value::None; 3], "{engine}");
+        let mut want_fork = want.fork();
+        let mut got_fork = got.fork();
+
+        for k in [&mut want, &mut got] {
+            k.set_input("d", Value::U64(5)).unwrap();
+        }
+        let set = same(want.as_mut(), got.as_mut(), &outputs, engine, "set");
+        assert_eq!(
+            set,
+            vec![
+                Value::U64(6),
+                Value::Str("6".into()),
+                Value::Str("6-x".into())
+            ],
+            "{engine}"
+        );
+
+        for k in [&mut want, &mut got] {
+            k.set_input("d", Value::None).unwrap();
+        }
+        let cleared = same(want.as_mut(), got.as_mut(), &outputs, engine, "cleared");
+        assert_eq!(cleared, unset, "{engine}");
+        for k in [&mut want, &mut got] {
+            k.set_input("d", Value::U64(41)).unwrap();
+        }
+        let again = same(want.as_mut(), got.as_mut(), &outputs, engine, "set again");
+        assert_eq!(again[2], Value::Str("42-x".into()), "{engine}");
+
+        // The fork was taken with every output `None`. Its by-reference
+        // output alone is pulled first here.
+        for k in [&mut want_fork, &mut got_fork] {
+            k.set_input("d", Value::U64(9)).unwrap();
+        }
+        let forked = same(
+            want_fork.as_mut(),
+            got_fork.as_mut(),
+            &["tagged", "n", "text"],
+            engine,
+            "on the fork, set",
+        );
+        assert_eq!(forked[0], Value::Str("10-x".into()), "{engine}");
     }
 }

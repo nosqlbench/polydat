@@ -32,7 +32,9 @@ use super::{
 use crate::iteration::comprehension::metadata::IndexFn;
 use crate::iteration::comprehension::strategy::StrategyName;
 
-/// Concentric L-infinity shells from a chosen origin.
+/// Concentric L-infinity shells around the lattice center, outermost
+/// first. That is the one origin the strategy has (`outer` in the
+/// text form `shells(origin=outer)`); the grammar refuses any other.
 pub struct Shells;
 
 impl Strategy for Shells {

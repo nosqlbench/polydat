@@ -21,6 +21,15 @@ use super::from_clauses::{clauses_to_algebra, convert_order, order_over};
 /// its modifiers.
 pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> {
     let trimmed = text.trim();
+    // A quote that never closes hides every keyword and bracket after
+    // it from the scans below, and a predicate holding one reads
+    // differently once it is joined to another or printed in
+    // parentheses. Refuse it here, where the text is still whole.
+    if let Some(quote) = unclosed_quote(trimmed) {
+        return Err(format!(
+            "a string opened with `{quote}` is never closed in `{trimmed}`"
+        ));
+    }
     let Some(inside_and_tail) = trimmed.strip_prefix('[') else {
         let (head, modifiers) = split_modifiers(trimmed);
         let clauses = parse_comprehension_text(&head)?;
@@ -51,6 +60,22 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
         ));
     }
     apply_modifiers(comp, modifiers)
+}
+
+/// The quote character of a string literal that `text` opens and does
+/// not close, by the rule the scans of this module read quotes with: a
+/// string runs from a `"` or a `'` to the next one of the same kind.
+fn unclosed_quote(text: &str) -> Option<char> {
+    let mut quote: Option<char> = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => {}
+        }
+    }
+    quote
 }
 
 /// A trailing modifier of a comprehension, with its text.
@@ -111,7 +136,13 @@ fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
         .iter()
         .enumerate()
         .map(|(n, (_, body_start, make))| {
-            let body_end = found.get(n + 1).map_or(text.len(), |(start, _, _)| *start);
+            // The next keyword may open on this keyword's last space
+            // (`where where`), before this one's text starts: the text
+            // between them is then empty.
+            let body_end = found
+                .get(n + 1)
+                .map_or(text.len(), |(start, _, _)| *start)
+                .max(*body_start);
             make(text[*body_start..body_end].trim().to_string())
         })
         .collect();
@@ -283,6 +314,36 @@ mod tests {
         assert!(parse_comprehension_algebra("u in uniform01() order halton/3").is_ok());
         assert!(parse_comprehension_algebra("u in beta").is_ok());
         assert!(parse_comprehension_algebra("u in beta order lex/2").is_ok());
+    }
+
+    /// A modifier keyword directly after another has no text of its
+    /// own: a doubled `where` is the error that says so, and a doubled
+    /// `order` an empty order spec.
+    #[test]
+    fn a_doubled_modifier_keyword_is_an_error_and_not_a_panic() {
+        let e = parse_comprehension_algebra("k in 0..4 where where {k} == 1").unwrap_err();
+        assert!(e.contains("`where` with no predicate after it"), "{e}");
+        let e = parse_comprehension_algebra("k in 0..4 order order lex").unwrap_err();
+        assert!(e.contains("order spec is empty"), "{e}");
+        let e = parse_comprehension_algebra("k in 0..4 where order lex").unwrap_err();
+        assert!(e.contains("`where` with no predicate after it"), "{e}");
+    }
+
+    /// A string that never closes is refused, whichever part of the
+    /// text holds it: joined to another predicate or printed in
+    /// parentheses, it would swallow what follows.
+    #[test]
+    fn an_unclosed_string_is_refused() {
+        for text in [
+            "k in a,b where {k} < \"load",
+            "k in a,b where {k} != \"a\" where {k} < \"load",
+            "k in partitions('*/4, 100)",
+            "[ for k in a,b where {k} == \"a, for k in c,d ]",
+        ] {
+            let e = parse_comprehension_algebra(text).unwrap_err();
+            assert!(e.contains("is never closed"), "{text}: {e}");
+        }
+        assert!(parse_comprehension_algebra("k in a,b where {k} == \"it's\"").is_ok());
     }
 
     #[test]

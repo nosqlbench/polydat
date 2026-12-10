@@ -61,18 +61,46 @@ fn unit_interval(input: u64) -> f64 {
 /// with unbounded tails (normal, Cauchy) to enforce domain
 /// constraints: `clamp_f64(normal(72.0, 5.0), 0.0, 100.0)` prevents
 /// negative scores. Also useful for guarding against non-finite LUT
-/// edge values before downstream arithmetic.
+/// edge values before downstream arithmetic. A NaN input passes
+/// through, as it does in `f64::clamp`.
+///
+/// The bounds are constants, neither may be NaN, and `min <= max` is
+/// required: a program that writes bounds that break either rule is
+/// refused when it is built, on every engine. A node constructed
+/// directly with such bounds fails at evaluation, as `f64::clamp`
+/// does, also on every engine.
 ///
 /// JIT level: P3 (auto-emitted `compiled_u64` + `jit_constants`
 /// via the `#[polydat_node]` macro — the two `Const<f64>` fields
 /// are folded into the JIT constant pool as bit-encoded f64s).
-#[polydat::polydat_node(category = Conversions)]
+#[polydat::polydat_node(category = Conversions, validate = clamp_f64_validate)]
 fn clamp_f64(
     input: f64,
     #[poly_default(f64::MIN)] min: Const<f64>,
     #[poly_default(f64::MAX)] max: Const<f64>,
 ) -> f64 {
     input.clamp(*min, *max)
+}
+
+/// `clamp_f64`'s rules over its two constants: neither is NaN, and
+/// `min <= max`. Node-level because no per-parameter constraint can
+/// compare two parameters. A bound the call leaves out takes the
+/// default the node declares for it.
+fn clamp_f64_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    let min = consts.first().map(|c| c.as_f64()).unwrap_or(f64::MIN);
+    let max = consts.get(1).map(|c| c.as_f64()).unwrap_or(f64::MAX);
+    if min.is_nan() || max.is_nan() {
+        return Err(format!(
+            "min and max must not be NaN, got min {min} and max {max}"
+        ));
+    }
+    if min > max {
+        return Err(format!("min ({min}) must be <= max ({max})"));
+    }
+    Ok(())
 }
 
 // =================================================================

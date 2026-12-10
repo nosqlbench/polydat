@@ -88,7 +88,38 @@ cycle 2: user_id=348110 score=0.219 label=user-348110
 
 `set_inputs` takes one value per coordinate (the program's `input`
 declarations, in the order they are declared) and writes them into the
-kernel. `pull` takes the name of an output, evaluates only the steps
+kernel. Writing a coordinate is a change of it whatever the value: no
+engine compares the value with the one it replaces, so every step that
+reads a coordinate written is evaluated again, and a step that reads
+none of them is not. A host whose coordinates do not all move together
+writes only the ones that moved: the steps that read only the other
+coordinates then keep their values. An input is named once, as a
+reference of its kind, and written through that:
+
+```rust
+use polydat::kernel::{Assigner, Assignment};
+
+let cycle = kernel.coordinate("cycle")?;      // a CoordinateRef
+let region = kernel.extern_ref("region")?;    // an ExternRef
+kernel.put(cycle, 7);                          // one coordinate, no other
+kernel.set(region, Value::Str("eu-west".into()))?;
+// Several at once, each a reference with its value:
+kernel.assign(&[cycle.to(8), region.to(Value::Str("ap-south".into()))])?;
+// Or bound to this kernel and to a fixed set of its inputs:
+let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &["region"])?;
+drive.put(&[9]);
+let id = drive.kernel().pull("user_id");
+```
+
+A coordinate's reference and an extern's are different types, so
+neither is written as the other, and a reference is good for every
+kernel of the program it was resolved on. An `Assigner` holds its
+kernel and resolves its own references on it, so it writes to no
+other; `into_put` turns it into a closure of the coordinates' values.
+When it is bound, the kernel's engine works out once everything the
+bound coordinates invalidate between them, so `drive.put(&[…])` writes
+the registers and marks that set in one pass: it is the cheapest way to
+put the same group of coordinates every cycle. `pull` takes the name of an output, evaluates only the steps
 that output depends on (its *cone*), and returns the output's value.
 The kernel keeps each computed value and returns it again on later
 pulls until an input the output depends on changes, so pulling the same
@@ -895,7 +926,9 @@ binds one kernel's cell into another, so both read and write one
 register.
 
 On all four engines, `pull` evaluates the output's cone and nothing
-more. A side channel in the cone fires when the output is pulled, and a
+more. A side channel in the cone fires when the output is pulled and
+the side channel is not current (§12, "A pull emits when the node
+runs"), and a
 failing node fails when it is pulled, as on the interpreter, with the
 same message: the original panic, the node's name, the outputs it
 feeds, the program's context, and its input values (only the
@@ -975,9 +1008,18 @@ both ran on the same thread. Five consequences follow:
   A host that forgets the pull gets an empty buffer and no error.
 - **A pull emits when the node runs.** `emit_row` is a side channel
   under the one evaluation rule ([Engines](../design/engines.md) §3.1):
-  it runs when it is not current, so a host cannot count on a row
-  from a pull in a cycle where no value the row names changed, and a
-  row of nothing but constants is a compile-constant step. A host that
+  it runs when it is not current, the same number of times on all four
+  engines and in every provenance mode. A new kernel emits at its first
+  pull of the binding. After that a pull emits once after a change to an
+  input the row depends on, however many pulls follow, and once after
+  `invalidate_all`. So a
+  host cannot count on a row
+  from a pull in a cycle where no input the row depends on was written.
+  A write is a change whatever value is written, of a coordinate or an
+  extern, on every engine
+  ([The Runtime Model](../design/runtime_model.md), Terms). A
+  row of nothing but constants is a compile-constant step: it is emitted
+  once, when the program is built, and no pull emits it again. A host that
   wants a row at every pull whatever changed declares the binding
   `volatile`, which runs it at every read. The binary does: `--emit` appends `volatile __emit := emit_row(...)`, so
   `polydat run` emits one row per cycle on every engine, also when

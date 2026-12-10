@@ -39,16 +39,44 @@ impl std::error::Error for ConvertError {}
 
 /// `value` as a value of type `to`, by the boundary adapter catalog.
 ///
-/// A value that already satisfies `to` (its own type, or a carrier's
-/// bit-stuffed form) and `None` are returned unchanged. Otherwise the
-/// catalog's adapter from the value's type to `to` is applied; one that
-/// fails, such as a text that is not a number, is an error, as is a pair
-/// of types the catalog has no adapter for.
+/// The result is always the carrier of `to` (type_system.md §2), the
+/// one `Value` variant a port of that type holds on every engine, so a
+/// converter's readers are handed the same value whichever engine runs
+/// them:
+///
+/// - `None`, and any value when `to` is `dyn`, are returned unchanged.
+/// - A value that is already the carrier of `to` is returned unchanged
+///   when it fits `to`. A `u64` is the carrier of every narrower
+///   unsigned type and of the `f32` and `f16` bit patterns, and an
+///   `i64` of every narrower signed type.
+/// - A value stored under another tag with the same bits is returned
+///   under the carrier's tag (`recarried`) when it fits `to`: `u64`
+///   storage for a signed type, and a register word under another lane
+///   view.
+/// - A carrier that does not fit `to` is an error
+///   ([`Value::out_of_range`]), in the words of the catalog's narrowing
+///   adapter: a `u64` of 256 for a `u8` "exceeds u8::MAX (255)". It is
+///   never wrapped and never passed on, so a narrow port holds a value
+///   of its type whichever way the value reached it.
+/// - Any other value goes through the catalog's adapter from its type
+///   to `to`. One that fails, such as a text that is not a number, is
+///   an error, as is a pair of types the catalog has no adapter for.
+///   An `f64` for an `f32` or `f16` target is converted this way: its
+///   bits are not the target's.
 pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
-    if to == PortType::Dyn || value.satisfies_slot(to) {
+    if to == PortType::Dyn || matches!(value, Value::None) {
         return Ok(value);
     }
     let from = value.port_type();
+    let value = match recarried(value, to) {
+        Ok(carried) => {
+            return match carried.out_of_range(to) {
+                None => Ok(carried),
+                Some(reason) => Err(ConvertError { from, to, reason }),
+            };
+        }
+        Err(value) => value,
+    };
     let Some(adapter) = crate::compile::assembly::boundary_adapter(from, to) else {
         return Err(ConvertError {
             from,
@@ -57,6 +85,39 @@ pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
         });
     };
     apply_adapter(adapter.as_ref(), value).map_err(|reason| ConvertError { from, to, reason })
+}
+
+/// `value` as the carrier of `to`, where it is one of the stored forms
+/// of `to` and the carrier has the same bits; `Err` hands the value
+/// back where it is not.
+///
+/// These are the forms [`Value::satisfies_slot`] admits to a slot of
+/// type `to`. Whether the carrier fits `to` is the caller's question
+/// ([`Value::out_of_range`]):
+///
+/// - the carrier itself, returned as it is;
+/// - `u64` storage for a signed integer type, read as the `i64` with
+///   those bits, which is how a signed port reads it (`Value::as_i64`);
+/// - a register word under any lane view for a register type, whose
+///   view is a free retag of the same sixteen bytes.
+///
+/// The compiled engines write a converter's output by its type and
+/// refuse a value that is not the type's carrier
+/// (`derive_support::write_poly`), so a value left under another tag
+/// would be carried by the interpreter and refused by the rest.
+fn recarried(value: Value, to: PortType) -> Result<Value, Value> {
+    use crate::compile::marshal::{carrier_port, decode_slot};
+    let carrier = carrier_port(to);
+    if value.port_type() == carrier {
+        return Ok(value);
+    }
+    match (&value, carrier) {
+        (Value::U64(bits), PortType::I64) => Ok(Value::I64(*bits as i64)),
+        (Value::Reg128(limbs, _), _) if crate::library::register_view::is_reg_port(carrier) => {
+            Ok(decode_slot(&limbs.0, to))
+        }
+        _ => Err(value),
+    }
 }
 
 /// `value` through `adapter`, a one-input, one-output node of the

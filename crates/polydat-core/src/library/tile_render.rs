@@ -24,6 +24,7 @@ use crate::ast::SlotShape;
 use crate::ast::{PortType, Value, ValueRef};
 use crate::iteration::comprehension::runtime::{IndexedTuples, RuntimeTuple, evaluate_indexed};
 use crate::iteration::comprehension::{Mode, StreamerValue, Validated, validate};
+use crate::kernel::interp::Layered;
 use crate::kernel::{Kernel, KernelProgram, PolydatKernel, PolydatProgram};
 use crate::library::support::float_text;
 
@@ -143,11 +144,13 @@ pub enum TileOp {
         sep: String,
         /// The body skeleton.
         body: Vec<TileOp>,
-        /// Generator-call clauses whose expressions compiled to wires of
-        /// the enclosing program: `(element, node input index, type)`.
-        /// At render the input's value stands in for the clause.
+        /// The clauses whose sources compiled to wires of the enclosing
+        /// program, a generator call or a placeholder that names a wire
+        /// there: `(element, node input index)`. At render the clause
+        /// reads the input's value, as a `for` source that names a wire
+        /// reads the wire.
         #[serde(default)]
-        generators: Vec<(String, usize, String)>,
+        generators: Vec<(String, usize)>,
     },
     /// A branch on a condition hole.
     Branch {
@@ -204,15 +207,18 @@ enum RtOp {
     Repeat {
         /// The projection's source text, as the skeleton carries it.
         text: String,
-        /// The projection's comprehension, validated when the skeleton
-        /// was read: the skeleton is serialized, so the validation the
-        /// tile lowering did does not travel with it
+        /// The projection's comprehension, each generator clause a
+        /// reference to the render input that carries its value
+        /// ([`reference_generators`]), validated when the skeleton was
+        /// read: the skeleton is serialized, so the validation the tile
+        /// lowering did does not travel with it
         /// (comprehension_forms.md §9.6).
         comprehension: Validated,
         child: usize,
         sep: &'static str,
         body: Vec<RtOp>,
-        generators: Vec<(String, usize, String)>,
+        /// The render inputs the generator clauses read, by index.
+        generators: Vec<usize>,
     },
     Branch {
         cond: RtSource,
@@ -261,15 +267,18 @@ fn lower_ops(ops: &[TileOp]) -> Result<Vec<RtOp>, String> {
                     generators,
                 } => {
                     let stream = StreamerValue::from_json(stream);
-                    let comprehension = validate(&stream.ast, Mode::Permissive)
-                        .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
+                    let comprehension = validate(
+                        &reference_generators(&stream.ast, generators),
+                        Mode::Permissive,
+                    )
+                    .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
                     RtOp::Repeat {
                         text: stream.text,
                         comprehension,
                         child: *child,
                         sep: StaticInterner::intern(sep),
                         body: lower_ops(body)?,
-                        generators: generators.clone(),
+                        generators: generators.iter().map(|(_, index)| *index).collect(),
                     }
                 }
                 TileOp::Branch {
@@ -668,36 +677,36 @@ impl TileProgram {
                     // same evaluator the `for` construct opens a traversal
                     // with, which applies order strategies, samples
                     // continuous sources, and runs predicates over the
-                    // tuple. Generators are bound first, so the parent
-                    // kernel it sees is empty and the canonical kernel is
-                    // the body program. Binding rewrites the tree, a
-                    // generator clause becoming the literal of this
-                    // render's values, so the bound tree is validated
-                    // before it is evaluated, as every tree is.
+                    // tuple. The scope it reads is the canonical kernel
+                    // over the body program with this render's generator
+                    // values in front, each under the name its clause
+                    // refers to, so a generator's value yields its
+                    // elements as a wire a `for` source names does: a
+                    // list its items, each the value it is, and anything
+                    // else itself.
                     let memoized = self.memo[*child_idx].clone();
                     let tuples = match &memoized {
                         Some(t) => Projection::Memo(&t[..]),
                         None => {
-                            let fail = |e: &dyn std::fmt::Display| -> ! {
-                                panic!(
-                                    "tile '{}': projection `for {text}` failed at render: {e}",
-                                    self.spec.name
-                                )
-                            };
-                            let bound;
-                            let comprehension = if generators.is_empty() {
-                                comprehension
-                            } else {
-                                bound = validate(
-                                    &bind_generators(comprehension, generators, inputs),
-                                    Mode::Permissive,
-                                )
-                                .unwrap_or_else(|e| fail(&e));
-                                &bound
+                            let values: Vec<(String, Value)> = generators
+                                .iter()
+                                .map(|&index| {
+                                    let value =
+                                        inputs.get(index).map_or(Value::None, |v| owned(*v));
+                                    (generator_name(index), value)
+                                })
+                                .collect();
+                            let scope = Layered {
+                                prefix: &values,
+                                inner: &*self.canonicals[*child_idx],
                             };
                             Projection::Indexed(
-                                evaluate_indexed(comprehension, &*self.canonicals[*child_idx])
-                                    .unwrap_or_else(|e| fail(&e)),
+                                evaluate_indexed(comprehension, &scope).unwrap_or_else(|e| {
+                                    panic!(
+                                        "tile '{}': projection `for {text}` failed at render: {e}",
+                                        self.spec.name
+                                    )
+                                }),
                             )
                         }
                     };
@@ -823,108 +832,67 @@ fn typed_for(v: &Value, ty: &str) -> Value {
     }
 }
 
-/// Replace each generator-call clause with the literal values its wire
-/// carries at this render: a list value (a stream, a vector, a JSON
-/// array) contributes its items, a scalar contributes itself. Text that
-/// spells a JSON array is read as one.
-fn bind_generators(
+/// The name a projection's comprehension reads the render input at
+/// `index` under: no wire, element or body binding has it.
+fn generator_name(index: usize) -> String {
+    format!("__tile_generator_{index}")
+}
+
+/// `c` with each clause `generators` names, a generator call or a
+/// placeholder of a wire, reading the render input that carries its
+/// value, by [`generator_name`], in place of its source. The source
+/// compiled to a wire of the enclosing program, so at render the
+/// clause is a reference to that wire's value, and the evaluator reads
+/// it as it reads any name a source is (comprehension_forms.md
+/// §3.1.2): a list value (a stream, a vector, a JSON array, a partition
+/// list, the tokens of a string) yields its items, each the value it
+/// is, and any other value yields itself.
+fn reference_generators(
     c: &crate::iteration::comprehension::Comprehension,
-    generators: &[(String, usize, String)],
-    inputs: &[ValueRef<'_>],
+    generators: &[(String, usize)],
 ) -> crate::iteration::comprehension::Comprehension {
     use crate::iteration::comprehension::Comprehension as K;
-    use crate::iteration::comprehension::source::{LiteralValue, Source};
+    use crate::iteration::comprehension::source::Source;
+    let each = |children: &[K]| -> Vec<K> {
+        children
+            .iter()
+            .map(|ch| reference_generators(ch, generators))
+            .collect()
+    };
     match c {
         K::Clause {
             name,
-            source: Source::Generator { .. },
-        } => {
-            let Some((_, idx, ty)) = generators.iter().find(|(n, _, _)| n == name) else {
-                return c.clone();
-            };
-            let raw = inputs.get(*idx).map(|v| owned(*v)).unwrap_or(Value::None);
-            let items: Vec<Value> =
-                match crate::iteration::comprehension::source_values::iteration_interior(&raw) {
-                    Some(interior) => interior,
-                    None => match &raw {
-                        Value::Str(text) => {
-                            match serde_json::from_str::<serde_json::Value>(text.trim()) {
-                                Ok(serde_json::Value::Array(items)) => items
-                                    .iter()
-                                    .map(|j| {
-                                        retype(
-                                            &Value::Str(j.to_string().trim_matches('"').into()),
-                                            ty,
-                                        )
-                                    })
-                                    .collect(),
-                                _ => vec![typed_for(&raw, ty)],
-                            }
-                        }
-                        _ => vec![raw.clone()],
-                    },
-                };
-            // An element declared `json` takes every item as the JSON
-            // value it is, its kind kept, so the body's extern receives
-            // what it declares; another declared type takes the scalar.
-            let json_items = ty == "json";
-            let values = items
-                .iter()
-                .map(|v| {
-                    if json_items {
-                        return LiteralValue::Json(json_of(v));
-                    }
-                    match v {
-                        Value::U64(n) => LiteralValue::unsigned(*n),
-                        Value::I64(n) => LiteralValue::Int(*n),
-                        Value::F64(f) => LiteralValue::Float(*f),
-                        Value::Bool(b) => LiteralValue::Bool(*b),
-                        // JSON scalars carry their own kind.
-                        Value::Json(j) => match j.as_ref() {
-                            serde_json::Value::Number(n) if n.is_u64() => {
-                                LiteralValue::unsigned(n.as_u64().unwrap_or(0))
-                            }
-                            serde_json::Value::Number(n) if n.is_i64() => {
-                                LiteralValue::Int(n.as_i64().unwrap_or(0))
-                            }
-                            serde_json::Value::Number(n) => {
-                                LiteralValue::Float(n.as_f64().unwrap_or(0.0))
-                            }
-                            serde_json::Value::Bool(b) => LiteralValue::Bool(*b),
-                            serde_json::Value::String(s) => LiteralValue::String(s.clone()),
-                            other => LiteralValue::String(other.to_string()),
-                        },
-                        other => LiteralValue::String(other.to_display_string()),
-                    }
-                })
-                .collect();
-            K::Clause {
+            source:
+                Source::Generator {
+                    cardinality_hint: count,
+                    ..
+                }
+                | Source::WorkloadParamList {
+                    len_hint: count, ..
+                },
+        } => match generators.iter().find(|(n, _)| n == name) {
+            Some((_, index)) => K::Clause {
                 name: name.clone(),
-                source: Source::Literal { values },
-            }
-        }
+                source: Source::Generator {
+                    expr: generator_name(*index),
+                    cardinality_hint: *count,
+                },
+            },
+            None => c.clone(),
+        },
         K::Clause { .. } => c.clone(),
         K::Cartesian { children } => K::Cartesian {
-            children: children
-                .iter()
-                .map(|ch| bind_generators(ch, generators, inputs))
-                .collect(),
+            children: each(children),
         },
         K::Zip { children, mode } => K::Zip {
-            children: children
-                .iter()
-                .map(|ch| bind_generators(ch, generators, inputs))
-                .collect(),
+            children: each(children),
             mode: *mode,
         },
         K::Union { children } => K::Union {
-            children: children
-                .iter()
-                .map(|ch| bind_generators(ch, generators, inputs))
-                .collect(),
+            children: each(children),
         },
         K::Filter { child, predicate } => K::Filter {
-            child: Box::new(bind_generators(child, generators, inputs)),
+            child: Box::new(reference_generators(child, generators)),
             predicate: predicate.clone(),
         },
         K::Order {
@@ -933,7 +901,7 @@ fn bind_generators(
             truncation,
             seed,
         } => K::Order {
-            child: Box::new(bind_generators(child, generators, inputs)),
+            child: Box::new(reference_generators(child, generators)),
             strategy: *strategy,
             truncation: *truncation,
             seed: *seed,
@@ -943,23 +911,6 @@ fn bind_generators(
 
 /// Recover a typed value from the display text a cascaded wire arrives
 /// as, using the child extern's declared type.
-/// A generator item as a JSON value: a JSON item as it is, a scalar as
-/// the JSON of its kind.
-fn json_of(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Json(j) => j.as_ref().clone(),
-        Value::U64(n) => serde_json::Value::from(*n),
-        Value::I64(n) => serde_json::Value::from(*n),
-        Value::F64(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Str(s) => serde_json::Value::String(s.to_string()),
-        Value::None => serde_json::Value::Null,
-        other => serde_json::Value::String(other.to_display_string()),
-    }
-}
-
 fn retype(v: &Value, ty: &str) -> Value {
     let text = v.to_display_string();
     match PortType::from_keyword(ty) {
@@ -1388,9 +1339,9 @@ fn tile_encode(
 /// value is read from its slot as a borrowed view, by the wire type the
 /// kernel fixed, and the document is rendered straight into the step's
 /// own string scratch through a `BytesSink`; nothing is decoded into
-/// an owned `Value` on the way. A wire
-/// wider than one slot, or of a kind without a view, is read as a value
-/// through the typed decoder.
+/// an owned `Value` on the way. A wire of a kind without a view
+/// ([`viewed_in_place`]), a two-slot immediate or a vector among them,
+/// is read as a value through the typed decoder.
 fn tile_render_compiled(
     node: &TileRender,
     wire_types: &[PortType],
@@ -1402,8 +1353,8 @@ fn tile_render_compiled(
     // not shared through a process-wide table keyed by their bytes
     // (polytile.md §7.1, "Lifetime").
     let program: &'static TileProgram = unsafe { &*std::sync::Arc::into_raw(node.program.clone()) };
-    // Per wire: its first slot and its type; a one-slot carrier or a
-    // `Ref2` kind is viewed in place, a two-slot immediate is decoded.
+    // Per wire: its first slot and its type; a kind with a view is
+    // viewed in place, and any other is decoded.
     let mut reads: Vec<(usize, PortType)> = Vec::with_capacity(wire_types.len());
     let mut offset = 0usize;
     for &ty in wire_types {
@@ -1417,19 +1368,19 @@ fn tile_render_compiled(
         ],
         op: Box::new(
             move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [crate::ast::ScratchBuf]| {
-                // Owned values only for the two-slot immediates; they keep
-                // their positions, so the views are built once they are
-                // all in place.
+                // Owned values only for the kinds without a view; they
+                // keep their positions, so the views are built once they
+                // are all in place.
                 let owned_values: Vec<Value> = reads
                     .iter()
-                    .filter(|(_, ty)| ty.slot_color() == crate::ast::SlotColor::Imm2)
+                    .filter(|(_, ty)| !viewed_in_place(*ty))
                     .map(|&(offset, ty)| crate::compile::marshal::decode_output(inputs, offset, ty))
                     .collect();
                 let mut next_owned = 0usize;
                 let refs: Vec<ValueRef<'_>> = reads
                     .iter()
                     .map(|&(offset, ty)| {
-                        if ty.slot_color() == crate::ast::SlotColor::Imm2 {
+                        if !viewed_in_place(ty) {
                             let v = ValueRef::from(&owned_values[next_owned]);
                             next_owned += 1;
                             v
@@ -1462,6 +1413,27 @@ fn tile_render_compiled(
             },
         ),
     }
+}
+
+/// Whether a compiled render reads a wire of type `ty` as a borrowed
+/// view of its slots (`marshal::arg_ref`): a one-slot carrier, and the
+/// pair of a string, a byte string, or a value the pair names. Every
+/// other kind, a two-slot immediate or the pair of a vector, a
+/// dataset or a stream, is decoded into the `Value` its type names.
+fn viewed_in_place(ty: PortType) -> bool {
+    ty.slot_color() == crate::ast::SlotColor::Imm1
+        || matches!(
+            ty,
+            PortType::Str
+                | PortType::Bytes
+                | PortType::Json
+                | PortType::Ext
+                | PortType::Handle
+                | PortType::Forms
+                | PortType::Fragment
+                | PortType::AdmittedRows
+                | PortType::Dyn
+        )
 }
 
 /// A text sink over the bytes of a step's string scratch: what a

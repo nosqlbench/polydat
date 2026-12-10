@@ -66,7 +66,7 @@ engine may restate widths independently.
 |---|---|---|---|
 | `U8/U16/U32/U64` | `Value::U64`, zero-extended | integer lane/word operations, one u64 slot | JSON unsigned number |
 | `I8/I16/I32/I64` | `Value::I64`, sign-extended | sign-agnostic integer type plus signed operations, one u64 slot | JSON signed number |
-| `F16/F32` | low-bit IEEE pattern in `Value::U64` for node outputs; accepted host carrier as specified by `satisfies_slot` | F16/F32 operation where supported, one u64 slot | JSON number after widening |
+| `F16/F32` | low-bit IEEE pattern in `Value::U64`, for a node output and a host write alike (`satisfies_slot`, `out_of_range`) | F16/F32 operation where supported, one u64 slot | JSON number after widening |
 | `F64` | `Value::F64` | F64, one u64 slot by bitcast | JSON number when finite |
 | `Bool` | `Value::Bool` | 0/1 integer convention, one u64 slot | JSON bool |
 | `U128/I128` | `Value::U128/I128(Bits128)` | no named native lowering; two immediate slots, P2 closure, P3 slot call of the kit | decimal JSON string |

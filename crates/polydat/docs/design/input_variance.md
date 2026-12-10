@@ -62,6 +62,12 @@ document also uses the following.
   `boundary_adapter` in [type_system.md](type_system.md) §3.
 - **`Dyn` slot.** An input slot of type `PortType::Dyn` (keyword
   `dyn`), which accepts a value of any type and stores it as written.
+  Only an extern can be one (§3).
+- **Carrier.** The one `Value` variant a port of a type holds
+  ([type_system.md](type_system.md) §2): `U64` for the unsigned
+  integers and for the `f32` and `f16` bit patterns, `I64` for the
+  signed integers, a register word tagged with the type's lane view,
+  and the type's own variant otherwise.
 - **Converter.** A node the compiler places between a `Dyn` slot and
   its readers, converting the stored value to the type the readers
   read (§5).
@@ -147,7 +153,25 @@ externs, so they remain declared.
 
 Coordinates are never open. They are positioned with `set_inputs` and
 are always `u64`; an untyped `input` is recorded as `Inferred` for
-reporting, and no setting converts it.
+reporting, and no setting converts it. A coordinate holds the `u64` it
+was positioned with and no value of another type, so one declared with
+any other type (`input d: u8`, `input d: f64`, `input d: str`,
+`input d: dyn`) is refused when the program is assembled, on every
+engine and under every setting: the assembler returns
+`AssemblyError::TypedCoordinates`, which names each such coordinate
+with the type it was declared and says to declare it `u64` or to make
+it an `extern`. A program that wants a coordinate as another type
+declares it `u64` and converts it with a node. The one exception is a
+register word (`reg128` and the `reg_*` views): the packet of an
+explicit register graph, which the slot surface positions as two `u64`
+slots ([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5).
+
+**Rationale.** A reader typed by the declaration reads the coordinate's
+`u64` as that type, and each engine did so in its own way: a node body
+truncated it to a narrow type or refused it as a float, and native code
+read the word as it was. A narrow type cannot be honoured with a range
+check either, because `set_inputs` has no error to return and is the
+per-cycle write.
 
 An extern that is the slot of a shared cell of an enclosing scope is
 never open either. A synthesizer names each one through
@@ -253,9 +277,40 @@ B included).
   target type, each named for its input and target.
 - A `None` passes through as `None`, so None propagation
   ([None Semantics](none_semantics.md)) is unchanged.
-- A value already of the target type passes through unchanged. A value
-  the catalog cannot convert fails the converter, and the failure
-  message names the input, the value's type, and the target type.
+- The converter's output is always the carrier of the target type, on
+  every engine. The interpreter can carry any `Value` on a wire, but
+  the compiled engines write an output by its type, so a value under
+  another variant would be read on one engine and refused on the rest.
+- A value that is already the target's carrier passes through
+  unchanged when it fits the target. A `u64` is the carrier of `u8`,
+  `u16`, `u32`, `f32` and `f16`, and an `i64` of `i8`, `i16` and `i32`.
+- A value stored under another variant with the same bits is returned
+  under the carrier when it fits the target: `u64` storage for a signed
+  type becomes the `i64` with those bits (`U64(u64::MAX)` for an `i16`
+  reader is `I64(-1)`), and a register word under any lane view becomes
+  the same word under the target's view.
+- A carrier that does not fit the target is refused, as the catalog's
+  narrowing adapter refuses it over a wire and in the adapter's words:
+  a `u64` of 256 for a `u8` reader fails with "value 256 exceeds
+  u8::MAX (255)", an `i64` of -129 for an `i8` reader with "value -129
+  out of i8 range [-128, 127]", and a `u64` above `u32::MAX` for an
+  `f32` reader, whose carrier is the 32-bit pattern, with "value … is
+  not an f32 bit pattern". It is never wrapped and never passed on.
+  `Value::out_of_range` is the test, the same one a write to a declared
+  narrow input applies (§6).
+- Every other value goes through the catalog. That includes an `f64`
+  for an `f32` or `f16` reader, which `__f64_to_f32` or `__f64_to_f16`
+  converts as it does over a wire. A value the catalog cannot convert
+  fails the converter.
+- Every failure message names the input, the value's type, the target
+  type, and what the conversion said, which holds the value:
+  `input 'd': cannot convert u64 to u8: value 256 exceeds u8::MAX
+  (255)`.
+
+So a converter's readers are never handed a carrier outside their
+type, and no reader checks one: the readers' node bodies and the native
+lowering of a conversion both rely on it
+([type_system.md](type_system.md) §1.1).
 
 On the compiled engines the converter runs as a closure kit: a closure
 step on the closure tier, and a slot call (`JitOp::SlotCall`) inside
@@ -280,9 +335,12 @@ its input's type:
    `polydat::convert::to_port(value, PortType) -> Result<Value, ConvertError>`
    takes the value and the target port type and returns the converted
    value, or a `ConvertError` holding the value's type, the target
-   type, and the reason. A value that already satisfies the target, and
-   `None`, are returned unchanged. It is the function the converter
-   node applies, so a host that converts through it gets exactly the
+   type, and the reason. The result is the target's carrier, by the
+   rules of §5: a value that is the carrier already, and `None`, are
+   returned unchanged, one stored under another variant with the
+   same bits is returned under the carrier, and a carrier that does
+   not fit the target is an error. It is the function the
+   converter node applies, so a host that converts through it gets exactly the
    conversions a converter node would make, plus an error it can handle
    at the write instead of a node failure at the pull.
 2. **Insert a converter as a transform.** A host that wants one input
@@ -300,6 +358,35 @@ its input's type:
 A host must not rely on a write that converts: every host write
 (`set_input`, `set_input_at`, `set_cursor`) is checked against the
 slot's type and never converted, on all four engines.
+
+The check has two parts, and every typed write applies both
+(`WriteError::check`):
+
+- **The value is a stored form of the declared type**
+  (`Value::satisfies_slot`, [type_system.md](type_system.md) §4): the
+  type's own variant, a `u64` for a narrower unsigned integer or for
+  the bit pattern of an `f32` or `f16`, an `i64` for a narrower signed
+  integer, a `u64` for a signed integer (read by its bits), or a
+  register word under any view. Any other value is
+  `WriteError::TypeMismatch { slot, expected, got }`. An `f64` written
+  to a declared `f32` or `f16` input is one: the slot holds the narrow
+  bit pattern, so the host converts the value with `convert::to_port`
+  first.
+- **The value fits the declared type** (`Value::out_of_range`). A
+  carrier outside a narrow type's range is
+  `WriteError::OutOfRange { slot, expected, value }`: `U64(256)` written
+  to `extern d: u8` is refused with "out of range writing to slot 'd',
+  declared u8: value 256 exceeds u8::MAX (255)". The value is never
+  wrapped or truncated, and the slot keeps what it held. The error's
+  `value` is the number the slot's type reads in the carrier, as an
+  `i128`: the `i64` for a signed type, with `u64` storage read by its
+  bits, and the `u64` otherwise. It is the number and not the `Value`
+  so that the error every write returns a `Result` of holds nothing to
+  drop but its strings.
+
+The same two parts hold an input's default, at the build
+(`AssemblyError::InputDefault`), a binder's copy (§7), and
+`ScopedExpr::set`.
 
 ## 7. Scope trees
 
@@ -332,9 +419,33 @@ child that declares `extern limit: u64` fail to bind with
 binds when it declares `extern limit: str`, or when the parent binds
 `limit` to a `u64`.
 
+A parent's value that is a stored form of the child's narrow type and
+does not fit it is refused with the write's own error,
+`KernelError::Write(WriteError::OutOfRange { slot, expected, value })`,
+which holds the value: a parent's `limit` of `U64(256)` does not bind
+under a child that declares `extern limit: u8`, and one of `U64(255)`
+does. This holds for a declared input and for an inferred one alike.
+
+A parent's `shared` binding and its computed outputs reach a child
+through a cell, not a copy: the child's input reads the parent's
+register, and takes each value the parent writes there with nothing to
+refuse it at that time. The bind therefore decides by type
+(`WriteError::check_cell`). A child input of a narrow type takes a
+cell only when every value of the cell's type fits it, which is its
+own type or a narrower integer type its slot reads: a `u8` output
+binds to a `u8` input and to a `u16` one. A cell of a wider type is
+refused with `WriteError::FromParent { slot, expected, got }`, naming
+the child's type and the cell's: a `u64` output does not bind to
+`extern total: u8`. The child declares the input with the parent's
+type, or the parent narrows the value with a node. A child input that
+is open and converted is a `Dyn` slot and takes any cell; its converter
+checks each value. A cell bound to an input of a type with no narrower
+range is not checked.
+
 `kernel::propagate_inputs`, which copies a parent's input values into
 a child's inputs of the same name, makes each copy by the same rule
-and returns the `WriteError::FromParent` of a refused one.
+and returns the `WriteError::FromParent` or `WriteError::OutOfRange`
+of a refused one.
 
 A child built from source under a parent (`ParentView`) synthesizes an
 extern for a parent value when a result binding writes through a
@@ -379,9 +490,11 @@ appends the child module's log to it.
 ## 8. Relation to existing paths and specifications
 
 - The host writes (`set_input`, `set_input_at`, `set_cursor`) never
-  convert. A host that holds a value of another type converts it first
-  with `convert::to_port`. `ScopedExpr::set` converts through
-  `convert::to_port`.
+  convert, and refuse a carrier outside a narrow type's range (§6). A
+  host that holds a value of another type converts it first with
+  `convert::to_port`. `ScopedExpr::set` converts through
+  `convert::to_port`, and refuses a carrier of the wire's type outside
+  its range with `WriteError::OutOfRange`.
 - `adapt_boundary_value` is the binder's conversion for a copy into an
   inferred input (§7). The converter node and `convert::to_port` apply
   the boundary adapter catalog through `convert::to_port`, not through
@@ -466,9 +579,69 @@ provenance modes of the compiled engines:
 (`propagate_inputs_copies_by_the_binder_s_rule`,
 `propagate_inputs_reports_a_refusal`).
 
-One further test is specified: a property test over the catalog that
-checks that `convert::to_port` agrees with a converter node on every
-catalog entry. The suite above checks agreement on sample values only.
+`crates/polydat/tests/input_carriers.rs` checks, on the interpreter
+with cones off, automatic and forced, and on the closure tier, native
+and pure native in every provenance mode each has:
+
+- A converter hands its readers the target's carrier for `u64` storage
+  written to a signed reader, a register word under another view, and
+  an `f64` written to an `f32` reader, and every engine reads what the
+  interpreter's node bodies read
+  (`a_converter_hands_its_readers_their_carrier_on_every_engine`).
+- `convert::to_port` returns the target's carrier
+  (`to_port_returns_the_target_s_carrier`).
+- A coordinate declared `dyn` is refused at the build, naming it
+  (`a_dyn_coordinate_is_refused_at_the_build`).
+
+`crates/polydat/tests/narrow_inputs.rs` checks, on the same engines
+and modes, each way a value comes into a narrow slot, for `u8`, `u16`,
+`u32`, `i8`, `i16`, `i32`, `f32` and `f16`, at the edges of each type's
+range (255 and 256, -128 and -129, and so on):
+
+- A write to a declared narrow input, by name and by index, takes a
+  carrier that fits and refuses one that does not with
+  `WriteError::OutOfRange`, the same error and text on every engine,
+  and leaves the slot as it was
+  (`a_write_to_a_narrow_input_takes_its_range_and_refuses_the_rest`).
+- A declared `f32` or `f16` input refuses an `f64`, and takes what
+  `convert::to_port` makes of it (`a_narrow_float_input_refuses_an_f64`).
+- A converter, of a `dyn` input and of an inferred one opened by `Warn`
+  or `Info`, fails on a carrier that does not fit its readers, naming
+  the input, the value and the type, and the kernel reads on
+  (`a_converter_refuses_a_carrier_that_does_not_fit_its_readers`).
+- `convert::to_port` refuses such a carrier in the words of the
+  catalog's narrowing adapter
+  (`to_port_refuses_a_carrier_out_of_range_in_the_adapter_s_words`).
+- A binder's copy, by `bind_under` and by `propagate_inputs`, into a
+  declared or an inferred narrow input is refused with
+  `WriteError::OutOfRange` when the parent's value does not fit
+  (`a_binder_copy_into_a_narrow_input_is_held_to_its_range`).
+- A cell of a wider type is not bound to a narrow input, and a cell of
+  the input's type or a narrower one is
+  (`a_cell_of_a_wider_type_is_not_bound_to_a_narrow_input`).
+
+  These two run every pair of parent and child engines, each engine in
+  the `Raw` and `PushPull` provenance modes and the interpreter with
+  cones automatic and forced.
+- An input's default outside its declared type stops the build
+  (`an_input_default_is_held_to_the_declared_type_at_the_build`).
+- A coordinate declared anything but `u64` is refused at the build
+  under every setting, naming it and the type
+  (`a_coordinate_is_declared_u64_or_not_at_all`).
+
+`crates/polydat/tests/fuzz_conversions.rs` reads random conversion
+chains through `dyn` and inferred inputs on every engine
+(`random_conversion_chains_agree_on_every_engine`, and the manual
+`conversion_superfuzz`), and holds the property over the catalog:
+`a_converter_agrees_with_to_port_0` to `_5` write a value of every type
+the catalog reaches to an opened input of every type the catalog
+converts into, on the interpreter with cones off, automatic and forced
+and on the closure tier, native and pure native in every provenance
+mode, and require each read to be what `convert::to_port` returns for
+that value and type, or to fail with the error it returns. The pairs
+include those with no catalog entry, those whose adapter refuses the
+value, and the carriers outside a narrow type's range. This file needs
+the `jit` feature, so a build without it does not run the property.
 
 ## 11. Implementation notes
 
@@ -488,8 +661,30 @@ catalog entry. The suite above checks agreement on sample values only.
   result. A `Dyn` slot refuses nothing, so the binder never converts a
   copy into a converted input. A `WriteError::TypeMismatch` from either
   write, and a value `adapt_boundary_value` cannot convert, is reported
-  as `WriteError::FromParent` (§7). `adapt_boundary_value` catches a
-  failing adapter as `convert::to_port` does.
+  as `WriteError::FromParent` (§7). A `WriteError::OutOfRange` is
+  returned as it is. `adapt_boundary_value` catches a failing adapter
+  as `convert::to_port` does.
+- Every typed write is `WriteError::check(slot, declared, value)`: the
+  interpreter's `write_input_at`, the compiled engines'
+  `ExternSlots::set_slot`, and the assembler's check of each input's
+  default. Its test is `Value::fits_slot`: a value under the declared
+  type's own variant is taken on that one comparison, which is all a
+  write to a `u64`, `f64` or `str` input makes, and only a bit-stuffed
+  form, the carrier of a narrow type, goes on to the comparison with
+  the type's range. `Value::satisfies_slot` and `Value::out_of_range`
+  are the same two questions asked apart, the second with its reason
+  as text, and `convert::to_port` asks the second of a carrier. No
+  reader of a narrow slot checks its value.
+- A binder attaches a cell through `bind_input_cell(name, cell, holds)`,
+  which passes the type the cell carries (the `shared` binding's, or
+  the parent output's), and the child's slot refuses it by
+  `WriteError::check_cell`. A cell itself has no type, so a host that
+  joins two kernels with `attach_shared_cell`, or publishes to a cell
+  it holds (`SharedCell::publish`), is not checked: the two `shared`
+  bindings it joins are the host's to declare alike, and the value it
+  publishes is the host's to keep in the cell's type. The interpreter's
+  raw state (`PolydatKernel::state().set_input`) writes a slot with no
+  type check at all, as it always has; it is not a typed write.
 - The subcontext builder types each synthesized write-through extern
   with the keyword of the parent cell's `PortType`, and names it in
   `CompileOptions::cell_externs`, so the assembler leaves its type as

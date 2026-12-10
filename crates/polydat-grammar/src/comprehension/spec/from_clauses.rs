@@ -25,8 +25,8 @@
 use crate::comprehension::ast::Comprehension as AlgebraAst;
 use crate::comprehension::clause_ast::{
     Clause as ClauseForm, ClauseSource as ClauseSourceForm, Comprehension as ClauseAst,
-    ComprehensionMode as ModeForm, Subspace as SubspaceForm, TraversalOrder as OrderForm,
-    ZipMode as ZipModeForm,
+    ComprehensionMode as ModeForm, ShellOrigin, Subspace as SubspaceForm,
+    TraversalOrder as OrderForm, ZipMode as ZipModeForm,
 };
 use crate::comprehension::source::Source;
 use crate::comprehension::strategy::{StrategyName, ZipMode as AlgebraZipMode};
@@ -264,7 +264,13 @@ pub(crate) fn convert_order(
             (StrategyName::Antidiagonal, count.map(|n| n as u64), None)
         }
         OrderForm::Extrema { strata } => (StrategyName::Extrema, strata.map(|n| n as u64), None),
-        OrderForm::Shells { depth, .. } => (StrategyName::Shells, depth.map(|n| n as u64), None),
+        // `Outer` is the order the strategy defines, so the algebra
+        // carries no origin. The pattern names the variant: a second
+        // origin does not compile here until the algebra carries it.
+        OrderForm::Shells {
+            origin: ShellOrigin::Outer,
+            depth,
+        } => (StrategyName::Shells, depth.map(|n| n as u64), None),
         OrderForm::Halton { count } => (StrategyName::Halton, count.map(|n| n as u64), None),
         OrderForm::Sobol { count } => (StrategyName::Sobol, count.map(|n| n as u64), None),
         OrderForm::Lhs { count, seed } => (StrategyName::Lhs, count.map(|n| n as u64), *seed),

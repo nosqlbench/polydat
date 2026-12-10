@@ -244,7 +244,8 @@ declared type, and the type given.
 
 All four engines check every extern write: the value must satisfy
 the declared type (`satisfies_slot`, bit-stuffed forms
-included) or be `None`. T1 and T2 are enforced at this
+included) and fit it (`out_of_range`: a carrier outside a narrow
+type's range is refused), or be `None`. T1 and T2 are enforced at this
 boundary. The kernel makes no assumption about who the producer
 is, when it writes, or what host-level meaning the write has;
 the contract is generic population of an external port, and

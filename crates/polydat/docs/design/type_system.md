@@ -126,6 +126,21 @@ only knows "u-bits" or "s-bits".
 - **Storage cost** — one `u64` slot regardless of width. There is
   no `Value::U8`; an `U8` wire is a `Value::U64` whose producer
   promises the high 56 bits are zero.
+- **The carrier invariant** — a narrow wire's carrier always holds a
+  value of the narrow type: a `u8` wire a `Value::U64` of at most 255,
+  an `i16` wire a `Value::I64` in `[-32768, 32767]`. A node's output
+  holds it by construction, and each typed way a value enters a narrow
+  slot from outside the graph holds it by refusal: a host write, a
+  binder's copy and the cell a binder attaches, an input's default, and
+  a converter (§4, [input_variance.md](input_variance.md) §5 to §7). No
+  reader checks it, and the readers depend on it: a node body truncates
+  the carrier to the type's width, and native code reads the whole
+  word, so a value outside the range would be two different numbers.
+  The surfaces that write a slot with no type to check are outside it,
+  and are the caller's to keep: a cell a host attaches itself or
+  publishes to directly, and the interpreter's raw state
+  (`PolydatKernel::state`)
+  ([input_variance.md](input_variance.md) §11).
 - **JIT (P3)** — because every width occupies one slot, narrow widths
   compile at no extra cost: widening is `uextend`/`sextend`, narrowing
   is a mask, all on the one `compiled_u64` register, with no boxing.
@@ -171,10 +186,12 @@ float and the canonical widening target. `F32` and `F16` are
 **bit-stuffed**: a node that outputs `F32` stores
 `f32::to_bits() as u64` in `Value::U64` (and `F16` stores its
 16-bit pattern the same way), so they cost one slot and JIT like
-integers. A *host-written* float slot may instead arrive as a
-materialised `Value::F64`; [`Value::satisfies_slot`] accepts both
-forms for both: the bit-stuffed `Value::U64` a node produces
-and the materialised `Value::F64` a host writes (§4).
+integers. The bit pattern is the only stored form of an `F32` or `F16`
+slot: a host that holds an `f64` converts it with `convert::to_port`
+before it writes, and a write of a `Value::F64` to such a slot is
+refused as a value of another type (§4). A `Value::U64` above
+`u32::MAX` is not a bit pattern of an `F32`, nor one above `u16::MAX`
+of an `F16`, and is refused as out of range.
 
 - **`F128` is absent** — stable Rust has no `f128` carrier, so the
   scalar float set stops at `F64` (alignment §2).
@@ -364,7 +381,7 @@ pub enum Value {
     I64(i64),                          // honest signed carrier; also I32/I16/I8 (sign-extended)
     U128(Bits128), I128(Bits128),      // two u64 limbs (align-8 envelope)
     Reg128(Bits128, RegLanes),         // 128-bit SIMD word + its current lane-view tag
-    F64(f64),                          // F64; a host-written F32/F16 slot may arrive materialised here
+    F64(f64),                          // F64 only; F32 and F16 are bit patterns in U64
     Bool(bool),
     Str(Arc<str>),
     Bytes(Arc<[u8]>),
@@ -379,11 +396,11 @@ pub enum Value {
 }
 ```
 
-Note the floats: an `F32`-typed *node output* stores its bit
-pattern in `Value::U64` (the `Wire for f32` impl in `derive_support.rs`), while
-a host-written `F32` slot value may arrive as `Value::F64`;
-`satisfies_slot` accepts both. `F16` follows the same dual
-convention.
+Note the floats: an `F32`-typed wire stores its bit pattern in
+`Value::U64` (the `Wire for f32` impl in `derive_support.rs`), whether a
+node produced it or a host wrote it, and `F16` follows the same
+convention. `Value::F64` is the storage of `F64` alone, and
+`satisfies_slot` refuses it for an `F32` or `F16` slot.
 
 `Value::None` is the *absent* sentinel (§2.2).
 
@@ -742,14 +759,18 @@ floats. A panic on bad input is acceptable at the boundary because
 the string is data the host supplied, and parsing it or failing with
 a useful diagnostic is what the host expects.
 
+A typed write into an input slot is decided by two tests, applied
+together by every such write on every engine (`WriteError::check`):
+a host's `set_input` and `set_input_at`, a binder's copy, an input's
+default at the build.
+
 `Value::satisfies_slot(slot_type)` returns true when a value's stored
 form is acceptable for a slot of type `slot_type`, taking
-bit-stuffing into account. The boundary uses it after the adapter
-runs, as the residual check: `Value::U64` storage is accepted
-for the unsigned widths, `F16`, and compatibility producers
-for the signed widths;
+bit-stuffing into account: `Value::U64` storage is accepted
+for the unsigned widths, for the `F32` and `F16` bit patterns, and for
+the signed widths, where it is read as the `i64` with the same bits;
 `Value::I64` for `I64`/`I32`/`I16`/`I8` slots;
-`Value::F64` for `F64`/`F32`/`F16`; and any
+`Value::F64` for `F64` alone; and any
 register-view word for any reg-view slot (the
 free-bitcast rule — a `Reg128` under one `RegLanes`
 view satisfies a slot declaring any other, §1.5).
@@ -757,10 +778,35 @@ This lets narrowing adapters that output the bit-
 stuffed runtime form (e.g. `__u64_to_u32` produces
 `Value::U64` with low 32 bits) pass validation for
 the narrower slot type without a separate Value
-variant per port type. The pre-adapter strict
-check `value.port_type() == slot_type` keeps an
-unadapted `Value::U64` from silently truncating
-into a U32 slot — the adapter MUST run.
+variant per port type. A value that fails this test is refused as
+`WriteError::TypeMismatch`.
+
+`Value::out_of_range(slot_type)` then holds the carrier to the narrow
+type's range, so that `Value::U64` storage is accepted for a narrow
+width only for the values that width has:
+
+| Slot type | Carrier | Accepted |
+| --- | --- | --- |
+| `u8`, `u16`, `u32` | `Value::U64` | at most the type's maximum |
+| `i8`, `i16`, `i32` | `Value::I64`, or `Value::U64` read by its bits | within the type's range |
+| `f32`, `f16` | `Value::U64` | a bit pattern of the type: at most `u32::MAX`, `u16::MAX` |
+| every other type | | every value of the stored form |
+
+A carrier outside the range is refused as `WriteError::OutOfRange`,
+which holds the slot, the declared type and the value, and whose text
+gives the reason in the words of the catalog's narrowing adapter: "out
+of range writing to slot 'd', declared u8: value 256 exceeds u8::MAX
+(255)". It is never wrapped, truncated or passed on. A converter and
+`convert::to_port` apply the same test to a carrier
+([input_variance.md](input_variance.md) §5), and a binder applies it by
+type to a cell it attaches to a narrow input (§7 there). This is what
+keeps the carrier invariant of §1.1 for values that come from outside
+the graph.
+
+The binder's conversion, `adapt_boundary_value`, compares strictly
+before it adapts: `value.port_type() == slot_type` returns the value,
+and any other value goes through the catalog's adapter, whose own
+range check refuses what does not fit.
 
 ---
 
@@ -895,7 +941,7 @@ to an empty string implicitly.
 - [none_semantics.md](none_semantics.md) — `Value::None`
   propagation, the absent-sentinel rule.
 - [`polydat-core/src/ast.rs`](../../../polydat-core/src/ast.rs) — `PortType`, `Value`,
-  `satisfies_slot`, the carriers.
+  `satisfies_slot`, `out_of_range`, the carriers.
 - [`polydat-core/src/compile/assembly.rs`](../../../polydat-core/src/compile/assembly.rs) —
   `auto_adapter` / `boundary_adapter` (catalog dispatch) and the
   wire resolution that inserts adapters.

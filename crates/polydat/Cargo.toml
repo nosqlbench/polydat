@@ -129,6 +129,12 @@ path = "tests/polydat_node_macro.rs"
 name = "hand_written_impl_invariant"
 path = "tests/hand_written_impl_invariant.rs"
 
+# Counts the executable regions of the whole process, so it runs with
+# nothing else in its binary.
+[[test]]
+name = "jit_code_release"
+path = "tests/jit_code_release.rs"
+
 [[bench]]
 name = "polydat_throughput"
 harness = false
