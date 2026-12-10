@@ -11,10 +11,10 @@
 use polydat::iteration::comprehension::ast::Comprehension;
 use polydat::iteration::comprehension::ir::{check_bounds, compile, interpret};
 use polydat::iteration::comprehension::metadata::IndexFn;
-use polydat::iteration::comprehension::optimize::optimize;
 use polydat::iteration::comprehension::source::{LiteralValue, Source};
 use polydat::iteration::comprehension::strategies::TupleValue;
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
+use polydat::iteration::comprehension::validate::{Mode, validate};
 
 fn clause(name: &str, vs: &[i64]) -> Comprehension {
     Comprehension::clause(
@@ -26,8 +26,7 @@ fn clause(name: &str, vs: &[i64]) -> Comprehension {
 }
 
 fn dispense(ast: &Comprehension) -> Vec<Vec<(String, TupleValue)>> {
-    let opt = optimize(ast.clone());
-    let prog = compile(&opt);
+    let prog = compile(&validate(ast, Mode::Permissive).unwrap().optimized());
     let mut stream = interpret(&prog);
     let mut out = Vec::new();
     while let Some(t) = stream.advance().unwrap() {
@@ -327,7 +326,7 @@ fn spec_11_13_three_surfaces_from_one_comprehension() {
 #[test]
 fn dispense_bound_matches_simple_cartesian() {
     let ast = Comprehension::cartesian(vec![clause("a", &[1, 2, 3]), clause("b", &[10, 20])]);
-    let prog = compile(&optimize(ast));
+    let prog = compile(&validate(&ast, Mode::Permissive).unwrap().optimized());
     let bound = check_bounds(&prog);
     assert!(
         bound.barriers.is_empty(),
@@ -343,7 +342,7 @@ fn dispense_bound_matches_materialize() {
         StrategyName::Halton,
         Some(3),
     );
-    let prog = compile(&optimize(ast));
+    let prog = compile(&validate(&ast, Mode::Permissive).unwrap().optimized());
     let bound = check_bounds(&prog);
     assert_eq!(bound.barriers.len(), 1);
     assert_eq!(bound.barriers[0].working_set_size, Some(3));

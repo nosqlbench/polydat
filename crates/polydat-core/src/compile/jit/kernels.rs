@@ -676,9 +676,11 @@ impl JitCore {
              the pure native tier, which cannot carry a `None`: every step is native \
              code and there is no closure to propagate one through. Either it was \
              declared without a default and never set, or a host cleared it after \
-             the build. Set it with set_input before pulling, or run this program on \
-             `native`, which answers a cleared extern with `None` as the interpreter \
-             does (docs/design/engines.md §3.3)"
+             the build. Set it with set_input before pulling; where a `const` reads \
+             it, give it a default in its declaration, because a const is evaluated \
+             when the kernel is built, before a host can set anything. Or run this \
+             program on `native`, which answers a cleared extern with `None` as the \
+             interpreter does (docs/design/engines.md §3.3)"
         );
     }
 

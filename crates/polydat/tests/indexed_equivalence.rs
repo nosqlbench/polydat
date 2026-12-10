@@ -39,8 +39,27 @@ use polydat::iteration::comprehension::strategies::Tuple;
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
 use polydat::iteration::comprehension::surfaces::CompiledComprehension;
 use polydat::iteration::comprehension::validate::{
-    Mode, Surface, ValidationError, ValidationWarning, check_names, unresolved_names, validate,
+    Mode, Surface, Validated, ValidationError, ValidationWarning, check_names, unresolved_names,
+    validate,
 };
+
+/// `ast` as a traversal is handed it: its context-free sources
+/// flattened and the tree validated, which is what the `for` lowering
+/// does before an evaluator sees a comprehension
+/// (comprehension_forms.md §9.6). The error is the validator's when it
+/// refuses the shape, which no evaluator then sees.
+fn accepted(ast: &Comprehension) -> Result<Validated, ValidationError> {
+    let flat = polydat::iteration::comprehension::flatten::flatten_static_sources(
+        ast,
+        &polydat::kernel::interp::NoScope::new(),
+    );
+    validate(&flat, Mode::Permissive)
+}
+
+/// [`accepted`], for a shape the test holds valid.
+fn valid(ast: &Comprehension) -> Validated {
+    accepted(ast).unwrap_or_else(|e| panic!("validation refuses {ast:?}: {e}"))
+}
 
 /// The traversals' scope: an input, a cursor whose extent `all(row)`
 /// reads, and the lists composed names read (`{k_{k}_limits}`,
@@ -72,7 +91,8 @@ fn in_scope(name: &str) -> bool {
 }
 
 /// Assert the two evaluators agree on `ast`, and the streaming surface
-/// with them, returning the tuple count.
+/// with them, returning the tuple count. A shape validation refuses
+/// reaches no evaluator and no stream, and counts no tuple.
 fn assert_equivalent(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> usize {
     compare(ast, scope).tuples
 }
@@ -87,8 +107,21 @@ struct Compared {
 
 /// [`assert_equivalent`], reporting what it found.
 fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compared {
-    let reference = evaluate_for_iteration_materialized(ast, scope);
-    let indexed = evaluate_indexed(ast, scope);
+    let valid = match accepted(ast) {
+        Ok(valid) => valid,
+        Err(_) => {
+            assert!(
+                streamed(ast).is_none(),
+                "the streaming surface compiles {ast:?}, which validation refuses"
+            );
+            return Compared {
+                tuples: 0,
+                streamed: false,
+            };
+        }
+    };
+    let reference = evaluate_for_iteration_materialized(&valid, scope);
+    let indexed = evaluate_indexed(&valid, scope);
     let outcome = match (reference, indexed) {
         (Ok(reference), Ok(indexed)) => {
             assert_eq!(
@@ -110,15 +143,15 @@ fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compa
                 );
             }
             assert_eq!(indexed.get(indexed.len()), None);
-            let reported = evaluate_for_iteration_reported(ast, scope).unwrap();
+            let reported = evaluate_for_iteration_reported(&valid, scope).unwrap();
             assert_eq!(
                 reported.clauses, reference.clauses,
                 "clause yields differ for {ast:?}"
             );
             assert_eq!(reported.tuples, reference.tuples);
-            let (_, none_reads) = evaluate_for_iteration_with_none_reads(ast, scope).unwrap();
+            let (_, none_reads) = evaluate_for_iteration_with_none_reads(&valid, scope).unwrap();
             let (_, reference_none) =
-                evaluate_for_iteration_materialized_with_none_reads(ast, scope).unwrap();
+                evaluate_for_iteration_materialized_with_none_reads(&valid, scope).unwrap();
             assert_eq!(none_reads, reference_none, "None reads differ for {ast:?}");
             assert_counts(ast, reference.tuples.len());
             Ok(reference.tuples)
@@ -178,7 +211,7 @@ fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compa
     let stream_scope: &dyn polydat::kernel::interp::Lookup =
         if reads_scope { &no_scope } else { scope };
     let stream_outcome = if reads_scope {
-        evaluate_indexed(ast, &no_scope).map(|t| t.to_vec())
+        evaluate_indexed(&valid, &no_scope).map(|t| t.to_vec())
     } else {
         outcome.clone()
     };
@@ -202,7 +235,7 @@ fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compa
     // The streaming surface compiles the optimized tree (§10.6), whose
     // traversal ends as the traversal of the shape as written does, and
     // the stream is held to it.
-    let optimized_ast = polydat::iteration::comprehension::optimize::optimize(ast.clone());
+    let optimized_ast = valid.optimized();
     let optimized = evaluate_indexed(&optimized_ast, stream_scope).map(|t| t.to_vec());
     assert!(
         same_outcome(&stream_outcome, &optimized),
@@ -252,8 +285,9 @@ fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compa
                 } else {
                     let another_fault = match error {
                         RuntimeError::ZipLengthMismatch { .. } => strict_zips(ast) > 0,
-                        _ => evaluate_indexed(&truncated(ast), stream_scope)
-                            .err()
+                        _ => accepted(&truncated(ast))
+                            .ok()
+                            .and_then(|v| evaluate_indexed(&v, stream_scope).err())
                             .is_some_and(|e| std::mem::discriminant(&e) == kind),
                     };
                     assert!(
@@ -824,11 +858,18 @@ fn an_empty_operand_empties_a_cycle_zip() {
     }
     for shape in &shapes {
         assert_eq!(assert_equivalent(shape, &scope), 0, "{shape:?}");
-        assert_eq!(evaluate_indexed(shape, &scope).unwrap().len(), 0);
-        // The streaming surface yields nothing where it compiles the
-        // shape; the validator refuses a non-Lex order over a zip with
-        // an operand that has no index function (V4), which the
-        // traversal, reading the zip's evaluated shape, accepts.
+        // The traversal and the streaming surface yield nothing where
+        // validation accepts the shape; it refuses a non-Lex order
+        // over a zip with an operand that has no index function (V4),
+        // and no evaluator sees that shape.
+        match accepted(shape) {
+            Ok(shape) => assert_eq!(evaluate_indexed(&shape, &scope).unwrap().len(), 0),
+            Err(e) => assert!(
+                matches!(shape, Comprehension::Order { .. })
+                    && matches!(e, ValidationError::V4InputShape { .. }),
+                "{shape:?}: {e}"
+            ),
+        }
         let streamed = streamed(shape);
         assert!(
             streamed
@@ -859,7 +900,7 @@ fn an_empty_operand_empties_a_cycle_zip() {
         polydat::iteration::comprehension::Materialization::Streaming
     );
     let bounds = polydat::iteration::comprehension::ir::check_bounds(
-        &polydat::iteration::comprehension::ir::compile(&known),
+        &polydat::iteration::comprehension::ir::compile(&valid(&known)),
     );
     assert!(bounds.barriers.is_empty(), "{bounds:?}");
     // An operand that may be empty at open makes the count an upper
@@ -983,7 +1024,7 @@ fn a_strict_mismatch_fails_on_every_path() {
     ];
     for (shape, lengths, before) in &cases {
         let expected = format!("zip strict: child lengths differ ({lengths})");
-        let traversal = evaluate_for_iteration_materialized(shape, &scope).unwrap_err();
+        let traversal = evaluate_for_iteration_materialized(&valid(shape), &scope).unwrap_err();
         assert!(
             matches!(traversal, RuntimeError::ZipLengthMismatch { .. }),
             "{traversal:?}"
@@ -1340,6 +1381,7 @@ fn generated_shapes_index_as_they_materialize() {
         outer += shapes.outer;
         composed += shapes.composed;
         if shapes.composed > 0
+            && let Ok(shape) = accepted(&shape)
             && let Ok((_, none_reads)) = evaluate_for_iteration_with_none_reads(&shape, &scope)
         {
             composed_none += none_reads.iter().filter(|reads| !reads.is_empty()).count() as u64;
@@ -1368,8 +1410,12 @@ fn generated_shapes_index_as_they_materialize() {
         composed >= cases / 20,
         "only {composed} compared sources read a cursor or a composed name"
     );
+    // A source over a composed name has no count until it is read, so
+    // validation refuses it under a lockstep zip (V6) and under a
+    // non-`Lex` order (V4), and no evaluator sees those shapes: the
+    // clauses counted here are the ones in the shapes it accepts.
     assert!(
-        composed_none >= cases / 100,
+        composed_none >= cases / 500,
         "only {composed_none} compared clauses reported a read of None"
     );
     assert!(compared > cases / 2, "only {compared} of {cases} compared");
@@ -1446,7 +1492,7 @@ fn predicates_group_by_the_one_precedence_table() {
         ])
     };
     let traversal = |predicate: &str| {
-        evaluate_indexed(&Comprehension::filter(space(), predicate), &scope)
+        evaluate_indexed(&valid(&Comprehension::filter(space(), predicate)), &scope)
             .unwrap()
             .to_vec()
     };
@@ -1537,7 +1583,7 @@ fn acceptance_is_decided_on_the_tree_as_written() {
         assert!(streamed(&shape).is_some(), "{shape:?}");
         assert!(assert_equivalent(&shape, &scope) > 0);
     }
-    let rows = |c: &Comprehension| evaluate_indexed(c, &scope).unwrap().to_vec();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
     let reversed = Comprehension::order(prefix(), StrategyName::ReverseLex, None);
     let mut expected = rows(&prefix());
     expected.reverse();
@@ -1553,8 +1599,8 @@ fn acceptance_is_decided_on_the_tree_as_written() {
     );
     refused(&streaming);
     assert!(matches!(
-        evaluate_indexed(&streaming, &scope),
-        Err(RuntimeError::StrategyRejectsInput { .. })
+        accepted(&streaming),
+        Err(ValidationError::V4InputShape { .. })
     ));
     // An untruncated `Lex` order passes its input's positions through,
     // so a strategy over it is accepted on every path.
@@ -1574,9 +1620,15 @@ fn acceptance_is_decided_on_the_tree_as_written() {
     );
     validate(&trivially, Mode::Permissive).unwrap();
     assert_eq!(
-        evaluate_indexed(&trivially, &scope).unwrap().to_vec(),
+        evaluate_indexed(&valid(&trivially), &scope)
+            .unwrap()
+            .to_vec(),
         evaluate_indexed(
-            &Comprehension::order(range("a", 0, 5, 1), StrategyName::Halton, Some(2)),
+            &valid(&Comprehension::order(
+                range("a", 0, 5, 1),
+                StrategyName::Halton,
+                Some(2)
+            )),
             &scope
         )
         .unwrap()
@@ -1633,7 +1685,7 @@ fn a_total_predicate_never_fails() {
         let shape = Comprehension::filter(space(), p);
         let total = CompiledPredicate::new(p).is_total(&|n| element_kind(&space(), n));
         assert!(total, "{p}");
-        evaluate_indexed(&shape, &scope).unwrap_or_else(|e| panic!("{p}: {e}"));
+        evaluate_indexed(&valid(&shape), &scope).unwrap_or_else(|e| panic!("{p}: {e}"));
         let s = streamed(&shape).expect("the streaming surface compiles");
         assert!(s.error.is_none(), "{p}: {:?}", s.error);
         assert_equivalent(&shape, &scope);
@@ -1653,7 +1705,7 @@ fn an_order_over_a_filter_ranks_the_survivors() {
     let scope = scope();
     let grid = || Comprehension::cartesian(vec![range("a", 0, 3, 1), range("b", 0, 3, 1)]);
     let pairs = |c: &Comprehension| -> Vec<(u64, u64)> {
-        evaluate_indexed(c, &scope)
+        evaluate_indexed(&valid(c), &scope)
             .unwrap()
             .iter()
             .map(|t| (t[0].1.as_u64(), t[1].1.as_u64()))
@@ -1742,7 +1794,7 @@ fn an_order_over_a_filter_ranks_the_survivors() {
 fn the_filter_and_order_examples_of_section_11_yield_what_they_say() {
     let scope = scope();
     let pairs = |c: &Comprehension| -> Vec<(u64, u64)> {
-        evaluate_indexed(c, &scope)
+        evaluate_indexed(&valid(c), &scope)
             .unwrap()
             .iter()
             .map(|t| (t[0].1.as_u64(), t[1].1.as_u64()))
@@ -1787,7 +1839,7 @@ fn an_order_chain_folds_only_under_a_shape_strategy() {
     let scope = scope();
     let product = || Comprehension::cartesian(vec![range("a", 0, 4, 1), ints("b", &[5, 6, 7])]);
     let shuffled = || Comprehension::order_seeded(product(), StrategyName::Shuffle, None, Some(5));
-    let rows = |c: &Comprehension| evaluate_indexed(c, &scope).unwrap().to_vec();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
     let streamed_rows = |c: &Comprehension| {
         let s = streamed(c).expect("the streaming surface compiles");
         assert!(s.error.is_none(), "{:?}", s.error);
@@ -1842,7 +1894,7 @@ fn every_strategy_orders_every_order() {
     use polydat::iteration::comprehension::strategies::for_name;
     let scope = scope();
     let product = || Comprehension::cartesian(vec![range("a", 0, 4, 1), ints("b", &[5, 6, 7])]);
-    let rows = |c: &Comprehension| evaluate_indexed(c, &scope).unwrap().to_vec();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
     let seeded = |s: StrategyName| matches!(s, StrategyName::Shuffle | StrategyName::Lhs);
     let mut chains = 0;
     for inner in STRATEGIES {
@@ -2222,7 +2274,7 @@ fn a_traversal_over_an_at_most_shape_counts_what_it_dispenses() {
         ast.metadata().cardinality,
         CardinalityClass::BoundedAtMost(18)
     );
-    assert_eq!(evaluate_indexed(&ast, &scope).unwrap().len(), 12);
+    assert_eq!(evaluate_indexed(&valid(&ast), &scope).unwrap().len(), 12);
     assert_eq!(assert_equivalent(&ast, &scope), 12);
 
     let text = "k in 1..10, c in a,b where {k} > 3";
@@ -2258,10 +2310,10 @@ fn a_large_product_opens_at_the_cost_of_its_selection() {
         )
     };
     let started = std::time::Instant::now();
-    let reference = evaluate_for_iteration_materialized(&sweep(300), &scope).unwrap();
+    let reference = evaluate_for_iteration_materialized(&valid(&sweep(300)), &scope).unwrap();
     let reference_time = started.elapsed();
     let started = std::time::Instant::now();
-    let indexed = evaluate_indexed(&sweep(300), &scope).unwrap();
+    let indexed = evaluate_indexed(&valid(&sweep(300)), &scope).unwrap();
     let indexed_time = started.elapsed();
     assert_eq!(indexed.to_vec(), reference.tuples);
     eprintln!(
@@ -2270,7 +2322,7 @@ fn a_large_product_opens_at_the_cost_of_its_selection() {
 
     // A product no machine could materialize opens as fast.
     let started = std::time::Instant::now();
-    let huge = evaluate_indexed(&sweep(1_000_000), &scope).unwrap();
+    let huge = evaluate_indexed(&valid(&sweep(1_000_000)), &scope).unwrap();
     let huge_time = started.elapsed();
     assert_eq!(huge.len(), 100);
     assert!(huge.get(99).is_some());
@@ -2301,4 +2353,330 @@ fn a_traversal_over_a_huge_product_activates_by_position() {
         count += 1;
     }
     assert_eq!(count, 10);
+}
+
+/// An untruncated `lhs` is a permutation of its input
+/// (comprehension_forms.md §3.6): every tuple exactly once, from the
+/// reference evaluator, the index-addressed one, the stream, and a
+/// `for` statement, under the default seed and an authored one. A
+/// truncated `lhs/n` never repeats a tuple, whatever `n` is against
+/// the axis sizes.
+#[test]
+fn an_untruncated_lhs_visits_every_tuple_once() {
+    let scope = scope();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
+    let products = [
+        vec![range("a", 1, 5, 1), range("b", 1, 5, 1)],
+        vec![range("a", 0, 2, 1), range("b", 0, 4, 1)],
+        vec![range("a", 0, 3, 1), ints("b", &[5, 6, 7, 8, 9])],
+        vec![
+            range("a", 0, 2, 1),
+            range("b", 0, 2, 1),
+            range("c", 0, 3, 1),
+        ],
+    ];
+    for axes in &products {
+        let product = Comprehension::cartesian(axes.clone());
+        let mut every = rows(&product);
+        let total = every.len();
+        every.sort_by_key(|t| format!("{t:?}"));
+        for seed in [None, Some(7)] {
+            let whole = Comprehension::order_seeded(product.clone(), StrategyName::Lhs, None, seed);
+            let mut visited = rows(&whole);
+            assert_eq!(visited.len(), total, "{whole:?}");
+            assert_eq!(assert_equivalent(&whole, &scope), total);
+            visited.sort_by_key(|t| format!("{t:?}"));
+            assert_eq!(visited, every, "{whole:?} is not a permutation");
+            for n in 1..=total as u64 + 2 {
+                let cut =
+                    Comprehension::order_seeded(product.clone(), StrategyName::Lhs, Some(n), seed);
+                let mut drawn = rows(&cut);
+                assert_eq!(drawn.len() as u64, n.min(total as u64), "{cut:?}");
+                assert_equivalent(&cut, &scope);
+                drawn.sort_by_key(|t| format!("{t:?}"));
+                drawn.dedup();
+                assert_eq!(
+                    drawn.len() as u64,
+                    n.min(total as u64),
+                    "{cut:?} repeats a tuple"
+                );
+            }
+        }
+    }
+
+    // The `for` statement's run-time path: sixteen activations, sixteen
+    // distinct tuples.
+    let src = "input cycle: u64\nfor a in 1..5, b in 1..5 order lhs {\n    z := a * 10 + b\n}\n";
+    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
+    kernel.set_inputs(&[0]);
+    let mut stream = kernel.traverse(0).unwrap();
+    assert_eq!(stream.len(), 16);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(mut activation) = stream.advance().unwrap() {
+        seen.insert(activation.kernel.pull("z").as_u64());
+    }
+    let expected: std::collections::BTreeSet<u64> = (1..5u64)
+        .flat_map(|a| (1..5u64).map(move |b| a * 10 + b))
+        .collect();
+    assert_eq!(seen, expected);
+}
+
+/// N2 (comprehension_forms.md §7.5): without truncation, permutation
+/// and selection commute. `where p order lhs` and `order lhs where p`
+/// yield the same tuples in the same order, which needs the untruncated
+/// `lhs` to be a permutation: with a tuple drawn twice and another
+/// never, the two sides differ.
+#[test]
+fn an_untruncated_lhs_commutes_with_a_filter() {
+    let scope = scope();
+    let rows = |c: &Comprehension| evaluate_indexed(&valid(c), &scope).unwrap().to_vec();
+    let product = || Comprehension::cartesian(vec![range("a", 1, 5, 1), range("b", 1, 5, 1)]);
+    for predicate in [
+        "{a} > {b}",
+        "{a} == 1 || {b} == 4",
+        "{a} + {b} > 100",
+        "{a} > 0",
+    ] {
+        for seed in [None, Some(3), Some(99)] {
+            let filter_then_order = Comprehension::order_seeded(
+                Comprehension::filter(product(), predicate),
+                StrategyName::Lhs,
+                None,
+                seed,
+            );
+            let order_then_filter = Comprehension::filter(
+                Comprehension::order_seeded(product(), StrategyName::Lhs, None, seed),
+                predicate,
+            );
+            let survivors = rows(&Comprehension::filter(product(), predicate));
+            let first = rows(&filter_then_order);
+            assert_eq!(first, rows(&order_then_filter), "{predicate} seed {seed:?}");
+            assert_eq!(first.len(), survivors.len(), "{predicate}");
+            let as_set = |rows: &[polydat::iteration::comprehension::runtime::RuntimeTuple]| {
+                rows.iter()
+                    .map(|t| format!("{t:?}"))
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(as_set(&first), as_set(&survivors), "{predicate}");
+            assert_eq!(
+                assert_equivalent(&filter_then_order, &scope),
+                survivors.len()
+            );
+            assert_eq!(
+                assert_equivalent(&order_then_filter, &scope),
+                survivors.len()
+            );
+        }
+    }
+}
+
+/// A zip as a zip's child (comprehension_forms.md §7.1 A3). The text
+/// grammar refuses one and a nested zip has no text; a tree built
+/// directly may hold one, validation accepts it, and the reference
+/// evaluator, the index-addressed one, and the stream walk the inner
+/// zip as they walk any child: the outer zip pairs the inner zip's
+/// tuples, under each zip's own mode, with its other operands.
+#[test]
+fn a_nested_zip_is_walked_alike_by_every_evaluator() {
+    use polydat::iteration::comprehension::spec::parse_comprehension_algebra;
+    let scope = scope();
+    for text in [
+        "(a in 1..3, b in 1..3), c in 1..3",
+        "((a in 1..3, b in 1..3), c in 1..3)",
+        "zip_cycle((a in 1..3, b in 1..3), c in 1..3)",
+        "zip_truncate(zip_cycle(a in 1..3, b in 1..3), c in 1..3)",
+    ] {
+        let parsed = parse_comprehension_algebra(text);
+        assert!(
+            !matches!(&parsed, Ok(Comprehension::Zip { children, .. })
+                if children.iter().any(|c| matches!(c, Comprehension::Zip { .. }))),
+            "the text `{text}` reads as a nested zip: {parsed:?}"
+        );
+    }
+    assert!(parse_comprehension_algebra("((a in 1..3, b in 1..3), c in 1..3)").is_err());
+    assert!(parse_comprehension_algebra("zip_cycle((a in 1..3, b in 1..3), c in 1..3)").is_err());
+
+    // The values an operand of `len` values named `name` yields.
+    let column =
+        |len: i64, base: i64| -> Vec<u64> { (0..len).map(|i| (base + i) as u64).collect() };
+    // What a zip of columns yields under `mode`: `None` for a strict
+    // mismatch.
+    let zipped = |mode: ZipMode, columns: &[Vec<Vec<u64>>]| -> Option<Vec<Vec<u64>>> {
+        let lens: Vec<usize> = columns.iter().map(Vec::len).collect();
+        let len = match mode {
+            ZipMode::Strict if lens.iter().any(|n| *n != lens[0]) => return None,
+            ZipMode::Strict | ZipMode::Truncate => lens.iter().copied().min().unwrap_or(0),
+            ZipMode::Cycle if lens.contains(&0) => 0,
+            ZipMode::Cycle => lens.iter().copied().max().unwrap_or(0),
+        };
+        Some(
+            (0..len)
+                .map(|i| {
+                    columns
+                        .iter()
+                        .flat_map(|c| c[i % c.len()].iter().copied())
+                        .collect()
+                })
+                .collect(),
+        )
+    };
+    let rows_of = |values: &[u64]| -> Vec<Vec<u64>> { values.iter().map(|v| vec![*v]).collect() };
+    let modes = [ZipMode::Strict, ZipMode::Truncate, ZipMode::Cycle];
+    let mut yielded = 0;
+    let mut mismatched = 0;
+    for inner_mode in modes {
+        for outer_mode in modes {
+            for (la, lb, lc) in [(3, 3, 3), (2, 4, 3), (4, 2, 5), (3, 3, 1), (1, 3, 4)] {
+                for inner_first in [true, false] {
+                    let inner = Comprehension::zip(
+                        vec![range("a", 0, la, 1), range("b", 10, 10 + lb, 1)],
+                        inner_mode,
+                    );
+                    let other = range("c", 20, 20 + lc, 1);
+                    let nested = if inner_first {
+                        Comprehension::zip(vec![inner, other], outer_mode)
+                    } else {
+                        Comprehension::zip(vec![other, inner], outer_mode)
+                    };
+                    assert_eq!(nested.to_text(), None, "a nested zip has no text");
+                    let what = format!("{nested:?}");
+                    let valid = validate(&nested, Mode::Permissive)
+                        .unwrap_or_else(|e| panic!("validation refuses {what}: {e}"));
+                    let inner_rows = zipped(
+                        inner_mode,
+                        &[rows_of(&column(la, 0)), rows_of(&column(lb, 10))],
+                    );
+                    let c_rows = rows_of(&column(lc, 20));
+                    let expected = inner_rows.and_then(|inner_rows| {
+                        if inner_first {
+                            zipped(outer_mode, &[inner_rows, c_rows])
+                        } else {
+                            zipped(outer_mode, &[c_rows, inner_rows])
+                        }
+                    });
+                    let indexed = evaluate_indexed(&valid, &scope).map(|t| t.to_vec());
+                    let reference =
+                        evaluate_for_iteration_materialized(&valid, &scope).map(|t| t.tuples);
+                    let numbers =
+                        |rows: &[polydat::iteration::comprehension::runtime::RuntimeTuple]| {
+                            rows.iter()
+                                .map(|t| t.iter().map(|(_, v)| v.as_u64()).collect::<Vec<u64>>())
+                                .collect::<Vec<_>>()
+                        };
+                    match &expected {
+                        Some(expected) => {
+                            assert_eq!(&numbers(&indexed.unwrap()), expected, "{what}");
+                            assert_eq!(&numbers(&reference.unwrap()), expected, "{what}");
+                            let s = streamed(&nested).expect("the streaming surface compiles");
+                            assert!(s.error.is_none(), "{what}: {:?}", s.error);
+                            assert_eq!(s.tuples.len(), expected.len(), "{what}");
+                            yielded += expected.len();
+                        }
+                        None => {
+                            assert!(
+                                matches!(indexed, Err(RuntimeError::ZipLengthMismatch { .. })),
+                                "{what}"
+                            );
+                            assert!(
+                                matches!(reference, Err(RuntimeError::ZipLengthMismatch { .. })),
+                                "{what}"
+                            );
+                            let s = streamed(&nested).expect("the streaming surface compiles");
+                            assert!(
+                                matches!(s.error, Some(RuntimeError::ZipLengthMismatch { .. })),
+                                "{what}: {:?}",
+                                s.error
+                            );
+                            mismatched += 1;
+                        }
+                    }
+                    // The stream's tuples, in order, are the traversal's.
+                    assert_eq!(
+                        assert_equivalent(&nested, &scope),
+                        expected.as_ref().map_or(0, Vec::len),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(yielded > 100, "{yielded}");
+    assert!(mismatched > 10, "{mismatched}");
+}
+
+/// The evaluators and the IR compiler take a validated tree
+/// (comprehension_forms.md §9.6), so a tree validation refuses reaches
+/// neither: each of these, which an evaluator handed the bare tree
+/// would walk, is refused with its axiom's error, by `validate` and by
+/// the surface that compiles a stream.
+#[test]
+fn a_tree_validation_refuses_reaches_no_evaluator() {
+    let product = || Comprehension::cartesian(vec![range("a", 0, 3, 1), range("b", 0, 3, 1)]);
+    type IsItsAxiom = fn(&ValidationError) -> bool;
+    let refused: Vec<(Comprehension, IsItsAxiom)> = vec![
+        // V1: one name bound twice under a cartesian.
+        (
+            Comprehension::cartesian(vec![range("a", 0, 3, 1), range("a", 0, 2, 1)]),
+            |e| matches!(e, ValidationError::V1DuplicateName { .. }),
+        ),
+        // V2: a union of different shapes.
+        (
+            Comprehension::union(vec![range("a", 0, 3, 1), range("b", 0, 2, 1)]),
+            |e| matches!(e, ValidationError::V2ShapeMismatch { .. }),
+        ),
+        // V4: a strategy over a cartesian holding a zip, which the
+        // evaluators would order as a lattice with the zip as one axis.
+        (
+            Comprehension::order(
+                Comprehension::cartesian(vec![
+                    Comprehension::zip(
+                        vec![range("a", 0, 2, 1), range("b", 0, 2, 1)],
+                        ZipMode::Strict,
+                    ),
+                    range("c", 0, 3, 1),
+                ]),
+                StrategyName::Halton,
+                Some(6),
+            ),
+            |e| matches!(e, ValidationError::V4InputShape { .. }),
+        ),
+        // V4: a strategy over a truncated `Lex` over a filter.
+        (
+            Comprehension::order(
+                Comprehension::order(
+                    Comprehension::filter(product(), "{a} > 0"),
+                    StrategyName::Lex,
+                    Some(3),
+                ),
+                StrategyName::ReverseLex,
+                None,
+            ),
+            |e| matches!(e, ValidationError::V4InputShape { .. }),
+        ),
+        // V8: a continuous source under an order with no count.
+        (
+            Comprehension::order(
+                Comprehension::clause(
+                    "x",
+                    Source::ContinuousInterval {
+                        interval: Interval::closed(0.0, 1.0),
+                        measure: ProductMeasure::Uniform,
+                    },
+                ),
+                StrategyName::Halton,
+                None,
+            ),
+            |e| matches!(e, ValidationError::V8ContinuousRequirement { .. }),
+        ),
+    ];
+    for (tree, is_its_axiom) in &refused {
+        let error = validate(tree, Mode::Permissive).expect_err("validation refuses the tree");
+        assert!(is_its_axiom(&error), "{tree:?}: {error:?}");
+        assert!(accepted(tree).is_err(), "{tree:?}");
+        assert!(
+            polydat::iteration::comprehension::surfaces::compile(tree).is_err(),
+            "the streaming surface compiles {tree:?}"
+        );
+        assert_eq!(assert_equivalent(tree, &scope()), 0, "{tree:?}");
+    }
 }

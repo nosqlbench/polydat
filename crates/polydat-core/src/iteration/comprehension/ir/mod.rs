@@ -14,11 +14,15 @@
 //!
 //! - [`op`] — the 8-opcode enum + supporting parameter types.
 //! - [`program`] — `#[non_exhaustive] Program` wrapper:
-//!   immutable, accessible by value (§9.1).
-//! - [`compile`](fn@compile) — bottom-up AST → IR walker.
+//!   immutable, accessible by value (§9.1), and built only by
+//!   [`compile`](fn@compile).
+//! - [`compile`](fn@compile) — bottom-up AST → IR walker over a
+//!   validated tree (§9.6).
 //! - [`interpreter`] — stack-machine interpreter; produces a
-//!   tuple stream that pulls lazily.
-//! - [`bounds`] — §9.3 closed-form peak-memory checker.
+//!   tuple stream that pulls lazily, and reports what it holds
+//!   ([`TupleStream::holdings`]).
+//! - [`bounds`] — §9.3 closed-form peak-memory checker, whose bounds
+//!   those holdings are held to.
 
 pub mod bounds;
 pub mod compile;
@@ -28,6 +32,6 @@ pub mod program;
 
 pub use bounds::{Bound, ResourceBound, check_bounds};
 pub use compile::compile;
-pub use interpreter::{TupleStream, interpret};
-pub use op::{Op, OrderStreamingKind};
+pub use interpreter::{Holding, HoldingKind, TupleStream, interpret};
+pub use op::{CartesianHold, Op, OrderStreamingKind};
 pub use program::Program;

@@ -106,10 +106,18 @@ fn scope() -> polydat::kernel::PolydatKernel {
 /// held to them, and the reported count to the yield.
 fn traverse_and_stream(ast: &Comprehension) -> Vec<Row> {
     let scope = scope();
-    let reference = evaluate_for_iteration_materialized(ast, &scope)
+    // As the `for` lowering hands a comprehension to the evaluator:
+    // its context-free sources flattened, then validated
+    // (comprehension_forms.md §9.6, §10.7.7).
+    let valid = polydat::iteration::comprehension::validate(
+        &polydat::iteration::comprehension::flatten::flatten_static_sources(ast, &scope),
+        polydat::iteration::comprehension::Mode::Permissive,
+    )
+    .unwrap_or_else(|e| panic!("{ast:?}: {e}"));
+    let reference = evaluate_for_iteration_materialized(&valid, &scope)
         .unwrap_or_else(|e| panic!("{ast:?}: {e}"))
         .tuples;
-    let indexed = evaluate_indexed(ast, &scope)
+    let indexed = evaluate_indexed(&valid, &scope)
         .unwrap_or_else(|e| panic!("{ast:?}: {e}"))
         .to_vec();
     assert_eq!(indexed, reference, "the evaluators differ for {ast:?}");

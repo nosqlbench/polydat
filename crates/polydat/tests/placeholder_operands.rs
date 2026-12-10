@@ -54,10 +54,21 @@ fn parse(text: &str) -> Comprehension {
     parse_comprehension_algebra(text).unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
+/// `ast` validated, as an evaluator takes it.
+fn valid(
+    ast: &polydat::iteration::comprehension::Comprehension,
+) -> polydat::iteration::comprehension::Validated {
+    polydat::iteration::comprehension::validate(
+        ast,
+        polydat::iteration::comprehension::Mode::Permissive,
+    )
+    .unwrap_or_else(|e| panic!("{ast:?}: {e}"))
+}
+
 /// What `text` yields in [`SCOPE`]: the same tuples on every engine and
 /// from every traversal evaluator, with no name read as None.
 fn tuples(text: &str) -> Vec<Vec<(String, Value)>> {
-    let ast = parse(text);
+    let ast = valid(&parse(text));
     let mut all = Vec::new();
     for engine in engines() {
         let options = polydat::dsl::compile::CompileOptions::default();
@@ -281,7 +292,7 @@ fn none_reads(text: &str) -> (usize, Vec<Vec<NoneRead>>) {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let scope = KernelLookup::new(kernel.as_ref());
-    let (evaluated, reads) = evaluate_for_iteration_with_none_reads(&ast, &scope)
+    let (evaluated, reads) = evaluate_for_iteration_with_none_reads(&valid(&ast), &scope)
         .unwrap_or_else(|e| panic!("{text}: {e}"));
     let per_clause = (0..evaluated.clauses.len())
         .map(|i| reads.clause(i).to_vec())

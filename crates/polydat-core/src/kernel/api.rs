@@ -542,7 +542,11 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// The declared port type of a named output.
     fn output_type(&self, name: &str) -> Option<PortType>;
 
-    /// The externs by name and declared type.
+    /// The externs by name and type, the type
+    /// [`Self::input_port_type`] reports for each: its declared type,
+    /// and for a converted input the type its readers read, not the
+    /// `Dyn` slot it is written through (input_variance.md §11). The
+    /// same list on every engine.
     fn externs(&self) -> Vec<(String, PortType)>;
 
     /// The dataset forms the output `name` can depend on, through any

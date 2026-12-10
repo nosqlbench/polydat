@@ -55,7 +55,8 @@ document also uses the following.
   synthesizer chose it (§3).
 - **Open input.** An extern whose type is inferred: an auto-extern,
   or a synthesized extern the synthesizer names as inferred (§3).
-  Coordinates are never open.
+  Coordinates are never open, and neither is a write-through extern,
+  which is the slot of a parent's shared cell (§7).
 - **Boundary adapter catalog.** The set of conversion nodes that
   convert a value of one type to another at the host boundary,
   `boundary_adapter` in [type_system.md](type_system.md) §3.
@@ -148,6 +149,12 @@ Coordinates are never open. They are positioned with `set_inputs` and
 are always `u64`; an untyped `input` is recorded as `Inferred` for
 reporting, and no setting converts it.
 
+An extern that is the slot of a shared cell of an enclosing scope is
+never open either. A synthesizer names each one through
+`CompileOptions::cell_externs`, and the compiler keeps its type under
+every setting, whatever its recorded origin. The subcontext builder
+names its write-through externs this way (§7).
+
 `Kernel::input_type_origin(name) -> Option<TypeOrigin>` returns the
 origin of the named input, or `None` if there is no such input, so a
 host can see which of its inputs are open before it writes.
@@ -224,6 +231,12 @@ every other variant has a fixed level, and the log's `warnings()` and
 An opened input that nothing reads is still reported, once, with the
 node name `(none: nothing reads it)`, so no opened input goes
 unreported.
+
+The events are recorded in the compile log, a `CompileEventLog`. A
+compile entry point records them in the log it is given
+(`compile_polydat_kernel_with_options(src, &options, Some(&mut log))`),
+and a scope's module carries the log of its own body (§7, "The compile
+log of a scope").
 
 ## 5. The converter
 
@@ -311,17 +324,57 @@ A refused copy fails binding with
 which names the child input (the parent output of the same name), the
 type the child declares, and the type of the parent's value. A value
 the catalog cannot convert into an inferred input is refused the same
-way. For example, a parent that binds `const limit := "10"` and a
+way, whether the catalog has no adapter for the two types or its
+adapter fails on the value, as text that is not a number does. For
+example, a parent that binds `const limit := "10"` and a
 child that declares `extern limit: u64` fail to bind with
 `FromParent { slot: "limit", expected: U64, got: Str }`. The child
 binds when it declares `extern limit: str`, or when the parent binds
 `limit` to a `u64`.
+
+`kernel::propagate_inputs`, which copies a parent's input values into
+a child's inputs of the same name, makes each copy by the same rule
+and returns the `WriteError::FromParent` of a refused one.
 
 A child built from source under a parent (`ParentView`) synthesizes an
 extern for a parent value when a result binding writes through a
 parent `shared` cell. That write-through extern has the cell's exact
 type, so the cell attaches with no conversion. The builder names it,
 and its result externs (`body`, `count`, `ok`), as inferred (§3).
+
+The result externs are open. The write-through extern is not: its slot
+is the parent's cell, and a shared cell has one type for its lifetime,
+its declaration's ([scope_model.md](scope_model.md) §6.1). The builder
+also names it in `CompileOptions::cell_externs` (§3), so it keeps the
+cell's type under every setting. `Error` does not name it, `Warn` and
+`Info` place no converter for it and report nothing for it, and a
+write of another type into it is refused on all four engines. Its
+origin is reported as `Inferred`, as an untyped coordinate's is. The
+write-through commit checks each value against that type (§8).
+
+The builder compiles a scope's body under one set of options on every
+engine: the interpreter's program it builds at `finalize` and the
+program of each other engine name the same externs as inferred, under
+the default options as under any other.
+
+### The compile log of a scope
+
+A scope's module carries the compile log of its body.
+`ScopeModule::compile_log()` returns a `CompileEventLog` that holds
+every event the body's compile reported, on the interpreter at
+`finalize` and on each engine the module has been compiled on since
+(`ScopeModule::program_on`, which `instantiate_under` and
+`ScopeKernel::spawn` call). An event that more than one engine's
+compile reports is listed once, so each converter placement appears
+once for the module, however many engines run it. The builder's own
+warnings, such as an import the body never reads, are
+`CompileEvent::Warning` events in the same log.
+
+A scope built from matter has no module the host holds.
+`PolydatMatterBuilder::compile_log(&mut log)` names the
+`CompileEventLog` such a build reports into: `Construction::root`
+records the root's compile there, and `PolydatMatter::build_under`
+appends the child module's log to it.
 
 ## 8. Relation to existing paths and specifications
 
@@ -351,7 +404,9 @@ For a host that writes workload parameters of varying type through a
 scope tree:
 
 - compile every scope with `input_variance: Warn`, so every open input a
-  scenario relies on is listed in the compile log;
+  scenario relies on is listed in the compile log: the log given to the
+  root's compile, and each scope module's `ScopeModule::compile_log()`
+  or the log given to its matter (§7, "The compile log of a scope");
 - convert values whose target is known, such as a CLI argument bound to
   a declared parameter, through `convert::to_port` before writing;
 - let scope-tree children built from source take their parents' exact
@@ -381,6 +436,35 @@ provenance modes of the compiled engines:
 - A binder copy into a declared child input of another type fails
   binding with `WriteError::FromParent`, naming the input and both
   types (`a_binder_copy_into_a_declared_input_of_another_type_is_refused`).
+- A binder copy into a converted child input is written as the parent
+  holds it, and a value the catalog cannot convert fails the child's
+  converter at the pull
+  (`a_binder_copy_into_a_converted_input_is_written_as_it_is`).
+- A binder copy into an inferred child input is converted through the
+  catalog, and a value the catalog cannot convert is refused with
+  `WriteError::FromParent`
+  (`a_binder_copy_the_catalog_cannot_convert_is_refused`).
+- A builder left at its default options names its result externs as
+  inferred on every engine
+  (`a_default_builder_names_its_result_externs_inferred_on_every_engine`).
+- A write-through extern keeps the cell's type under `Warn` and `Info`,
+  commits into the cell on every pair of parent and child engines,
+  refuses a write of another type, and is never named or converted
+  (`a_write_through_commits_under_warn_and_info`,
+  `a_write_through_extern_is_never_open`).
+- `Kernel::externs` reports a converted input with its readers' type
+  (`externs_reports_a_converted_input_with_its_readers_type`).
+- A scope module's compile log lists each converter once across the
+  engines it is compiled on, and holds the builder's warnings; matter
+  reports into the log it was given
+  (`a_scope_module_lists_each_converter_once_across_engines`,
+  `a_scope_module_s_log_holds_the_builder_s_warnings`,
+  `matter_reports_its_converters_into_the_log_it_was_given`).
+
+`crates/polydat/tests/scope_trees.rs` checks on the same engines that
+`kernel::propagate_inputs` copies by the binder's rule
+(`propagate_inputs_copies_by_the_binder_s_rule`,
+`propagate_inputs_reports_a_refusal`).
 
 One further test is specified: a property test over the catalog that
 checks that `convert::to_port` agrees with a converter node on every
@@ -393,16 +477,30 @@ catalog entry. The suite above checks agreement on sample values only.
   a native cone's boundary; a `Dyn` slot accepts any value.
 - `InputDef` has `type_origin` and `converts_to`. For a converted
   input, `converts_to` holds the readers' type, and `input_port_type`
-  reports that type, not `Dyn`, so a host that re-declares a parent's
-  inputs as source text declares the readers' type.
-- The binder writes each copy through `set_input_at`, after converting
-  it through `adapt_boundary_value` only when the child input's
-  `type_origin` is `Inferred` and the value does not satisfy the slot.
-  A `WriteError::TypeMismatch` from that write is reported as
-  `WriteError::FromParent` (§7).
+  and `Kernel::externs` report that type, not `Dyn`, on all four
+  engines, so a host that re-declares a parent's inputs as source text
+  declares the readers' type.
+- Every binder copy, `bind_under`'s and `propagate_inputs`', is one
+  function, `kernel::bind::copy_from_parent`. It writes the value
+  through `set_input_at`. When the slot refuses the value and the child
+  input's `type_origin` is `Inferred`, it converts the value through
+  `adapt_boundary_value` to the type the refusal names and writes the
+  result. A `Dyn` slot refuses nothing, so the binder never converts a
+  copy into a converted input. A `WriteError::TypeMismatch` from either
+  write, and a value `adapt_boundary_value` cannot convert, is reported
+  as `WriteError::FromParent` (§7). `adapt_boundary_value` catches a
+  failing adapter as `convert::to_port` does.
 - The subcontext builder types each synthesized write-through extern
-  with the keyword of the parent cell's `PortType`, so the cell
-  attaches with no conversion.
+  with the keyword of the parent cell's `PortType`, and names it in
+  `CompileOptions::cell_externs`, so the assembler leaves its type as
+  written and the cell attaches with no conversion. The write-through
+  commit on every engine checks against the type `input_port_type`
+  reports.
+- `ScopeModule` holds its compile log behind a mutex beside its
+  per-engine programs. `finalize` seeds it with the interpreter's
+  compile and the builder's warnings, and `program_on` adds what each
+  further engine's compile reports through `CompileEventLog::absorb`,
+  which pairs equal events and records only the unpaired ones.
 - `set_inputs` writes only the coordinates. Values beyond the
   program's coordinate count are not written into its externs. On the
   interpreter such values would land in the first extern's value, and

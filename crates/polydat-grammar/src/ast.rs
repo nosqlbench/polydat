@@ -679,10 +679,10 @@ pub struct CursorDecl {
     pub constructor: Expr,
     /// The `over <expr>` clause (cursor_partitions.md §7.2). The expression is parsed
     /// the same way as any other Polydat expression so authors can
-    /// name a workload parameter's `.partitions` projection
-    /// (e.g. `cursor.partitions`), an iter-var bound by an
-    /// enclosing `for:`, or a sibling cursor's `.cursor`
-    /// projection (`q1.cursor`). `None` means no narrowing —
+    /// name a sibling cursor's `.partitions` projection
+    /// (`q1.partitions`), an element bound by an enclosing `for`,
+    /// or a sibling cursor's `.cursor` projection (`q1.cursor`).
+    /// `None` means no narrowing —
     /// the cursor uses its full declared extent.
     pub over: Option<Expr>,
     /// Where the declaration appears.

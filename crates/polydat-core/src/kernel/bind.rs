@@ -51,14 +51,71 @@ pub fn bind_under(
     Ok(child)
 }
 
+/// Write `value`, which a binder took from the parent scope, into
+/// `child`'s input `index`, named `name`: the one rule of every binder
+/// copy (input_variance.md §7), whichever binder makes it.
+///
+/// The copy is written under the host-write rule, so the child's slot
+/// decides what it accepts:
+///
+/// - A slot that takes the value holds it as the parent does. That is a
+///   declared or inferred input the value already satisfies, and an
+///   open, converted input, whose `Dyn` slot takes any value and whose
+///   converter converts it at the pull.
+/// - A slot that refuses the value takes it converted through the
+///   boundary adapter catalog, when the input's type was inferred.
+/// - Otherwise the copy is refused.
+///
+/// A refused copy is [`WriteError::FromParent`], naming the input, the
+/// slot's type, and the type of the parent's value: a declared input of
+/// another type, and an inferred one the catalog cannot convert the
+/// value into, whether it has no adapter for the pair or the adapter
+/// fails on this value.
+pub(crate) fn copy_from_parent(
+    child: &mut dyn Kernel,
+    index: usize,
+    name: &str,
+    value: Value,
+) -> Result<(), WriteError> {
+    let got = value.port_type();
+    let from_parent = |e: WriteError| match e {
+        WriteError::TypeMismatch { slot, expected, .. } => WriteError::FromParent {
+            slot,
+            expected,
+            got,
+        },
+        other => other,
+    };
+    if child.input_type_origin(name) != Some(crate::kernel::TypeOrigin::Inferred) {
+        return child.set_input_at(index, value).map_err(from_parent);
+    }
+    // The slot is asked first, so a `Dyn` slot gets the value as
+    // written, and the type a refusal names is the slot's own.
+    match child.set_input_at(index, value.clone()) {
+        Err(WriteError::TypeMismatch { slot, expected, .. }) => {
+            match crate::kernel::state::adapt_boundary_value(name, expected, value) {
+                Ok(converted) => child.set_input_at(index, converted).map_err(from_parent),
+                Err(_) => Err(WriteError::FromParent {
+                    slot,
+                    expected,
+                    got,
+                }),
+            }
+        }
+        other => other,
+    }
+}
+
 /// Copy `parent`'s input values into `child`'s inputs of the same name:
 /// what carries a cascade of externs down a scope tree past what the
 /// child imports as outputs.
 ///
 /// Coordinates are not copied; a host positions a child with
-/// `set_inputs`. An input with no value on the parent is skipped. A
-/// value the child's declared input refuses is an error naming both,
-/// not a skip (input_variance.md §7).
+/// `set_inputs`. An input with no value on the parent is skipped. Each
+/// copy is the binder's (input_variance.md §7): a converted input takes
+/// the value as written, an inferred one takes it converted through the
+/// boundary adapter catalog, and a value the child's input refuses is
+/// [`WriteError::FromParent`] naming both, not a skip.
 pub fn propagate_inputs(parent: &dyn Kernel, child: &mut dyn Kernel) -> Result<(), WriteError> {
     let child_coords = child.coord_count();
     for (index, name) in parent.input_names().iter().enumerate() {
@@ -77,7 +134,7 @@ pub fn propagate_inputs(parent: &dyn Kernel, child: &mut dyn Kernel) -> Result<(
         if child_index < child_coords || child.input_is_cell_bound(child_index) {
             continue;
         }
-        child.set_input_at(child_index, value)?;
+        copy_from_parent(child, child_index, name, value)?;
     }
     Ok(())
 }

@@ -852,8 +852,9 @@ front of its readers applies the catalog when its input changes,
 reported at the level `CompileOptions::input_variance` names. The
 host-side form is `polydat::convert::to_port(value, to)`, which
 applies the same catalog and returns a `ConvertError` where this
-helper logs a warning and returns the value unconverted. Only the
-scope binder's copies use this helper (input_variance.md §7, §8, §11).
+helper returns the reason to the binder, which refuses the copy as
+`WriteError::FromParent`. Only the scope binder's copies use this
+helper (input_variance.md §7, §8, §11).
 
 ---
 

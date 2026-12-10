@@ -7,9 +7,13 @@
 //! sequence of these 8 opcodes. Every operator is a stream
 //! transducer; operands flow as tuple streams via
 //! `advance() -> Option<Tuple>`, never as materialized
-//! `Vec<Tuple>`. The two materialization barriers — non-Lex
-//! `ORDER_MATERIALIZE` and `ZIP(Cycle)`'s buffering of operands
-//! that are not index-addressable — are called out explicitly.
+//! `Vec<Tuple>`. The places a stream holds tuples are called out
+//! explicitly, each by the op that declares it: the two
+//! materialization barriers, non-Lex `ORDER_MATERIALIZE` and
+//! `ZIP(Cycle)`'s buffering of operands that are not
+//! index-addressable, and the cache a `CARTESIAN` keeps of its later
+//! operands when one of them is not addressed by position
+//! ([`CartesianHold`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -32,10 +36,16 @@ pub enum Op {
     },
 
     /// Replace the top-N stream operands with one stream that
-    /// enumerates their cross product in Lex order. Streaming.
+    /// enumerates their cross product in Lex order. Streaming when
+    /// every operand's stream is addressed by position; otherwise the
+    /// operands after the first are cached (`hold`,
+    /// comprehension_forms.md §6.2).
     Cartesian {
         /// Operands combined.
         n: usize,
+        /// How the operands after the first are held, decided by the
+        /// compiler from the operands' shapes.
+        hold: CartesianHold,
     },
 
     /// Replace the top-N stream operands with their lockstep
@@ -120,6 +130,40 @@ pub enum Op {
     Dispense,
 }
 
+/// How a streaming cartesian holds the operands after its first
+/// (comprehension_forms.md §6.2).
+///
+/// The product is enumerated with the last operand varying fastest,
+/// so every operand after the first is read once per tuple of the
+/// operands before it. An operand whose stream answers the tuple at a
+/// position is read there and nothing is kept. A stream that only
+/// dispenses in order (a filter's, for one, which is what R5 leaves
+/// under a cartesian) cannot be read again without being held, so
+/// when any operand is one the stream drains every operand after the
+/// first into a cache on its first pull and walks the cached product.
+///
+/// The compiler decides which from the operands' shapes, the op
+/// carries the decision, the interpreter follows it, and
+/// [`check_bounds`](super::bounds::check_bounds) reports a `Cached`
+/// hold as a working set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CartesianHold {
+    /// Every operand's stream is addressed by position and the
+    /// product's size fits a position, so the stream holds only its
+    /// position.
+    Positional,
+    /// Some operand's stream is not sure to be addressed by position,
+    /// so the operands after the first are cached. `bound` is the
+    /// most tuples the cache holds: the sum of those operands' tuple
+    /// counts, `None` when one of them has no bound. A stream whose
+    /// operands all turn out addressable when it runs caches nothing.
+    Cached {
+        /// The most tuples the cache holds, when bounded.
+        bound: Option<u64>,
+    },
+}
+
 /// Variant marker for [`Op::OrderStreaming`]. Lex is the one
 /// streaming strategy (comprehension_forms.md §6.2's footprint
 /// table); the kind is an enum so the opcode set stays fixed
@@ -139,7 +183,7 @@ impl Op {
     pub fn stack_effect(&self) -> (usize, usize) {
         match self {
             Op::PushClause { .. } => (0, 1),
-            Op::Cartesian { n } => (*n, 1),
+            Op::Cartesian { n, .. } => (*n, 1),
             Op::Zip { n, .. } => (*n, 1),
             Op::Union { n } => (*n, 1),
             Op::Filter { .. } => (1, 1),
@@ -149,13 +193,20 @@ impl Op {
         }
     }
 
-    /// `true` if this opcode is a materialization barrier per
-    /// comprehension_forms.md §6.2 and §6.3. Used by the bounds checker. A `Cycle` zip
-    /// is one when it buffers an operand, or when it carries no plan
-    /// and may have to; one with an operand known empty holds nothing.
+    /// `true` if this opcode holds a working set per
+    /// comprehension_forms.md §6.2 and §6.3: a materialization barrier
+    /// or a cartesian's cache. Used by the bounds checker. A `Cycle`
+    /// zip is one when it buffers an operand, or when it carries no
+    /// plan and may have to; one with an operand known empty holds
+    /// nothing. A cartesian is one when it caches its later operands
+    /// and they are not known to be empty.
     pub fn is_barrier(&self) -> bool {
         match self {
             Op::OrderMaterialize { .. } => true,
+            Op::Cartesian {
+                hold: CartesianHold::Cached { bound },
+                ..
+            } => *bound != Some(0),
             Op::Zip {
                 mode: ZipMode::Cycle,
                 operands,
@@ -186,7 +237,14 @@ mod tests {
             .stack_effect(),
             (0, 1)
         );
-        assert_eq!(Op::Cartesian { n: 3 }.stack_effect(), (3, 1));
+        assert_eq!(
+            Op::Cartesian {
+                n: 3,
+                hold: CartesianHold::Positional
+            }
+            .stack_effect(),
+            (3, 1)
+        );
         assert_eq!(Op::Dispense.stack_effect(), (1, 0));
     }
 
@@ -247,6 +305,14 @@ mod tests {
                 truncation: None,
             }
             .is_barrier()
+        );
+        let cartesian = |hold| Op::Cartesian { n: 2, hold };
+        assert!(!cartesian(CartesianHold::Positional).is_barrier());
+        assert!(cartesian(CartesianHold::Cached { bound: Some(3) }).is_barrier());
+        assert!(cartesian(CartesianHold::Cached { bound: None }).is_barrier());
+        assert!(
+            !cartesian(CartesianHold::Cached { bound: Some(0) }).is_barrier(),
+            "a cache with nothing to hold is no working set"
         );
     }
 

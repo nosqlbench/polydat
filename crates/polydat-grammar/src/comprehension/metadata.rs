@@ -260,7 +260,7 @@ fn cartesian_metadata(children: &[Comprehension]) -> Metadata {
     let dependent = detect_dependent_sources(children);
 
     let child_meta: Vec<Metadata> = children.iter().map(|c| c.metadata()).collect();
-    let cardinality = combine_cartesian_cardinality(&child_meta);
+    let cardinality = combine_cartesian_cardinality(&child_meta, dependent);
 
     let index_addressable = if dependent {
         None
@@ -539,7 +539,16 @@ fn order_metadata(
 
 // ---- cardinality combinators ----
 
-fn combine_cartesian_cardinality(children: &[Metadata]) -> CardinalityClass {
+/// A cartesian's cardinality from its operands' (comprehension_forms.md
+/// §6.1). `dependent` says a source reads an earlier operand's name
+/// (§3.2): the count is then the sum, over the tuples before it, of
+/// what that source yields for each, which no operand's own count
+/// states. The product of the operands' counts bounds that sum, each
+/// count being the most its source yields for any tuple before it, so
+/// a dependent cartesian's discrete count is at most the product and
+/// is never reported as exact, except that an operand with no tuples
+/// leaves none.
+fn combine_cartesian_cardinality(children: &[Metadata], dependent: bool) -> CardinalityClass {
     let mut has_continuous = false;
     let mut has_discrete = false;
     let mut counts: Vec<Count> = Vec::new();
@@ -590,7 +599,8 @@ fn combine_cartesian_cardinality(children: &[Metadata]) -> CardinalityClass {
             measure: simplify_measures(continuous_measures),
         }
     } else {
-        cartesian_count(&counts).class()
+        let count = cartesian_count(&counts);
+        if dependent { count.at_most() } else { count }.class()
     }
 }
 
@@ -712,6 +722,15 @@ impl Count {
             Count::Exact(n)
         } else {
             Count::AtMost(n)
+        }
+    }
+
+    /// The count as an upper bound only: an exact count becomes at
+    /// most that many, and an unknown one stays unknown.
+    fn at_most(self) -> Self {
+        match self {
+            Count::Exact(n) | Count::AtMost(n) => Count::AtMost(n),
+            Count::Unknown => Count::Unknown,
         }
     }
 
@@ -1145,6 +1164,66 @@ mod tests {
         ]);
         let m = dependent.metadata();
         assert!(m.index_addressable.is_none());
+        // The tree yields 2 + 4 + 6 = 12 tuples, a sum over `k` that
+        // no operand's count states. The product of the counts, 3 × 6,
+        // bounds it and is reported as a bound, not as the count.
+        let real: u64 = [1u64, 2, 3].iter().map(|k| 2 * k).sum();
+        assert_eq!(real, 12);
+        assert_eq!(m.cardinality, CardinalityClass::BoundedAtMost(18));
+    }
+
+    /// A dependent cartesian's count is never exact
+    /// (comprehension_forms.md §6.1): at most the product when every
+    /// operand's count is bounded, unknown when one is not, and zero
+    /// when an operand has no tuples.
+    #[test]
+    fn dependent_cartesian_cardinality_is_a_bound_or_unknown() {
+        let inner = |hint: Option<u64>| {
+            Comprehension::clause(
+                "replicas",
+                Source::Generator {
+                    expr: "range(0, 2 * {k})".into(),
+                    cardinality_hint: hint,
+                },
+            )
+        };
+        let over = |outer: Comprehension, hint: Option<u64>| {
+            Comprehension::cartesian(vec![outer, inner(hint)])
+                .metadata()
+                .cardinality
+        };
+        assert_eq!(
+            over(clause("k", &[1, 2, 3]), Some(6)),
+            CardinalityClass::BoundedAtMost(18)
+        );
+        assert_eq!(
+            over(clause("k", &[1, 2, 3]), None),
+            CardinalityClass::Unbounded
+        );
+        assert_eq!(
+            over(clause("k", &[]), Some(6)),
+            CardinalityClass::Bounded(0)
+        );
+        assert_eq!(
+            over(clause("k", &[1, 2, 3]), Some(0)),
+            CardinalityClass::Bounded(0)
+        );
+        // An enclosing independent cartesian keeps the bound a bound.
+        let nested = Comprehension::cartesian(vec![
+            clause("j", &[1, 2]),
+            Comprehension::cartesian(vec![clause("k", &[1, 2, 3]), inner(Some(6))]),
+        ]);
+        assert_eq!(
+            nested.metadata().cardinality,
+            CardinalityClass::BoundedAtMost(36)
+        );
+        // The independent product stays exact.
+        assert_eq!(
+            Comprehension::cartesian(vec![clause("k", &[1, 2, 3]), clause("r", &[1, 2])])
+                .metadata()
+                .cardinality,
+            CardinalityClass::Bounded(6)
+        );
     }
 
     #[test]

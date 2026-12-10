@@ -350,3 +350,119 @@ fn a_body_reading_an_outer_shared_wire_sees_the_value_at_open() {
         assert_eq!(k.pull("scale"), Value::U64(100), "{engine}: the parent");
     }
 }
+
+/// Every engine a host can choose, the interpreter and pure native
+/// code included.
+fn all_engines() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Closures(Provenance::Auto),
+    ];
+    if cfg!(feature = "jit") {
+        all.push(Engine::Native(Provenance::Auto));
+        all.push(Engine::PureNative(Provenance::Auto));
+    }
+    all
+}
+
+const PARTITIONED: &str = "input cycle: u64\nextern total: u64 = 1000\nextern spec: str = \"*/4\"\ncursor rows = range(0, total) over spec\nfor p in rows.partitions {\n    cursor part = range(0, total) over p\n    row := part.ordinal\n    i := idx_of(p)\n}\n";
+
+/// A `for` over a cursor's `partitions` (for_traversal.md §3.3), with
+/// the root and every activation on the same engine: one activation
+/// per partition, each narrowed to its partition, and every ordinal of
+/// the cursor visited once. The extent and the spec are externs, so the
+/// list is the projection's node's on each engine and follows a change
+/// to either.
+#[test]
+fn a_for_over_a_cursors_partitions_covers_the_cursor_once_on_every_engine() {
+    for engine in all_engines() {
+        let mut root = compile_on(PARTITIONED, engine);
+        root.set_inputs(&[0]);
+        for (total, spec, parts) in [(1000u64, "*/4", 4usize), (90, "20%,30%,*", 3)] {
+            root.set_input("total", Value::U64(total))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            root.set_input("spec", Value::Str(spec.into()))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let stream = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            assert_eq!(stream.len(), parts, "{engine}: {spec}");
+            let mut visited = Vec::new();
+            for index in 0..stream.len() {
+                let mut act = stream
+                    .activation_on(index, engine)
+                    .unwrap_or_else(|e| panic!("{engine}: {e}"));
+                let p = *act.coord("p").unwrap().as_partition().unwrap();
+                assert_eq!(p.idx, index as u64, "{engine}");
+                assert_eq!(p.count, parts as u64, "{engine}");
+                let slice = act.cursor.clone().expect("the body has a cursor");
+                assert_eq!(
+                    (slice.start, slice.end),
+                    (p.start_ord, p.end_ord),
+                    "{engine}"
+                );
+                act.for_each_cycle(|_, kernel| {
+                    assert_eq!(kernel.pull("i"), Value::U64(index as u64));
+                    visited.push(kernel.pull("row").as_u64());
+                });
+            }
+            assert_eq!(
+                visited,
+                (0..total).collect::<Vec<u64>>(),
+                "{engine}: {spec}"
+            );
+        }
+    }
+}
+
+/// A body reads the `partitions` of a cursor the scope around it
+/// declares, in its own expressions and in the source of a nested
+/// traversal: the wire cascades into the body, on every engine.
+#[test]
+fn a_body_and_its_nested_for_read_an_enclosing_cursors_partitions() {
+    let src = "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\nfor k in 1,2 {\n    n := partition_count(rows.partitions)\n    for p in rows.partitions {\n        z := u64_add(start_of(p), k)\n    }\n}\n";
+    for engine in all_engines() {
+        let mut root = compile_on(src, engine);
+        root.set_inputs(&[0]);
+        let outer = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(outer.len(), 2, "{engine}");
+        let mut got = Vec::new();
+        for i in 0..outer.len() {
+            let mut a = outer
+                .activation_on(i, engine)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            assert_eq!(a.cycle(0).pull("n"), Value::U64(4), "{engine}");
+            let inner = a
+                .kernel
+                .traverse(0)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            assert_eq!(inner.len(), 4, "{engine}");
+            for j in 0..inner.len() {
+                let mut b = inner
+                    .activation_on(j, engine)
+                    .unwrap_or_else(|e| panic!("{engine}: {e}"));
+                got.push(b.cycle(0).pull("z").as_u64());
+            }
+        }
+        // Starts 0, 3, 5, 8 of `*/4` over ten ordinals, plus `k`.
+        assert_eq!(got, [1, 4, 6, 9, 2, 5, 7, 10], "{engine}");
+    }
+}
+
+/// A nested `for` whose source reads a wire of the scope around its
+/// parent's body has the wire cascaded through that body, so it opens
+/// with the value and not with None.
+#[test]
+fn a_nested_source_reads_a_wire_from_beyond_the_body_it_is_written_in() {
+    let src = "input cycle: u64\nextern n: u64 = 3\nfor a in 1,2 {\n    for b in 0..{n} {\n        z := u64_add(a, b)\n    }\n}\n";
+    let k = compile(src);
+    assert!(k.program().ledger().unresolved_names().is_empty());
+    for engine in all_engines() {
+        let mut root = compile_on(src, engine);
+        root.set_inputs(&[0]);
+        let outer = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut a = outer.activation_on(1, engine).unwrap();
+        let inner = a.kernel.traverse(0).unwrap();
+        assert_eq!(inner.len(), 3, "{engine}");
+        let mut last = inner.activation_on(2, engine).unwrap();
+        assert_eq!(last.cycle(0).pull("z"), Value::U64(4), "{engine}");
+    }
+}

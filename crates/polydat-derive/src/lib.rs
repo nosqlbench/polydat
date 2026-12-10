@@ -3033,9 +3033,32 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     let variadic_n_wires_extract: TokenStream2 = if has_variadic {
         // Split-halves: assembler hands TOTAL wires; new() takes
         // the per-half count, so divide by 2 here too (matches
-        // the variadic_ctor field's `n / 2`).
+        // the variadic_ctor field's `n / 2`). The two halves pair
+        // by index, so an odd total has an argument with no partner:
+        // the build refuses it, naming the two lists and the count.
         let n = if is_split_halves {
-            quote! { let n_wires: usize = _wires.len() / 2; }
+            let halves: Vec<String> = args
+                .iter()
+                .filter(|a| matches!(a.kind, ArgKind::Variadic(_)))
+                .map(|a| a.name.to_string())
+                .collect();
+            let (first, second) = (&halves[0], &halves[1]);
+            quote! {
+                if _wires.len() % 2 != 0 {
+                    return Some(Err(format!(
+                        "'{}' takes {}/{} pairs, all the `{}` first and then as many \
+                         `{}`, so an even number of arguments; it got {}, an odd total, \
+                         which leaves one without its pair",
+                        #func_name_str,
+                        #first,
+                        #second,
+                        #first,
+                        #second,
+                        _wires.len(),
+                    )));
+                }
+                let n_wires: usize = _wires.len() / 2;
+            }
         } else {
             quote! { let n_wires: usize = _wires.len(); }
         };

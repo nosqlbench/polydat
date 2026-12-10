@@ -196,7 +196,7 @@ than the interleaved form's "value missing in last pair".
 split-halves variadic shape (two `&[T]` arguments,
 `variadic_min = 1`), which advertises
 `Arity::VariadicWires { min_wires: 2 }`, checks the even total
-at assembly, and hands the body the two halves directly:
+when the node is built, and hands the body the two halves directly:
 selectors at `inputs[0..N]`, values at `inputs[N..2N]`.
 
 **Diagnostic guidance** is a static suffix added by the

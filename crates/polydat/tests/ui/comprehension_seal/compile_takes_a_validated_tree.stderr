@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/comprehension_seal/compile_takes_a_validated_tree.rs:9:21
+  |
+9 |     let _ = compile(&tree);
+  |             ------- ^^^^^ expected `&Validated`, found `&Comprehension`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected reference `&Validated`
+             found reference `&polydat::iteration::comprehension::Comprehension`
+note: function defined here
+ --> $WORKSPACE/crates/polydat-core/src/iteration/comprehension/ir/compile.rs
+  |
+  | pub fn compile(ast: &Validated) -> Program {
+  |        ^^^^^^^

@@ -95,12 +95,19 @@ Rule 1 applies to every node, not only `printf`, on the interpreter
 `EngineCore::eval_node` checks each node before invoking it. The
 closure tier and the hybrid kernel of P3 keep a None mask over the
 slot buffer, and a step whose node does not accept None marks every
-output None without running when any input is None. Native code never
-accepts None. On P3 a step downstream of an unset extern is a closure
+output None without running when any input is None. A step whose node
+does accept None cannot hand one to its closure, which reads slot bits
+alone, so when an input is None it evaluates the node over typed
+values, the evaluation the interpreter runs, and writes the answers
+back to its slots; with no None present it runs its closure. Native
+code never accepts None. On P3 a step downstream of an unset extern is a closure
 step, so a None arrives at a native segment only if a host clears an
 extern after the build, and that is a panic. The interpreter's
 native-cone extraction admits a None-tolerant node into a cone only
-when every input is an intra-cone wire, where no None can arrive.
+when no None can arrive at it: every input is an intra-cone wire, a
+coordinate, or a literal constant, and the node is not downstream of
+an extern with no value at build. P3's segments admit one by the same
+rule.
 `Kernel::pull` returns `None` for a slot that holds None on the
 interpreter, the closure tier, and native.
 
@@ -249,7 +256,9 @@ inner const evaluates to None.
   `Printf` and every node that does not declare `accepts_none_inputs`.
   The closure tier's step guard and the hybrid kernel's
   `run_hybrid_step` enforce it through the None mask on the closure
-  tier and native, and native code never receives a None; pure native
+  tier and native, and run a None-accepting node's typed evaluation
+  (`compile::none_path::NonePath`) when one of its inputs is None;
+  native code never receives a None; pure native
   refuses a pull whose output depends on an unset extern
   (`Externs::unset_read` and the per-output input lists;
   [engines.md](engines.md) §3.3).

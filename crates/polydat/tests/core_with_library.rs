@@ -2257,6 +2257,42 @@ mod polymorphic_output_types {
         k.set_inputs(&[1]);
         assert_eq!(k.pull("out").as_u64(), 8);
     }
+
+    /// `pick` pairs its selectors with its values by position, so an
+    /// odd number of arguments leaves one without its pair. The build
+    /// refuses it on every engine, saying that `pick` takes
+    /// selectors/values pairs and how many arguments it got, rather
+    /// than counting the node's ports against the wires.
+    #[test]
+    fn an_odd_number_of_pick_arguments_is_refused_as_an_odd_total() {
+        use polydat::{Engine, JitMode, Provenance};
+        let mut engines = vec![
+            Engine::Interpreter(JitMode::Auto),
+            Engine::Closures(Provenance::Auto),
+            Engine::Native(Provenance::Auto),
+        ];
+        if cfg!(feature = "jit") {
+            engines.push(Engine::PureNative(Provenance::Auto));
+        }
+        for (call, got) in [("pick(a, b, \"p\")", 3), ("pick(a)", 1)] {
+            let src = format!("input cycle: u64\na := cycle > 0\nb := cycle > 1\nout := {call}\n");
+            for &engine in &engines {
+                let e = match polydat::dsl::compile::compile_polydat_with(&src, engine) {
+                    Err(e) => e.to_string(),
+                    Ok(_) => panic!("{engine}: `{call}` built"),
+                };
+                assert!(
+                    e.contains(&format!(
+                        "'pick' takes selectors/values pairs, all the `selectors` first and \
+                         then as many `values`, so an even number of arguments; it got {got}, \
+                         an odd total"
+                    )),
+                    "{engine}: `{call}`: {e}"
+                );
+                assert!(!e.contains("wrong number of inputs"), "{engine}: {e}");
+            }
+        }
+    }
 }
 
 /// The kernel-bound embedding surfaces take any scope, not just an

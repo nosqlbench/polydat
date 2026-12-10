@@ -381,6 +381,9 @@ pub fn wrap_root_kernel(
 /// one form is provided.
 pub struct PolydatMatter<'a> {
     pub(crate) inner: PolydatMatterInner<'a>,
+    /// Where the events of compiling this matter are recorded
+    /// ([`PolydatMatterBuilder::compile_log`]).
+    pub(crate) log: Option<&'a mut crate::dsl::events::CompileEventLog>,
 }
 
 pub(crate) enum PolydatMatterInner<'a> {
@@ -433,6 +436,7 @@ pub struct PolydatMatterBuilder<'a> {
     result_bindings: Option<String>,
     inherited_outputs: Vec<String>,
     options: super::builder::CompileOptions,
+    log: Option<&'a mut crate::dsl::events::CompileEventLog>,
 }
 
 impl<'a> PolydatMatterBuilder<'a> {
@@ -505,6 +509,20 @@ impl<'a> PolydatMatterBuilder<'a> {
         self
     }
 
+    /// Record the events of compiling this matter in `log`: the
+    /// compile log of a root built from it (`Construction::root`), and
+    /// of the scope module a child is built from
+    /// ([`PolydatMatter::build_under`], which appends that module's
+    /// [`ScopeModule::compile_log`](super::ScopeModule::compile_log)).
+    /// A host that builds its scope tree from matter with
+    /// `input_variance: Warn` reads every converter the compiler placed
+    /// from here (input_variance.md §4, §9). The program form compiles
+    /// nothing and records nothing.
+    pub fn compile_log(mut self, log: &'a mut crate::dsl::events::CompileEventLog) -> Self {
+        self.log = Some(log);
+        self
+    }
+
     /// Validate and produce typed matter. Errors when zero or
     /// more than one input form is configured.
     pub fn build(self) -> Result<PolydatMatter<'a>, String> {
@@ -549,7 +567,10 @@ impl<'a> PolydatMatterBuilder<'a> {
                 iter_bindings: self.iter_bindings,
             })
         };
-        Ok(PolydatMatter { inner })
+        Ok(PolydatMatter {
+            inner,
+            log: self.log,
+        })
     }
 }
 
@@ -566,8 +587,14 @@ impl PolydatMatter<'_> {
     /// ([`crate::kernel::bind_under`]). Cell propagation,
     /// scope-coordinate plumbing, and Rule 2 write-throughs flow from
     /// `parent` into the returned child.
+    ///
+    /// The compile events of a child from source or statements, on the
+    /// interpreter and on `parent`'s engine, each listed once, are
+    /// appended to the log the matter was given
+    /// ([`PolydatMatterBuilder::compile_log`]).
     pub fn build_under(self, parent: &dyn Kernel) -> Result<Box<dyn Kernel>, ContractViolation> {
         use super::module::BodyFragment;
+        let host_log = self.log;
         let (label, strict, inherited, options, body, result_bindings) = match self.inner {
             PolydatMatterInner::Program(p) => {
                 return Ok(crate::kernel::bind_under(
@@ -604,7 +631,13 @@ impl PolydatMatter<'_> {
             builder.add_result_bindings(&src)?;
         }
         let module = builder.finalize()?;
-        let mut child = module.instantiate_under(parent, parent.engine(), &[])?;
+        let bound = module.instantiate_under(parent, parent.engine(), &[]);
+        // What the compiles reported reaches the host whether or not
+        // the binding that followed them succeeded.
+        if let Some(log) = host_log {
+            log.append(module.compile_log());
+        }
+        let mut child = bound?;
         enforce_l2f_strict(child.as_mut(), strict, &label)?;
         Ok(child)
     }

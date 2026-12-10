@@ -191,9 +191,13 @@ pub struct ScopeModule<M> {
     /// vast majority of modules; populated only when the parent
     /// has a `shared` export with a name the child redefines.
     pub(crate) write_throughs: Vec<WriteThroughBinding>,
-    /// Diagnostics emitted during finalize (warnings, etc.). Free-
-    /// form strings; downstream tooling can surface them.
-    pub(crate) diagnostics: Vec<String>,
+    /// What building this module reported: the events of the body's
+    /// compile on each engine it has been compiled on, each event listed
+    /// once however many engines reported it, and the builder's own
+    /// warnings ([`Self::compile_log`]). `finalize` seeds it with the
+    /// interpreter's compile; [`Self::program_on`] adds what another
+    /// engine's compile reports beyond that.
+    pub(crate) log: Mutex<crate::dsl::events::CompileEventLog>,
     pub(crate) _module: PhantomData<fn() -> M>,
 }
 
@@ -205,6 +209,9 @@ impl<M> ScopeModule<M> {
     /// once per coordinate, per fiber, per scenario visit — compiles
     /// once per engine here and pays only a state per instance, which
     /// is what [`Self::instantiate_under`] does with it.
+    ///
+    /// A compile made here reports into [`Self::compile_log`]: the
+    /// events the module's log does not hold yet are added to it.
     pub fn program_on(
         &self,
         engine: crate::Engine,
@@ -216,13 +223,21 @@ impl<M> ScopeModule<M> {
         if let Some(program) = programs.get(&engine) {
             return Ok(program.clone());
         }
+        let mut log = crate::dsl::events::CompileEventLog::new();
         let mut kernel = crate::dsl::compile::compile_template_with_engine(
             &crate::dsl::ast::PolydatFile {
                 statements: self.statements.clone(),
             },
             &self.options,
             engine,
+            Some(&mut log),
         )?;
+        // The body is the one the interpreter compiled, so most of what
+        // this compile reports is already listed: only the rest is new.
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .absorb(log);
         if !self.inherited_outputs.is_empty() {
             crate::kernel::KernelInternals::set_inherited_outputs(
                 kernel.as_mut(),
@@ -305,9 +320,31 @@ impl<M> ScopeModule<M> {
         &self.consumers
     }
 
-    /// Diagnostics the build recorded.
-    pub fn diagnostics(&self) -> &[String] {
-        &self.diagnostics
+    /// The compile log of this module's body, as it stands now: every
+    /// event the body's compile reported, on the interpreter at
+    /// `finalize` and on each engine [`Self::program_on`] has compiled
+    /// it on since, and the builder's own warnings, such as an import
+    /// the body never reads, as [`CompileEvent::Warning`] events.
+    ///
+    /// An event is listed once however many engines reported it, so a
+    /// converter the compiler placed for an open input
+    /// ([`CompileEvent::InputConverterInserted`], input_variance.md §4)
+    /// appears once per placement, not once per engine. A host that
+    /// compiles its scopes with `input_variance: Warn` reads each
+    /// scope's open inputs from here, through
+    /// [`CompileEventLog::warnings`].
+    ///
+    /// The log is a copy: a later compile on another engine does not
+    /// change one already taken.
+    ///
+    /// [`CompileEvent::Warning`]: crate::dsl::events::CompileEvent::Warning
+    /// [`CompileEvent::InputConverterInserted`]: crate::dsl::events::CompileEvent::InputConverterInserted
+    /// [`CompileEventLog::warnings`]: crate::dsl::events::CompileEventLog::warnings
+    pub fn compile_log(&self) -> crate::dsl::events::CompileEventLog {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Rule 2 write-through bindings produced by the builder for
@@ -325,7 +362,7 @@ impl<M> std::fmt::Debug for ScopeModule<M> {
             .field("context", &self.context)
             .field("consumer_count", &self.consumers.len())
             .field("write_throughs", &self.write_throughs)
-            .field("diagnostics", &self.diagnostics)
+            .field("log", &self.log)
             .finish()
     }
 }

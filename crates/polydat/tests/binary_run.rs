@@ -655,3 +655,225 @@ fn a_node_that_takes_none_answers_alike_on_every_engine() {
     ]);
     assert!(!ok, "{stdout}{stderr}");
 }
+
+/// The engines a `--engine` flag names in this build.
+fn run_engines() -> Vec<&'static str> {
+    let mut engines = vec!["interpreter", "closures"];
+    if cfg!(feature = "jit") {
+        engines.extend(["native", "pure-native"]);
+    }
+    engines
+}
+
+/// The `u64` a jsonl row holds under `key`.
+fn field(row: &str, key: &str) -> u64 {
+    let json: serde_json::Value =
+        serde_json::from_str(row).unwrap_or_else(|e| panic!("row `{row}` is not JSON: {e}"));
+    json[key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("row `{row}` has no integer `{key}`"))
+}
+
+/// Run a traversal program on `engine`, emitting `outputs` as jsonl:
+/// the rows and what the run reported beside them.
+fn traverse_on(file: &str, engine: &str, outputs: &str, args: &[&str]) -> (Vec<String>, String) {
+    let mut all = vec!["run", file];
+    all.extend(args);
+    all.extend(["--engine", engine, "--emit", "jsonl", "--outputs", outputs]);
+    let (ok, stdout, stderr) = run_binary(&all);
+    assert!(ok, "{engine} {args:?}: {stdout}{stderr}");
+    (rows(&stdout), stderr)
+}
+
+/// A `for` over a cursor's `partitions` projection activates once per
+/// partition on every engine, each element the partition a body cursor
+/// is narrowed with, and the activations visit every ordinal of the
+/// cursor once (for_traversal.md §3.3). The list is the clause's
+/// against the extent, whether both are literals, resolved when the
+/// cursor is compiled, or wires, resolved by the projection's node when
+/// the traversal opens.
+#[test]
+fn a_for_over_a_cursors_partitions_activates_once_per_partition_on_every_engine() {
+    let literal = write_temp(
+        "partitions_literal",
+        "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\n\
+         for p in rows.partitions {\n  cursor part = range(0, 10) over p\n  \
+         row := part.ordinal\n  idx := part.cursor.idx\n}\n",
+    );
+    let computed = write_temp(
+        "partitions_computed",
+        "input cycle: u64\nextern total: u64 = 10\nextern spec: str = \"*/4\"\n\
+         cursor rows = range(0, total) over spec\n\
+         for p in rows.partitions {\n  cursor part = range(0, total) over p\n  \
+         row := part.ordinal\n  idx := part.cursor.idx\n}\n",
+    );
+    for engine in run_engines() {
+        for file in [&literal, &computed] {
+            let (got, stderr) = traverse_on(file.to_str().unwrap(), engine, "row,idx", &[]);
+            assert!(stderr.contains("(4 activations)"), "{engine}: {stderr}");
+            // `*/4` of ten ordinals: [0, 3), [3, 5), [5, 8), [8, 10).
+            let want: Vec<(u64, u64)> = [0, 0, 0, 1, 1, 2, 2, 2, 3, 3]
+                .into_iter()
+                .enumerate()
+                .map(|(row, idx)| (row as u64, idx))
+                .collect();
+            let pairs: Vec<(u64, u64)> = got
+                .iter()
+                .map(|r| (field(r, "row"), field(r, "idx")))
+                .collect();
+            assert_eq!(pairs, want, "{engine}: {file:?}");
+        }
+        // The extent and the spec are the host's to set: the list
+        // follows them, and still covers the cursor once.
+        let (got, stderr) = traverse_on(
+            computed.to_str().unwrap(),
+            engine,
+            "row,idx",
+            &["total=12", "spec=*/3"],
+        );
+        assert!(stderr.contains("(3 activations)"), "{engine}: {stderr}");
+        let visited: Vec<u64> = got.iter().map(|r| field(r, "row")).collect();
+        assert_eq!(visited, (0..12).collect::<Vec<u64>>(), "{engine}");
+        let indices: Vec<u64> = got.iter().map(|r| field(r, "idx")).collect();
+        assert_eq!(indices, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2], "{engine}");
+    }
+}
+
+/// A cursor with no `over` clause has one partition, the whole of its
+/// extent, `[0, extent)`: a `for` over its `partitions` activates once
+/// and walks every ordinal.
+#[test]
+fn a_cursor_with_no_over_clause_has_one_partition_on_every_engine() {
+    let path = write_temp(
+        "partitions_whole",
+        "input cycle: u64\ncursor rows = range(5, 25)\n\
+         for p in rows.partitions {\n  cursor part = range(5, 25) over p\n  \
+         row := part.ordinal\n  s := start_of(p)\n  e := end_of(p)\n  \
+         n := count_of(p)\n}\n",
+    );
+    for engine in run_engines() {
+        let (got, stderr) = traverse_on(
+            path.to_str().unwrap(),
+            engine,
+            "row,s,e,n",
+            &["--cycles", "20"],
+        );
+        assert!(stderr.contains("(1 activations)"), "{engine}: {stderr}");
+        assert_eq!(got.len(), 20, "{engine}: {got:?}");
+        for (i, row) in got.iter().enumerate() {
+            assert_eq!(
+                (
+                    field(row, "row"),
+                    field(row, "s"),
+                    field(row, "e"),
+                    field(row, "n")
+                ),
+                (i as u64, 0, 20, 1),
+                "{engine}"
+            );
+        }
+    }
+}
+
+/// `partitions` is a wire of the scope that declares the cursor: a
+/// binding reads it, on every engine, and it is the whole list whichever
+/// partition the cursor is narrowed to.
+#[test]
+fn a_cursors_partitions_is_a_wire_a_binding_reads_on_every_engine() {
+    let path = write_temp(
+        "partitions_wire",
+        "input cycle: u64\nextern total: u64 = 10\n\
+         cursor rows = range(0, total) over \"*/4\"\n\
+         n := partition_count(rows.partitions)\n\
+         s := start_of(partition_at(rows.partitions, mod(cycle, 4)))\n\
+         mine := rows.cursor.idx\n",
+    );
+    for engine in run_engines() {
+        let (got, _) = traverse_on(
+            path.to_str().unwrap(),
+            engine,
+            "n,s,mine",
+            &["--partition", "2", "--cycles", "4"],
+        );
+        let triples: Vec<(u64, u64, u64)> = got
+            .iter()
+            .map(|r| (field(r, "n"), field(r, "s"), field(r, "mine")))
+            .collect();
+        assert_eq!(
+            triples,
+            [(4, 0, 2), (4, 3, 2), (4, 5, 2), (4, 8, 2)],
+            "{engine}"
+        );
+    }
+}
+
+/// A projection the scope has no wire for is a compile error that says
+/// what the name is, as a `for` source and in an expression, under
+/// `pragma strict` or not: never a run with no activations, and never
+/// an unknown-wire message naming the flattened wire
+/// (for_traversal.md §3.3).
+#[test]
+fn a_projection_with_no_wire_is_refused_with_what_the_name_is() {
+    for (name, program, message) in [
+        (
+            "for_not_a_cursor",
+            "input cycle: u64\nextern rows: str = \"*/4\"\nfor p in rows.partitions {\n  z := p\n}\n",
+            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "for_unbound",
+            "input cycle: u64\nfor p in rows.partitions {\n  z := p\n}\n",
+            "error: `for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "for_unbound_strict",
+            "pragma strict\ninput cycle: u64\nfor p in rows.partitions {\n  z := p\n}\n",
+            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "producer_not_a_cursor",
+            "input cycle: u64\nsweep := for p in rows.partitions\n",
+            "error: `sweep := for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "binding_not_a_cursor",
+            "input cycle: u64\nz := rows.partitions\n",
+            "error: `rows.partitions` at line 2, col 6: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "argument_not_a_cursor",
+            "input cycle: u64\nn := partition_count(rows.partitions)\n",
+            "error: `rows.partitions` at line 2, col 22: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "for_extending",
+            "input cycle: u64\ncursor rows = until_passes(10, 2)\nfor p in rows.partitions {\n  z := p\n}\n",
+            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: cursor `rows` is an extending cursor, whose extent grows as it runs, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`",
+        ),
+        (
+            "for_no_such_projection",
+            "input cycle: u64\ncursor rows = range(0, 10) over \"*/2\"\nfor p in rows.parts {\n  z := p\n}\n",
+            "error: `for p in rows.parts` at line 3, col 1: source `rows.parts`: cursor `rows` has no projection `parts`; its projections are `ordinal`, `partitions`, `cursor`, and `cursor` has the fields `idx`, `partition_count`, `start_pct`, `end_pct`, `start_ordinal` and `end_ordinal`",
+        ),
+        (
+            "binding_cursor_without_over",
+            "input cycle: u64\ncursor rows = range(0, 10)\nz := rows.cursor\n",
+            "error: `rows.cursor` at line 3, col 6: cursor `rows` has no projection `cursor`; its projections are `ordinal`, `partitions`; a cursor declared `over` a partition also has `cursor`",
+        ),
+        (
+            "for_inside_an_expression",
+            "input cycle: u64\ncursor rows = range(0, 10) over \"*/2\"\nfor p in subdivide(rows.cursor, 2) {\n  z := p\n}\n",
+            "error: `for p in subdivide(rows.cursor, 2)` at line 3, col 1: the projection `rows.cursor` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name",
+        ),
+    ] {
+        let path = write_temp(name, program);
+        let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+        let all = format!("{stdout}{stderr}");
+        assert!(!ok, "{name}: {all}");
+        assert_eq!(stderr.trim_end(), message, "{name}");
+        assert!(
+            !all.contains("__") && !all.contains("activations"),
+            "{name}: {all}"
+        );
+    }
+}

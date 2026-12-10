@@ -207,6 +207,25 @@ impl Comprehension {
         out
     }
 
+    /// The projections that are whole sources in this subtree
+    /// ([`Source::projection`]), in tree order: `rows.partitions` in
+    /// `p in rows.partitions`. Each reads the wire its levels flatten
+    /// to, which the scope the comprehension is evaluated in supplies.
+    pub fn source_projections(&self) -> Vec<crate::refs::ProjectionRef> {
+        let mut out = Vec::new();
+        self.walk_sources(&mut |source| out.extend(source.projection()));
+        out
+    }
+
+    /// The projections the generator expressions of this subtree read
+    /// inside themselves ([`Source::inner_projections`]), in tree
+    /// order, which no scope supplies.
+    pub fn inner_projections(&self) -> Vec<crate::refs::ProjectionRef> {
+        let mut out = Vec::new();
+        self.walk_sources(&mut |source| out.extend(source.inner_projections()));
+        out
+    }
+
     /// Visit every leaf [`Source`] in this comprehension subtree.
     fn walk_sources(&self, visit: &mut impl FnMut(&super::source::Source)) {
         match self {

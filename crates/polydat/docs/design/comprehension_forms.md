@@ -460,7 +460,9 @@ children's variables:
   **dependent sum** — for each outer-clause value, the inner-
   clause cardinality may differ. The total cardinality is
   `Σ_{outer ∈ C_outer} |C_inner(outer)|`. Reduces to the
-  product when `|C_inner(outer)|` is constant.
+  product when `|C_inner(outer)|` is constant. The sum is known
+  only when the comprehension is evaluated, so the metadata reports
+  a bound on it or reports it unknown, never an exact count (§6.1).
 
 **Independence detection** is a compile-time pass: examine each
 child's source for `{name}` references to any prior child's
@@ -669,7 +671,7 @@ generator, or workload-param).
 | `Shuffle` | any non-`None` | Random permutation of the input's index range (PRNG seed captured at materialization) | n PRNG draws from the measure, returned in shuffle order |
 | `Halton` | any non-`None` | K-D Halton over Lattice; 1-D Halton sequence over Lockstep / Modular / Concatenation | **Native** — K-D Halton over `[0,1)^K` mapped to the input's interval(s); the canonical use case |
 | `Sobol` | any non-`None` | K-D Sobol over Lattice; 1-D Sobol over single-axis index spaces | **Native** — same shape as Halton, Sobol generator |
-| `Lhs` | any non-`None` | K-D stratified per-axis permutation over Lattice; uniform random over single-axis index spaces (degenerate) | **Native** — K-D Latin Hypercube over `[0,1)^K` mapped to the input's interval(s) |
+| `Lhs` | any non-`None` | K-D Latin hypercube over Lattice: `n` distinct tuples with each axis's values used evenly, and untruncated a permutation of the lattice (below); uniform random over single-axis index spaces (degenerate) | **Native** — K-D Latin Hypercube over `[0,1)^K` mapped to the input's interval(s) |
 | `Extrema` | any non-`None` | The lattice index space stratified by interior count, corners first (stratum 0 the 2^N corners, 1 the edges, 2 the faces, …); `/k` keeps the first k complete strata, never part of one, so `extrema/1` is every corner. {first, last} over 1-D (degenerate) | K-D box corners over a Continuous Lattice (interval endpoints on each axis); 2K extrema for K-D |
 | `Shells` | any non-`None` discrete | Concentric shells around lattice center; concentric pairs over 1-D (degenerate) | Rejected — "shells" in continuous space is ill-defined without a discretization parameter |
 | `Diagonal` / `Antidiagonal` | any non-`None` discrete | Diagonal walk over Lattice with N≥2 axes; trivial over 1-D (degenerate) | Rejected — continuous diagonal would emit uncountably many points; no canonical "step" |
@@ -680,6 +682,23 @@ sweeps — these are precisely the low-discrepancy quasi-random
 sequences whose mathematical definition lives in continuous
 space, and discretization is the special case. Workloads that
 sample real-valued ranges should default to one of these three.
+
+**`Lhs` over a lattice never repeats a tuple.** `lhs/n` draws `n`
+distinct tuples, or every tuple when the lattice has fewer, and uses
+each axis's values evenly: an axis with at least `n` values
+contributes `n` different ones, one from each of `n` equal strata of
+its range, and a shorter axis of `s` values uses each of them
+`⌊n/s⌋` or `⌈n/s⌉` times. Untruncated, `n` is the lattice's size, so
+every tuple is drawn exactly once and the order is a seeded
+permutation of its input, which is what N2 (§7.5) relies on. Where
+some axis has at least `n` values that axis alone keeps the samples
+apart, and each axis draws its strata independently. Where every
+axis is shorter than `n`, independent draws would repeat tuples, so
+the samples are the first `n` points of a balanced enumeration of
+the lattice (a bijection onto it every prefix of which uses each
+axis's values evenly), with each axis's values relabelled and the
+points emitted in an order, both drawn from the seed
+(`strategies::lhs`).
 
 **Degenerate compositions are not errors.** A strategy applied
 to an input that mathematically satisfies its requirement but
@@ -1217,7 +1236,7 @@ Each constructor's cardinality is a function of its inputs:
 | Constructor | Cardinality |
 |---|---|
 | `clause(_, source)` | `source.cardinality()` (any of the six classes) |
-| `cartesian(c1, ..., cN)` | When **independent** (no cross-references between clause sources): discrete × discrete = product (Unbounded if any Unbounded); all-Continuous = `Continuous { intervals: [...K-D...], measure: Product([...]) }`; mixed discrete + Continuous = `Hybrid { discrete_axes, continuous_axes, measure }`. When **dependent** (any clause source references a prior clause's variable): cardinality is a dependent sum `Σ_{outer} |C_inner(outer)|` rather than a product. The independence pass (§3.2) determines which rule applies. |
+| `cartesian(c1, ..., cN)` | When **independent** (no cross-references between clause sources): discrete × discrete = product (Unbounded if any Unbounded); all-Continuous = `Continuous { intervals: [...K-D...], measure: Product([...]) }`; mixed discrete + Continuous = `Hybrid { discrete_axes, continuous_axes, measure }`. When **dependent** (any clause source references a prior clause's variable): the count is the dependent sum `Σ_{outer} |C_inner(outer)|`, which no operand's count states, so it is never reported as exact. It is `BoundedAtMost(product)` when every operand's count is bounded: a dependent source's declared count is the most it yields for any outer tuple, so the product bounds the sum. It is `Unbounded` when an operand's count is unknown, which a dependent source with no declared count is, and `Bounded(0)` when an operand is known empty. The independence pass (§3.2) determines which rule applies. |
 | `zip(c1, ..., cN, Strict)` | common cardinality (a runtime error where a mismatch is found, V7). All children must be discrete; continuous or mixed-class children rejected by V7. |
 | `zip(c1, ..., cN, Truncate)` | `min` of children's cardinalities. All children must be discrete (V7). |
 | `zip(c1, ..., cN, Cycle)` | `max` of children's cardinalities (Unbounded if any are); `Bounded(0)` when any child is empty (§3.3); `BoundedAtMost(max)` when a child's count is only an upper bound. All children must be discrete (V7). |
@@ -1256,7 +1275,7 @@ materialization barriers documented below.
 | Constructor | Footprint | Justification |
 |---|---|---|
 | `clause` | O(1) above source's per-tuple state | Source is a stream producer (§3.1); one Value in flight per active position |
-| `cartesian` | O(N) for an N-child node when every child is position-addressable; otherwise O(N) + the tuples of children 2..N | With addressable children the stream holds only its position. When any child is not addressable (a filter, for one, which is what R5 leaves under a cartesian), the first pull drains every child after the first into a cache and later pulls walk the cached product. This cache is a working set the size of those children, and `check_bounds` does not report it. |
+| `cartesian` | O(N) for an N-child node when every child is position-addressable; otherwise O(N) + the tuples of children 2..N | With addressable children the stream holds only its position. When any child is not addressable (a filter, for one, which is what R5 leaves under a cartesian), the first pull drains every child after the first into a cache and later pulls walk the cached product. The compiler decides which from the children's shapes and the op declares it (`CartesianHold`, §9.1). The cache is a working set bounded by the sum of those children's counts, and `check_bounds` reports it (§9.3). |
 | `zip` (Strict/Truncate) | O(N) for an N-child node | Lockstep walk; one tuple per child in flight |
 | `zip` (Cycle) | O(N) + the sum of the buffered children's bounds | Cycling re-emits earlier values. Per the operand plan (§3.3), an indexed child is read at position `i` modulo its length and holds nothing, one child streams and is rewound, and only the buffered children hold their tuples. |
 | `union` | O(sum of the children's footprints) | One child is advanced at a time, and a finished child is kept, with whatever selection or buffer it holds, because a rewind starts again from the first child |
@@ -1269,9 +1288,10 @@ Critical consequence: **a well-formed AST's per-tuple steady-
 state memory is constant in the dispensed-tuples count**, except
 at non-Lex `order` nodes, which are explicit materialization
 points, and at a cartesian with a child that is not
-position-addressable, which caches its later children. The compiler can statically classify each AST as
+position-addressable, which caches its later children. Each is
+declared by its op. The compiler can statically classify each AST as
 "fully streaming" or "streaming-with-N-explicit-barriers"; the
-total memory budget is the sum of the barriers' working sets
+total memory budget is the sum of the declared working sets
 plus per-tuple constant overhead.
 
 A user who constructs a comprehension AST and pulls one tuple from
@@ -1286,7 +1306,8 @@ A **materialization barrier** is a node that must inspect more
 than one tuple of its input at a time to produce one tuple of
 its output. The algebra has two natural barriers, both bounded
 by their input's working set, not the full upstream, and the
-streaming cartesian has a cache beside them (§6.2):
+streaming cartesian has a cache beside them, declared by its op and
+bounded as they are (§6.2, §9.3):
 
 1. **`order` with any non-`Lex` strategy** — the strategy reads
    a working set, applies its permutation, then emits.
@@ -1367,10 +1388,13 @@ where it matters for canonicalization or for performance.
 `zip(a, zip(b, c))` in general (the inner zip's tuple shape
 becomes part of the outer's name set, changing what zips against
 what). Flat `zip(a, b, c, modes...)` is the only canonical form.
-The text grammar refuses a nested zip. A tree built directly may hold
-a zip as a zip's child: validation has no nesting check, both
-evaluators walk the child like any other, and no rewrite flattens
-it.
+The text grammar refuses a nested zip, and a nested zip has no text.
+A tree built directly may hold a zip as a zip's child: validation has
+no nesting check, and the two traversal evaluators and the stream
+walk the child like any other, so the outer zip pairs the inner
+zip's tuples with its other operands, each zip under its own mode.
+No rewrite flattens it. The suite holds the three to each other, and
+to that reading, over every pair of modes.
 
 ### 7.2 Filter conjunction
 
@@ -1678,9 +1702,10 @@ Every well-formed comprehension AST compiles to a finite
 sequence of operators from this set. **Every operator is a
 stream transducer.** Operands flow as `Stream<Tuple>` —
 `advance() -> Result<Option<Tuple>, RuntimeError>` — never as
-`Vec<Tuple>`. The two
-exceptions (the only places memory is held above per-tuple
-state) are called out explicitly as materialization barriers.
+`Vec<Tuple>`. The
+exceptions, the only places memory is held above per-tuple
+state, are called out explicitly, each declared by its op: the two
+materialization barriers and the cartesian's cache.
 
 ```text
 PUSH_CLAUSE(name, source)
@@ -1691,13 +1716,21 @@ PUSH_CLAUSE(name, source)
     enumerated here. Per-pull cost: O(1) plus source.advance().
     Steady-state memory: O(1).
 
-CARTESIAN(N)
+CARTESIAN(N, hold)
     Replace the top-N stream operands with one stream that
-    enumerates their cross product in lexicographic order. The
-    operator maintains one position cursor per child and one
-    output tuple buffer; it lazily advances the slowest cursor
-    each pull. Per-pull cost: O(1) amortized. Steady-state
-    memory: O(N) for the cursors plus one tuple.
+    enumerates their cross product in lexicographic order. `hold`
+    is the compiler's decision, from the operands' shapes, of how
+    the operands after the first are held. Under `Positional`
+    every operand's stream answers the tuple at a position and the
+    product's size fits a position, so the operator computes each
+    tuple from its position: per-pull cost O(N), steady-state
+    memory O(N) plus one tuple. Under `Cached(bound)` some
+    operand's stream only dispenses in order (a filter's, for
+    one), so the first pull drains every operand after the first
+    into a cache and later pulls walk the cached product. The
+    cache is a working set of at most `bound` tuples, the sum of
+    those operands' counts (§6.2, §9.3). A stream whose operands
+    all prove addressable when it runs caches nothing.
 
 ZIP(N, mode)
     Replace the top-N stream operands with their lockstep
@@ -1775,10 +1808,12 @@ input's subtree, and nothing for the subtree itself.
 exposed via `polydat::iteration::comprehension::ir::Program` as a
 `#[non_exhaustive]` `Vec<Op>` accessible by value. Consumers
 may inspect the sequence (e.g. for cost estimation, tracing,
-or alternative backends) but cannot mutate it post-compile —
-`ir::compile::compile` is the only path from AST to IR, the
-optimizer (§10) is the AST→AST pass required before it, and the
-resulting program is immutable.
+or alternative backends) but cannot build one or mutate it:
+`ir::compile::compile` is the only path from AST to IR and takes a
+validated tree (`validate::Validated`, §9.6), the optimizer (§10)
+is the AST→AST pass required before it (`Validated::optimized`),
+and the resulting program is immutable. A program serializes, for
+display, and does not deserialize.
 
 ### 9.2 Correctness contract
 
@@ -1814,24 +1849,36 @@ N-clause cartesian reaches depth N. Each streaming opcode holds
 O(N-arity) cursors plus one tuple. The remaining terms are the only
 places memory scales with source size. The two barriers are explicit
 in the AST; the cartesian cache follows from the shape of the
-cartesian's children (§6.2).
+cartesian's children (§6.2) and is declared by the cartesian's op
+(§9.1).
 
-The barrier working-set sizes are:
+Each declared working set is an upper bound on what the op's stream
+holds between pulls, counted in tuples, and for an order in tuples
+and selected positions:
 
 - `zip(Cycle)`: each buffered child's bound (§3.3); indexed and
   streamed children contribute nothing.
-- `ORDER_MATERIALIZE` without push-down: input cardinality
-  (the strategy needs to inspect everything).
-- `ORDER_MATERIALIZE` with push-down (§10): the strategy-
-  specific minimum — for halton/n over a cartesian, O(n); for
-  shuffle/n with cartesian input, O(n) index draws; for
-  extrema/k and shells/n, the input's index space, which they rank
-  while selecting (§6.3).
+- `ORDER_MATERIALIZE`: the order's own count, which is the
+  truncation or the input's count, whichever is less, and the
+  input's count for `extrema/k`, whose truncation counts strata.
+  With push-down (§10) the order holds its selection, one position
+  for each tuple it emits; over a filter it ranks (§5 V5) that is
+  the positions of the survivors it keeps, and the survivors
+  themselves are not held; over a continuous space it holds its
+  samples. Whatever the evaluation of the order's input holds
+  besides is declared at the same op, one entry each: an inner
+  order's selection, for one.
+- `CARTESIAN` with a `Cached` hold: the sum of the counts of the
+  children after the first.
+
+What a strategy allocates while it selects and releases before it
+returns is not part of a declared working set: `extrema/k` and
+`shells/n` rank the input's whole index space on the way to their
+selection (§6.3).
 
 There are no other buffering, copy, or fan-out terms. Every
-opcode either streams (O(operator-local state) per pull), declares
-its materialization at compile time, or is a cartesian caching the
-children after its first. This closed-form sum is the complete
+opcode either streams (O(operator-local state) per pull) or declares
+what it holds at compile time. This closed-form sum is the complete
 memory budget for combinatoric tracking.
 
 The compile-time bound checker computes this expression
@@ -1840,13 +1887,17 @@ maximum memory this comprehension will hold at steady state?"
 and get a numeric answer (when sources are bounded) or a
 symbolic Unbounded with the barrier identified (when sources
 are unbounded but the barrier-policy permits it via push-down).
-The figure `ir::bounds::check_bounds` reports for an
-`ORDER_MATERIALIZE` working set is the truncation cap when the order
-is truncated, a lower bound on the working set (the actual is the
-input cardinality when push-down does not apply), and the input's
-count when it is untruncated and that count is bounded. It reports
-no figure for the cartesian cache, and its stack depth does not
-include the depth of an `ORDER_MATERIALIZE`'s inner program.
+`ir::bounds::check_bounds` reports one `Bound` for each working set,
+at the position of the op that holds it, and
+`ResourceBound::working_set_at(op)` sums them for one op. The
+interpreter reports the other side: `TupleStream::holdings`, and
+`CoordinateStream::holdings` on the consumption surface, list what a
+running stream holds, one `Holding` for each op that holds any tuple,
+naming the op. For every op, what is held is at most what is
+declared. A bound is absent only where a count is unknown until the
+program runs. An `ORDER_MATERIALIZE`'s input is evaluated by
+position, not as streams, so it adds nothing to the stack depth or
+to the count of streaming ops.
 
 ### 9.4 Compile-time guarantees
 
@@ -1862,11 +1913,16 @@ imply:
    derivable at compile time, returning `Bounded(n)`,
    `BoundedAtMost(n)`, `Unbounded`, `Continuous`, or
    `ContinuousAtMost` per §6.1.
-4. Every IR that the bound-checker proves unbounded-cardinality
-   is refused by a bounded-only consumer before any tuple is
-   dispensed: a tile projection requires bounded cardinality at
-   compile time, and a `for` traversal's opening evaluates the
-   whole tuple set.
+4. A consumer that renders or evaluates the whole tuple set needs a
+   finite one, and refuses at compile time what is known not to be:
+   a tile projection refuses a continuous source that no order
+   samples, and a source whose declared cardinality is unbounded. A
+   generator or a wire with no declared count (`hash_range(cycle,
+   1000)`, a list wire, `partitions("*/4", {n})`) reports `Unbounded`
+   because its count is unknown, not because it is infinite; its
+   finiteness is the source's own contract, for a tile projection as
+   for a `for` traversal, whose opening evaluates the whole tuple
+   set.
 5. Every IR with `ORDER_MATERIALIZE` over an `Unbounded` discrete
    input fails validation, reported as V4 because such an input has
    no index function (§6.3); every IR whose outermost
@@ -1916,8 +1972,8 @@ first. The two are independent first-class streams (see §9.5.2).
 #### 9.5.2 The surfaces and the independence contract
 
 The surfaces are factory methods on the compiled comprehension
-(`surfaces::CompiledComprehension`, obtained by `compile(&ast)`,
-`from_ast`, or `from_program`):
+(`surfaces::CompiledComprehension`, obtained by `compile(&ast)` or
+`from_ast`, each of which validates the tree before it compiles it):
 
 ```text
 CompiledComprehension::coordinate_stream(&self) -> CoordinateStream
@@ -2065,8 +2121,9 @@ sections above:
 
 - **Stream-first execution.** On the streaming surfaces (§9.5) clause
   sources are stream producers, and materialization occurs only at
-  an IR operation whose metadata declares a barrier: a non-`Lex`
-  order or a cycle zip with a buffered child (§6.3, §9.1). A `for`
+  an IR operation that declares it: a non-`Lex` order, a cycle zip
+  with a buffered child, or a cartesian whose op declares a cache
+  (§6.2, §6.3, §9.1). A `for`
   traversal holds its tuples by position (`runtime::evaluate_indexed`):
   opening evaluates every source, and each activation computes its
   own tuple from its position. On that path only a filter, a
@@ -2087,7 +2144,10 @@ sections above:
   metadata, validation, IR compilation, execution, serde, and tests
   (§14.4).
 - **Immutable public IR.** `ir::Program` is constructed by the
-  compiler and exposed by value through read-only operations.
+  compiler and exposed by value through read-only operations. The
+  compiler is its only constructor, from a validated tree: the
+  constructor is private to the IR modules, and a program does not
+  deserialize.
   Consumers do not mutate opcodes or stack effects, and
   `Program::stack_depth()` and the resource-bound pass agree with
   every opcode's declared stack effect (§9.1, §9.3).
@@ -2107,14 +2167,28 @@ sections above:
   the front end, not two dialects.
 - **Validation is enforced here.** V1–V9 are enforced by the compile
   stage of every entry point (§5); a host or a compatibility parser
-  never substitutes for them or bypasses them.
+  never substitutes for them or bypasses them. The types carry it:
+  `validate` returns a `Validated`, which holds the accepted tree and
+  which nothing else builds from a tree, and the evaluators
+  (`runtime::evaluate_indexed` and the rest), the IR compiler
+  (`ir::compile`), a `Traversal`, and a tile's projection take a
+  `Validated`, not a tree. `Validated::optimized` is the one rewrite
+  that keeps the proof (§10.6 property 5). A `Validated` does not
+  deserialize, so a tree that crosses a serialization boundary is
+  validated again on the far side: the tile renderer validates each
+  projection when it reads its skeleton, and again once it has bound
+  a render's generator values into the tree. V3 and the V8 check at
+  the point of dispense depend on the surface and stay with each
+  surface's compile (`check_names`, `check_dispensable`).
 - **Total metadata.** Every accepted node has the full §10.7
   bundle; a node the propagator cannot describe is rejected, not
   passed through with a partial bundle.
 - **Bounds before execution.** IR compilation preserves each opcode's
   declared stack effect. The resource-bound pass (§9.3,
   `ir::bounds::check_bounds`) is implemented and tested, and no surface
-  calls it yet.
+  calls it yet. The interpreter reports what a running stream holds
+  (`TupleStream::holdings`), and the suite holds each op's holdings to
+  its declared bound (§9.8).
 - **One scope resolution.** A source or predicate resolves names
   through the kernel lookup (`kernel::interp`) and nowhere else, and
   a child scope over a tuple is built by the traversal activation
@@ -2141,8 +2215,8 @@ arise here:
   `PredicateContextRequired`, `SourceFailed`), which come from
   `surfaces`;
 - `ir` defines no error type: `check_bounds` returns its report as
-  a value, and a malformed program handed to the interpreter is a
-  panic, not an error;
+  a value, and the interpreter is handed only programs the compiler
+  built (§9.6);
 - runtime source, interpolation, predicate, and strategy errors
   originate in `runtime`;
 - parent/child contract errors originate in the nested-kernel
@@ -2168,8 +2242,17 @@ change.
   against evaluation, over generated predicates.
 - **IR compilation and execution** (§9.1), end to end from a tree to
   a dispensed tuple sequence.
-- **Resource bounds** (§9.3): each barrier's declared working set
-  against what execution holds.
+- **Resource bounds** (§9.3): each declared working set against what
+  execution holds. Programs of every barrier kind (non-`Lex` orders,
+  truncated and untruncated, over products, filters, and continuous
+  spaces; zips in each mode; the cartesian cache) and compositions of
+  them are run to their end and their streams asked what they hold
+  (`TupleStream::holdings`). Every op that holds a tuple must have
+  declared a working set with a bound, and hold no more than it
+  (`tests/resource_bounds_verification.rs`).
+- **The validation seal** (§9.6): each way around `validate` fails to
+  compile (`tests/ui/comprehension_seal`), and a tree validation
+  refuses reaches no evaluator and no stream.
 - **Consumer independence** (§9.5.2, §14.3): siblings over one program
   advancing without disturbing each other.
 - **Kernel and scope integration**: a comprehension evaluated in a
@@ -2344,7 +2427,11 @@ push-down rules:
   / Hybrid uniformly.
 - **Lhs**: for discrete, pre-stratify the n samples by axis
   (one permutation of `0..n` per axis), then emit n tuples by
-  zipping the per-axis permutations. For `Continuous`,
+  zipping the per-axis permutations. When every axis has fewer than
+  n values that zip would repeat tuples, so the n samples are the
+  first n points of a balanced enumeration of the lattice (§3.6),
+  which keeps them distinct; untruncated, that is every tuple once.
+  For `Continuous`,
   stratify each axis's interval into n equal-measure bins,
   draw one sample per bin, zip them; this is the classical
   Latin Hypercube design over a real K-D box. For Hybrid,
@@ -4035,7 +4122,7 @@ for k in 1..10, replicas in 1..(2 * {k})
 
 AST: `cartesian(clause(k, 1..10), clause(replicas, 1..(2 * {k})))`
 
-- Cardinality: depends on `k`. For each `k` value the second axis has `2*k - 1` elements (range 1 to 2*k exclusive). Total: Σ(i=1..9) (2i-1) = 81 tuples. The compiler reports `Bounded(81)` if it can statically evaluate the dependent expression; otherwise `BoundedAtMost(...)` with a conservative upper bound, or `Unbounded` if even the bound isn't computable.
+- Cardinality: depends on `k`. For each `k` value the second axis has `2*k - 1` elements (range 1 to 2*k exclusive). Total: Σ(i=1..9) (2i-1) = 81 tuples. The metadata does not evaluate the dependent expression and never reports a dependent count as exact (§6.1): it reports `Unbounded` for this text, whose second source declares no count, and `BoundedAtMost(product)` for a tree whose dependent source declares one. The traversal counts the 81 when it opens.
 - Validity: V1 (disjoint names) passes; the dependent source is permitted by §3.2.
 - Metadata: `index_addressable = None` because the axis sizes are runtime-dependent on prior axes' values (per the dependent-source rule in §10.7.2). No closed-form bijection from `0..81` to the dispensed tuples exists — computing the i-th tuple requires walking the dependent enumeration.
 - Footprint: O(1) per cursor (each clause streams); the cartesian holds two cursors and one in-flight tuple. Same shape as a non-dependent cartesian.
@@ -4244,13 +4331,27 @@ semantics.
 
 ### 14.7 Cursor partitions are a source, not an extension
 
-The iteration pattern `p in cursor.partitions` or
+The iteration pattern `p in rows.partitions`, over a cursor `rows`, or
 `p in partitions("*/4", n)` is ordinary clause-over-list semantics
-per §3.1 and §8.1. The partition-spec language, the `partitions`
-projection wire, and the cursor-declaration `over <element>` syntax
-are [Cursor Partitions](cursor_partitions.md); the algebra sees a
-plain list-source comprehension, and cursor narrowing happens at
-activation, resolved against the element.
+per §3.1 and §8.1. `rows.partitions` is a projection that is the whole
+source: it reads the wire `rows__partitions` of the scope the
+comprehension is evaluated in, as a bare name reads its wire, and
+yields the iteration interior of the `PartitionList` it carries, one
+`Partition` per value (§3.1.2). The read is by the wire, so the name
+the source reads (§5 V3, §10.9.1) is `rows__partitions` and not `rows`,
+as `all(<cursor>)` reads the cursor's extent outputs. The
+partition-spec language, the `partitions` projection wire, and the
+cursor-declaration `over <element>` syntax are
+[Cursor Partitions](cursor_partitions.md) §7.2 and
+[The for Construct](for_traversal.md#sec-projection-sources); the
+algebra sees a plain list-source comprehension, and cursor narrowing
+happens at activation, resolved against the element.
+
+A `for` statement's compile refuses a projection its scope has no wire
+for, a name that is not a cursor or a cursor with no such projection,
+and does not leave it to V3. A stream has no scope, so it refuses a
+comprehension that reads a projection as it refuses any name of a
+scope, naming the wire the projection reads.
 
 ### 14.8 The flat parse form is internal
 

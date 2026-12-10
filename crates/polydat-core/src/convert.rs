@@ -56,8 +56,18 @@ pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
             reason: "no conversion between these types".into(),
         });
     };
-    // A failing adapter panics, as every node's failure does; caught
-    // here quietly and returned as the error it is.
+    apply_adapter(adapter.as_ref(), value).map_err(|reason| ConvertError { from, to, reason })
+}
+
+/// `value` through `adapter`, a one-input, one-output node of the
+/// boundary adapter catalog, or what the adapter said when it failed.
+///
+/// A failing adapter panics, as every node's failure does: text that is
+/// not a number, a value out of the target's range. The panic is caught
+/// here quietly and returned as the error it is, so a conversion made
+/// outside a pull ([`to_port`], a binder's copy) fails as a value, not
+/// as an unwind through its caller.
+pub(crate) fn apply_adapter(adapter: &dyn PolydatNode, value: Value) -> Result<Value, String> {
     let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut outputs = vec![Value::None];
@@ -65,14 +75,7 @@ pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
         outputs.remove(0)
     }));
     drop(capture);
-    match outcome {
-        Ok(converted) => Ok(converted),
-        Err(payload) => Err(ConvertError {
-            from,
-            to,
-            reason: crate::kernel::panic_payload_text(payload.as_ref()),
-        }),
-    }
+    outcome.map_err(|payload| crate::kernel::panic_payload_text(payload.as_ref()))
 }
 
 /// The converter the compiler places in front of an input whose type

@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use crate::iteration::comprehension::ir::{Program, TupleStream, interpret};
+use crate::iteration::comprehension::ir::{Holding, Program, TupleStream, interpret};
 use crate::iteration::comprehension::runtime::RuntimeError;
 use crate::iteration::comprehension::strategies::Tuple;
 
@@ -64,6 +64,19 @@ impl CoordinateStream {
             self.failed = Some(error.clone());
         }
         pulled
+    }
+
+    /// What the stream holds now: one [`Holding`] for each barrier or
+    /// buffer of its program that holds any tuple
+    /// ([`TupleStream::holdings`], comprehension_forms.md §9.3). Each
+    /// names its op, and `check_bounds` over
+    /// [`CompiledComprehension::program`](super::CompiledComprehension::program)
+    /// bounds what that op holds. A stream that has not been pulled
+    /// holds nothing.
+    pub fn holdings(&self) -> Vec<Holding> {
+        let mut out = Vec::new();
+        self.stream.holdings(&mut out);
+        out
     }
 }
 

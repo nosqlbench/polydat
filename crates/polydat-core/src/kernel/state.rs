@@ -44,45 +44,43 @@ fn seed_shared_cells(state: &mut PolydatState, program: &PolydatProgram) {
     }
 }
 
-/// Boundary-adapter helper: when the outer-scope binding's
-/// runtime value type doesn't match the inner kernel's
-/// declared slot type, consult the catalog
-/// (`compile::assembly::boundary_adapter`) and apply the adapter
-/// if one exists. Returns the (possibly adapted) value to set
-/// in the slot.
+/// The binder's conversion for a copy into an inferred input
+/// (input_variance.md §7, §8): when the outer-scope binding's
+/// runtime value type doesn't match the inner kernel's slot type,
+/// consult the catalog (`compile::assembly::boundary_adapter`) and
+/// apply the adapter. Returns the value to set in the slot: the
+/// adapted one, or the value itself when it already has the slot's
+/// type or is `None`.
 ///
-/// When no catalog entry exists for the (from, to) type pair,
-/// returns the value unchanged with a warning via the audit log,
-/// and the caller's write refuses the mismatched value as a
-/// `WriteError::FromParent` (input_variance.md §7).
+/// `Err` is a value the catalog cannot convert into the slot's type,
+/// which the caller refuses as a `WriteError::FromParent`: an adapter
+/// that fails on this value, such as text that is not a number, with
+/// what the adapter said, or a pair of types with no catalog entry,
+/// which is also reported through the audit log with what the author
+/// can do about it.
 ///
 /// Spec: `expression_engine.md` §5.4 (boundary adapter
-/// polyfills); `composition_substrate.md` T2 (typed-mismatch
-/// healing extended to synthesis sites).
+/// polyfills); `composition_substrate.md` T2.
 pub(crate) fn adapt_boundary_value(
     slot_name: &str,
     slot_type: crate::ast::PortType,
     value: Value,
-) -> Value {
+) -> Result<Value, String> {
     let value_type = value.port_type();
     if value_type == slot_type {
-        return value;
+        return Ok(value);
     }
     // `Value::None` is the "absent" sentinel — pass through
     // without trying to adapt; downstream None-propagation
     // (none_semantics.md Rule 1) handles it.
     if matches!(value, Value::None) {
-        return value;
+        return Ok(value);
     }
     match crate::compile::assembly::boundary_adapter(value_type, slot_type) {
-        Some(adapter) => {
-            // Adapter::eval reads inputs[0..N], writes outputs[0..M].
-            // For the boundary case, every adapter is 1→1.
-            let inputs = vec![value];
-            let mut outputs = vec![Value::None];
-            adapter.eval(&inputs, &mut outputs);
-            outputs.remove(0)
-        }
+        // Every boundary adapter is 1→1, and one that fails on this
+        // value fails here as an error, not as a panic through the
+        // binder.
+        Some(adapter) => crate::convert::apply_adapter(adapter.as_ref(), value),
         None => {
             // Actionable warning surface — `Ext` as the slot
             // type is by far the most common landing point
@@ -123,48 +121,16 @@ pub(crate) fn adapt_boundary_value(
                  `*_from_*` adapter for the slot type."
             };
             let hint = hint.replace("{slot_name}", slot_name);
+            let reason = format!(
+                "no catalog entry for {value_type:?} → {slot_type:?} at slot '{slot_name}'"
+            );
             crate::library::support::audit::warn(&format!(
-                "boundary adapter: no catalog entry for {value_type:?} → {slot_type:?} \
-                 at slot '{slot_name}'; passing value as-is (will likely produce a wire \
-                 error or coerce silently at first read)\n\
+                "boundary adapter: {reason}; the copy from the enclosing scope is refused\n\
                  {hint}"
             ));
-            value
+            Err(reason)
         }
     }
-}
-
-/// Write a value the binder copied from the parent into the child's
-/// input `index` (input_variance.md §7). A declared input takes the
-/// value as it is or refuses it; an input whose type the compiler
-/// inferred takes a value the boundary adapter catalog converts into
-/// its type. A refused copy is an error naming the input, both types,
-/// and the parent as the value's source.
-fn copy_from_parent(
-    child: &mut dyn crate::kernel::Kernel,
-    index: usize,
-    name: &str,
-    slot_type: crate::ast::PortType,
-    value: Value,
-) -> Result<(), crate::KernelError> {
-    use crate::kernel::WriteError;
-    let got = value.port_type();
-    let value = match child.input_type_origin(name) {
-        Some(crate::kernel::TypeOrigin::Inferred) if !value.satisfies_slot(slot_type) => {
-            adapt_boundary_value(name, slot_type, value)
-        }
-        _ => value,
-    };
-    child.set_input_at(index, value).map_err(|e| {
-        crate::KernelError::Write(match e {
-            WriteError::TypeMismatch { slot, expected, .. } => WriteError::FromParent {
-                slot,
-                expected,
-                got,
-            },
-            other => other,
-        })
-    })
 }
 
 /// A compiled Polydat Kernel: an `Arc<PolydatProgram>` plus one `PolydatState`.
@@ -570,10 +536,12 @@ impl PolydatKernel {
             }
             // Type-stability boundary (doc above): match passes,
             // catalog adapters heal (widening), anything else errors
-            // HERE — at the write, with the full story.
+            // HERE — at the write, with the full story. The type is
+            // the one the input reports, the cell's, as on every
+            // engine.
             let slot_type = self
                 .program
-                .input_port_type_by_idx(idx)
+                .input_port_type(&wt.export_name)
                 .expect("write-through idx resolved from find_input");
             let value =
                 check_write_through_type(&wt.export_name, &wt.source_output, slot_type, value)?;
@@ -820,42 +788,6 @@ impl PolydatKernel {
         self.state.rearm_volatile();
         for name in self.program.output_names() {
             let _ = self.state.pull_in_read(&self.program, name);
-        }
-    }
-
-    /// Copy `self`'s currently-set input-slot values into `child`'s
-    /// input slots by name.
-    ///
-    /// Companion to the internal `materialize_wiring_from_outer`
-    /// pass that runs as part of `build_subscope`. That pass
-    /// walks the parent's outputs; this method walks the parent's
-    /// **inputs** — so cascade-extern'd names that the parent
-    /// inherited from *its* parent reach `child` too, rather than
-    /// stopping at the parent and silently leaving `child`'s
-    /// matching slot at its default.
-    ///
-    /// `Value::None` inputs are skipped (no point overwriting a
-    /// child's possibly-set default with absence). Inputs whose
-    /// name has no matching slot on `child` are skipped silently
-    /// — they're not the child's concern.
-    ///
-    /// This is the kernel-chain operation that lets cascade-extern
-    /// propagate transitively across multi-level scope chains. Each
-    /// scope builder calls it after `build_subscope` finishes.
-    pub fn propagate_inputs_into(&self, child: &mut PolydatKernel) {
-        let names = self.program.input_names();
-        for name in names {
-            let Some(outer_value) = self.get_input(&name) else {
-                continue;
-            };
-            if matches!(outer_value, Value::None) {
-                continue;
-            }
-            let cloned = outer_value.clone();
-            let Some(inner_idx) = child.program.find_input(&name) else {
-                continue;
-            };
-            child.state.set_input(inner_idx, cloned);
         }
     }
 
@@ -1290,38 +1222,44 @@ impl PolydatKernel {
             // overhead.
             let outer_is_const =
                 outer.output_modifier(&name) == crate::dsl::ast::BindingModifier::CONST;
-            // Slot's declared port type — needed for
-            // boundary-adapter dispatch. `find_input` returned
-            // `Some(inner_idx)` above, so `input_port_type` on
-            // the same name is a program-shape invariant; a
-            // `None` here means the program is malformed.
-            let inner_slot_type = child
-                .input_port_type(&name)
-                .expect("input index resolved but no declared port type");
             // A coordinate is positioned with `set_inputs`, never copied.
             if inner_idx < child.coord_count() {
                 continue;
             }
+            // Every copy below is the one binder copy
+            // (`bind::copy_from_parent`, input_variance.md §7): the
+            // child's slot decides what it accepts.
+            use crate::kernel::bind::copy_from_parent;
             if outer_has_slot || outer_is_const {
                 // Both conditions force the chain-walking value-copy
                 // path (see the const rationale above; an outer input
                 // slot likewise reads through outer.lookup so the
                 // grandparent fall-through applies).
                 if let Some(value) = outer_scope.lookup(&name) {
-                    copy_from_parent(child, inner_idx, &name, inner_slot_type, value)?;
+                    copy_from_parent(child, inner_idx, &name, value)
+                        .map_err(crate::KernelError::Write)?;
                 }
             } else if let Some(cell) = outer.output_cell(&name) {
                 child.bind_input_cell(&name, cell);
                 attached_names.insert(name.to_string());
             } else if let Some(value) = outer_scope.lookup(&name) {
-                copy_from_parent(child, inner_idx, &name, inner_slot_type, value)?;
-            } else if let Some(value) =
-                crate::dsl::factories::resolve_extern(&name, inner_slot_type)
-            {
+                copy_from_parent(child, inner_idx, &name, value)
+                    .map_err(crate::KernelError::Write)?;
+            } else {
                 // Registered extern resolver: outer chain has no
                 // binding; a host-registered resolver provides one
-                // (wire_materialization.md, form 5).
-                copy_from_parent(child, inner_idx, &name, inner_slot_type, value)?;
+                // (wire_materialization.md, form 5), asked for the
+                // type the input reports. `find_input` returned
+                // `Some(inner_idx)` above, so `input_port_type` on
+                // the same name is a program-shape invariant; a
+                // `None` here means the program is malformed.
+                let inner_type = child
+                    .input_port_type(&name)
+                    .expect("input index resolved but no declared port type");
+                if let Some(value) = crate::dsl::factories::resolve_extern(&name, inner_type) {
+                    copy_from_parent(child, inner_idx, &name, value)
+                        .map_err(crate::KernelError::Write)?;
+                }
             }
         }
 
@@ -1497,7 +1435,7 @@ impl PolydatKernel {
     /// - `Self::from_program` (internal) — the
     ///   build-fresh-state primitive `for_iteration` composes
     ///   with parent-chain wiring.
-    /// - [`Self::propagate_inputs_into`] — the kernel-chain
+    /// - [`crate::kernel::propagate_inputs`] — the kernel-chain
     ///   operation that extends cascade-extern values into a
     ///   subkernel (called once after `for_iteration` from each
     ///   scope walker so multi-level cascades reach the

@@ -13,6 +13,13 @@
 //! property of the source text, and every rewrite keeps an accepted
 //! tree accepted.
 //!
+//! What [`validate`] returns is the proof: a [`Validated`] holds the
+//! tree it accepted, and nothing else constructs one. The evaluators
+//! ([`crate::iteration::comprehension::runtime`]) and the IR compiler
+//! ([`crate::iteration::comprehension::ir::compile()`]) take a
+//! `Validated`, so a tree no validation accepted cannot reach either
+//! (comprehension_forms.md §9.6).
+//!
 //! V4 (per-strategy input-shape contract) fires at two times
 //! (comprehension_forms.md §10.7.8):
 //!
@@ -54,10 +61,81 @@ pub enum Mode {
 }
 
 /// Result of a validation pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ValidationReport {
     /// The warnings the pass raised.
     pub warnings: Vec<ValidationWarning>,
+}
+
+/// A comprehension [`validate`] accepted, with the report of that
+/// validation (comprehension_forms.md §5, §9.6).
+///
+/// This is the proof the evaluators and the IR compiler ask for. Its
+/// fields are private and it does not deserialize, so the only ways to
+/// hold one are [`validate`], which checks V1, V2 and V4 to V9 on the
+/// tree as written, and [`Validated::optimized`], which applies the §10
+/// rewrites to an accepted tree, each of which keeps an accepted tree
+/// accepted (§10.6). A tree that crosses a serialization boundary, or
+/// that is rewritten by anything else, is validated again on the far
+/// side.
+///
+/// It dereferences to the [`Comprehension`] it holds, so every reading
+/// of a tree (its metadata, its names, its text) reads a validated one
+/// directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Validated {
+    tree: Comprehension,
+    report: ValidationReport,
+}
+
+impl Validated {
+    /// The accepted tree.
+    pub fn tree(&self) -> &Comprehension {
+        &self.tree
+    }
+
+    /// The accepted tree, giving up the proof.
+    pub fn into_tree(self) -> Comprehension {
+        self.tree
+    }
+
+    /// What the validation reported: the degenerate compositions it
+    /// accepted as warnings (§5.8).
+    pub fn report(&self) -> &ValidationReport {
+        &self.report
+    }
+
+    /// The warnings of [`Self::report`].
+    pub fn warnings(&self) -> &[ValidationWarning] {
+        &self.report.warnings
+    }
+
+    /// The tree after the §10 rewrites
+    /// ([`optimize`](crate::iteration::comprehension::optimize::optimize)),
+    /// still validated: the optimizer's contract (§10.6) is that each
+    /// rewrite yields the tuples of the tree it rewrites, and an
+    /// accepted tree stays accepted. The report is the one the tree as
+    /// written earned.
+    pub fn optimized(&self) -> Validated {
+        Validated {
+            tree: crate::iteration::comprehension::optimize::optimize(self.tree.clone()),
+            report: self.report.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for Validated {
+    type Target = Comprehension;
+
+    fn deref(&self) -> &Comprehension {
+        &self.tree
+    }
+}
+
+impl AsRef<Comprehension> for Validated {
+    fn as_ref(&self) -> &Comprehension {
+        &self.tree
+    }
 }
 
 /// V-axiom violation. Each variant carries enough context to
@@ -550,10 +628,19 @@ pub fn check_names(c: &Comprehension, surface: Surface<'_>) -> Result<(), Valida
 ///
 /// In `Permissive` mode, V1-V9 errors abort with a typed
 /// [`ValidationError`] and degenerate-composition warnings
-/// accumulate into the returned [`ValidationReport`]. In
-/// `Strict` mode, the first warning is promoted to an error.
-pub fn validate(c: &Comprehension, mode: Mode) -> Result<ValidationReport, ValidationError> {
-    validate_tree(c, mode)
+/// accumulate into the [`ValidationReport`] of the returned
+/// [`Validated`]. In `Strict` mode, the first warning is promoted to
+/// an error.
+///
+/// The [`Validated`] it returns holds a copy of `c` and is what the
+/// evaluators and the IR compiler take; this function is the only way
+/// to obtain one from a tree.
+pub fn validate(c: &Comprehension, mode: Mode) -> Result<Validated, ValidationError> {
+    let report = validate_tree(c, mode)?;
+    Ok(Validated {
+        tree: c.clone(),
+        report,
+    })
 }
 
 /// V8, at the point of dispense (comprehension_forms.md §5): a
@@ -1066,10 +1153,10 @@ mod tests {
     fn empty_warnings(c: &Comprehension) -> Vec<String> {
         validate(c, Mode::Permissive)
             .expect("an empty source is degenerate, not invalid")
-            .warnings
-            .into_iter()
+            .warnings()
+            .iter()
             .filter_map(|w| match w {
-                ValidationWarning::EmptySource { var, .. } => Some(var),
+                ValidationWarning::EmptySource { var, .. } => Some(var.clone()),
                 _ => None,
             })
             .collect()
@@ -1225,7 +1312,7 @@ mod tests {
         let degenerate =
             Comprehension::order(clause("k", &[1, 2, 3]), StrategyName::Extrema, Some(2));
         let report = validate(&degenerate, Mode::Permissive).unwrap();
-        assert!(report.warnings.iter().any(|w| matches!(
+        assert!(report.warnings().iter().any(|w| matches!(
             w,
             ValidationWarning::DegenerateGeometric {
                 strategy: StrategyName::Extrema
@@ -1350,7 +1437,7 @@ mod tests {
     fn singleton_combinator_warns() {
         let degenerate = Comprehension::cartesian(vec![clause("k", &[1, 2])]);
         let report = validate(&degenerate, Mode::Permissive).unwrap();
-        assert!(report.warnings.iter().any(|w| matches!(
+        assert!(report.warnings().iter().any(|w| matches!(
             w,
             ValidationWarning::SingletonCombinator {
                 combinator: "cartesian"
@@ -1364,7 +1451,7 @@ mod tests {
         let report = validate(&degenerate, Mode::Permissive).unwrap();
         assert!(
             report
-                .warnings
+                .warnings()
                 .iter()
                 .any(|w| matches!(w, ValidationWarning::TriviallyTrueFilter))
         );

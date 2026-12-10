@@ -33,10 +33,10 @@ use super::spec::{ExportSpec, ImportSpec};
 /// fans the value through the parent's `SharedCell`.
 const WRITE_THROUGH_PREFIX: &str = "__write_";
 
-/// Optional compile-time configuration passed through to
-/// [`compile_ast_interpreter_with_options`](crate::dsl::compile::compile_ast_interpreter_with_options) when finalize compiles the body. When
-/// every field is at its default, finalize compiles the statements
-/// under the default DSL options (subcontext_construction.md §2.3).
+/// Optional compile-time configuration that finalize maps into the
+/// [`dsl::compile::CompileOptions`](crate::dsl::compile::CompileOptions)
+/// the body compiles under, on the interpreter at finalize and on every
+/// other engine afterwards (subcontext_construction.md §2.3).
 #[derive(Clone, Debug, Default)]
 pub struct CompileOptions {
     /// The directory relative data-file paths resolve against.
@@ -62,19 +62,6 @@ pub struct CompileOptions {
     /// (input_variance.md §4); the same setting as
     /// [`crate::dsl::compile::CompileOptions::input_variance`].
     pub input_variance: crate::dsl::compile::InputVariance,
-}
-
-impl CompileOptions {
-    fn is_default(&self) -> bool {
-        self.workload_dir.is_none()
-            && self.polydat_lib_paths.is_empty()
-            && !self.strict
-            && self.required_outputs.is_empty()
-            && self.context_label.is_none()
-            && self.cursor_limit.is_none()
-            && self.kernel_opt == crate::kernel::KernelOptLevel::default()
-            && self.input_variance == crate::dsl::compile::InputVariance::default()
-    }
 }
 
 /// Everything a builder reads of the scope it builds under: the names
@@ -191,9 +178,11 @@ pub struct SubcontextBuilder<P> {
     /// for callers that don't need libs / strict / required-output
     /// filtering.
     compile_options: CompileOptions,
-    /// The externs this builder synthesized (result and write-through
-    /// externs), whose types it chose rather than the author: open to
-    /// `input_variance` (input_variance.md §3).
+    /// The result externs this builder synthesized (`body`, `count`,
+    /// `ok`), whose types it chose rather than the author: named as
+    /// inferred, and so open to `input_variance`, as the write-through
+    /// externs `finalize` adds are named too, though those are never
+    /// open (input_variance.md §3, §7).
     synthesized_externs: Vec<String>,
     _parent_marker: PhantomData<fn() -> P>,
 }
@@ -229,7 +218,7 @@ impl<P> SubcontextBuilder<P> {
     /// [`compile_ast_interpreter_with_options`](crate::dsl::compile::compile_ast_interpreter_with_options) knobs (lib paths, strict mode,
     /// required-output filter, workload dir, context label)
     /// (subcontext_construction.md §2.3). A builder left at the
-    /// default compiles under the default DSL options.
+    /// default maps the defaults the same way.
     pub fn with_compile_options(&mut self, options: CompileOptions) -> &mut Self {
         self.compile_options = options;
         self
@@ -458,7 +447,13 @@ impl<P> SubcontextBuilder<P> {
 
     /// Close the builder. Validates the import contract against
     /// the parent's exports, compiles the body, and seals the
-    /// pull consumers into the artifact.
+    /// pull consumers into the artifact, with the compile log of the
+    /// body ([`ScopeModule::compile_log`]).
+    ///
+    /// The body compiles under one options value, which names the
+    /// externs this builder synthesized as inferred
+    /// (input_variance.md §3): the interpreter's program is built under
+    /// it here, and the module keeps it for every other engine.
     ///
     /// Rule 2 (write-through rewrite, subcontext_construction.md
     /// §3.1): when a
@@ -467,6 +462,8 @@ impl<P> SubcontextBuilder<P> {
     ///
     /// 1. `extern X: <type>` — opens an input slot the parent's
     ///    `SharedCell` attaches to via `materialize_wiring_from_outer`.
+    ///    The slot is the cell's, so it keeps the cell's type under
+    ///    every `input_variance` setting (input_variance.md §7).
     /// 2. `__write_X := <expr>` — a synthetic local computation
     ///    that produces the value to write through.
     ///
@@ -488,8 +485,14 @@ impl<P> SubcontextBuilder<P> {
             _parent_marker,
         } = self;
         let mut synthesized = synthesized_externs;
+        // The write-through externs among them: each is the slot of a
+        // parent cell, and keeps the cell's type under every
+        // `input_variance` setting (input_variance.md §7).
+        let mut cell_externs: Vec<String> = Vec::new();
 
-        let mut diagnostics: Vec<String> = Vec::new();
+        // What this build reports: the body's compile events and the
+        // builder's own warnings, which the module carries.
+        let mut log = crate::dsl::events::CompileEventLog::new();
 
         // ----- Rule 1 — import resolution against parent
         // exports: a name-closure check (subcontext_construction.md
@@ -608,6 +611,7 @@ impl<P> SubcontextBuilder<P> {
                     continue;
                 }
                 synthesized.push(name.clone());
+                cell_externs.push(name.clone());
                 prepended.push(Statement::ExternPort(ExternPort {
                     name: name.clone(),
                     typ: pt.to_keyword().to_string(),
@@ -647,17 +651,20 @@ impl<P> SubcontextBuilder<P> {
 
         // ----- Compile the rewritten AST. -----
         //
-        // Default options compile the statements under the default
-        // DSL options. Non-default knobs (lib paths, strict mode,
-        // required-output filter, source dir, context label) are
-        // mapped into the DSL options, and a body made only of
-        // `PolydatSource` fragments compiles from their concatenated
-        // source text, so the compiler keeps `source_text` for
-        // diagnostics (subcontext_construction.md §2.3).
+        // The builder's options (lib paths, strict mode,
+        // required-output filter, source dir, context label, input
+        // variance) are mapped into one DSL options value, with the
+        // externs this builder synthesized named as inferred. The
+        // interpreter's program compiles under it here and the module
+        // keeps it for every other engine, so a module's program is
+        // the same body under the same options whichever engine asks
+        // (subcontext_construction.md §2.3).
         //
         // A rewritten AST (a Rule 2 write-through fired) or a
-        // `Statements` body compiles through `compile_ast_interpreter_with_options`
-        // with the full options, so the two combine freely.
+        // `Statements` body compiles from the statements; a body made
+        // only of `PolydatSource` fragments that no rewrite touched
+        // compiles from their concatenated source text, so the
+        // compiler keeps `source_text` for diagnostics.
         let dsl_options = DslOptions {
             source_dir: compile_options.workload_dir.clone(),
             lib_paths: compile_options.polydat_lib_paths.clone(),
@@ -669,43 +676,28 @@ impl<P> SubcontextBuilder<P> {
                 .unwrap_or_else(|| context.label.clone()),
             cursor_limit: compile_options.cursor_limit,
             input_variance: compile_options.input_variance,
-            inferred_externs: synthesized.clone(),
-            ledger: Some(ledger.clone()),
+            inferred_externs: synthesized,
+            cell_externs,
+            ledger: Some(ledger),
             resources: Some(parent.resources().clone()),
             engine: crate::Engine::default(),
         };
-        let mut kernel = if compile_options.is_default() {
-            compile_ast_interpreter_with_options(
-                &PolydatFile {
-                    statements: statements.clone(),
-                },
-                "",
-                &DslOptions {
-                    ledger: Some(ledger),
-                    resources: Some(parent.resources().clone()),
-                    ..DslOptions::default()
-                },
-                None,
-            )
-            .map_err(|e| ContractViolation::Compile(e.to_string()))?
-        } else if !write_throughs.is_empty()
+        let mut kernel = if !write_throughs.is_empty()
             || body
                 .iter()
                 .any(|f| matches!(f, BodyFragment::Statements(_)))
         {
             // When the AST has been rewritten in place (Rule 2
             // write-through) OR the body was submitted as
-            // `Statements` (no source-string round-trip), feed the
-            // rewritten AST through the libs-aware compile path
-            // directly, so a write-through combines with
-            // non-default compile options.
+            // `Statements` (no source-string round-trip), compile the
+            // statements themselves.
             compile_ast_interpreter_with_options(
                 &PolydatFile {
                     statements: statements.clone(),
                 },
                 "",
                 &dsl_options,
-                None,
+                Some(&mut log),
             )
             .map_err(|e| ContractViolation::Compile(e.to_string()))?
         } else {
@@ -726,8 +718,12 @@ impl<P> SubcontextBuilder<P> {
                     ),
                 }
             }
-            crate::dsl::compile::compile_polydat_interpreter_with_options(&src, &dsl_options, None)
-                .map_err(|e| ContractViolation::Compile(e.to_string()))?
+            crate::dsl::compile::compile_polydat_interpreter_with_options(
+                &src,
+                &dsl_options,
+                Some(&mut log),
+            )
+            .map_err(|e| ContractViolation::Compile(e.to_string()))?
         };
 
         // ----- Apply inherited-output marking, before the program Arc
@@ -756,16 +752,18 @@ impl<P> SubcontextBuilder<P> {
         // ----- Validate that every declared import shows up as
         // an input slot or a previously-folded constant on the
         // compiled program (Rule 5 — closure-binding economy
-        // diagnostic; an unused import is a finalize-time
-        // warning rather than an error). -----
+        // diagnostic; an unused import is a warning in the module's
+        // compile log rather than an error). -----
         for imp in &imports {
             if kernel.program().find_input(&imp.name).is_none()
                 && kernel.program().output_map_lookup(&imp.name).is_none()
             {
-                diagnostics.push(format!(
-                    "import `{}` declared but unused in body — Rule 5 closure-binding economy will drop it at spawn",
-                    imp.name
-                ));
+                log.push(crate::dsl::events::CompileEvent::Warning {
+                    message: format!(
+                        "import `{}` declared but unused in body — Rule 5 closure-binding economy will drop it at spawn",
+                        imp.name
+                    ),
+                });
             }
         }
 
@@ -806,7 +804,7 @@ impl<P> SubcontextBuilder<P> {
             exports,
             program,
             statements,
-            options: dsl_options.clone(),
+            options: dsl_options,
             inherited_outputs,
             programs: std::sync::Mutex::new(std::collections::HashMap::from([(
                 crate::Engine::Interpreter(crate::JitMode::Auto),
@@ -816,7 +814,7 @@ impl<P> SubcontextBuilder<P> {
             context,
             consumers,
             write_throughs,
-            diagnostics,
+            log: std::sync::Mutex::new(log),
             _module: PhantomData,
         })
     }

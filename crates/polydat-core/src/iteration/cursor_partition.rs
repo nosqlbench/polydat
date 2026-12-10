@@ -1637,8 +1637,8 @@ impl Value {
 
     /// Wrap a `Vec<Partition>` as a Polydat `Value::Ext` via
     /// [`PartitionList`]. Use this when a wire needs to carry
-    /// the whole resolved list (e.g. the `<param>.partitions`
-    /// projection).
+    /// the whole resolved list, as a cursor's `partitions`
+    /// projection does.
     pub fn from_partition_list(parts: Vec<Partition>) -> Self {
         Value::Ext(Box::new(PartitionList::new(parts)))
     }
@@ -2898,6 +2898,40 @@ pub fn cursor_over_partitions_on(
     resolve_over(&value, extent, open)
 }
 
+/// The one partition a cursor with no `over` clause has: the whole of
+/// its `extent` ordinals, `[0, extent)`.
+pub fn whole_extent_partition(extent: u64) -> Partition {
+    Partition {
+        idx: 0,
+        count: 1,
+        start_ord: 0,
+        end_ord: extent,
+        start_pct: 0.0,
+        end_pct: 100.0,
+        base_extent: extent,
+    }
+}
+
+/// The partitions of a fixed-extent cursor, which is what its
+/// `partitions` projection carries (for_traversal.md §3.3): the
+/// partitions its `over` value denotes against its extent
+/// ([`resolve_over`]), or the one partition that is the whole extent
+/// when the cursor has no `over` clause ([`whole_extent_partition`]).
+/// The extent is `end - start` of the cursor's range, clamped to
+/// `limit`, as [`cursor_extent_on`] computes it.
+pub fn cursor_partition_list(
+    over: Option<&Value>,
+    start: u64,
+    end: u64,
+    limit: u64,
+) -> Result<Vec<Partition>, String> {
+    let extent = end.saturating_sub(start).min(limit);
+    match over {
+        Some(value) => resolve_over(value, extent, false),
+        None => Ok(vec![whole_extent_partition(extent)]),
+    }
+}
+
 /// The inputs narrowing a cursor to one partition writes, by name: the
 /// `<cursor>__cursor` slot and its six scalar projections. This is what
 /// `narrow_cursor` writes on the interpreter and `set_cursor` on every
@@ -2953,6 +2987,30 @@ mod over_tests {
         let got = resolve_over(&Value::from_partition(p), 1000, false).unwrap();
         assert_eq!((got[0].start_ord, got[0].end_ord), (500, 1000));
         assert_eq!(got[0].base_extent, 1000);
+    }
+
+    #[test]
+    fn a_cursor_partition_list_is_its_over_clause_or_its_whole_extent() {
+        let bounds = |parts: Vec<Partition>| -> Vec<(u64, u64)> {
+            parts.iter().map(|p| (p.start_ord, p.end_ord)).collect()
+        };
+        let spec = Value::Str("*/4".into());
+        assert_eq!(
+            bounds(cursor_partition_list(Some(&spec), 0, 10, u64::MAX).unwrap()),
+            vec![(0, 3), (3, 5), (5, 8), (8, 10)]
+        );
+        // The extent is the range's length, clamped to the limit.
+        assert_eq!(
+            bounds(cursor_partition_list(Some(&spec), 100, 140, 8).unwrap()),
+            vec![(0, 2), (2, 4), (4, 6), (6, 8)]
+        );
+        let whole = cursor_partition_list(None, 5, 25, u64::MAX).unwrap();
+        assert_eq!(whole, vec![whole_extent_partition(20)]);
+        assert_eq!((whole[0].idx, whole[0].count), (0, 1));
+        assert_eq!(bounds(whole), vec![(0, 20)]);
+        assert!(
+            cursor_partition_list(Some(&Value::Str("nonsense".into())), 0, 10, u64::MAX).is_err()
+        );
     }
 
     #[test]

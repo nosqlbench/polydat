@@ -285,6 +285,11 @@ pub(crate) fn evaluate_spec_internal(
     if let Some(values) = try_eval_all_cursor(spec_text, kernel)? {
         return Ok(values);
     }
+    // A projection that is the whole source (`rows.partitions`) reads
+    // the wire its levels flatten to (for_traversal.md §3.3).
+    if let Some(values) = try_eval_projection(spec_text, kernel, false)? {
+        return Ok(values);
+    }
     // A *bare identifier* source is a direct wire/param/const
     // reference (comprehension_forms.md §3.1.4). It resolves
     // against the kernel chain — the same `kernel.lookup` the
@@ -368,12 +373,6 @@ fn evaluate_interpolated(interpolated: &str, kernel: &dyn Lookup) -> Result<Vec<
     // `outer` is a partition iter-var bound by an enclosing clause
     // (cursor_partitions.md §7.1).
     if let Some(values) = try_eval_partition_call(interpolated, kernel, false)? {
-        return Ok(values);
-    }
-    // `<param>.partitions` in comprehension position resolves the
-    // param's spec string and expands it into its PartitionList
-    // (cursor_partitions.md §7.1).
-    if let Some(values) = try_eval_param_partitions(interpolated, kernel, false)? {
         return Ok(values);
     }
     match crate::dsl::compile::eval_const_expr_for(interpolated, kernel.ledger()) {
@@ -619,6 +618,11 @@ pub fn pre_evaluate_clause(
     if let Some(values) = try_eval_all_cursor(spec_text, parent_kernel)? {
         return Ok(values);
     }
+    // A projection that is the whole source, by the same rule as the
+    // runtime path; its wire may not be installed yet here.
+    if let Some(values) = try_eval_projection(spec_text, parent_kernel, true)? {
+        return Ok(values);
+    }
     // A reference, at synthesis, resolves against a prior iter-var
     // probe, then the parent kernel, then the workload params
     // ([`SynthesisScope`]), so a dependent clause (e.g. `limit in
@@ -694,16 +698,11 @@ pub fn pre_evaluate_clause(
     if let Some(values) = try_eval_partition_call(&interpolated, parent_kernel, true)? {
         return Ok(values);
     }
-    // `<param>.partitions` in comprehension position, by the same rule
-    // as the runtime path; the param may already be installed here.
-    if let Some(values) = try_eval_param_partitions(&interpolated, parent_kernel, true)? {
-        return Ok(values);
-    }
     let value_str =
         match crate::dsl::compile::eval_const_expr_for(&interpolated, parent_kernel.ledger()) {
             Ok(Value::Str(s)) => s.to_string(),
-            // `<param>.partitions` and `partitions(spec, ...)`
-            // (cursor_partitions.md §7.1) both evaluate to a `PartitionList` Ext value. Unpack
+            // `partitions(spec, ...)` (cursor_partitions.md §7.1)
+            // evaluates to a `PartitionList` Ext value. Unpack
             // its entries into a vec of individual `Partition`
             // values so the for-clause iterates partition-by-
             // partition.
@@ -1745,78 +1744,49 @@ fn placeholder_partition() -> Value {
     })
 }
 
-/// Comprehension-position desugaring (cursor_partitions.md §7.1): a `<ident>.partitions`
-/// source (the primary operator sweep flow, `for: "p in cursor.partitions"`).
+/// A source that is one projection, whole (for_traversal.md §3.3):
+/// `rows.partitions`, `q.cursor.idx`. It reads the wire its levels
+/// flatten to (`rows__partitions`), which the scope the comprehension is
+/// evaluated in supplies, and yields that value's iteration interior, so
+/// a cursor's `partitions` projection, a `PartitionList`, yields its
+/// partitions one by one, and a scalar projection yields itself alone
+/// (comprehension_forms.md §3.1.2).
 ///
-/// In comprehension position a *string* spec desugars per the partition
-/// grammar. `<ident>.partitions` resolves `<ident>` against the kernel chain
-/// to its spec string — a workload param such as `cursor=linear:4` — and the
-/// `.partitions` projection selects the partition-spec desugaring (as opposed
-/// to the string→token-list desugaring a bare string source would get),
-/// expanding it into the same `PartitionList` that `partitions(spec)` yields.
-/// Resolution uses the `partitions(spec)` node's (polydat-nodes) default extent (100, pct
-/// space); the cursor's `over p` clause re-scales each partition's percentages
-/// to its actual declared range.
-///
-/// This MUST live here (not in `eval_const_expr`, which is kernel-less and
-/// resolves the `cursor.partitions` field-access to `None`): only the
-/// comprehension eval has the kernel needed to look the param up.
-///
-/// Returns `Ok(None)` when `text` is not a `<ident>.partitions` form. When the
-/// ident does not resolve and `probe` is set (a pre-evaluation probe before
-/// the value is installed), a single placeholder partition is returned so
-/// iter-var type detection yields `ext`; at evaluation the ident reads None
-/// — the same contract as [`try_eval_partition_call`].
-fn try_eval_param_partitions(
+/// Returns `Ok(None)` when `text` is not a whole projection. A wire the
+/// scope does not have, or has as None, is a read of None
+/// ([`SpecError::ReadsNone`]); a `for` statement's compile refuses a
+/// projection its scope has no wire for, so a traversal does not reach
+/// that. When `probe` is set (a pre-evaluation probe before the value
+/// is installed) and the wire does not resolve, a `partitions`
+/// projection yields one placeholder partition, so iter-var type
+/// detection yields `ext`, the same contract as
+/// [`try_eval_partition_call`].
+fn try_eval_projection(
     text: &str,
     kernel: &dyn Lookup,
     probe: bool,
 ) -> Result<Option<Vec<Value>>, SpecError> {
-    let Some(ident) = text.trim().strip_suffix(".partitions") else {
+    let Some(projection) = polydat_grammar::comprehension::source::whole_projection(text) else {
         return Ok(None);
     };
-    let ident = ident.trim();
-    if !is_single_bare_ident(ident) {
-        return Ok(None);
-    }
-    if probe && kernel.lookup(ident).is_none() {
-        // Pre-eval probe: the param value isn't installed yet. Return one
-        // placeholder so the clause's iter-var type-detects as `ext`.
+    let wire = projection.wire();
+    if probe && projection.path == "partitions" && kernel.lookup(&wire).is_none() {
         return Ok(Some(vec![placeholder_partition()]));
     }
-    let value = read_name(kernel, ident, || {
-        format!("comprehension source `{ident}.partitions`: `{ident}` is not bound in scope")
-    })?;
-    // Already a resolved PartitionList → unpack directly.
-    if let Some(list) = value.as_partition_list() {
-        return Ok(Some(
-            list.as_slice()
-                .iter()
-                .map(|p| Value::from_partition(*p))
-                .collect(),
-        ));
-    }
-    // Otherwise it must be a spec string — desugar it per the partition
-    // spec language (cursor_partitions.md §3).
-    let Value::Str(spec) = &value else {
-        return Err(format!(
-            "comprehension source `{ident}.partitions`: `{ident}` resolved to \
-             {} — expected a partition-spec string (a workload param such as \
-             `cursor=linear:4`) or a PartitionList.",
-            value.to_display_string(),
+    let dotted = projection.dotted();
+    let value = read_name(kernel, &wire, || {
+        format!(
+            "comprehension source `{dotted}`: the scope has no projection wire \
+             `{wire}`; `{}` is not a cursor with that projection here",
+            projection.base
         )
-        .into());
-    };
-    Ok(Some(desugar_partition_spec(
-        spec,
-        100,
-        &format!("comprehension source `{ident}.partitions`"),
-    )?))
+    })?;
+    Ok(Some(peel_or_wrap(value)))
 }
 
 /// Parse + resolve a partition spec string into its unpacked partition
-/// values, on the Result path. Shared by the comprehension-position
-/// desugaring forms (`<ident>.partitions` and `partitions("...")`): a bad
+/// values, on the Result path, for the comprehension-position
+/// desugaring of `partitions("...")`: a bad
 /// spec surfaces a clean error labelled by `ctx` HERE — it never reaches the
 /// `partitions()` node's eval-time `panic!`. This is a grammar-position
 /// concern (cursor_partitions.md §7.1), so spec validation lives where the

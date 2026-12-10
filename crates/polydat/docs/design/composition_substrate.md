@@ -237,7 +237,7 @@ node that the compiler places in front of its readers, and only
 when the host requests it (input_variance.md). Two write
 sites consult the catalog until they are retired
 (input_variance.md §11): the binder's value copies into a
-child's declared inputs, and the write-through commit's
+child's inputs whose type was inferred, and the write-through commit's
 widening of a narrower numeric type. A mismatch that nothing
 heals is an error at the write site, naming the slot, its
 declared type, and the type given.

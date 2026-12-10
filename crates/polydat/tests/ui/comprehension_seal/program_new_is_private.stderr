@@ -1,0 +1,10 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/comprehension_seal/program_new_is_private.rs:6:22
+  |
+6 |     let _ = Program::new(vec![Op::Dispense]);
+  |                      ^^^ private associated function
+  |
+ ::: $WORKSPACE/crates/polydat-core/src/iteration/comprehension/ir/program.rs
+  |
+  |     pub(super) fn new(ops: Vec<Op>) -> Self {
+  |     --------------------------------------- private associated function defined here

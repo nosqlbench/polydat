@@ -499,6 +499,13 @@ pub struct CompileOptions {
     /// scope builder's result and write-through externs. They are open
     /// to `input_variance` as an auto-extern is (input_variance.md §3).
     pub inferred_externs: Vec<String>,
+    /// Externs that are the slot of a shared cell of an enclosing
+    /// scope: a scope builder's write-through externs, each typed
+    /// exactly as the cell it attaches to. A cell has one type for its
+    /// lifetime, so `input_variance` never opens one of these, whether
+    /// or not it is also named in `inferred_externs`
+    /// (input_variance.md §7).
+    pub cell_externs: Vec<String>,
 }
 
 /// What the compiler does with an *open* input, one whose type it
@@ -1327,6 +1334,9 @@ pub(super) struct Compiler {
     pub(super) input_variance: InputVariance,
     /// Externs whose type the caller inferred (`CompileOptions::inferred_externs`).
     pub(super) inferred_externs: Vec<String>,
+    /// Externs that are an enclosing scope's shared cell
+    /// (`CompileOptions::cell_externs`).
+    pub(super) cell_externs: Vec<String>,
     /// Diagnostic context label.
     context_label: String,
     /// Module-level pragmas extracted from the source. Drive the
@@ -1350,6 +1360,16 @@ pub(super) struct Compiler {
     /// Producer bindings seen so far, so tile projections over a
     /// producer can type their elements.
     pub(super) producers_seen: Vec<super::traversal::Producer>,
+    /// The projection wires the program's `for` forms read from its top
+    /// scope (`rows__partitions` for `for p in rows.partitions`), at any
+    /// depth ([`projection_reads`](super::traversal::projection_reads)).
+    /// A cursor's `partitions` wire among them is kept as an output, so
+    /// the traversal that reads it finds it when it opens.
+    pub(super) projection_reads: std::collections::BTreeSet<String>,
+    /// Every projection lowered to a wire reference so far in this
+    /// assembly, checked against the assembled graph once every
+    /// statement is in it ([`Self::check_projection_uses`]).
+    pub(super) projection_uses: Vec<super::refs::ProjectionRef>,
     /// Events raised while lowering, handed to the compile event log:
     /// one `TileHoleTyped` per hole (polytile.md §4.4), so `explain tiles`
     /// can show how each hole was typed and encoded, one
@@ -1432,6 +1452,137 @@ impl Compiler {
         Ok(Some(event))
     }
 
+    /// The wire a projection `source.field` reads, as a reference for
+    /// the node being wired: the node of the flattened name
+    /// (`rows__partitions`), or the input of that name where the scope
+    /// has it only as an input, which is how a body holds a projection
+    /// cascaded from the scope around it. The use is recorded, and
+    /// [`Self::check_projection_uses`] refuses one that names no wire.
+    pub(super) fn projection_wire(
+        &mut self,
+        asm: &PolydatAssembler,
+        source: &str,
+        field: &str,
+        span: super::lexer::Span,
+    ) -> WireRef {
+        let wire = format!("{source}__{field}");
+        self.projection_uses
+            .push(super::refs::ProjectionRef::of_field_access(
+                source, field, span,
+            ));
+        if asm.output_type(&wire).is_none() && asm.input_type(&wire).is_some() {
+            WireRef::input(wire)
+        } else {
+            WireRef::node(wire)
+        }
+    }
+
+    /// Refuse a projection that names no wire of the assembled program,
+    /// with what it was taken of and why that has no such projection
+    /// ([`Self::projection_refusal`]). Run once every statement is
+    /// assembled, so a projection may be read above the cursor it is
+    /// taken of.
+    fn check_projection_uses(&mut self, asm: &PolydatAssembler) -> Result<(), String> {
+        for p in std::mem::take(&mut self.projection_uses) {
+            let wire = p.wire();
+            if asm.output_type(&wire).is_none() && asm.input_type(&wire).is_none() {
+                return Err(format!(
+                    "`{}` at line {}, col {}: {}",
+                    p.dotted(),
+                    p.span.line,
+                    p.span.col,
+                    self.projection_refusal(&p)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the scope this compiler assembles has no wire for the
+    /// projection `p`: its base is not a cursor here, or the cursor has
+    /// no such projection.
+    pub(super) fn projection_refusal(&self, p: &super::refs::ProjectionRef) -> String {
+        let Some(schema) = self.cursor_schemas.iter().find(|c| c.name == p.base) else {
+            return format!(
+                "`{}` is not a cursor in this scope, so it has no `{}` projection",
+                p.base, p.path
+            );
+        };
+        if p.path == "partitions" {
+            return if matches!(
+                schema.cursor_kind,
+                crate::iteration::source::CursorKind::Range
+            ) {
+                format!(
+                    "cursor `{}` has no extent the compiler can read, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`",
+                    p.base
+                )
+            } else {
+                format!(
+                    "cursor `{}` is an extending cursor, whose extent grows as it runs, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`",
+                    p.base
+                )
+            };
+        }
+        let mut has: Vec<String> = schema
+            .projections
+            .iter()
+            .map(|(name, _)| format!("`{name}`"))
+            .collect();
+        has.push("`partitions`".into());
+        let narrowed = if schema.partition_output.is_some() {
+            has.push("`cursor`".into());
+            ", and `cursor` has the fields `idx`, `partition_count`, `start_pct`, `end_pct`, `start_ordinal` and `end_ordinal`"
+        } else {
+            "; a cursor declared `over` a partition also has `cursor`"
+        };
+        format!(
+            "cursor `{}` has no projection `{}`; its projections are {}{narrowed}",
+            p.base,
+            p.path,
+            has.join(", ")
+        )
+    }
+
+    /// Refuse the projections a comprehension statement of this scope
+    /// cannot read (for_traversal.md §3.3). A projection is a name of
+    /// the scope only as a whole source, so one read inside a source
+    /// expression is refused; and a whole-source projection reads a
+    /// wire of this scope, so one `has` does not have is refused
+    /// ([`Self::projection_refusal`]). Neither is a name a host could
+    /// bind later, so neither is left to V3 to warn about and read as
+    /// None.
+    pub(super) fn check_source_projections(
+        &self,
+        statement: &str,
+        span: super::lexer::Span,
+        comprehension: &crate::iteration::comprehension::Comprehension,
+        has: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let at = |message: String| {
+            format!(
+                "`{statement}` at line {}, col {}: {message}",
+                span.line, span.col
+            )
+        };
+        if let Some(p) = comprehension.inner_projections().first() {
+            let dotted = p.dotted();
+            return Err(at(format!(
+                "the projection `{dotted}` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source (`x in {dotted}`), so bind it to a name first (`v := {dotted}`) and read the name"
+            )));
+        }
+        for p in comprehension.source_projections() {
+            if !has(&p.wire()) {
+                return Err(at(format!(
+                    "source `{}`: {}",
+                    p.dotted(),
+                    self.projection_refusal(&p)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// A compiler with this one's settings and nothing compiled: the
     /// state a compile of this scope starts from.
     pub(super) fn fresh_like(&self) -> Compiler {
@@ -1446,6 +1597,7 @@ impl Compiler {
         fresh.cursor_limit = self.cursor_limit;
         fresh.input_variance = self.input_variance;
         fresh.inferred_externs = self.inferred_externs.clone();
+        fresh.cell_externs = self.cell_externs.clone();
         fresh.pragmas = self.pragmas.clone();
         fresh.resources = self.resources.clone();
         fresh.ledger = self.ledger.clone();
@@ -1487,12 +1639,15 @@ impl Compiler {
             cursor_limit: None,
             input_variance: InputVariance::Fixed,
             inferred_externs: Vec::new(),
+            cell_externs: Vec::new(),
             pragmas: super::pragmas::PragmaSet::default(),
             current_binding: None,
             binding_chain: Vec::new(),
             resources: crate::resource::ResourceScope::new(),
             tiles: Vec::new(),
             producers_seen: Vec::new(),
+            projection_reads: std::collections::BTreeSet::new(),
+            projection_uses: Vec::new(),
             pending_events: Vec::new(),
             ledger: crate::kernel::CompileLedger::new(),
             template: false,
@@ -1500,7 +1655,8 @@ impl Compiler {
     }
 
     /// Process a source declaration: create input ports for projections,
-    /// passthrough nodes, and record the schema.
+    /// passthrough nodes, the node behind the `partitions` projection of
+    /// a fixed-extent cursor, and record the schema.
     fn process_cursor(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -1932,6 +2088,50 @@ impl Compiler {
             None
         };
 
+        // The `partitions` projection (for_traversal.md §3.3): the list
+        // of partitions the `over` clause denotes against the cursor's
+        // extent, or the one partition that is the whole extent when
+        // there is no clause. It is a node over the cursor's range
+        // bounds, so it follows an extent the program computes; a
+        // program that does not read it does not carry it. Only a
+        // fixed-extent cursor has one: an extending cursor has no extent
+        // to resolve a list against.
+        let extent_wires = polydat_grammar::comprehension::source::cursor_extent_names(source_name);
+        if matches!(
+            cursor_kind_for_decl,
+            crate::iteration::source::CursorKind::Range
+        ) && extent_wires
+            .iter()
+            .all(|wire| asm.output_type(wire).is_some())
+        {
+            use crate::library::cursor_projection::{CursorPartitions, CursorWholePartitions};
+            let limit = self.cursor_limit.unwrap_or(u64::MAX);
+            let [start, end] = extent_wires;
+            let bounds = [WireRef::node(start), WireRef::node(end)];
+            let over = partition_output
+                .as_ref()
+                .map(|raw| (raw, asm.output_type(raw)));
+            let node: Option<(Box<dyn crate::ast::PolydatNode>, Vec<WireRef>)> = match over {
+                None => Some((Box::new(CursorWholePartitions::new(limit)), bounds.to_vec())),
+                // The clause's wire is a spec string or a
+                // partition-typed value, which is all the cursor's
+                // compile admits.
+                Some((raw, Some(ty))) => {
+                    let mut inputs = vec![WireRef::node(raw)];
+                    inputs.extend(bounds);
+                    Some((Box::new(CursorPartitions::new(ty, limit)), inputs))
+                }
+                Some((_, None)) => None,
+            };
+            if let Some((node, inputs)) = node {
+                let wire = format!("{source_name}__partitions");
+                asm.add_node(&wire, node, inputs);
+                if self.projection_reads.contains(&wire) {
+                    asm.add_output(&wire, WireRef::node(&wire));
+                }
+            }
+        }
+
         self.cursor_schemas
             .push(crate::iteration::source::SourceSchema {
                 name: source_name.clone(),
@@ -2023,6 +2223,14 @@ impl Compiler {
             )?;
             self.pending_events
                 .extend(warning_events(&f.source, &warnings));
+            // A projection the scope has no wire for is refused, before
+            // V3 could read it as None.
+            self.check_source_projections(
+                &format!("for {}", f.source.to_text()),
+                f.span,
+                &comprehension,
+                &|n| type_of(n).is_some(),
+            )?;
             // V3 (comprehension_forms.md §5): the traversal supplies the
             // names of the scope it opens in, this program's.
             let reads = crate::iteration::comprehension::unresolved_names(
@@ -2420,6 +2628,9 @@ impl Compiler {
                     if self.inferred_externs.contains(&port.name) {
                         asm.set_input_origin(&port.name, crate::kernel::TypeOrigin::Inferred);
                     }
+                    if self.cell_externs.contains(&port.name) {
+                        asm.set_cell_input(&port.name);
+                    }
                     self.input_names.push(port.name.clone());
                     let passthrough = Box::new(crate::library::identity::PortPassthrough::new(
                         &port.name, port_type,
@@ -2453,6 +2664,10 @@ impl Compiler {
                 }
             }
         }
+
+        // Every projection the statements read names a wire now, or is
+        // refused with what it was taken of.
+        self.check_projection_uses(&asm)?;
 
         // Unused binding check: defer to kernel-level check in fold_init_constants_impl.
         // The kernel has the full wiring graph and can accurately determine which
@@ -2649,16 +2864,18 @@ pub fn compile_ast_with_engine(
 
 /// [`compile_ast_with_engine`] for a template, a module image whose
 /// inputs a binder supplies: the build is not initialized, each kernel
-/// bound from it is.
+/// bound from it is. The compile's events are recorded in `log` when
+/// one is given.
 pub(crate) fn compile_template_with_engine(
     ast: &PolydatFile,
     options: &CompileOptions,
     engine: crate::Engine,
+    mut log: Option<&mut super::events::CompileEventLog>,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    let mut prepared = Prepared::new("", ast, options, None);
+    let mut prepared = Prepared::new("", ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
     compiler.template = true;
-    compile_file_on_engine(compiler, ast, filter, engine, None)
+    compile_file_on_engine(compiler, ast, filter, engine, log)
 }
 
 /// Everything an entry point sets up before a program assembles: the
@@ -2713,6 +2930,7 @@ impl Prepared {
         compiler.cursor_limit = options.cursor_limit;
         compiler.input_variance = options.input_variance;
         compiler.inferred_externs = options.inferred_externs.clone();
+        compiler.cell_externs = options.cell_externs.clone();
         compiler.pragmas = pragmas;
         if let Some(ledger) = &options.ledger {
             compiler.ledger = ledger.clone();
@@ -2769,6 +2987,9 @@ fn compile_file_with<K: Built>(
     let mut stripped = compiler.fresh_like();
     stripped.pending_events = compiler.pending_events.clone();
     compiler.producers_seen = producers.clone();
+    // The projection wires the `for` forms read are outputs of the
+    // parent, which the statements lifted out of it no longer show.
+    compiler.projection_reads = super::traversal::projection_reads(&file.statements);
     let mut asm = compiler
         .assemble_parent(&parent_file, filter)
         .map_err(KernelError::Source)?;
@@ -2784,6 +3005,14 @@ fn compile_file_with<K: Built>(
     let mut reads_none = false;
     let mut warnings = Vec::new();
     for p in &producers {
+        compiler
+            .check_source_projections(
+                &format!("{} := for {}", p.name, p.source_text),
+                p.span,
+                &p.comprehension,
+                &has,
+            )
+            .map_err(KernelError::Source)?;
         let reads = unresolved_names(&p.comprehension, Surface::Traversal(&has));
         reads_none |= reads.iter().any(|r| !r.bare);
         scope_names.extend(
@@ -2818,6 +3047,7 @@ fn compile_file_with<K: Built>(
         parent_file = restripped;
         *compiler = stripped;
         compiler.producers_seen = producers.clone();
+        compiler.projection_reads = super::traversal::projection_reads(&file.statements);
         asm = compiler
             .assemble_parent(&parent_file, filter)
             .map_err(KernelError::Source)?;

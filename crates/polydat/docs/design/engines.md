@@ -444,10 +444,17 @@ The closure tier and P3 keep a `None` mask per slot and propagate it the
 same way. Native code cannot represent a `None`, so both the interpreter's
 cone planner and P3's segment batcher decide one question: whether a `None`
 can arrive at a node's inputs. A node that tolerates a `None` input joins a
-cone or a segment only when every input is a wire from another member, where
-no `None` can arrive. When it is fed by a kernel input or by an extern that
-may be unset, it stays a closure or an interpreter node with its exact
-semantics. A `None` that arrives in native code anyway causes a panic naming
+cone or a segment only when no `None` can arrive at it: every input is a wire
+from another member, or comes from a source that always has a value, which is
+a coordinate or a literal constant. When it is fed by an extern, which may be
+unset or cleared, or sits downstream of one that has no value at build, it
+stays a closure step or an interpreter node with its exact semantics. A
+closure reads slot bits and cannot be told which slot is `None`, so a closure
+step for such a node evaluates the node over typed values whenever one of its
+inputs is `None`, as the interpreter does, and runs its closure otherwise
+(`compile::none_path`); `default_or`, `to_json` and a tile's render therefore
+answer alike on the interpreter, the closure tier and native. A `None` that
+arrives in native code anyway causes a panic naming
 the extern, which detects a violation of this rule, and never produces a
 wrong value.
 

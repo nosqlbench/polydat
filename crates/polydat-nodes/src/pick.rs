@@ -105,9 +105,11 @@ fn pick(selectors: &[bool], values: &[Value]) -> Value {
 // `pick` is registered via the macro's `inventory::submit!`
 // channel. The split-halves shape is recognised by the macro
 // detecting two consecutive `&[T]` variadic args; FuncSig
-// `Arity::VariadicWires { min_wires: 2 * variadic_min }` enforces
-// total wire count = 2 × pairs. Odd-arity workload calls fall
-// through to the standard assembler-side variadic arity check.
+// `Arity::VariadicWires { min_wires: 2 * variadic_min }` advertises
+// total wire count = 2 × pairs. A call with an odd number of
+// arguments is refused when the node is built, by the check the macro
+// emits for every split-halves node: the message says `pick` takes
+// selectors/values pairs and how many arguments it got.
 
 #[cfg(test)]
 mod tests {

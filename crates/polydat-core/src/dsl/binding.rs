@@ -283,7 +283,9 @@ pub(super) fn infer_expr_type(
         Expr::FieldAccess { source, field, .. } => {
             // Treat as an identifier reference — check assembler for output type.
             let wire_name = format!("{source}__{field}");
-            asm.output_type(&wire_name).unwrap_or(PortType::U64)
+            asm.output_type(&wire_name)
+                .or_else(|| asm.input_type(&wire_name))
+                .unwrap_or(PortType::U64)
         }
     }
 }
@@ -580,9 +582,12 @@ impl Compiler {
                             self.compile_binding(asm, std::slice::from_ref(&anon), expr)?;
                             wire_refs.push(WireRef::node(anon));
                         }
-                        Expr::FieldAccess { source, field, .. } => {
-                            let wire_name = format!("{source}__{field}");
-                            wire_refs.push(WireRef::node(&wire_name));
+                        Expr::FieldAccess {
+                            source,
+                            field,
+                            span,
+                        } => {
+                            wire_refs.push(self.projection_wire(asm, source, field, *span));
                         }
                     }
                 }
@@ -1093,9 +1098,14 @@ impl Compiler {
                 asm.add_node(name, node, wire_refs);
                 self.all_names.push(name.clone());
             }
-            Expr::FieldAccess { source, field, .. } => {
+            Expr::FieldAccess {
+                source,
+                field,
+                span,
+            } => {
                 // Source projection: wire target to the source__field node.
                 let wire_name = format!("{source}__{field}");
+                let wire = self.projection_wire(asm, source, field, *span);
                 let name = &targets[0];
                 // Infer the passthrough's port type from the source
                 // wire (e.g. `q.cursor` → Ext when q is partition-bound).
@@ -1105,11 +1115,12 @@ impl Compiler {
                 // downstream type-checking.
                 let port_type = asm
                     .output_type(&wire_name)
+                    .or_else(|| asm.input_type(&wire_name))
                     .unwrap_or(crate::ast::PortType::U64);
                 let identity = Box::new(crate::library::identity::PortPassthrough::new(
                     name, port_type,
                 ));
-                asm.add_node(name, identity, vec![WireRef::node(&wire_name)]);
+                asm.add_node(name, identity, vec![wire]);
                 self.all_names.push(name.clone());
             }
             Expr::ArrayLit(elems, _) => {
@@ -1207,9 +1218,11 @@ impl Compiler {
                     Ok(WireRef::node(id))
                 }
             }
-            Expr::FieldAccess { source, field, .. } => {
-                Ok(WireRef::node(format!("{source}__{field}")))
-            }
+            Expr::FieldAccess {
+                source,
+                field,
+                span,
+            } => Ok(self.projection_wire(asm, source, field, *span)),
             Expr::IntLit(v, _) => {
                 let anon = self.anon_name();
                 asm.add_node(&anon, Box::new(ConstU64::new(*v)), vec![]);

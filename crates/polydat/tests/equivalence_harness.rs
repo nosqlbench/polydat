@@ -22,7 +22,7 @@ use polydat::iteration::comprehension::optimize::optimize;
 use polydat::iteration::comprehension::source::{LiteralValue, Source};
 use polydat::iteration::comprehension::strategies::TupleValue;
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
-use polydat::iteration::comprehension::validate::{Mode, validate};
+use polydat::iteration::comprehension::validate::{Mode, Validated, validate};
 
 // ---- RNG helper (inline PCG-style) ----
 
@@ -195,7 +195,7 @@ impl AstGen {
 
 /// The tuples a program dispenses, and the error that ends the stream,
 /// if one does, as a last entry naming it.
-fn drain(ast: &Comprehension) -> Vec<Vec<(String, TupleValue)>> {
+fn drain(ast: &Validated) -> Vec<Vec<(String, TupleValue)>> {
     let mut stream = interpret(&compile(ast));
     let mut out = Vec::new();
     loop {
@@ -210,12 +210,12 @@ fn drain(ast: &Comprehension) -> Vec<Vec<(String, TupleValue)>> {
     }
 }
 
-fn dispense_naive(ast: &Comprehension) -> Vec<Vec<(String, TupleValue)>> {
+fn dispense_naive(ast: &Validated) -> Vec<Vec<(String, TupleValue)>> {
     drain(ast)
 }
 
-fn dispense_optimized(ast: &Comprehension) -> Vec<Vec<(String, TupleValue)>> {
-    drain(&optimize(ast.clone()))
+fn dispense_optimized(ast: &Validated) -> Vec<Vec<(String, TupleValue)>> {
+    drain(&ast.optimized())
 }
 
 /// `n_cases` random ASTs at each `depth`. Returns the count
@@ -248,9 +248,9 @@ fn run_one(seed_base: u64, i: usize, max_depth: u32) -> (usize, usize) {
     // Skip cases that don't validate (the generator is
     // mostly-valid by construction but a bad random roll
     // can occasionally produce a borderline case).
-    if validate(&ast, Mode::Permissive).is_err() {
+    let Ok(ast) = validate(&ast, Mode::Permissive) else {
         return (1, 0);
-    }
+    };
     // Skip cases that dispense more than this prefix to
     // keep the harness fast.
     let naive_seq = dispense_naive(&ast);
@@ -331,9 +331,9 @@ fn determinism_on_random_corpus() {
     for i in 0..100 {
         let mut ast_gen = AstGen::new(0xDEADBEEF_u64.wrapping_add(i));
         let ast = ast_gen.generate(3);
-        if validate(&ast, Mode::Permissive).is_err() {
+        let Ok(ast) = validate(&ast, Mode::Permissive) else {
             continue;
-        }
+        };
         let a = dispense_naive(&ast);
         let b = dispense_naive(&ast);
         assert_eq!(a, b, "non-deterministic dispense on AST {i}");

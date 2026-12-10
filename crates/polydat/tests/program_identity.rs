@@ -81,6 +81,52 @@ fn what_the_program_computes_moves_the_hash_and_its_spelling_does_not() {
     }
 }
 
+/// Declaration order and the canonical hash (scope_model.md §8).
+///
+/// The order of bindings and of externs does not move the hash. The
+/// order of `cursor` declarations does, on every engine, because it is
+/// part of what the program does: when no cursor of a traversal body
+/// has a narrower slice than another, the activation's slice is the
+/// first-declared cursor's (`narrow_cursors_on`), which is also the
+/// first one a failure names, and the CLI resolves `over` partitions
+/// cursor by cursor in that order.
+#[test]
+fn cursor_declaration_order_moves_the_hash_and_other_declaration_order_does_not() {
+    let pair = |first: &str, second: &str, rest: &str| {
+        (
+            format!("input cycle: u64\n{first}{second}{rest}"),
+            format!("input cycle: u64\n{second}{first}{rest}"),
+        )
+    };
+    let bindings = pair("x := u64_add(cycle, 1)\n", "y := u64_mul(cycle, 3)\n", "");
+    let externs = pair(
+        "extern p: u64 = 1\n",
+        "extern q: u64 = 2\n",
+        "x := u64_add(p, q)\n",
+    );
+    let cursors = pair(
+        "cursor a = range(0, 100)\n",
+        "cursor b = range(0, 50)\n",
+        "out := u64_add(a.ordinal, b.ordinal)\n",
+    );
+    for engine in every_engine() {
+        let hashes = |(one, other): &(String, String)| {
+            (
+                build(one, engine).canonical_hash(),
+                build(other, engine).canonical_hash(),
+            )
+        };
+        let (one, other) = hashes(&bindings);
+        assert_eq!(one, other, "{engine}: the order of two bindings");
+        let (one, other) = hashes(&externs);
+        assert_eq!(one, other, "{engine}: the order of two externs");
+        // Current behaviour, not a settled rule: see the open question
+        // above.
+        let (one, other) = hashes(&cursors);
+        assert_ne!(one, other, "{engine}: the order of two cursors");
+    }
+}
+
 #[test]
 fn one_program_on_every_engine_has_one_canonical_hash() {
     for src in PROGRAMS {

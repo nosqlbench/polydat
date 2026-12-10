@@ -48,7 +48,7 @@ The construction types are:
   native), with a structured name, source context, named-child registry, pull consumers, and
   write-through bindings;
 - `SubcontextBuilder<P>` — an accumulator that owns an `Arc` to the parent and
-  records imports, exports, body fragments, consumers, diagnostics, and compile
+  records imports, exports, body fragments, consumers, and compile
   options;
 - `ScopeModule<Child<P>>` — the closed artifact produced by `finalize` and
   consumed by `ScopeKernel<P>::spawn`;
@@ -91,7 +91,7 @@ Imports classify a name as `CompileConst`, `Extern`, `Shared`, or
   input or output names;
 - the compiled body must type-check under the ordinary Polydat compiler;
 - an import unused by the compiled body is retained in the module contract and
-  emits a module diagnostic;
+  is a `CompileEvent::Warning` in the module's compile log;
 - a child export cannot shadow a same-named parent `const` output; and
 - a child export matching a shared cell visible at the parent becomes a typed
   write-through binding.
@@ -118,13 +118,21 @@ kernel_opt
 input_variance
 ```
 
-Every option set compiles through the ordinary Polydat compiler:
+Every option set, the default one included, compiles through the ordinary
+Polydat compiler the same way. The options are mapped into one
+`dsl::compile::CompileOptions`, which also names the externs the builder
+synthesized as inferred, names its write-through externs as cell externs
+([input_variance.md](input_variance.md) §3, §7), and charges the compile to
+the parent's ledger. The interpreter's program compiles under it at
+`finalize`, from the (possibly rewritten) statements, or from the re-joined
+source when no rewrite fired and every fragment is source. The module keeps
+the same options and compiles the same statements under them for every other
+engine (`ScopeModule::program_on`).
 
-- default options compile the statements under the default
-  `dsl::compile::CompileOptions`, charged to the parent's ledger;
-- non-default options are mapped into `dsl::compile::CompileOptions` and
-  compile the (possibly rewritten) statements, or the re-joined source when
-  no rewrite fired and every fragment is source.
+The module carries the compile log of its body, `ScopeModule::compile_log()`:
+the events of the interpreter's compile at `finalize`, what each further
+engine's compile reports beyond them, and the builder's own warnings
+([input_variance.md](input_variance.md) §7).
 
 `KernelOptLevel` also controls whether result-binding support keeps only the
 injected slots the body references or retains all diagnostic slots (§3.2).
@@ -156,12 +164,12 @@ passes them on.
    program carries that ledger.
 8. Apply inherited-output marking before the program `Arc` is shared.
 9. Bake write-through metadata into the compiled program.
-10. Diagnose declared imports not represented in the compiled input/output
-    closure.
+10. Record a warning in the module's compile log for each declared import
+    not represented in the compiled input/output closure.
 11. Verify every write-through has both its child input slot and synthetic
     output.
 12. Seal program, contract, context, consumers, write-through bindings, and
-    diagnostics into `ScopeModule<Child<P>>`.
+    the compile log into `ScopeModule<Child<P>>`.
 
 The resulting artifact has no live parent reference. Its parent-dependent
 decisions have already been made by the builder that held the parent.
@@ -361,8 +369,9 @@ logical scope and, when supplied, source file and line range.
 **SC1 — Parent gate.** A typed child kernel is produced only by its parent from
 a finalized child module.
 
-**SC2 — Closed artifact.** Module body, program, contract, consumers,
-write-throughs, and diagnostics cannot be amended after `finalize`.
+**SC2 — Closed artifact.** Module body, program, contract, consumers, and
+write-throughs cannot be amended after `finalize`. The compile log grows only
+by the events of the module's own compile on a further engine.
 
 **SC3 — One binding point.** Parent/child cell attachment occurs during
 `spawn`; no public hot-rebind path exists.

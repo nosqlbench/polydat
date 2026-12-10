@@ -238,6 +238,77 @@ fn propagate_inputs_reports_a_refusal() {
         let err = propagate_inputs(parent.as_ref(), child.as_mut())
             .expect_err("a string into a u64 input");
         assert!(format!("{err}").contains("shard"), "{engine}: {err}");
+        assert!(
+            matches!(
+                &err,
+                polydat::kernel::WriteError::FromParent { slot, expected, got }
+                    if slot == "shard"
+                        && *expected == polydat::ast::PortType::U64
+                        && *got == polydat::ast::PortType::Str
+            ),
+            "{engine}: {err:?}"
+        );
+    }
+}
+
+/// `propagate_inputs` copies as every binder copy does
+/// (input_variance.md §7), on every engine: an input whose type was
+/// inferred takes the parent's value converted through the catalog, or
+/// refuses one the catalog cannot convert; a converted input takes the
+/// value as written and its converter converts it.
+#[test]
+fn propagate_inputs_copies_by_the_binder_s_rule() {
+    use polydat::dsl::compile::{
+        CompileOptions, InputVariance, compile_polydat_kernel_with_options,
+    };
+    let child_src = "extern shard: u64 = 1\nout := u64_add(shard, 1)\n";
+    let inferred = |engine: Engine, variance: InputVariance| {
+        let options = CompileOptions {
+            engine,
+            input_variance: variance,
+            inferred_externs: vec!["shard".to_string()],
+            ..CompileOptions::default()
+        };
+        compile_polydat_kernel_with_options(child_src, &options, None)
+            .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"))
+    };
+    for engine in engines() {
+        // Inferred and not converted: the catalog converts the copy.
+        let parent = compile("extern shard: str = \"7\"\n", engine);
+        let mut child = inferred(engine, InputVariance::Fixed);
+        propagate_inputs(parent.as_ref(), child.as_mut())
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(child.input_value("shard"), Some(Value::U64(7)), "{engine}");
+        assert_eq!(child.pull("out"), Value::U64(8), "{engine}");
+
+        // A value the catalog cannot convert is refused, not a panic.
+        let parent = compile("extern shard: str = \"seven\"\n", engine);
+        let mut child = inferred(engine, InputVariance::Fixed);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            propagate_inputs(parent.as_ref(), child.as_mut())
+        }))
+        .unwrap_or_else(|_| panic!("{engine}: the copy panicked"));
+        let err = outcome.expect_err("text that is not a number into a u64 input");
+        assert!(
+            matches!(
+                &err,
+                polydat::kernel::WriteError::FromParent { slot, expected, got }
+                    if slot == "shard"
+                        && *expected == polydat::ast::PortType::U64
+                        && *got == polydat::ast::PortType::Str
+            ),
+            "{engine}: {err:?}"
+        );
+        assert_eq!(child.input_value("shard"), Some(Value::U64(1)), "{engine}");
+
+        // Converted: the slot holds the parent's text, the converter
+        // converts it.
+        let parent = compile("extern shard: str = \"7\"\n", engine);
+        let mut child = inferred(engine, InputVariance::Warn);
+        propagate_inputs(parent.as_ref(), child.as_mut())
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(child.input_value("shard"), Some(str_value("7")), "{engine}");
+        assert_eq!(child.pull("out"), Value::U64(8), "{engine}");
     }
 }
 

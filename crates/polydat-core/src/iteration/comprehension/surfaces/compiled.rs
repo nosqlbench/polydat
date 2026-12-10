@@ -17,7 +17,6 @@ use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::eval_source::{EvalClass, SourceEval};
 use crate::iteration::comprehension::flatten::flatten_static_sources;
 use crate::iteration::comprehension::ir::{Program, compile as compile_to_ir};
-use crate::iteration::comprehension::optimize::optimize;
 use crate::iteration::comprehension::predicate::recognizers::extract_coord_refs;
 use crate::iteration::comprehension::validate::{
     Mode, Surface, ValidationError, ValidationReport, ValidationWarning, unresolved_names, validate,
@@ -34,8 +33,9 @@ use super::scoped_stream::ScopedKernelStream;
 /// and is ready to dispense. The single source of truth for
 /// the underlying program across the consumption surfaces.
 ///
-/// Construction is via [`from_ast`](Self::from_ast) (compiles once) or
-/// [`from_program`](Self::from_program) (when the IR was compiled elsewhere).
+/// Construction is via [`from_ast`](Self::from_ast) and its variants,
+/// each of which validates the tree before it compiles it; there is no
+/// way to wrap a program built elsewhere (comprehension_forms.md §9.6).
 /// Cloning a `CompiledComprehension` is cheap — just an
 /// `Arc::clone` on the program.
 #[derive(Debug, Clone)]
@@ -116,7 +116,8 @@ impl CompiledComprehension {
         if let Some((name, message)) = first_failed_static(&ast) {
             return Err(ValidationError::SourceFailed { name, message });
         }
-        let mut report = validate(&ast, mode)?;
+        let validated = validate(&ast, mode)?;
+        let mut report = validated.report().clone();
         // A stream dispenses, so what it compiles has tuples to dispense.
         crate::iteration::comprehension::check_dispensable(&ast)?;
         if !unresolved.is_empty() {
@@ -126,16 +127,10 @@ impl CompiledComprehension {
         }
         Ok((
             Self {
-                program: Arc::new(compile_to_ir(&optimize(ast))),
+                program: Arc::new(compile_to_ir(&validated.optimized())),
             },
             report,
         ))
-    }
-
-    /// Wrap an already-compiled program (tests use this for
-    /// hand-built IR).
-    pub fn from_program(program: Arc<Program>) -> Self {
-        Self { program }
     }
 
     /// Access the underlying compiled program (immutable per
@@ -343,8 +338,9 @@ mod tests {
         let inner = Comprehension::cartesian(vec![clause("a", &[1, 2]), clause("b", &[3])]);
         let ast = Comprehension::cartesian(vec![inner, clause("c", &[4])]);
         let compiled = CompiledComprehension::from_ast(&ast).unwrap();
-        assert_eq!(*compiled.program(), compile_to_ir(&optimize(ast.clone())));
-        assert_ne!(*compiled.program(), compile_to_ir(&ast));
+        let validated = validate(&ast, Mode::Permissive).unwrap();
+        assert_eq!(*compiled.program(), compile_to_ir(&validated.optimized()));
+        assert_ne!(*compiled.program(), compile_to_ir(&validated));
     }
 
     /// Validation is a stage of the compile (comprehension_forms.md

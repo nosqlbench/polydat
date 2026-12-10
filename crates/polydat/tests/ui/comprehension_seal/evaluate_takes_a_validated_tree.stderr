@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/comprehension_seal/evaluate_takes_a_validated_tree.rs:10:30
+   |
+10 |     let _ = evaluate_indexed(&tree, &NoScope::new());
+   |             ---------------- ^^^^^ expected `&Validated`, found `&Comprehension`
+   |             |
+   |             arguments to this function are incorrect
+   |
+   = note: expected reference `&Validated`
+              found reference `&polydat::iteration::comprehension::Comprehension`
+note: function defined here
+  --> $WORKSPACE/crates/polydat-core/src/iteration/comprehension/runtime.rs
+   |
+   | pub fn evaluate_indexed(
+   |        ^^^^^^^^^^^^^^^^

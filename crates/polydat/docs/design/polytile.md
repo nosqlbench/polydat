@@ -648,6 +648,11 @@ every render. They are evaluated once, when the `TileProgram` is
 constructed, and reused. Any other projection evaluates its tuples at
 render time with the evaluator the `for` runtime opens a traversal with,
 after binding its generator clauses from the render node's inputs.
+That evaluator takes only a validated comprehension
+(comprehension_forms.md §9.6), and the skeleton carries the
+projection's comprehension serialized, so the `TileProgram` validates
+it when it reads the skeleton, and validates the tree again once a
+render's generator values are bound into it.
 
 **Bodies.** Every projection body renders in a kernel of its own over
 the body's program, kept by the rendering state in the render step's
@@ -719,8 +724,11 @@ result goes, per [Compiled By-Reference Slots](compiled_handles.md):
   string scratch, with no intermediate `String`; the step publishes
   the pair and a downstream adapter or `emit_row` reads it there. The
   body kernels of a projection live in the same step's scratch. The
-  render node accepts a `None` input and writes `null` for it, so it
-  reads each input through the `None` mask to keep the semantics exact.
+  render node accepts a `None` input and writes `null` for it. Its
+  closure reads slot bits, which do not say that a slot is `None`, so
+  when a hole's wire is `None` the step renders through the node's
+  typed evaluation, as the interpreter does, and otherwise through the
+  closure ([engines.md](engines.md) §3.3).
 - **P3.** Native code calls the same closure in place
   ([Compiled By-Reference Slots](compiled_handles.md) §6): the render
   node joins the segment or the cone its holes are computed in, its

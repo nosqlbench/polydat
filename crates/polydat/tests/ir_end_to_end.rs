@@ -7,10 +7,10 @@
 
 use polydat::iteration::comprehension::ast::Comprehension;
 use polydat::iteration::comprehension::ir::{compile, interpret};
-use polydat::iteration::comprehension::optimize::optimize;
 use polydat::iteration::comprehension::source::{LiteralValue, Source};
 use polydat::iteration::comprehension::strategies::TupleValue;
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
+use polydat::iteration::comprehension::validate::{Mode, validate};
 
 fn clause(name: &str, vs: &[i64]) -> Comprehension {
     Comprehension::clause(
@@ -22,8 +22,7 @@ fn clause(name: &str, vs: &[i64]) -> Comprehension {
 }
 
 fn dispense(ast: Comprehension) -> Vec<Vec<(String, TupleValue)>> {
-    let optimized = optimize(ast);
-    let prog = compile(&optimized);
+    let prog = compile(&validate(&ast, Mode::Permissive).unwrap().optimized());
     let mut stream = interpret(&prog);
     let mut tuples = Vec::new();
     while let Some(t) = stream.advance().unwrap() {
@@ -35,7 +34,7 @@ fn dispense(ast: Comprehension) -> Vec<Vec<(String, TupleValue)>> {
 fn dispense_naive(ast: Comprehension) -> Vec<Vec<(String, TupleValue)>> {
     // Skip the optimizer: compile + interpret the un-optimized
     // AST directly. Per §9.2 the dispense sequence must match.
-    let prog = compile(&ast);
+    let prog = compile(&validate(&ast, Mode::Permissive).unwrap());
     let mut stream = interpret(&prog);
     let mut tuples = Vec::new();
     while let Some(t) = stream.advance().unwrap() {

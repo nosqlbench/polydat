@@ -205,11 +205,22 @@ fn quoted_with_placeholder(text: &str) -> bool {
 /// ones. A name from the closed set with arguments that are not its
 /// own is an error, not a fall-through: `normal(1)` is a mistake to
 /// report, never a generator call.
+///
+/// A measure is always a call. A bare measure name before `on` can be
+/// nothing else, so `normal on 0.0..1.0` is the error that says to
+/// write the call. A bare name alone is not decided here, because it
+/// is also how a clause names a wire of the enclosing scope
+/// ([`bare_measure_name`]).
 fn parse_distribution(text: &str) -> Option<Result<Source, SourceParseError>> {
     let (call, support_text) = match split_on_keyword(text, " on ") {
         Some((call, rest)) => (call, Some(rest)),
         None => (text, None),
     };
+    if support_text.is_some()
+        && let Some(measure) = bare_measure_name(call)
+    {
+        return Some(Err(SourceParseError::BareMeasure { measure }));
+    }
     let (name, args) = split_call(call)?;
     let measure = MeasureName::from_text(name)?;
     Some(build_distribution(text, measure, args, support_text))
@@ -224,6 +235,12 @@ fn build_distribution(
     support_text: Option<&str>,
 ) -> Result<Source, SourceParseError> {
     let invalid = || SourceParseError::InvalidRange(text.to_string());
+    // Every way the arguments can be wrong is one error, which names
+    // the measure and the parameters it takes.
+    let arguments = || SourceParseError::MeasureArguments {
+        measure,
+        found: args.trim().to_string(),
+    };
     let mut params = Vec::new();
     for arg in args.split(',') {
         let arg = arg.trim();
@@ -231,11 +248,11 @@ fn build_distribution(
             if params.is_empty() && args.trim().is_empty() {
                 break;
             }
-            return Err(invalid());
+            return Err(arguments());
         }
-        params.push(arg.parse::<f64>().map_err(|_| invalid())?);
+        params.push(arg.parse::<f64>().map_err(|_| arguments())?);
     }
-    let params = measure.resolve_params(&params).map_err(|_| invalid())?;
+    let params = measure.resolve_params(&params).map_err(|_| arguments())?;
     let support = match support_text {
         None => measure.support(&params),
         Some(interval_text) => match parse_range_text(interval_text)? {
@@ -248,6 +265,18 @@ fn build_distribution(
         support,
         params,
     })
+}
+
+/// The measure `text` names when it is a measure's name and nothing
+/// else: `uniform01`, `normal`. A measure is always written as a call
+/// (polydat_grammar.md §16.2), so this text is not a measure source.
+/// [`parse_source`] reads it as it reads any bare name, a wire of the
+/// enclosing scope evaluated when the traversal opens, because a
+/// program may have a wire of that name. Where the surrounding
+/// comprehension shows the name can only have been meant as the
+/// measure, the caller reports [`SourceParseError::BareMeasure`].
+pub(crate) fn bare_measure_name(text: &str) -> Option<MeasureName> {
+    MeasureName::from_text(text.trim())
 }
 
 /// `name(args)` split into its head and its argument text, or `None`
@@ -573,11 +602,71 @@ pub enum SourceParseError {
     /// A range expression couldn't be parsed (bad endpoint
     /// types, malformed step suffix, etc.).
     InvalidRange(String),
+    /// A measure's name written without its call, where only the
+    /// measure can have been meant: before `on`, or under an order
+    /// that samples, which a bare name's wire cannot feed.
+    BareMeasure {
+        /// The measure named.
+        measure: MeasureName,
+    },
+    /// A measure called with arguments that are not its parameters:
+    /// the wrong number of them, or one that is not a finite number.
+    MeasureArguments {
+        /// The measure called.
+        measure: MeasureName,
+        /// The argument text between the parentheses, as written.
+        found: String,
+    },
+}
+
+/// How a measure's call is written: `normal()` for the standard
+/// measure and `normal(mean, stddev)` with its parameters, or the one
+/// form `uniform01()` for a measure that has none.
+fn measure_call_forms(measure: MeasureName) -> String {
+    let name = measure.text();
+    let parameters = measure.parameter_names();
+    if parameters.is_empty() {
+        format!("`{name}()`")
+    } else {
+        format!(
+            "`{name}()` for the standard measure or `{name}({})`",
+            parameters.join(", ")
+        )
+    }
 }
 
 impl std::fmt::Display for SourceParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SourceParseError::BareMeasure { measure } => write!(
+                f,
+                "`{}` is the name of a measure, and a measure is written as a call: \
+                 write {}",
+                measure.text(),
+                measure_call_forms(*measure)
+            ),
+            SourceParseError::MeasureArguments { measure, found } => {
+                let name = measure.text();
+                let parameters = measure.parameter_names();
+                match parameters.len() {
+                    0 => write!(f, "the measure `{name}` takes no parameters")?,
+                    1 => write!(
+                        f,
+                        "the measure `{name}` takes 1 parameter ({}), a finite number",
+                        parameters[0]
+                    )?,
+                    n => write!(
+                        f,
+                        "the measure `{name}` takes {n} parameters ({}), each a finite number",
+                        parameters.join(", ")
+                    )?,
+                }
+                write!(
+                    f,
+                    "; found `{name}({found})`. Write {}",
+                    measure_call_forms(*measure)
+                )
+            }
             SourceParseError::Unrecognized(s) => {
                 write!(f, "unrecognized source expression: {s:?}")
             }
@@ -859,6 +948,66 @@ mod tests {
     fn a_measure_with_the_wrong_arguments_is_an_error() {
         for text in ["normal(1)", "normal(0, 1, 2)", "beta(a, b)", "gamma(1,)"] {
             assert!(parse_source(text).is_err(), "{text}");
+        }
+    }
+
+    /// The error for a measure's arguments names the measure, the
+    /// parameters it takes, what was written, and what to write.
+    #[test]
+    fn a_measure_argument_error_names_the_measure_and_its_parameters() {
+        let e = parse_source("normal(1)").unwrap_err();
+        assert_eq!(
+            e,
+            SourceParseError::MeasureArguments {
+                measure: MeasureName::Normal,
+                found: "1".to_string(),
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "the measure `normal` takes 2 parameters (mean, stddev), each a finite number; \
+             found `normal(1)`. Write `normal()` for the standard measure or \
+             `normal(mean, stddev)`"
+        );
+        assert_eq!(
+            parse_source("exponential(1, 2) on 0.0..1.0")
+                .unwrap_err()
+                .to_string(),
+            "the measure `exponential` takes 1 parameter (rate), a finite number; \
+             found `exponential(1, 2)`. Write `exponential()` for the standard measure or \
+             `exponential(rate)`"
+        );
+        assert_eq!(
+            parse_source("uniform01(3)").unwrap_err().to_string(),
+            "the measure `uniform01` takes no parameters; found `uniform01(3)`. \
+             Write `uniform01()`"
+        );
+        // An argument that is not a number is the same error.
+        assert!(matches!(
+            parse_source("beta(a, b)").unwrap_err(),
+            SourceParseError::MeasureArguments {
+                measure: MeasureName::Beta,
+                ..
+            }
+        ));
+    }
+
+    /// A bare measure name before `on` can only be the measure, so it
+    /// is the error that says to write the call. A bare name alone is
+    /// a wire of the enclosing scope, as any bare name is: a program
+    /// may have a wire called `beta`.
+    #[test]
+    fn a_bare_measure_name_is_a_measure_only_as_a_call() {
+        assert_eq!(
+            parse_source("normal on 0.0..1.0").unwrap_err().to_string(),
+            "`normal` is the name of a measure, and a measure is written as a call: \
+             write `normal()` for the standard measure or `normal(mean, stddev)`"
+        );
+        for text in ["uniform01", "normal", "beta"] {
+            assert!(
+                matches!(parse_source(text).unwrap(), Source::Generator { .. }),
+                "{text}"
+            );
         }
     }
 }

@@ -297,6 +297,7 @@ How a cursor is narrowed depends on what its `over` clause denotes:
 Available cursor metadata wires are:
 
 ```text
+<cursor>.partitions
 <cursor>.cursor
 <cursor>.cursor.idx
 <cursor>.cursor.partition_count
@@ -308,6 +309,35 @@ Available cursor metadata wires are:
 
 Chained field syntax is flattened to internal wire names by the normal Polydat
 field-access rules; it is not a separate runtime object lookup.
+
+`<cursor>.cursor` and its fields are the one partition the cursor is
+narrowed to, and exist on a cursor declared `over` a partition.
+`<cursor>.partitions` is the whole list the `over` clause denotes
+against the cursor's extent, a `PartitionList`, whichever partition the
+cursor is narrowed to; a cursor with no `over` clause has one partition
+in it, the whole of its extent, `[0, extent)`. It is computed in the
+graph from the cursor's range bounds and its `over` value, by the
+resolution of §6, so no host call fills it, and a program that does not
+read it does not carry it. Every cursor over `range(start, end)` has
+it; an extending cursor has no extent to resolve a list against, and
+reading `partitions` of one is a compile error.
+
+The list is a comprehension source, which is how a program runs once
+per partition of a cursor it has declared
+([The for Construct](for_traversal.md#sec-projection-sources)):
+
+```polydat
+cursor rows = range(0, 1000000) over "*/4"
+
+for p in rows.partitions {
+    cursor part = range(0, 1000000) over p
+    row := part.ordinal
+}
+```
+
+A projection that names no wire, such as `partitions` of a name that
+is not a cursor or `cursor` of a cursor with no `over` clause, is a
+compile error that says what the name is and which projections it has.
 
 ### 7.3 Partition value functions
 

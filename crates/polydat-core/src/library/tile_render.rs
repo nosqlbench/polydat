@@ -16,14 +16,14 @@
 //! generates.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ast::SlotShape;
 use crate::ast::{PortType, Value, ValueRef};
-use crate::iteration::comprehension::StreamerValue;
 use crate::iteration::comprehension::runtime::{IndexedTuples, RuntimeTuple, evaluate_indexed};
+use crate::iteration::comprehension::{Mode, StreamerValue, Validated, validate};
 use crate::kernel::{Kernel, KernelProgram, PolydatKernel, PolydatProgram};
 use crate::library::support::float_text;
 
@@ -193,8 +193,8 @@ impl TileSpec {
 
 /// One skeleton instruction in its runtime form (polytile.md §6): static
 /// runs are interned once at build and copied from the interner, the
-/// comprehension of a projection is parsed once, and separators are
-/// interned too.
+/// comprehension of a projection is parsed and validated once, and
+/// separators are interned too.
 #[derive(Debug)]
 enum RtOp {
     /// Copy an interned static run.
@@ -202,7 +202,13 @@ enum RtOp {
     /// Encode a value at the hole.
     Hole(RtSource, HoleEncoding),
     Repeat {
-        stream: Arc<StreamerValue>,
+        /// The projection's source text, as the skeleton carries it.
+        text: String,
+        /// The projection's comprehension, validated when the skeleton
+        /// was read: the skeleton is serialized, so the validation the
+        /// tile lowering did does not travel with it
+        /// (comprehension_forms.md §9.6).
+        comprehension: Validated,
         child: usize,
         sep: &'static str,
         body: Vec<RtOp>,
@@ -234,39 +240,48 @@ fn lower_source(source: &HoleSource) -> (RtSource, HoleEncoding) {
     }
 }
 
-/// Intern every static run and separator of a skeleton and parse every
-/// projection stream, once, at construction.
-fn lower_ops(ops: &[TileOp]) -> Vec<RtOp> {
+/// Intern every static run and separator of a skeleton and parse and
+/// validate every projection stream, once, at construction. A
+/// projection whose comprehension validation refuses is the error.
+fn lower_ops(ops: &[TileOp]) -> Result<Vec<RtOp>, String> {
     use crate::kernel::StaticInterner;
     ops.iter()
-        .map(|op| match op {
-            TileOp::Static(s) => RtOp::Copy(StaticInterner::intern(s)),
-            TileOp::Hole(h) => {
-                let (source, enc) = lower_source(h);
-                RtOp::Hole(source, enc)
-            }
-            TileOp::Repeat {
-                stream,
-                child,
-                sep,
-                body,
-                generators,
-            } => RtOp::Repeat {
-                stream: Arc::new(StreamerValue::from_json(stream)),
-                child: *child,
-                sep: StaticInterner::intern(sep),
-                body: lower_ops(body),
-                generators: generators.clone(),
-            },
-            TileOp::Branch {
-                cond,
-                then,
-                otherwise,
-            } => RtOp::Branch {
-                cond: lower_source(cond).0,
-                then: lower_ops(then),
-                otherwise: lower_ops(otherwise),
-            },
+        .map(|op| {
+            Ok(match op {
+                TileOp::Static(s) => RtOp::Copy(StaticInterner::intern(s)),
+                TileOp::Hole(h) => {
+                    let (source, enc) = lower_source(h);
+                    RtOp::Hole(source, enc)
+                }
+                TileOp::Repeat {
+                    stream,
+                    child,
+                    sep,
+                    body,
+                    generators,
+                } => {
+                    let stream = StreamerValue::from_json(stream);
+                    let comprehension = validate(&stream.ast, Mode::Permissive)
+                        .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
+                    RtOp::Repeat {
+                        text: stream.text,
+                        comprehension,
+                        child: *child,
+                        sep: StaticInterner::intern(sep),
+                        body: lower_ops(body)?,
+                        generators: generators.clone(),
+                    }
+                }
+                TileOp::Branch {
+                    cond,
+                    then,
+                    otherwise,
+                } => RtOp::Branch {
+                    cond: lower_source(cond).0,
+                    then: lower_ops(then)?,
+                    otherwise: lower_ops(otherwise)?,
+                },
+            })
         })
         .collect()
 }
@@ -293,6 +308,12 @@ pub struct TileProgram {
     /// same every render: no generator clause and no placeholder in
     /// its sources. Evaluated once at construction.
     memo: Vec<Option<Arc<[RuntimeTuple]>>>,
+    /// Per body, the program a render on each compiled engine runs:
+    /// the engine's own, or the interpreter's where the engine refused
+    /// the body. An entry is settled by the first render on its engine
+    /// and never revisited, so a refused body is compiled for that
+    /// engine, and its refusal reported, once.
+    rendered: Vec<Mutex<HashMap<crate::Engine, Arc<dyn KernelProgram>>>>,
 }
 
 impl std::fmt::Debug for TileProgram {
@@ -379,7 +400,8 @@ fn memoize(
     for op in ops {
         match op {
             RtOp::Repeat {
-                stream,
+                text,
+                comprehension,
                 child,
                 body,
                 generators,
@@ -389,8 +411,8 @@ fn memoize(
                 // once; an order over a large product computes only
                 // its selected tuples.
                 if generators.is_empty()
-                    && !stream.text.contains('{')
-                    && let Ok(tuples) = evaluate_indexed(&stream.ast, &*canonicals[*child])
+                    && !text.contains('{')
+                    && let Ok(tuples) = evaluate_indexed(comprehension, &*canonicals[*child])
                 {
                     memo[*child] = Some(tuples.to_vec().into());
                 }
@@ -437,10 +459,14 @@ impl TileProgram {
             .iter()
             .map(|p| Arc::new(PolydatKernel::from_program(p.clone())))
             .collect();
-        let mut ops = lower_ops(&spec.ops);
+        let mut ops = lower_ops(&spec.ops)?;
         number_child_holes(&mut ops);
         let mut memo = vec![None; children.len()];
         memoize(&ops, &canonicals, &mut memo);
+        let rendered = children
+            .iter()
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect();
         Ok(TileProgram {
             spec,
             ops,
@@ -448,6 +474,7 @@ impl TileProgram {
             children,
             canonicals,
             memo,
+            rendered,
         })
     }
 
@@ -519,17 +546,32 @@ impl TileProgram {
     /// which is the rule a `for` body follows (polytile.md §7.2). An
     /// engine that refuses the body falls back to the interpreter's
     /// program and says so once.
+    ///
+    /// The answer for a body and an engine is decided by the first
+    /// render that asks and kept, whichever way it went: the body's
+    /// carrier keeps the program it built, and a refusal is kept here
+    /// as the interpreter's program standing in for that engine's. The
+    /// lock is held across the compile, so renders on several fibers
+    /// that reach an unsettled body together compile it once.
     fn body_program_on(&self, child: usize, engine: crate::Engine) -> Arc<dyn KernelProgram> {
         if matches!(engine, crate::Engine::Interpreter(_)) {
             return self.children[child].clone();
         }
-        self.bodies[child].program_on(engine).unwrap_or_else(|e| {
-            crate::library::support::audit::debug(&format!(
-                "tile '{}': projection body {child} renders on the interpreter: {e}",
-                self.spec.name
-            ));
-            self.children[child].clone()
-        })
+        let mut rendered = self.rendered[child]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rendered
+            .entry(engine)
+            .or_insert_with(|| {
+                self.bodies[child].program_on(engine).unwrap_or_else(|e| {
+                    crate::library::support::audit::debug(&format!(
+                        "tile '{}': projection body {child} renders on the interpreter: {e}",
+                        self.spec.name
+                    ));
+                    self.children[child].clone()
+                })
+            })
+            .clone()
     }
 
     /// True when any op re-runs a projection body.
@@ -614,7 +656,8 @@ impl TileProgram {
                     self.render_ops(branch, inputs, engine, bodies, child.as_deref_mut(), out);
                 }
                 RtOp::Repeat {
-                    stream,
+                    text,
+                    comprehension,
                     child: child_idx,
                     sep,
                     body,
@@ -627,23 +670,34 @@ impl TileProgram {
                     // continuous sources, and runs predicates over the
                     // tuple. Generators are bound first, so the parent
                     // kernel it sees is empty and the canonical kernel is
-                    // the body program.
+                    // the body program. Binding rewrites the tree, a
+                    // generator clause becoming the literal of this
+                    // render's values, so the bound tree is validated
+                    // before it is evaluated, as every tree is.
                     let memoized = self.memo[*child_idx].clone();
                     let tuples = match &memoized {
                         Some(t) => Projection::Memo(&t[..]),
                         None => {
-                            let mut streamer = (**stream).clone();
-                            if !generators.is_empty() {
-                                streamer.ast = bind_generators(&streamer.ast, generators, inputs);
-                            }
+                            let fail = |e: &dyn std::fmt::Display| -> ! {
+                                panic!(
+                                    "tile '{}': projection `for {text}` failed at render: {e}",
+                                    self.spec.name
+                                )
+                            };
+                            let bound;
+                            let comprehension = if generators.is_empty() {
+                                comprehension
+                            } else {
+                                bound = validate(
+                                    &bind_generators(comprehension, generators, inputs),
+                                    Mode::Permissive,
+                                )
+                                .unwrap_or_else(|e| fail(&e));
+                                &bound
+                            };
                             Projection::Indexed(
-                                evaluate_indexed(&streamer.ast, &*self.canonicals[*child_idx])
-                                    .unwrap_or_else(|e| {
-                                        panic!(
-                                            "tile '{}': projection `for {}` failed at render: {e}",
-                                            self.spec.name, streamer.text
-                                        )
-                                    }),
+                                evaluate_indexed(comprehension, &*self.canonicals[*child_idx])
+                                    .unwrap_or_else(|e| fail(&e)),
                             )
                         }
                     };

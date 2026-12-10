@@ -1118,7 +1118,8 @@ impl Externs {
         self.scope.write_throughs = pairs;
     }
 
-    /// The externs by name and declared type, for diagnostics.
+    /// The externs by name and reported type: the declared type, and
+    /// for a converted input the type its readers read.
     pub(crate) fn names(&self) -> Vec<(&str, PortType)> {
         self.slots
             .iter()

@@ -1143,8 +1143,8 @@ fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
             }
         }
         // `cursor` is also a soft keyword in expression position:
-        // the `over cursor.partitions` form (cursor_partitions.md §7.2) names the
-        // workload's `cursor` parameter. The statement-level
+        // the `over cursor.partitions` form (cursor_partitions.md §7.2) reads a
+        // projection of a name spelled `cursor`. The statement-level
         // `cursor q = …` decl is handled by `parse_statement_into`
         // before expression parsing kicks in.
         TokenKind::Cursor => {

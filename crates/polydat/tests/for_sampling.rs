@@ -165,7 +165,8 @@ fn scope() -> polydat::kernel::PolydatKernel {
 }
 
 fn xs(ast: &Comprehension) -> Vec<f64> {
-    let tuples = evaluate_for_iteration(ast, &scope()).unwrap();
+    let tuples =
+        evaluate_for_iteration(&validate(ast, Mode::Permissive).unwrap(), &scope()).unwrap();
     tuples.iter().map(|t| t[0].1.as_f64()).collect()
 }
 

@@ -126,8 +126,21 @@ barriers:
 
 Every other stream type is **streaming**: each `advance()` uses
 O(operator-local state) above its arity. `CartesianStream` is
-the least obvious case: it caches axes 1..N, which it iterates
-repeatedly, but streams axis 0 lazily.
+the least obvious case. Over operands whose streams answer the
+tuple at a position it computes each tuple from its position and
+holds nothing. When an operand's stream only dispenses in order, a
+filter's for one, it caches axes 1..N, which it iterates
+repeatedly, and streams axis 0 lazily. Which of the two applies is
+decided by the compiler and carried on `Op::Cartesian` as its
+`CartesianHold`, so the cache is declared by the op, `is_barrier`
+answers true for it, and `check_bounds` reports it beside the two
+barriers ([comprehension_forms.md](comprehension_forms.md) §6.2,
+§9.3).
+
+Each stream reports what it holds: `TupleStream::holdings` appends
+one `Holding` for every stream that holds a tuple, naming its op's
+position in the program, and the suite holds each to the bound
+`check_bounds` declares for that op.
 
 ## The R1 + R2 boundary: AST vs IR
 
@@ -240,11 +253,13 @@ expressed as a new strategy, that is, as a parameterization of
 1. Add the variant to `Op` in `op.rs`. Implement
    `stack_effect` and `is_barrier`.
 2. Add a stream type in `interpreter.rs` implementing
-   `TupleStream`.
+   `TupleStream`, `holdings` included: what the stream holds, and
+   its operands' holdings.
 3. Add the dispatch arm in `interpret()`.
 4. Update `compile.rs` if any AST node should emit the new
    opcode.
-5. Update `bounds.rs` if the new opcode is a barrier.
+5. Update `bounds.rs` if the new opcode is a barrier, so that
+   what its stream holds is declared.
 6. Add the opcode to the resource-bound formula and the
    `Op` enum's documentation in the comprehension spec
    §9.1.

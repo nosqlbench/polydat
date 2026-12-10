@@ -28,8 +28,22 @@
 //!
 //! Predicates and non-`Lex` orders evaluate as a traversal evaluates
 //! them, in the empty scope: a filter through [`CompiledPredicate`],
-//! and an order through [`evaluate_indexed`] over its input, so a
-//! stream and a traversal of one comprehension yield the same tuples.
+//! and an order through
+//! [`evaluate_indexed`](crate::iteration::comprehension::runtime::evaluate_indexed)
+//! over its input, so a stream and a traversal of one comprehension
+//! yield the same tuples.
+//!
+//! ## What a stream holds
+//!
+//! Three streams hold tuples, each declared by its op and bounded by
+//! [`check_bounds`](super::bounds::check_bounds)
+//! (comprehension_forms.md §6.2, §6.3, §9.3): a non-`Lex` order holds
+//! its selection and whatever its input's evaluation holds, a cycle
+//! zip holds the operands its plan buffers, and a cartesian whose
+//! op says [`CartesianHold::Cached`] holds the operands after its
+//! first. [`TupleStream::holdings`] reports what a running stream
+//! holds in each, as a [`Holding`] naming the op, so a declared bound
+//! can be checked against an execution.
 
 use std::cell::OnceCell;
 
@@ -38,7 +52,7 @@ use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::metadata::{CycleOperand, cycle_length};
 use crate::iteration::comprehension::predicate::CompiledPredicate;
 use crate::iteration::comprehension::runtime::{
-    IndexedTuples, RuntimeError, RuntimeTuple, evaluate_indexed,
+    IndexedTuples, RuntimeError, RuntimeTuple, evaluate_indexed_tree,
 };
 use crate::iteration::comprehension::source::{LiteralValue, Source};
 use crate::iteration::comprehension::strategies::{Tuple, TupleValue};
@@ -46,8 +60,48 @@ use crate::iteration::comprehension::strategy::ZipMode;
 use crate::iteration::comprehension::surfaces::tuple_value_to_polydat_value;
 use crate::kernel::interp::NoScope;
 
-use super::op::{Op, OrderStreamingKind};
+use super::op::{CartesianHold, Op, OrderStreamingKind};
 use super::program::Program;
+
+/// What one stream of a running program holds: the tuples a barrier
+/// or a buffer has taken in and keeps (comprehension_forms.md §6.3,
+/// §9.3).
+///
+/// [`TupleStream::holdings`] reports one for each stream that holds
+/// anything. `op_index` is the position of the stream's op in the
+/// [`Program`], which is where
+/// [`check_bounds`](super::bounds::check_bounds) declares that op's
+/// working set ([`Bound::op_index`](super::bounds::Bound::op_index)),
+/// so the two are compared op by op
+/// ([`ResourceBound::working_set_at`](super::bounds::ResourceBound::working_set_at)).
+///
+/// A stream fills what it holds once, on its first pull, and keeps it
+/// until it is dropped (a rewind replays it), so what a stream reports
+/// after it has dispensed is the most it held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holding {
+    /// The position in the program of the op whose stream holds the
+    /// tuples.
+    pub op_index: usize,
+    /// Which kind of working set it is.
+    pub kind: HoldingKind,
+    /// How many tuples it holds. For an order this counts the
+    /// positions it selected as well, one per tuple it emits
+    /// ([`IndexedTuples::held`]).
+    pub tuples: u64,
+}
+
+/// The kinds of working set a stream holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldingKind {
+    /// A non-`Lex` order: its selection, and what the evaluation of
+    /// its input holds.
+    OrderMaterialize,
+    /// A cycle zip: the operands it buffered.
+    ZipCycle,
+    /// A cartesian: the cached operands after its first.
+    CartesianCache,
+}
 
 /// A lazy tuple stream — `advance` returns the next tuple, `None`
 /// when the stream is exhausted, or the error it found, at the point
@@ -75,6 +129,13 @@ pub trait TupleStream {
         let _ = i;
         None
     }
+
+    /// Append what this stream and the streams beneath it hold now,
+    /// one [`Holding`] per stream that holds any tuple. A stream that
+    /// has not been pulled holds nothing yet; one that has run reports
+    /// the most it held, since nothing it holds is released before it
+    /// is dropped. This reads the stream and changes nothing.
+    fn holdings(&self, out: &mut Vec<Holding>);
 }
 
 /// Append `tuple`'s bindings to `out`.
@@ -87,23 +148,29 @@ fn extend(out: &mut Tuple, tuple: Tuple) {
 type BoxedStream = Box<dyn TupleStream>;
 
 /// Interpret a compiled `Program` and return the result
-/// stream. Per comprehension_forms.md §9.1 the final opcode must be
-/// `Op::Dispense`; if it's missing the function panics
-/// (programs not produced by the compiler are caller-error).
+/// stream. A program comes only from the compiler
+/// ([`compile`](super::compile::compile)), over a validated tree, so
+/// its ops balance and end in `Op::Dispense` (comprehension_forms.md
+/// §9.1, §9.6).
 pub fn interpret(program: &Program) -> BoxedStream {
     let mut stack: Vec<BoxedStream> = Vec::new();
-    for op in program.ops() {
+    for (op_index, op) in program.ops().iter().enumerate() {
         match op {
             Op::PushClause { name, source } => {
                 stack.push(Box::new(ClauseStream::new(name.clone(), source.clone())));
             }
-            Op::Cartesian { n } => {
+            Op::Cartesian { n, hold } => {
                 let children = pop_n(&mut stack, *n);
-                stack.push(Box::new(CartesianStream::new(children)));
+                stack.push(Box::new(CartesianStream::new(children, *hold, op_index)));
             }
             Op::Zip { n, mode, operands } => {
                 let children = pop_n(&mut stack, *n);
-                stack.push(Box::new(ZipStream::new(children, *mode, operands.clone())));
+                stack.push(Box::new(ZipStream::new(
+                    children,
+                    *mode,
+                    operands.clone(),
+                    op_index,
+                )));
             }
             Op::Union { n } => {
                 let children = pop_n(&mut stack, *n);
@@ -130,6 +197,7 @@ pub fn interpret(program: &Program) -> BoxedStream {
             } => {
                 stack.push(Box::new(OrderMaterializeStream::new(
                     Comprehension::order_seeded((**input).clone(), *strategy, *truncation, *seed),
+                    op_index,
                 )));
             }
             Op::Dispense => {
@@ -176,24 +244,40 @@ enum ClauseValues {
     Exhausted,
 }
 
+/// How many tuples the stream of a clause over `source` dispenses:
+/// a literal's values, a range's steps, and nothing for any other
+/// source, which a stream does not evaluate ([`ClauseStream`]).
+pub(super) fn clause_stream_len(source: &Source) -> u64 {
+    match source {
+        Source::Literal { values } => values.len() as u64,
+        Source::IntRange { lo, hi, step } => {
+            if hi <= lo {
+                0
+            } else {
+                ((i128::from(*hi) - i128::from(*lo)) as u128).div_ceil((*step).max(1) as u128)
+                    as u64
+            }
+        }
+        _ => 0,
+    }
+}
+
 impl ClauseStream {
     fn new(name: String, source: Source) -> Self {
+        let len = clause_stream_len(&source);
         let values = match source {
             Source::Literal { values } => ClauseValues::LiteralList(values),
-            Source::IntRange { lo, hi, step } => {
-                let step = step.max(1);
-                let len = if hi <= lo {
-                    0
-                } else {
-                    ((i128::from(hi) - i128::from(lo)) as u128).div_ceil(step as u128) as u64
-                };
-                ClauseValues::IntRange { lo, step, len }
-            }
+            Source::IntRange { lo, step, .. } => ClauseValues::IntRange {
+                lo,
+                step: step.max(1),
+                len,
+            },
             // Generator / WorkloadParamList: a context-free one is a
-            // literal by the time the IR is compiled, and a
-            // context-required one is refused by `from_ast`
-            // (`ValidationError::ContextRequired`); a hand-built
-            // program carrying one dispenses nothing.
+            // literal by the time the stream surface compiles the IR,
+            // and a context-required one is refused by `from_ast`
+            // (`ValidationError::ContextRequired`); a program compiled
+            // from a validated tree that still carries one dispenses
+            // nothing for it.
             // ContinuousInterval / Distribution: must be sampled
             // via an enclosing order; bare clause is not pulled
             // in valid programs.
@@ -243,6 +327,8 @@ impl TupleStream for ClauseStream {
         };
         Some(Tuple::new().with(self.name.clone(), value))
     }
+
+    fn holdings(&self, _out: &mut Vec<Holding>) {}
 }
 
 fn literal_to_tuple_value(lv: &LiteralValue) -> TupleValue {
@@ -263,14 +349,23 @@ fn literal_to_tuple_value(lv: &LiteralValue) -> TupleValue {
 ///
 /// When every child is addressable, the tuple at position `i` is
 /// its children's tuples at the mixed-radix digits of `i`, and the
-/// stream holds nothing but its position. Otherwise the first advance
-/// pulls child 0 once and children 1..N to exhaustion, caching them,
-/// and later advances iterate over the cached cross product. Whether
-/// the children are addressable is asked when the stream is first
-/// pulled or addressed, since an order child knows only once it has
-/// selected.
+/// stream holds nothing but its position. Whether the children are
+/// addressable is asked when the stream is first pulled or addressed,
+/// since an order child knows only once it has selected.
+///
+/// Otherwise what happens is what the op declared ([`CartesianHold`]).
+/// Under `Cached` the first advance pulls child 0 once and children
+/// 1..N to exhaustion, caching them, and later advances iterate over
+/// the cached cross product. Under `Positional` a child that is not
+/// addressable is an order that failed to evaluate, and the stream
+/// finds that error without caching anything
+/// ([`unaddressed`](Self::unaddressed)).
 struct CartesianStream {
     children: Vec<BoxedStream>,
+    /// How the op declared the later children are held.
+    hold: CartesianHold,
+    /// The op's position in the program.
+    op_index: usize,
     /// Every child's tuple count and their product, when every child is
     /// addressable and the product fits; decided on first use.
     shape: OnceCell<Option<(Vec<u64>, u64)>>,
@@ -292,10 +387,12 @@ struct CartesianStream {
 }
 
 impl CartesianStream {
-    fn new(children: Vec<BoxedStream>) -> Self {
+    fn new(children: Vec<BoxedStream>, hold: CartesianHold, op_index: usize) -> Self {
         let n = children.len();
         Self {
             children,
+            hold,
+            op_index,
             shape: OnceCell::new(),
             pos: 0,
             cached: Vec::with_capacity(n.saturating_sub(1)),
@@ -344,6 +441,47 @@ impl CartesianStream {
         }
         Ok(())
     }
+
+    /// The outcome of a stream the op declared positional whose
+    /// children are not all addressable: one of them is an order that
+    /// failed to evaluate, and this is that error, found by pulling
+    /// the unaddressable children in order and holding nothing. As on
+    /// the cached path, an empty child before the failing one empties
+    /// the product and the children after it are never evaluated.
+    fn unaddressed(&mut self) -> Result<Option<Tuple>, RuntimeError> {
+        let found = self.find_unaddressed();
+        match found {
+            // The children start again, so a later pull finds the same
+            // error.
+            Err(_) => self.children.iter_mut().for_each(|c| c.rewind()),
+            Ok(()) => self.done = true,
+        }
+        found.map(|()| None)
+    }
+
+    /// `Err` with the first error a child that is not addressable ends
+    /// with; `Ok` when an empty child comes before any error.
+    fn find_unaddressed(&mut self) -> Result<(), RuntimeError> {
+        for child in &mut self.children {
+            match child.indexed_len() {
+                Some(0) => return Ok(()),
+                Some(_) => continue,
+                None => {}
+            }
+            let mut any = false;
+            while child.advance()?.is_some() {
+                any = true;
+            }
+            if !any {
+                return Ok(());
+            }
+        }
+        Err(RuntimeError::UnsupportedShape(
+            "a cartesian compiled to read its operands by position has an operand \
+             that is not addressed by position"
+                .to_string(),
+        ))
+    }
 }
 
 impl TupleStream for CartesianStream {
@@ -372,7 +510,18 @@ impl TupleStream for CartesianStream {
 
     fn rewind(&mut self) {
         self.pos = 0;
-        if self.shape().is_some() || !self.initialized || self.children.is_empty() {
+        if self.shape().is_some() || self.children.is_empty() {
+            return;
+        }
+        if self.hold == CartesianHold::Positional {
+            // The stream found a child's error, or an empty child
+            // before it: every child starts again and so does the
+            // search.
+            self.children.iter_mut().for_each(|c| c.rewind());
+            self.done = false;
+            return;
+        }
+        if !self.initialized {
             return;
         }
         self.children[0].rewind();
@@ -382,6 +531,20 @@ impl TupleStream for CartesianStream {
         self.done = false;
     }
 
+    fn holdings(&self, out: &mut Vec<Holding>) {
+        let tuples: u64 = self.cached.iter().map(|v| v.len() as u64).sum();
+        if tuples > 0 {
+            out.push(Holding {
+                op_index: self.op_index,
+                kind: HoldingKind::CartesianCache,
+                tuples,
+            });
+        }
+        for child in &self.children {
+            child.holdings(out);
+        }
+    }
+
     fn advance(&mut self) -> Result<Option<Tuple>, RuntimeError> {
         if self.shape().is_some() {
             let t = self.tuple_at(self.pos);
@@ -389,6 +552,12 @@ impl TupleStream for CartesianStream {
                 self.pos += 1;
             }
             return Ok(t);
+        }
+        if self.done {
+            return Ok(None);
+        }
+        if self.hold == CartesianHold::Positional {
+            return self.unaddressed();
         }
         if !self.initialized {
             // The first axis is pulled before the later axes are
@@ -491,6 +660,8 @@ struct ZipStream {
     failed: Option<RuntimeError>,
     initialized: bool,
     done: bool,
+    /// The op's position in the program.
+    op_index: usize,
 }
 
 /// How a cycle zip holds one operand.
@@ -504,11 +675,17 @@ enum Hold {
 }
 
 impl ZipStream {
-    fn new(children: Vec<BoxedStream>, mode: ZipMode, plan: Vec<CycleOperand>) -> Self {
+    fn new(
+        children: Vec<BoxedStream>,
+        mode: ZipMode,
+        plan: Vec<CycleOperand>,
+        op_index: usize,
+    ) -> Self {
         Self {
             children,
             mode,
             plan,
+            op_index,
             holds: Vec::new(),
             streamed: None,
             streamed_len: None,
@@ -681,6 +858,27 @@ impl ZipStream {
 }
 
 impl TupleStream for ZipStream {
+    fn holdings(&self, out: &mut Vec<Holding>) {
+        let tuples: u64 = self
+            .holds
+            .iter()
+            .map(|hold| match hold {
+                Hold::Buffered(buf) => buf.len() as u64,
+                Hold::Indexed(_) | Hold::Streamed => 0,
+            })
+            .sum();
+        if tuples > 0 {
+            out.push(Holding {
+                op_index: self.op_index,
+                kind: HoldingKind::ZipCycle,
+                tuples,
+            });
+        }
+        for child in &self.children {
+            child.holdings(out);
+        }
+    }
+
     fn advance(&mut self) -> Result<Option<Tuple>, RuntimeError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
@@ -826,6 +1024,12 @@ impl TupleStream for UnionStream {
         }
         None
     }
+
+    fn holdings(&self, out: &mut Vec<Holding>) {
+        for child in &self.children {
+            child.holdings(out);
+        }
+    }
 }
 
 // ---- FilterStream ----
@@ -867,6 +1071,10 @@ impl TupleStream for FilterStream {
 
     fn rewind(&mut self) {
         self.inner.rewind();
+    }
+
+    fn holdings(&self, out: &mut Vec<Holding>) {
+        self.inner.holdings(out);
     }
 }
 
@@ -920,15 +1128,22 @@ impl TupleStream for OrderStreamingStream {
         }
         self.inner.tuple_at(i)
     }
+
+    fn holdings(&self, out: &mut Vec<Holding>) {
+        self.inner.holdings(out);
+    }
 }
 
 // ---- OrderMaterializeStream ----
 
 /// MATERIALIZATION BARRIER. On first advance the order is evaluated as
-/// a traversal evaluates it ([`evaluate_indexed`]), in the empty
-/// scope: the strategy selects positions from the input's evaluated
-/// shape and length, and V4 refuses an input shape the strategy does
-/// not accept.
+/// a traversal evaluates it
+/// ([`evaluate_indexed`](crate::iteration::comprehension::runtime::evaluate_indexed)),
+/// in the empty scope: the strategy selects positions from the input's
+/// evaluated shape and length, and V4 refuses an input shape the
+/// strategy does not accept. The order is a subtree of the validated
+/// tree the program was compiled from, which is the validation its
+/// evaluation rests on.
 ///
 /// Over an addressable input (R2) the stream holds only the selection
 /// and computes each selected tuple as it is emitted; over any other
@@ -943,20 +1158,23 @@ struct OrderMaterializeStream {
     /// first pull or address.
     selected: OnceCell<Result<IndexedTuples, RuntimeError>>,
     pos: u64,
+    /// The op's position in the program.
+    op_index: usize,
 }
 
 impl OrderMaterializeStream {
-    fn new(order: Comprehension) -> Self {
+    fn new(order: Comprehension, op_index: usize) -> Self {
         Self {
             order,
             selected: OnceCell::new(),
             pos: 0,
+            op_index,
         }
     }
 
     fn selected(&self) -> &Result<IndexedTuples, RuntimeError> {
         self.selected
-            .get_or_init(|| evaluate_indexed(&self.order, &NoScope::new()))
+            .get_or_init(|| evaluate_indexed_tree(&self.order, &NoScope::new()))
     }
 }
 
@@ -989,6 +1207,22 @@ impl TupleStream for OrderMaterializeStream {
                 .collect(),
         })
     }
+
+    fn holdings(&self, out: &mut Vec<Holding>) {
+        // An order that has not been evaluated holds nothing, and
+        // asking must not evaluate it.
+        let Some(Ok(selected)) = self.selected.get() else {
+            return;
+        };
+        let tuples = selected.held();
+        if tuples > 0 {
+            out.push(Holding {
+                op_index: self.op_index,
+                kind: HoldingKind::OrderMaterialize,
+                tuples,
+            });
+        }
+    }
 }
 
 /// A traversal's value as the streams carry it: an integer as a
@@ -1012,8 +1246,13 @@ fn stream_value(value: &Value) -> TupleValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iteration::comprehension::ir::compile;
     use crate::iteration::comprehension::strategy::StrategyName;
+    use crate::iteration::comprehension::validate::{Mode, validate};
+
+    /// The program of `ast`, validated first, as every program is.
+    fn compile(ast: &Comprehension) -> Program {
+        crate::iteration::comprehension::ir::compile(&validate(ast, Mode::Permissive).unwrap())
+    }
 
     fn clause(name: &str, vs: &[i64]) -> Comprehension {
         Comprehension::clause(
@@ -1296,5 +1535,133 @@ mod tests {
         assert_eq!(stream.indexed_len(), Some(6));
         let at: Vec<Tuple> = (0..6).map(|i| stream.tuple_at(i).unwrap()).collect();
         assert_eq!(collect(&mut stream), at);
+    }
+
+    fn held(stream: &BoxedStream) -> Vec<Holding> {
+        let mut out = Vec::new();
+        stream.holdings(&mut out);
+        out
+    }
+
+    /// A stream holds nothing until it is pulled, and afterwards what
+    /// its op declared: an order its selection, a cycle zip its
+    /// buffered operands, a cartesian its cache.
+    #[test]
+    fn a_stream_reports_what_each_op_holds() {
+        let ast = Comprehension::cartesian(vec![
+            clause("a", &[1, 2]),
+            kept("b", &[1, 2, 3]),
+            Comprehension::order(
+                clause("c", &[1, 2, 3, 4, 5]),
+                StrategyName::Shuffle,
+                Some(2),
+            ),
+            Comprehension::zip(
+                vec![kept("d", &[1, 2, 3, 4]), kept("e", &[7, 8])],
+                ZipMode::Cycle,
+            ),
+        ]);
+        let program = compile(&ast);
+        let position = |wanted: fn(&Op) -> bool| {
+            program
+                .ops()
+                .iter()
+                .position(wanted)
+                .expect("the op is compiled")
+        };
+        let mut stream = interpret(&program);
+        assert!(held(&stream).is_empty());
+        assert_eq!(collect(&mut stream).len(), 2 * 3 * 2 * 4);
+        let mut holdings = held(&stream);
+        holdings.sort_by_key(|h| h.op_index);
+        assert_eq!(
+            holdings,
+            vec![
+                Holding {
+                    op_index: position(|op| matches!(op, Op::OrderMaterialize { .. })),
+                    kind: HoldingKind::OrderMaterialize,
+                    tuples: 2,
+                },
+                Holding {
+                    op_index: position(|op| matches!(op, Op::Zip { .. })),
+                    kind: HoldingKind::ZipCycle,
+                    tuples: 2,
+                },
+                // The cache: `b`'s three survivors, `c`'s two selected
+                // tuples, and the zip's four.
+                Holding {
+                    op_index: position(|op| matches!(op, Op::Cartesian { .. })),
+                    kind: HoldingKind::CartesianCache,
+                    tuples: 3 + 2 + 4,
+                },
+            ]
+        );
+        // A replay dispenses from what is held and holds no more.
+        stream.rewind();
+        assert_eq!(collect(&mut stream).len(), 2 * 3 * 2 * 4);
+        let mut again = held(&stream);
+        again.sort_by_key(|h| h.op_index);
+        assert_eq!(again, holdings);
+    }
+
+    /// A cartesian the compiler declared positional, one of whose
+    /// operands is an order that fails to evaluate, ends with that
+    /// error on every pull and caches nothing on the way to it. An
+    /// empty operand before the failing one empties the product, and
+    /// the failing one is never an error.
+    #[test]
+    fn a_positional_cartesian_finds_a_failing_operand_without_caching() {
+        let failing = || {
+            Comprehension::order(
+                Comprehension::zip(
+                    vec![clause("x", &[1, 2, 3, 4]), clause("y", &[1, 2])],
+                    ZipMode::Strict,
+                ),
+                StrategyName::Shuffle,
+                Some(3),
+            )
+        };
+        let positional = |program: &Program| {
+            program.ops().iter().any(|op| {
+                matches!(
+                    op,
+                    Op::Cartesian {
+                        hold: CartesianHold::Positional,
+                        ..
+                    }
+                )
+            })
+        };
+        let ast = Comprehension::cartesian(vec![
+            clause("a", &[1, 2]),
+            clause("b", &[1, 2, 3]),
+            failing(),
+        ]);
+        let program = compile(&ast);
+        assert!(positional(&program), "{:?}", program.ops());
+        let mut stream = interpret(&program);
+        assert_eq!(stream.indexed_len(), None);
+        for _ in 0..2 {
+            assert!(matches!(
+                stream.advance(),
+                Err(RuntimeError::ZipLengthMismatch { .. })
+            ));
+            assert!(held(&stream).is_empty());
+        }
+        stream.rewind();
+        assert!(matches!(
+            stream.advance(),
+            Err(RuntimeError::ZipLengthMismatch { .. })
+        ));
+
+        let emptied = Comprehension::cartesian(vec![clause("a", &[]), failing()]);
+        let program = compile(&emptied);
+        assert!(positional(&program), "{:?}", program.ops());
+        let mut stream = interpret(&program);
+        for _ in 0..2 {
+            assert!(matches!(stream.advance(), Ok(None)));
+        }
+        stream.rewind();
+        assert!(matches!(stream.advance(), Ok(None)));
     }
 }

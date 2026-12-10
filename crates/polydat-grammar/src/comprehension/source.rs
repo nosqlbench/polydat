@@ -175,20 +175,57 @@ impl Source {
     /// leaves are bound, and is read when the source is evaluated. The
     /// cursor form `all(<cursor>)` reads the cursor's extent outputs
     /// ([`cursor_extent_names`]), not a value named after the cursor.
+    /// A projection that is the whole source (`rows.partitions`) reads
+    /// the wire its levels flatten to ([`whole_projection`]), not the
+    /// name the projection is taken of.
     pub fn names_read(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match self {
             Source::WorkloadParamList { name, .. } => {
                 crate::refs::collect_string_interpolation_refs(&format!("{{{name}}}"), &mut out);
             }
-            Source::Generator { expr, .. } => match all_cursor_argument(expr) {
-                Some(cursor) => out.extend(cursor_extent_names(cursor)),
-                None => out.extend(self.referenced_names()),
-            },
+            Source::Generator { expr, .. } => {
+                if let Some(cursor) = all_cursor_argument(expr) {
+                    out.extend(cursor_extent_names(cursor));
+                } else if let Some(projection) = whole_projection(expr) {
+                    out.insert(projection.wire());
+                } else {
+                    out.extend(self.referenced_names());
+                }
+            }
             Source::Literal { .. }
             | Source::IntRange { .. }
             | Source::ContinuousInterval { .. }
             | Source::Distribution { .. } => {}
+        }
+        out
+    }
+
+    /// The projection this source is, when it is one whole
+    /// ([`whole_projection`]): `rows.partitions` in `p in
+    /// rows.partitions`.
+    pub fn projection(&self) -> Option<crate::refs::ProjectionRef> {
+        match self {
+            Source::Generator { expr, .. } => whole_projection(expr),
+            _ => None,
+        }
+    }
+
+    /// The projections a generator expression reads inside itself,
+    /// where the source is not one projection whole: `rows.cursor` in
+    /// `subdivide(rows.cursor, 4)`. A source is evaluated from the names
+    /// of its scope, and a projection is a name of that scope only as a
+    /// whole source, so these read nothing; the compile refuses them.
+    pub fn inner_projections(&self) -> Vec<crate::refs::ProjectionRef> {
+        let Source::Generator { expr, .. } = self else {
+            return Vec::new();
+        };
+        if whole_projection(expr).is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Ok(parsed) = crate::lexer::lex(expr).and_then(crate::parser::parse_expression) {
+            crate::refs::collect_projection_refs(&parsed, &mut out);
         }
         out
     }
@@ -284,6 +321,29 @@ pub fn all_cursor_argument(text: &str) -> Option<&str> {
     (starts && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(cursor)
 }
 
+// ── a projection as a whole source (for_traversal.md §3.3) ──
+
+/// The projection `text` is when it is one dotted name and nothing
+/// else, whitespace aside: `rows.partitions`, `q.cursor.idx`. Each level
+/// is an identifier. `None` for any other text, a number such as `1.5`
+/// and a range such as `a..b` included. The projection's span is the
+/// start of `text`, which is all a source's text knows of its position.
+pub fn whole_projection(text: &str) -> Option<crate::refs::ProjectionRef> {
+    let is_ident = |level: &str| {
+        let mut chars = level.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let (base, path) = text.trim().split_once('.')?;
+    (is_ident(base) && path.split('.').all(is_ident)).then(|| crate::refs::ProjectionRef {
+        base: base.to_string(),
+        path: path.to_string(),
+        span: crate::lexer::Span { line: 1, col: 1 },
+    })
+}
+
 /// The auxiliary outputs a `cursor <name> = ...` declaration compiles
 /// to, holding its extent: `[start, end]`. `all(<cursor>)` reads these.
 pub fn cursor_extent_names(cursor: &str) -> [String; 2] {
@@ -338,6 +398,33 @@ mod tests {
                 cardinality_hint: None,
             }),
             ["n"]
+        );
+        assert_eq!(
+            names(Source::Generator {
+                expr: " rows.partitions ".into(),
+                cardinality_hint: None,
+            }),
+            ["rows__partitions"]
+        );
+        assert_eq!(
+            whole_projection("q.cursor.idx").map(|p| (p.base.clone(), p.path.clone(), p.wire())),
+            Some(("q".into(), "cursor.idx".into(), "q__cursor__idx".into()))
+        );
+        for not_one in ["1.5", "a..b", "a.", ".b", "f(a.b)", "a.b + 1", "rows"] {
+            assert_eq!(whole_projection(not_one), None, "{not_one}");
+        }
+        let inner = Source::Generator {
+            expr: "subdivide(rows.cursor, 4)".into(),
+            cardinality_hint: None,
+        };
+        assert_eq!(inner.projection(), None);
+        assert_eq!(
+            inner
+                .inner_projections()
+                .iter()
+                .map(|p| p.dotted())
+                .collect::<Vec<_>>(),
+            ["rows.cursor"]
         );
         assert_eq!(all_cursor_argument("all(1)"), None);
         assert_eq!(all_cursor_argument("all(a, b)"), None);

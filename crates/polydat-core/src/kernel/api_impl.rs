@@ -62,6 +62,8 @@ impl Construction for PolydatKernel {
 
     fn root(matter: crate::kernel::subcontext::PolydatMatter<'_>) -> Result<Self, Self::Error> {
         use crate::kernel::subcontext::PolydatMatterInner;
+        // The compile's events go to the log the matter was given.
+        let log = matter.log;
         match matter.inner {
             PolydatMatterInner::Source(s) => {
                 let options = crate::dsl::compile::CompileOptions {
@@ -77,12 +79,13 @@ impl Construction for PolydatKernel {
                     cursor_limit: s.options.cursor_limit,
                     input_variance: s.options.input_variance,
                     inferred_externs: Vec::new(),
+                    cell_externs: Vec::new(),
                     ledger: None,
                     resources: None,
                     engine: crate::Engine::default(),
                 };
                 crate::dsl::compile::compile_polydat_interpreter_with_options(
-                    &s.body, &options, None,
+                    &s.body, &options, log,
                 )
                 .map_err(|e| crate::kernel::subcontext::ContractViolation::Compile(e.to_string()))
             }
@@ -107,11 +110,12 @@ impl Construction for PolydatKernel {
                     cursor_limit: None,
                     input_variance: s.options.input_variance,
                     inferred_externs: Vec::new(),
+                    cell_externs: Vec::new(),
                     ledger: None,
                     resources: None,
                     engine: crate::Engine::default(),
                 };
-                crate::dsl::compile::compile_ast_interpreter_with_options(&file, "", &options, None)
+                crate::dsl::compile::compile_ast_interpreter_with_options(&file, "", &options, log)
                     .map_err(|e| {
                         crate::kernel::subcontext::ContractViolation::Compile(e.to_string())
                     })
@@ -188,7 +192,9 @@ impl crate::kernel::Kernel for PolydatKernel {
             .into_iter()
             .enumerate()
             .filter(|(i, _)| program.input_kind(*i) != Some(crate::kernel::InputKind::Coordinate))
-            .filter_map(|(i, name)| Metadata::input_port_type_by_idx(self, i).map(|t| (name, t)))
+            // The type the input reports: for a converted input, what
+            // its readers read, not its `Dyn` slot.
+            .filter_map(|(_, name)| program.input_port_type(&name).map(|t| (name, t)))
             .collect()
     }
     fn cursor_schemas(&self) -> &[crate::iteration::source::SourceSchema] {

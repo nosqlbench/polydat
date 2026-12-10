@@ -382,8 +382,8 @@ impl TileLowering {
                         .extend(super::traversal::warning_events(source, &warnings));
                     self.check_bounded(&comprehension, &source.to_text())?;
                     self.check_predicates(&comprehension, &source.to_text())?;
-                    let stream =
-                        StreamerValue::new(source.to_text(), comprehension.clone()).to_json();
+                    let stream = StreamerValue::new(source.to_text(), comprehension.tree().clone())
+                        .to_json();
                     let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, None);
                     let elements =
                         super::traversal::element_types(&comprehension, &mut probe, &|_| None)

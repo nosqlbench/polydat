@@ -91,6 +91,11 @@ impl Traversed {
 /// Evaluate `ast` in `scope` with both traversal evaluators, held to
 /// each other, and report what each clause yielded and read as None.
 fn traverse(ast: &Comprehension, scope: &dyn Lookup, what: &str) -> Traversed {
+    let ast = &polydat::iteration::comprehension::validate(
+        ast,
+        polydat::iteration::comprehension::Mode::Permissive,
+    )
+    .unwrap_or_else(|e| panic!("{what}: {e}"));
     let (reported, none_reads) = evaluate_for_iteration_with_none_reads(ast, scope)
         .unwrap_or_else(|e| panic!("{what}: {e}"));
     let (materialized, materialized_none) =

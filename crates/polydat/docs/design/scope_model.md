@@ -147,8 +147,9 @@ type. The spawn binder (`kernel::bind_under`, whose wiring pass takes
 5. For a parent output that is backed by a parent input slot or is a `const`,
    copy the parent's current cell-aware lookup result into the child's
    input under the host-write rule. A declared input takes the value as it
-   is; an input whose type was inferred takes it converted through the
-   boundary adapter catalog. A value the input refuses fails binding with
+   is, as does a converted input, whose converter converts it; an input
+   whose type was inferred and is not converted takes it converted through
+   the boundary adapter catalog. A value the input refuses fails binding with
    `KernelError::Write(WriteError::FromParent { slot, expected, got })`
    ([input_variance.md](input_variance.md) §7). A coordinate is never
    copied.
@@ -380,8 +381,13 @@ The hash covers:
 - every `for` traversal in document order: its comprehension as written
   and its body program's canonical hash.
 
+The order of `cursor` declarations is covered, because it is part of
+what the program does: when no cursor of a traversal body has a narrower
+slice than another, an activation takes the first-declared cursor's
+slice, and that cursor is the first a failure names.
+
 The hash excludes the source text, comments, whitespace, the order of
-declarations, the diagnostic context label, the engine, the tree's compile ledger and
+bindings and of input declarations, the diagnostic context label, the engine, the tree's compile ledger and
 resource scope, and every value a kernel holds at run time: coordinates,
 extern writes, cell contents, and the values `const` bindings take at
 initialization. A `const` whose expression reads an extern is covered by

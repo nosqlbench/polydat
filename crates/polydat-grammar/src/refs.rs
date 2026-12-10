@@ -109,6 +109,96 @@ pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
+/// One projection an expression reads: a dotted name (`rows.partitions`,
+/// `q.cursor.idx`), which names the wire its levels flatten to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionRef {
+    /// The name the projection is taken of, the first level: `rows`.
+    pub base: String,
+    /// The levels after it, joined as written: `partitions`,
+    /// `cursor.idx`.
+    pub path: String,
+    /// Where the projection appears.
+    pub span: crate::lexer::Span,
+}
+
+impl ProjectionRef {
+    /// The projection a parsed field access is. The parser flattens the
+    /// levels before the last into the access's `source` (`q.cursor.idx`
+    /// is `q__cursor` and `idx`), and this reads them back.
+    pub fn of_field_access(source: &str, field: &str, span: crate::lexer::Span) -> Self {
+        let (base, mid) = match source.split_once("__") {
+            Some((base, mid)) => (base, Some(mid.replace("__", "."))),
+            None => (source, None),
+        };
+        ProjectionRef {
+            base: base.to_string(),
+            path: match mid {
+                Some(mid) => format!("{mid}.{field}"),
+                None => field.to_string(),
+            },
+            span,
+        }
+    }
+
+    /// The wire the projection reads: its levels joined by `__`, the
+    /// field-access rule (`rows__partitions`, `q__cursor__idx`).
+    pub fn wire(&self) -> String {
+        projection_wire_name(&self.base, &self.path)
+    }
+
+    /// The projection as written: `rows.partitions`.
+    pub fn dotted(&self) -> String {
+        format!("{}.{}", self.base, self.path)
+    }
+}
+
+/// The wire a projection of `base` by the dotted `path` reads.
+pub fn projection_wire_name(base: &str, path: &str) -> String {
+    format!("{base}__{}", path.replace('.', "__"))
+}
+
+/// Walk a parsed [`Expr`], appending every projection it reads to
+/// `out`, in the order they appear. An interpolated string's
+/// placeholders are not expressions of this walk and contribute none.
+pub fn collect_projection_refs(expr: &Expr, out: &mut Vec<ProjectionRef>) {
+    match expr {
+        Expr::FieldAccess {
+            source,
+            field,
+            span,
+        } => {
+            out.push(ProjectionRef::of_field_access(source, field, *span));
+        }
+        Expr::Call(call) => {
+            for arg in &call.args {
+                let inner = match arg {
+                    Arg::Positional(e) => e,
+                    Arg::Named(_, e) => e,
+                };
+                collect_projection_refs(inner, out);
+            }
+        }
+        Expr::BinOp(lhs, _, rhs) => {
+            collect_projection_refs(lhs, out);
+            collect_projection_refs(rhs, out);
+        }
+        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
+            collect_projection_refs(inner, out);
+        }
+        Expr::ArrayLit(elems, _) => {
+            for e in elems {
+                collect_projection_refs(e, out);
+            }
+        }
+        Expr::Ident(..)
+        | Expr::For(_)
+        | Expr::StringLit(..)
+        | Expr::IntLit(..)
+        | Expr::FloatLit(..) => {}
+    }
+}
+
 /// Extract `{name}` interpolation references from a string
 /// literal's contents. Skips format specifiers (`{:05}`,
 /// `{:.2}`) and non-identifier bodies. This is the

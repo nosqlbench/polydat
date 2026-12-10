@@ -16,6 +16,25 @@
 //! mathematical definition. Over discrete inputs, the
 //! stratified positions are floored to integer indices.
 //!
+//! ## More samples than an axis has values
+//!
+//! A discrete axis of `size < n` cannot give each sample a value of
+//! its own, so the Latin property there is balance: each value is
+//! used `⌊n / size⌋` or `⌈n / size⌉` times. While some axis has at
+//! least `n` values (a continuous axis always does), that axis alone
+//! keeps the samples distinct, and each shorter axis takes its
+//! stratum modulo its size.
+//!
+//! When every axis is shorter than `n`, independent per-axis draws
+//! would repeat tuples, so the samples are the first `n` points of a
+//! **balanced enumeration** of the lattice (`balanced_point`): a
+//! bijection from `0..∏ sizes` onto the lattice every prefix of which
+//! uses each axis's values evenly. Each axis's values are then
+//! relabelled by a seeded permutation and the `n` points emitted in a
+//! seeded order. No tuple repeats, every axis stays balanced, and the
+//! untruncated order, which takes `n = ∏ sizes`, is a permutation of
+//! the whole lattice (comprehension_forms.md §3.6, §7.5 N2).
+//!
 //! 1-axis Lhs is degenerate (equivalent to Shuffle); the validator
 //! warns about the composition (§5.8, `validate.rs`).
 //!
@@ -134,6 +153,9 @@ pub(crate) fn try_lhs_multi_indices(
     let axis_sizes = axis_sizes_for(idx, dim);
 
     let mut rng = Prng::new(seed.unwrap_or(SEED).wrapping_add(n));
+    if axis_sizes.iter().all(|size| *size < n) {
+        return balanced_design(&axis_sizes, n, &mut rng);
+    }
     let mut per_axis_perms: Vec<Vec<u64>> = Vec::with_capacity(dim);
     for _ in 0..dim {
         let mut perm: Vec<u64> = crate::derive_support::try_buffer_for(n, "order lhs")?;
@@ -162,6 +184,80 @@ pub(crate) fn try_lhs_multi_indices(
         out.push(mi);
     }
     Ok(out)
+}
+
+/// `n` distinct multi-indices over a lattice every axis of which is
+/// shorter than `n` (so `n ≤ ∏ axis_sizes`, the caller's cap): the
+/// first `n` points of the balanced enumeration, each axis's values
+/// relabelled by a permutation drawn from `rng`, in an order drawn
+/// from `rng`. Each value of an axis of size `s` is used `⌊n / s⌋` or
+/// `⌈n / s⌉` times.
+fn balanced_design(axis_sizes: &[u64], n: u64, rng: &mut Prng) -> Result<Vec<MultiIndex>, String> {
+    let mut labels: Vec<Vec<u64>> = Vec::with_capacity(axis_sizes.len());
+    for size in axis_sizes {
+        let mut perm: Vec<u64> = crate::derive_support::try_buffer_for(*size, "order lhs")?;
+        perm.extend(0..*size);
+        rng.shuffle(&mut perm);
+        labels.push(perm);
+    }
+    let mut order: Vec<u64> = crate::derive_support::try_buffer_for(n, "order lhs")?;
+    order.extend(0..n);
+    rng.shuffle(&mut order);
+
+    let mut out = crate::derive_support::try_buffer_for(n, "order lhs")?;
+    for point in order {
+        let mut mi = balanced_point(axis_sizes, point);
+        for (value, relabel) in mi.iter_mut().zip(&labels) {
+            *value = relabel[*value as usize];
+        }
+        out.push(mi);
+    }
+    Ok(out)
+}
+
+/// Point `i` of the balanced enumeration of the lattice `axis_sizes`,
+/// for `i < ∏ axis_sizes`.
+///
+/// The enumeration is built one axis at a time. Let `S` be the
+/// product of the sizes before axis `k`, `s` that axis's size, and
+/// `L = lcm(S, s)`. Point `i` is point `i mod S` of the enumeration
+/// of the earlier axes, extended by the value `(i + ⌊i / L⌋) mod s`.
+///
+/// - **It is a bijection.** Two indices with the same point agree
+///   modulo `S`, hence modulo `g = gcd(S, s)`, so their block numbers
+///   `⌊i / L⌋`, both below `g`, agree modulo `g` and are equal; the
+///   indices then agree modulo `s` as well, hence modulo `L`, and lie
+///   in the same block, so they are equal.
+/// - **Every prefix is balanced on every axis.** On axis `k` each
+///   block of `L` indices is a rotation of `0, 1, …, s − 1` repeated,
+///   so whole blocks use each value equally and a partial block adds
+///   a run of consecutive values: counts differ by at most one. An
+///   earlier axis sees whole cycles of a balanced enumeration and
+///   then a prefix of one.
+fn balanced_point(axis_sizes: &[u64], i: u64) -> MultiIndex {
+    let mut mi: MultiIndex = vec![0; axis_sizes.len()];
+    let mut index = i;
+    for axis in (0..axis_sizes.len()).rev() {
+        let size = axis_sizes[axis];
+        // A product past `u64` is past every index, which leaves the
+        // index unreduced and its block number zero, as the exact
+        // product would.
+        let before = axis_sizes[..axis]
+            .iter()
+            .fold(1u64, |a, b| a.saturating_mul(*b));
+        let block = (before / gcd(before, size)).saturating_mul(size);
+        mi[axis] = ((index % size) + (index / block) % size) % size;
+        index %= before;
+    }
+    mi
+}
+
+/// The greatest common divisor of two positive integers.
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 /// The scale of a continuous code: a point of `[0, 1)` as a 53-bit
@@ -312,5 +408,138 @@ mod tests {
         assert_eq!(seeded, again);
         assert_ne!(seeded, default);
         assert_ne!(seeded, lhs_multi_indices(&idx, Some(12), Some(43)));
+    }
+
+    /// The multi-indices of `out` as a set, asserting none repeats.
+    fn distinct(out: &[MultiIndex]) -> std::collections::BTreeSet<MultiIndex> {
+        let set: std::collections::BTreeSet<MultiIndex> = out.iter().cloned().collect();
+        assert_eq!(set.len(), out.len(), "a tuple repeats: {out:?}");
+        set
+    }
+
+    /// The lattices the uniqueness tests cover: equal sizes, sizes
+    /// with a common factor, coprime sizes, a unit axis, three axes.
+    fn lattices() -> Vec<Vec<u64>> {
+        vec![
+            vec![4, 4],
+            vec![2, 4],
+            vec![4, 2],
+            vec![3, 5],
+            vec![6, 4],
+            vec![1, 7],
+            vec![2, 2, 2],
+            vec![4, 6, 9],
+            vec![3, 1, 3, 2],
+        ]
+    }
+
+    /// An untruncated `lhs` is a permutation of the lattice: every
+    /// multi-index exactly once (comprehension_forms.md §7.5 N2),
+    /// under the default seed and an authored one.
+    #[test]
+    fn an_untruncated_lhs_visits_every_tuple_exactly_once() {
+        for axis_sizes in lattices() {
+            let total: u64 = axis_sizes.iter().product();
+            let idx = IndexFn::Lattice {
+                axis_sizes: axis_sizes.clone(),
+            };
+            for seed in [None, Some(7), Some(u64::MAX)] {
+                let out = lhs_multi_indices(&idx, None, seed);
+                assert_eq!(out.len() as u64, total, "{axis_sizes:?}");
+                let set = distinct(&out);
+                assert!(
+                    set.iter()
+                        .all(|mi| mi.iter().zip(&axis_sizes).all(|(v, s)| v < s)),
+                    "{axis_sizes:?}: {out:?}"
+                );
+                let positions: Vec<u64> = Lhs.select(&idx, total, None, seed).iter().collect();
+                let mut sorted = positions.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..total).collect::<Vec<_>>(), "{axis_sizes:?}");
+                assert_eq!(out, lhs_multi_indices(&idx, None, seed), "deterministic");
+            }
+        }
+    }
+
+    /// A truncated `lhs/n` never repeats a tuple, whatever `n` is
+    /// against the axis sizes, and uses each axis's values evenly:
+    /// each value of an axis of size `s ≤ n` appears `⌊n / s⌋` or
+    /// `⌈n / s⌉` times, and no value of a longer axis appears twice.
+    #[test]
+    fn a_truncated_lhs_never_repeats_and_balances_every_axis() {
+        for axis_sizes in lattices() {
+            let total: u64 = axis_sizes.iter().product();
+            let idx = IndexFn::Lattice {
+                axis_sizes: axis_sizes.clone(),
+            };
+            for n in 1..=total {
+                for seed in [None, Some(11)] {
+                    let out = lhs_multi_indices(&idx, Some(n), seed);
+                    assert_eq!(out.len() as u64, n, "{axis_sizes:?} lhs/{n}");
+                    distinct(&out);
+                    for (axis, size) in axis_sizes.iter().enumerate() {
+                        let mut counts = vec![0u64; *size as usize];
+                        for mi in &out {
+                            counts[mi[axis] as usize] += 1;
+                        }
+                        let (low, high) = (n / size, n.div_ceil(*size));
+                        assert!(
+                            counts.iter().all(|c| *c == low || *c == high),
+                            "{axis_sizes:?} lhs/{n} axis {axis}: {counts:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A truncation past the lattice is the untruncated order.
+    #[test]
+    fn a_truncation_past_the_lattice_is_the_whole_lattice() {
+        let idx = IndexFn::Lattice {
+            axis_sizes: vec![4, 4],
+        };
+        assert_eq!(
+            lhs_multi_indices(&idx, Some(100), None),
+            lhs_multi_indices(&idx, None, None)
+        );
+    }
+
+    /// The balanced enumeration is a bijection onto the lattice, and
+    /// a product of sizes past `u64` leaves its first points defined.
+    #[test]
+    fn the_balanced_enumeration_is_a_bijection() {
+        for axis_sizes in lattices() {
+            let total: u64 = axis_sizes.iter().product();
+            let points: Vec<MultiIndex> =
+                (0..total).map(|i| balanced_point(&axis_sizes, i)).collect();
+            distinct(&points);
+        }
+        let wide = vec![u64::MAX / 2, 3, u64::MAX / 3, 5];
+        let points: Vec<MultiIndex> = (0..64).map(|i| balanced_point(&wide, i)).collect();
+        distinct(&points);
+        assert!(
+            points
+                .iter()
+                .all(|mi| mi.iter().zip(&wide).all(|(v, s)| v < s))
+        );
+    }
+
+    /// With every axis shorter than the draw count over many axes,
+    /// whose product is past `u64`, the design is distinct and
+    /// balanced.
+    #[test]
+    fn many_short_axes_stay_distinct() {
+        let axis_sizes = vec![2u64; 70];
+        let idx = IndexFn::Lattice {
+            axis_sizes: axis_sizes.clone(),
+        };
+        let out = lhs_multi_indices(&idx, Some(1000), None);
+        assert_eq!(out.len(), 1000);
+        distinct(&out);
+        for axis in 0..axis_sizes.len() {
+            let ones = out.iter().filter(|mi| mi[axis] == 1).count();
+            assert_eq!(ones, 500, "axis {axis}");
+        }
     }
 }

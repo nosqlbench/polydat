@@ -28,7 +28,7 @@ pub enum EventLevel {
 }
 
 /// A diagnostic event from the Polydat compilation pipeline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileEvent {
     /// DSL source parsed into AST.
     Parsed {
@@ -277,7 +277,7 @@ impl CompileEvent {
 }
 
 /// Collects diagnostic events during compilation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CompileEventLog {
     events: Vec<CompileEvent>,
 }
@@ -291,6 +291,31 @@ impl CompileEventLog {
     /// Record an event.
     pub fn push(&mut self, event: CompileEvent) {
         self.events.push(event);
+    }
+
+    /// Record every event of `other`, in its order, after this log's
+    /// own.
+    pub fn append(&mut self, other: CompileEventLog) {
+        self.events.extend(other.events);
+    }
+
+    /// Record the events of `other` that this log does not hold yet, in
+    /// `other`'s order: what a second compile of one program adds to the
+    /// log of the first. Each event of `other` is paired with one equal
+    /// event already here and only the unpaired ones are recorded, so
+    /// what both compiles report is listed once, what only the second
+    /// reports is added, and an event one compile reports twice is still
+    /// listed twice.
+    pub fn absorb(&mut self, other: CompileEventLog) {
+        let mut unpaired: Vec<usize> = (0..self.events.len()).collect();
+        for event in other.events {
+            match unpaired.iter().position(|&i| self.events[i] == event) {
+                Some(at) => {
+                    unpaired.swap_remove(at);
+                }
+                None => self.events.push(event),
+            }
+        }
     }
 
     /// Every event recorded, in order.
@@ -382,5 +407,63 @@ impl CompileEventLog {
             };
             format!("polydat[{tag}]: {msg}")
         }).collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warning(message: &str) -> CompileEvent {
+        CompileEvent::Warning {
+            message: message.to_string(),
+        }
+    }
+
+    fn log_of(events: &[CompileEvent]) -> CompileEventLog {
+        let mut log = CompileEventLog::new();
+        for event in events {
+            log.push(event.clone());
+        }
+        log
+    }
+
+    /// `absorb` lists what both logs report once, adds what only the
+    /// second reports, and keeps an event one log reports twice listed
+    /// twice.
+    #[test]
+    fn absorb_adds_only_what_is_not_already_listed() {
+        let parsed = CompileEvent::Parsed { statements: 2 };
+        let mut log = log_of(&[parsed.clone(), warning("a"), warning("a")]);
+
+        // The same compile again adds nothing.
+        log.absorb(log_of(&[parsed.clone(), warning("a"), warning("a")]));
+        assert_eq!(log.events(), &[parsed.clone(), warning("a"), warning("a")]);
+
+        // A third `a` is one more than is listed; `b` is new.
+        log.absorb(log_of(&[
+            warning("a"),
+            warning("b"),
+            warning("a"),
+            warning("a"),
+        ]));
+        assert_eq!(
+            log.events(),
+            &[
+                parsed,
+                warning("a"),
+                warning("a"),
+                warning("b"),
+                warning("a")
+            ]
+        );
+    }
+
+    /// `append` records every event of the other log after this one's.
+    #[test]
+    fn append_records_every_event() {
+        let mut log = log_of(&[warning("a")]);
+        log.append(log_of(&[warning("a"), warning("b")]));
+        assert_eq!(log.events(), &[warning("a"), warning("a"), warning("b")]);
     }
 }

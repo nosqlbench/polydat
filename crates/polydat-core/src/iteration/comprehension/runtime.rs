@@ -41,9 +41,13 @@
 //! ## What this owns
 //!
 //! [`evaluate_indexed`] is the public surface:
-//! `(algebra AST + scope) → IndexedTuples`, the tuples addressed by
-//! position and computed when asked for; [`evaluate_for_iteration`]
-//! computes them all. The tuples carry polydat [`Value`]s, which the
+//! `(validated algebra AST + scope) → IndexedTuples`, the tuples
+//! addressed by position and computed when asked for;
+//! [`evaluate_for_iteration`] computes them all. Every evaluator here
+//! takes a [`Validated`], which only
+//! [`validate`](crate::iteration::comprehension::validate()) produces
+//! from a tree, so none evaluates a tree no validation judged
+//! (comprehension_forms.md §9.6). The tuples carry polydat [`Value`]s, which the
 //! caller binds into a kernel over the body's program, one per tuple.
 //! [`evaluate_for_iteration_materialized`] is the reference the
 //! index-addressed evaluator is held to: every node materializes.
@@ -70,7 +74,7 @@ use std::sync::Arc;
 
 use crate::ast::Value;
 use crate::iteration::comprehension::ast::Comprehension;
-use crate::iteration::comprehension::cardinality::{Interval, ProductMeasure};
+use crate::iteration::comprehension::cardinality::{CardinalityClass, Interval, ProductMeasure};
 use crate::iteration::comprehension::eval_source::{EvalContext, NoneRead, evaluate_reading};
 use crate::iteration::comprehension::measure::AxisMeasure;
 use crate::iteration::comprehension::metadata::{IndexFn, cycle_length};
@@ -78,6 +82,7 @@ use crate::iteration::comprehension::predicate::CompiledPredicate;
 use crate::iteration::comprehension::source::Source;
 use crate::iteration::comprehension::strategies::{Selection, ranked_filter, shape_input};
 use crate::iteration::comprehension::strategy::StrategyName;
+use crate::iteration::comprehension::validate::Validated;
 #[cfg(test)]
 use crate::kernel::PolydatKernel;
 use crate::kernel::interp::Lookup;
@@ -196,7 +201,7 @@ impl std::error::Error for RuntimeError {}
 ///
 /// This is [`evaluate_indexed`] with every tuple computed.
 pub fn evaluate_for_iteration(
-    comp: &Comprehension,
+    comp: &Validated,
     scope: &dyn Lookup,
 ) -> Result<Vec<RuntimeTuple>, RuntimeError> {
     evaluate_indexed(comp, scope).map(|t| t.to_vec())
@@ -217,7 +222,7 @@ pub fn evaluate_for_iteration(
 /// construction could already count as empty is a validation warning
 /// instead ([`super::validate::ValidationWarning::EmptySource`]).
 pub fn evaluate_for_iteration_reported(
-    comp: &Comprehension,
+    comp: &Validated,
     scope: &dyn Lookup,
 ) -> Result<EvaluatedIteration, RuntimeError> {
     evaluate_for_iteration_with_none_reads(comp, scope).map(|(evaluated, _)| evaluated)
@@ -232,9 +237,10 @@ pub fn evaluate_for_iteration_reported(
 /// V3). A host that holds such a name as an error, naming the clause,
 /// reads the clause's entry here instead of checking the scope again.
 pub fn evaluate_for_iteration_with_none_reads(
-    comp: &Comprehension,
+    comp: &Validated,
     scope: &dyn Lookup,
 ) -> Result<(EvaluatedIteration, NoneReads), RuntimeError> {
+    let comp = comp.tree();
     let mut state = EvalState::new(comp, scope);
     let (node, _) = state.index_node(comp, &[])?;
     let tuples = IndexedTuples { node }.to_vec();
@@ -260,7 +266,24 @@ pub fn evaluate_for_iteration_with_none_reads(
 /// The tuples are exactly those [`evaluate_for_iteration_materialized`]
 /// produces, in the same order, and the clause yields it reports are
 /// the same.
+///
+/// Like every evaluator here it takes a [`Validated`], the proof that
+/// [`validate`](crate::iteration::comprehension::validate()) accepted
+/// the tree (comprehension_forms.md §9.6): an evaluator never sees a
+/// tree no validation judged.
 pub fn evaluate_indexed(
+    comp: &Validated,
+    scope: &dyn Lookup,
+) -> Result<IndexedTuples, RuntimeError> {
+    evaluate_indexed_tree(comp.tree(), scope)
+}
+
+/// [`evaluate_indexed`] over a tree whose validation the caller
+/// answers for: the IR interpreter's `ORDER_MATERIALIZE` evaluates the
+/// order its op holds, a subtree of the validated tree its program was
+/// compiled from, and validation accepts a tree only when it accepts
+/// every subtree.
+pub(in crate::iteration::comprehension) fn evaluate_indexed_tree(
     comp: &Comprehension,
     scope: &dyn Lookup,
 ) -> Result<IndexedTuples, RuntimeError> {
@@ -277,7 +300,7 @@ pub fn evaluate_indexed(
 /// this order, and report the same clause yields; the equivalence
 /// harness compares the two over every comprehension shape.
 pub fn evaluate_for_iteration_materialized(
-    comp: &Comprehension,
+    comp: &Validated,
     scope: &dyn Lookup,
 ) -> Result<EvaluatedIteration, RuntimeError> {
     evaluate_for_iteration_materialized_with_none_reads(comp, scope).map(|(evaluated, _)| evaluated)
@@ -287,9 +310,10 @@ pub fn evaluate_for_iteration_materialized(
 /// as [`evaluate_for_iteration_with_none_reads`] reports them; the
 /// equivalence harness compares the two.
 pub fn evaluate_for_iteration_materialized_with_none_reads(
-    comp: &Comprehension,
+    comp: &Validated,
     scope: &dyn Lookup,
 ) -> Result<(EvaluatedIteration, NoneReads), RuntimeError> {
+    let comp = comp.tree();
     let mut state = EvalState::new(comp, scope);
     let tuples = state.evaluate_node(comp, &[])?.tuples;
     Ok(state.finish(tuples))
@@ -331,6 +355,26 @@ impl IndexedTuples {
     /// Every tuple, computed now.
     pub fn to_vec(&self) -> Vec<RuntimeTuple> {
         self.iter().collect()
+    }
+
+    /// How many tuples and selected positions this holds: the working
+    /// set of the evaluation (comprehension_forms.md §6.3, §9.3).
+    ///
+    /// A node with no closed form over its operands holds its tuples (a
+    /// filter's survivors, a dependent cartesian, the samples of an
+    /// order over a continuous space), and an order holds the positions
+    /// its strategy selected, one per tuple it emits; a prefix and a
+    /// reversal are held as their bounds and count nothing. A clause's
+    /// values are its source's and are not counted, and neither is
+    /// what a strategy used while it selected and has since released
+    /// (`extrema` and `shells` rank the whole index space, §6.3).
+    ///
+    /// This is what the IR interpreter reports for an
+    /// `ORDER_MATERIALIZE`
+    /// ([`TupleStream::holdings`](crate::iteration::comprehension::ir::TupleStream::holdings)),
+    /// and what `check_bounds` bounds.
+    pub fn held(&self) -> u64 {
+        self.node.held()
     }
 }
 
@@ -396,6 +440,28 @@ impl ClauseValues {
 }
 
 impl Indexed {
+    /// The tuples and selected positions held here and beneath
+    /// ([`IndexedTuples::held`]).
+    fn held(&self) -> u64 {
+        match self {
+            Indexed::Tuples(tuples) => tuples.len() as u64,
+            Indexed::Clause { .. } => 0,
+            Indexed::Product { children, .. }
+            | Indexed::Lockstep { children, .. }
+            | Indexed::Cycle { children, .. }
+            | Indexed::Concat { children, .. } => children
+                .iter()
+                .fold(0u64, |acc, c| acc.saturating_add(c.held())),
+            Indexed::Select { child, selection } => {
+                let positions = match selection {
+                    Selection::Positions(p) => p.len() as u64,
+                    Selection::Prefix(_) | Selection::Reverse { .. } => 0,
+                };
+                child.held().saturating_add(positions)
+            }
+        }
+    }
+
     fn len(&self) -> u64 {
         match self {
             Indexed::Tuples(tuples) => tuples.len() as u64,
@@ -1485,6 +1551,96 @@ impl EvalState<'_> {
     }
 }
 
+/// The most tuples `c` yields as its metadata states it: the count of
+/// a `Bounded` class and the bound of a `BoundedAtMost` one, `None`
+/// for a class with no finite count.
+pub(in crate::iteration::comprehension) fn count_bound(c: &Comprehension) -> Option<u64> {
+    match c.metadata().cardinality {
+        CardinalityClass::Bounded(n) | CardinalityClass::BoundedAtMost(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// One working set [`evaluate_indexed`] holds for a comprehension, as
+/// the tree alone shows it: what holds it, and the most tuples or
+/// positions it holds, `None` when nothing bounds it.
+pub(in crate::iteration::comprehension) struct IndexedWorkingSet {
+    /// What holds the working set, for a diagnostic.
+    pub what: String,
+    /// The most it holds.
+    pub bound: Option<u64>,
+}
+
+/// The working sets [`evaluate_indexed`] holds for `c`, appended to
+/// `out` with a node's own before those beneath it: the static
+/// counterpart of [`IndexedTuples::held`], which their bounds sum to
+/// at least. It follows the evaluator node for node (`index_node`):
+///
+/// - a filter holds its survivors, at most its input's count, and
+///   releases what its input held;
+/// - a cartesian whose sources read an earlier axis holds its tuples;
+/// - an order over a continuous space holds its samples;
+/// - a non-`Lex` order holds its selection, at most its own count, and
+///   what its input holds, which over a filter it ranks (§5 V5) is the
+///   filter's input, not the survivors;
+/// - a clause, an independent cartesian, a zip, a union, and a `Lex`
+///   order hold nothing of their own.
+pub(in crate::iteration::comprehension) fn indexed_working_sets(
+    c: &Comprehension,
+    out: &mut Vec<IndexedWorkingSet>,
+) {
+    match c {
+        Comprehension::Clause { .. } => {}
+        Comprehension::Cartesian { children } => {
+            if children.is_empty() || references_an_earlier_axis(children) {
+                out.push(IndexedWorkingSet {
+                    what: format!("CARTESIAN({}, dependent)", children.len()),
+                    bound: count_bound(c),
+                });
+            } else {
+                for child in children {
+                    indexed_working_sets(child, out);
+                }
+            }
+        }
+        Comprehension::Zip { children, .. } | Comprehension::Union { children } => {
+            for child in children {
+                indexed_working_sets(child, out);
+            }
+        }
+        Comprehension::Filter { .. } => out.push(IndexedWorkingSet {
+            what: "FILTER(survivors)".to_string(),
+            bound: count_bound(c),
+        }),
+        Comprehension::Order {
+            child,
+            strategy,
+            truncation,
+            ..
+        } => {
+            let input = shape_input(child, *strategy);
+            let own = |what: &str| IndexedWorkingSet {
+                what: format!(
+                    "ORDER({}, {what}, truncation={truncation:?})",
+                    strategy.as_str()
+                ),
+                bound: count_bound(c),
+            };
+            if has_continuous_axis(input) {
+                out.push(own("samples"));
+            } else if let Some((ranked, _)) = ranked_filter(child, *strategy) {
+                out.push(own("selection of survivors"));
+                indexed_working_sets(ranked, out);
+            } else {
+                if *strategy != StrategyName::Lex {
+                    out.push(own("selection"));
+                }
+                indexed_working_sets(input, out);
+            }
+        }
+    }
+}
+
 /// `true` when a child of a cartesian reads, in its sources, a name that
 /// an earlier child binds, a composed name's leaf included: the child's
 /// tuples then depend on the tuple before it (comprehension_forms.md
@@ -1759,6 +1915,15 @@ mod tests {
         }
     }
 
+    /// `c` validated, as an evaluator takes it.
+    fn valid(c: &Comprehension) -> Validated {
+        crate::iteration::comprehension::validate(
+            c,
+            crate::iteration::comprehension::Mode::Permissive,
+        )
+        .unwrap()
+    }
+
     fn empty_literal() -> Source {
         Source::Literal { values: Vec::new() }
     }
@@ -1786,7 +1951,7 @@ mod tests {
         };
         let scope = empty_kernel();
 
-        let out = evaluate_for_iteration_reported(&comp, &*scope).unwrap();
+        let out = evaluate_for_iteration_reported(&valid(&comp), &*scope).unwrap();
         assert_eq!(out.tuples.len(), 6, "3 x 2");
         assert_eq!(out.clauses.len(), 2, "one entry per leaf, in tree order");
         assert_eq!(out.clauses[0].var, "a");
@@ -1817,7 +1982,7 @@ mod tests {
         };
         let scope = empty_kernel();
 
-        let out = evaluate_for_iteration_reported(&comp, &*scope).unwrap();
+        let out = evaluate_for_iteration_reported(&valid(&comp), &*scope).unwrap();
         assert!(out.tuples.is_empty(), "an empty clause empties the product");
         let culprits: Vec<&str> = out
             .clauses
@@ -1847,7 +2012,7 @@ mod tests {
         };
         let scope = empty_kernel();
 
-        let out = evaluate_for_iteration_reported(&comp, &*scope).unwrap();
+        let out = evaluate_for_iteration_reported(&valid(&comp), &*scope).unwrap();
         assert!(out.tuples.is_empty());
         let by = |v: &str| {
             out.clauses
@@ -1882,7 +2047,7 @@ mod tests {
         };
         let scope = empty_kernel();
 
-        let out = evaluate_for_iteration_reported(&comp, &*scope).unwrap();
+        let out = evaluate_for_iteration_reported(&valid(&comp), &*scope).unwrap();
         assert_eq!(out.clauses.len(), 2, "two leaves, one name");
         assert_eq!(out.clauses[0].values, 1);
         assert_eq!(out.clauses[1].values, 0);
@@ -1913,8 +2078,8 @@ mod tests {
         };
         let scope = empty_kernel();
 
-        let plain = evaluate_for_iteration(&comp, &*scope).unwrap();
-        let reported = evaluate_for_iteration_reported(&comp, &*scope).unwrap();
+        let plain = evaluate_for_iteration(&valid(&comp), &*scope).unwrap();
+        let reported = evaluate_for_iteration_reported(&valid(&comp), &*scope).unwrap();
         assert_eq!(plain, reported.tuples);
     }
 
@@ -1930,7 +2095,7 @@ mod tests {
         };
         let canonical = empty_kernel();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         assert_eq!(tuples.len(), 4);
         assert_eq!(tuples[0][0].1, Value::U64(1));
         assert_eq!(tuples[3][0].1, Value::U64(4));
@@ -1946,7 +2111,7 @@ mod tests {
         };
         let canonical = empty_kernel();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         assert_eq!(tuples.len(), 2);
     }
 
@@ -1972,7 +2137,7 @@ mod tests {
         ]);
         let canonical = empty_kernel();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         // 2 × 2 = 4
         assert_eq!(tuples.len(), 4);
     }
@@ -1995,7 +2160,7 @@ mod tests {
         ]);
         let canonical = empty_kernel();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         assert_eq!(tuples.len(), 3);
     }
 
@@ -2014,7 +2179,7 @@ mod tests {
         );
         let canonical = canonical_with_k();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         // 1..6 = [1,2,3,4,5]; filter > 3 keeps [4, 5]
         assert_eq!(tuples.len(), 2);
     }
@@ -2035,36 +2200,52 @@ mod tests {
         );
         let canonical = empty_kernel();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         assert_eq!(tuples.len(), 5);
     }
 
     /// A cartesian's lattice has one axis per child, however many
-    /// names a child binds: a two-name zip at the head is one axis, so
-    /// `halton/6` over the 2 x 3 product draws all six tuples.
+    /// names a child binds: a two-name head is one axis, so `halton/6`
+    /// over the 2 x 3 product draws all six tuples. The head is a zip
+    /// ordered first, whose output is one lattice axis; a bare zip
+    /// there is a one-axis index space of its own that does not
+    /// combine as a lattice axis, and validation refuses a non-`Lex`
+    /// order over that cartesian before any evaluator sees it
+    /// (comprehension_forms.md §10.7.2, V4).
     #[test]
     fn a_multi_name_head_is_one_lattice_axis() {
         use crate::iteration::comprehension::strategy::ZipMode;
+        use crate::iteration::comprehension::{Mode, ValidationError, validate};
         let lit = |name: &str, vs: &[i64]| Comprehension::Clause {
             name: name.into(),
             source: Source::Literal {
                 values: vs.iter().map(|v| LiteralValue::Int(*v)).collect(),
             },
         };
-        let comp = Comprehension::order(
-            Comprehension::cartesian(vec![
-                Comprehension::zip(vec![lit("a", &[1, 2]), lit("b", &[3, 4])], ZipMode::Strict),
-                lit("c", &[5, 6, 7]),
-            ]),
-            StrategyName::Halton,
-            Some(6),
-        );
-        let tuples = evaluate_for_iteration(&comp, &*empty_kernel()).unwrap();
+        let zip =
+            || Comprehension::zip(vec![lit("a", &[1, 2]), lit("b", &[3, 4])], ZipMode::Strict);
+        let over = |head: Comprehension| {
+            Comprehension::order(
+                Comprehension::cartesian(vec![head, lit("c", &[5, 6, 7])]),
+                StrategyName::Halton,
+                Some(6),
+            )
+        };
+        assert!(matches!(
+            validate(&over(zip()), Mode::Permissive),
+            Err(ValidationError::V4InputShape {
+                strategy: StrategyName::Halton,
+                ..
+            })
+        ));
+        let comp = over(Comprehension::order(zip(), StrategyName::ReverseLex, None));
+        let tuples = evaluate_for_iteration(&valid(&comp), &*empty_kernel()).unwrap();
         assert_eq!(
             tuples.len(),
             6,
             "every tuple of the 2 x 3 product: {tuples:?}"
         );
+        assert!(tuples.iter().all(|t| t.len() == 3), "{tuples:?}");
     }
 
     /// A Generator-evaluated source claims an IndexFn::Lattice
@@ -2105,7 +2286,7 @@ mod tests {
         );
         let canonical = empty_kernel();
 
-        let tuples = evaluate_for_iteration(&comp, &*canonical).unwrap();
+        let tuples = evaluate_for_iteration(&valid(&comp), &*canonical).unwrap();
         // 3x3 lattice → 4 corners (interior count 0) via the indexed form.
         assert_eq!(tuples.len(), 4);
         // Each corner pairs an extreme k with an extreme limit.
@@ -2121,6 +2302,114 @@ mod tests {
             };
             assert!(k == 1 || k == 3, "expected extreme k, got {k}");
             assert!(lim == 10 || lim == 30, "expected extreme limit, got {lim}");
+        }
+    }
+
+    /// What the tree alone says an evaluation holds
+    /// ([`indexed_working_sets`]) bounds what the evaluation holds
+    /// ([`IndexedTuples::held`]), node for node: a filter its
+    /// survivors, a dependent cartesian its tuples, an order its
+    /// selection, and an order over a filter the selection alone.
+    #[test]
+    fn the_working_sets_a_tree_shows_bound_what_its_evaluation_holds() {
+        let ks = |name: &str, n: i64| {
+            clause(
+                name,
+                Source::IntRange {
+                    lo: 0,
+                    hi: n,
+                    step: 1,
+                },
+            )
+        };
+        let kept =
+            |name: &str, n: i64| Comprehension::filter(ks(name, n), format!("{{{name}}} > 2"));
+        let dependent = |hint: Option<u64>| {
+            Comprehension::cartesian(vec![
+                ks("k", 4),
+                clause(
+                    "d",
+                    Source::Generator {
+                        expr: "0..{k}".into(),
+                        cardinality_hint: hint,
+                    },
+                ),
+            ])
+        };
+        // (tree, what it holds, the bounds the tree shows)
+        let cases: Vec<(Comprehension, u64, Vec<Option<u64>>)> = vec![
+            (ks("a", 9), 0, vec![]),
+            (
+                Comprehension::cartesian(vec![ks("a", 9), ks("b", 5)]),
+                0,
+                vec![],
+            ),
+            (kept("a", 9), 6, vec![Some(9)]),
+            (
+                Comprehension::order(kept("a", 9), StrategyName::Lex, Some(2)),
+                6,
+                vec![Some(9)],
+            ),
+            (
+                Comprehension::cartesian(vec![kept("a", 9), ks("b", 5), kept("c", 4)]),
+                6 + 1,
+                vec![Some(9), Some(4)],
+            ),
+            (
+                Comprehension::union(vec![kept("a", 9), ks("a", 3), kept("a", 5)]),
+                6 + 2,
+                vec![Some(9), Some(5)],
+            ),
+            (
+                Comprehension::order(ks("a", 9), StrategyName::Shuffle, Some(4)),
+                4,
+                vec![Some(4)],
+            ),
+            (
+                Comprehension::order(ks("a", 9), StrategyName::ReverseLex, None),
+                0,
+                vec![Some(9)],
+            ),
+            // The order ranks the filter's survivors: their positions
+            // are held, and the survivors themselves are not.
+            (
+                Comprehension::order(kept("a", 9), StrategyName::Shuffle, Some(4)),
+                4,
+                vec![Some(4)],
+            ),
+            (
+                Comprehension::order(kept("a", 9), StrategyName::Shuffle, None),
+                6,
+                vec![Some(9)],
+            ),
+            (
+                Comprehension::order(
+                    Comprehension::order(ks("a", 20), StrategyName::Shuffle, Some(7)),
+                    StrategyName::Halton,
+                    Some(3),
+                ),
+                7 + 3,
+                vec![Some(3), Some(7)],
+            ),
+            // 0 + 1 + 2 + 3 tuples; the hint bounds each axis value's
+            // count, so the product bounds the sum.
+            (dependent(Some(3)), 6, vec![Some(12)]),
+            (dependent(None), 6, vec![None]),
+        ];
+        let scope = canonical_with_k();
+        for (tree, held, bounds) in cases {
+            let evaluated = evaluate_indexed(&valid(&tree), &*scope).unwrap();
+            let mut shown = Vec::new();
+            indexed_working_sets(&tree, &mut shown);
+            assert_eq!(evaluated.held(), held, "{tree:?}");
+            assert_eq!(
+                shown.iter().map(|w| w.bound).collect::<Vec<_>>(),
+                bounds,
+                "{tree:?}"
+            );
+            if let Some(total) = bounds.iter().copied().sum::<Option<u64>>() {
+                assert!(held <= total, "{tree:?} holds {held}, bounded by {total}");
+            }
         }
     }
 }

@@ -145,6 +145,15 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := partition_count(partitions(\"linear:4\", 1000))".into()),
         ("partition_at",
             "input cycle: u64\nout := partition_at(partitions(\"linear:4\", 1000), u64_mod(cycle, 4))".into()),
+        // The nodes behind a cursor's `partitions` projection, reached
+        // the way a program reaches them: over a cursor with an `over`
+        // clause, and over one without. The first cursor's clause is a
+        // literal that denotes one partition, so its slots are seeded
+        // at build and every engine can read them.
+        ("cursor_partitions",
+            "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := partition_at(q.partitions, u64_mod(cycle, 1))".into()),
+        ("cursor_whole_partitions",
+            "input cycle: u64\nextern n: u64 = 100\ncursor q = range(0, n)\nout := partition_at(q.partitions, u64_mod(cycle, 1))".into()),
         // Integer-list nodes need vec_i32/vec_i64 operands —
         // `str_to_vec_*` is the workload-callable constructor.
         ("str_to_vec_i32",

@@ -37,8 +37,8 @@
 //! * Rule 4 — coordinate routing handled by `materialize_wiring_from_outer`'s
 //!   IterationExtern input-kind.
 //! * Rule 5 — closure-binding economy: magic externs are injected only
-//!   when referenced (§3.2), and unused imports surface as finalize
-//!   diagnostics rather than errors (§2.2).
+//!   when referenced (§3.2), and unused imports surface as warnings in
+//!   the module's compile log rather than errors (§2.2).
 //!
 //! ## Cross-crate boundary
 //!

@@ -1,0 +1,9 @@
+error[E0451]: fields `tree` and `report` of struct `Validated` are private
+  --> tests/ui/comprehension_seal/validated_is_built_only_by_validate.rs:9:9
+   |
+ 8 |     let _ = Validated {
+   |             --------- in this type
+ 9 |         tree,
+   |         ^^^^ private field
+10 |         report: ValidationReport {
+   |         ^^^^^^ private field

@@ -318,7 +318,9 @@ the program, never at the write, and only where the host asked for it:
   extern a synthesizer declared and named in
   `CompileOptions::inferred_externs` (the scope builder names its result
   and write-through externs this way; a host that writes source with
-  types it knows are exact leaves them out). Coordinates are never open.
+  types it knows are exact leaves them out). Coordinates are never open,
+  and neither is a write-through extern, which is a parent's shared cell
+  and keeps the cell's type.
   The setting decides what the compiler does with open inputs:
 
   | `input_variance` | Open inputs |
@@ -335,7 +337,11 @@ input still reports the type its readers see through `input_port_type`,
 and `input_type_origin` says whether it was declared or inferred. A host
 that drives scope trees with parameters of varying type
 compiles with `Warn`, converts what it can through `convert::to_port`,
-and reads the compile log to see every input it relies on converting. A
+and reads the compile log to see every input it relies on converting:
+the log it gave the root's compile, and `ScopeModule::compile_log()` of
+each scope it builds, which lists a converter once however many engines
+the scope runs on (`PolydatMatterBuilder::compile_log(&mut log)` for a
+scope built from matter). A
 host that compiles many scopes may compile at `Info` instead and report
 each open input once from `input_type_origin`.
 

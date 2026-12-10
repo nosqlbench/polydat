@@ -312,3 +312,434 @@ fn a_binder_copy_into_a_declared_input_of_another_type_is_refused() {
         assert!(text.contains("parent") && text.contains("region"), "{text}");
     }
 }
+
+/// What a panic carried, as text.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// A child program whose `limit` the caller says it typed by inference
+/// as a `u64`, compiled under `variance`.
+fn inferred_limit_child(engine: Engine, variance: InputVariance) -> Box<dyn Kernel> {
+    let options = CompileOptions {
+        engine,
+        input_variance: variance,
+        inferred_externs: vec!["limit".to_string()],
+        ..CompileOptions::default()
+    };
+    compile_polydat_kernel_with_options(
+        "input cycle: u64\nextern limit: u64 = 1\nout := u64_add(limit, 1)\n",
+        &options,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"))
+}
+
+/// A parent whose const `limit` is the text `text`.
+fn parent_with_limit(engine: Engine, text: &str) -> Box<dyn Kernel> {
+    polydat::dsl::compile::compile_polydat_with(
+        &format!("input cycle: u64\nconst limit := \"{text}\"\n"),
+        engine,
+    )
+    .unwrap_or_else(|e| panic!("{engine}: {e}"))
+}
+
+/// A scope under `root` whose result binding is `result`, built with
+/// `options`.
+fn result_scope(
+    root: &dyn Kernel,
+    options: ScopeOptions,
+    result: &str,
+) -> polydat::kernel::subcontext::ScopeModule<
+    polydat::kernel::subcontext::Child<polydat::kernel::subcontext::RootMarker>,
+> {
+    let mut b = SubcontextBuilder::under(root);
+    b.context(SourceContext::new("op"));
+    b.with_compile_options(options);
+    b.body(BodyFragment::PolydatSource(
+        "input cycle: u64\n".to_string(),
+    ));
+    b.add_result_bindings(result)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    b.finalize().unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// A builder left at its default options names its result externs as
+/// inferred on every engine its module compiles on, the interpreter's
+/// program it builds at `finalize` included (input_variance.md §3, §7).
+#[test]
+fn a_default_builder_names_its_result_externs_inferred_on_every_engine() {
+    for engine in engines() {
+        let root = polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let op = result_scope(
+            root.as_ref(),
+            ScopeOptions::default(),
+            "total := u64_add(count, 1)\n",
+        );
+        assert_eq!(
+            op.program().input_type_origin("count"),
+            Some(TypeOrigin::Inferred),
+            "the program finalize built"
+        );
+        let k = op
+            .instantiate_under(root.as_ref(), engine, &[])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(
+            k.input_type_origin("count"),
+            Some(TypeOrigin::Inferred),
+            "{engine}"
+        );
+    }
+}
+
+/// A binder's copy into a child input that is open and converted is
+/// written as the parent holds it, and the child's converter converts
+/// it: the binder converts nothing, so a value the catalog cannot
+/// convert binds and is the converter's failure at the pull
+/// (input_variance.md §7).
+#[test]
+fn a_binder_copy_into_a_converted_input_is_written_as_it_is() {
+    for engine in engines() {
+        for variance in [InputVariance::Warn, InputVariance::Info] {
+            let parent = parent_with_limit(engine, "10");
+            let child = inferred_limit_child(engine, variance);
+            let mut child = polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[])
+                .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
+            assert_eq!(
+                child.input_value("limit"),
+                Some(Value::Str("10".into())),
+                "{engine} {variance:?}: the slot holds the parent's value as written"
+            );
+            child.set_inputs(&[0]);
+            assert_eq!(child.pull("out"), Value::U64(11), "{engine} {variance:?}");
+
+            let parent = parent_with_limit(engine, "ten");
+            let child = inferred_limit_child(engine, variance);
+            let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[])
+            }))
+            .unwrap_or_else(|p| {
+                panic!("{engine} {variance:?}: binding panicked: {}", panic_text(p))
+            });
+            let mut child = bound.unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
+            child.set_inputs(&[0]);
+            let failure =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.pull("out")))
+                    .expect_err("the converter fails");
+            let text = panic_text(failure);
+            assert!(text.contains("'limit'"), "{engine} {variance:?}: {text}");
+        }
+    }
+}
+
+/// A binder's copy into a child input whose type was inferred, and
+/// which is not converted, is converted through the catalog; a value
+/// the catalog cannot convert is refused as any refused copy is, not a
+/// panic (input_variance.md §7).
+#[test]
+fn a_binder_copy_the_catalog_cannot_convert_is_refused() {
+    for engine in engines() {
+        let parent = parent_with_limit(engine, "10");
+        let child = inferred_limit_child(engine, InputVariance::Fixed);
+        let mut child = polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(child.input_value("limit"), Some(Value::U64(10)), "{engine}");
+        child.set_inputs(&[0]);
+        assert_eq!(child.pull("out"), Value::U64(11), "{engine}");
+
+        let parent = parent_with_limit(engine, "ten");
+        let child = inferred_limit_child(engine, InputVariance::Fixed);
+        let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[])
+        }))
+        .unwrap_or_else(|p| panic!("{engine}: binding panicked: {}", panic_text(p)));
+        match bound {
+            Err(KernelError::Write(polydat::kernel::WriteError::FromParent {
+                slot,
+                expected,
+                got,
+            })) => {
+                assert_eq!(slot, "limit", "{engine}");
+                assert_eq!(expected, PortType::U64, "{engine}");
+                assert_eq!(got, PortType::Str, "{engine}");
+            }
+            Err(other) => panic!("{engine}: expected FromParent, got {other:?}"),
+            Ok(_) => panic!("{engine}: text that is not a number bound into a u64 input"),
+        }
+    }
+}
+
+/// A scope compiled at `Warn` or `Info` whose result binding writes
+/// through a parent's shared cell commits into the cell on every engine
+/// pair: the write-through extern is the cell's slot and keeps the
+/// cell's type, so the commit's type check sees that type and a write
+/// of another type is refused (input_variance.md §7).
+#[test]
+fn a_write_through_commits_under_warn_and_info() {
+    for variance in [InputVariance::Warn, InputVariance::Info] {
+        for parent_engine in engines() {
+            for child_engine in engines() {
+                let pair = format!("{parent_engine} → {child_engine} {variance:?}");
+                let mut root = polydat::dsl::compile::compile_polydat_with(
+                    "input cycle: u64\nshared total := 0\n",
+                    parent_engine,
+                )
+                .unwrap_or_else(|e| panic!("{pair}: {e}"));
+                let op = result_scope(
+                    root.as_ref(),
+                    ScopeOptions {
+                        input_variance: variance,
+                        ..ScopeOptions::default()
+                    },
+                    "total := u64_add(total, 5)\n",
+                );
+                let mut child = op
+                    .instantiate_under(root.as_ref(), child_engine, &[])
+                    .unwrap_or_else(|e| panic!("{pair}: {e}"));
+                assert_eq!(
+                    child.input_port_type("total"),
+                    Some(PortType::U64),
+                    "{pair}"
+                );
+                assert_eq!(
+                    child.input_type_origin("total"),
+                    Some(TypeOrigin::Inferred),
+                    "{pair}"
+                );
+                child.set_inputs(&[0]);
+                child
+                    .commit_write_throughs()
+                    .unwrap_or_else(|e| panic!("{pair}: {e}"));
+                root.set_inputs(&[0]);
+                assert_eq!(root.pull("total"), Value::U64(5), "{pair}");
+
+                // The slot is the parent's cell: text never reaches it.
+                assert!(
+                    child.set_input("total", Value::Str("x".into())).is_err(),
+                    "{pair}: a write-through extern took a value of another type"
+                );
+                assert_eq!(root.pull("total"), Value::U64(5), "{pair}");
+            }
+        }
+    }
+}
+
+/// `Kernel::externs` reports a converted input with the type its
+/// readers read, as `input_port_type` does, on every engine
+/// (input_variance.md §11).
+#[test]
+fn externs_reports_a_converted_input_with_its_readers_type() {
+    for engine in engines() {
+        for variance in [
+            InputVariance::Fixed,
+            InputVariance::Warn,
+            InputVariance::Info,
+        ] {
+            let k = compile(OPEN, engine, variance, None)
+                .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
+            let externs = k.externs();
+            for (name, ty) in &externs {
+                assert_eq!(
+                    k.input_port_type(name),
+                    Some(*ty),
+                    "{engine} {variance:?}: '{name}'"
+                );
+            }
+            assert!(
+                externs.contains(&("n".to_string(), PortType::U64)),
+                "{engine} {variance:?}: {externs:?}"
+            );
+        }
+    }
+}
+
+/// The converter placements for input `input` that `log` lists at
+/// `level`.
+fn converters_for(log: &CompileEventLog, input: &str, level: EventLevel) -> usize {
+    log.events()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CompileEvent::InputConverterInserted { input: i, level: l, .. }
+                    if i == input && *l == level
+            )
+        })
+        .count()
+}
+
+/// A scope's module carries the compile log of its body: under `Warn`
+/// and `Info` it lists each converter the compiler placed, at the
+/// configured level, from `finalize` on, and lists it once however many
+/// engines the module is then compiled on (input_variance.md §4, §9).
+#[test]
+fn a_scope_module_lists_each_converter_once_across_engines() {
+    for (variance, level) in [
+        (InputVariance::Warn, EventLevel::Warning),
+        (InputVariance::Info, EventLevel::Info),
+    ] {
+        for parent_engine in engines() {
+            let root =
+                polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", parent_engine)
+                    .unwrap_or_else(|e| panic!("{parent_engine}: {e}"));
+            let op = result_scope(
+                root.as_ref(),
+                ScopeOptions {
+                    input_variance: variance,
+                    ..ScopeOptions::default()
+                },
+                "total := u64_add(count, 1)\n",
+            );
+            let at_finalize = op.compile_log();
+            assert_eq!(
+                converters_for(&at_finalize, "count", level),
+                1,
+                "{parent_engine} {variance:?}: at finalize\n{}",
+                at_finalize.format()
+            );
+            for engine in engines() {
+                op.instantiate_under(root.as_ref(), engine, &[])
+                    .unwrap_or_else(|e| panic!("{parent_engine} → {engine}: {e}"));
+                let log = op.compile_log();
+                assert_eq!(
+                    converters_for(&log, "count", level),
+                    1,
+                    "{parent_engine} → {engine} {variance:?}\n{}",
+                    log.format()
+                );
+            }
+        }
+    }
+}
+
+/// Under `Fixed` a scope's module lists no converter, and a builder's
+/// own warning, an import its body never reads, is in the same log.
+#[test]
+fn a_scope_module_s_log_holds_the_builder_s_warnings() {
+    use polydat::kernel::subcontext::ImportSpec;
+    let root = polydat::dsl::compile::compile_polydat_with(
+        "input cycle: u64\nextern region: str = \"eu\"\n",
+        Engine::Interpreter(JitMode::Auto),
+    )
+    .expect("builds");
+    let mut b = SubcontextBuilder::under(root.as_ref());
+    b.context(SourceContext::new("op"));
+    b.import(ImportSpec::extern_("region", PortType::Str));
+    b.body(BodyFragment::PolydatSource(
+        "input cycle: u64\nout := u64_add(cycle, 1)\n".to_string(),
+    ));
+    let op = b.finalize().expect("finalizes");
+    let log = op.compile_log();
+    assert!(
+        !log.events()
+            .iter()
+            .any(|e| matches!(e, CompileEvent::InputConverterInserted { .. })),
+        "{}",
+        log.format()
+    );
+    assert!(
+        log.warnings().iter().any(|e| matches!(
+            e,
+            CompileEvent::Warning { message } if message.contains("`region`")
+        )),
+        "{}",
+        log.format()
+    );
+}
+
+/// A scope tree built from matter reports into the log each matter was
+/// given: a root's compile, and a child's module on the interpreter and
+/// on its parent's engine, each converter once (input_variance.md §9).
+#[test]
+fn matter_reports_its_converters_into_the_log_it_was_given() {
+    use polydat::kernel::Construction;
+    use polydat::kernel::subcontext::PolydatMatter;
+    let options = || ScopeOptions {
+        input_variance: InputVariance::Warn,
+        ..ScopeOptions::default()
+    };
+
+    // A root whose const `y` has an auto-extern, which `Warn` opens.
+    let mut root_log = CompileEventLog::new();
+    let matter = PolydatMatter::builder()
+        .label("root")
+        .source("extern other: u64 = 1\nconst y := other + 1\nout := u64_add(y, 1)\n")
+        .options(options())
+        .compile_log(&mut root_log)
+        .build()
+        .expect("matter");
+    polydat::kernel::PolydatKernel::root(matter).expect("root builds");
+    assert_eq!(
+        converters_for(&root_log, "y", EventLevel::Warning),
+        1,
+        "{}",
+        root_log.format()
+    );
+
+    for engine in engines() {
+        let parent = polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut log = CompileEventLog::new();
+        let matter = PolydatMatter::builder()
+            .label("op")
+            .source("input cycle: u64\n")
+            .result_bindings("total := u64_add(count, 1)\n")
+            .options(options())
+            .compile_log(&mut log)
+            .build()
+            .expect("matter");
+        let mut child = matter
+            .build_under(parent.as_ref())
+            .unwrap_or_else(|e| panic!("{engine}: {e:?}"));
+        assert_eq!(
+            converters_for(&log, "count", EventLevel::Warning),
+            1,
+            "{engine}\n{}",
+            log.format()
+        );
+        child.set_inputs(&[0]);
+        child
+            .set_input("count", Value::Str("41".into()))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(child.pull("total"), Value::U64(42), "{engine}");
+    }
+}
+
+/// A write-through extern is never open: under `Error` a scope whose
+/// only synthesized extern is one builds, and under `Warn` it gets no
+/// converter and no event (input_variance.md §7).
+#[test]
+fn a_write_through_extern_is_never_open() {
+    for engine in engines() {
+        for variance in [InputVariance::Error, InputVariance::Warn] {
+            let root = polydat::dsl::compile::compile_polydat_with(
+                "input cycle: u64\nshared total := 0\n",
+                engine,
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let op = result_scope(
+                root.as_ref(),
+                ScopeOptions {
+                    input_variance: variance,
+                    ..ScopeOptions::default()
+                },
+                "total := u64_add(total, 5)\n",
+            );
+            op.instantiate_under(root.as_ref(), engine, &[])
+                .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
+            let log = op.compile_log();
+            assert!(
+                !log.events()
+                    .iter()
+                    .any(|e| matches!(e, CompileEvent::InputConverterInserted { .. })),
+                "{engine} {variance:?}\n{}",
+                log.format()
+            );
+        }
+    }
+}

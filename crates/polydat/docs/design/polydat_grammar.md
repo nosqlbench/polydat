@@ -1167,7 +1167,10 @@ the measures are the closed set `normal`, `exponential`, `pareto`,
 `beta`, `log_normal`, `gamma`, and `uniform01`, each taking its own
 parameters in order or none for the standard ones. A measure is always
 written as a call: `uniform01()` and `normal()` are the standard
-measures, and a bare `uniform01` is not read as a measure. A continuous source
+measures, and a bare `uniform01` is not read as a measure: before `on`, or
+under an order other than `lex`, it is refused with an error that says to
+write the call. A measure called with arguments that are not its parameters
+is refused with an error naming the measure and its parameters. A continuous source
 projects only under a sampling order, per the order rules below.
 A depth-0 comma starts a new clause only
 when followed by `<ident> in`, so value-list and argument commas stay
@@ -1264,7 +1267,7 @@ Each element name is typed at compile time from its source:
 | Float literal list or continuous interval | `f64` |
 | String literal list or string comprehension | `str` |
 | Boolean literal list | `bool` |
-| `partitions(...)`, `subdivide(...)`, `<name>.partitions` | `ext` carrying `Partition` |
+| `partitions(...)`, `subdivide(...)`, a cursor's `<cursor>.partitions` | `ext` carrying `Partition` |
 | A generator node call | the node's declared return type |
 | A bound `Streamer` used as a source | `Streamer` |
 

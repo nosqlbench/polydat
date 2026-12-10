@@ -4,13 +4,17 @@
 //! Immutable IR Program wrapper — comprehension_forms.md §9.1.
 //!
 //! `Program` is the public surface of the compiled IR. It's
-//! `#[non_exhaustive]` and accessible by value but cannot be
-//! mutated after construction: `ir::compile::compile` is the
+//! `#[non_exhaustive]` and accessible by value but cannot be built or
+//! mutated outside this module tree: `ir::compile::compile` is the
 //! only path from AST to IR (the optimizer, §10, is the AST→AST
-//! pass the compile stage runs before it), and the resulting
-//! program is frozen.
+//! pass the compile stage runs before it), it takes a
+//! [`Validated`](crate::iteration::comprehension::validate::Validated)
+//! tree, and the resulting program is frozen. A program serializes,
+//! for display and diagnostics, and does not deserialize: a program
+//! read back from bytes would be one no validation stands behind
+//! (comprehension_forms.md §9.6).
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::op::Op;
 
@@ -18,20 +22,19 @@ use super::op::Op;
 /// [`Op`]s ending in [`Op::Dispense`].
 ///
 /// `Program` is the immutable public API of
-/// comprehension_forms.md §9.1. `ir::compile::compile` is the only constructor;
-/// consumers read via `ops` and
-/// [`stack_depth`](Program::stack_depth).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// comprehension_forms.md §9.1. `ir::compile::compile` is the only
+/// way to obtain one, from a validated tree; consumers read via `ops`
+/// and [`stack_depth`](Program::stack_depth).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Program {
     ops: Vec<Op>,
 }
 
 impl Program {
-    /// Construct a Program. The compiler (`super::compile`) is
-    /// the canonical caller; external code shouldn't call this
-    /// directly except in tests.
-    pub fn new(ops: Vec<Op>) -> Self {
+    /// Construct a Program from the ops the compiler emitted. Visible
+    /// to the IR modules only: the compiler is the caller.
+    pub(super) fn new(ops: Vec<Op>) -> Self {
         Self { ops }
     }
 
@@ -72,6 +75,7 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iteration::comprehension::ir::op::CartesianHold;
     use crate::iteration::comprehension::source::Source;
     use crate::iteration::comprehension::strategy::ZipMode;
 
@@ -88,7 +92,10 @@ mod tests {
         let p = Program::new(vec![
             push_clause("a"),
             push_clause("b"),
-            Op::Cartesian { n: 2 },
+            Op::Cartesian {
+                n: 2,
+                hold: CartesianHold::Positional,
+            },
             Op::Dispense,
         ]);
         assert_eq!(p.stack_depth(), 2);
@@ -101,7 +108,10 @@ mod tests {
             push_clause("a"),
             push_clause("b"),
             push_clause("c"),
-            Op::Cartesian { n: 3 },
+            Op::Cartesian {
+                n: 3,
+                hold: CartesianHold::Positional,
+            },
             Op::Dispense,
         ]);
         assert_eq!(p.stack_depth(), 3);
@@ -119,17 +129,53 @@ mod tests {
                 operands: Vec::new(),
             },
             push_clause("c"),
-            Op::Cartesian { n: 2 },
+            Op::Cartesian {
+                n: 2,
+                hold: CartesianHold::Positional,
+            },
             Op::Dispense,
         ]);
         assert_eq!(p.stack_depth(), 2);
     }
 
+    /// A program serializes as its ops, for display; it has no
+    /// deserializer to read one back through.
     #[test]
-    fn round_trip_serde() {
+    fn serializes_its_ops() {
         let p = Program::new(vec![push_clause("a"), Op::Dispense]);
-        let json = serde_json::to_string(&p).unwrap();
-        let back: Program = serde_json::from_str(&json).unwrap();
-        assert_eq!(p, back);
+        let json: serde_json::Value = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["ops"].as_array().map(Vec::len), Some(2));
+        assert_eq!(json["ops"][0]["op"], "push_clause");
+        assert_eq!(json["ops"][1]["op"], "dispense");
+    }
+
+    /// A program and a validated tree cannot be read back from bytes:
+    /// neither implements `Deserialize`, so neither can be produced
+    /// from input no validation stands behind
+    /// (comprehension_forms.md §9.6). The check is made when this test
+    /// is compiled.
+    #[test]
+    fn a_program_and_a_validated_tree_do_not_deserialize() {
+        use crate::iteration::comprehension::validate::Validated;
+        use std::marker::PhantomData;
+
+        /// Answers whether `T` deserializes: the inherent constant
+        /// applies only when it does, and otherwise the trait's
+        /// default is read.
+        struct Probe<T>(PhantomData<T>);
+        trait Fallback {
+            const DESERIALIZES: bool = false;
+        }
+        impl<T> Fallback for Probe<T> {}
+        #[allow(dead_code)]
+        impl<T: serde::de::DeserializeOwned> Probe<T> {
+            const DESERIALIZES: bool = true;
+        }
+
+        const {
+            assert!(Probe::<Op>::DESERIALIZES, "the probe sees a type that does");
+            assert!(!Probe::<Program>::DESERIALIZES);
+            assert!(!Probe::<Validated>::DESERIALIZES);
+        }
     }
 }

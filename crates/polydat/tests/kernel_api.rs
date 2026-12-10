@@ -298,6 +298,62 @@ fn only_a_pull_that_reads_an_unset_extern_is_refused() {
     }
 }
 
+/// A `const` that reads an unset extern is evaluated when the kernel is
+/// built. The interpreter, the closure tier and native code give the
+/// const `None` and build; pure native, which cannot carry a `None`,
+/// refuses the build with `KernelError::ConstInit`, and the message
+/// names the const, names the extern, and says what to do about it: a
+/// default in the extern's declaration, or the `native` engine. With
+/// the default the same program builds on pure native.
+#[test]
+fn a_const_reading_an_unset_extern_is_refused_by_pure_native_naming_both() {
+    const SRC: &str = "input cycle: u64\nextern o: u64\nconst c := o + 1\nz := c\n";
+    for engine in [
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Closures(Provenance::Auto),
+        Engine::Native(Provenance::Auto),
+    ] {
+        let mut k = compile_polydat_with(SRC, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.set_inputs(&[0]);
+        assert_eq!(k.pull("z"), Value::None, "{engine}");
+    }
+    if !cfg!(feature = "jit") {
+        return;
+    }
+    for provenance in [Provenance::Auto, Provenance::Raw, Provenance::PushPull] {
+        let engine = Engine::PureNative(provenance);
+        match compile_polydat_with(SRC, engine) {
+            Err(KernelError::ConstInit { name, reason }) => {
+                assert_eq!(name, "c", "{engine}");
+                assert!(reason.contains("extern 'o' (u64)"), "{engine}: {reason}");
+                assert!(reason.contains("pure native"), "{engine}: {reason}");
+                assert!(
+                    reason.contains("give it a default in its declaration")
+                        && reason.contains("run this program on `native`"),
+                    "{engine}: {reason}"
+                );
+                let shown = KernelError::ConstInit { name, reason }.to_string();
+                assert!(
+                    shown.starts_with(
+                        "the const 'c' could not be computed when the kernel was \
+                         initialized: extern 'o' (u64) has no value"
+                    ),
+                    "{engine}: {shown}"
+                );
+            }
+            other => panic!(
+                "{engine}: expected the const refused, got {:?}",
+                other.map(|k| k.engine())
+            ),
+        }
+        let with_default = SRC.replace("extern o: u64", "extern o: u64 = 4");
+        let mut k = compile_polydat_with(&with_default, engine)
+            .unwrap_or_else(|e| panic!("{engine}: with a default: {e}"));
+        k.set_inputs(&[0]);
+        assert_eq!(k.pull("z"), Value::U64(5), "{engine}");
+    }
+}
+
 /// A fusion unit's extern reads are the extern dependencies of every
 /// output it produces, so an unset extern answers for its dependents
 /// alone even where their producers are shared. `a` shares `t` with `b`
@@ -523,6 +579,62 @@ fn interpreter_only_double(
     polydat::derive_support::DynamicOutputs(widths.iter().map(|w| n * 2 + w).collect())
 }
 
+/// A projection body its engine refuses is refused once (polytile.md
+/// §7.2): the first render on that engine asks for the body's program,
+/// is refused, and settles on the interpreter's, and every render after
+/// it uses what was settled without compiling the body again. The
+/// tree's compile ledger is the witness: it does not move after the
+/// first render.
+#[test]
+fn a_refused_projection_body_is_compiled_for_its_engine_once() {
+    let src = "input cycle: u64\n\
+               base := mod(cycle, 5)\n\
+               tile rows : csv := <<<@for k in 1..4 sep \",\" {${interpreter_only_double(k, 1)}:${base}}>>>\n";
+    let mut reference = compile_polydat_with(src, Engine::Interpreter(JitMode::Off))
+        .expect("the interpreter takes the body");
+    for engine in [
+        Engine::Closures(Provenance::Raw),
+        Engine::Native(Provenance::PushPull),
+    ] {
+        let mut k = compile_polydat_with(src, engine)
+            .unwrap_or_else(|e| panic!("{engine}: the program around the body builds: {e}"));
+        let ledger = k.ledger().clone();
+        let before = ledger.programs();
+        let mut after_first = before;
+        for c in 0..4u64 {
+            k.set_inputs(&[c]);
+            reference.set_inputs(&[c]);
+            assert_eq!(
+                k.pull("rows").as_str(),
+                reference.pull("rows").as_str(),
+                "{engine}: a refused body renders what the interpreter renders"
+            );
+            if c == 0 {
+                after_first = ledger.programs();
+            } else {
+                assert_eq!(
+                    ledger.programs(),
+                    after_first,
+                    "{engine}: render {c} compiled the refused body again"
+                );
+            }
+        }
+        // The count has to be able to see a refused compile for the
+        // comparison above to mean anything. On native code with the
+        // `jit` feature it can: the refusal arrives after a program has
+        // been charged to the ledger, so the first render moves the
+        // count. The closure tier refuses before anything is charged,
+        // so there the comparison holds either way and the native
+        // engine carries the check.
+        if cfg!(feature = "jit") && matches!(engine, Engine::Native(_)) {
+            assert!(
+                after_first > before,
+                "{engine}: the refused compile is charged to the ledger"
+            );
+        }
+    }
+}
+
 /// The closure tier's builders report why they could not build, rather
 /// than handing back an empty `PolydatKernel` that a caller would treat
 /// as a fallback that merely declined to compile. A kernel that
@@ -628,13 +740,60 @@ fn a_config_that_cannot_be_realized_is_refused() {
             // builds everywhere; push without the cone guard has no
             // form on it either way.
             assert!(reason.contains("push-only"), "{reason}");
-            // The refusal names what the caller can ask for instead.
+            // The refusal names what the caller can ask for instead, in
+            // the spelling `--provenance` takes.
             assert!(
-                reason.contains("pushpull") && reason.contains("auto"),
+                reason.contains("`push-pull`") && reason.contains("auto"),
                 "{reason}"
             );
+            assert!(!reason.contains("pushpull"), "{reason}");
         }
         other => panic!("expected a refusal, got {:?}", other.map(|k| k.engine())),
+    }
+
+    // Pure native keeps two kernels and refuses the other two named
+    // modes, each with the engines that do have it: native code has the
+    // guard alone but no push-only kernel, so a refused `push` is not
+    // sent to `native`, which would refuse it again.
+    if cfg!(feature = "jit") {
+        for (mode, word, elsewhere, not_elsewhere) in [
+            (
+                Provenance::Pull,
+                "pull",
+                "on `native` and on `closures`",
+                None,
+            ),
+            (
+                Provenance::Push,
+                "push",
+                "on `closures` only",
+                Some("`native`"),
+            ),
+        ] {
+            let asked = Engine::PureNative(mode);
+            match compile_polydat_with(src, asked) {
+                Err(KernelError::Refused { engine, reason }) => {
+                    assert_eq!(engine, asked);
+                    assert!(reason.contains(&format!("no {word} kernel")), "{reason}");
+                    assert!(
+                        reason.contains("`raw` or `push-pull`") && reason.contains("`auto`"),
+                        "{reason}"
+                    );
+                    assert!(
+                        reason.contains(&format!("`{word}` alone is available {elsewhere}")),
+                        "{reason}"
+                    );
+                    if let Some(engine_name) = not_elsewhere {
+                        assert!(!reason.contains(engine_name), "{reason}");
+                    }
+                    assert!(!reason.contains("pushpull"), "{reason}");
+                }
+                other => panic!(
+                    "expected {asked} refused, got {:?}",
+                    other.map(|k| k.engine())
+                ),
+            }
+        }
     }
 
     // Push alone is realizable on the closure tier, so it is not refused

@@ -3,8 +3,9 @@
 
 //! The nodes that ship with the runtime: the adapters, passthroughs,
 //! constants, assertions, and tile nodes the compiler synthesizes, the
-//! formatting/JSON/data-file/diagnostic/context/logging nodes, and the
-//! library-internal support.
+//! formatting/JSON/data-file/diagnostic/context/logging nodes, the nodes
+//! behind a cursor's `partitions` projection, and the library-internal
+//! support.
 //!
 //! - The standard function nodes (`arithmetic`, `string`, `hash`, …)
 //!   live in `polydat-nodes` and register through inventory at link
@@ -20,6 +21,7 @@ pub mod support;
 pub mod assertions;
 pub mod context;
 pub mod convert;
+pub mod cursor_projection;
 pub mod datafile;
 pub mod diagnostic;
 pub mod exactly_one;

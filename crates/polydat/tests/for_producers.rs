@@ -199,7 +199,7 @@ fn traversal_over_a_derived_producer_resolves_elements() {
         ]
     );
     assert!(matches!(
-        p.traversals()[0].comprehension,
+        p.traversals()[0].comprehension.tree(),
         polydat::iteration::comprehension::Comprehension::Filter { .. }
     ));
 }

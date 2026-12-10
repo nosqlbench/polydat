@@ -47,6 +47,8 @@ csv_field	ok	ok	ok	ok
 csv_row	ok	ok	ok	ok
 csv_row_count	ok	ok	ok	ok
 current_epoch_millis	ok	ok	ok	ok
+cursor_partitions	ok	ok	ok	ok
+cursor_whole_partitions	ok	ok	ok	ok
 cycle_walk	ok	ok	ok	ok
 date_components	ok	ok	ok	ok
 debug_repr	ok	ok	ok	ok

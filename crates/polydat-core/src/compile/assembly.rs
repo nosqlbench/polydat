@@ -681,6 +681,10 @@ pub struct PolydatAssembler {
     /// What `resolve` does with an input whose type was inferred
     /// (input_variance.md §4).
     input_variance: crate::dsl::compile::InputVariance,
+    /// The inputs that are the slot of a shared cell of an enclosing
+    /// scope ([`Self::set_cell_input`]): `resolve` never opens one,
+    /// whatever its origin (input_variance.md §7).
+    cell_inputs: std::collections::HashSet<String>,
     /// How much of the interpreter's graph `compile()` fuses into native
     /// cones; `None` is [`JitMode::Auto`](crate::compile::cone::JitMode).
     /// `compile_with(Engine::Interpreter(mode))` takes its mode from the
@@ -760,6 +764,7 @@ impl PolydatAssembler {
             scope_strict_values: None,
             strict: false,
             input_variance: crate::dsl::compile::InputVariance::Fixed,
+            cell_inputs: std::collections::HashSet::new(),
             jit_mode: None,
             cursor_schemas: Vec::new(),
             ledger: crate::kernel::CompileLedger::new(),
@@ -1192,6 +1197,15 @@ impl PolydatAssembler {
         if let Some(d) = self.input_defs.iter_mut().find(|d| d.name == name) {
             d.type_origin = origin;
         }
+    }
+
+    /// Record that input `name` is the slot of a shared cell of an
+    /// enclosing scope, as a scope builder's write-through extern is.
+    /// The cell has one type for its lifetime, its declaration's, so the
+    /// input keeps that type under every `input_variance` setting: it is
+    /// never open, whatever its recorded origin (input_variance.md §7).
+    pub fn set_cell_input(&mut self, name: &str) {
+        self.cell_inputs.insert(name.to_string());
     }
 
     /// What `resolve` does with an input whose type was inferred.
@@ -2026,7 +2040,9 @@ impl PolydatAssembler {
         // by the host's setting it keeps its inferred type, stops the
         // build, or takes any value, converted in front of its readers
         // by a node placed below. Coordinates are never open: they are
-        // positioned with `set_inputs` and are always `u64`.
+        // positioned with `set_inputs` and are always `u64`. Nor is the
+        // slot of an enclosing scope's shared cell: the cell's type is
+        // its declaration's.
         let open: Vec<usize> = self
             .input_defs
             .iter()
@@ -2035,6 +2051,7 @@ impl PolydatAssembler {
                 d.kind != crate::kernel::InputKind::Coordinate
                     && d.type_origin == crate::kernel::TypeOrigin::Inferred
                     && d.port_type != PortType::Dyn
+                    && !self.cell_inputs.contains(&d.name)
             })
             .map(|(i, _)| i)
             .collect();
@@ -3518,7 +3535,7 @@ impl PolydatAssembler {
                     if prov == Provenance::Push {
                         return Err(refused(
                             "native code has no push-only kernel: push-side invalidation \
-                             without the cone guard has no native form. Ask for `pushpull` \
+                             without the cone guard has no native form. Ask for `push-pull` \
                              for both, `pull` for the guard alone, or `auto` to let the \
                              selector choose; `push` alone is available on the closure tier."
                                 .into(),
@@ -3567,12 +3584,19 @@ impl PolydatAssembler {
                         },
                         named @ (Provenance::Raw | Provenance::PushPull) => named,
                         other => {
+                            // The engines that do have the refused
+                            // mode: the closure tier has every one, and
+                            // native code has the guard alone but no
+                            // push-only kernel.
+                            let (mode, elsewhere) = match other {
+                                Provenance::Pull => ("pull", "on `native` and on `closures`"),
+                                _ => ("push", "on `closures` only"),
+                            };
                             return Err(refused(format!(
-                                "pure native code has no {} kernel: the tier keeps only the \
-                                 two forms the differential needs. Ask for `raw` or \
-                                 `pushpull`, or `auto` to let the selector choose; every \
-                                 mode is available on `native`.",
-                                format!("{other:?}").to_lowercase(),
+                                "pure native code has no {mode} kernel: the tier keeps only \
+                                 the two forms the differential needs. Ask for `raw` or \
+                                 `push-pull`, or `auto` to let the selector choose; `{mode}` \
+                                 alone is available {elsewhere}.",
                             )));
                         }
                     };

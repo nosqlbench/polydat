@@ -13,7 +13,7 @@
 use crate::comprehension::ast::Comprehension;
 use crate::comprehension::parse::{parse_comprehension_text, parse_order_spec};
 
-use super::from_clauses::{clauses_to_algebra, convert_order};
+use super::from_clauses::{clauses_to_algebra, convert_order, order_over};
 
 /// Parse comprehension text to the algebra. A text beginning with `[`
 /// is a union of the `for`-introduced members inside the brackets,
@@ -143,7 +143,7 @@ fn apply_modifiers(
                 let order = parse_order_spec(&spec)?;
                 let (strategy, truncation, seed) =
                     convert_order(&order).map_err(|e| e.to_string())?;
-                Comprehension::order_seeded(comp, strategy, truncation, seed)
+                order_over(comp, strategy, truncation, seed).map_err(|e| e.to_string())?
             }
         };
     }
@@ -253,6 +253,36 @@ mod tests {
     fn a_flat_text_is_a_clause_list() {
         let c = parse_comprehension_algebra("k in 1..3, limit in 10,20").unwrap();
         assert!(matches!(c, Comprehension::Cartesian { .. }));
+    }
+
+    /// A measure's bare name under a sampling order is refused with
+    /// the error that says to write the call, wherever the clause
+    /// stands under the order; a wire of that name read in `lex` order
+    /// is not a measure and parses.
+    #[test]
+    fn a_bare_measure_name_under_a_sampling_order_is_refused_by_name() {
+        let e = parse_comprehension_algebra("u in uniform01 order halton/3").unwrap_err();
+        assert!(
+            e.contains("`uniform01` is the name of a measure") && e.contains("write `uniform01()`"),
+            "{e}"
+        );
+        let e = parse_comprehension_algebra("k in 1..3, u in normal where {k} > 1 order sobol/4")
+            .unwrap_err();
+        assert!(
+            e.contains("clause \"u\"")
+                && e.contains(
+                    "write `normal()` for the standard measure or `normal(mean, stddev)`"
+                ),
+            "{e}"
+        );
+        let e =
+            parse_comprehension_algebra("[ for u in gamma, for u in 0.0..1.0 ] order shuffle/2")
+                .unwrap_err();
+        assert!(e.contains("`gamma` is the name of a measure"), "{e}");
+
+        assert!(parse_comprehension_algebra("u in uniform01() order halton/3").is_ok());
+        assert!(parse_comprehension_algebra("u in beta").is_ok());
+        assert!(parse_comprehension_algebra("u in beta order lex/2").is_ok());
     }
 
     #[test]

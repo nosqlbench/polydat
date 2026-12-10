@@ -263,3 +263,157 @@ fn over_naming_a_non_partition_wire_is_a_compile_error() {
     .unwrap_err();
     assert!(err.to_string().contains("`over` names a U64 wire"), "{err}");
 }
+
+/// A cursor's `partitions` projection as a `for` source
+/// (for_traversal.md §3.3): the element is `ext`, the wire the source
+/// reads is an output of the program that declares the cursor, and a
+/// program that does not read the projection has no such wire.
+#[test]
+fn a_for_over_a_cursors_partitions_reads_a_wire_the_parent_keeps() {
+    let cursor = "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\n";
+    let k = compile(&format!(
+        "{cursor}for p in rows.partitions {{\n    cursor part = range(0, 10) over p\n    row := part.ordinal\n}}\n"
+    ));
+    assert_eq!(
+        elements(k.program(), 0),
+        vec![("p".to_string(), PortType::Ext)]
+    );
+    assert_eq!(
+        k.program().output_port_type("rows__partitions"),
+        Some(PortType::Ext)
+    );
+    // No V3 warning: the source's name is bound by the scope.
+    assert!(k.program().ledger().unresolved_names().is_empty());
+
+    let unread = compile(&format!("{cursor}z := rows.ordinal\n"));
+    assert_eq!(unread.program().output_port_type("rows__partitions"), None);
+    let plain = compile(&format!(
+        "{cursor}z := rows.ordinal\nn := partition_count(rows.partitions)\n"
+    ));
+    assert!(plain.program().node_count() > unread.program().node_count());
+}
+
+/// A body that declares a cursor of the name its `for` source projects
+/// reads its own cursor inside: the parent's wire is read when the
+/// traversal opens and is not cascaded over the body's.
+#[test]
+fn a_body_cursor_of_the_same_name_is_not_shadowed_by_the_cascade() {
+    let k = compile(
+        "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\nfor p in rows.partitions {\n    cursor rows = range(0, 10) over p\n    n := partition_count(rows.partitions)\n}\n",
+    );
+    let t = &k.program().traversals()[0];
+    assert!(t.cascade.is_empty(), "{:?}", t.cascade);
+    assert_eq!(t.program.cursor_schemas().len(), 1);
+}
+
+/// A projection the scope has no wire for is refused when the program
+/// is compiled, at the statement that reads it, and is not a V3 warning
+/// (for_traversal.md §3.3).
+#[test]
+fn a_projection_with_no_wire_is_a_compile_error() {
+    for (src, want) in [
+        (
+            "input cycle: u64\nfor p in rows.partitions {\n    z := p\n}\n",
+            "`for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        // A nested source is refused in the body it is written in.
+        (
+            "input cycle: u64\nfor k in 1,2 {\n    for p in rows.partitions {\n        z := p\n    }\n}\n",
+            "source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "input cycle: u64\nfor k in 1,2 {\n    n := partition_count(rows.partitions)\n}\n",
+            "`rows` is not a cursor in this scope, so it has no `partitions` projection",
+        ),
+        (
+            "input cycle: u64\ncursor rows = until_elapsed(10, 5)\nn := partition_count(rows.partitions)\n",
+            "cursor `rows` is an extending cursor, whose extent grows as it runs, so it has no partition list",
+        ),
+    ] {
+        let err = compile_polydat_interpreter(src).unwrap_err().to_string();
+        assert!(err.contains(want), "{src}\n{err}");
+        assert!(!err.contains("rows__partitions"), "{err}");
+    }
+}
+
+/// A producer over a cursor's `partitions` reads the projection's wire
+/// as a name of its scope: a traversal over it opens, and a stream,
+/// which has no scope, refuses it naming that wire.
+#[test]
+fn a_producer_over_a_cursors_partitions_traverses_and_is_refused_as_a_stream() {
+    let mut k = compile(
+        "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\nsweep := for p in rows.partitions, k in 1,2\nfor sweep {\n    z := u64_add(start_of(p), k)\n}\n",
+    );
+    k.set_inputs(&[0]);
+    let stream = k.traverse(0).unwrap();
+    assert_eq!(stream.len(), 8);
+    let mut last = stream.activation(7).unwrap();
+    assert_eq!(last.cycle(0).pull("z").as_u64(), 10);
+
+    let v = k.pull_ref("sweep").clone();
+    let refused = match v.as_streamer().unwrap().coordinate_stream() {
+        Ok(_) => panic!("a stream has no scope to read the projection from"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        refused.contains("clause 'p' needs a scope to bind rows__partitions"),
+        "{refused}"
+    );
+}
+
+/// A module's scope has no cursor, so a producer in a module body that
+/// reads a projection is refused where the module is called.
+#[test]
+fn a_module_producer_over_a_projection_is_refused() {
+    let err = compile_polydat_interpreter(
+        "input cycle: u64
+sweep(n: u64) -> (out: u64) := {
+    parts := for p in rows.partitions
+    out := n
+}
+z := sweep(cycle)
+",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection"),
+        "{err}"
+    );
+}
+
+/// The `partitions` wire carries the list a host resolves for the same
+/// cursor with `cursor_over_partitions_on` (cursor_partitions.md §7.2):
+/// over a literal clause and extent, over a clause and an extent the
+/// program computes, and under a cursor limit, which clamps the extent
+/// both resolve against.
+#[test]
+fn the_partitions_wire_is_the_list_a_host_resolves() {
+    use polydat::Kernel;
+    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::iteration::cursor_partition::cursor_over_partitions_on;
+    let literal =
+        "input cycle: u64\ncursor rows = range(0, 100) over \"20%,30%,*\"\nz := rows.partitions\n";
+    let computed = "input cycle: u64\nextern total: u64 = 100\nextern spec: str = \"20%,30%,*\"\ncursor rows = range(10, total) over spec\nz := rows.partitions\n";
+    for (src, limit, bounds) in [
+        (literal, None, vec![(0, 20), (20, 50), (50, 100)]),
+        (computed, None, vec![(0, 18), (18, 45), (45, 90)]),
+        (literal, Some(10), vec![(0, 2), (2, 5), (5, 10)]),
+        (computed, Some(10), vec![(0, 2), (2, 5), (5, 10)]),
+    ] {
+        let options = CompileOptions {
+            cursor_limit: limit,
+            ..CompileOptions::default()
+        };
+        let mut k = compile_polydat_interpreter_with_options(src, &options, None)
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+        k.set_inputs(&[0]);
+        let schema = k.cursor_schemas()[0].clone();
+        let host = cursor_over_partitions_on(&mut k, &schema).unwrap();
+        let wire = k.pull("z");
+        let list = wire.as_partition_list().expect("a partition list");
+        assert_eq!(list.as_slice(), host.as_slice(), "{src} limit {limit:?}");
+        let got: Vec<(u64, u64)> = host.iter().map(|p| (p.start_ord, p.end_ord)).collect();
+        assert_eq!(got, bounds, "{src} limit {limit:?}");
+    }
+}

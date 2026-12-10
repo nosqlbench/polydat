@@ -399,6 +399,21 @@ impl Compiler {
                             || n.strip_prefix(prefix.as_str())
                                 .is_some_and(|rest| internal.iter().any(|t| t == rest))
                     };
+                    // A projection is of a cursor, and a module's scope
+                    // has none: one its producer reads is refused.
+                    self.check_source_projections(
+                        &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
+                        b.span,
+                        &comprehension,
+                        &has,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "producer '{}' inside module '{}': {e}",
+                            b.targets.join(","),
+                            func_name
+                        )
+                    })?;
                     let reads = crate::iteration::comprehension::unresolved_names(
                         &comprehension,
                         crate::iteration::comprehension::Surface::Traversal(&has),
@@ -420,7 +435,7 @@ impl Compiler {
                     let name = format!("{prefix}{}", b.targets.join(","));
                     let value = crate::iteration::comprehension::StreamerValue::in_scope(
                         rewritten.to_text(),
-                        comprehension.clone(),
+                        comprehension.tree().clone(),
                         &has,
                     );
                     let call = Expr::Call(CallExpr {
@@ -435,7 +450,7 @@ impl Compiler {
                         name,
                         span: b.span,
                         source_text: rewritten.to_text(),
-                        comprehension,
+                        comprehension: comprehension.into_tree(),
                     });
                 }
                 Statement::Binding(b) => {

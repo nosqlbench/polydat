@@ -21,7 +21,7 @@ use crate::ast::PortType;
 use crate::iteration::comprehension::flatten::flatten_static_sources;
 use crate::iteration::comprehension::source::{LiteralValue, Source};
 use crate::iteration::comprehension::{
-    Comprehension, Mode as ValidationMode, StreamerValue, ValidationWarning,
+    Comprehension, Mode as ValidationMode, StreamerValue, Validated, ValidationWarning,
 };
 use crate::kernel::PolydatProgram;
 use crate::kernel::interp::{Lookup, NoScope};
@@ -31,6 +31,7 @@ use super::ast::{
     InputDecl, PolydatFile, Statement,
 };
 use super::lexer::Span;
+use super::refs::{ProjectionRef, collect_projection_refs};
 
 /// A compiled traversal: one `for` statement and the child program its
 /// body lowered to.
@@ -41,8 +42,11 @@ pub struct Traversal {
     /// The text after `for`, as written.
     pub source_text: String,
     /// The comprehension traversed, with a producer reference already
-    /// resolved to the producer's comprehension.
-    pub comprehension: Comprehension,
+    /// resolved to the producer's comprehension, as the lowering
+    /// validated it ([`resolve_source_with`]): the proof an activation
+    /// hands the evaluator when it opens the traversal
+    /// (comprehension_forms.md §9.6).
+    pub comprehension: Validated,
     /// Element names and their compile-time types, in tuple order.
     pub elements: Vec<(String, PortType)>,
     /// Outer wires the body references, with the parent's types. Bound
@@ -262,7 +266,8 @@ pub fn strip_for_forms(
                     resolve_source_with(source, &producers, mode, scope)?;
                 events.extend(warning_events(source, &warnings));
                 let name = b.targets.join(",");
-                let value = StreamerValue::in_scope(source.to_text(), comprehension.clone(), has);
+                let value =
+                    StreamerValue::in_scope(source.to_text(), comprehension.tree().clone(), has);
                 parent.push(Statement::Binding(Binding {
                     targets: b.targets.clone(),
                     value: Expr::Call(CallExpr {
@@ -278,7 +283,7 @@ pub fn strip_for_forms(
                     name,
                     span: b.span,
                     source_text: source.to_text(),
-                    comprehension,
+                    comprehension: comprehension.into_tree(),
                 });
             }
             other => parent.push(other.clone()),
@@ -297,7 +302,7 @@ pub fn resolve_source(source: &ForSource, producers: &[Producer]) -> Result<Comp
         ValidationMode::Permissive,
         &NoScope::new(),
     )
-    .map(|(c, _)| c)
+    .map(|(c, _)| c.into_tree())
 }
 
 /// The compile events for the validator's warnings on `source`, each
@@ -320,12 +325,16 @@ pub(super) fn warning_events(
 /// [`resolve_source`] under a validation mode (comprehension_forms.md
 /// §5.8): a strict compile refuses a degenerate composition, a
 /// permissive one returns it as a warning for the compile event log.
+///
+/// The comprehension comes back as the [`Validated`] the validation
+/// produced, which is what an evaluator takes (§9.6); the warnings are
+/// its report's.
 pub fn resolve_source_with(
     source: &ForSource,
     producers: &[Producer],
     mode: ValidationMode,
     scope: &dyn Lookup,
-) -> Result<(Comprehension, Vec<ValidationWarning>), String> {
+) -> Result<(Validated, Vec<ValidationWarning>), String> {
     let find = |name: &str| -> Result<Comprehension, String> {
         producers
             .iter()
@@ -413,9 +422,10 @@ pub fn resolve_source_with(
     // Validation is a stage of the compile (comprehension_forms.md §5):
     // a comprehension that violates a V-axiom is refused at the
     // statement that names it, whether written inline or derived.
-    let report =
+    let validated =
         crate::iteration::comprehension::validate(&comprehension, mode).map_err(|e| at(&e))?;
-    Ok((comprehension, report.warnings))
+    let warnings = validated.warnings().to_vec();
+    Ok((validated, warnings))
 }
 
 /// Parse an `order` spec such as `halton/5` into the algebra's
@@ -437,8 +447,9 @@ fn parse_order(
 /// for_traversal.md §3.3. `probe` types a generator call expression the way the
 /// enclosing compiler would. `reference` gives the element type of a
 /// source that is one name of the enclosing scope, written bare or as
-/// a whole placeholder ([`reference_element`]), and `None` for a name
-/// the scope does not have or whose values are typed at run time.
+/// a whole placeholder, or the wire of a projection that is the whole
+/// source ([`reference_element`]), and `None` for a name the scope does
+/// not have or whose values are typed at run time.
 pub fn element_types(
     comprehension: &Comprehension,
     probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
@@ -559,11 +570,17 @@ fn source_type(
             .unwrap_or(PortType::Dyn)),
         Source::Generator { expr, .. } => {
             let head = expr.trim();
-            if head.starts_with("partitions(")
-                || head.starts_with("subdivide(")
-                || head.ends_with(".partitions")
-            {
+            if head.starts_with("partitions(") || head.starts_with("subdivide(") {
                 return Ok(PortType::Ext);
+            }
+            // A projection that is the whole source reads its wire: a
+            // cursor's `partitions` yields its partitions, and any
+            // other projection is typed as a reference to its wire is.
+            if let Some(projection) = source.projection() {
+                if projection.path == "partitions" {
+                    return Ok(PortType::Ext);
+                }
+                return Ok(reference(&projection.wire()).unwrap_or(PortType::Dyn));
             }
             // A named generator's values have its own type, whatever
             // its arguments (comprehension_forms.md §3.1.3).
@@ -709,8 +726,10 @@ fn tile_references(pieces: &[super::ast::TilePiece], out: &mut BTreeSet<String>)
 
 /// Names a body references, gathered from binding expressions, cursor
 /// constructors and `over` clauses, extern defaults, and nested `for`
-/// bodies. Nested bodies contribute their outer references so the
-/// cascade reaches through every level.
+/// statements. A nested statement contributes its body's outer
+/// references and the names its own sources and predicates read and do
+/// not bind, so the cascade reaches through every level and a nested
+/// traversal finds what it reads in the body it opens from.
 fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
     use super::refs::collect_expr_refs;
     for stmt in body {
@@ -737,6 +756,23 @@ fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
                         out.insert(n);
                     }
                 }
+                // The nested traversal opens in this body, so the names
+                // its sources and predicates read and do not bind are
+                // read here. A projection among them is cascaded by its
+                // wire ([`outer_projections`]), not by this name.
+                if let ForSourceKind::Comprehension(c) = &f.source.kind {
+                    let wires: BTreeSet<String> = c
+                        .source_projections()
+                        .iter()
+                        .map(ProjectionRef::wire)
+                        .collect();
+                    out.extend(
+                        crate::iteration::comprehension::outer_reads(c)
+                            .into_iter()
+                            .filter(|r| !r.bare && !wires.contains(&r.name))
+                            .map(|r| r.name),
+                    );
+                }
             }
             Statement::Tile(t) => tile_references(&t.pieces, out),
             Statement::InputDecl(_) | Statement::ModuleDef(_) | Statement::Pragma { .. } => {}
@@ -744,10 +780,160 @@ fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
     }
 }
 
+/// The projections a tile's holes and branch conditions read, outside
+/// its `@for` projections, whose bodies are scopes of their own.
+fn tile_projections(pieces: &[super::ast::TilePiece], out: &mut Vec<ProjectionRef>) {
+    use super::ast::TilePiece;
+    for piece in pieces {
+        match piece {
+            TilePiece::Static(_) | TilePiece::Projection { .. } => {}
+            TilePiece::Hole(h) => collect_projection_refs(&h.expr, out),
+            TilePiece::Branch {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                collect_projection_refs(cond, out);
+                tile_projections(then, out);
+                if let Some(o) = otherwise {
+                    tile_projections(o, out);
+                }
+            }
+        }
+    }
+}
+
+/// Every projection (`rows.partitions`, `q.cursor.idx`) the expressions
+/// of `statements` read in their own scope, in source order: binding
+/// values, extern defaults, cursor constructors and `over` clauses, and
+/// tile holes. A `for` body, a module body and a tile's `@for` body are
+/// scopes of their own and contribute none.
+fn expression_projections(statements: &[Statement]) -> Vec<ProjectionRef> {
+    let mut out = Vec::new();
+    for stmt in statements {
+        match stmt {
+            Statement::Binding(b) => collect_projection_refs(&b.value, &mut out),
+            Statement::ExternPort(p) => {
+                if let Some(d) = &p.default {
+                    collect_projection_refs(d, &mut out);
+                }
+            }
+            Statement::Cursor(c) => {
+                collect_projection_refs(&c.constructor, &mut out);
+                if let Some(over) = &c.over {
+                    collect_projection_refs(over, &mut out);
+                }
+            }
+            Statement::Tile(t) => tile_projections(&t.pieces, &mut out),
+            Statement::For(_)
+            | Statement::InputDecl(_)
+            | Statement::ModuleDef(_)
+            | Statement::Pragma { .. } => {}
+        }
+    }
+    out
+}
+
+/// The projections a `for` source reads as whole sources.
+fn source_projections(source: &ForSource) -> Vec<ProjectionRef> {
+    match &source.kind {
+        ForSourceKind::Comprehension(c) => c.source_projections(),
+        ForSourceKind::Producer(_) | ForSourceKind::Derived { .. } => Vec::new(),
+    }
+}
+
+/// The projections a tile's `@for` projections read as whole sources,
+/// at any depth of its pieces.
+fn tile_source_projections(pieces: &[super::ast::TilePiece], out: &mut Vec<ProjectionRef>) {
+    use super::ast::TilePiece;
+    for piece in pieces {
+        match piece {
+            TilePiece::Static(_) | TilePiece::Hole(_) => {}
+            TilePiece::Projection { source, body, .. } => {
+                out.extend(source_projections(source));
+                tile_source_projections(body, out);
+            }
+            TilePiece::Branch {
+                then, otherwise, ..
+            } => {
+                tile_source_projections(then, out);
+                if let Some(o) = otherwise {
+                    tile_source_projections(o, out);
+                }
+            }
+        }
+    }
+}
+
+/// The projections the `for` forms of `statements` read from the scope
+/// the statements are written in: the whole-projection sources of its
+/// `for` statements, producer bindings and tile projections, each
+/// evaluated in this scope, and what each `for` body reads from outside
+/// itself ([`outer_projections`]).
+fn for_form_projections(statements: &[Statement]) -> Vec<ProjectionRef> {
+    let mut out = Vec::new();
+    for stmt in statements {
+        match stmt {
+            Statement::For(f) => {
+                out.extend(source_projections(&f.source));
+                let elements: Vec<(String, PortType)> = f
+                    .source
+                    .element_names()
+                    .into_iter()
+                    .map(|n| (n, PortType::Dyn))
+                    .collect();
+                out.extend(outer_projections(
+                    &f.body,
+                    &body_declared(&f.body, &elements),
+                ));
+            }
+            Statement::Binding(b) => {
+                if let Expr::For(source) = &b.value {
+                    out.extend(source_projections(source));
+                }
+            }
+            Statement::Tile(t) => tile_source_projections(&t.pieces, &mut out),
+            Statement::ExternPort(_)
+            | Statement::Cursor(_)
+            | Statement::InputDecl(_)
+            | Statement::ModuleDef(_)
+            | Statement::Pragma { .. } => {}
+        }
+    }
+    out
+}
+
+/// The projections a body reads from the scope around it: those its own
+/// expressions and `for` forms read whose base name the body does not
+/// declare. `declared` is the body's own names ([`body_declared`]), so a
+/// projection of a cursor the body declares is the body's own wire.
+fn outer_projections(body: &[Statement], declared: &BTreeSet<String>) -> Vec<ProjectionRef> {
+    expression_projections(body)
+        .into_iter()
+        .chain(for_form_projections(body))
+        .filter(|p| !declared.contains(&p.base))
+        .collect()
+}
+
+/// The projection wires the `for` forms of a program read from its top
+/// scope, at any depth ([`for_form_projections`]). The compiler keeps
+/// each as an output of the program, so the traversal that reads it
+/// finds it when it opens; a projection wire nothing reads is not part
+/// of the program.
+pub(super) fn projection_reads(statements: &[Statement]) -> BTreeSet<String> {
+    for_form_projections(statements)
+        .iter()
+        .map(ProjectionRef::wire)
+        .collect()
+}
+
 /// Build the child file for a traversal body: an implicit `cycle`
 /// input, one extern per element, one cascade extern per outer wire
 /// the body references and the parent exposes, then the body itself.
-/// Returns the file and the cascade list.
+/// A projection of a name outside the body (`rows.partitions`) is such
+/// a wire, cascaded under the name its levels flatten to. Returns the
+/// file and the cascade list.
 pub fn child_file(
     f: &ForStmt,
     comprehension: &Comprehension,
@@ -774,10 +960,28 @@ pub fn child_file(
     // Outer wires the comprehension's own sources read also cascade, so
     // the tuple evaluation sees them.
     referenced.extend(comprehension.source_names_read());
+    // A projection of a name outside the body cascades by its wire, so
+    // the body reads an enclosing cursor's `partitions` as its own
+    // expressions and nested traversals name it.
+    referenced.extend(
+        outer_projections(&f.body, &declared)
+            .iter()
+            .map(ProjectionRef::wire),
+    );
+
+    // A projection the comprehension reads of a name the body declares
+    // again, as a body may declare a cursor its parent has, is the
+    // parent's at open and the body's own inside it: it is not cascaded.
+    let shadowed: BTreeSet<String> = comprehension
+        .source_projections()
+        .iter()
+        .filter(|p| declared.contains(&p.base))
+        .map(ProjectionRef::wire)
+        .collect();
 
     let mut cascade = Vec::new();
     for name in referenced {
-        if declared.contains(&name) {
+        if declared.contains(&name) || shadowed.contains(&name) {
             continue;
         }
         let ty = type_of(&name);

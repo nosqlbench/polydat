@@ -196,10 +196,12 @@ pub enum Engine {
     Native(Provenance),
     /// Native code and nothing else: the differential tier behind
     /// [`Engine::Native`] (engines.md §8). It differs from `Native` in
-    /// what it does with a node that has no native lowering, which is
-    /// to refuse the program rather than run that node's closure. A
-    /// host asks for it to be told whether its program is fully native,
-    /// which `Native` can never answer because it always succeeds.
+    /// what it does with a node that has no native lowering: it calls
+    /// the node's kit from native code where `Native` would run the
+    /// node's closure, and refuses the program when the node has no kit
+    /// either. A host asks for it to be told whether its program is
+    /// fully native, which `Native` can never answer because it always
+    /// succeeds.
     /// Refused by a build without the `jit` feature.
     ///
     /// Only [`Provenance::Raw`] and [`Provenance::PushPull`] have a

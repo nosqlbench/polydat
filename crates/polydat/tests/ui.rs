@@ -35,3 +35,14 @@ fn kernel_seal() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/seal/*.rs");
 }
+
+/// The comprehension seal (comprehension_forms.md §9.6): an evaluator
+/// and the IR compiler take a validated tree, a `Validated` is built
+/// only by `validate`, and an `ir::Program` only by the compiler. Each
+/// way around that must not compile from outside the crate. Four
+/// compiles, so this one runs by default.
+#[test]
+fn comprehension_seal() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("tests/ui/comprehension_seal/*.rs");
+}

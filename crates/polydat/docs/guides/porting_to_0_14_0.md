@@ -29,6 +29,9 @@ The release makes one thing true that a host builds on:
 
 | Change | What breaks | Fix |
 |---|---|---|
+| A `for` source that is a dotted name, `p in rows.partitions`, reads the projection's wire, and the compile refuses one the scope has no wire for: `` `rows` is not a cursor in this scope, so it has no `partitions` projection `` ([for_traversal.md](../design/for_traversal.md#sec-projection-sources)). A dotted name inside a source expression, `subdivide(rows.cursor, 2)`, is refused too, and an expression that reads a projection with no wire gets the same message in place of `unknown wire: 'rows__partitions'` | `for p in spec.partitions` over a string wire holding a spec, which 0.13 resolved against an extent of 100; and any `for` over a projection of a name that is not a cursor, which 0.13 compiled with a V3 warning and ran with no activations | over a spec string, `for p in partitions(spec)`; over a cursor's partitions, declare the cursor in the scope and read `rows.partitions` |
+| An order's keyword arguments are checked: a keyword the strategy does not read (`lex(bogus=3)`, `extrema(count=3)`) and a value that is not a whole number (`shuffle(seed=abc)`) are parse errors that name the keyword and what the strategy takes. 0.13 dropped them and ran the order without them | a program that misspelt a keyword, or passed one to a strategy that ignores it | write the keyword the message names, or remove it |
+| `order sobol` over more than 13 axes is refused when the program is built (`V4 … sobol covers at most 13 axes; the input has 14`). 0.13 accepted it at `check` and failed when the traversal opened | nothing that ran before | use `halton`, or fewer axes |
 | A `for` statement over a comprehension that is continuous, or mixes continuous axes with discrete ones, and has no sampling order is refused when the program is built: `V8: continuous source: it has no tuples to dispense until it is sampled` ([comprehension_forms.md](../design/comprehension_forms.md) §5 V8). The stream surface (`CompiledComprehension`) refuses it the same way | `for x in 0.0..1.0 { … }`, which 0.13 compiled and ran with no activations and no diagnostic | end the comprehension with a sampling order and a count, `for x in 0.0..1.0 order halton/16`. A continuous producer that a derivation samples (`base := for x in 0.0..1.0`, then `for base order halton/16`) is unaffected |
 
 ### In Rust
@@ -36,6 +39,26 @@ The release makes one thing true that a host builds on:
 | Change | What breaks | Fix |
 |---|---|---|
 | `Kernel::traverse` and `traverse_all` return `TraverseError`, `attach_shared_cell` returns `SharedCellError`, and `commit_write_throughs` (on `Kernel`, `PolydatKernel` and `ScopeKernel`) returns `WriteThroughError`, where each returned a `String` ([engines.md](../design/engines.md) §3.5). All three are in `polydat::kernel` | code that used the error as text: `err.contains(…)`, or a function that returns one of these calls' results as `Result<_, String>` without `?` | `err.to_string()` gives the sentence the `String` was. `?` into a `Result<_, String>` still compiles, since each converts to a `String`. To act on the cause, match the variant: `TraverseError::NoTraversal { index, declared }` or `Comprehension { source, line, col, error }`; `SharedCellError::NotShared { name, shared }` or `NotACell { name }`; `WriteThroughError::CellType { cell, source, declared, got, value }` or `Write { cell, error }` |
+
+| `CoordSet::from_metadata(names, &metadata)` is replaced by `CoordSet::of(&comprehension)`, which classifies each name by the clause that binds it. The old form read a hybrid index's axes positionally, discrete first, and so called a continuous name discrete when its clause was written before a discrete one | a host that builds a `CoordSet` for the predicate analyzer | pass the comprehension. `optimize::coord_set_for(&ast)` is unchanged |
+| `ScopeModule::diagnostics()` is gone; `ScopeModule::compile_log()` returns a `CompileEventLog` with the body's compile events and the builder's warnings ([input_variance.md](../design/input_variance.md) §7) | a call of `diagnostics()` | read `compile_log().warnings()`: an unused import is a `CompileEvent::Warning` whose `message` is the text `diagnostics()` held |
+| `dsl::compile::CompileOptions` gained `cell_externs` | a struct literal naming every field (E0063) | end it with `..Default::default()` |
+| `PolydatKernel::propagate_inputs_into(child)` is removed. It copied a parent's inputs into a child with no type check and no guard on a coordinate or a cell, outside the binder's one copy rule ([input_variance.md](../design/input_variance.md) §7), and nothing called it | a host that called it | `kernel::propagate_inputs(&parent, &mut child)`, which copies by that rule and reports a refusal |
+| `validate` returns `Result<Validated, ValidationError>`, where it returned the `ValidationReport`. A `Validated` holds the tree `validate` accepted and its report, dereferences to the `Comprehension`, and is built by nothing else ([comprehension_forms.md](../design/comprehension_forms.md) §9.6) | `validate(&c, mode)?.warnings` | `validate(&c, mode)?.warnings()`, or `.report()` for the whole report. Code that only checks `is_ok()` or reads the error is unaffected |
+| The evaluators take the proof: `evaluate_indexed`, `evaluate_for_iteration`, `evaluate_for_iteration_reported`, `evaluate_for_iteration_with_none_reads`, `evaluate_for_iteration_materialized` and `evaluate_for_iteration_materialized_with_none_reads` take `&Validated` where they took `&Comprehension`; so does `ir::compile` | a host that evaluated or compiled a tree it built or parsed, without validating it | `let valid = validate(&tree, Mode::Permissive)?;` and pass `&valid`. The `for` lowering validates the tree with its context-free sources flattened (`flatten::flatten_static_sources`), and a host that wants what a `for` statement accepts does the same first. For the program a stream surface runs, `ir::compile(&valid.optimized())` |
+| `ir::Program` is built only by `ir::compile`: `Program::new` is private, `Program` no longer implements `Deserialize`, and `CompiledComprehension::from_program` is removed | hand-built IR, and a program read back from JSON | compile the tree: `CompiledComprehension::from_ast`, or `ir::compile` over a `Validated` |
+| `Op::Cartesian` has a second field, `hold: CartesianHold`, the compiler's decision of whether the stream reads its operands by position or caches the ones after the first (§9.1) | a `match` that names the variant's fields without `..` | add `..`, or read `hold` |
+| `TupleStream` has a required method, `holdings` | a host's own implementation of `TupleStream` | implement it: append a `Holding` for what the stream holds, and call it on the streams beneath |
+| `Traversal::comprehension` is a `Validated`, and `dsl::traversal::resolve_source_with` returns one | code that moves the field out as a `Comprehension` | `.tree()` borrows the tree and `.into_tree()` takes it; reads through `&` are unchanged, since a `Validated` dereferences to its tree |
+| `spec::from_clauses::clauses_to_algebra` and `ComprehensionSpec::into_legacy` are no longer public: the flat clause form is internal to the grammar crate ([comprehension_forms.md](../design/comprehension_forms.md) §14.8) | a host that called either | `ComprehensionSpec::into_algebra`, or `parse_comprehension_algebra` for text |
+
+`SharedCellInner::publish` now returns the revision it made, counted
+while the value's lock is held, and `snapshot` loads the revision
+before the value ([cross_fiber_invalidation.md](../design/cross_fiber_invalidation.md)
+§4): a compiled kernel that read a cell while another published it could
+record the new revision against the old value and keep that value as
+current. `#[polydat_node]` takes a flag, `accepts_none`, for a node that
+takes a `None` input itself where its argument types do not say so.
 
 `Kernel` gains a method, `regions`, and a host cannot implement
 `Kernel`, so no host is asked to provide it. `FormatU64::with_radix`
@@ -46,13 +69,27 @@ that failed when evaluated.
 
 | Change | Who notices | What to do |
 |---|---|---|
+| A scope builder's write-through extern keeps the parent cell's type under `input_variance: Warn`, `Info` and `Error`: it gets no converter, is not reported, and does not stop an `Error` build. Before, it was opened like any synthesized extern, and on the interpreter `commit_write_throughs` then failed with a `CellType` error naming `Dyn` ([input_variance.md](../design/input_variance.md) §7) | a host that compiles scopes with a non-default `input_variance` and writes through shared cells | nothing; a host write of another type into the extern is now refused, as a write to the cell's own scope is |
+| A binder's copy into a converted child input is written as the parent holds it, and the child's converter converts it. A copy the catalog cannot convert into an inferred input fails binding with `WriteError::FromParent`, where it panicked. `kernel::propagate_inputs` copies by the same rule: it converts into an inferred input and returns `FromParent`, where it returned `TypeMismatch` | a host that matched `TypeMismatch` from `propagate_inputs`, or caught the panic | match `WriteError::FromParent` |
+| `Kernel::externs` on the interpreter reports a converted input with its readers' type, as `input_port_type` and the compiled engines do; it reported `Dyn` | a host that re-declares externs from that list | nothing |
+| A `SubcontextBuilder` left at its default options compiles its body under the same options on every engine: the interpreter's program names the builder's result externs as inferred, and carries the builder's context label, as the other engines' programs did | a host reading `input_type_origin` on an interpreter scope | nothing |
 | `polydat explain … engines` prints the regions of the engine a run drives, each with its kind, its nodes as `names = function`, and the reason a node is outside a native segment; then the region that produces each output. When the run engine is not the interpreter, the interpreter's placement follows as a named comparison. Under 0.13 the listing was the interpreter's program under every `--engine`, with each node labelled by the most compiled form it has (`P3 native`) and not by where it ran, and a count line `P1 nodes … P2 nodes … P3 cones …` | anything that reads that phase's text: the phase's heading is now `engines: where each node runs`, the count line and the `P1`/`P2`/`P3` labels are gone, and the `selected native` lines are under a heading that says they are the node's form on any engine | read the new lines; a program should read `Kernel::regions` and not this text |
 | A native cone numbers its output ports in the same order on every compile, the order of its members' nodes and ports. Through 0.13.1 the order differed from one compile to the next, so `PolydatProgram::resolve_output` gave the same output of the same cone a different port in each, as `polydat explain … outputs` showed. A pull by name was never affected | a host that kept a `(node, port)` pair of the interpreter's program from one compile and used it against another | nothing |
 
 | `check --stats` reports where the run engine placed the nodes: a `placement` line, `4 node(s) in native segments, 3 node(s) interpreted`, and a `not native` line per reason with its count. Its `nodes`, `wires` and `avg degree` are the program's, counted through the interpreter's cones, so they are the same under every `--engine` and `--cones`. Under 0.13 an `engines` line counted nodes by the most compiled form each has (`P1 nodes … P2 nodes … P3 cones …`), and the three sizes were of the interpreter's program with each cone counted as one node | anything that reads `--stats`: the `engines` line is gone, and in `--format json` the `engine_nodes` object is replaced by `placement` (`native_nodes`, `closure_nodes`, `interpreted_nodes`, and `not_native`, a count per reason); `nodes`, `wires` and `avg_degree` are larger for a program with cones | read `placement`; the engine's own region counts are still `run_plan` |
 
+| A node that takes a `None` input itself answers on the closure tier and native as it does on the interpreter: over an extern with no value, `default_or(n, 9)` gives `9` and `to_json(n)` gives `null`. Through 0.13.1 those two engines ran the node's closure on the slot's bits, so `default_or` returned `0` or an empty string and `to_json` returned `0` | a program that reads an unset extern through such a node on `--engine closures` or `native`, which got a wrong value | nothing; pure native still refuses the read, since it carries no `None` |
+| A tile hole whose wire is `None` writes `null` in a JSON value position, and an empty string inside a string, on the interpreter, the closure tier and native ([polytile.md](../design/polytile.md) §7.1). Through 0.13.1 the whole tile was `None` and no row was emitted | a program whose tile reads an extern that may be unset | nothing, or guard the hole with `default_or` to write something else |
+| A node that takes a `None` input itself joins a native segment or cone when every input from outside it is a coordinate or a literal constant, which always have a value ([engines.md](../design/engines.md) §3.3). `default_or(c, 9)` over a computed `c` is now native on the interpreter's cones as it was on the native engine | anything that reads `Kernel::regions` or `explain … engines` for such a program: the node is in a segment, not `ConsumesNone` | nothing |
+| A derived `for` adds its `where` to a base that already has one, as one filter: `low := for base where {k} < 8`, then `for low where {k} > 2 order extrema/1`, compiles. 0.13 built a filter of a filter, which an order refused as V4 | a host relying on the refusal | nothing |
+| `order shells/n` is counted as exactly `min(count, n)` tuples, which is what it dispenses; the metadata said at most the whole input. `check_bounds` gives an untruncated order's working set as its input's count where that is bounded, and gave none | a host that reads a comprehension's cardinality class or `check_bounds` | nothing |
+| Opening `order antidiagonal/n` costs the count asked for. It scanned each axis from zero to reach the high sums, so it grew with the axis size: seconds at 10^8 elements | nobody; it is only faster | nothing |
 | In a literal list that mixes integers with floats, an integer is bound as a float: `k in [1, 2.5]` yields `1.0` and `2.5`. 0.13 typed the element `f64` and bound the `1` as an integer, so a `for` over such a list failed on that activation with a type mismatch, and a host evaluating the comprehension got a `U64` among `F64`s | a host that reads the values of a mixed numeric list | nothing; every value of the element now has one type |
 | Repeated names in a flat clause list group into sub-spaces: a clause that binds a name the current sub-space already binds starts the next one, so `k in 10, limit in 1..3, k in 100, limit in 5..7` is a union of two cartesians (§8.4). 0.13 made every clause its own sub-space, which for that text was a tuple-shape error. A list that repeats one name alone (`k in 10, k in 100`) is the same union as before | a host relying on the error | nothing |
+
+| `order lhs` over a lattice never repeats a tuple. Untruncated, it visits every tuple exactly once, and `lhs/n` with `n` above every axis's size draws `n` distinct tuples with each axis's values used evenly (§3.6). Through 0.13 such an order drew each axis independently, so `for a in 1..5, b in 1..5 order lhs` ran 16 activations over 12 tuples, four of them twice. An `lhs/n` with `n` no larger than some axis draws what it drew | a host that recorded the tuples of an untruncated `lhs`, or of an `lhs/n` larger than every axis, under a fixed seed | nothing; re-record them |
+| A cartesian with a source that reads an earlier clause's name reports its count as a bound or as unknown, never as exact (§6.1): `BoundedAtMost(product)` where every clause declares a count, `Unbounded` otherwise. 0.13 reported the product as `Bounded` | a host that reads `Metadata::cardinality` of such a tree and treats `Bounded(n)` as the tuple count | read the count from the traversal, which has it when it opens |
+| `check_bounds` reports an upper bound on what each op's stream holds (§9.3). An order's bound is its own count, the truncation or the input's count, whichever is less, where it was the truncation whatever the input; a cartesian that caches its later operands is reported as a barrier, with the cache's bound, where it was counted as a streaming op; and what the evaluation of an order's input holds is reported at the order's op | a host that reads `ResourceBound` | nothing, unless it relied on the old figures |
 
 `polydat explain`'s other phases and the timing report are unchanged.
 
@@ -126,6 +163,35 @@ that failed when evaluated.
   captures every wire of the enclosing scope the composition can spell.
   Under 0.13 the header did not parse, so a composed name was only
   reachable by evaluating the comprehension from a host.
+- **A cursor's `partitions` projection.** `rows.partitions`, of a cursor
+  over `range(start, end)`, is a wire carrying the list of partitions
+  its `over` clause denotes against its extent, or one partition, the
+  whole extent, for a cursor with no `over`. A binding reads it
+  (`n := partition_count(rows.partitions)`), and a `for` traverses it:
+  `for p in rows.partitions { cursor part = range(0, n) over p … }`
+  activates once per partition, on every engine, and the activations
+  cover each ordinal of the cursor once. A body reads the projection of
+  a cursor the scope around it declares. Under 0.13 the documents named
+  the source and no wire existed: the `for` compiled with a warning and
+  ran no activations, and a binding failed with `unknown wire:
+  'rows__partitions'`
+  ([for_traversal.md](../design/for_traversal.md#sec-projection-sources),
+  [cursor_partitions.md](../design/cursor_partitions.md) §7.2).
+- **A nested `for` reads the scope around its parent's body.** A source
+  or predicate of a `for` inside a body that reads a wire of an
+  enclosing scope, `for a in 1,2 { for b in 0..{n} { … } }`, has the
+  wire cascaded through the body it is written in. Under 0.13 the body
+  did not carry it, so the nested statement compiled with a V3 warning
+  and read None.
+- **What a stream holds.** `CoordinateStream::holdings()` and
+  `TupleStream::holdings` list what a running stream holds: one
+  `Holding` for each op of the program whose stream holds any tuple,
+  with the op's position, its kind (`HoldingKind::OrderMaterialize`,
+  `ZipCycle` or `CartesianCache`), and the count.
+  `ResourceBound::working_set_at(op)` is what `check_bounds` declared
+  for that op, and what is held is at most that (§9.3).
+  `IndexedTuples::held()` is the same count for a traversal's
+  evaluation.
 - **`check_dispensable(&comprehension)`**, the V8 check a consumer makes
   before it dispenses, for a host that evaluates comprehensions itself.
 - **`PolydatProgram::engine_regions()`**, the same description for the

@@ -28,9 +28,10 @@ use crate::comprehension::clause_ast::{
     ComprehensionMode as ModeForm, Subspace as SubspaceForm, TraversalOrder as OrderForm,
     ZipMode as ZipModeForm,
 };
+use crate::comprehension::source::Source;
 use crate::comprehension::strategy::{StrategyName, ZipMode as AlgebraZipMode};
 
-use super::source_parser::{SourceParseError, parse_source};
+use super::source_parser::{SourceParseError, bare_measure_name, parse_source};
 
 /// Errors produced when converting a clauses AST to algebra.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,12 +113,51 @@ pub(crate) fn clauses_to_algebra(clauses: &ClauseAst) -> Result<AlgebraAst, Conv
 
     let with_order = if let Some(order) = &clauses.order {
         let (strategy, truncation, seed) = convert_order(order)?;
-        AlgebraAst::order_seeded(with_filter, strategy, truncation, seed)
+        order_over(with_filter, strategy, truncation, seed)?
     } else {
         with_filter
     };
 
     Ok(with_order)
+}
+
+/// The comprehension an `order` clause makes of `input`: `input` under
+/// `strategy`, kept to `truncation` tuples, seeded with `seed`.
+///
+/// A measure's bare name in `input` is refused here, by name, when the
+/// strategy is not `lex`. Such an order needs an index function, and a
+/// bare name is a wire read when the traversal opens, which has none,
+/// so the comprehension is refused whatever the name is bound to; a
+/// measure's name under a sampling order is a measure written without
+/// its call, and the error says to write the call.
+pub(crate) fn order_over(
+    input: AlgebraAst,
+    strategy: StrategyName,
+    truncation: Option<u64>,
+    seed: Option<u64>,
+) -> Result<AlgebraAst, ConvertError> {
+    if !matches!(strategy, StrategyName::Lex) {
+        refuse_bare_measures(&input)?;
+    }
+    Ok(AlgebraAst::order_seeded(input, strategy, truncation, seed))
+}
+
+/// Refuse the first clause in `comp` whose source is a measure's name
+/// and nothing else, with the error that says to write the call.
+fn refuse_bare_measures(comp: &AlgebraAst) -> Result<(), ConvertError> {
+    if let AlgebraAst::Clause {
+        name,
+        source: Source::Generator { expr, .. },
+    } = comp
+        && let Some(measure) = bare_measure_name(expr)
+    {
+        return Err(ConvertError::SourceParse {
+            clause_var: name.clone(),
+            source: expr.clone(),
+            cause: SourceParseError::BareMeasure { measure },
+        });
+    }
+    comp.children().try_for_each(refuse_bare_measures)
 }
 
 fn convert_cartesian(clauses: &[ClauseForm]) -> Result<AlgebraAst, ConvertError> {
@@ -361,6 +401,49 @@ mod tests {
             } => {}
             other => panic!("expected Order(Halton, Some(20)), got {other:?}"),
         }
+    }
+
+    /// A measure is written as a call. Its bare name under an order
+    /// that samples is refused with the error that says so, naming the
+    /// clause; under `lex`, or under no order, the bare name is a wire
+    /// of the enclosing scope like any other and converts.
+    #[test]
+    fn a_bare_measure_name_under_a_sampling_order_says_to_write_the_call() {
+        let over = |source: &str, order: Option<OrderForm>| {
+            clauses_to_algebra(&ClauseAst {
+                mode: ModeForm::Cartesian(vec![clause("u", source)]),
+                filter: None,
+                order,
+            })
+        };
+        let e = over("uniform01", Some(OrderForm::Halton { count: Some(3) })).unwrap_err();
+        assert_eq!(
+            e,
+            ConvertError::SourceParse {
+                clause_var: "u".to_string(),
+                source: "uniform01".to_string(),
+                cause: SourceParseError::BareMeasure {
+                    measure: crate::comprehension::cardinality::MeasureName::Uniform01,
+                },
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "clause \"u\" source \"uniform01\" failed to parse: `uniform01` is the name of a \
+             measure, and a measure is written as a call: write `uniform01()`"
+        );
+        let e = over("normal", Some(OrderForm::Sobol { count: Some(4) })).unwrap_err();
+        assert!(
+            e.to_string()
+                .ends_with("write `normal()` for the standard measure or `normal(mean, stddev)`"),
+            "{e}"
+        );
+
+        // The call is the measure, and converts.
+        assert!(over("uniform01()", Some(OrderForm::Halton { count: Some(3) })).is_ok());
+        // Without a sampling order the bare name is a wire's name.
+        assert!(over("normal", None).is_ok());
+        assert!(over("normal", Some(OrderForm::Lex { count: Some(2) })).is_ok());
     }
 
     #[test]

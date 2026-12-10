@@ -80,8 +80,9 @@ clause         ::= ident "in" source
 `comprehension_text` is the canonical text form accepted by the
 comprehension parser. `source` is the comprehension's source surface:
 literal lists, `lo..hi` ranges, generator calls such as
-`partitions("*/4", n)` and `subdivide(p, n)`, string comprehensions, and
-continuous sources: a float range or a named measure such as
+`partitions("*/4", n)` and `subdivide(p, n)`, a projection of the
+enclosing scope such as a cursor's `rows.partitions` (§3.3), string
+comprehensions, and continuous sources: a float range or a named measure such as
 `normal(0, 1)`, optionally restricted with `on <interval>`
 ([Polydat Grammar](polydat_grammar.md) §16.2).
 `predicate` and `strategy` are the algebra's. The grammar adds no new
@@ -230,7 +231,9 @@ Element types are determined at compile time from the source:
 | Float literal list or continuous interval | `f64` |
 | String literal list or string comprehension | `str` |
 | Boolean literal list | `bool` |
-| `partitions(...)`, `subdivide(...)`, `<name>.partitions` | `ext` carrying `Partition` |
+| `partitions(...)`, `subdivide(...)` | `ext` carrying `Partition` |
+| A cursor's partition list, `<cursor>.partitions` | `ext` carrying `Partition` |
+| Any other projection as the whole source, `<cursor>.cursor.idx` | As a reference to the projection's wire: its own type for `u64`, `i64`, `f64` and `bool`, else `dyn` |
 | A named generator call ([comprehension_forms.md](comprehension_forms.md) §3.1.3) | `u64` for `fib`, `fib_until`, `pow2`, `pow2_until`, and `binomial`; `f64` for the others |
 | A range with computed bounds, `0..{n}` or `1..(2 * {k})` | `f64` when a bound or the step is a float, else `u64` |
 | One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `dyn` for a string wire |
@@ -256,6 +259,67 @@ type; the same probe types projection sources in tiles. The body is
 type-checked against these types before any activation exists, so a
 mismatch is reported once, at compile time, with the source span of the
 offending clause.
+
+<a id="sec-projection-sources"></a>
+**A projection as a source.** A dotted name that is the whole source,
+`p in rows.partitions`, reads the wire the name flattens to
+(`rows__partitions`) in the scope the traversal opens in, as a bare
+name reads its wire, and yields that value's iteration interior
+([comprehension_forms.md](comprehension_forms.md) §3.1.2).
+
+`<cursor>.partitions` is a wire of the scope that declares the cursor,
+of type `ext`, carrying a `PartitionList`: the partitions the cursor's
+`over` clause denotes against its extent, in the clause's order, which
+is what `cursor_over_partitions_on` returns to a host for the same
+cursor ([cursor_partitions.md](cursor_partitions.md) §7.2). A cursor
+with no `over` clause has one partition, the whole of its extent,
+`[0, extent)`. The wire is a node over the cursor's range bounds and
+its `over` value, so it follows an extent or a spec the program
+computes, and it is the same on all four engines. It is a wire like
+any other: a binding reads it (`n := partition_count(rows.partitions)`),
+another cursor is declared over it, and a `for` traverses it, one
+activation per partition, each element a `Partition` a body cursor is
+narrowed with:
+
+```text
+cursor rows = range(0, 1000000) over "*/4"
+
+for p in rows.partitions {
+    cursor part = range(0, 1000000) over p
+    row := part.ordinal
+}
+```
+
+The four activations walk `[0, 250000)`, `[250000, 500000)`,
+`[500000, 750000)` and `[750000, 1000000)`, so every ordinal of `rows`
+is visited once. A program that does not read the wire does not carry
+its node.
+
+Only a cursor over `range(start, end)` has the projection. An extending
+cursor (`until_elapsed` and the rest) has an extent that grows as it
+runs and no list to resolve, so `partitions` of one is a compile error.
+
+A body reads a projection of a cursor the scope around it declares, in
+its own expressions and in the sources of its nested traversals; the
+wire cascades into the body like any other outer wire (§3.2). A body
+that declares a cursor of the same name reads its own.
+
+A projection the scope has no wire for is a compile error at the
+statement that reads it, whether a `for` source or an expression, under
+`pragma strict` or not. It is never a V3 warning: a bare name may be an
+extern a host binds later, and a projection is of a declaration the
+scope has or does not have. The error says which:
+
+```text
+`for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection
+`for p in rows.parts` at line 3, col 1: source `rows.parts`: cursor `rows` has no projection `parts`; its projections are `ordinal`, `partitions`, `cursor`, and `cursor` has the fields `idx`, `partition_count`, `start_pct`, `end_pct`, `start_ordinal` and `end_ordinal`
+`rows.partitions` at line 2, col 6: `rows` is not a cursor in this scope, so it has no `partitions` projection
+```
+
+A source reads a projection only as the whole source. One inside a
+source expression, `p in subdivide(rows.cursor, 2)`, is refused with a
+message that says to bind it to a name first (`c := rows.cursor`) and
+read the name.
 
 ### 3.4 Cursors and cycles inside a traversal
 
@@ -287,6 +351,9 @@ A `for` statement inside a body declares a grandchild traversal. Its
 comprehension may reference the parent tuple's elements, so
 `for inner in subdivide(p, 4) { ... }` inside `for p in partitions(...)`
 is the nested-partition form the cursor partition specification names.
+The names a nested comprehension's sources and predicates read from a
+scope outside the body it is written in cascade through that body, so
+the nested traversal finds them when it opens from the activation.
 Coordinate paths compose root-first, matching
 [Scope Model](scope_model.md) §7.
 
@@ -650,6 +717,12 @@ Not supported, and reported as compile errors rather than silently
 accepted:
 
 - a body that declares an `input` other than `cycle`;
+- a projection the scope has no wire for, as a source or in an
+  expression: one of a name that is not a cursor, `partitions` of an
+  extending cursor, or a field the cursor does not have
+  ([§3.3](#sec-projection-sources));
+- a projection read inside a source expression rather than as the whole
+  source;
 - `over` naming a wire whose type at compile time is neither a string,
   which is read as a spec, nor an extension value, which carries a
   `Partition`. A string that is not a valid spec is reported when the

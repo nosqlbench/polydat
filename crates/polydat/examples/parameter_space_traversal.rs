@@ -6,12 +6,13 @@
 
 use polydat::iteration::comprehension::ast::Comprehension;
 use polydat::iteration::comprehension::ir::{compile, interpret};
-use polydat::iteration::comprehension::optimize::optimize;
 use polydat::iteration::comprehension::source::Source;
 use polydat::iteration::comprehension::strategy::StrategyName;
+use polydat::iteration::comprehension::validate::{Mode, validate};
 
 fn show(label: &str, ast: &Comprehension) {
-    let prog = compile(&optimize(ast.clone()));
+    let valid = validate(ast, Mode::Permissive).expect("the comprehension is valid");
+    let prog = compile(&valid.optimized());
     let mut stream = interpret(&prog);
     let mut out = Vec::new();
     while let Some(t) = stream.advance().expect("the comprehension dispenses") {
