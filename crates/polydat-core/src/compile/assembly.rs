@@ -1461,7 +1461,9 @@ impl PolydatAssembler {
                 output_slots: layout.output_slots(resolved, node_idx),
                 ref_output_starts: layout.ref_output_starts(resolved, node_idx),
                 scratch,
-                accepts_none: resolved.nodes[node_idx].accepts_none_inputs(),
+                accepts_none: resolved.nodes[node_idx]
+                    .accepts_none_inputs()
+                    .then(|| wire_types_of(resolved, node_idx)),
                 volatile: classes.nondeterministic[node_idx],
                 constant: classes.lifecycle[node_idx] == crate::kernel::EvalLifecycle::CompileConst,
                 side: matches!(
@@ -1757,8 +1759,11 @@ impl PolydatAssembler {
         self,
     ) -> Result<crate::compile::closures::CompiledKernelRaw, KernelError> {
         let resolved = self.resolve_with_log(None)?;
-        let (coord_count, total_slots, steps, output_map, ref_slots, extras) =
+        let (coord_count, total_slots, steps, output_map, ref_slots, mut extras) =
             Self::build_p2_layout(&resolved).map_err(Self::refused_by_closures)?;
+        if steps.iter().any(|s| s.accepts_none.is_some()) {
+            extras.nodes = std::sync::Arc::new(resolved.nodes);
+        }
         crate::compile::closures::CompiledKernelRaw::new(
             coord_count,
             total_slots,
@@ -3668,9 +3673,9 @@ impl PolydatAssembler {
         prov: Provenance,
     ) -> Result<Box<dyn crate::compile::SlotKernel>, KernelError> {
         let prov = Self::provenance_for(prov, &resolved);
-        let (coord_count, total_slots, steps, output_map, ref_slots, extras) =
+        let (coord_count, total_slots, steps, output_map, ref_slots, mut extras) =
             Self::build_p2_layout(&resolved).map_err(Self::refused_by_closures)?;
-        let dependents = || {
+        let dependents = (!matches!(prov, Provenance::Raw)).then(|| {
             slot_layout(&resolved).expand_dependents(
                 &resolved,
                 &PolydatProgram::compute_dependents(
@@ -3678,7 +3683,14 @@ impl PolydatAssembler {
                     resolved.input_defs.len(),
                 ),
             )
-        };
+        });
+        let dependents = move || dependents.expect("computed for every mode that reads it");
+        // A step that takes a `None` input itself evaluates its node
+        // over typed values when one is present, so the kernel keeps
+        // the nodes.
+        if steps.iter().any(|s| s.accepts_none.is_some()) {
+            extras.nodes = std::sync::Arc::new(resolved.nodes);
+        }
         Ok(match prov {
             Provenance::Raw => Box::new(CompiledKernelRaw::new(
                 coord_count,

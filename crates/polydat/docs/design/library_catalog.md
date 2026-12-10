@@ -179,8 +179,12 @@ than the interleaved form's "value missing in last pair".
 
 **Type rules.**
 
-- All `bi` MUST be `Bool` at compile time. A non-bool slot is
-  rejected by the parameter validator.
+- Each `bi` is a `Bool` slot. A wire of another type that has a
+  class-A adapter to `bool` (the numeric types) is adapted, as on
+  any `bool` parameter, so `pick(cycle, "p")` compiles and selects on
+  `cycle != 0`. A wire with no such adapter (a `str`, for one) is
+  refused at assembly, and under `strict` every non-bool selector is
+  refused.
 - All `vi` MUST share a common type (`Str`+`Str`, `U64`+`U64`,
   etc. — no implicit promotion). The output type is the type of the
   first value wire.

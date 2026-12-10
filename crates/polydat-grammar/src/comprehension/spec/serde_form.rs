@@ -161,16 +161,17 @@ impl ComprehensionSpec {
     /// [`AlgebraAst`].  Routes the `for` shape through the
     /// clause parser, builds the flat clause form (applying `where`
     /// / `order` modifiers), and lowers it with
-    /// [`clauses_to_algebra`].
+    /// `clauses_to_algebra`.
     pub fn into_algebra(self) -> Result<AlgebraAst, SpecConvertError> {
         let legacy = self.into_legacy()?;
         let algebra = clauses_to_algebra(&legacy)?;
         Ok(algebra)
     }
 
-    /// Build the intermediate flat clause form. Exposed for tests
-    /// and for a consumer that reads that form.
-    pub fn into_legacy(self) -> Result<ClauseAst, SpecConvertError> {
+    /// Build the intermediate flat clause form, which is internal to
+    /// this crate (comprehension_forms.md §14.8): the algebra is the
+    /// form a consumer reads.
+    pub(crate) fn into_legacy(self) -> Result<ClauseAst, SpecConvertError> {
         let subspaces = self.r#for.into_subspaces()?;
         let mut legacy = comprehension_from_subspaces(subspaces);
         if let Some(predicate) = self.r#where {

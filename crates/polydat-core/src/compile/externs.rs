@@ -1031,8 +1031,10 @@ impl Externs {
         // holder of the cell reads this value; the revision is this
         // kernel's own and needs no refresh.
         if let Some(cell) = &s.cell {
-            cell.publish(s.value.clone());
-            s.seen = Some(cell.revision.load(std::sync::atomic::Ordering::Acquire));
+            // The revision recorded is this write's own: one another
+            // holder publishes after it is newer, and is taken at the
+            // next refresh.
+            s.seen = Some(cell.publish(s.value.clone()));
         }
         s.seeded();
         write_through(s, buffer);

@@ -70,7 +70,6 @@ use super::ast::Comprehension;
 use super::predicate::CoordSet;
 use super::strategies::for_name;
 use super::strategy::StrategyName;
-use crate::iteration::comprehension::metadata::Metadata;
 
 pub mod finding;
 pub mod r0a_identity;
@@ -362,17 +361,10 @@ fn max_steps(ast: &Comprehension) -> usize {
     n.saturating_mul(n).saturating_add(16)
 }
 
-/// Convenience: build a `CoordSet` from a comprehension's
-/// coordinate names and its computed metadata. R5 uses this
-/// when invoking the predicate analyzer.
+/// The `CoordSet` of a comprehension: its names, each classified by
+/// its clause. R5 uses this when invoking the predicate analyzer.
 pub fn coord_set_for(ast: &Comprehension) -> CoordSet {
-    let names = ast.coordinate_names();
-    let metadata = ast.metadata();
-    coord_set_from(&names, &metadata)
-}
-
-fn coord_set_from(names: &[String], metadata: &Metadata) -> CoordSet {
-    CoordSet::from_metadata(names, metadata)
+    CoordSet::of(ast)
 }
 
 #[cfg(test)]

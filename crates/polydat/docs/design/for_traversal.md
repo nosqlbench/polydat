@@ -124,7 +124,7 @@ parser unchanged, so the comprehension grammar is defined in one place.
 A `for` expression evaluates to a compiled comprehension. The binding is
 `const`: the value is computed once, when the scope's kernel is
 initialized, and never re-evaluated within that kernel's life. The wire type is `Streamer`. A `Streamer` holds the
-comprehension AST after validation and optimization, plus the metadata
+comprehension AST after validation, as written, plus the metadata
 the algebra computes: tuple shape, cardinality class, and index
 addressability.
 
@@ -228,15 +228,15 @@ Element types are determined at compile time from the source:
 | --- | --- |
 | Integer literal list or `lo..hi` range | `u64` |
 | Float literal list or continuous interval | `f64` |
-| String literal list or string comprehension | `Str` |
-| Boolean literal list | `Bool` |
-| `partitions(...)`, `subdivide(...)`, `<name>.partitions` | `Ext` carrying `Partition` |
+| String literal list or string comprehension | `str` |
+| Boolean literal list | `bool` |
+| `partitions(...)`, `subdivide(...)`, `<name>.partitions` | `ext` carrying `Partition` |
 | A named generator call ([comprehension_forms.md](comprehension_forms.md) §3.1.3) | `u64` for `fib`, `fib_until`, `pow2`, `pow2_until`, and `binomial`; `f64` for the others |
 | A range with computed bounds, `0..{n}` or `1..(2 * {k})` | `f64` when a bound or the step is a float, else `u64` |
 | One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `dyn` for a string wire |
 | A composed name (`{a_{b}}`) and a name the scope does not have | `dyn` |
 | A generator node call | The node's declared return type |
-| A generator expression naming a `Streamer` wire | `Ext` (the probe's type) |
+| A generator expression naming a `Streamer` wire | `ext` (the probe's type) |
 
 An integer among floats widens the element to `f64`, and the integer is
 bound as a float; a list that mixes numbers and strings is a compile
@@ -459,8 +459,9 @@ program cache in §5.1 is what Polydat guarantees.
 
 **Engines.** Opening and activation work the same way on all four engines
 (the interpreter, the closure tier, native, and pure native). Pure native
-refuses a body containing a node without a native lowering, as it refuses
-any such program; `activation_on` then returns an error naming the
+refuses a body containing a node that has neither a native lowering nor a
+kit, as it refuses any such program (a node with a kit and no lowering
+runs through its kit, engines.md §1); `activation_on` then returns an error naming the
 engine.
 
 The diagram below shows how a host opens a traversal and then runs its
@@ -649,7 +650,10 @@ Not supported, and reported as compile errors rather than silently
 accepted:
 
 - a body that declares an `input` other than `cycle`;
-- `over` naming a wire that is not `Partition`-typed at compile time.
+- `over` naming a wire whose type at compile time is neither a string,
+  which is read as a spec, nor an extension value, which carries a
+  `Partition`. A string that is not a valid spec is reported when the
+  traversal activates and the spec is parsed.
 
 ## 8. Worked example
 

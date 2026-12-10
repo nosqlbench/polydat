@@ -364,6 +364,90 @@ impl PolydatKernel {
     }
 }
 
+/// The composed names a comprehension's sources and predicates read,
+/// each as the literal text around its placeholders: `{limit_{k}}` is
+/// `["limit_", ""]`, and `{t_{a}_{b}_vals}` is `["t_", "_", "_vals"]`.
+fn composed_patterns(c: &crate::iteration::comprehension::Comprehension) -> Vec<Vec<String>> {
+    use crate::iteration::comprehension::Comprehension;
+    use crate::iteration::comprehension::source::Source;
+    fn of_text(text: &str, out: &mut Vec<Vec<String>>) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'{' {
+                i += 1;
+                continue;
+            }
+            // The placeholder that opens here, and the literal text
+            // between the placeholders directly inside it.
+            let (mut depth, mut j) = (0usize, i);
+            let mut parts = vec![String::new()];
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => {
+                        depth += 1;
+                        if depth == 2 {
+                            parts.push(String::new());
+                        }
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    c if depth == 1 => parts.last_mut().expect("a part").push(c as char),
+                    _ => {}
+                }
+                j += 1;
+            }
+            if parts.len() > 1 {
+                out.push(parts);
+            }
+            i = j + 1;
+        }
+    }
+    fn walk(c: &Comprehension, out: &mut Vec<Vec<String>>) {
+        match c {
+            Comprehension::Clause { source, .. } => match source {
+                Source::WorkloadParamList { name, .. } => of_text(&format!("{{{name}}}"), out),
+                Source::Generator { expr, .. } => of_text(expr, out),
+                _ => {}
+            },
+            Comprehension::Cartesian { children }
+            | Comprehension::Zip { children, .. }
+            | Comprehension::Union { children } => children.iter().for_each(|c| walk(c, out)),
+            Comprehension::Filter { child, predicate } => {
+                of_text(predicate, out);
+                walk(child, out);
+            }
+            Comprehension::Order { child, .. } => walk(child, out),
+        }
+    }
+    let mut out = Vec::new();
+    walk(c, &mut out);
+    out
+}
+
+/// Whether the composed name `parts` can spell `name`: the parts in
+/// order, with something between each two.
+fn spells(parts: &[String], name: &str) -> bool {
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return false;
+    };
+    if !name.starts_with(first.as_str()) || name.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &name[first.len()..];
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part.as_str()) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last.as_str())
+}
+
 /// Identity of the program an activation runs over, for callers that
 /// want to assert the one-program-per-position property.
 pub fn program_identity(kernel: &PolydatKernel) -> *const PolydatProgram {
@@ -418,6 +502,19 @@ pub fn open_traversal(
             .filter(|r| !r.bare)
             .map(|r| r.name)
             .collect();
+    // A composed name (`{limit_{k}}`) reads a wire whose name is known
+    // only once its leaves are bound, so every wire of the parent that
+    // the composition can spell is captured with the rest.
+    let patterns = composed_patterns(&traversal.comprehension);
+    if !patterns.is_empty() {
+        outer.extend(
+            parent
+                .output_names()
+                .into_iter()
+                .chain(parent.input_names())
+                .filter(|name| patterns.iter().any(|p| spells(p, name))),
+        );
+    }
     outer.sort();
     outer.dedup();
     for name in outer {

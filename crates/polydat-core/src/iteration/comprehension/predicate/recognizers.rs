@@ -400,10 +400,10 @@ fn recognize_conjunction(
             match merged_mono.get(axis).copied() {
                 None => merged_mono.insert(axis, *dir),
                 Some(existing) if existing == *dir => {}
-                _ => {
-                    // Conflicting directions — drop the entry.
-                    // (Cleanest signal: no asserted monotonicity.)
-                }
+                // Conflicting directions: the conjunction is monotone
+                // in neither, and `None` stays `None` against whatever
+                // a later conjunct says.
+                _ => merged_mono.insert(axis, Monotonicity::None),
             }
         }
         for (axis, range) in info.range_constraint.iter() {
@@ -580,14 +580,23 @@ fn recognize_disjunction(
     };
 
     // Disjunction loses per-axis monotonicity claims (the
-    // union of strict-monotone slices isn't monotone). Range
-    // constraints take the per-axis union.
+    // union of strict-monotone slices isn't monotone). A range is
+    // claimed for an axis only when every disjunct constrains it, and
+    // is then the union of theirs: a disjunct that says nothing of the
+    // axis admits any value of it, so `{a} == 1 || {b} == 2` bounds
+    // neither `a` nor `b`.
     let mut merged_range = PerAxisMap::<RangeConstraint>::new();
-    for info in &sub_infos {
-        for (axis, range) in info.range_constraint.iter() {
-            match merged_range.get(axis).cloned() {
-                None => merged_range.insert(axis, range.clone()),
-                Some(existing) => merged_range.insert(axis, union_ranges(&existing, range)),
+    if let Some((first, rest)) = sub_infos.split_first() {
+        for (axis, range) in first.range_constraint.iter() {
+            let mut union = Some(range.clone());
+            for info in rest {
+                union = match (union, info.range_constraint.get(axis)) {
+                    (Some(so_far), Some(next)) => Some(union_ranges(&so_far, next)),
+                    _ => None,
+                };
+            }
+            if let Some(union) = union {
+                merged_range.insert(axis, union);
             }
         }
     }
@@ -621,13 +630,15 @@ fn union_ranges(a: &RangeConstraint, b: &RangeConstraint) -> RangeConstraint {
 // ---- negation ----
 
 fn invert_predicate(inner: &PredicateInfo, coord_refs: Vec<String>) -> PredicateInfo {
-    // Inverting a PerAxis predicate inverts each per-axis
-    // sub-predicate. Inverting Opaque stays Opaque. Inverting
-    // Conjunctive becomes Disjunctive of inverted parts; we
-    // don't currently auto-De-Morgan beyond that, so the
-    // safe fallback is Opaque.
+    // Inverting a predicate over ONE axis inverts that axis's
+    // sub-predicate. A per-axis predicate over several axes is the
+    // conjunction of its parts, and its negation is the disjunction of
+    // their negations, which is not per-axis: `!(A && B)` keeps a
+    // tuple that fails either part, where `!A && !B` keeps only one
+    // that fails both. That and every other shape is Opaque, so no
+    // rewrite moves it.
     let factorization = match &inner.factorization {
-        Factorization::PerAxis(m) => {
+        Factorization::PerAxis(m) if m.len() <= 1 => {
             let mut inverted = PerAxisMap::<String>::new();
             for (axis, expr) in m.iter() {
                 inverted.insert(axis, format!("!({expr})"));
@@ -923,6 +934,41 @@ mod tests {
         assert!(matches!(
             info.factorization,
             Factorization::Opaque(OpaqueReason::UnknownPattern)
+        ));
+    }
+
+    /// Negating a predicate over several axes is not per-axis: it is
+    /// opaque, so no rewrite moves it onto the axes.
+    #[test]
+    fn a_negation_over_several_axes_is_opaque() {
+        let info = recognize("!({a} > 1 && {b} < 2)", &coords(&["a", "b"]));
+        assert!(
+            matches!(info.factorization, Factorization::Opaque(_)),
+            "{:?}",
+            info.factorization
+        );
+    }
+
+    /// A range folded from a lower and an upper bound is monotone in
+    /// neither direction.
+    #[test]
+    fn a_folded_range_asserts_no_monotonicity() {
+        let info = recognize("10 <= {k} && {k} <= 100", &coords(&["k"]));
+        assert_eq!(info.monotonicity.get("k"), Some(&Monotonicity::None));
+        let info = recognize("{k} <= 100 && 10 <= {k} && {k} <= 50", &coords(&["k"]));
+        assert_eq!(info.monotonicity.get("k"), Some(&Monotonicity::None));
+    }
+
+    /// A disjunction bounds an axis only when every disjunct does.
+    #[test]
+    fn a_disjunction_bounds_only_an_axis_every_disjunct_constrains() {
+        let info = recognize("{a} == 1 || {b} == 2", &coords(&["a", "b"]));
+        assert!(info.range_constraint.get("a").is_none());
+        assert!(info.range_constraint.get("b").is_none());
+        let info = recognize("{k} == 1 || {k} == 100", &coords(&["k"]));
+        assert!(matches!(
+            info.range_constraint.get("k"),
+            Some(RangeConstraint::Discrete(values)) if values.len() == 2
         ));
     }
 

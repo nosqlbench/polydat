@@ -364,18 +364,47 @@ fn unknown_strategy(name: &str) -> String {
 
 fn build_order_from_keyword(name: &str, body: &str) -> Result<TraversalOrder, String> {
     let args = parse_keyword_args(body)?;
-    let count = args
+    // The keywords each strategy reads. One it does not read, or a
+    // value that is not a number, is a mistake to report: dropping it
+    // would run an order other than the one written.
+    let known: &[&str] = match name {
+        "lex" | "reverse_lex" | "diagonal" | "antidiagonal" | "halton" | "sobol" => &["count"],
+        "extrema" => &["strata"],
+        "shells" => &["origin", "depth"],
+        "shuffle" | "lhs" => &["count", "seed"],
+        "space_filling" => &["", "count", "seed"],
+        other => return Err(unknown_strategy(other)),
+    };
+    // A seed on a strategy that reads none has its own message below.
+    if let Some((key, value)) = args
         .iter()
-        .find_map(|(k, v)| (k == "count").then(|| v.parse::<usize>().ok()).flatten());
-    let depth = args
-        .iter()
-        .find_map(|(k, v)| (k == "depth").then(|| v.parse::<usize>().ok()).flatten());
-    let strata = args
-        .iter()
-        .find_map(|(k, v)| (k == "strata").then(|| v.parse::<usize>().ok()).flatten());
-    let seed = args
-        .iter()
-        .find_map(|(k, v)| (k == "seed").then(|| v.parse::<u64>().ok()).flatten());
+        .find(|(k, _)| k != "seed" && !known.contains(&k.as_str()))
+    {
+        return Err(if key.is_empty() {
+            format!("order {name}: takes no positional argument '{value}'")
+        } else {
+            let takes = known
+                .iter()
+                .filter(|k| !k.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("order {name}: takes no '{key}' argument; it takes {takes}")
+        });
+    }
+    let number = |key: &str| -> Result<Option<u64>, String> {
+        match args.iter().find(|(k, _)| k == key) {
+            None => Ok(None),
+            Some((_, v)) => v
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("order {name}: {key} takes a whole number, got '{v}'")),
+        }
+    };
+    let count = number("count")?.map(|n| n as usize);
+    let depth = number("depth")?.map(|n| n as usize);
+    let strata = number("strata")?.map(|n| n as usize);
+    let seed = number("seed")?;
     // A seed is read by the seeded strategies (comprehension_forms.md
     // §3.6): naming one elsewhere is a mistake to report, not ignore.
     let seeded =

@@ -382,7 +382,15 @@ pub fn resolve_source_with(
         } => {
             let mut c = find(base)?;
             if let Some(pred) = filter {
-                c = Comprehension::filter(c, pred.clone());
+                // A `where` over a base that already ends in one is one
+                // filter with both predicates, as two `where`s written
+                // in one statement are (comprehension_forms.md §7.3 F1).
+                c = match c {
+                    Comprehension::Filter { child, predicate } => {
+                        Comprehension::filter(*child, format!("({predicate}) && ({pred})"))
+                    }
+                    other => Comprehension::filter(other, pred.clone()),
+                };
             }
             if let Some(spec) = order {
                 let (strategy, truncation, seed) = parse_order(spec).map_err(|e| at(&e))?;

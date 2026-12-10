@@ -35,6 +35,10 @@ pub(crate) struct P2Extras {
     pub(crate) input_dependents: Vec<Vec<usize>>,
     /// Where each step came from, for the failure path (engines.md §3.4).
     pub(crate) attribution: std::sync::Arc<crate::compile::Attribution>,
+    /// The program's nodes, kept when a step takes a `None` input
+    /// itself and so may evaluate its node over typed values
+    /// (`compile::none_path`); empty otherwise.
+    pub(crate) nodes: std::sync::Arc<Vec<Box<dyn crate::ast::PolydatNode>>>,
 }
 
 /// A single evaluation step in the compiled kernel.
@@ -62,9 +66,11 @@ pub(crate) struct P2Step {
     /// slot→arena map for axiom S9(a)'s validator and the S2
     /// accessors.
     pub(crate) ref_output_starts: Vec<usize>,
-    /// The node handles `None` inputs itself (none_semantics.md Rule 2);
-    /// every other node emits `None` when any input is `None` (Rule 1).
-    pub(crate) accepts_none: bool,
+    /// The node handles `None` inputs itself (none_semantics.md Rule 2),
+    /// given as the types of its input wires, which its typed
+    /// evaluation decodes them by; every other node emits `None` when
+    /// any input is `None` (Rule 1).
+    pub(crate) accepts_none: Option<Vec<PortType>>,
     /// The node is nondeterministic or downstream of one (the runtime
     /// model's per-cycle invalidation set): never current.
     pub(crate) volatile: bool,
@@ -82,8 +88,9 @@ struct CompiledStep {
     input_slots: Vec<usize>,
     output_slots: Vec<usize>,
     scratch_range: (usize, usize),
-    /// The closure runs on `None` inputs (none_semantics.md Rule 2).
-    accepts_none: bool,
+    /// The node takes `None` inputs itself (none_semantics.md Rule 2):
+    /// how the step evaluates it when one is present.
+    none_path: Option<crate::compile::none_path::NonePath>,
     /// Never current: nondeterministic or downstream of one.
     volatile: bool,
     /// Compile-constant: folded at build, current from then on.
@@ -131,6 +138,9 @@ struct KernelCore {
     ref_scratch: Vec<(usize, usize)>,
     /// Port type of each named output, for `get_value`.
     output_types: HashMap<String, PortType>,
+    /// The program's nodes, for the steps that evaluate one over typed
+    /// values (`compile::none_path`); empty when no step does.
+    nodes: std::sync::Arc<Vec<Box<dyn crate::ast::PolydatNode>>>,
     /// The extern inputs, written through at every set.
     externs: crate::compile::externs::Externs,
     /// The traversals the program declares (for_traversal.md), opened
@@ -204,6 +214,7 @@ impl Clone for KernelCore {
             ref_slots: self.ref_slots.clone(),
             ref_scratch: self.ref_scratch.clone(),
             output_types: self.output_types.clone(),
+            nodes: self.nodes.clone(),
             externs: self.externs.clone(),
             traversals: self.traversals.clone(),
             resolved_outputs: self.resolved_outputs.clone(),
@@ -280,6 +291,7 @@ impl KernelCore {
             } else {
                 run_step(
                     step,
+                    &self.nodes,
                     &mut self.buffer,
                     &mut self.none,
                     &mut self.gather_buf,
@@ -346,6 +358,7 @@ fn build_core(
         externs,
         input_dependents,
         attribution,
+        nodes,
     } = extras;
     let max_inputs = steps.iter().map(|s| s.input_slots.len()).max().unwrap_or(0);
     let max_outputs = steps
@@ -355,29 +368,45 @@ fn build_core(
         .unwrap_or(0);
     let mut scratch: Vec<ScratchBuf> = Vec::new();
     let mut ref_scratch: Vec<(usize, usize)> = Vec::new();
-    let compiled_steps: Vec<CompiledStep> = steps
-        .into_iter()
-        .map(|step| {
+    let mut compiled_steps: Vec<CompiledStep> = Vec::with_capacity(steps.len());
+    for (node, step) in steps.into_iter().enumerate() {
+        compiled_steps.push({
             let start = scratch.len();
             scratch.extend(step.scratch.iter().map(|e| ScratchBuf::new(*e)));
-            ref_scratch.extend(crate::compile::assembly::scratch_pairs(
+            let pairs = crate::compile::assembly::scratch_pairs(
                 &step.name,
                 &step.ref_output_starts,
                 &step.scratch,
                 start,
-            ));
+            );
+            // Every node is a step, in node order, so the step's index
+            // is its node's.
+            let none_path = match &step.accepts_none {
+                None => None,
+                Some(wire_types) => Some(
+                    crate::compile::none_path::NonePath::new(
+                        nodes[node].as_ref(),
+                        node,
+                        wire_types,
+                        &step.output_slots,
+                        &pairs,
+                    )
+                    .map_err(|reason| crate::KernelError::Refused { engine, reason })?,
+                ),
+            };
+            ref_scratch.extend(pairs);
             CompiledStep {
                 op: step.op,
                 input_slots: step.input_slots,
                 output_slots: step.output_slots,
                 scratch_range: (start, scratch.len()),
-                accepts_none: step.accepts_none,
+                none_path,
                 volatile: step.volatile,
                 constant: step.constant,
                 side: step.side,
             }
-        })
-        .collect();
+        });
+    }
     let mut slot_step: Vec<Option<usize>> = vec![None; total_slots];
     for (i, step) in compiled_steps.iter().enumerate() {
         for &s in &step.output_slots {
@@ -438,6 +467,7 @@ fn build_core(
         ref_slots,
         ref_scratch,
         output_types,
+        nodes,
         externs,
         traversals: Vec::new().into(),
         resolved_outputs: Vec::new(),
@@ -896,13 +926,15 @@ crate::compile::impl_slot_kernel!(CompiledKernelPush);
 crate::compile::impl_slot_kernel!(CompiledKernelPull);
 crate::compile::impl_slot_kernel!(CompiledKernelPushPull);
 
-/// One step: none_semantics.md Rule 1, then gather, run the closure,
-/// scatter. A
-/// node that does not accept `None` emits `None` on every output when
-/// any input is `None`, without running.
+/// One step: none_semantics.md Rules 1 and 2, then gather, run the
+/// closure, scatter. With a `None` among its inputs, a node that does
+/// not accept one emits `None` on every output without running, and a
+/// node that does is evaluated over typed values, since a closure
+/// cannot be told which of its slots is `None`.
 #[inline(always)]
 fn run_step(
     step: &CompiledStep,
+    nodes: &[Box<dyn crate::ast::PolydatNode>],
     buffer: &mut [u64],
     none: &mut [bool],
     gather: &mut [u64],
@@ -914,9 +946,28 @@ fn run_step(
         gather[i] = buffer[s];
         any_none |= none[s];
     }
-    if any_none && !step.accepts_none {
-        for &s in &step.output_slots {
-            none[s] = true;
+    if any_none {
+        let Some(path) = &step.none_path else {
+            for &s in &step.output_slots {
+                none[s] = true;
+            }
+            return;
+        };
+        let n_out = step.output_slots.len();
+        let mut output_none = vec![false; n_out];
+        path.run(
+            nodes,
+            gather,
+            |i| none[step.input_slots[i]],
+            &mut scatter[..n_out],
+            &mut output_none,
+            scratch,
+        );
+        for (i, &s) in step.output_slots.iter().enumerate() {
+            none[s] = output_none[i];
+            if !output_none[i] {
+                buffer[s] = scatter[i];
+            }
         }
         return;
     }

@@ -543,15 +543,17 @@ computed from the two types' numeric domains and is what the
 `_strict` embedding surfaces gate on — see
 [expression_engine.md](expression_engine.md) §5.4.2.
 
-- **Numeric widening** — the rule, which has no exceptions:
+- **Numeric widening** — the rule:
   unsigned → any **strictly-wider** integer of either signedness
   (`u8 → i16`, `u32 → i64`, `u16 → u128`, …); signed → any wider
   signed (`i8 → i64`, `i32 → i128`); float → wider float
   (`f16 → f32 → f64`); and `int → f64` always (the canonical float,
   total even when it rounds above 2⁵³). `int → f32`/`f16` joins
-  class A exactly when the integer fits the target's exact-int
-  window (`u8`/`i8 → f16`; `u8`/`u16`/`i8`/`i16 → f32`); otherwise
-  it is a class-B rounding cast.
+  class A when the integer fits the target's exact-int
+  window (`u8`/`i8 → f16`; `u8`/`u16`/`i8`/`i16 → f32`), and for
+  `i32 → f32`, which rounds past the mantissa but always has an
+  answer (the matrix legend); every other `int → f32`/`f16` is a
+  class-B cast.
 - **X → Str** — every scalar numeric (narrow widths and
   `U128`/`I128` included) plus `Bool` and `Json` render as a
   string via Display.
@@ -699,8 +701,8 @@ cannot diverge from the catalog unnoticed. Three properties hold:
   families are class A.
 - **Scalar block total** — the 14×14 scalar block is fully A/B:
   every narrowing, cross-sign cast, `float → int`, and
-  `int → narrow-float` is a class-B boundary adapter (range-checked,
-  panics on overflow / non-finite).
+  `int → narrow-float` outside the class-A pairs above is a class-B
+  boundary adapter (range-checked, panics on overflow / non-finite).
 - **Vector lanes total** — all seven lanes inter-convert
   element-wise (widening lanes class A, narrowing/`float→int`
   class B), and each serialises to / parses from `Bytes` / `Json` /

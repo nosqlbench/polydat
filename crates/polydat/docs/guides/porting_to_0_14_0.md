@@ -120,6 +120,12 @@ that failed when evaluated.
   type it needs; a composed name (`{a_{b}}`) is `dyn` too. Under 0.13 a
   string of numbers failed under a placeholder and a string of words
   under a bare name.
+- **A composed name in a `for` statement.** `for k in ["a", "b"], n in
+  {limit_{k}} { … }` reads `limit_a` and then `limit_b`. The statement's
+  header now holds a nested placeholder, and when the traversal opens it
+  captures every wire of the enclosing scope the composition can spell.
+  Under 0.13 the header did not parse, so a composed name was only
+  reachable by evaluating the comprehension from a host.
 - **`check_dispensable(&comprehension)`**, the V8 check a consumer makes
   before it dispenses, for a host that evaluates comprehensions itself.
 - **`PolydatProgram::engine_regions()`**, the same description for the

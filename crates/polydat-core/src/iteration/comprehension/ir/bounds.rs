@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::op::Op;
 use super::program::Program;
+use crate::iteration::comprehension::cardinality::CardinalityClass;
 use crate::iteration::comprehension::metadata::CycleOperand;
 use crate::iteration::comprehension::strategy::ZipMode;
 
@@ -108,13 +109,17 @@ fn barrier_for(op_index: usize, op: &Op) -> Bound {
             strategy,
             truncation,
             input_index_fn,
+            input,
             ..
         } => {
-            // R2 push-down: working set = truncation count.
-            // Naïve form: unknown without input cardinality —
-            // reported as the truncation cap (conservative
-            // lower-bound; actual is input cardinality).
-            let ws = *truncation;
+            // A truncated order holds its selection, the truncation
+            // count; an untruncated one holds a selection as long as
+            // its input, whose count the metadata gives when it is
+            // bounded.
+            let ws = truncation.or_else(|| match input.metadata().cardinality {
+                CardinalityClass::Bounded(n) | CardinalityClass::BoundedAtMost(n) => Some(n),
+                _ => None,
+            });
             let description = format!(
                 "ORDER_MATERIALIZE({}, indexed={}, truncation={truncation:?})",
                 strategy.as_str(),

@@ -56,7 +56,7 @@
 //!
 //! This is the **single bridge**: every conversion of a
 //! polydat-grammar input to the algebra layer funnels through
-//! [`from_clauses::clauses_to_algebra`].
+//! `from_clauses::clauses_to_algebra`.
 
 pub mod algebra_text;
 pub mod from_clauses;

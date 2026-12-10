@@ -168,11 +168,13 @@ fn json_constructors_lower_and_agree() {
 fn value_port_nodes_join_a_cone_only_behind_a_member() {
     // `to_json` and `json_text` take a polymorphic `Value` and tolerate
     // None. Fed by a member (`hash`), no None can reach them and they
-    // fuse; fed by a kernel input, they stay on P1 (engines.md §3.3) and agree.
+    // fuse; fed by an extern, which may hold none, they stay on P1
+    // (engines.md §3.3) and agree.
     let src = "input cycle: u64\nj := to_json(hash(cycle))\nt := json_text(j)\n";
     agree(src, &["j", "t"], 6, &["to_json", "json_text"], &[]);
-    let src = "input cycle: u64\nj := to_json(cycle)\n";
-    agree(src, &["j"], 4, &[], &["to_json"]);
+    let src =
+        "input cycle: u64\nextern e: u64 = 4\nj := to_json(e + cycle)\nk := default_or(e, cycle)\n";
+    agree(src, &["j", "k"], 4, &["to_json"], &["default_or"]);
     let src = "input cycle: u64\nj := to_json(__u64_to_string(hash(cycle)))\n";
     agree(src, &["j"], 4, &["to_json"], &[]);
 }

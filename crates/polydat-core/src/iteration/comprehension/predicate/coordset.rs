@@ -13,7 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::iteration::comprehension::metadata::{IndexFn, Metadata};
+use crate::iteration::comprehension::ast::Comprehension;
+use crate::iteration::comprehension::metadata::IndexFn;
 
 /// A coordinate's name plus its discrete/continuous
 /// classification.
@@ -75,27 +76,17 @@ impl CoordSet {
         }
     }
 
-    /// Build a `CoordSet` from a comprehension's coordinate
-    /// names and its propagated metadata. The metadata's
-    /// `index_addressable` variant determines whether each
-    /// axis is discrete or continuous.
-    ///
-    /// For comprehensions with `None` `index_addressable`
-    /// (a filter's output, a dependent cartesian), every axis is
-    /// classified as discrete — the conservative choice that
-    /// keeps the analyzer running. Continuous classification
-    /// requires a `Continuous` or `Hybrid` `IndexFn`, where
-    /// the per-axis split is unambiguous.
-    pub fn from_metadata(coord_names: &[String], metadata: &Metadata) -> Self {
-        let kinds = classify_axes(metadata.index_addressable.as_ref(), coord_names.len());
-        let coords = coord_names
-            .iter()
-            .zip(kinds)
-            .map(|(name, kind)| CoordInfo {
-                name: name.clone(),
-                kind,
-            })
-            .collect();
+    /// Build the set for a comprehension: its names in declaration
+    /// order, each classified by the clause that binds it. A name is
+    /// continuous when its clause's source is a continuous space, and
+    /// discrete otherwise, wherever the clause sits in the tree: the
+    /// position of a name among the axes of a hybrid index says nothing
+    /// of its kind, since that index lists its discrete axes first, and
+    /// a filter's output keeps no index at all. A name bound more than
+    /// once (the arms of a union) is continuous if any binding is.
+    pub fn of(comprehension: &Comprehension) -> Self {
+        let mut coords: Vec<CoordInfo> = Vec::new();
+        collect_kinds(comprehension, &mut coords);
         Self { coords }
     }
 
@@ -141,37 +132,36 @@ impl Default for CoordSet {
     }
 }
 
-/// Per-axis classification given the input's `IndexFn`.
-fn classify_axes(idx: Option<&IndexFn>, expected_count: usize) -> Vec<CoordKind> {
-    match idx {
-        None => vec![CoordKind::Discrete; expected_count],
-        // Every axis of a lattice is discrete, and an axis may bind
-        // several names: an order's output is one axis of its tuples.
-        Some(IndexFn::Lattice { .. })
-        | Some(IndexFn::Lockstep { .. })
-        | Some(IndexFn::Modular { .. })
-        | Some(IndexFn::Concatenation { .. }) => vec![CoordKind::Discrete; expected_count],
-        Some(IndexFn::Continuous { intervals, .. }) => {
-            vec![CoordKind::Continuous; intervals.len()]
+/// Record each clause's name and kind, in declaration order.
+fn collect_kinds(comprehension: &Comprehension, coords: &mut Vec<CoordInfo>) {
+    match comprehension {
+        Comprehension::Clause { name, .. } => {
+            let continuous = matches!(
+                comprehension.metadata().index_addressable,
+                Some(IndexFn::Continuous { .. })
+            );
+            match coords.iter_mut().find(|c| c.name == *name) {
+                Some(seen) if continuous => seen.kind = CoordKind::Continuous,
+                Some(_) => {}
+                None => coords.push(CoordInfo {
+                    name: name.clone(),
+                    kind: if continuous {
+                        CoordKind::Continuous
+                    } else {
+                        CoordKind::Discrete
+                    },
+                }),
+            }
         }
-        // A discrete axis binding several names (an order's output)
-        // leaves the names unmatched to the axes: every one is treated as
-        // continuous, which the analyzer reads as opaque.
-        Some(IndexFn::Hybrid {
-            discrete_axes,
-            continuous_axes,
-            ..
-        }) if discrete_axes.len() + continuous_axes.len() != expected_count => {
-            vec![CoordKind::Continuous; expected_count]
+        Comprehension::Cartesian { children }
+        | Comprehension::Zip { children, .. }
+        | Comprehension::Union { children } => {
+            for child in children {
+                collect_kinds(child, coords);
+            }
         }
-        Some(IndexFn::Hybrid {
-            discrete_axes,
-            continuous_axes,
-            ..
-        }) => {
-            let mut kinds = vec![CoordKind::Discrete; discrete_axes.len()];
-            kinds.extend(vec![CoordKind::Continuous; continuous_axes.len()]);
-            kinds
+        Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
+            collect_kinds(child, coords)
         }
     }
 }
@@ -179,18 +169,10 @@ fn classify_axes(idx: Option<&IndexFn>, expected_count: usize) -> Vec<CoordKind>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iteration::comprehension::cardinality::{
-        CardinalityClass, Interval, ProductMeasure,
-    };
-    use crate::iteration::comprehension::metadata::{Materialization, NaturalOrder};
+    use crate::iteration::comprehension::spec::parse_comprehension_algebra;
 
-    fn dummy_metadata(idx: Option<IndexFn>) -> Metadata {
-        Metadata {
-            cardinality: CardinalityClass::Bounded(0),
-            index_addressable: idx,
-            natural_order: NaturalOrder::Lex,
-            materialization: Materialization::Streaming,
-        }
+    fn set(text: &str) -> CoordSet {
+        CoordSet::of(&parse_comprehension_algebra(text).expect("parses"))
     }
 
     #[test]
@@ -204,59 +186,38 @@ mod tests {
     }
 
     #[test]
-    fn from_metadata_lattice_all_discrete() {
-        let m = dummy_metadata(Some(IndexFn::Lattice {
-            axis_sizes: vec![3, 4],
-        }));
-        let s = CoordSet::from_metadata(&["k".to_string(), "limit".to_string()], &m);
+    fn discrete_clauses_are_discrete() {
+        let s = set("k in 1..4, limit in [10, 100]");
         assert_eq!(s.len(), 2);
         assert!(!s.is_continuous("k"));
         assert!(!s.is_continuous("limit"));
     }
 
-    /// An order's output is one axis binding every name of its tuples.
     #[test]
-    fn from_metadata_one_axis_of_several_names_keeps_every_name() {
-        let m = dummy_metadata(Some(IndexFn::Lattice {
-            axis_sizes: vec![6],
-        }));
-        let s = CoordSet::from_metadata(&["k".to_string(), "limit".to_string()], &m);
-        assert_eq!(s.len(), 2);
-        assert!(!s.is_continuous("limit"));
-    }
-
-    #[test]
-    fn from_metadata_continuous_all_continuous() {
-        let m = dummy_metadata(Some(IndexFn::Continuous {
-            intervals: vec![Interval::closed(0.0, 1.0), Interval::closed(0.0, 1.0)],
-            measure: ProductMeasure::Uniform,
-        }));
-        let s = CoordSet::from_metadata(&["alpha".to_string(), "beta".to_string()], &m);
+    fn continuous_clauses_are_continuous() {
+        let s = set("alpha in 0.0..1.0, beta in 0.0..1.0 order halton/4");
         assert!(s.is_continuous("alpha"));
         assert!(s.is_continuous("beta"));
     }
 
+    /// A name's kind is its clause's, whichever side of a discrete
+    /// clause it is written on.
     #[test]
-    fn from_metadata_hybrid_per_axis_split() {
-        let m = dummy_metadata(Some(IndexFn::Hybrid {
-            discrete_axes: vec![5],
-            continuous_axes: vec![Interval::closed(0.0, 1.0)],
-            measure: ProductMeasure::Uniform,
-        }));
-        // Order in CoordSet must match: discrete axes first,
-        // then continuous (matches metadata.rs's combine_cartesian_index_fn).
-        let s = CoordSet::from_metadata(&["k".to_string(), "theta".to_string()], &m);
+    fn a_hybrid_space_classifies_each_name_by_its_clause() {
+        let s = set("k in 0..5, theta in 0.0..1.0 order halton/4");
         assert!(!s.is_continuous("k"));
         assert!(s.is_continuous("theta"));
+        let s = set("theta in 0.0..1.0, k in 0..5 order halton/4");
+        assert!(s.is_continuous("theta"));
+        assert!(!s.is_continuous("k"));
     }
 
+    /// A filter's output has no index function; the names under it
+    /// keep their clauses' kinds.
     #[test]
-    fn from_metadata_none_index_fn_all_discrete() {
-        let m = dummy_metadata(None);
-        let s = CoordSet::from_metadata(&["a".to_string(), "b".to_string()], &m);
-        // Conservative — no Continuous classification when we
-        // can't determine kinds.
-        assert!(!s.is_continuous("a"));
-        assert!(!s.is_continuous("b"));
+    fn a_filter_keeps_its_clauses_kinds() {
+        let s = set("theta in 0.0..1.0, k in 0..5 where {k} > 1 order halton/4");
+        assert!(s.is_continuous("theta"));
+        assert!(!s.is_continuous("k"));
     }
 }

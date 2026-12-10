@@ -803,7 +803,10 @@ fn order_cardinality(
     strategy: StrategyName,
     truncation: Option<u64>,
 ) -> CardinalityClass {
-    let strata = matches!(strategy, StrategyName::Extrema | StrategyName::Shells);
+    // `extrema/k` keeps k whole strata, so its count is bounded by the
+    // input's and not by k. Every other strategy, `shells` among them,
+    // keeps the first n positions.
+    let strata = matches!(strategy, StrategyName::Extrema);
     let Some(count) = Count::of(child_class) else {
         // A continuous space, sampled by a non-`Lex` order with a count
         // (V8); any other order over one is invalid and keeps its class.
@@ -1487,12 +1490,17 @@ mod tests {
                 "{s:?}"
             );
         }
+        // `extrema/k` keeps k whole strata; `shells/n` keeps n
+        // positions, like every other strategy.
+        assert_eq!(
+            order(ks(), StrategyName::Extrema, Some(1)),
+            CardinalityClass::BoundedAtMost(6)
+        );
+        assert_eq!(
+            order(ks(), StrategyName::Shells, Some(1)),
+            CardinalityClass::Bounded(1)
+        );
         for s in [StrategyName::Extrema, StrategyName::Shells] {
-            assert_eq!(
-                order(ks(), s, Some(1)),
-                CardinalityClass::BoundedAtMost(6),
-                "{s:?}"
-            );
             assert_eq!(order(ks(), s, None), CardinalityClass::Bounded(6), "{s:?}");
             assert_eq!(
                 order(clause("e", &[]), s, Some(1)),

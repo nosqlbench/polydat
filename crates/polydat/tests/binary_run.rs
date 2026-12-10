@@ -326,7 +326,7 @@ fn stats_and_timing_name_the_run_engine() {
 fn explain_engines_describes_the_run_engine() {
     let path = write_temp(
         "regions",
-        "input x: u64\na := hash(x)\nc := add(a, 1)\ns := default_or(c, 9)\nb := hash(c + s)\n",
+        "input x: u64\nextern e: u64 = 9\na := hash(x)\nc := add(a, 1)\ns := default_or(e, c)\nb := hash(c + s)\n",
     );
     let explain = |engine: &str| {
         let (ok, stdout, stderr) = run_binary(&[
@@ -379,7 +379,7 @@ fn explain_engines_describes_the_run_engine() {
         .skip(1)
         .take_while(|l| l.starts_with("  ") && !l.starts_with("  ["))
         .collect();
-    assert_eq!(outputs.len(), 6, "{closures}");
+    assert_eq!(outputs.len(), 7, "{closures}");
     assert!(
         outputs.iter().all(|l| l.ends_with("closure step")),
         "{closures}"
@@ -474,4 +474,184 @@ fn a_dyn_element_converts_for_its_reader() {
     let all = format!("{stdout}{stderr}");
     assert!(ok && !all.contains("type mismatch"), "{all}");
     assert!(all.contains("z=2") && all.contains("z=3"), "{all}");
+}
+
+/// A `for` statement takes a composed name: its header holds the
+/// nested placeholder, and the traversal reads the wire the name
+/// composes to for each earlier element, as a host's evaluation does.
+#[test]
+fn a_for_over_a_composed_name_reads_the_wire_it_composes_to() {
+    let path = write_temp(
+        "composed",
+        "input cycle: u64\nextern limit_a: u64 = 5\nextern limit_b: u64 = 9\n\
+         for k in [\"a\", \"b\"], n in {limit_{k}} {\n  z := add(n, 1)\n}\n",
+    );
+    let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+    let all = format!("{stdout}{stderr}");
+    assert!(ok, "{all}");
+    assert!(all.contains("(2 activations)"), "{all}");
+    assert!(all.contains("z=6") && all.contains("z=10"), "{all}");
+    // A block's brace is still a block's: a body on the header's line.
+    let path = write_temp("inline_body", "input cycle: u64\nfor k in 1..3 {z := k}\n");
+    let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+    assert!(ok && stdout.contains("z=2"), "{stdout}{stderr}");
+}
+
+/// A derived `for` adds its `where` to a base that already has one:
+/// the two are one filter, as two `where`s in one statement are.
+#[test]
+fn a_derived_for_adds_its_where_to_a_filtered_base() {
+    let path = write_temp(
+        "derived_where",
+        "input cycle: u64\nbase := for k in 1..9 where {k} > 2\n\
+         for base where {k} < 6 order shuffle {\n  z := k\n}\n",
+    );
+    let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+    let all = format!("{stdout}{stderr}");
+    assert!(ok, "{all}");
+    assert!(all.contains("(3 activations)"), "{all}");
+}
+
+/// An order's arguments are read or refused: a keyword the strategy
+/// does not take, and a value that is not a number, are errors and
+/// never dropped.
+#[test]
+fn an_order_refuses_an_argument_it_does_not_read() {
+    for (order, expect) in [
+        ("lex(bogus=3)", "takes no 'bogus' argument"),
+        ("extrema(count=3)", "takes no 'count' argument"),
+        ("shuffle(seed=abc)", "seed takes a whole number"),
+    ] {
+        let path = write_temp(
+            "order_args",
+            &format!("input cycle: u64\nfor a in 1..4, b in 1..4 order {order} {{\n  z := a\n}}\n"),
+        );
+        let (ok, stdout, stderr) = run_binary(&["check", path.to_str().unwrap()]);
+        let all = format!("{stdout}{stderr}");
+        assert!(!ok && all.contains(expect), "{order}: {all}");
+    }
+}
+
+/// Sobol's axis limit is static, so a `for` over more axes is refused
+/// when the program is checked, not when its traversal opens.
+#[test]
+fn sobol_over_too_many_axes_is_refused_at_check() {
+    let clauses = |n: usize| {
+        (1..=n)
+            .map(|i| format!("a{i} in 1..3"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let program = |n: usize| {
+        format!(
+            "input cycle: u64\nfor {} order sobol/3 {{\n  z := a1\n}}\n",
+            clauses(n)
+        )
+    };
+    let path = write_temp("sobol_13", &program(13));
+    let (ok, stdout, stderr) = run_binary(&["check", path.to_str().unwrap()]);
+    assert!(ok, "{stdout}{stderr}");
+    let path = write_temp("sobol_14", &program(14));
+    let (ok, stdout, stderr) = run_binary(&["check", path.to_str().unwrap()]);
+    let all = format!("{stdout}{stderr}");
+    assert!(!ok && all.contains("sobol covers at most 13 axes"), "{all}");
+}
+
+/// Opening an `antidiagonal` order costs the count asked for, not the
+/// size of an axis: the walk starts at the first value that can reach
+/// the diagonal's sum.
+#[test]
+fn an_antidiagonal_order_opens_without_scanning_its_axes() {
+    let path = write_temp(
+        "antidiagonal",
+        "input cycle: u64\nfor a in 0..4000000000, b in 0..4000000000 order antidiagonal/3 {\n  z := a + b\n}\n",
+    );
+    let started = std::time::Instant::now();
+    let (ok, stdout, stderr) = run_binary(&["run", path.to_str().unwrap(), "--cycles", "1"]);
+    let all = format!("{stdout}{stderr}");
+    assert!(ok && all.contains("(3 activations)"), "{all}");
+    assert!(all.contains("z=7999999998"), "{all}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "opened in {:?}",
+        started.elapsed()
+    );
+}
+
+/// A node that takes a `None` input itself answers the same on every
+/// engine that carries one (none_semantics.md Rule 2): `default_or`
+/// gives its fallback, `to_json` writes `null`, and a tile's hole
+/// writes `null`. A compiled closure cannot see which slot is `None`,
+/// so the step evaluates the node over typed values. Pure native
+/// carries no `None` and refuses the read.
+#[test]
+fn a_node_that_takes_none_answers_alike_on_every_engine() {
+    let path = write_temp(
+        "none_accepting",
+        "input cycle: u64\nextern n: u64\nextern label: str\n\
+         s := default_or(n, 9)\nt := default_or(label, \"x\")\nj := to_json(n)\n\
+         tile row : json := { \"c\": ${cycle}, \"n\": ${n}, \"l\": ${label} }\n",
+    );
+    let file = path.to_str().unwrap();
+    for engine in ["interpreter", "closures", "native"] {
+        let (ok, stdout, stderr) = run_binary(&[
+            "run",
+            file,
+            "--cycles",
+            "1",
+            "--engine",
+            engine,
+            "--emit",
+            "jsonl",
+            "--outputs",
+            "s,t,j",
+        ]);
+        assert!(ok, "{engine}: {stdout}{stderr}");
+        assert_eq!(
+            rows(&stdout),
+            vec![r#"{"s":9,"t":"x","j":null}"#.to_string()],
+            "{engine}: {stderr}"
+        );
+        let (ok, stdout, stderr) = run_binary(&[
+            "run", file, "--cycles", "1", "--engine", engine, "--emit", "tile:row",
+        ]);
+        assert!(ok, "{engine}: {stdout}{stderr}");
+        assert_eq!(
+            rows(&stdout),
+            vec![r#"{ "c": 0, "n": null, "l": null }"#.to_string()],
+            "{engine}: {stderr}"
+        );
+        // With values, the closures run and the answers are the values'.
+        let (ok, stdout, stderr) = run_binary(&[
+            "run",
+            file,
+            "n=3",
+            "label=hi",
+            "--cycles",
+            "1",
+            "--engine",
+            engine,
+            "--emit",
+            "jsonl",
+            "--outputs",
+            "s,t,j",
+        ]);
+        assert!(ok, "{engine}: {stdout}{stderr}");
+        assert_eq!(
+            rows(&stdout),
+            vec![r#"{"s":3,"t":"hi","j":3}"#.to_string()],
+            "{engine}: {stderr}"
+        );
+    }
+    let (ok, stdout, stderr) = run_binary(&[
+        "run",
+        file,
+        "--cycles",
+        "1",
+        "--engine",
+        "pure-native",
+        "--emit",
+        "jsonl",
+    ]);
+    assert!(!ok, "{stdout}{stderr}");
 }

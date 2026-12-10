@@ -63,6 +63,7 @@ pub mod lattice;
 /// and writes its outputs through (compiled_handles.md §4): a node
 /// crate's kits use it as the core's own do.
 pub mod marshal;
+pub(crate) mod none_path;
 pub mod roundtrip_lint;
 pub mod select;
 pub mod simd_plan;
@@ -260,25 +261,55 @@ pub(crate) use kernel_accessors;
 /// of its outputs `None`, because native code cannot carry one. That is
 /// none_semantics.md Rule 1 and it is the right answer for a node that propagates
 /// a `None`. It is the wrong answer for a node that *consumes* one and
-/// keeps going — `to_json` writes `null`, a `printf` with an `Option`
-/// argument writes its own text — so such a node may join only when
-/// every one of its inputs comes from inside, where a `None` cannot
-/// arrive: either no boundary input is `None` and the run proceeds
-/// normally, or one is and the whole run answers `None` without any
-/// member running at all.
+/// keeps going — `to_json` writes `null`, a tile's render writes
+/// `null` for a hole, a `printf` with an `Option` argument writes its
+/// own text — so such a node may join only when a `None` cannot arrive
+/// at it: every one of its inputs comes from inside, or from a source
+/// that always has a value ([`never_none`]). Then either no boundary
+/// input is `None` and the run proceeds normally, or one is and the
+/// whole run answers `None` without any member running at all.
 ///
 /// `eligible` is indexed by node and filled in topological order, so a
-/// node's producers are decided before it is.
+/// node's producers are decided before it is. The first `coordinates`
+/// inputs are the coordinates.
 #[cfg(feature = "jit")]
 pub(crate) fn none_rule_admits(
     accepts_none: bool,
     wiring: &[crate::kernel::WireSource],
     eligible: &[bool],
+    nodes: &[Box<dyn crate::ast::PolydatNode>],
+    coordinates: usize,
 ) -> bool {
     !accepts_none
-        || wiring
-            .iter()
-            .all(|src| matches!(src, crate::kernel::WireSource::NodeOutput(j, _) if eligible[*j]))
+        || wiring.iter().all(|src| {
+            matches!(src, crate::kernel::WireSource::NodeOutput(j, _) if eligible[*j])
+                || never_none(src, nodes, coordinates)
+        })
+}
+
+/// Whether the wire `src` always carries a value: a coordinate, which
+/// is a number from the moment a kernel exists and is only ever set to
+/// one, or a literal constant, a `const_*` node with no input. An
+/// extern is not such a source, since it may be unset or cleared, and
+/// neither is a computed node, which answers `None` for a `None` input.
+#[cfg(feature = "jit")]
+pub(crate) fn never_none(
+    src: &crate::kernel::WireSource,
+    nodes: &[Box<dyn crate::ast::PolydatNode>],
+    coordinates: usize,
+) -> bool {
+    match src {
+        crate::kernel::WireSource::Input(i) => *i < coordinates,
+        crate::kernel::WireSource::NodeOutput(j, _) => is_literal_constant(nodes[*j].as_ref()),
+    }
+}
+
+/// Whether `node` is a literal constant: a `const_*` node with no
+/// input, whose one value is the literal it was built with.
+#[cfg(feature = "jit")]
+pub(crate) fn is_literal_constant(node: &dyn crate::ast::PolydatNode) -> bool {
+    let meta = node.meta();
+    meta.name.starts_with("const_") && meta.wire_inputs().is_empty()
 }
 
 /// The highest tier a node can reach, given the types of the wires

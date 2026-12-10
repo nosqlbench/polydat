@@ -107,20 +107,24 @@ impl SharedCellInner {
         }
     }
 
-    /// Producer-side write: replace the cell's value, bump the
-    /// revision, set the intent bit. Three Release stores
-    /// publish the write across any consumer fiber per
-    /// `cross_fiber_invalidation.md` §6. The mutex critical
-    /// section is held only for the value swap; the atomics
-    /// run outside it.
-    pub fn publish(&self, value: Value) {
-        {
+    /// Producer-side write: replace the cell's value and bump the
+    /// revision under the value's lock, then set the intent bit
+    /// (`cross_fiber_invalidation.md` §4).
+    ///
+    /// Returns the revision this publication made. The count is taken
+    /// while the value's lock is held, so a revision names one value:
+    /// a publisher that records the revision it is handed records its
+    /// own write, and a write another holder makes after it shows as a
+    /// newer revision.
+    pub fn publish(&self, value: Value) -> u64 {
+        let revision = {
             let mut guard = self.value.lock().unwrap();
             *guard = value;
-        }
-        self.revision.fetch_add(1, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Release) + 1
+        };
         self.scope_intent_dirty
             .fetch_or(1u64 << self.bit, Ordering::Release);
+        revision
     }
 
     /// Consumer-side read: snapshot the cell's value and the
@@ -128,13 +132,17 @@ impl SharedCellInner {
     /// caller can update its `last_seen[cell] = revision`
     /// alongside taking the value, without a second cell access.
     pub fn snapshot(&self) -> (Value, u64) {
-        // Acquire-load the revision first so the value read
-        // synchronises-with the producer's value publication.
-        // The mutex itself provides the memory barrier for the
-        // value, but the revision is read with explicit Acquire
-        // for the cross-fiber happens-before relation.
-        let value = self.value.lock().unwrap().clone();
+        // The revision is loaded first and the value read after it.
+        // Every publication counted in that revision wrote its value
+        // before it was counted, so the value read is at least as new
+        // as the revision says. A publication that lands between the
+        // two reads leaves the pair with an older revision than its
+        // value has, and the reader's next check refreshes again, once
+        // more than it needed to. The other order would pair a newer
+        // revision with an older value, and the reader would hold the
+        // old value as current until some later publication.
         let revision = self.revision.load(Ordering::Acquire);
+        let value = self.value.lock().unwrap().clone();
         (value, revision)
     }
 }
@@ -1356,5 +1364,53 @@ impl ProvScanState {
             self.core.node_clean[idx] = false;
         }
         self.core.pull(program, output_name)
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    fn cell() -> SharedCellInner {
+        SharedCellInner::new(Value::U64(0), Arc::new(AtomicU64::new(0)), 0)
+    }
+
+    /// A publication returns the revision it made, and sets the cell's
+    /// bit on its scope's word.
+    #[test]
+    fn publish_returns_its_own_revision() {
+        let cell = cell();
+        assert_eq!(cell.snapshot(), (Value::U64(0), 0));
+        assert_eq!(cell.publish(Value::U64(7)), 1);
+        assert_eq!(cell.publish(Value::U64(8)), 2);
+        assert_eq!(cell.snapshot(), (Value::U64(8), 2));
+        assert_eq!(cell.scope_intent_dirty.load(Ordering::Acquire), 1);
+    }
+
+    /// A snapshot never pairs a revision with a value older than it.
+    /// One producer publishes the value `i` as revision `i`, so a
+    /// reader's value is at least its revision; a snapshot that read
+    /// the value first could record a later revision against it, and
+    /// its holder would keep the old value as current.
+    #[test]
+    fn a_snapshot_s_value_is_at_least_as_new_as_its_revision() {
+        let cell = Arc::new(cell());
+        let writer = {
+            let cell = cell.clone();
+            std::thread::spawn(move || {
+                for i in 1..=200_000u64 {
+                    assert_eq!(cell.publish(Value::U64(i)), i);
+                }
+            })
+        };
+        while !writer.is_finished() {
+            let (value, revision) = cell.snapshot();
+            let Value::U64(value) = value else {
+                panic!("the cell holds a u64");
+            };
+            assert!(value >= revision, "value {value} under revision {revision}");
+        }
+        writer.join().unwrap();
+        assert_eq!(cell.snapshot(), (Value::U64(200_000), 200_000));
     }
 }

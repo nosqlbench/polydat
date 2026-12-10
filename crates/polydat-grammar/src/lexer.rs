@@ -1059,18 +1059,25 @@ fn capture_for_text(chars: &[char], start: usize) -> (String, usize) {
     (text.trim().to_string(), pos - start)
 }
 
-/// Length of a `{identifier}` placeholder starting at `pos`, if the
-/// text there is one.
+/// Length of a placeholder starting at `pos`, if the text there is
+/// one: `{identifier}`, or a composed name whose parts are themselves
+/// placeholders, `{limit_{k}}` (comprehension_forms.md §3.1.5). A
+/// block's brace is followed by whitespace or a statement, never by a
+/// name and a closing brace alone.
 fn placeholder_len(chars: &[char], pos: usize) -> Option<usize> {
     let mut i = pos + 1;
     let first = *chars.get(i)?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '{') {
         return None;
     }
-    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-        i += 1;
+    loop {
+        match chars.get(i)? {
+            c if c.is_ascii_alphanumeric() || *c == '_' => i += 1,
+            '{' => i += placeholder_len(chars, i)?,
+            '}' => return Some(i + 1 - pos),
+            _ => return None,
+        }
     }
-    (chars.get(i) == Some(&'}')).then_some(i + 1 - pos)
 }
 
 /// Peek for an SI suffix (polydat_grammar.md §2.3) at `pos`. Returns `Some((multiplier, len, is_subunit))`

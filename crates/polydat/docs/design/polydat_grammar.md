@@ -1165,7 +1165,9 @@ when the traversal is opened. A continuous source is a float range
 `exponential(1) on 0.0..1.0` for the measure restricted to an interval;
 the measures are the closed set `normal`, `exponential`, `pareto`,
 `beta`, `log_normal`, `gamma`, and `uniform01`, each taking its own
-parameters in order or none for the standard ones. A continuous source
+parameters in order or none for the standard ones. A measure is always
+written as a call: `uniform01()` and `normal()` are the standard
+measures, and a bare `uniform01` is not read as a measure. A continuous source
 projects only under a sampling order, per the order rules below.
 A depth-0 comma starts a new clause only
 when followed by `<ident> in`, so value-list and argument commas stay
@@ -1235,7 +1237,12 @@ and `shuffle`, plus the meta-form `space_filling(<halton|sobol|lhs>, …)`, as a
 bare `name`, terse `name/N`, or keyword `name(arg=val, …)`. The keyword
 form carries `seed=<u64>` for `shuffle` and `lhs`, the authored seed those
 strategies derive their permutation from; any other strategy refuses a
-seed. The set is closed: a name outside it is a parse error that lists
+seed. The keyword arguments are checked: `count` for `lex`,
+`reverse_lex`, `diagonal`, `antidiagonal`, `halton`, and `sobol`;
+`strata` for `extrema`; `origin` and `depth` for `shells`; `count` and
+`seed` for `shuffle`, `lhs`, and `space_filling`. A keyword the
+strategy does not read, or a value that is not a whole number where
+one is expected, is a parse error and never dropped. The set is closed: a name outside it is a parse error that lists
 the set and says so, and there is no form that names a function of the
 author's own. An order after a `where` ranks only the tuples that pass,
 by their positions in the unfiltered space, and keeps its truncation's

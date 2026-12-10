@@ -390,7 +390,20 @@ mod jit_impl {
         // eligible node is too small a segment alone until a cone
         // takes it or a more specific reason is found.
         let mut why: Vec<Option<crate::NotNative>> = vec![None; n];
+        // Whether a node is downstream of an extern with no value at
+        // build, so that a `None` is what reaches it. A node that
+        // takes one itself stays out of a cone then, as it stays out
+        // of a native segment (`hybrid`): fused, the cone would answer
+        // `None` for it.
+        let mut reads_unset: Vec<bool> = vec![false; n];
         for i in 0..n {
+            reads_unset[i] = dag.wiring[i].iter().any(|src| match src {
+                WireSource::Input(k) => {
+                    *k >= dag.coord_count
+                        && matches!(dag.input_defs[*k].default, crate::ast::Value::None)
+                }
+                WireSource::NodeOutput(j, _) => reads_unset[*j],
+            });
             if lifecycles[i] != crate::kernel::EvalLifecycle::Dynamic {
                 why[i] = Some(crate::NotNative::EvaluatedOnce);
                 continue;
@@ -401,11 +414,15 @@ mod jit_impl {
                 why[i] = Some(ineligible_reason(nd, &wire_types));
                 continue;
             }
-            if !crate::compile::none_rule_admits(
-                nd.accepts_none_inputs(),
-                &dag.wiring[i],
-                &eligible,
-            ) {
+            if (nd.accepts_none_inputs() && reads_unset[i])
+                || !crate::compile::none_rule_admits(
+                    nd.accepts_none_inputs(),
+                    &dag.wiring[i],
+                    &eligible,
+                    &dag.nodes,
+                    dag.coord_count,
+                )
+            {
                 why[i] = Some(crate::NotNative::ConsumesNone);
                 continue;
             }
@@ -776,10 +793,19 @@ mod jit_impl {
                     ));
                 }
                 let intra = matches!(src, WireSource::NodeOutput(j, _) if is_member(*j));
-                // engines.md §3.3: a None-tolerant member must not sit on the
-                // boundary, where a None could reach it (see the
+                // engines.md §3.3: a None-tolerant member must not sit on a
+                // boundary a None could reach it across (see the
                 // eligibility pass); a component split can put it there.
-                if !intra && member.accepts_none_inputs() {
+                // A source that always has a value is a safe boundary.
+                // (A node already taken into another cone is computed,
+                // so it is not one.)
+                let safe = match src {
+                    WireSource::Input(i) => *i < dag.coord_count,
+                    WireSource::NodeOutput(j, _) => nodes[*j]
+                        .as_deref()
+                        .is_some_and(crate::compile::is_literal_constant),
+                };
+                if !intra && !safe && member.accepts_none_inputs() {
                     return Err(audit_skip(
                         members.len(),
                         &format!(

@@ -3,7 +3,7 @@
 
 //! The comprehension text as the algebra reads it (comprehension_forms.md
 //! §8.1, §8.2): a flat clause list goes through the clause parser and
-//! [`clauses_to_algebra`]; a bracketed union,
+//! `clauses_to_algebra`; a bracketed union,
 //! `[ for <member>, for <member>, … ]`, lowers each member by the same
 //! rule, so any position that takes a comprehension takes every form.
 //! The trailing `where` and `order` modifiers of either apply to the

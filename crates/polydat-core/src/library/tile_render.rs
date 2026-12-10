@@ -1433,7 +1433,8 @@ impl std::fmt::Write for BytesSink<'_> {
     category = Formatting,
     variadic_min = 0,
     compiled_slot = tile_render_compiled,
-    state = render_state
+    state = render_state,
+    accepts_none
 )]
 fn tile_render(program: Const<Arc<TileProgram>>, values: &[Value]) -> String {
     // A render without a state's scratch (a node evaluated on its

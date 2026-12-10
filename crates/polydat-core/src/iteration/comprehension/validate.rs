@@ -888,6 +888,20 @@ fn check_strategy_input_shape(
         }
     };
 
+    // Sobol's direction numbers cover a fixed number of axes; the
+    // axis count is static, so this is refused here and not when the
+    // traversal opens.
+    if matches!(strategy, StrategyName::Sobol) {
+        let axes = crate::iteration::comprehension::strategies::index_fn_dim(idx);
+        let most = crate::iteration::comprehension::strategies::sobol::MAX_SOBOL_DIM;
+        if axes > most {
+            return Err(ValidationError::V4InputShape {
+                strategy,
+                reason: format!("sobol covers at most {most} axes; the input has {axes}"),
+            });
+        }
+    }
+
     // Continuous / Hybrid acceptance per strategy.
     let has_continuous = idx.has_continuous_axis();
     if has_continuous {

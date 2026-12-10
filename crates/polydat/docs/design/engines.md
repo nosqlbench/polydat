@@ -255,16 +255,17 @@ one volatility, and one set of extern dependencies. A group that is not convex
 is split by §8's convexity rule into the same pieces native code forms from
 it, and each piece is then planned as a cone of its own, subject to the input
 bound (§2.2), the mode's minimum size, and the code generation fallback
-(§2.1). For example, in `a := hash(x)`, `c := add(a, 1)`,
-`s := default_or(c, 9)`, `b := hash(c + s)`, the path from `c` through
-`default_or` re-enters the group at the addition, so `a` and `c` form one cone
-and the addition and `b` form another. `default_or` is in neither: it handles
-a `None` input itself, and one of its inputs is the constant `9`, which is
-evaluated once and is in no cone, so a `None` could reach it across a cone's
-boundary (§3.3). The native engine places the same program differently: its
-segment holds the constant's consumers with `default_or`, so every input of
-`default_or` is inside the segment and it joins. `Kernel::regions` reports
-either placement (§3.5).
+(§2.1). For example, with `extern e: u64 = 9`, in `a := hash(x)`,
+`c := add(a, 1)`, `s := default_or(e, c)`, `b := hash(c + s)`, the path from
+`c` through `default_or` re-enters the group at the addition, so `a` and `c`
+form one cone and the addition and `b` form another. `default_or` is in
+neither: it handles a `None` input itself, and one of its inputs is the extern
+`e`, which a host may clear, so a `None` could reach it across a cone's
+boundary (§3.3). The native engine keeps it out for the same reason, as a
+closure step between two segments. A node of this kind does join a cone or a
+segment when a `None` cannot reach it: every input is computed inside, or is
+a coordinate or a literal constant, which always have a value.
+`Kernel::regions` reports the placement (§3.5).
 
 An extracted cone is replaced by a synthetic fusion node whose `eval` invokes
 the compiled native segment. Unsupported nodes, boundary types, lifecycle
@@ -488,7 +489,9 @@ input. A `shared` register with a computed start is exempt only until
 initialization seeds it; after that it counts like any other extern native
 code reads, so clearing it later makes the pulls that depend on it refused.
 A `const` whose value is still `None` after initialization is refused at
-initialization (`KernelError::Refused`).
+initialization (`KernelError::Refused`). A `const` whose expression reads
+an unset extern fails earlier, when initialization pulls that expression,
+and is reported as `KernelError::ConstInit`.
 
 ### 3.4 Failures
 

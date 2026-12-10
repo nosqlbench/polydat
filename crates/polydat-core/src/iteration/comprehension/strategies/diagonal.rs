@@ -196,13 +196,14 @@ fn enumerate_index_sum(
         .sum();
 
     let size = axis_sizes[current.len()];
-    for v in 0..size {
+    // The first value from which the later axes can still reach the
+    // sum: starting there, not at zero, keeps a walk of the high sums
+    // from scanning the axis to find it.
+    let first = target_sum.saturating_sub(current_sum + max_after_this);
+    for v in first..size {
         let new_sum = current_sum + v;
         if new_sum > target_sum {
             break;
-        }
-        if new_sum + max_after_this < target_sum {
-            continue;
         }
         current.push(v);
         enumerate_index_sum(axis_sizes, target_sum, current, out, limit);

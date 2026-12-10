@@ -77,11 +77,10 @@ own intent word plus its bit position within that word,
 so a publish follows one `Arc` pointer and performs no
 lookup.
 
-On write, the producer mutates the cell value under the
-cell's `Mutex`, bumps the cell's revision (one
-`fetch_add(Release)`), and sets the cell's bit on the
-scope's word (one `fetch_or(Release)`). Three Release
-stores, O(1) total, no fan-out.
+On write, the producer mutates the cell value and bumps
+the cell's revision (one `fetch_add(Release)`) under the
+cell's `Mutex`, then sets the cell's bit on the scope's
+word (one `fetch_or(Release)`). O(1) total, no fan-out.
 
 On the interpreter's read, the bulk check is one Acquire
 load plus one AND per scope word the cone reads cells
@@ -131,7 +130,14 @@ cells' bits and input slots.
 Four sites create cells. Each draws the next bit from
 its own scope's allocator, so every cell carries the word
 of the scope that created it, wherever it is later
-attached:
+attached. A compiled kernel's fork is a clone of its
+state: it shares the original's intent word and starts
+from the original's bit position, so a cell the fork
+creates and the next one the original creates carry the
+same bit of the same word. The bit only says where to
+look; each cell's revision stays exact, so the sharing
+costs a wasted drill-down and no missed write. A kernel
+made by `create_uninitialized` has a word of its own.
 
 - **Interpreter, `shared` bindings.** At kernel
   construction, one cell per `shared` output that has a
@@ -212,9 +218,14 @@ observed again — harmless.
 
 `SharedCellInner::publish(value)` does, in this order:
 
-1. lock the value mutex, store the value, unlock;
-2. `revision.fetch_add(1, Release)`;
-3. `scope_intent_dirty.fetch_or(1 << bit, Release)`.
+1. lock the value mutex, store the value, and
+   `revision.fetch_add(1, Release)` before unlocking;
+2. `scope_intent_dirty.fetch_or(1 << bit, Release)`.
+
+The revision is counted while the lock is held, so a
+revision names exactly one value: two producers cannot
+store in one order and count in the other. `publish`
+returns the revision it made.
 
 Every cell-write path calls `publish`, on all four
 engines:
@@ -226,8 +237,9 @@ engines:
   cell is attached;
 - a compiled kernel's (closure tier, native, or pure
   native) `set_input` on a `shared` slot, which then
-  records the new revision as seen, so the kernel does
-  not refresh from its own write;
+  records the revision `publish` returned as seen, so the
+  kernel does not refresh from its own write, and does
+  refresh from a write another holder makes after it;
 - a compiled kernel's (closure tier, native, or pure
   native) pull, by name or by index, of an output a
   descendant asked a broadcast cell for (§3.1).
@@ -360,9 +372,16 @@ the bit is sticky), or `F`'s next check will observe it
 
 **Proof sketch (compiled).** The poll reads the revision
 directly; a `revision.load(Acquire)` that observes `W`'s
-bump synchronizes-with it, and the subsequent `snapshot`
-takes the value under the mutex, which synchronizes-with
-`W`'s unlock. The dependents of the slot are marked not
+bump synchronizes-with it. `snapshot` then loads the
+revision and takes the value under the mutex, in that
+order: every write counted in the revision it loaded
+stored its value before counting, so the value it takes
+is at least as new as the revision it records. A write
+that lands between the two reads leaves the consumer
+with a value newer than its recorded revision, and the
+next poll refreshes once more than it needed to; no
+order of events leaves it holding an old value as
+current. The dependents of the slot are marked not
 current before any step runs in the evaluation or pull.
 
 **Multi-consumer independence.** No consumer's update to
@@ -434,8 +453,9 @@ groups, each with its own bulk-mask early-out.
 
 ### 9.2 Allocation policy
 
-First-fit, monotonic. Bits are not reused within a scope's
-lifetime. Bit positions are stable for the cell's lifetime.
+First-fit, monotonic. Bits are not reused within one
+kernel state's lifetime (a fork continues from its
+original's position, §3.1). Bit positions are stable for the cell's lifetime.
 
 ### 9.3 Per-cell, not per-consumer
 
@@ -451,7 +471,7 @@ three.
 
 ## 10. Happens-before for cell publication
 
-The producer's three-store publish and the consumer's
+The producer's publish and the consumer's
 loads form a synchronization pattern that delivers the
 appearance of a single atomic `(value, revision,
 intent_bit)` triple, even though it is several separate
@@ -461,11 +481,11 @@ atomic operations:
                 Producer fiber FW                Consumer fiber FA
               ──────────────────────           ──────────────────────
 
-  P1: mutex.lock() ─────╮
-  P2: *value = V_new    │ value
-  P3: mutex.unlock() ───╯ publication
-
-  P4: revision.fetch_add(1, Release) ════╗
+  P1: mutex.lock() ─────────────────────╮
+  P2: *value = V_new                    │ value and
+  P4: revision.fetch_add(1, Release) ═══╪╗ revision
+  P3: mutex.unlock() ───────────────────╯║ publication
+                                         ║
   P5: intent.fetch_or(bit, Release) ════╗║
                                         ║║
                                         ║║          C1: intent.load(Acquire)
@@ -511,8 +531,11 @@ will detect the change.
 
 There is no observable interleaving where the consumer
 reads a torn `(value, revision, intent_bit)` triple —
-i.e., sees a new intent bit but an old revision, or a new
-revision but the old value.
+i.e., sees a new intent bit but an old revision, or
+records a new revision against the old value. A consumer
+may record an old revision against a newer value, when a
+publish lands inside its `snapshot`; that costs one extra
+refresh and never a stale read.
 
 ---
 

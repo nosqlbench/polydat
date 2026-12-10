@@ -98,7 +98,7 @@ impl std::error::Error for ConvertError {}
 // fixtures walk it natively. This is the forward direction,
 // `clauses_to_algebra`, which `ComprehensionSpec::into_algebra`
 // calls to turn parser output into algebra shape.
-pub fn clauses_to_algebra(clauses: &ClauseAst) -> Result<AlgebraAst, ConvertError> {
+pub(crate) fn clauses_to_algebra(clauses: &ClauseAst) -> Result<AlgebraAst, ConvertError> {
     let body = match &clauses.mode {
         ModeForm::Cartesian(clauses) => convert_cartesian(clauses)?,
         ModeForm::Union(subspaces) => convert_union(subspaces)?,

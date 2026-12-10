@@ -130,9 +130,13 @@ When the compilation entry point's `strict` flag is true:
 - every module input must be supplied by the caller rather than falling
   through to an outer coordinate.
 
-The strict compilation flag is distinct from `pragma strict_types` and
-`pragma strict_values`. Those pragmas control wire assertions and combine
-through the pragma rules in
+The strict compilation flag is also `pragma strict` at the program's
+top scope: the program compiles as if that pragma were written at its
+top, so `strict_values`, `strict_types`, and strict name checking,
+which `strict` implies, hold in the program and in every scope that
+inherits its pragmas. A module body compiles under its own pragmas
+alone, under a strict host as under any other. The pragmas combine
+through the rules in
 [polydat_grammar.md §14](polydat_grammar.md#sec-pragmas).
 
 ## 5. Inlining

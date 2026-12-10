@@ -507,17 +507,6 @@ impl Comprehension {
         }
     }
 
-    /// Construct a Union from already-wrapped [`Subspace`]
-    /// values. Use this when subspaces carry metadata; the
-    /// `union(...)` shorthand wraps bare `Vec<Clause>` lists.
-    pub fn union_from(subspaces: Vec<Subspace>) -> Self {
-        Self {
-            mode: ComprehensionMode::Union(subspaces),
-            filter: None,
-            order: None,
-        }
-    }
-
     /// Attach a filter predicate, returning `self` for builder
     /// chaining. The predicate is a Polydat expression that must
     /// evaluate to `Value::Bool` per tuple — anything else is a
@@ -546,6 +535,7 @@ impl Comprehension {
     /// authored intent — `k` before `limit` in
     /// `"k in …, limit in …"` stays in that order even
     /// after dedup).
+    #[cfg(test)]
     pub fn coordinate_names(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for clause in self.flat_clauses() {
@@ -565,6 +555,7 @@ impl Comprehension {
     /// (preserving order, including any repeats — callers
     /// that want unique names should use
     /// [`Self::coordinate_names`]).
+    #[cfg(test)]
     pub fn flat_clauses(&self) -> Vec<&Clause> {
         match &self.mode {
             ComprehensionMode::Cartesian(clauses) => clauses.iter().collect(),
@@ -585,16 +576,19 @@ impl Comprehension {
     /// is also the number of *coordinates*; for Union mode
     /// see [`Self::coordinate_names`] for the deduplicated
     /// count.
+    #[cfg(test)]
     pub fn clause_count(&self) -> usize {
         self.flat_clauses().len()
     }
 
     /// Whether the mode is one cross product.
+    #[cfg(test)]
     pub fn is_cartesian(&self) -> bool {
         matches!(self.mode, ComprehensionMode::Cartesian(_))
     }
 
     /// Whether the mode is a union of subspaces.
+    #[cfg(test)]
     pub fn is_union(&self) -> bool {
         matches!(self.mode, ComprehensionMode::Union(_))
     }

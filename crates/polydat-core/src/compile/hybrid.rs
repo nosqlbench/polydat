@@ -84,17 +84,6 @@ impl HybridStep {
             HybridStep::Closure(cs) => &cs.output_slots,
         }
     }
-    /// The step runs on `None` inputs (none_semantics.md Rule 2). Native
-    /// code never does; a node downstream of an extern unset at build is
-    /// a closure.
-    fn accepts_none(&self) -> bool {
-        match self {
-            #[cfg(feature = "jit")]
-            HybridStep::Jit(_) => false,
-            HybridStep::Closure(cs) => cs.accepts_none,
-        }
-    }
-
     /// The program node a failure in this step belongs to: a closure's
     /// own, or the member native code named in the tracker slot.
     #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
@@ -125,8 +114,9 @@ struct ClosureStep {
     output_slots: Vec<usize>,
     /// `[start, end)` into the kernel's scratch arena.
     scratch_range: (usize, usize),
-    /// The closure runs on `None` inputs (none_semantics.md Rule 2).
-    accepts_none: bool,
+    /// The node takes `None` inputs itself (none_semantics.md Rule 2):
+    /// how the step evaluates it when one is present.
+    none_path: Option<crate::compile::none_path::NonePath>,
     /// The program node, for the failure path.
     node: usize,
 }
@@ -176,7 +166,7 @@ struct HybridCore {
     /// first index-keyed pull (`pull_at`, runtime_model.md §6).
     resolved_outputs: Vec<Option<ResolvedOutput>>,
     /// Keep source nodes alive so JIT-baked pointers remain valid.
-    _nodes: std::sync::Arc<Vec<Box<dyn PolydatNode>>>,
+    nodes: std::sync::Arc<Vec<Box<dyn PolydatNode>>>,
     /// The coordinates set through the `Kernel` trait, pending
     /// evaluation; `stale` means a write happened since the last
     /// evaluation round.
@@ -249,7 +239,7 @@ impl Clone for HybridCore {
             externs: self.externs.clone(),
             traversals: self.traversals.clone(),
             resolved_outputs: self.resolved_outputs.clone(),
-            _nodes: self._nodes.clone(),
+            nodes: self.nodes.clone(),
             drive: self.drive.clone(),
             none: self.none.clone(),
             ran: self.ran.clone(),
@@ -345,6 +335,7 @@ impl HybridCore {
             self.cur_step = i;
             run_hybrid_step(
                 &steps[i],
+                &self.nodes,
                 none_free,
                 &mut self.buffer,
                 &mut self.none,
@@ -376,6 +367,7 @@ impl HybridCore {
             self.cur_step = i;
             run_hybrid_step(
                 step,
+                &self.nodes,
                 true,
                 &mut self.buffer,
                 &mut self.none,
@@ -514,7 +506,7 @@ impl HybridKernelRaw {
 
     /// Store owned nodes to keep JIT-baked pointers valid.
     pub fn retain_nodes(&mut self, nodes: Vec<Box<dyn PolydatNode>>) {
-        self.core._nodes = std::sync::Arc::new(nodes);
+        self.core.nodes = std::sync::Arc::new(nodes);
     }
 }
 
@@ -616,7 +608,7 @@ impl HybridKernelPull {
 
     /// Store owned nodes to keep JIT-baked pointers valid.
     pub fn retain_nodes(&mut self, nodes: Vec<Box<dyn PolydatNode>>) {
-        self.core._nodes = std::sync::Arc::new(nodes);
+        self.core.nodes = std::sync::Arc::new(nodes);
     }
 }
 
@@ -721,7 +713,7 @@ impl HybridKernelPushPull {
 
     /// Store owned nodes to keep JIT-baked pointers valid.
     pub fn retain_nodes(&mut self, nodes: Vec<Box<dyn PolydatNode>>) {
-        self.core._nodes = std::sync::Arc::new(nodes);
+        self.core.nodes = std::sync::Arc::new(nodes);
     }
 }
 
@@ -900,6 +892,8 @@ pub(crate) fn build_hybrid(
             node.accepts_none_inputs(),
             &wiring[node_idx],
             &eligible,
+            nodes,
+            externs.coordinate_count(),
         ) {
             classifications[node_idx].0 = JitOp::Fallback;
             not_native[node_idx] = Some(crate::NotNative::ConsumesNone);
@@ -1309,6 +1303,7 @@ fn closure_step_for(
             WireSource::NodeOutput(j, p) => nodes[*j].meta().outs[*p].typ,
         })
         .collect();
+    let mut pairs = Vec::new();
     let op = if let Some(op) = node.compiled_u64() {
         ClosureOp::U64(op)
     } else if let Some(op) = crate::compile::assembly::identity_op(node.as_ref()) {
@@ -1316,12 +1311,12 @@ fn closure_step_for(
     } else if let Some(kit) = ref_copy_or_slot(node.as_ref(), &wire_types) {
         scratch.extend(kit.scratch.iter().map(|e| crate::ast::ScratchBuf::new(*e)));
         let starts = flatten_ref_output_starts(nodes, node_idx, port_offsets);
-        ref_scratch.extend(crate::compile::assembly::scratch_pairs(
+        pairs = crate::compile::assembly::scratch_pairs(
             &node.meta().name,
             &starts,
             &kit.scratch,
             scratch_start,
-        ));
+        );
         ClosureOp::Slot(kit.op)
     } else {
         return Err(refused(format!(
@@ -1329,12 +1324,29 @@ fn closure_step_for(
             node.meta().name
         )));
     };
+    // A node that takes a `None` input itself is evaluated over typed
+    // values when one is present (`compile::none_path`).
+    let none_path = if node.accepts_none_inputs() {
+        Some(
+            crate::compile::none_path::NonePath::new(
+                node.as_ref(),
+                node_idx,
+                &wire_types,
+                &output_slots,
+                &pairs,
+            )
+            .map_err(refused)?,
+        )
+    } else {
+        None
+    };
+    ref_scratch.extend(pairs);
     Ok(ClosureStep {
         op,
         input_slots,
         output_slots,
         scratch_range: (scratch_start, scratch.len()),
-        accepts_none: node.accepts_none_inputs(),
+        none_path,
         node: node_idx,
     })
 }
@@ -1459,7 +1471,7 @@ fn build_pushpull_from_steps(
             externs,
             traversals: Vec::new().into(),
             resolved_outputs: Vec::new(),
-            _nodes: std::sync::Arc::new(Vec::new()),
+            nodes: std::sync::Arc::new(Vec::new()),
             drive: crate::compile::Drive {
                 coords: Vec::new(),
                 stale: true,
@@ -1586,8 +1598,10 @@ crate::compile::impl_slot_kernel!(HybridKernelPushPull);
 ///
 /// With `none_free` the mask is known clear and is not read.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn run_hybrid_step(
     step: &HybridStep,
+    nodes: &[Box<dyn PolydatNode>],
     none_free: bool,
     buffer: &mut [u64],
     none: &mut [bool],
@@ -1595,9 +1609,38 @@ fn run_hybrid_step(
     scatter: &mut [u64],
     scratch: &mut [crate::ast::ScratchBuf],
 ) {
-    if !none_free && !step.accepts_none() && step.input_slots().iter().any(|&s| none[s]) {
-        for &s in step.output_slots() {
-            none[s] = true;
+    if !none_free && step.input_slots().iter().any(|&s| none[s]) {
+        let path = match step {
+            HybridStep::Closure(cs) => cs.none_path.as_ref().map(|path| (cs, path)),
+            #[cfg(feature = "jit")]
+            HybridStep::Jit(_) => None,
+        };
+        let Some((cs, path)) = path else {
+            for &s in step.output_slots() {
+                none[s] = true;
+            }
+            return;
+        };
+        // A closure cannot be told which of its slots is `None`, so the
+        // node is evaluated over typed values.
+        for (i, &slot) in cs.input_slots.iter().enumerate() {
+            gather[i] = buffer[slot];
+        }
+        let n_out = cs.output_slots.len();
+        let mut output_none = vec![false; n_out];
+        path.run(
+            nodes,
+            gather,
+            |i| none[cs.input_slots[i]],
+            &mut scatter[..n_out],
+            &mut output_none,
+            scratch,
+        );
+        for (i, &s) in cs.output_slots.iter().enumerate() {
+            none[s] = output_none[i];
+            if !output_none[i] {
+                buffer[s] = scatter[i];
+            }
         }
         return;
     }

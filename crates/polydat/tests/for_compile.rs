@@ -199,16 +199,26 @@ fn a_body_with_a_cursor_over_an_element_compiles() {
 
 /// Validation is a stage of the compile (comprehension_forms.md §5):
 /// a comprehension that violates a V-axiom is refused at the statement
-/// that names it, with the axiom's error. Here V4: `extrema` needs an
-/// index-addressable input, and a filter of a filter is not one.
+/// that names it, with the axiom's error. Here V4: `shells` walks a
+/// lattice, and a union is not one.
 #[test]
 fn a_comprehension_that_violates_a_v_axiom_is_a_compile_error() {
     let err = compile_polydat_interpreter(
-        "input cycle: u64\nbase := for k in 1..10\nlow := for base where {k} < 8\ncorner := for low where {k} > 2 order extrema/1\n",
+        "input cycle: u64\nbase := for [ for k in 1..3, for k in 5..7 ]\ncorner := for base order shells\n",
     )
     .unwrap_err();
     assert!(err.to_string().contains("V4"), "{err}");
-    assert!(err.to_string().contains("line 4"), "{err}");
+    assert!(err.to_string().contains("line 3"), "{err}");
+}
+
+/// A derivation's `where` joins a base's `where` as one filter, so a
+/// chain of filtering derivations is ordered like one filtered `for`.
+#[test]
+fn a_chain_of_filtering_derivations_is_one_filter() {
+    compile_polydat_interpreter(
+        "input cycle: u64\nbase := for k in 1..10\nlow := for base where {k} < 8\ncorner := for low where {k} > 2 order extrema/1\n",
+    )
+    .expect("one filter under the order");
 }
 
 /// A degenerate composition (comprehension_forms.md §5.8) compiles

@@ -52,10 +52,8 @@ where
         return None;
     };
 
-    // Build CoordSet from the cartesian's metadata.
-    let coord_names = child.coordinate_names();
-    let metadata = child.metadata();
-    let coords = CoordSet::from_metadata(&coord_names, &metadata);
+    // The cartesian's names, each classified by its clause.
+    let coords = CoordSet::of(child);
 
     let info = analyze(predicate, &coords);
     let per_axis = match info.factorization {

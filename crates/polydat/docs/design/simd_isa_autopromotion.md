@@ -361,11 +361,11 @@ Compilation follows this fixed sequence:
 
 ```mermaid
 flowchart LR
-    A[Resolve typed scalar DAG] --> B[Select output ancestry]
+    A[Resolve typed scalar DAG] --> E[Detect effective ISA]
+    E --> B[Select output ancestry]
     B --> C[Validate every SIMD variant]
     C --> D[Discover constants and broadcasts]
-    D --> E[Detect effective ISA]
-    E --> F[Synthesize RegI64x2 DAG]
+    D --> F[Synthesize RegI64x2 DAG]
     F --> G[Compile native register kernel]
     G --> H[Return executor with scalar oracle]
 ```

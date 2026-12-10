@@ -952,9 +952,10 @@ mod compile_cone_tests {
         // contract, so it must survive extraction as its own node while
         // the u64 chain ahead of it fuses.
         let src = "input (x: u64)\n\
+                   extern e: u64 = 9\n\
                    v := mul(x, 3)\n\
                    w := add(v, 7)\n\
-                   out := default_or(w, 9)\n";
+                   out := default_or(e, w)\n";
         let xs: Vec<u64> = (0..20).collect();
         let baseline = sweep(src, JitMode::Off, "out", &xs);
         let base_nodes = node_count(src, JitMode::Off);
@@ -1185,9 +1186,10 @@ mod compile_cone_tests {
     #[test]
     fn a_component_that_is_not_convex_runs_native_in_convex_pieces() {
         let src = "input (x: u64)\n\
+                   extern e: u64 = 9\n\
                    a := hash(x)\n\
                    c := add(a, 1)\n\
-                   s := default_or(c, 9)\n\
+                   s := default_or(e, c)\n\
                    b := hash(c + s)\n";
         let k = compile(src, JitMode::Auto);
         let report = polydat::compile::lattice::lattice_report(k.program());
@@ -1873,9 +1875,10 @@ mod compile_lattice_tests {
         // interpreted and is neither p3-classifiable nor
         // p2-capable (Value-based optionality).
         let src = "input (x: u64)\n\
+                   extern e: u64 = 9\n\
                    v := mul(x, 3)\n\
                    w := add(v, 7)\n\
-                   out := default_or(w, 9)\n";
+                   out := default_or(e, w)\n";
         let rep = report_for(src, JitMode::Auto);
         assert_eq!(rep.cones.len(), 1, "one cone expected");
         assert_eq!(rep.fused_nodes, 2, "mul+add fused");

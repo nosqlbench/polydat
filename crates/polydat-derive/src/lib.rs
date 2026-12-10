@@ -72,6 +72,7 @@
 //!   `impl FusedNode`.
 //! - `simd = "<node>"`, `simd_total` — an exact register-typed
 //!   implementation of the scalar function.
+//! - `accepts_none` — the node takes a `None` input itself.
 //! - `purity = <Purity>`, `identity = <expr>`,
 //!   `commutativity = <Commutativity>`, `variadic_min = <int>`.
 //! - `output_names(a, b, ...)` — the ports of a tuple return.
@@ -105,6 +106,13 @@ use syn::{
 ///   register-typed implementation of the scalar function.
 /// - `simd_total` certifies that the declared SIMD implementation is defined
 ///   for the complete scalar input domain. It requires `simd`.
+/// - `accepts_none` declares that the node takes a `None` input itself
+///   (none_semantics.md Rule 2) where its argument types do not already
+///   say so. An `Option<T>` wire and a single `Value` wire declare it
+///   by their types; a variadic `&[Value]` does not, since most
+///   variadic nodes answer `None` for a `None` input, and one that
+///   writes something for it (a tile's render writes `null`) says so
+///   with this flag.
 #[proc_macro_attribute]
 pub fn polydat_node(attr: TokenStream, item: TokenStream) -> TokenStream {
     let func = parse_macro_input!(item as ItemFn);
@@ -183,6 +191,9 @@ struct NodeAttrs {
     /// Declares the SIMD variant total over the scalar input domain. Without
     /// this flag the variant remains usable only after range/error proof.
     simd_total: bool,
+    /// The node takes a `None` input itself, whatever its argument
+    /// types say.
+    accepts_none: bool,
     /// Variadic node identity value (the result
     /// when called with zero inputs). Emitted into
     /// `FuncSig.identity: Option<u64>`. Required for variadic
@@ -237,6 +248,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
     let mut purity: Option<syn::Expr> = None;
     let mut simd: Option<syn::LitStr> = None;
     let mut simd_total = false;
+    let mut accepts_none = false;
     let mut identity: Option<syn::Expr> = None;
     let mut commutativity: Option<Ident> = None;
     let mut variadic_min: Option<syn::LitInt> = None;
@@ -259,12 +271,15 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                     "simd_total" => {
                         simd_total = true;
                     }
+                    "accepts_none" => {
+                        accepts_none = true;
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             &key,
                             format!(
                                 "#[polydat_node] does not recognize flag `{other}`. \
-                                 Flags: `simd_total`.",
+                                 Flags: `simd_total`, `accepts_none`.",
                             ),
                         ));
                     }
@@ -547,6 +562,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
         purity,
         simd,
         simd_total,
+        accepts_none,
         identity,
         commutativity,
         variadic_min,
@@ -4543,11 +4559,12 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // ARE inherently None-tolerant (`Value::None` is just one of
     // the polymorphic variants). Both opt the node out of the
     // kernel's None short-circuit.
-    let has_none_aware_arg = args.iter().any(|a| match &a.kind {
-        ArgKind::Wire => is_option_arg(&a.declared_ty),
-        ArgKind::PolyWire => true,
-        _ => false,
-    });
+    let has_none_aware_arg = attrs.accepts_none
+        || args.iter().any(|a| match &a.kind {
+            ArgKind::Wire => is_option_arg(&a.declared_ty),
+            ArgKind::PolyWire => true,
+            _ => false,
+        });
     let accepts_none_impl: TokenStream2 = if has_none_aware_arg {
         quote! {
             fn accepts_none_inputs(&self) -> bool { true }

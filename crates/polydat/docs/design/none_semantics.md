@@ -62,17 +62,18 @@ placeholders desugars (via `parse_interpolated_string` in
 `polydat-grammar/src/parser.rs`) to a `printf(fmt, X_1, ..., X_n)` call. The
 `Printf` node's `eval` applies:
 
-> If any input slot referenced by a `{}` placeholder holds
-> `Value::None`, the output is `Value::None`. Otherwise the
-> output is the formatted `Value::Str(...)`.
+> If any input holds `Value::None`, the output is `Value::None`.
+> Otherwise the output is the formatted `Value::Str(...)`.
 
-Inputs not referenced by any placeholder (unusual but permitted by the
-variadic signature) do not trigger propagation.
+This is Rule 1 itself, applied by the kernel before the node runs:
+`Printf` does not accept `None` inputs, so an input no placeholder
+references (unusual but permitted by the variadic signature)
+propagates `None` like any other.
 
 The consequence through `const` is:
 
 ```
-const X := "{Y}"            // Y is unbound (read as Value::None)
+const X := "{Y}"            // Y is an extern with no value (read as Value::None)
    ↓
    at initialization, __init_X = printf("{}", Y) → Value::None   // Rule 1
    ↓
@@ -121,7 +122,10 @@ slots only initialization reads, a const's slot and the fallback
 input a const reads, and exempts a `shared` register with a computed
 start only until initialization seeds it; after that the register
 counts like any other extern. Initialization on pure native refuses a
-const whose value is None (`KernelError::Refused`).
+const whose value is None (`KernelError::Refused`). A const whose
+expression reads an unset extern does not get that far there: the
+pull of its expression is itself refused, and initialization reports
+that as `KernelError::ConstInit`, naming the const and the extern.
 
 ### Rule 2 — Defaults are explicit expressions
 
@@ -174,14 +178,17 @@ slot.
 
 ## Conditional-shadow semantics for `const`
 
-`assemble_parent` in `dsl/compile.rs` is the one lowering that every
-entry point uses, for all four engines (the interpreter, the closure
-tier, native, and pure native). It collects the names each binding's
-RHS references (`dsl::validate::collect_references`) and gives every
-referenced name not defined locally an input slot, so a const whose
-RHS references at least one name gets an implicit input slot `NAME`
-of its own name, in addition to its const slot `__const_NAME` and
-the output `__init_NAME` that computes its expression. The binder
+The rule is applied where consts are captured for initialization
+(`compile/assembly.rs`), which every entry point reaches, for all
+four engines (the interpreter, the closure tier, native, and pure
+native). A const whose expression, as assembled, reads at least one
+kernel input gets an implicit input slot `NAME` of its own name,
+typed as inferred, unless an input of that name is already declared;
+this is in addition to its const slot `__const_NAME` and the output
+`__init_NAME` that computes its expression. A name the expression
+references must itself be bound: an undeclared one is an unknown
+wire, or, in a file that declares no `input`, an inferred coordinate,
+which a const may not read. The binder
 fills the input slot `NAME` from the enclosing scope's `NAME`
 binding, if any, before the kernel is initialized. Initialization
 then provides the fall-through:
@@ -199,11 +206,12 @@ binding; a None leaves the outer binding visible. The `set:` sugar remains canon
 Polydat, and the semantics come from the compiler's handling of every
 const, not from special-casing the sugar.
 
-**Pure-literal exception:** a const whose RHS has zero name references
-(e.g. `const x := 1`, the form a comprehension's per-iteration binding
-takes) is NOT auto-externed. It always folds to a real value, never
-takes the fall-through path, and must not appear as an input slot.
-The presence of a name reference is the exact criterion.
+**Pure-literal exception:** a const whose expression reads no kernel
+input (e.g. `const x := 1`, the form a comprehension's per-iteration
+binding takes, or `const b := a + 1` over such a const) gets no input
+slot. It always has a real value, never takes the fall-through path,
+and must not appear as an input slot. Reading a kernel input is the
+exact criterion; naming another binding is not.
 
 **Wiring composition (`materialize_wiring_from_outer`):** the read
 invariant of [wire_materialization.md](wire_materialization.md)

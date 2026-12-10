@@ -16,9 +16,10 @@ use polydat::{Engine, EngineRegions, JitMode, Kernel, NotNative, Provenance, Reg
 
 /// The example of engines.md §2: `default_or` handles a `None` itself.
 const FALLBACK: &str = "input x: u64\n\
+                        extern e: u64 = 9\n\
                         a := hash(x)\n\
                         c := add(a, 1)\n\
-                        s := default_or(c, 9)\n\
+                        s := default_or(e, c)\n\
                         b := hash(c + s)\n";
 
 /// One node for each reason an engine has to keep a node out of
@@ -27,7 +28,8 @@ const FALLBACK: &str = "input x: u64\n\
 const REASONS: &str = "input x: u64\n\
                        extern e: u64\n\
                        t := add(e, 1)\n\
-                       j := to_json(x)\n\
+                       extern d: u64 = 1\n\
+                       j := default_or(d, x)\n\
                        w := printf(\"{}-{}\", x, t)\n\
                        r := x as u128\n\
                        #[allow(nondeterministic)]\n\
@@ -170,9 +172,10 @@ fn an_engine_without_native_code_gives_that_reason_for_every_node() {
 
 /// The example of engines.md §2, as each engine places it. The
 /// interpreter fuses the two runs either side of `default_or`, which
-/// stays out because a `None` could reach it from the constant beside
-/// it; the native engine, whose segment holds that constant's
-/// consumers too, takes all of it; pure native is one function.
+/// stays out because a `None` could reach it from the extern it reads;
+/// the native engine keeps it out for the same reason, as a closure
+/// step between two segments; pure native, which carries no `None`, is
+/// one function.
 #[cfg(feature = "jit")]
 #[test]
 fn the_fallback_example_is_placed_as_each_engine_places_it() {
@@ -186,7 +189,7 @@ fn the_fallback_example_is_placed_as_each_engine_places_it() {
     assert_eq!(placed(&interpreter, "c"), placed(&interpreter, "a"));
     assert_eq!(
         placed(&interpreter, "b"),
-        (RegionKind::NativeSegment, names(&["b__anon_1", "b"]), None)
+        (RegionKind::NativeSegment, names(&["b__anon_0", "b"]), None)
     );
     assert_eq!(
         placed(&interpreter, "s"),
@@ -211,26 +214,23 @@ fn the_fallback_example_is_placed_as_each_engine_places_it() {
         placed(&forced, "x"),
         (RegionKind::NativeSegment, names(&["x"]), None)
     );
-    // The constant has no name, and is evaluated once on either.
-    for regions in [&interpreter, &forced] {
-        let constant = regions
-            .regions
-            .iter()
-            .flat_map(|region| &region.nodes)
-            .find(|node| node.function == "const_u64")
-            .expect("the literal 9");
-        assert!(constant.names.is_empty());
-        assert_eq!(constant.not_native, Some(NotNative::EvaluatedOnce));
-        assert_eq!(constant.to_string(), "const_u64");
-    }
-
     let native = kernel(FALLBACK, Engine::Native(Provenance::Raw)).regions();
-    let (kind, members, why) = placed(&native, "s");
-    assert_eq!((kind, why), (RegionKind::NativeSegment, None));
-    assert_eq!(members, names(&["a", "c", "s", "b__anon_1", "b", "x"]));
-    for name in ["a", "c", "b", "x"] {
-        assert_eq!(placed(&native, name).1, members, "{name}");
-    }
+    assert_eq!(
+        placed(&native, "s"),
+        (
+            RegionKind::ClosureStep,
+            names(&["s"]),
+            Some(NotNative::ConsumesNone)
+        )
+    );
+    assert_eq!(
+        placed(&native, "a"),
+        (RegionKind::NativeSegment, names(&["a", "c", "x"]), None)
+    );
+    assert_eq!(
+        placed(&native, "b"),
+        (RegionKind::NativeSegment, names(&["b__anon_0", "b"]), None)
+    );
 
     let pure = kernel(FALLBACK, Engine::PureNative(Provenance::PushPull)).regions();
     assert_eq!(pure.regions.len(), 1);

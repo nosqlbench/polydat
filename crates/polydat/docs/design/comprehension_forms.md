@@ -149,7 +149,7 @@ streaming through combinators that would naïvely materialize.
 **Tuple shape:** `[(name, Value)]` — one entry, one name.
 **Cardinality:** equals the source's declared cardinality; may
 be `Bounded(n)`, `BoundedAtMost(n)`, `Unbounded`, or
-`Continuous { interval, measure }` (see §6.1).
+`Continuous { intervals, measure }` (see §6.1).
 **Per-tuple memory:** O(1) above the source's own per-tuple
 state. No buffering at the clause level.
 
@@ -393,7 +393,10 @@ A **composed name** (`{load_timeout_{size}}`) composes its text from
 its leaves, which is text substitution, and the composed name is then
 read as a reference. It is the only way to write a reference whose
 name is computed, since a bare name has no composed form, and it
-keeps the value's type like any other whole operand.
+keeps the value's type like any other whole operand. A `for` statement
+takes one too: when its traversal opens, every wire of the enclosing
+scope that the composition can spell is captured with the names the
+comprehension reads outright (for_traversal.md §3.1).
 
 So `x in {name}` and `x in name` are the same source, and `[{name}]`
 and `[name]` the same list. A source value is peeled or wrapped by
@@ -508,8 +511,10 @@ the shortest length is 0 and the zip is empty. Under `Strict` an
 empty child is a length mismatch unless every child is empty, in
 which case the zip is empty. Under `Cycle` an empty child empties
 the whole zip, because an empty child has no value to cycle: the
-zip `zip_cycle(1..10, [])` has no tuples, not nine tuples that
-omit the second name. The rule holds on every path, the traversal,
+zip of `1..10` and an empty list under `Cycle` has no tuples, not nine
+tuples that omit the second name. (That tree is built through the
+algebra; the text grammar has no form for an empty literal list in a
+zip, and a `for` statement written that way is refused.) The rule holds on every path, the traversal,
 the streaming surfaces, and the metadata cardinality (`Bounded(0)`),
 and it covers a child that is empty only once it is evaluated, such
 as a filter that keeps nothing.
@@ -1148,8 +1153,9 @@ The degenerate-composition catalog:
 |---|---|---|
 | `Extrema` / `Shells` / `Diagonal` / `Antidiagonal` over a 1-axis input | Strategy collapses to `{first, last}` or trivial walk | Use `Lex` truncation if the goal is "first and last"; restate over a multi-axis cartesian |
 | `Lhs` over a 1-axis input | Equivalent to `Shuffle`; two names for one behavior | Use `Shuffle` explicitly |
-| Single-element clauses chained in cartesian | `cartesian(clause(a, [K]))` is just `clause(a, K)` | Replace with the scalar source; the cartesian wrapper adds nothing |
+| `filter(c, "true")` | The filter keeps every tuple | Remove the `where` |
 | `filter(c, "false")` | Empty dispense sequence | If intentional, use an empty literal source; if not, the predicate is bug-shaped |
+| A clause whose source is provably empty (`x in []`, `x in 5..5`) | It empties every cartesian it takes part in, so the whole traversal dispenses nothing | Usually a typo in the source; fix the source |
 | `zip([c], _)` / `cartesian(c)` / `union(c)` | Singleton variant is identity (I1 – I3) | The optimizer's R0 elides these; the warning surfaces the redundancy at the source AST |
 
 An entry is added to the catalog together with its suggestion and a
@@ -1218,7 +1224,7 @@ Each constructor's cardinality is a function of its inputs:
 | `union(c1, ..., cN)` | sum for discrete (Unbounded if any Unbounded). Continuous or mixed-class children rejected by V9. |
 | `filter(c, _)` | discrete in → `BoundedAtMost`/`Unbounded` (existing rules); `Continuous` in → `ContinuousAtMost` with measure ≤ input measure; `Hybrid` in → `Hybrid` with reduced measure on the continuous axes and the same discrete-axis shape (filter cannot grow the space, only shrink the realized subset) |
 | `order(c, _, None)` | `c.cardinality` (continuous stays continuous, unsampled) |
-| `order(c, _, Some(n))` | for discrete: `min(c.cardinality, n)`; for Continuous / ContinuousAtMost: `Bounded(n)` — the sampling strategy materializes n discrete samples |
+| `order(c, _, Some(n))` | for discrete: `min(c.cardinality, n)`, except `extrema/n`, which keeps n whole strata and so counts `BoundedAtMost(c.cardinality)`; for Continuous: `Bounded(n)`, the sampling strategy materializes n discrete samples; for a continuous space with a filter in it: `BoundedAtMost(n)`, since the redraws that replace rejected samples are capped; for `extrema/n` over a continuous box: at most its corners |
 
 Operations propagate cardinality classes predictably. Four
 upgrade/downgrade rules:
@@ -1231,7 +1237,8 @@ upgrade/downgrade rules:
 - `Hybrid → Bounded` requires an explicit `order(_, _,
   Some(n))` (V8 applies to Hybrid as well — the continuous
   axes still need sampling). The order's strategy must accept
-  `IndexFn::Hybrid` per §3.6 (Halton, Sobol, Lhs, Extrema).
+  `IndexFn::Hybrid` per §3.6 (Shuffle, Halton, Sobol, Lhs,
+  Extrema).
 
 The Continuous classes are what make the algebra useful for
 parameter sweeps over real-valued coordinates. Halton, Sobol,
@@ -1249,10 +1256,10 @@ materialization barriers documented below.
 | Constructor | Footprint | Justification |
 |---|---|---|
 | `clause` | O(1) above source's per-tuple state | Source is a stream producer (§3.1); one Value in flight per active position |
-| `cartesian` | O(N) for an N-child node | One position cursor per child; one tuple in flight at the output |
+| `cartesian` | O(N) for an N-child node when every child is position-addressable; otherwise O(N) + the tuples of children 2..N | With addressable children the stream holds only its position. When any child is not addressable (a filter, for one, which is what R5 leaves under a cartesian), the first pull drains every child after the first into a cache and later pulls walk the cached product. This cache is a working set the size of those children, and `check_bounds` does not report it. |
 | `zip` (Strict/Truncate) | O(N) for an N-child node | Lockstep walk; one tuple per child in flight |
 | `zip` (Cycle) | O(N) + the sum of the buffered children's bounds | Cycling re-emits earlier values. Per the operand plan (§3.3), an indexed child is read at position `i` modulo its length and holds nothing, one child streams and is rewound, and only the buffered children hold their tuples. |
-| `union` | O(active child's footprint) | One child active at a time; previous children released before next starts |
+| `union` | O(sum of the children's footprints) | One child is advanced at a time, and a finished child is kept, with whatever selection or buffer it holds, because a rewind starts again from the first child |
 | `filter` | O(child's footprint) + O(1) per-tuple | Stream the child; evaluate predicate per tuple; emit or drop |
 | `order` with `Lex` (un-truncated) | O(child's footprint) | Lex IS the enumeration order; identity I5 applies; no buffering |
 | `order` with `Lex` truncated `Some(n)` | O(child's footprint) + O(1) counter | Stream first n then halt |
@@ -1260,8 +1267,9 @@ materialization barriers documented below.
 
 Critical consequence: **a well-formed AST's per-tuple steady-
 state memory is constant in the dispensed-tuples count**, except
-at non-Lex `order` nodes which are explicit materialization
-points. The compiler can statically classify each AST as
+at non-Lex `order` nodes, which are explicit materialization
+points, and at a cartesian with a child that is not
+position-addressable, which caches its later children. The compiler can statically classify each AST as
 "fully streaming" or "streaming-with-N-explicit-barriers"; the
 total memory budget is the sum of the barriers' working sets
 plus per-tuple constant overhead.
@@ -1276,9 +1284,9 @@ every later pull.
 
 A **materialization barrier** is a node that must inspect more
 than one tuple of its input at a time to produce one tuple of
-its output. There are exactly two natural barriers in the
-algebra and both are bounded by their input's working set, not
-the full upstream:
+its output. The algebra has two natural barriers, both bounded
+by their input's working set, not the full upstream, and the
+streaming cartesian has a cache beside them (§6.2):
 
 1. **`order` with any non-`Lex` strategy** — the strategy reads
    a working set, applies its permutation, then emits.
@@ -1322,10 +1330,15 @@ pass, not an optional one: for many user-authored expressions the
 naïve compilation materializes the whole input despite the
 streaming model.
 
-**V6 applies to every barrier**: a materialization
-barrier requires bounded input. Unbounded input passing through
-a non-Lex order is a load-time validation failure regardless
-of whether push-down would have shrunk the working set.
+**Unbounded input at a barrier is refused, with one exception.**
+A `Strict` or `Truncate` zip with an unbounded child fails V6. A
+non-`Lex` order over an unbounded input is a load-time validation
+failure too, regardless of whether push-down would have shrunk the
+working set; it is reported as V4, because an unbounded input has no
+index function and that check runs first. The exception is a `Cycle`
+zip: its operands' counts may be unknown until the traversal opens,
+so one with two unknown-count operands is accepted, and its barrier
+is unbounded until then (§3.3).
 
 ---
 
@@ -1353,8 +1366,11 @@ where it matters for canonicalization or for performance.
 **A3 — zip is NOT associative.** `zip(zip(a, b), c)` ≢
 `zip(a, zip(b, c))` in general (the inner zip's tuple shape
 becomes part of the outer's name set, changing what zips against
-what). Flat `zip(a, b, c, modes...)` is the only canonical form;
-nested zips are a parse error.
+what). Flat `zip(a, b, c, modes...)` is the only canonical form.
+The text grammar refuses a nested zip. A tree built directly may hold
+a zip as a zip's child: validation has no nesting check, both
+evaluators walk the child like any other, and no rewrite flattens
+it.
 
 ### 7.2 Filter conjunction
 
@@ -1368,12 +1384,11 @@ the AST stores one node.
 
 **D1 — filter distributes over union:**
 `filter(union(a, b), p)` ≡ `union(filter(a, p), filter(b, p))`.
-*Canonical form:* filter on top (left side). Distribution
-(right side) is the per-sub-space form the user can write
-explicitly; canonicalization folds it back to the outer form
-when the predicate doesn't depend on which sub-space the tuple
-came from. The right form is preserved by canonicalization if
-the predicates differ per sub-space.
+*Canonical form:* the distributed form (right side). R4 (§10.2)
+rewrites a filter over a union into a union of filters, one per
+child, and no rule folds a union of filters back into one filter
+on top. A union whose children carry different predicates is
+already in this form and is left as written.
 
 The distribution is unconditionally safe because **Axiom V2
 requires identical tuple shape across union children** (§5):
@@ -1420,9 +1435,13 @@ order(order(c, shuffle), lex, 2)      = the first two shuffled tuples, not the f
 Which kind a strategy is belongs to the strategy
 (`Strategy::selects_from_shape`), not to a list kept elsewhere. The
 validator's V4 check and both evaluators read through the untruncated
-orders under a strategy that selects from the shape, so the left
-side is accepted wherever the right side is, and the optimizer folds
-it (R7). Over a filter (§5 V5) such a strategy reads through the
+orders under a strategy that selects from the shape, and the
+optimizer folds the left side into the right (R7). The inner order is
+still validated as a node of its own, before the outer one: an inner
+order that is invalid alone is refused, though the collapsed form
+would be accepted. `order shuffle order halton/3` over a continuous
+space fails V8 at the unsampled shuffle, and `order shells order
+halton/2` over a union fails V4 at the shells. Over a filter (§5 V5) such a strategy reads through the
 untruncated orders under the filter as well, ranking the survivors by
 their positions beneath them, so `order(filter(order(c, shuffle), p),
 halton, 4)` ≡ `order(filter(c, p), halton, 4)`, and with `p` = `true`,
@@ -1439,7 +1458,9 @@ permuted that way."
 The outer strategy selects from the inner order's output, which is one
 axis as long as the inner selection (§3.6): its position `i` is the
 tuple the inner order selected `i`-th. Every strategy accepts that
-input, so `order(order(c, halton, 50), shuffle)` shuffles the 50 Halton
+input, with the one exception §3.6 gives: a truncated `Lex` over an
+input with no index function (a filter's output, for one) has none
+either, so a non-`Lex` order over it fails V4. Otherwise `order(order(c, halton, 50), shuffle)` shuffles the 50 Halton
 points, and `order(order(c, lex, 5), reverse_lex)` reverses the first
 five tuples of `c`. A strategy that selects from the sequence over an
 untruncated inner order selects over the same axis, and a strategy that
@@ -1761,18 +1782,15 @@ resulting program is immutable.
 
 ### 9.2 Correctness contract
 
-For any well-formed AST C, the compiled IR sequence Op(C),
-executed by either:
-
-(a) A stack-machine interpreter that maintains a stream stack
-    and processes opcodes left-to-right, OR
-(b) A stream-fusion compiler that rewrites the IR sequence into
-    a single nested generator function,
-
-produces **identical dispense sequences** (same tuples in the
-same order). Differences are limited to memory layout and
-throughput; observable behavior at the dispense interface is
-the same.
+For any well-formed AST C, the compiled IR sequence Op(C) is
+executed by one executor: a stack-machine interpreter
+(`ir::interpreter`) that maintains a stream stack and processes
+opcodes left-to-right. Its dispense sequence defines the IR's
+meaning. Any other execution model, a stream-fusion compiler that
+rewrites the sequence into one nested generator for one, would have
+to produce **identical dispense sequences** (same tuples in the same
+order), differing only in memory layout and throughput. No such
+executor exists.
 
 ### 9.3 Resource bounds
 
@@ -1786,14 +1804,17 @@ memory(C) ≤
   + Σ (per-operator steady-state, see §6.2)     // O(1) for streaming ops
   + Σ (zip(Cycle) buffered-operand bounds)      // barrier 1
   + Σ (ORDER_MATERIALIZE working-set size)      // barrier 2
+  + Σ (cartesian cache of later children)       // §6.2, non-addressable children only
 ```
 
-The first two terms are O(1) in the source cardinalities; the
-operator stack is bounded by AST depth (constant for flat
-composition, logarithmic for balanced trees), and each
-streaming opcode holds O(N-arity) cursors plus one tuple. The
-remaining two terms are the only places memory scales with
-source size, and both are explicit in the AST.
+The first two terms are O(1) in the source cardinalities. The
+operator stack's depth follows combinator arity, not tree depth: a
+combinator's children are all pushed before it pops them, so a flat
+N-clause cartesian reaches depth N. Each streaming opcode holds
+O(N-arity) cursors plus one tuple. The remaining terms are the only
+places memory scales with source size. The two barriers are explicit
+in the AST; the cartesian cache follows from the shape of the
+cartesian's children (§6.2).
 
 The barrier working-set sizes are:
 
@@ -1807,10 +1828,11 @@ The barrier working-set sizes are:
   extrema/k and shells/n, the input's index space, which they rank
   while selecting (§6.3).
 
-There are NO hidden buffering, copy, or fan-out terms. Every
-opcode either streams (O(operator-local state) per pull) or
-declares its materialization at compile time. This closed-form sum
-is the complete memory budget for combinatoric tracking.
+There are no other buffering, copy, or fan-out terms. Every
+opcode either streams (O(operator-local state) per pull), declares
+its materialization at compile time, or is a cartesian caching the
+children after its first. This closed-form sum is the complete
+memory budget for combinatoric tracking.
 
 The compile-time bound checker computes this expression
 symbolically from the AST. A consumer can ask: "what is the
@@ -1819,9 +1841,12 @@ and get a numeric answer (when sources are bounded) or a
 symbolic Unbounded with the barrier identified (when sources
 are unbounded but the barrier-policy permits it via push-down).
 The figure `ir::bounds::check_bounds` reports for an
-`ORDER_MATERIALIZE` working set is the truncation cap, a lower
-bound on the working set (the actual is the input cardinality
-when push-down does not apply).
+`ORDER_MATERIALIZE` working set is the truncation cap when the order
+is truncated, a lower bound on the working set (the actual is the
+input cardinality when push-down does not apply), and the input's
+count when it is untruncated and that count is bounded. It reports
+no figure for the cartesian cache, and its stack depth does not
+include the depth of an `ORDER_MATERIALIZE`'s inner program.
 
 ### 9.4 Compile-time guarantees
 
@@ -1843,7 +1868,8 @@ imply:
    compile time, and a `for` traversal's opening evaluates the
    whole tuple set.
 5. Every IR with `ORDER_MATERIALIZE` over an `Unbounded` discrete
-   input fails validation (Axiom V6); every IR whose outermost
+   input fails validation, reported as V4 because such an input has
+   no index function (§6.3); every IR whose outermost
    cardinality is `Continuous` or `ContinuousAtMost` fails
    validation (Axiom V8), so neither is compiled.
 
@@ -2102,13 +2128,21 @@ the evaluated contract before selecting an index-sampling strategy
 
 ### 9.7 Error ownership
 
-Each error class originates in exactly one module. A consumer that
-adds source locations or context to an error preserves its
-underlying category and causal chain:
+A consumer that adds source locations or context to an error
+preserves its underlying category and causal chain. The classes
+arise here:
 
-- parse and serde shape errors originate in `spec`;
-- algebra validity errors originate in `validate`;
-- bound and IR-shape errors originate in `ir`;
+- text parse errors are messages raised by the grammar crate's
+  comprehension parser (`parse` and `spec::algebra_text`), and the
+  specification document's shape errors by `spec`;
+- algebra validity errors are `ValidationError`s raised by
+  `validate`, except the three a stream surface raises when it is
+  built with no scope (`ContextRequired`,
+  `PredicateContextRequired`, `SourceFailed`), which come from
+  `surfaces`;
+- `ir` defines no error type: `check_bounds` returns its report as
+  a value, and a malformed program handed to the interpreter is a
+  panic, not an error;
 - runtime source, interpolation, predicate, and strategy errors
   originate in `runtime`;
 - parent/child contract errors originate in the nested-kernel
@@ -2145,19 +2179,20 @@ change.
 - **The `for` construct**: its syntax, its compile, its producers, and
   its traversal.
 
-**The gate.** The authoritative local gate is the workspace gate CI
-runs: the complete suite under nextest, clippy with warnings denied,
-rustdoc with warnings denied, and the format check.
+**The gate.** The authoritative local gate is `cargo ws-check`,
+which runs the checks CI runs (`.github/workflows/test.yml`): the
+format check; the suite under nextest, clippy with warnings denied,
+and rustdoc with warnings denied, each with default features, with
+no default features, and with all features; the doctests; a release
+check of every target; the ignored `ui::` suite; and the packaging
+check.
 
 ```text
-cargo nextest run --workspace --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo fmt --all -- --check
+cargo ws-check
 ```
 
 Targeted suites serve development; they do not replace the gate at
-handoff. Doctests are off and covered by the rustdoc-example test.
+handoff.
 
 **Change evidence.** A behavior-changing patch names the clause of
 this specification it changes, the canonical representation or stage
@@ -2782,7 +2817,7 @@ construction, not in a guard predicate.
 - cardinality:
   - `c.cardinality == Bounded(n)` or `BoundedAtMost(n)` → `BoundedAtMost(n)`
   - `c.cardinality == Unbounded` → `Unbounded`
-  - `c.cardinality == Continuous { interval, measure }` or `ContinuousAtMost` → `ContinuousAtMost { interval, measure_at_most: c.measure }`
+  - `c.cardinality == Continuous { intervals, measure }` or `ContinuousAtMost` → `ContinuousAtMost { intervals, measure_at_most: c.measure }`
 - index_addressable: **`None`** — filter destroys the bijection; the surviving-tuple index isn't a closed-form function of the original index without predicate evaluation
 - natural_order: inherited from `c`
 - materialization: `c.materialization`
@@ -3243,8 +3278,10 @@ analyze(predicate: &str, coords: &CoordSet) -> PredicateInfo
 
 `coords` is the coordinate name set of the comprehension the
 predicate filters (e.g. `{k, limit}` for a two-axis cartesian).
-The analyzer never sees the full comprehension AST — only its
-coordinate name set. This isolation is intentional: the
+The set is built from the comprehension (`CoordSet::of`): each
+name is classified discrete or continuous by the clause that binds
+it, wherever the clause sits in the tree. The analyzer never sees
+the full comprehension AST — only its coordinate name set. This isolation is intentional: the
 analyzer's job is "what does this expression say *about these
 names*?", not "what does this expression do in context?"
 
@@ -3354,11 +3391,13 @@ tests; there is no runtime registration surface.
 |---|---|---|---|
 | `{a} OP K` for OP ∈ {==, !=, <, <=, >, >=} | `PerAxis({a}: <expr>)` | direction-of-OP on `a` | bounded for `<`/`<=`/`>`/`>=`; discrete for `==` |
 | `{a} OP {b}` (cross-axis) | `Conjunctive([self])` | None | None |
-| `p1 && p2` recursively | factorization of children, joined by coord-disjointness | per-axis intersection | per-axis intersection |
-| `p1 \|\| p2` recursively | `Disjunctive(children)` if each is `Conjunctive`/`PerAxis`; else `Opaque` | None | per-axis union |
-| `!p` | inverted factorization where invertible; else `Opaque` | inverted monotonicity | inverted range |
-| `K1 <= {a} && {a} <= K2` | `PerAxis({a}: K1..=K2)` (folded) | None | `Bounded { lo: K1, hi: K2, inclusive: (true, true) }` |
+| `p1 && p2` recursively | factorization of children, joined by coord-disjointness | a direction on an axis where every conjunct naming it agrees; `None` where they conflict | per-axis intersection |
+| `p1 \|\| p2` recursively | `Disjunctive(children)` if each is `Conjunctive`/`PerAxis`; else `Opaque` | no claim | for an axis every disjunct constrains, the union of their ranges (two discrete sets merge; any other pairing is `None`); no claim for an axis some disjunct leaves free, since that disjunct admits any value of it |
+| `!p` | `PerAxis({a}: !(<expr>))` when `p` is per-axis over one axis; `Opaque` otherwise, since the negation of a conjunction over several axes is a disjunction and not per-axis | inverted direction | no claim: the complement of a range is not one range |
+| `K1 <= {a} && {a} <= K2` | `PerAxis({a}: ({a} >= K1) && ({a} <= K2))` (folded onto one axis) | `None` | `Bounded { lo: K1, hi: K2, lo_inclusive: true, hi_inclusive: true }` |
 | `{a} in [K1, K2, K3]` (Polydat `in` form) | `PerAxis({a}: in)` | None | `Discrete([K1, K2, K3])` |
+| `true` | `PerAxis` with no axis | no claim | no claim |
+| `false` | `Conjunctive(["false"])` | no claim | no claim |
 
 Patterns not in the catalog return `Opaque` (or partial
 factorization where safe). Examples: predicates that call
@@ -3543,16 +3582,16 @@ improvement is in AST size, not in runtime cost. They belong in
 the catalog because downstream rules' guards are expressed against
 the canonical form.
 
-R3's "Equal compute" case is the rule's lower bound; in
-practice the analyzer fires R3 only when the downstream context
-shows a barrier whose input would shrink, so the realized
-improvement is `Less` in memory. Rules that show `Equal` in
+R3's "Equal compute" case is the rule's lower bound. Its guard is
+structural, an untruncated `Lex` order directly over a filter, and it
+fires wherever that shape occurs; the improvement is realized when a
+barrier downstream then takes the smaller input. Rules that show `Equal` in
 both columns under any context never fire — see §10.6's
 "bounds-improving" property.
 
 §5.8's degenerate-composition catalog overlaps with R0a: every
-"singleton variant" entry in §5.8 (single-element clauses
-chained, `zip([c], _)`, `cartesian(c)`, `union(c)`) is a form
+"singleton variant" entry in §5.8 (`zip([c], _)`,
+`cartesian(c)`, `union(c)`) is a form
 that R0a elides at the optimizer. §5.8 reports the warning at
 parse so the author sees the redundancy in the source; R0a
 ensures the runtime never pays for it. The two layers are
@@ -3601,9 +3640,11 @@ For every `ReducibilityFinding` the analyzer returns:
 The analyzer is invoked at every AST node during a bottom-up
 walk; it emits findings local to that node (with the rest of
 the AST as context via metadata). The optimizer applies
-AST findings in fixed priority order: **R0a → R0b → R3 → R4 →
-R5 → R6 → R7**. R0a and R0b run first and to a fixed point
-before any other rule fires — this puts the AST into canonical
+AST findings in fixed priority order at each node: **R0a → R0b → R3 →
+R4 → R5 → R6 → R7**. The walk is bottom-up, so a finding in a child is
+applied before any rule is tried at its parent: a child's R3 to R7 can
+therefore precede the parent's R0a and R0b, and the loop repeats until
+no node has a finding. The priority puts each node into canonical
 form so the structural guards on R1 – R7 don't have to
 enumerate identity-equivalent variants. After applying any
 finding, the optimizer re-propagates metadata (or, equivalently,
@@ -3933,8 +3974,9 @@ AST: `order(cartesian(clause(k, [1, 2, 4, 8]), clause(theta, 0.0..6.283)), Lhs, 
 - Metadata (first form): `cardinality = Continuous {
   intervals: [(0,1), (0,1)], measure: Uniform }` *before*
   the outer order, `Bounded(100)` after; `index_addressable =
-  Some(Continuous { ... })` before, `None` at the order's
-  output (per §10.7); `natural_order = PendingSampling` before
+  Some(Continuous { ... })` before, `Some(Lattice { axis_sizes:
+  [100] })` at the order's output (per §10.7: an order's output is
+  one axis of its selection); `natural_order = PendingSampling` before
   (a continuous cartesian has no order until it is sampled),
   `Strategy(Halton)` after.
 
@@ -4009,10 +4051,14 @@ maintains its own dispense cursor; pulling from one does not
 advance the other.
 
 ```text
-sweep := for k in 1..10, profile in {profiles}
+sweep := for k in 1..10, profile in ["small", "large"]
 ```
 
-AST: `cartesian(clause(k, 1..10), clause(profile, {profiles}))` — same as §11.1.
+AST: `cartesian(clause(k, 1..10), clause(profile, ["small", "large"]))`.
+The sources read no name of the enclosing scope, which is what lets a
+stream dispense them: a comprehension that reads one, such as §11.1's
+`profile in {profiles}`, is refused on these surfaces with
+`ContextRequired` and is traversed with `for` (§9.5.2).
 
 Three consumption patterns from the same `sweep`:
 
@@ -4179,9 +4225,11 @@ tests.
 
 R5 recognizes exactly the catalog in §10.9.5. Polynomial
 factorization, conditional-expression reasoning, and semantic
-analysis of arbitrary Polydat calls are opaque. An opaque
-predicate remains at its authored filter position and executes
-per tuple.
+analysis of arbitrary Polydat calls are opaque. R5 leaves an
+opaque predicate where it was written, and it executes per tuple.
+The rules that do not consult the analyzer still move its filter
+like any other: R3 commutes it with a `Lex` order, R4 distributes
+it over a union, and R6 folds it with a chained filter.
 
 ### 14.6 No parallel owner
 
