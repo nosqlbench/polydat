@@ -2122,17 +2122,12 @@ fn viz(args: VizArgs) -> Result<(), String> {
 /// `value` as text, read by the type its wire declares: an `f32` or
 /// `f16` is carried as its bit pattern in `Value::U64` and is written
 /// as the float it holds, as the emitted rows write it (type_system.md
-/// §2.3). Every other value is written in its display form.
+/// §2.3), by [`polydat::ast::Value::to_display_string_as`]. A value
+/// whose type is not known is written in its display form.
 fn display_as(value: &polydat::ast::Value, declared: Option<polydat::ast::PortType>) -> String {
-    use polydat::ast::{PortType, Value};
-    match (declared, value) {
-        (Some(PortType::F32), Value::U64(bits)) => {
-            Value::F64(f64::from(f32::from_bits(*bits as u32))).to_display_string()
-        }
-        (Some(PortType::F16), Value::U64(bits)) => {
-            Value::F64(polydat::half::f16::from_bits(*bits as u16).to_f64()).to_display_string()
-        }
-        _ => value.to_display_string(),
+    match declared {
+        Some(t) => value.to_display_string_as(t),
+        None => value.to_display_string(),
     }
 }
 

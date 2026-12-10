@@ -414,10 +414,95 @@ fn a_none_hole_is_null_at_a_json_value_position_and_empty_text_elsewhere() {
     assert_eq!(render_on(&src, &none_engines()), ",,1");
 }
 
-/// The `None` holes polytile.md does not specify (a raw hole, a hole
-/// inside a JSON string, and a format outside a JSON value position)
-/// are written the same by every engine that carries a `None`,
-/// whatever each writes.
+/// Every engine that carries a `None`, in every provenance mode it
+/// has: the interpreter with its cones off, chosen and forced, and the
+/// closure tier under each mode, and the hybrid kernel under each mode
+/// it has.
+fn none_engines_and_modes() -> Vec<Engine> {
+    let modes = [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ];
+    let mut engines = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    engines.extend(modes.iter().map(|&m| Engine::Closures(m)));
+    if cfg!(feature = "jit") {
+        // Native has no push-only kernel and refuses `push` by name.
+        engines.extend(
+            modes
+                .iter()
+                .filter(|&&m| m != Provenance::Push)
+                .map(|&m| Engine::Native(m)),
+        );
+    }
+    engines
+}
+
+/// A raw hole whose wire is `None` writes what a hole that is not raw
+/// writes there (polytile.md §4.3): `null` at a JSON value position,
+/// under a declared type and a format too, in an object, an array and
+/// a projection body, and after text that closes the string of an
+/// `instring` tile; nothing inside a JSON string, an object key among
+/// them, and nothing under the `text` and `csv` encodings. Every engine
+/// that carries a `None` writes the same bytes in every provenance
+/// mode, and the raw tile writes the bytes of the same tile with every
+/// `!` removed.
+#[test]
+fn a_raw_none_hole_writes_what_an_encoded_one_writes() {
+    let preamble = "input cycle: u64\nextern unset: u64\nextern unset_s: str\n";
+    let engines = none_engines_and_modes();
+    let cases = [
+        (
+            "tile t : json := {\"v\": ${unset!}, \"s\": \"ab\"}",
+            r#"{"v": null, "s": "ab"}"#,
+        ),
+        (
+            "tile t : json := {\"v\": ${unset_s!}, \"typed\": ${unset: str!}, \
+             \"fmt\": ${unset | 05!}, \"prec\": ${unset | .2!}, \"tf\": ${unset_s: str | >3!}}",
+            r#"{"v": null, "typed": null, "fmt": null, "prec": null, "tf": null}"#,
+        ),
+        (
+            "tile t : json := {\"in\": \"a${unset!}b${unset_s!}c\", \"${unset_s!}\": 1}",
+            r#"{"in": "abc", "": 1}"#,
+        ),
+        (
+            "tile t : json := [${unset!}, ${unset_s!}, @for k in 1..3 { ${unset!} }, \
+             [@for k in 1..3 { \"x${unset_s!}\" }]]",
+            r#"[null, null, null,null, ["x","x"]]"#,
+        ),
+        (
+            "tile t : json (instring) := <<<x\", \"h\": ${unset_s!}, \"i\": \"in ${unset_s!} s\", \
+             \"p\": [@for k in 1..3 {\"in ${unset!}\", ${unset!}}]>>>",
+            r#"x", "h": null, "i": "in  s", "p": ["in ", null,"in ", null]"#,
+        ),
+        (
+            "tile t : text := \"[${unset!}][${unset_s!}][${cycle}]@for k in 1..2 {[${unset!}]}\"",
+            "[][][1][]",
+        ),
+        ("tile t : csv := \"${unset!},${unset_s!},${cycle}\"", ",,1"),
+    ];
+    for (tile, want) in cases {
+        let raw = format!("{preamble}{tile}\n");
+        let encoded = raw.replace("!}", "}");
+        let rendered = render_on(&raw, &engines);
+        assert_eq!(rendered, want, "{raw}");
+        assert_eq!(render_on(&encoded, &engines), rendered, "{encoded}");
+        if tile.contains(": json :=") && !tile.contains("instring") {
+            serde_json::from_str::<serde_json::Value>(&rendered)
+                .unwrap_or_else(|e| panic!("not JSON: {e}: {rendered}"));
+        }
+    }
+}
+
+/// The `None` holes polytile.md does not specify (a format outside a
+/// JSON value position) are written the same by every engine that
+/// carries a `None`, whatever each writes.
 #[test]
 fn every_engine_writes_an_unspecified_none_hole_the_same() {
     let preamble = "input cycle: u64\nextern unset: u64\nextern unset_s: str\n";
@@ -436,8 +521,6 @@ fn every_engine_writes_an_unspecified_none_hole_the_same() {
     ] {
         render_on(&src, &none_engines());
     }
-    // Under the `json` encoding, where a raw hole leaves the document
-    // for its author to keep valid.
     let src = format!(
         "{preamble}tile t : json := {{{json}, \"body\": [@for k in 1..2 {{ {{{json}}} }}]}}\n"
     );

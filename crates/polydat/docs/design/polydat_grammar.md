@@ -1268,8 +1268,12 @@ comprehension of three tokens, `w in "x", "a order lex/1"` a list of
 two strings, and `where {w} != "x\" where \"y"` one comparison with the
 string `x" where "y`. A string's value reads the expression grammar's
 escapes (`\n`, `\t`, `\\`, and the delimiting quote), in a source and
-in a predicate alike. Text of any characters is read at character
-boundaries, so a multi-byte character anywhere in it is a character
+in a predicate alike. Outside a string, a bracket pairs only with one
+of its own kind (`(` with `)`, `[` with `]`, `{` with `}`), and a text
+holding a bracket that pairs with none, a closer of another kind, a
+closer with nothing open, or an opener never closed, is refused, the
+error naming the bracket and its offset. Text of any characters is
+read at character boundaries, so a multi-byte character anywhere in it is a character
 like any other. An unbracketed list may hold quoted strings,
 `"x", "y"`, the same list as `["x", "y"]`. A measure's parameters each
 have a domain (a mean is any finite number; a stddev, rate, scale,

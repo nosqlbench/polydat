@@ -46,6 +46,7 @@ pub struct Scan<'a> {
     text: &'a str,
     code: Vec<Code>,
     unclosed: Option<(usize, char)>,
+    unbalanced: Option<(usize, char)>,
 }
 
 /// Read `text` by the comprehension text's one rule for strings and
@@ -54,6 +55,10 @@ pub fn scan(text: &str) -> Scan<'_> {
     let mut code = Vec::with_capacity(text.len());
     let mut depth = 0usize;
     let mut unclosed = None;
+    // The brackets open at this point, innermost last, each with where
+    // it opened; and the first bracket that does not pair.
+    let mut open: Vec<(usize, char)> = Vec::new();
+    let mut unbalanced = None;
     let mut at = 0;
     while let Some(ch) = text[at..].chars().next() {
         match ch {
@@ -70,9 +75,16 @@ pub fn scan(text: &str) -> Scan<'_> {
             }
             '(' | '[' | '{' => {
                 code.push(Code { at, ch, depth });
+                open.push((at, ch));
                 depth += 1;
             }
             ')' | ']' | '}' => {
+                let pairs = open
+                    .pop()
+                    .is_some_and(|(_, opener)| closer_of(opener) == ch);
+                if !pairs && unbalanced.is_none() {
+                    unbalanced = Some((at, ch));
+                }
                 depth = depth.saturating_sub(1);
                 code.push(Code { at, ch, depth });
             }
@@ -80,10 +92,25 @@ pub fn scan(text: &str) -> Scan<'_> {
         }
         at += ch.len_utf8();
     }
+    // A bracket still open at the end is unbalanced too, unless an
+    // unclosed string hid its closer.
+    if unbalanced.is_none() && unclosed.is_none() {
+        unbalanced = open.first().copied();
+    }
     Scan {
         text,
         code,
         unclosed,
+        unbalanced,
+    }
+}
+
+/// The bracket that closes `opener`.
+fn closer_of(opener: char) -> char {
+    match opener {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
     }
 }
 
@@ -114,6 +141,16 @@ impl<'a> Scan<'a> {
     /// quote are not.
     pub fn code(&self) -> &[Code] {
         &self.code
+    }
+
+    /// The offset and the character of the first bracket outside every
+    /// string that does not pair: a closer of another kind than the
+    /// bracket it would close (`[ a }`), a closer with nothing open, or,
+    /// failing those, the outermost opener that is never closed. `None`
+    /// when every bracket pairs, or when an unclosed string hides the
+    /// rest of the text ([`Self::unclosed`]).
+    pub fn unbalanced(&self) -> Option<(usize, char)> {
+        self.unbalanced
     }
 
     /// The offset and the quote of a string the text opens and never
@@ -269,6 +306,16 @@ mod tests {
         assert!(s.top_level_matches(" where ").is_empty());
         assert_eq!(whole_string(text), Some(('"', r#"x\" where \"y"#)));
         assert_eq!(unescape(r#"x\" where \"y"#, '"'), r#"x" where "y"#);
+    }
+
+    #[test]
+    fn a_bracket_that_does_not_pair_is_reported_where_it_stands() {
+        assert_eq!(scan("[ a where {3}} b ]").unbalanced(), Some((13, '}')));
+        assert_eq!(scan("a )").unbalanced(), Some((2, ')')));
+        assert_eq!(scan("[ (a ]").unbalanced(), Some((5, ']')));
+        assert_eq!(scan("x [ {a_{b}} ").unbalanced(), Some((2, '[')));
+        assert_eq!(scan(r#"[ {a_{b}}, "}" ]"#).unbalanced(), None);
+        assert_eq!(scan("a \"[").unbalanced(), None);
     }
 
     #[test]

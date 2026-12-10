@@ -978,8 +978,10 @@ fn nodes_that_take_none_agree_on_every_engine() {
 /// number, on every engine: an untyped reader that saw the narrow
 /// float's bit pattern would answer with the integer it is. Values with
 /// no exact short decimal are used, so a misread cannot pass by luck.
-/// `to_json`, `json_array`, `printf`, `type_of` and `debug_repr` must be
-/// among the nodes found.
+/// `to_json`, `json_array` and `printf` must be among the nodes found;
+/// `type_of`, `debug_repr`, `inspect` and the `log_*` nodes read the wire
+/// by its declared type and must not be
+/// (declared_value_readers.rs).
 #[test]
 fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
     use polydat::ast::Value;
@@ -1086,10 +1088,16 @@ fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
         found.len(),
         found.join(", ")
     );
-    for name in ["to_json", "json_array", "printf", "type_of", "debug_repr"] {
+    for name in ["to_json", "json_array", "printf"] {
         assert!(
             found.iter().any(|n| n == name),
             "`{name}` was not found among the nodes that widen a narrow float: {found:?}"
+        );
+    }
+    for name in ["type_of", "debug_repr", "inspect", "log_info"] {
+        assert!(
+            !found.iter().any(|n| n == name),
+            "`{name}` reads by the declared type, yet its narrow float was widened: {found:?}"
         );
     }
     assert!(

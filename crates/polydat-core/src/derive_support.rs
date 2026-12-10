@@ -780,6 +780,100 @@ impl<T> std::ops::DerefMut for Const<T> {
     }
 }
 
+/// A polymorphic wire argument read together with the port type the
+/// node was built with for it, for a `#[polydat_node]` body that has
+/// to know what type its value is.
+///
+/// A `Value` argument hands the body the value alone, and the value's
+/// variant does not always say its type: an `f32` or `f16` is carried
+/// as its bit pattern in `Value::U64`, a `u8` or `u32` in `Value::U64`,
+/// an `i16` in `Value::I64` (type_system.md §1–§3). An argument
+/// declared `DeclaredValue` in place of `Value` is the same polymorphic
+/// wire, typed by the wire that feeds it and resolved when the node is
+/// built, and the macro hands the body the value with that resolved
+/// type:
+///
+/// - The port is not an untyped reader (`Port::untyped_reader`): the
+///   body reads the wire as its type carries it, an `f32` as its bit
+///   pattern, and decodes it by [`Self::declared_type`] itself.
+/// - Like a `Value` argument, the first one is the argument a `Value`
+///   return hands on (`SameAsInput`), and `same_type(...)` may name it.
+/// - Every engine hands it the same type: `eval` from the node's field,
+///   and the slot kit's closure from the same field, captured.
+///
+/// ```ignore
+/// #[polydat_node(category = Diagnostic)]
+/// fn type_of(input: DeclaredValue) -> String {
+///     input.port_type().to_string()
+/// }
+/// ```
+#[derive(Clone)]
+pub struct DeclaredValue {
+    value: Value,
+    declared: PortType,
+}
+
+impl DeclaredValue {
+    /// `value`, of the port type `declared`. The macro builds one per
+    /// evaluation from the node's resolved port type.
+    #[inline]
+    pub fn new(value: Value, declared: PortType) -> Self {
+        Self { value, declared }
+    }
+
+    /// The value as its wire carries it.
+    #[inline]
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// The value as its wire carries it, for a body that hands it on.
+    #[inline]
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+
+    /// The port type the node was built with for this argument: the
+    /// type of the wire that feeds it.
+    #[inline]
+    pub fn declared_type(&self) -> PortType {
+        self.declared
+    }
+
+    /// The type of the value: the declared type, or for a `dyn` port,
+    /// whose values are known by their variant (input_variance.md §5),
+    /// the type of the value it holds.
+    #[inline]
+    pub fn port_type(&self) -> PortType {
+        if self.declared == PortType::Dyn {
+            self.value.port_type()
+        } else {
+            self.declared
+        }
+    }
+
+    /// The value as text, read as a value of its declared type
+    /// ([`Value::to_display_string_as`]): an `f32` or `f16` as the
+    /// number it holds, written as an `f64` holding it is, every other
+    /// value as [`Value::to_display_string`] writes it.
+    pub fn to_display_string(&self) -> String {
+        self.value.to_display_string_as(self.declared)
+    }
+}
+
+/// The value's `Debug` form, with an `f32` or `f16` written as the
+/// number it holds under its type's name, `F32(1.5)` beside an `f64`'s
+/// `F64(1.5)`; every other value as `Value`'s `Debug` writes it.
+impl std::fmt::Debug for DeclaredValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.declared, &self.value) {
+            (PortType::F32, Value::U64(_)) => write!(f, "F32({})", self.to_display_string()),
+            (PortType::F16, Value::U64(_)) => write!(f, "F16({})", self.to_display_string()),
+            (_, v) => std::fmt::Debug::fmt(v, f),
+        }
+    }
+}
+
 /// Construction-time setup contract for nodes
 /// that derive a pre-computed runtime state from their const
 /// args (e.g. `combinations` parsing a charset pattern into

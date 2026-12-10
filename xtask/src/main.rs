@@ -325,7 +325,8 @@ const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 
 /// Have cargo remove what an earlier packaging check built of this
 /// workspace's own crates, so this one builds them from the packages it
-/// has just made. Returns whether cargo did.
+/// has just made, and discard the sources cargo unpacked of them
+/// ([`discard_unpacked_members`]). Returns whether both were done.
 ///
 /// The check compiles each packed crate against the other packed crates
 /// as registry dependencies, and cargo takes a registry crate of a
@@ -356,7 +357,63 @@ fn discard_packed_member_builds(root: &Path) -> bool {
     for name in PUBLISHED {
         command.arg("-p").arg(name);
     }
-    succeeds(&mut command)
+    succeeds(&mut command) && discard_unpacked_members()
+}
+
+/// Remove the sources cargo unpacked from the packaging check's
+/// temporary registry, so this check reads the packages it has just
+/// made. Returns whether every one was removed.
+///
+/// `cargo package` verifies a crate against its packed siblings through
+/// a temporary local registry, and cargo unpacks each registry crate
+/// once, into `$CARGO_HOME/registry/src/<registry>/<name>-<version>`,
+/// and never again while that directory is there: it takes a registry
+/// crate of a given version to be immutable. Between releases the
+/// version does not move while the source does, so without this a crate
+/// that uses something new in a sibling is compiled against the sibling
+/// as it was unpacked by the first check after the last version bump,
+/// whatever [`discard_packed_member_builds`] removes from the build.
+///
+/// The temporary registry has no host, so its directory under
+/// `registry/src` is named `-<hash>`; a real registry's begins with its
+/// host (`index.crates.io-…`). Only this workspace's own crates are
+/// removed from such a directory, and only those.
+fn discard_unpacked_members() -> bool {
+    let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+    else {
+        return true;
+    };
+    let Ok(registries) = std::fs::read_dir(cargo_home.join("registry").join("src")) else {
+        return true;
+    };
+    let mut removed_all = true;
+    for registry in registries.flatten() {
+        if !registry.file_name().to_string_lossy().starts_with('-') {
+            continue;
+        }
+        let Ok(crates) = std::fs::read_dir(registry.path()) else {
+            continue;
+        };
+        for unpacked in crates.flatten() {
+            let file_name = unpacked.file_name();
+            let name = file_name.to_string_lossy();
+            let is_member = PUBLISHED.iter().any(|member| {
+                name.strip_prefix(member)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            });
+            if !is_member {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_dir_all(unpacked.path()) {
+                eprintln!("could not remove {}: {e}", unpacked.path().display());
+                removed_all = false;
+            }
+        }
+    }
+    removed_all
 }
 
 /// Require a clean `main`, run the gate, then publish with

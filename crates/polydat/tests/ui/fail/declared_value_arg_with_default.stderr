@@ -1,0 +1,5 @@
+error: `Value` and `DeclaredValue` args (PolyWire) don't combine with #[poly_default(...)] or #[poly_const(...)]; the runtime port type comes from the upstream wire at construction time.
+ --> tests/ui/fail/declared_value_arg_with_default.rs:5:6
+  |
+5 | fn f(#[poly_default(1u64)] v: polydat::derive_support::DeclaredValue) -> String { v.port_type().to_string() }
+  |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -32,6 +32,15 @@
 //!   `Value` argument or `&[Value]` element that a `Value` return does
 //!   not hand on is an untyped reader (`Port::untyped_reader`), so an
 //!   `f32` or `f16` reaches it widened to `f64`.
+//! - **DeclaredValue** — a `DeclaredValue` argument
+//!   (`polydat::derive_support::DeclaredValue`): a PolyWire the body
+//!   receives with the port type the node was built with for it, kept
+//!   in a node field `<name>_type` and handed over by `eval` and the
+//!   slot kit alike. Its port is never an untyped reader, so the body
+//!   reads the wire as its type carries it (an `f32` as its bit
+//!   pattern) and decodes it by that type. Otherwise it is a `Value`
+//!   argument: the first PolyWire is what a `Value` return hands on,
+//!   and `same_type(...)` may name it.
 //! - **Variadic** — a `&[T]` argument for `T` in `u64`, `bool`,
 //!   `&str`, `String`, `Value`; two consecutive slices form a
 //!   split-halves shape. `variadic_min` and `identity` describe the
@@ -623,6 +632,10 @@ struct ClassifiedArg {
     /// auto-insert upstream assertion nodes; on a const arg it lands
     /// in the parameter's `ParamSpec`.
     constraint: Option<syn::Expr>,
+    /// A polymorphic wire declared `DeclaredValue`: the body reads the
+    /// value with the port type the node was built with for it, and
+    /// the port is never an untyped reader.
+    reads_declared: bool,
 }
 
 /// How a `Const` list argument asked for its elements: borrowed from
@@ -662,7 +675,8 @@ enum ArgKind {
     /// `Value` argument. Polymorphic wire whose
     /// port type is resolved at construction (`new()` takes a
     /// runtime `PortType`). Body sees a cloned `Value`, with no
-    /// conversion.
+    /// conversion, or for a `DeclaredValue` argument
+    /// (`ClassifiedArg::reads_declared`) the value with that type.
     /// Triggers `OutputType::SameAsInput(<this idx>)` when the
     /// return type is also `Value`.
     PolyWire,
@@ -1415,14 +1429,19 @@ fn names_build_context(ty: &Type) -> bool {
 /// being `Value`, so both `Value` and `polydat::ast::Value`
 /// (and any other fully-qualified path ending in `Value`) work.
 fn classify_polywire(ty: &Type) -> bool {
-    let syn::Type::Path(p) = ty else {
-        return false;
-    };
-    p.path
-        .segments
-        .last()
-        .map(|s| s.ident == "Value")
-        .unwrap_or(false)
+    matches!(ty, syn::Type::Path(p) if last_segment_is(p, "Value"))
+}
+
+/// Whether `ty` is `DeclaredValue`: a polymorphic wire the body reads
+/// with its resolved port type (`polydat::derive_support::DeclaredValue`).
+fn classify_declared_value(ty: &Type) -> bool {
+    matches!(ty, syn::Type::Path(p) if last_segment_is(p, "DeclaredValue"))
+}
+
+/// The node field holding the port type a `DeclaredValue` argument
+/// was built with: `<name>_type`.
+fn declared_type_field(a: &ClassifiedArg) -> Ident {
+    format_ident!("{}_type", a.name)
 }
 
 /// Structural classifier for the
@@ -1917,7 +1936,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 let default_value = parse_poly_default(&pat_ty.attrs)?;
                 let setup_attr = parse_poly_const(&pat_ty.attrs)?;
                 let constraint = parse_constraint(&pat_ty.attrs)?;
-                let is_polywire = classify_polywire(&declared_ty);
+                let reads_declared = classify_declared_value(&declared_ty);
+                let is_polywire = classify_polywire(&declared_ty) || reads_declared;
                 let variadic_elem = classify_variadic(&declared_ty);
 
                 // The build context reaches a node at construction,
@@ -1946,7 +1966,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     if default_value.is_some() || setup_attr.is_some() {
                         return Err(syn::Error::new_spanned(
                             pat_ty,
-                            "`Value` args (PolyWire) don't combine with \
+                            "`Value` and `DeclaredValue` args (PolyWire) don't combine with \
                              #[poly_default(...)] or #[poly_const(...)]; \
                              the runtime port type comes from the upstream wire \
                              at construction time.",
@@ -2038,6 +2058,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     kind,
                     default_value,
                     constraint,
+                    reads_declared,
                 });
             }
         }
@@ -2156,6 +2177,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             same_type_leader.insert(name.to_string(), leader_type.clone());
         }
     }
+    // The `new()` parameter naming a `Value` argument's resolved port
+    // type: its own `<name>_type`, or its `same_type` leader's.
+    let poly_type_param = |a: &ClassifiedArg| -> Ident {
+        same_type_leader
+            .get(&a.name.to_string())
+            .cloned()
+            .unwrap_or_else(|| format_ident!("{}_type", a.name))
+    };
 
     // Map a bare wire-arg type to a PortType expression.
     //
@@ -2220,7 +2249,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // alone. One that a `Value` return carries under its own type (the
     // first `Value` argument and its `same_type` followers, or a
     // `&[Value]` variadic when there is no `Value` argument) is a
-    // passthrough and is not.
+    // passthrough and is not. Nor is a `DeclaredValue` argument, whose
+    // body reads the value by the type it is declared with.
     let returns_value = match &func.sig.output {
         ReturnType::Type(_, t) => {
             let ty = classify_result_return(t).unwrap_or_else(|| (**t).clone());
@@ -2236,14 +2266,11 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         None
     };
     let poly_arg_is_untyped = |a: &ClassifiedArg| -> bool {
+        if a.reads_declared {
+            return false;
+        }
         match &carried_type {
-            Some(out) => {
-                let own = same_type_leader
-                    .get(&a.name.to_string())
-                    .cloned()
-                    .unwrap_or_else(|| format_ident!("{}_type", a.name));
-                own != *out
-            }
+            Some(out) => poly_type_param(a) != *out,
             None => !returns_value,
         }
     };
@@ -2325,10 +2352,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 // because the macro emits it as a `new()` param.
                 // A `same_type` follower is declared with its
                 // leader's type.
-                let pt_param = same_type_leader
-                    .get(&a.name.to_string())
-                    .cloned()
-                    .unwrap_or_else(|| format_ident!("{}_type", a.name));
+                let pt_param = poly_type_param(a);
                 let untyped = if poly_arg_is_untyped(a) {
                     quote!(.untyped_reader())
                 } else {
@@ -2695,10 +2719,19 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // Struct fields. Wire/PolyWire/Variadic → no field (arity
     // reflected in `meta.ins.len()`); Const → owned-typed field;
     // ConstVec → Vec<inner>; Setup → field of the borrowed
-    // inner type.
+    // inner type; a `DeclaredValue` → `<name>_type`, the port type
+    // its body reads the value with.
     let struct_fields: Vec<TokenStream2> = args
         .iter()
         .filter_map(|a| match &a.kind {
+            ArgKind::PolyWire if a.reads_declared => {
+                let n = declared_type_field(a);
+                let doc = format!(
+                    "The port type the `{}` argument was built with, which its body reads it by.",
+                    a.name
+                );
+                Some(quote!(#[doc = #doc] pub #n: polydat::ast::PortType))
+            }
             ArgKind::Wire | ArgKind::PolyWire | ArgKind::Variadic(_) => None,
             ArgKind::Const(shape) => {
                 let n = &a.name;
@@ -2917,11 +2950,22 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         .collect();
 
     // Self { ... } field-init list. Const args use field-name
-    // shorthand; Setup args use the local computed above.
-    // Wire/PolyWire contribute nothing (no field).
+    // shorthand; Setup args use the local computed above; a
+    // `DeclaredValue` takes its resolved port type (its own `new()`
+    // parameter, or its `same_type` leader's). Other wires contribute
+    // nothing (no field).
     let new_field_inits: Vec<TokenStream2> = args
         .iter()
         .filter_map(|a| match &a.kind {
+            ArgKind::PolyWire if a.reads_declared => {
+                let field = declared_type_field(a);
+                let param = poly_type_param(a);
+                if field == param {
+                    Some(quote!(#field))
+                } else {
+                    Some(quote!(#field: #param))
+                }
+            }
             ArgKind::Wire | ArgKind::PolyWire | ArgKind::Variadic(_) => None,
             ArgKind::Const(_) | ArgKind::ConstVec(..) | ArgKind::Setup(_) => {
                 let n = &a.name;
@@ -2993,11 +3037,22 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 ArgKind::PolyWire => {
                     // PolyWire — clone the
                     // `Value` directly into a local. Body sees
-                    // an owned `Value`.
+                    // an owned `Value`, or for a `DeclaredValue` the
+                    // value with the port type the node holds for it.
                     let idx = syn::Index::from(wire_idx);
                     wire_idx += 1;
-                    quote! {
-                        let #n: polydat::ast::Value = inputs[#idx].clone();
+                    if a.reads_declared {
+                        let field = declared_type_field(a);
+                        quote! {
+                            let #n = polydat::derive_support::DeclaredValue::new(
+                                inputs[#idx].clone(),
+                                self.#field,
+                            );
+                        }
+                    } else {
+                        quote! {
+                            let #n: polydat::ast::Value = inputs[#idx].clone();
+                        }
                     }
                 }
                 ArgKind::Variadic(elem) => {
@@ -3896,6 +3951,13 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 SlotArg::Const(_) | SlotArg::ConstVec(_) | SlotArg::SetupStatic => {
                     captures.push(quote!(let #n = self.#n.clone();))
                 }
+                // A `DeclaredValue` reads with the port type the node
+                // holds for it, as `eval` does.
+                SlotArg::Poly if a.reads_declared => {
+                    let field = declared_type_field(a);
+                    let local = format_ident!("__{}_declared", a.name);
+                    captures.push(quote!(let #local: polydat::ast::PortType = self.#field;))
+                }
                 _ => {}
             }
         }
@@ -4075,6 +4137,17 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                         __i += 2;
                         __p += 1;
                     },
+                    SlotArg::Poly if a.reads_declared => {
+                        let local = format_ident!("__{}_declared", a.name);
+                        quote! {
+                            let #n = polydat::derive_support::DeclaredValue::new(
+                                polydat::derive_support::read_poly(__wire_types[__p], &inputs[__i..]),
+                                #local,
+                            );
+                            __i += polydat::ast::SlotShape::slot_width(&__wire_types[__p]);
+                            __p += 1;
+                        }
+                    }
                     SlotArg::Poly => quote! {
                         let #n: polydat::ast::Value =
                             polydat::derive_support::read_poly(__wire_types[__p], &inputs[__i..]);

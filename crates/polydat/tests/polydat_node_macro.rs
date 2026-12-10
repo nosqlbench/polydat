@@ -921,6 +921,70 @@ fn macro_pilot_polywire_to_type(input: Value) -> String {
     input.port_type().to_string()
 }
 
+// A `DeclaredValue` passthrough: the body hands the value on and
+// reads the type it was built with.
+#[polydat::polydat_node(category = Diagnostic)]
+fn macro_pilot_declared_passthrough(value: polydat::derive_support::DeclaredValue) -> Value {
+    value.into_value()
+}
+
+// Two `DeclaredValue` arguments of one type, the first one's.
+#[polydat::polydat_node(category = Diagnostic, same_type(a, b))]
+fn macro_pilot_declared_pair(
+    a: polydat::derive_support::DeclaredValue,
+    b: polydat::derive_support::DeclaredValue,
+) -> String {
+    format!("{} {} {a:?} {b:?}", a.declared_type(), b.declared_type())
+}
+
+/// A `DeclaredValue` port is never an untyped reader, whether its
+/// value is handed on or only read, and a `Value` port that is only
+/// read is one.
+#[test]
+fn macro_declared_value_port_is_not_an_untyped_reader() {
+    let wire = |node: &dyn PolydatNode, i: usize| match &node.meta().ins[i] {
+        Slot::Wire(p) => p.clone(),
+        other => panic!("expected a wire, got {other:?}"),
+    };
+    let pass = MacroPilotDeclaredPassthrough::new(PortType::F32);
+    assert!(!wire(&pass, 0).untyped_reader);
+    assert_eq!(pass.meta().outs[0].typ, PortType::F32, "SameAsInput");
+    let pair = MacroPilotDeclaredPair::new(PortType::F32);
+    assert!(!wire(&pair, 0).untyped_reader);
+    assert!(!wire(&pair, 1).untyped_reader);
+    assert_eq!(wire(&pair, 1).typ, PortType::F32, "the leader's type");
+    let typed = MacroPilotPolywireToType::new(PortType::F32);
+    assert!(wire(&typed, 0).untyped_reader);
+}
+
+/// `eval` and the slot kit hand a `DeclaredValue` body the value with
+/// the type the node was built with, a `same_type` follower its
+/// leader's, and the value as the wire carries it.
+#[test]
+fn macro_declared_value_reaches_the_body_with_its_type_on_every_path() {
+    use polydat::ast::ScratchBuf;
+    let bits = u64::from(1.5f32.to_bits());
+    let want = "f32 f32 F32(1.5) F32(1.5)";
+    let node = MacroPilotDeclaredPair::new(PortType::F32);
+    let mut out = [Value::None];
+    node.eval(&[Value::U64(bits), Value::U64(bits)], &mut out);
+    assert_eq!(out[0], Value::Str(want.into()), "eval");
+    let kit = node
+        .compiled_slot(
+            &[PortType::F32, PortType::F32],
+            polydat::Engine::Closures(polydat::Provenance::Auto),
+        )
+        .expect("a slot kit");
+    let mut scratch: Vec<ScratchBuf> = kit.scratch.iter().map(|e| ScratchBuf::new(*e)).collect();
+    let mut outputs = [0u64; 2];
+    (kit.op)(&[bits, bits], &mut outputs, &mut scratch);
+    assert_eq!(scratch[0].to_value().as_str(), want, "the slot kit");
+
+    let pass = MacroPilotDeclaredPassthrough::new(PortType::F32);
+    pass.eval(&[Value::U64(bits)], &mut out);
+    assert_eq!(out[0], Value::U64(bits), "handed on as it came");
+}
+
 #[test]
 fn macro_polywire_arg_emits_runtime_typed_meta() {
     use polydat::ast::PortType;

@@ -908,7 +908,13 @@ impl TileLowering {
         let mut encoder = if enc.cond {
             "truth value as 1 or 0".to_string()
         } else if enc.raw {
-            "raw text, no escaping".to_string()
+            // A raw `None` at a JSON value position writes `null`, as
+            // an encoded one does (polytile.md §4.3).
+            if enc.encoding == "json" && enc.position == HolePosition::Value {
+                "raw text, no escaping; null when None".to_string()
+            } else {
+                "raw text, no escaping".to_string()
+            }
         } else {
             match (enc.encoding.as_str(), enc.position) {
                 ("json", HolePosition::Value) => match typing.effective {

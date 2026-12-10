@@ -389,6 +389,14 @@ continues from that state. So the body `x", "h": ${v}` of an
 value position, where a `None` writes `null`, while the body `x ${v}`
 holds it inside the string, where a `None` writes nothing.
 
+A raw hole (`${x!}`) that reads `None` writes what the same hole
+without `!` writes there: `null` at a JSON value position, under any
+declared type and format, and nothing inside a JSON string, an object
+key among them, or under the `text` and `csv` encodings. So
+`{"v": ${u!}}` with `u` unset renders `{"v": null}`, a document. Raw
+changes how a value that is not `None` is written, copied without the
+encoding's escaping or quoting (§5.2), and nothing else.
+
 Contextual expectations never silently change a value's meaning. A `Str`
 wire at a JSON value position stays a string; if the author wants a
 number there, the declaration `: u64` says so and the conversion is
@@ -455,7 +463,9 @@ a string literal and is not a document, so it is not checked either.
 Raw holes bypass the encoding's escaping. They exist for splicing
 pre-encoded content, such as one tile's rendered bytes into another at
 render time when compile-time splicing is not possible, and they are the
-author's responsibility.
+author's responsibility. A raw hole that reads `None` is the exception:
+it writes what an encoded hole writes for `None` at its position
+(§4.3), `null` at a JSON value position.
 
 ### 5.3 Holes
 

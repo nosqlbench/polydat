@@ -32,6 +32,20 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
             "a string opened with `{quote}` is never closed in `{trimmed}`"
         ));
     }
+    // A bracket closed by another kind, or never closed, would make the
+    // splits below pair brackets the author did not: `[ … {3}} … ]`
+    // would end the union at the `}`.
+    if let Some((at, bracket)) = scanned.unbalanced() {
+        if (at, bracket) == (0, '[') {
+            return Err("union: missing the `]` that closes `[`".to_string());
+        }
+        let what = if matches!(bracket, '(' | '[' | '{') {
+            "is never closed"
+        } else {
+            "closes no bracket opened before it"
+        };
+        return Err(format!("`{bracket}` at offset {at} {what} in `{trimmed}`"));
+    }
     if !trimmed.starts_with('[') {
         let (head, modifiers) = split_modifiers(trimmed);
         let clauses = parse_comprehension_text(&head)?;
@@ -258,6 +272,17 @@ mod tests {
     /// A string that never closes is refused, whichever part of the
     /// text holds it: joined to another predicate or printed in
     /// parentheses, it would swallow what follows.
+    #[test]
+    fn a_bracket_that_does_not_pair_is_refused() {
+        let e = parse_comprehension_algebra(
+            "[ for k in 1..3 where {3}} where {k} == 1, for k in 4..6 ]",
+        )
+        .unwrap_err();
+        assert!(e.contains("`}` at offset 25 closes no bracket"), "{e}");
+        let e = parse_comprehension_algebra("k in [1, 2").unwrap_err();
+        assert!(e.contains("`[` at offset 5 is never closed"), "{e}");
+    }
+
     #[test]
     fn an_unclosed_string_is_refused() {
         for text in [

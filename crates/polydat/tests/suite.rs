@@ -49,6 +49,8 @@ mod coordinate_puts;
 mod core_with_library;
 #[path = "cursor_tiers.rs"]
 mod cursor_tiers;
+#[path = "declared_value_readers.rs"]
+mod declared_value_readers;
 #[path = "declared_wires.rs"]
 mod declared_wires;
 #[path = "doc_examples_test.rs"]

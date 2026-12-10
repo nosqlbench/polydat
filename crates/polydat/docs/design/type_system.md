@@ -488,13 +488,14 @@ read a value by its `Value` variant alone: the node has no type to read
 it by, and none of its outputs carries the port's type. These are the
 *untyped readers* (`Port::untyped_reader`), and every `Value`
 argument and `&[Value]` element of a library node is one unless the
-node's `Value` return hands that value on:
+node's `Value` return hands that value on. A `DeclaredValue` argument
+is never one (below):
 
 | Reader | Port |
 | --- | --- |
 | String interpolation, `printf`, `str_concat` | each argument |
 | `to_json`, `json_text`, `json_array`, `json_object`, `json_with` | the value(s) |
-| `type_of`, `debug_repr`, `exactly_one_value` | the value |
+| `exactly_one_value` | the value |
 | A tile (`tile_render`) and `tile_encode` | each hole |
 | `emit_row`, the row the `polydat` binary emits for `--emit` | each value |
 
@@ -511,17 +512,40 @@ readers, and the reader sees a `Value::F64` holding the number. This
 is the same on every engine: the adapter is in the graph each engine
 receives (§6.1), and native code runs it natively. So an `f32` reads
 as the `f64` of its number would: `"{x}"` is `"1.5"`, `to_json(x)` is
-`1.5`, a tile hole writes `1.5` under any encoding, `type_of(x)` is
-`"f64"`, and an infinity or `NaN` is written as an `f64`'s is.
+`1.5`, a tile hole writes `1.5` under any encoding, and an infinity or
+`NaN` is written as an `f64`'s is.
 
 A passthrough is not an untyped reader. `v := x`, `identity(x)`,
 `inspect(x)` and the other nodes whose `Value` return carries their
 argument's type keep the `f32`: a host's `pull("v")` returns the bit
 pattern, as the type's carrier documents, and a host decodes it by the
 output's declared type (`Kernel::output_type`), as the `polydat` binary
-does for a traversal's rows when nothing is emitted. `inspect` and the
-`log_*` nodes print what they pass on, which for an `f32` is its bit
-pattern.
+does for a traversal's rows when nothing is emitted.
+
+A node that reads a value by its declared type takes it as a
+`DeclaredValue` (`derive_support::DeclaredValue`, library_catalog.md
+"Shapes"): the wire unwidened, with the port type the node was built
+with for it. Its port is not an untyped reader, and the node decodes
+the value by that type itself, so it reads every type by the type its
+wire declares, not by the carrier the value rides in:
+
+| Node | What it reads of an `f32` 1.5 | Of a `u8` 7 | Of an `f64` 1.5 |
+| --- | --- | --- | --- |
+| `type_of` | `"f32"` | `"u8"` | `"f64"` |
+| `debug_repr` | `"F32(1.5)"` | `"U64(7)"` | `"F64(1.5)"` |
+| `inspect` (stderr) | `[inspect:<label>] F32(1.5)` | `[inspect:<label>] U64(7)` | `[inspect:<label>] F64(1.5)` |
+| `log_debug` … `log_error` | `log_info: 1.5` | `log_info: 7` | `log_info: 1.5` |
+
+`type_of` names the declared type of every type (an `i16` is `"i16"`,
+a register is its lane view), and of a `dyn` wire, whose values are
+known by their variant, the type of the value it holds. `debug_repr`
+and `inspect` write a narrow float as the number it holds, written as
+an `f64` holding it is, under its type's name (`F16(0.25)`; an `f32`
+0.1 is `F32(0.10000000149011612)`, the exact widening), and every other
+value in `Value`'s `Debug` form; the `log_*` nodes write it as
+`Value::to_display_string_as` does, the number as an `f64`'s display
+form writes it. `inspect` and the `log_*` nodes are passthroughs: what
+they hand on is the value as it came, an `f32` still its bit pattern.
 
 ---
 

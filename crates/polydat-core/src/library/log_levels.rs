@@ -5,8 +5,9 @@
 //! logging node functions (composition_substrate.md §8.5).
 //!
 //! Each takes one wire input, emits a single diag line at the named
-//! level containing the value's display form, and returns the input
-//! unchanged. The pass-through return value lets workloads insert
+//! level containing the value's display form read by the type its wire
+//! declares (an `f32` 1.5 is `1.5`, not the integer its bit pattern
+//! is), and returns the input unchanged. The pass-through return value lets workloads insert
 //! logging into a binding chain without restructuring:
 //!
 //! ```yaml
@@ -24,50 +25,53 @@
 //! tests, dryrun, pre-init) lines fall back to stderr.
 
 use crate::ast::Value;
+use crate::derive_support::DeclaredValue;
 
-fn log_at(level: crate::library::support::audit::LogLevel, fn_name: &str, value: &Value) {
+/// Log `<fn_name>: <value>` at `level`, the value written as
+/// [`DeclaredValue::to_display_string`] writes it.
+fn log_at(level: crate::library::support::audit::LogLevel, fn_name: &str, value: &DeclaredValue) {
     let msg = format!("{fn_name}: {}", value.to_display_string());
     crate::library::support::audit::log(level, &msg);
 }
 
 #[crate::polydat_node(category = Diagnostic, purity = SideChannel(LogBuffer))]
-fn log_debug(value: Value) -> Value {
+fn log_debug(value: DeclaredValue) -> Value {
     log_at(
         crate::library::support::audit::LogLevel::Debug,
         "log_debug",
         &value,
     );
-    value
+    value.into_value()
 }
 
 #[crate::polydat_node(category = Diagnostic, purity = SideChannel(LogBuffer))]
-fn log_info(value: Value) -> Value {
+fn log_info(value: DeclaredValue) -> Value {
     log_at(
         crate::library::support::audit::LogLevel::Info,
         "log_info",
         &value,
     );
-    value
+    value.into_value()
 }
 
 #[crate::polydat_node(category = Diagnostic, purity = SideChannel(LogBuffer))]
-fn log_warn(value: Value) -> Value {
+fn log_warn(value: DeclaredValue) -> Value {
     log_at(
         crate::library::support::audit::LogLevel::Warn,
         "log_warn",
         &value,
     );
-    value
+    value.into_value()
 }
 
 #[crate::polydat_node(category = Diagnostic, purity = SideChannel(LogBuffer))]
-fn log_error(value: Value) -> Value {
+fn log_error(value: DeclaredValue) -> Value {
     log_at(
         crate::library::support::audit::LogLevel::Error,
         "log_error",
         &value,
     );
-    value
+    value.into_value()
 }
 
 #[cfg(test)]

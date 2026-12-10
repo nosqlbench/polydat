@@ -14,33 +14,46 @@
 //! nothing behind.
 
 use crate::ast::Value;
+use crate::derive_support::DeclaredValue;
 
 /// Emit the type name of the input value as a string.
 ///
 /// Signature: `(input: any) -> (str)`
 ///
-/// Returns the port type's keyword (`u64`, `f64`, `bool`, `str`,
-/// `bytes`, `json`, `vec_f32`, …).
+/// Returns the keyword of the type the input's wire declares (`u64`,
+/// `f32`, `u8`, `i16`, `bool`, `str`, `bytes`, `json`, `vec_f32`,
+/// `reg_f32x4`, …), whatever carrier the value travels in: an `f32`
+/// is `f32`, not the `u64` its bit pattern rides in. A `dyn` wire's
+/// value is named by the type it holds.
 #[crate::polydat_node(category = Diagnostic)]
-fn type_of(input: Value) -> String {
+fn type_of(input: DeclaredValue) -> String {
     input.port_type().to_string()
 }
 
 /// Emit the Rust Debug representation of the input value.
+///
+/// The value is read by the type its wire declares: an `f32` 1.5 is
+/// `F32(1.5)`, beside an `f64`'s `F64(1.5)`; every other value is
+/// `Value`'s `Debug` form.
 #[crate::polydat_node(category = Diagnostic)]
-fn debug_repr(input: Value) -> String {
+fn debug_repr(input: DeclaredValue) -> String {
     format!("{input:?}")
 }
 
 /// Passthrough that prints the value (with a const label) to
 /// stderr. SameAsInput output — runtime port type preserved.
+///
+/// The line is `[inspect:<label>] <value>`, the value in its `Debug`
+/// form read by the type its wire declares, as `debug_repr` writes it:
+/// an `f32` 1.5 prints as `F32(1.5)`, not the `U64` its bit pattern
+/// rides in. The output is the input as it came, bit pattern and all.
 #[crate::polydat_node(category = Diagnostic, purity = SideChannel(Stderr))]
 fn inspect(
-    input: Value,
+    input: DeclaredValue,
     #[poly_default("inspect")] label: crate::derive_support::Const<&str>,
 ) -> Value {
     eprintln!("[inspect:{}] {input:?}", label.0);
-    input
+    input.into_value()
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +225,60 @@ mod tests {
         let mut out = [Value::None];
         node.eval(&[Value::Str("hello".into())], &mut out);
         assert!(out[0].as_str().contains("hello"));
+    }
+
+    #[test]
+    fn type_of_names_the_declared_type_not_the_carrier() {
+        for (typ, v) in [
+            (PortType::F32, Value::U64(u64::from(1.5f32.to_bits()))),
+            (
+                PortType::F16,
+                Value::U64(u64::from(half::f16::from_f64(1.5).to_bits())),
+            ),
+            (PortType::U8, Value::U64(7)),
+            (PortType::U32, Value::U64(7)),
+            (PortType::I16, Value::I64(-7)),
+            (PortType::I32, Value::I64(-7)),
+        ] {
+            let node = TypeOf::new(typ);
+            let mut out = [Value::None];
+            node.eval(&[v], &mut out);
+            assert_eq!(out[0].as_str(), typ.to_keyword());
+        }
+    }
+
+    #[test]
+    fn type_of_a_dyn_names_the_value() {
+        let node = TypeOf::new(PortType::Dyn);
+        let mut out = [Value::None];
+        node.eval(&[Value::Str("x".into())], &mut out);
+        assert_eq!(out[0].as_str(), "str");
+    }
+
+    #[test]
+    fn debug_repr_reads_a_narrow_float_by_its_type() {
+        let node = DebugRepr::new(PortType::F32);
+        let mut out = [Value::None];
+        node.eval(&[Value::U64(u64::from(1.5f32.to_bits()))], &mut out);
+        assert_eq!(out[0].as_str(), "F32(1.5)");
+        let node = DebugRepr::new(PortType::F16);
+        node.eval(
+            &[Value::U64(u64::from(half::f16::from_f64(-0.25).to_bits()))],
+            &mut out,
+        );
+        assert_eq!(out[0].as_str(), "F16(-0.25)");
+        let node = DebugRepr::new(PortType::F32);
+        node.eval(&[Value::None], &mut out);
+        assert_eq!(out[0].as_str(), "None");
+    }
+
+    #[test]
+    fn inspect_hands_a_narrow_float_on_as_its_bit_pattern() {
+        let bits = u64::from(1.5f32.to_bits());
+        let node = Inspect::new(PortType::F32, "test".to_string());
+        let mut out = [Value::None];
+        node.eval(&[Value::U64(bits)], &mut out);
+        assert_eq!(out[0], Value::U64(bits));
     }
 
     #[test]

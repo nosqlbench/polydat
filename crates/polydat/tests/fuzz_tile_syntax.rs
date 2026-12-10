@@ -58,9 +58,10 @@
 //!   hole stands follows the JSON string state of the static text
 //!   before it, which begins inside a string in a tile declared
 //!   `instring`, so text that closes that string puts the holes after
-//!   it at value positions. A raw hole writes nothing. A hole at a JSON
-//!   value position of a document is `null` under any declared type
-//!   and format. The extern set shows in the tile. The interpreter,
+//!   it at value positions. A raw hole writes what a hole that is not
+//!   raw writes. A hole at a JSON value position of a document is
+//!   `null` under any declared type and format, raw or not. The extern
+//!   set shows in the tile. The interpreter,
 //!   the closure tier and native agree by the sweep, and pure native,
 //!   which carries no `None`, must refuse the read and render nothing.
 //! - **A refusal.** When the program renders, the combination's
@@ -1224,8 +1225,8 @@ fn json_string_after(mut in_string: bool, text: &str) -> bool {
 
 /// `pieces` with every hole replaced by a raw hole of the text a hole whose wire is
 /// `None` writes where it stands (polytile.md §4.3): `null` at a JSON
-/// value position of a `json` tile, unless the hole is raw, and nothing
-/// inside a JSON string or under another encoding. A hole stands where
+/// value position of a `json` tile, raw or not, and nothing inside a
+/// JSON string or under another encoding. A hole stands where
 /// the static text before it leaves the JSON string state, which begins
 /// inside a string when the tile is `instring`; each static run is read
 /// from that state, a directive's body begins in the state at the
@@ -1245,7 +1246,7 @@ fn none_written(pieces: &[TilePiece], json: bool, mut in_string: bool) -> Vec<Ti
             // compiled from its text, which trims the blanks at the
             // ends of a block.
             TilePiece::Hole(h) => {
-                let at_value = json && !in_string && !h.raw;
+                let at_value = json && !in_string;
                 let text = if at_value { "\"null\"" } else { "\"\"" };
                 TilePiece::Hole(polydat::dsl::ast::TileHole {
                     expr: polydat::dsl::tile::parse_hole_expr(text).expect("a string literal"),
@@ -1300,10 +1301,10 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
     };
     let json = ENCODINGS[plan.encoding] == Some("json");
     // A tile laid out as a JSON document, not `instring`, holds every
-    // hole at a value position, where it is encoded as a JSON value
-    // unless it is raw, which skips the encoder, and the rendering is a
-    // document whose hole members say so themselves.
-    let at_value = json && plan.layout == 1 && !plan.raw && !plan.in_string;
+    // hole at a value position, where a `None` is `null`, raw or not,
+    // and the rendering is a document whose hole members say so
+    // themselves.
+    let at_value = json && plan.layout == 1 && !plan.in_string;
     let plain = plan.ty == 0 && plan.format == 0;
     if !(at_value || plain) {
         return None;

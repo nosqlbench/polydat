@@ -52,7 +52,9 @@ pub struct HoleEncoding {
     pub ty: Option<String>,
     /// The format, if any.
     pub format: Option<String>,
-    /// Whether the value is emitted without the encoding's escaping.
+    /// Whether the value is emitted without the encoding's escaping. A
+    /// `None` writes what it writes when the hole is not raw: `null` at
+    /// a JSON value position, nothing elsewhere (polytile.md §4.3).
     pub raw: bool,
     /// Encode as a branch condition: `1` or `0`.
     pub cond: bool,
@@ -1212,6 +1214,9 @@ pub fn encode<W: std::fmt::Write>(value: &Value, enc: &HoleEncoding, out: &mut W
 /// Encode a borrowed view of a value (compiled_handles.md §6): the compiled
 /// closure calls this on its slot without owning a `Value`, and a
 /// string hole is encoded from its producer's scratch in place.
+///
+/// A `None` at a JSON value position writes `null`, raw or not; every
+/// other value of a raw hole is written as its formatted text, unescaped.
 pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, out: &mut W) {
     if enc.cond {
         out.put_char(if truthy_of(value) { '1' } else { '0' });
@@ -1252,6 +1257,19 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
             _ => {}
         }
     }
+    // A `None` at a JSON value position is `null`, raw or not, under
+    // any declared type and format (polytile.md §4.3): the one place a
+    // `None` writes anything. Everywhere else it writes its display
+    // text under the hole's type and format, which holds nothing the
+    // encoding escapes, so a raw hole and an encoded one agree there
+    // too.
+    if matches!(value, ValueRef::None)
+        && enc.encoding == "json"
+        && enc.position == HolePosition::Value
+    {
+        out.put("null");
+        return;
+    }
     let text = formatted_text(value, ty, enc.format.as_deref());
     if enc.raw {
         out.put(&text);
@@ -1262,7 +1280,6 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
         ("json", HolePosition::Value) => {
             let kind = ty.unwrap_or_else(|| value.port_type().to_keyword());
             match (kind, value) {
-                (_, ValueRef::None) => out.put("null"),
                 ("bool", _) => out.put(if truthy_of(value) { "true" } else { "false" }),
                 ("json", ValueRef::Json(j)) => {
                     let _ = write!(out, "{j}");
@@ -1768,6 +1785,36 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, "null");
+    }
+
+    /// A raw hole that reads `None` writes what an encoded one writes
+    /// at its position (polytile.md §4.3): `null` at a JSON value
+    /// position under any type and format, and nothing inside a JSON
+    /// string or under the `text` and `csv` encodings.
+    #[test]
+    fn a_raw_none_writes_what_an_encoded_none_writes() {
+        let positions = [
+            ("json", HolePosition::Value, "null"),
+            ("json", HolePosition::InString, ""),
+            ("text", HolePosition::Text, ""),
+            ("csv", HolePosition::Text, ""),
+        ];
+        for (encoding, position, want) in positions {
+            for (ty, format) in [(None, None), (Some("str"), None), (Some("u64"), Some("x"))] {
+                let mut written = [String::new(), String::new()];
+                for (raw, out) in [false, true].into_iter().zip(written.iter_mut()) {
+                    encode(&Value::None, &enc(encoding, position, ty, format, raw), out);
+                }
+                assert_eq!(
+                    written[1], want,
+                    "{encoding} {position:?} {ty:?} {format:?}"
+                );
+                assert_eq!(
+                    written[0], written[1],
+                    "{encoding} {position:?} {ty:?} {format:?}"
+                );
+            }
+        }
     }
 
     /// A generator reference names its clause by position, so the arms

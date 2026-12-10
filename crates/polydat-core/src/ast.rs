@@ -1194,6 +1194,28 @@ impl Value {
         }
     }
 
+    /// [`Self::to_display_string`] of this value read as a value of
+    /// `declared`, the type its wire or port declares.
+    ///
+    /// An `f32` or `f16` has no `Value` variant and is carried as its
+    /// bit pattern in `Value::U64` (type_system.md §2.3), so such a
+    /// value is written as the number it holds, in the form an `f64`
+    /// holding that number is written: an `f32` 1.5 is `1.5`, an `f32`
+    /// 0.1 is `0.10000000149011612`, as its exact widening reads.
+    /// Every other value is written as [`Self::to_display_string`]
+    /// writes it.
+    pub fn to_display_string_as(&self, declared: PortType) -> String {
+        match (declared, self) {
+            (PortType::F32, Value::U64(bits)) => {
+                Value::F64(f64::from(f32::from_bits(*bits as u32))).to_display_string()
+            }
+            (PortType::F16, Value::U64(bits)) => {
+                Value::F64(half::f16::from_bits(*bits as u16).to_f64()).to_display_string()
+            }
+            _ => self.to_display_string(),
+        }
+    }
+
     /// Strict-render variant of [`Self::to_display_string`] for use
     /// at wire-protocol render sites (op-template substitution,
     /// adapter byte-emission paths).

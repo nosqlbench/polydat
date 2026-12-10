@@ -7,13 +7,15 @@
 //! `f32` and `f16` have no `Value` variant: a wire of either carries
 //! its bit pattern in a `Value::U64`. A node that reads a value by its
 //! variant alone (string interpolation, `printf`, `to_json`,
-//! `json_array`, `type_of`, `debug_repr`, a tile hole, the binary's
-//! emitted row) would read that pattern as an integer, so the assembler
-//! reads such a wire through the catalog's exact widening to `f64`.
-//! Each reader of an `f32` or `f16` wire here is compared with the same
-//! reader of an `f64` wire holding the widened number, on every engine
-//! in every provenance mode, and the passthrough `v := x` still pulls
-//! the bit pattern its declared type documents.
+//! `json_array`, a tile hole, the binary's emitted row) would read that
+//! pattern as an integer, so the assembler reads such a wire through
+//! the catalog's exact widening to `f64`. Each reader of an `f32` or
+//! `f16` wire here is compared with the same reader of an `f64` wire
+//! holding the widened number, on every engine in every provenance
+//! mode, and the passthrough `v := x` still pulls the bit pattern its
+//! declared type documents. `type_of` and `debug_repr` read the wire
+//! unwidened, by the type it declares: `type_of` names `f32`, and
+//! `debug_repr` writes the number under that name, `F32(1.5)`.
 
 use polydat::ast::Value;
 use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
@@ -98,8 +100,21 @@ fn program(ty: &str) -> String {
     )
 }
 
-/// The readers [`program`] pairs, by the name of the narrow one.
-const READERS: &[&str] = &["s", "p", "j", "ja", "jt", "t", "d", "tj", "tt", "tc"];
+/// The untyped readers [`program`] pairs, by the name of the narrow
+/// one. `t` and `d`, `type_of` and `debug_repr`, read by the declared
+/// type and are held apart.
+const READERS: &[&str] = &["s", "p", "j", "ja", "jt", "tj", "tt", "tc"];
+
+/// What `debug_repr` writes of a value of the narrow float type `ty`
+/// holding `wide`: the number as an `f64` holding it is written, under
+/// the type's name.
+fn debug_text(ty: &str, wide: f64) -> String {
+    format!(
+        "{}({})",
+        ty.to_uppercase(),
+        Value::F64(wide).to_display_string()
+    )
+}
 
 /// Whether two values read the same; two `NaN`s do.
 fn same(a: &Value, b: &Value) -> bool {
@@ -149,7 +164,8 @@ fn cases() -> Vec<(&'static str, Vec<(u64, f64)>)> {
 /// Every untyped reader of an `f32` or `f16` reads what it reads of the
 /// `f64` that holds the same number, on every engine, and the reference
 /// engine's answers are every engine's. The passthrough keeps the
-/// narrow type's bit pattern.
+/// narrow type's bit pattern, `type_of` names the narrow type and
+/// `debug_repr` writes the number under its name.
 #[test]
 fn an_untyped_reader_reads_a_narrow_float_as_its_number() {
     for (ty, values) in cases() {
@@ -174,7 +190,11 @@ fn an_untyped_reader_reads_a_narrow_float_as_its_number() {
                     );
                     got.push(narrow);
                 }
-                assert_eq!(k.pull("t"), Value::Str("f64".into()), "{tag}");
+                assert_eq!(k.pull("t"), Value::Str(ty.into()), "{tag}");
+                assert_eq!(k.pull("t_w"), Value::Str("f64".into()), "{tag}");
+                let d = k.pull("d");
+                assert_eq!(d, Value::Str(debug_text(ty, wide).into()), "{tag}");
+                got.push(d);
                 match &reference {
                     None => reference = Some(got),
                     Some(want) => assert!(
@@ -253,6 +273,8 @@ fn an_untyped_reader_of_an_unset_narrow_float_reads_none_as_for_f64() {
                      {widened:?} of the unset f64"
                 );
             }
+            assert_eq!(k.pull("t"), Value::Str(ty.into()), "{ty} on {engine}");
+            assert_eq!(k.pull("d"), Value::Str("None".into()), "{ty} on {engine}");
         }
     }
 }
@@ -260,7 +282,7 @@ fn an_untyped_reader_of_an_unset_narrow_float_reads_none_as_for_f64() {
 /// A `dyn` port holds a value known by its variant, so an `f32` that
 /// enters one is the `f64` holding its number, and a reader of the
 /// `dyn` wire reads that number. A passthrough of a typed port stays
-/// `f32`.
+/// `f32`, and `type_of` names it so.
 #[test]
 fn a_narrow_float_entering_a_dyn_port_is_its_number() {
     let src = "input cycle: u64\n\
@@ -285,13 +307,15 @@ fn a_narrow_float_entering_a_dyn_port_is_its_number() {
             Value::U64(u64::from(1.5f32.to_bits())),
             "{engine}"
         );
-        assert_eq!(k.pull("tz"), Value::Str("f64".into()), "{engine}");
+        assert_eq!(k.pull("tz"), Value::Str("f32".into()), "{engine}");
     }
 }
 
 /// The widening is placed once per wire, however many untyped readers
-/// the wire has: `x` is read untyped by six nodes and widened once. (A
-/// tile reads each hole through a wire of the hole's own, which is
+/// the wire has: every reader of `x` in [`program`] reads it untyped but
+/// the passthrough `v`, `type_of` and `debug_repr`, and `x` is widened
+/// once.
+/// (A tile reads each hole through a wire of the hole's own, which is
 /// widened once in turn.)
 #[test]
 fn one_widening_serves_every_untyped_reader_of_a_wire() {
