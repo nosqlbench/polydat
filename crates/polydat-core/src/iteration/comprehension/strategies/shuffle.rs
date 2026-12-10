@@ -64,30 +64,41 @@ impl Strategy for Shuffle {
         cardinality: u64,
         truncation: Option<u64>,
         seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         if index_fn_supports_lookup(index_fn) {
-            let mis = shuffle_multi_indices(index_fn, truncation, seed);
-            Selection::from_multi_indices(index_fn, mis, cardinality)
+            let mis = try_shuffle_multi_indices(index_fn, truncation, seed)?;
+            Ok(Selection::from_multi_indices(index_fn, mis, cardinality))
         } else {
-            Selection::Positions(naive_shuffle_positions(cardinality, truncation, seed))
+            Ok(Selection::Positions(naive_shuffle_positions(
+                cardinality,
+                truncation,
+                seed,
+            )?))
         }
     }
 }
 
 /// A seeded permutation of `0..total` positions, as one axis, cut to
-/// the truncation.
-fn naive_shuffle_positions(total: u64, truncation: Option<u64>, seed: Option<u64>) -> Vec<u64> {
+/// the truncation; an error when the positions cannot be held.
+fn naive_shuffle_positions(
+    total: u64,
+    truncation: Option<u64>,
+    seed: Option<u64>,
+) -> Result<Vec<u64>, String> {
     let mut rng = Prng::new(seed.unwrap_or(DEFAULT_SEED).wrapping_add(total));
-    let mut positions: Vec<u64> = (0..total).collect();
+    let mut positions: Vec<u64> = crate::derive_support::try_buffer_for(total, "order shuffle")?;
+    positions.extend(0..total);
     rng.shuffle(&mut positions);
     if let Some(n) = truncation {
         positions.truncate(usize::try_from(n).unwrap_or(usize::MAX));
     }
-    positions
+    Ok(positions)
 }
 
 /// The multi-indices of a shuffle over `idx`, `truncation` of them,
-/// from the authored `seed` or the default.
+/// from the authored `seed` or the default: the tests' form of
+/// [`try_shuffle_multi_indices`], for counts that are held.
+#[cfg(test)]
 pub(crate) fn shuffle_multi_indices(
     idx: &IndexFn,
     truncation: Option<u64>,
@@ -154,12 +165,13 @@ pub(crate) fn try_shuffle_multi_indices(
         }
         _ => {
             if n == total {
-                let mut indices: Vec<u64> = (0..total).collect();
+                let mut indices: Vec<u64> =
+                    crate::derive_support::try_buffer_for(total, "order shuffle")?;
+                indices.extend(0..total);
                 rng.shuffle(&mut indices);
-                indices
-                    .into_iter()
-                    .map(|i| linear_to_multi(i, &axis_sizes))
-                    .collect()
+                let mut out = crate::derive_support::try_buffer_for(total, "order shuffle")?;
+                out.extend(indices.into_iter().map(|i| linear_to_multi(i, &axis_sizes)));
+                out
             } else {
                 // A partial Fisher–Yates over the pool `0..total`, held
                 // sparsely: only the slots a draw has displaced are
@@ -167,7 +179,7 @@ pub(crate) fn try_shuffle_multi_indices(
                 // the input's size, and draw what the dense pool draws.
                 let mut displaced: std::collections::HashMap<u64, u64> =
                     std::collections::HashMap::new();
-                let mut out = Vec::with_capacity(n as usize);
+                let mut out = crate::derive_support::try_buffer_for(n, "order shuffle")?;
                 for i in 0..n {
                     let last = total - i - 1;
                     let j = rng.next_bounded(total - i);
@@ -189,7 +201,7 @@ fn axis_sizes_for(idx: &IndexFn) -> Vec<u64> {
         IndexFn::Lattice { axis_sizes } => axis_sizes.clone(),
         IndexFn::Modular { .. } => vec![index_fn_size(idx)],
         IndexFn::Lockstep { length } => vec![*length],
-        IndexFn::Concatenation { segment_sizes } => vec![segment_sizes.iter().sum()],
+        IndexFn::Concatenation { .. } => vec![index_fn_size(idx)],
         IndexFn::Continuous { .. } | IndexFn::Hybrid { .. } => Vec::new(),
     }
 }
@@ -252,7 +264,7 @@ mod tests {
     #[test]
     fn apply_preserves_elements() {
         let inp = input_with(vec![tup(1), tup(2), tup(3), tup(4), tup(5)]);
-        let mut out = Shuffle.apply(&inp, None);
+        let mut out = Shuffle.apply(&inp, None).unwrap();
         let mut sorted_in = inp.tuples.clone();
         out.sort_by_key(|t| match t.bindings[0].1 {
             TupleValue::I64(v) => v,
@@ -268,8 +280,8 @@ mod tests {
     #[test]
     fn apply_deterministic() {
         let inp = input_with(vec![tup(1), tup(2), tup(3), tup(4), tup(5)]);
-        let a = Shuffle.apply(&inp, None);
-        let b = Shuffle.apply(&inp, None);
+        let a = Shuffle.apply(&inp, None).unwrap();
+        let b = Shuffle.apply(&inp, None).unwrap();
         assert_eq!(a, b);
     }
 

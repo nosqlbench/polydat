@@ -443,6 +443,55 @@ fn an_unset_extern_answers_for_its_dependents_and_not_their_unit_mates() {
     }
 }
 
+/// A `TypeMismatch` appends the reduction hint exactly when a vector of
+/// any lane type is written to a numeric or `bool` slot
+/// (type_system.md §3): every lane type earns it there, and none earns
+/// it written to another vector or to any other type.
+#[test]
+fn a_vector_written_to_a_scalar_slot_and_only_there_names_the_reduction() {
+    use polydat::ast::PortType;
+    use polydat::kernel::WriteError;
+    const HINT: &str = "collection → scalar requires an explicit reduction";
+    let vectors = [
+        PortType::VecF32,
+        PortType::VecI32,
+        PortType::VecF64,
+        PortType::VecI64,
+        PortType::VecF16,
+        PortType::VecI16,
+        PortType::VecI8,
+    ];
+    let hinted = |got: PortType, expected: PortType| {
+        let text = WriteError::TypeMismatch {
+            slot: "s".to_string(),
+            expected,
+            got,
+        }
+        .to_string();
+        (text.contains(HINT), text)
+    };
+    for &got in PortType::ALL {
+        for &expected in PortType::ALL {
+            let wants = vectors.contains(&got) && expected.numeric_domain().is_some();
+            let (has, text) = hinted(got, expected);
+            assert_eq!(has, wants, "{got:?} written to {expected:?}: {text}");
+        }
+    }
+    // The cases the hint was missing from or wrongly given to.
+    for (got, expected, wants) in [
+        (PortType::VecF64, PortType::F64, true),
+        (PortType::VecI8, PortType::Bool, true),
+        (PortType::VecI64, PortType::U128, true),
+        (PortType::VecF16, PortType::U8, true),
+        (PortType::VecF32, PortType::VecF64, false),
+        (PortType::VecF32, PortType::VecI64, false),
+        (PortType::VecI16, PortType::Str, false),
+    ] {
+        let (has, text) = hinted(got, expected);
+        assert_eq!(has, wants, "{got:?} written to {expected:?}: {text}");
+    }
+}
+
 /// One write rule, on every engine and by either road.
 ///
 /// A write into a declared slot either matches the slot's type or is

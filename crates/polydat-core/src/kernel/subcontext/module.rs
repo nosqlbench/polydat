@@ -210,6 +210,14 @@ impl<M> ScopeModule<M> {
     /// once per engine here and pays only a state per instance, which
     /// is what [`Self::instantiate_under`] does with it.
     ///
+    /// A compile made here folds nothing. The module's options carry
+    /// its fold record
+    /// ([`CompileOptions::folds`](crate::dsl::compile::CompileOptions::folds)),
+    /// which `finalize` filled when it compiled the interpreter's
+    /// program, so this engine's compile-constant steps take their
+    /// values from it and none is run: a compile-constant side channel
+    /// in the body fires once, at `finalize` (engines.md §3.1).
+    ///
     /// A compile made here reports into [`Self::compile_log`]: the
     /// events the module's log does not hold yet are added to it.
     pub fn program_on(
@@ -241,6 +249,7 @@ impl<M> ScopeModule<M> {
         if !self.inherited_outputs.is_empty() {
             crate::kernel::KernelInternals::set_inherited_outputs(
                 kernel.as_mut(),
+                crate::kernel::SEAL,
                 self.inherited_outputs.clone(),
             );
         }
@@ -281,6 +290,7 @@ impl<M> ScopeModule<M> {
         // them without the program having to.
         if !self.write_throughs.is_empty() {
             child.set_write_throughs(
+                crate::kernel::SEAL,
                 self.write_throughs
                     .iter()
                     .map(|wt| (wt.export_name.clone(), wt.source_output.clone()))

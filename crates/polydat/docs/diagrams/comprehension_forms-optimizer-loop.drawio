@@ -10,7 +10,7 @@
         <mxCell id="canon" value="Apply R0a and R0b until nothing changes&lt;br&gt;(canonical form)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
           <mxGeometry x="200" y="130" width="260" height="60" as="geometry"/>
         </mxCell>
-        <mxCell id="ask" value="Reducibility analyzer: find a rewrite&lt;br&gt;(R3 to R7) for the current AST" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
+        <mxCell id="ask" value="Reducibility analyzer: find a rewrite&lt;br&gt;(R4 to R6) for the current AST" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
           <mxGeometry x="200" y="240" width="260" height="60" as="geometry"/>
         </mxCell>
         <mxCell id="apply" value="Replace the AST with the witness" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">

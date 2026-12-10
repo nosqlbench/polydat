@@ -56,7 +56,7 @@ impl Strategy for Diagonal {
         cardinality: u64,
         truncation: Option<u64>,
         _seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         diagonal_selection(index_fn, cardinality, truncation, false)
     }
 }
@@ -91,32 +91,45 @@ impl Strategy for Antidiagonal {
         cardinality: u64,
         truncation: Option<u64>,
         _seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         diagonal_selection(index_fn, cardinality, truncation, true)
     }
 }
 
 /// The diagonal walk over a lookup-capable `index_fn`, or the Lex
-/// prefix of the positions otherwise.
+/// prefix of the positions otherwise. A walk that cannot be held is an
+/// error naming the order and the count.
 fn diagonal_selection(
     index_fn: &IndexFn,
     cardinality: u64,
     truncation: Option<u64>,
     descending: bool,
-) -> Selection {
+) -> Result<Selection, String> {
     if index_fn_supports_lookup(index_fn) {
-        let mis = diagonal_multi_indices(index_fn, truncation, descending);
-        Selection::from_multi_indices(index_fn, mis, cardinality)
+        let mis = diagonal_multi_indices(index_fn, truncation, descending)?;
+        Ok(Selection::from_multi_indices(index_fn, mis, cardinality))
     } else {
-        Selection::Prefix(capped(truncation, cardinality))
+        Ok(Selection::Prefix(capped(truncation, cardinality)))
     }
 }
 
+/// The name of the order a walk runs for, in a refusal.
+fn order_name(descending: bool) -> &'static str {
+    if descending {
+        "order antidiagonal"
+    } else {
+        "order diagonal"
+    }
+}
+
+/// The first `truncation` multi-indices of the diagonal walk over
+/// `idx` (ascending index sum, or descending), every one without a
+/// truncation; an error when that many cannot be held.
 pub(crate) fn diagonal_multi_indices(
     idx: &IndexFn,
     truncation: Option<u64>,
     descending: bool,
-) -> Vec<MultiIndex> {
+) -> Result<Vec<MultiIndex>, String> {
     let total = index_fn_size(idx);
     let n = match truncation {
         Some(t) => t.min(total),
@@ -128,25 +141,28 @@ pub(crate) fn diagonal_multi_indices(
         // Non-Lattice: fall through to Lex (Diagonal in 1-D
         // is just Lex; multi-axis Modular / Lockstep /
         // Concatenation collapse to 1-D so the same applies).
-        _ => return lex_multi_indices(idx, truncation),
+        _ => return lex_multi_indices(idx, truncation, order_name(descending)),
     };
 
     diagonal_walk(&axis_sizes, n, descending)
 }
 
-fn diagonal_walk(axis_sizes: &[u64], n: u64, descending: bool) -> Vec<MultiIndex> {
-    if axis_sizes.is_empty() {
-        return Vec::new();
-    }
-    let total: u64 = axis_sizes
+/// The sum of the largest index of each axis, saturating: the index
+/// sum of the lattice's last corner.
+fn largest_sum(axis_sizes: &[u64]) -> u64 {
+    axis_sizes
         .iter()
-        .copied()
-        .fold(1u64, |a, b| a.saturating_mul(b));
-    let _ = total;
+        .fold(0u64, |a, s| a.saturating_add(s.saturating_sub(1)))
+}
 
-    let max_sum: u64 = axis_sizes.iter().map(|s| s.saturating_sub(1)).sum();
+fn diagonal_walk(axis_sizes: &[u64], n: u64, descending: bool) -> Result<Vec<MultiIndex>, String> {
+    if axis_sizes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_sum = largest_sum(axis_sizes);
 
-    let mut out: Vec<MultiIndex> = Vec::with_capacity(n as usize);
+    let mut out: Vec<MultiIndex> =
+        crate::derive_support::try_buffer_for(n, order_name(descending))?;
     let sums: Box<dyn Iterator<Item = u64>> = if descending {
         Box::new((0..=max_sum).rev())
     } else {
@@ -165,7 +181,7 @@ fn diagonal_walk(axis_sizes: &[u64], n: u64, descending: bool) -> Vec<MultiIndex
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Push the multi-indices whose sum is `target_sum` in Lex order,
@@ -182,26 +198,26 @@ fn enumerate_index_sum(
         return;
     }
     let dim = axis_sizes.len();
+    // Every sum here is of indices whose total the walk reached as a
+    // target, at most the saturated largest sum, so the additions
+    // saturate rather than overflow on a lattice whose index sums pass
+    // `u64`.
+    let current_sum: u64 = current.iter().fold(0u64, |a, b| a.saturating_add(*b));
     if current.len() == dim {
-        let s: u64 = current.iter().sum();
-        if s == target_sum {
+        if current_sum == target_sum {
             out.push(current.clone());
         }
         return;
     }
-    let current_sum: u64 = current.iter().sum();
-    let max_after_this: u64 = axis_sizes[current.len() + 1..]
-        .iter()
-        .map(|s| s.saturating_sub(1))
-        .sum();
+    let max_after_this = largest_sum(&axis_sizes[current.len() + 1..]);
 
     let size = axis_sizes[current.len()];
     // The first value from which the later axes can still reach the
     // sum: starting there, not at zero, keeps a walk of the high sums
     // from scanning the axis to find it.
-    let first = target_sum.saturating_sub(current_sum + max_after_this);
+    let first = target_sum.saturating_sub(current_sum.saturating_add(max_after_this));
     for v in first..size {
-        let new_sum = current_sum + v;
+        let new_sum = current_sum.saturating_add(v);
         if new_sum > target_sum {
             break;
         }
@@ -223,7 +239,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![2, 2],
         };
-        let out = diagonal_multi_indices(&idx, None, false);
+        let out = diagonal_multi_indices(&idx, None, false).unwrap();
         assert_eq!(out, vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]]);
     }
 
@@ -232,7 +248,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![3, 3],
         };
-        let out = diagonal_multi_indices(&idx, Some(4), false);
+        let out = diagonal_multi_indices(&idx, Some(4), false).unwrap();
         assert_eq!(out.len(), 4);
         assert_eq!(out[0], vec![0, 0]);
         assert_eq!(out[1], vec![0, 1]);
@@ -252,7 +268,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![3, 3],
         };
-        let out = diagonal_multi_indices(&idx, None, false);
+        let out = diagonal_multi_indices(&idx, None, false).unwrap();
         assert_eq!(
             out,
             vec![
@@ -280,7 +296,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![2, 2],
         };
-        let out = diagonal_multi_indices(&idx, None, true);
+        let out = diagonal_multi_indices(&idx, None, true).unwrap();
         assert_eq!(out, vec![vec![1, 1], vec![0, 1], vec![1, 0], vec![0, 0]]);
     }
 
@@ -289,7 +305,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![3, 3, 3],
         };
-        let out = diagonal_multi_indices(&idx, Some(4), false);
+        let out = diagonal_multi_indices(&idx, Some(4), false).unwrap();
         assert_eq!(out[0], vec![0, 0, 0]);
         assert_eq!(out[1], vec![0, 0, 1]);
         assert_eq!(out[2], vec![0, 1, 0]);

@@ -16,7 +16,7 @@
 //!   factories, extension policies, cursor kinds).
 //! - [`cursor_partition`]: partition specs (cursor_partitions.md), their resolution
 //!   into `Partition` values, and the `over`-clause narrowing helpers
-//!   (`cursor_over_partitions_on`, `narrow_cursor`) every engine shares.
+//!   (`cursor_over_partitions_on`, `cursor_slot_writes`) every engine shares.
 //! - [`simd_ordinal`]: offset-stamped SIMD batching for stable ordinal
 //!   streams, with burst-resumable ordered scalar drain.
 

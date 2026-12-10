@@ -114,17 +114,30 @@ impl<M> std::fmt::Debug for ScopeKernel<M> {
 pub struct SharedCellInScope {
     /// The binding's name.
     pub name: String,
-    /// The cell's declared type.
-    pub port_type: PortType,
     /// The cell.
     pub cell: SharedCell,
+}
+
+impl SharedCellInScope {
+    /// The type of the cell, which it was made with and keeps for life
+    /// (scope_model.md §6.1).
+    pub fn port_type(&self) -> PortType {
+        self.cell.port_type()
+    }
+
+    /// Publish `value` to the cell as a host's write, held to the cell's
+    /// type and naming this binding in a refusal
+    /// ([`SharedCellInner::publish`](crate::kernel::SharedCellInner::publish)).
+    pub fn publish(&self, value: crate::ast::Value) -> Result<u64, crate::kernel::WriteError> {
+        self.cell.publish(&self.name, value)
+    }
 }
 
 impl std::fmt::Debug for SharedCellInScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedCellInScope")
             .field("name", &self.name)
-            .field("port_type", &self.port_type)
+            .field("port_type", &self.port_type())
             .finish()
     }
 }
@@ -140,7 +153,6 @@ impl<M> ScopeKernel<M> {
             .into_iter()
             .map(|e| SharedCellInScope {
                 name: e.name,
-                port_type: e.port_type,
                 cell: e.cell,
             })
             .collect()

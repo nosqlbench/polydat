@@ -49,17 +49,23 @@ impl Strategy for Lex {
         cardinality: u64,
         truncation: Option<u64>,
         _seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         // Lex is the natural source order, cut to the truncation.
-        Selection::Prefix(capped(truncation, cardinality))
+        Ok(Selection::Prefix(capped(truncation, cardinality)))
     }
 }
 
-/// Enumerate multi-indices in Lex order over `idx`.
+/// Enumerate multi-indices in Lex order over `idx`, `truncation` of
+/// them. A count that cannot be held is an error naming `what`, the
+/// order asking, and the count.
 ///
 /// Public to crate so other strategies (ReverseLex, Diagonal
 /// fallbacks) can layer on it.
-pub(crate) fn lex_multi_indices(idx: &IndexFn, truncation: Option<u64>) -> Vec<MultiIndex> {
+pub(crate) fn lex_multi_indices(
+    idx: &IndexFn,
+    truncation: Option<u64>,
+    what: &str,
+) -> Result<Vec<MultiIndex>, String> {
     let total = index_fn_size(idx);
     let n = match truncation {
         Some(t) => t.min(total),
@@ -71,15 +77,17 @@ pub(crate) fn lex_multi_indices(idx: &IndexFn, truncation: Option<u64>) -> Vec<M
         // A cycle zip is one axis as long as its longest operand.
         IndexFn::Modular { .. } => vec![total],
         IndexFn::Lockstep { length } => vec![*length],
-        IndexFn::Concatenation { segment_sizes } => vec![segment_sizes.iter().sum()],
+        IndexFn::Concatenation { segment_sizes } => {
+            vec![segment_sizes.iter().fold(0u64, |a, b| a.saturating_add(*b))]
+        }
         // Continuous / Hybrid don't have integer multi-indices;
         // Lex over them is identity over the natural sampling
         // order, which is strategy-specific. Empty sequence —
         // V8 rejects Lex over continuous inputs anyway.
-        IndexFn::Continuous { .. } | IndexFn::Hybrid { .. } => return Vec::new(),
+        IndexFn::Continuous { .. } | IndexFn::Hybrid { .. } => return Ok(Vec::new()),
     };
 
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = crate::derive_support::try_buffer_for(n, what)?;
     let mut cursor: Vec<u64> = vec![0; dim];
     for _ in 0..n {
         out.push(cursor.clone());
@@ -91,7 +99,7 @@ pub(crate) fn lex_multi_indices(idx: &IndexFn, truncation: Option<u64>) -> Vec<M
             cursor[i] = 0;
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -115,7 +123,7 @@ mod tests {
     #[test]
     fn apply_is_identity_without_truncation() {
         let inp = input_with(vec![tup(1), tup(2), tup(3)], vec![3]);
-        let result = Lex.apply(&inp, None);
+        let result = Lex.apply(&inp, None).unwrap();
         assert_eq!(result, inp.tuples);
     }
 
@@ -127,7 +135,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![2, 3],
         };
-        let out = lex_multi_indices(&idx, None);
+        let out = lex_multi_indices(&idx, None, "order lex").unwrap();
         assert_eq!(
             out,
             vec![
@@ -144,7 +152,7 @@ mod tests {
     #[test]
     fn apply_truncates() {
         let inp = input_with(vec![tup(1), tup(2), tup(3), tup(4)], vec![4]);
-        let result = Lex.apply(&inp, Some(2));
+        let result = Lex.apply(&inp, Some(2)).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0], tup(1));
         assert_eq!(result[1], tup(2));
@@ -156,7 +164,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![2, 3],
         };
-        let result = lex_multi_indices(&idx, None);
+        let result = lex_multi_indices(&idx, None, "order lex").unwrap();
         assert_eq!(result.len(), 6);
         assert_eq!(result[0], vec![0, 0]);
         assert_eq!(result[1], vec![0, 1]);
@@ -171,7 +179,7 @@ mod tests {
         let idx = IndexFn::Lattice {
             axis_sizes: vec![3, 3],
         };
-        let result = lex_multi_indices(&idx, Some(4));
+        let result = lex_multi_indices(&idx, Some(4), "order lex").unwrap();
         assert_eq!(result.len(), 4);
         assert_eq!(result[3], vec![1, 0]);
     }

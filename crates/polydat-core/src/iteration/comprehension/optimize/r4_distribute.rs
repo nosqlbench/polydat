@@ -6,8 +6,12 @@
 //!
 //! `filter(union(a, b, ...), p) → union(filter(a, p), filter(b, p), ...)`
 //!
-//! Each child becomes its own filtered sub-pipeline; downstream
-//! barriers (if any) see smaller inputs.
+//! Each child becomes its own filtered sub-pipeline. Every tuple is
+//! still tested once, by one filter stage, so neither cost changes:
+//! the rewrite is structural (comprehension_forms.md §10.10.3), made
+//! for the filter it leaves over each member, which R5 pushes into a
+//! member that is a cartesian and R6 folds into a member that is a
+//! filter.
 //!
 //! The predicate is safe in every child because V2 requires
 //! identical tuple shape across union children: every name `p`

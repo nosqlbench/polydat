@@ -41,8 +41,8 @@ node, wire, input, write, change, pull, step, current) apply. This
 document also uses the following.
 
 - **Extern.** An input the host writes by name with `set_input`.
-- **Coordinate.** An input positioned with `set_inputs`; coordinates
-  are always `u64`.
+- **Coordinate.** An input positioned with `set_inputs`. A coordinate
+  is one of two kinds: a `u64`, or a register word of 128 bits (§3).
 - **Auto-extern.** The implicit input slot the compiler gives a
   `const` whose right-hand side references at least one name (the
   conditional-shadow rule of [None Semantics](none_semantics.md)). Its
@@ -151,27 +151,73 @@ result and write-through externs this way. A host that synthesizes
 source with exact types does not name its
 externs, so they remain declared.
 
-Coordinates are never open. They are positioned with `set_inputs` and
-are always `u64`; an untyped `input` is recorded as `Inferred` for
-reporting, and no setting converts it. A coordinate holds the `u64` it
-was positioned with and no value of another type, so one declared with
-any other type (`input d: u8`, `input d: f64`, `input d: str`,
-`input d: dyn`) is refused when the program is assembled, on every
-engine and under every setting: the assembler returns
-`AssemblyError::TypedCoordinates`, which names each such coordinate
-with the type it was declared and says to declare it `u64` or to make
-it an `extern`. A program that wants a coordinate as another type
-declares it `u64` and converts it with a node. The one exception is a
-register word (`reg128` and the `reg_*` views): the packet of an
-explicit register graph, which the slot surface positions as two `u64`
-slots ([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5).
+Coordinates are never open. They are positioned with `set_inputs`, and
+there are two kinds, fixed by the declaration:
+
+- **A `u64` coordinate**: `input x` or `input x: u64`. It holds the
+  `u64` it was positioned with. An untyped `input` is recorded as
+  `Inferred` for reporting, and no setting converts it.
+- **A register coordinate**: an `input` declared with a register type,
+  `reg128` or one of the `reg_*` lane views (`input packet: reg_i32x4`).
+  It holds one 128-bit register word, as two `u64` limbs with the low
+  limb first, under the lane view its type names
+  ([type_system.md](type_system.md) §1.5). It is the packet of an
+  explicit register graph
+  ([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5). It is a
+  coordinate in every respect: positioned by the host, never an extern,
+  never open, and never `None`.
+
+A coordinate holds no value of another type, so one declared with any
+other type (`input d: u8`, `input d: f64`, `input d: u128`,
+`input d: str`, `input d: dyn`) is refused when the program is
+assembled, on every engine and under every setting: the assembler
+returns `AssemblyError::TypedCoordinates`, which names each such
+coordinate with the type it was declared and says to declare it `u64`
+(or a register type) or to make it an `extern`. A program that wants a
+coordinate as another type declares it `u64` and converts it with a
+node.
+
+The two kinds have these positions and values, the same on all four
+engines:
+
+| | `u64` coordinate | register coordinate |
+| --- | --- | --- |
+| Among `input_names`, in `coord_count` | one name, one coordinate | one name, one coordinate |
+| In the flat form `set_inputs` takes (`coord_slots` values) | one value | two values: the low limb, then the high |
+| Starts as | `0` | the zero word |
+| `input_value_at`, `input_value` | `Value::U64` | `Value::Reg128(limbs, lanes)`, the lanes of the declared type |
+| Reference, resolved by name | `CoordinateRef`, from `coordinate` | `RegisterCoordinateRef`, from `register_coordinate` |
+| Put alone | `put(reference, u64)` | `put_register(reference, Bits128)` |
+
+`set_inputs(&[u64])` is the flat form: the coordinates in declaration
+order, each `u64` coordinate as one value and each register coordinate
+as its two limbs. A program with no register coordinate has one value
+per coordinate. A list shorter than the form writes the leading values
+and leaves the rest as they were; one that ends between a word's limbs
+writes the low limb and keeps the high. A coordinate's *index* is its
+position among `input_names`, and its *slot* is its position in the
+flat form, which is its index plus one for every register coordinate
+declared before it.
+
+The kinds are different types at the write, so one is never written as
+the other: `coordinate(name)` on a register coordinate is
+`WriteError::RegisterCoordinate`, `register_coordinate(name)` on a
+`u64` coordinate is `WriteError::U64Coordinate`, either on an extern is
+`WriteError::ExternSlot`, and `put` takes no reference that reaches one
+limb of a word. A put of either kind is a change of that coordinate
+whatever the value, and leaves the readers of every other coordinate
+current (engines.md §3.5, §4.1).
 
 **Rationale.** A reader typed by the declaration reads the coordinate's
-`u64` as that type, and each engine did so in its own way: a node body
-truncated it to a narrow type or refused it as a float, and native code
-read the word as it was. A narrow type cannot be honoured with a range
-check either, because `set_inputs` has no error to return and is the
-per-cycle write.
+stored words as that type. A `u64` and a register word are the two
+types whose stored form is exactly the words a host positions: every
+`u64` is a valid `u64`, and every pair of limbs is a valid register
+word under every lane view, so neither needs a check that `set_inputs`,
+which has no error to return and is the per-cycle write, could not
+make. Any other type would have each engine read those words in its own
+way: a node body truncated a `u64` to a narrow type or refused it as a
+float, and native code read the word as it was. A 128-bit integer is
+not a coordinate kind: it is an extern's type, written as a value.
 
 An extern that is the slot of a shared cell of an enclosing scope is
 never open either. A synthesizer names each one through
@@ -357,10 +403,15 @@ its input's type:
 
 A host must not rely on a write that converts: every host write
 (`set_input`, `set_input_at`, `set_cursor`) is checked against the
-slot's type and never converted, on all four engines.
+slot's type and never converted, on all four engines. `set_cursor`
+writes a cursor the program declares, each of its slots through this
+write; a name that is not a declared cursor is
+`WriteError::UnknownWire` on every engine, whatever inputs are named
+like a cursor's slots.
 
 The check has two parts, and every typed write applies both
-(`WriteError::check`):
+(`WriteError::admit`, which also returns the value as the slot holds
+it):
 
 - **The value is a stored form of the declared type**
   (`Value::satisfies_slot`, [type_system.md](type_system.md) §4): the
@@ -385,8 +436,33 @@ The check has two parts, and every typed write applies both
   drop but its strings.
 
 The same two parts hold an input's default, at the build
-(`AssemblyError::InputDefault`), a binder's copy (§7), and
-`ScopedExpr::set`.
+(`AssemblyError::InputDefault`), a binder's copy (§7), a write-through
+commit, and `ScopedExpr::set`. A program's literal default, an
+`extern d: T = <literal>` or a `shared d: T := <literal>`, is first
+made the value of `T` it denotes, in the type's carrier: an integer
+literal, possibly negated, a `u64` for an unsigned integer type and an
+`i64` for a signed one, and a float literal an `f64` or the bit pattern
+of an `f32` or `f16` ([polydat_grammar.md](polydat_grammar.md) §12). So
+`extern d: u8 = 256` is refused at the build by the second part, in the
+words a host's write of `U64(256)` gets, and `extern d: i8 = -129`
+likewise. A `name=value` assignment is a `str` default, converted to
+`T` by `convert::to_port` before the build, so a text the type does not
+take is refused there, in the adapter's words.
+
+A value that passes is held under the declared type's carrier, which is
+the shape a compiled engine reads back from the slot: `u64` storage for
+a signed integer type is held as the `i64` with the same bits, and a
+register word under another lane view as the same word under the slot's
+view. Every other value that passes is its carrier already and is held
+as written. So a slot holds one shape of value per type on every engine,
+from its default on, and a reader that takes any type reads what a typed
+reader reads: `U64(u64::MAX)` written to `extern big: i64` is `I64(-1)`
+to a passthrough, to `input_value`, to `to_json` and to a string's
+interpolation, on all four engines, where the interpreter held and read
+the `u64` as written. A slot bound to a cell holds the cell's type's
+carrier, the register's; where the cell's type is narrower than the
+slot's (§7), the interpreter reads the cell's value as the cell holds it
+and a compiled engine decodes the slot by the slot's type.
 
 ## 7. Scope trees
 
@@ -405,6 +481,18 @@ it accepts:
   as it is. A value of another type is refused.
 - A coordinate is never copied; a host positions a child's
   coordinates with `set_inputs`.
+
+A copy the child's input takes is held as a write holds it (§6), under
+the input's carrier.
+
+A `const` whose expression yields `None` falls back to the value the
+binder copied into the input of its own name, as that input's readers
+read it: an open input holds the parent's value as written, and the
+const takes it through the input's converter (§5), so under `Warn` and
+`Info` it takes the value it takes under `Fixed`, where the binder
+converted the copy. A value the converter refuses fails initialization
+with `KernelError::ConstInit` naming the const, as the converter fails a
+pull.
 
 A refused copy fails binding with
 `KernelError::Write(WriteError::FromParent { slot, expected, got })`,
@@ -429,18 +517,33 @@ does. This holds for a declared input and for an inferred one alike.
 A parent's `shared` binding and its computed outputs reach a child
 through a cell, not a copy: the child's input reads the parent's
 register, and takes each value the parent writes there with nothing to
-refuse it at that time. The bind therefore decides by type
-(`WriteError::check_cell`). A child input of a narrow type takes a
-cell only when every value of the cell's type fits it, which is its
-own type or a narrower integer type its slot reads: a `u8` output
-binds to a `u8` input and to a `u16` one. A cell of a wider type is
-refused with `WriteError::FromParent { slot, expected, got }`, naming
-the child's type and the cell's: a `u64` output does not bind to
-`extern total: u8`. The child declares the input with the parent's
-type, or the parent narrows the value with a node. A child input that
+refuse it at that time. The bind therefore decides by type, the
+input's against the cell's own (`WriteError::check_cell`,
+[scope_model.md](scope_model.md) §6.1), for an input of every type. A
+child input takes a cell only when every value of the cell's type is a
+stored form of the input's type that fits it and reads there as the
+same number: its own type, or a narrower integer type its slot reads.
+A `u8` output binds to a `u8` input, to a `u16` or `u64` one, and to
+an `i16` one. Every other cell is refused with
+`WriteError::FromParent { slot, expected, got }`, naming the child's
+type and the cell's: a `u64` output does not bind to
+`extern total: u8`, to `extern total: i64`, to `extern total: f64` or
+to `extern total: str`. The child declares the input with the parent's
+type, or the parent converts the value with a node. A child input that
 is open and converted is a `Dyn` slot and takes any cell; its converter
-checks each value. A cell bound to an input of a type with no narrower
-range is not checked.
+checks each value.
+
+A cell keeps the type it was made with wherever it is carried, so a
+cell that reaches a grandchild through a child's converted (`Dyn`)
+slot, or through a child with no slot for it, is bound there by its
+own type: a `u8` cell binds to the grandchild's `extern total: u8`.
+
+A slot bound to a cell writes by the cell's type, which is the
+register's. A write through a child's `u16` input bound to a parent's
+`u8` cell refuses 256 with `WriteError::OutOfRange`, and a write
+through a converted input bound to it refuses text with
+`WriteError::TypeMismatch`, each naming the cell's type as the
+expected one, where an unbound `Dyn` slot takes any value.
 
 `kernel::propagate_inputs`, which copies a parent's input values into
 a child's inputs of the same name, makes each copy by the same rule
@@ -499,12 +602,16 @@ appends the child module's log to it.
   inferred input (§7). The converter node and `convert::to_port` apply
   the boundary adapter catalog through `convert::to_port`, not through
   `adapt_boundary_value`.
-- The write-through commit converts a fixed list of widenings. The
-  rule that replaces the list is: a shared cell's type is its
-  declaration's, and a write-through of a narrower numeric type is
-  converted by the catalog's lossless widenings only, reported once
-  per binding at build. That rule is not implemented; the fixed list
-  applies.
+- The write-through commit takes a value that is a stored form of the
+  cell's type and fits it as it is, a carrier for a narrow cell
+  included, and refuses one that does not fit with
+  `WriteThroughError::Write` holding `WriteError::OutOfRange`
+  ([scope_model.md](scope_model.md) §6.1). A value of another type it
+  converts by a fixed list of widenings (`u64` and `i64` to `f64`, and
+  `u64` and `bool` to each other). The rule that replaces the list is:
+  a write-through of a narrower numeric type is converted by the
+  catalog's lossless widenings only, reported once per binding at
+  build. That rule is not implemented; the fixed list applies.
 - composition_substrate.md's typed-write paragraph and Axiom T2 name
   converter nodes as the only runtime conversion, and type_system.md
   §6.2 names the converter node and `convert::to_port`.
@@ -623,8 +730,48 @@ range (255 and 256, -128 and -129, and so on):
   These two run every pair of parent and child engines, each engine in
   the `Raw` and `PushPull` provenance modes and the interpreter with
   cones automatic and forced.
+
+`crates/polydat/tests/typed_cells.rs` checks the type of a cell on the
+same engines, modes and pairs:
+
+- A `shared` binding's cell and an output's broadcast cell have the
+  declared type, for `u8` to `u64`, `i8` to `i64`, `f32`, `f64`, `bool`
+  and `str` (`a_kernel_s_cells_have_their_declared_types`).
+- A cell a host makes attaches to a `shared` binding of its type and is
+  refused on every other with `SharedCellError::CellType`; a publication
+  of a value of another type, or outside a narrow type's range, is
+  refused with the typed write's error and leaves the value and the
+  revision; a published value is read by every holder
+  (`a_host_made_cell_attaches_only_to_a_binding_of_its_type`,
+  `a_cell_is_not_made_holding_what_its_type_refuses`).
+- Two `shared` bindings of different types are not joined, in either
+  direction (`two_shared_bindings_of_different_types_are_not_joined`).
+- A binder attaches the cell of a `shared` binding and of a computed
+  output to a child input by the table of scope_model.md §6.1, for
+  every pair of those types; a write through an input bound to the
+  `shared` binding's cell is held to the cell's type, and one through an
+  input bound to the computed output's broadcast cell is refused with
+  `WriteError::ReadOnly` (`a_binder_attaches_a_cell_by_type_under_…`, one
+  test per parent engine).
+- A cell bound to a converted input keeps its type for a grandchild,
+  and a write through the converted input is held to it
+  (`a_cell_keeps_its_type_through_a_converted_slot`).
+- A write-through commits into a `u8` and an `i16` cell
+  (`a_write_through_commits_into_a_narrow_cell`).
+- The interpreter's raw state write does not reach a cell past its
+  type (`a_raw_state_write_does_not_reach_a_cell_past_its_type`).
+
+The `dyn` and register-view rows of the binder's table are checked by
+a unit test of the rule (`an_input_takes_a_cell_by_type` in
+`kernel/engines.rs`), since no program in these tests declares a
+`shared` binding of those types.
 - An input's default outside its declared type stops the build
   (`an_input_default_is_held_to_the_declared_type_at_the_build`).
+- A program's literal default, typed `shared` initializer and
+  `name=value` assignment give a slot of every scalar type its value in
+  the type's carrier, and a literal past a narrow type's range is
+  refused at the build in the write rule's words, on every engine and
+  provenance mode (`literal_defaults.rs`).
 - A coordinate declared anything but `u64` is refused at the build
   under every setting, naming it and the type
   (`a_coordinate_is_declared_u64_or_not_at_all`).
@@ -675,16 +822,30 @@ the `jit` feature, so a build without it does not run the property.
   are the same two questions asked apart, the second with its reason
   as text, and `convert::to_port` asks the second of a carrier. No
   reader of a narrow slot checks its value.
-- A binder attaches a cell through `bind_input_cell(name, cell, holds)`,
-  which passes the type the cell carries (the `shared` binding's, or
-  the parent output's), and the child's slot refuses it by
-  `WriteError::check_cell`. A cell itself has no type, so a host that
-  joins two kernels with `attach_shared_cell`, or publishes to a cell
-  it holds (`SharedCell::publish`), is not checked: the two `shared`
-  bindings it joins are the host's to declare alike, and the value it
-  publishes is the host's to keep in the cell's type. The interpreter's
-  raw state (`PolydatKernel::state().set_input`) writes a slot with no
-  type check at all, as it always has; it is not a typed write.
+- A cell records the `PortType` it was made with
+  (`SharedCellInner::port_type`), at every site that makes one, and
+  its value is written only through two functions: `publish`, which
+  applies `WriteError::check` against that type, and the crate-private
+  `publish_established`, which a kernel calls with a value it has
+  already held to the type
+  ([cross_fiber_invalidation.md](cross_fiber_invalidation.md) §4.1).
+  `SharedCellEntry` holds a name and a cell, and its `port_type()` is
+  the cell's.
+- A binder attaches a cell through `bind_input_cell(name, cell)`, and
+  the child's slot refuses it by `WriteError::check_cell` against the
+  cell's own type. A host joins two kernels with
+  `attach_shared_cell(name, cell)`, which refuses a cell whose type is
+  not the `shared` binding's with `SharedCellError::CellType`.
+- A slot bound to a cell is written by the cell's type: the
+  interpreter's typed write reads it from the cell
+  (`PolydatState::set_input_typed`), and a compiled kernel's extern slot
+  records it when the cell is bound (`ExternSlot::writes`), so a write
+  makes one check.
+- The interpreter's raw state (`PolydatKernel::state().set_input`)
+  writes a slot's own register with no type check at all, as it always
+  has; it is not a typed write. Its write to a cell-bound slot is held
+  to the cell's type and panics on a refusal, and its
+  `attach_shared_cell(idx, cell)` compares no types.
 - The subcontext builder types each synthesized write-through extern
   with the keyword of the parent cell's `PortType`, and names it in
   `CompileOptions::cell_externs`, so the assembler leaves its type as

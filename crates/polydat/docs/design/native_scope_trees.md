@@ -76,10 +76,10 @@ once by the host.
 | `set_inputs` on coordinates | `set_inputs` | `set_input_at` refuses a coordinate |
 | `coord_count` | `coord_count()` | returns how many inputs are coordinates (they come first in `input_names`); also derivable from `input_names` and `externs` |
 | `input_default_by_idx` | `input_default_at(idx)` | returns the value input `idx` starts with: an extern's declared default, `U64(0)` for a coordinate; `None` past the end |
-| `reset_inputs_from(coord_count)` | `reset_inputs()` | sets every non-coordinate input back to its default, leaves cell-bound slots untouched, and marks dependents not current |
+| `reset_inputs_from(coord_count)` | `reset_inputs()` | puts every non-coordinate input's default, whatever the input holds, compared with nothing, so it marks dependents not current as `set_input(default)` does; leaves cell-bound slots untouched, and a const's slot too, fixed until `init` (the raw state's `reset_inputs_from` resets a const's slot with the rest) |
 | `shared_cell(idx).is_none()` | `input_is_cell_bound(idx)` | returns whether input `idx` is bound to a shared cell |
-| `seed_node_buffer` / `node_buffer` for const capture; `cell_scope_snapshot`; `for_iteration(k, k, &[])` as a scratch copy | `fork() -> Box<dyn Kernel>` | see §4 |
-| `advance_broadcasts` | `publish_broadcasts()` | pulls every output that has a broadcast cell, so descendants read current values |
+| `node_buffer` for const capture; `cell_scope_snapshot`; `for_iteration(k, k, &[])` as a scratch copy | `fork() -> Box<dyn Kernel>` | see §4 |
+| `advance_broadcasts` | `publish_broadcasts()` | pulls every output a descendant asked a broadcast cell for, so descendants read current values |
 | `commit_write_throughs` | `commit_write_throughs()` | pulls each synthetic `__write_<name>` output and writes it through the parent's shared cell (Rule 2 write-through) |
 | `PullPlan` sealed by `Arc<PolydatProgram>` identity | `program_id() -> ProgramId`, on `Kernel` and on `KernelProgram` | see below |
 | settle pulse: raw `set_input` on `cycle` to advance the generation | `set_inputs` then `invalidate_all` | |
@@ -108,8 +108,8 @@ with this kernel's state. It serves three host operations:
 - A fiber starts from its scope's kernel with its `const` bindings
   already initialized, so it does not evaluate them again; `fork` does
   not initialize the new kernel (on
-  `PolydatKernel`, copying const-output buffers by (node, port) with
-  `seed_node_buffer`).
+  `PolydatKernel`, the fork copies the output buffers and their clean
+  flags).
 - An activation scope shares its parent's cells (on `PolydatKernel`,
   `cell_scope_snapshot`).
 - A probe evaluates a copy without disturbing the original (on
@@ -132,12 +132,14 @@ typically holds it in an `Arc` that every fiber task reads), and
 `fork(&self)`, `bind_under(parent: &dyn Kernel, …)`, and `instantiate_under`
 are sound when many threads call them at once on one parent.
 
-The basis differs per engine. The compiled kernels (closure tier, native,
-and pure native) are `Sync` by construction, and all three create their
-on-demand broadcast cells under a mutex. The interpreter's
-`EngineCore` is `Sync` by one stated invariant, that no `&self` method
-mutates the core; its `unsafe impl` states that invariant, so a `&self`
-cache added later cannot break it silently. The finalized native modules
+The compiled kernels (closure tier, native, and pure native) are `Sync`
+by construction, and all three make their broadcast cells at the first
+ask under a mutex. The interpreter's `EngineCore` is `Sync` by its
+fields, with no `unsafe impl`, which a compile-time assertion holds: every
+mutation goes through `&mut self` except the first ask for an output's
+broadcast cell, which publishes the output's current value or `None` and
+marks the output asked under a mutex, so children bound from many threads
+at once are each handed the cell holding that value. The finalized native modules
 and a tile's body-kernel set are immutable or reached only through
 `&mut self`.
 
@@ -147,7 +149,7 @@ and a tile's body-kernel set are immutable or reached only through
 |---|---|
 | `build_subscope` with source matter (label, source, inherited outputs, options, result bindings) | `SubcontextBuilder::under(parent: &dyn Kernel)` … `finalize()` → `ScopeModule::instantiate_under(parent, engine, bindings) -> Result<Box<dyn Kernel>, KernelError>` |
 | `build_subscope` with program matter, `for_iteration(canonical, parent, bindings)` | `kernel::bind_under(parent, program: Arc<dyn KernelProgram>, bindings) -> Result<Box<dyn Kernel>, KernelError>`; the child is on `program`'s engine |
-| `propagate_inputs_into(child)` | `kernel::propagate_inputs(parent: &dyn Kernel, child: &mut dyn Kernel) -> Result<(), WriteError>` |
+| copying a parent's inputs into a child, input by input | `kernel::propagate_inputs(parent: &dyn Kernel, child: &mut dyn Kernel) -> Result<(), WriteError>` |
 
 `bind_under(parent, program, bindings)` creates an uninitialized kernel of
 `program` (`create_uninitialized`), writes the iteration bindings `bindings`

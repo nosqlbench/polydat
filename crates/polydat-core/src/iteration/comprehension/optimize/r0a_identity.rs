@@ -8,7 +8,8 @@
 //! - I1 — singleton union: `union([c]) → c`.
 //! - I2 — singleton cartesian: `cartesian([c]) → c`.
 //! - I3 — singleton zip: `zip([c], _mode) → c`.
-//! - I4 — trivially-true filter: `filter(c, "true") → c`.
+//! - I4 — trivially-true filter: `filter(c, "true") → c`, for the
+//!   literal `true` as the predicate grammar reads it (lowercase).
 //! - I5 — un-truncated Lex order: `order(c, Lex, None) → c`.
 //!
 //! Each rewrite strictly decreases AST node count without
@@ -43,9 +44,20 @@ pub fn apply(ast: &Comprehension) -> Option<Comprehension> {
     }
 }
 
+/// Whether `predicate` is the literal `true`, as the predicate grammar
+/// reads it (parenthesized or not). The grammar reads only lowercase
+/// `true` as the literal: `TRUE` is a bare name, which reads None and
+/// keeps no tuple, so folding it away would keep every tuple.
 fn is_trivially_true(predicate: &str) -> bool {
-    let trimmed = predicate.trim();
-    trimmed.eq_ignore_ascii_case("true")
+    use crate::iteration::comprehension::predicate::{
+        PredicateKind, PredicateLiteral, parse_predicate,
+    };
+    parse_predicate(predicate.trim()).is_ok_and(|tree| {
+        matches!(
+            tree.kind,
+            PredicateKind::Literal(PredicateLiteral::Bool(true))
+        )
+    })
 }
 
 #[cfg(test)]
@@ -91,11 +103,21 @@ mod tests {
         assert_eq!(apply(&ast), Some(c));
     }
 
+    /// I4 folds the literal `true` however it is spaced or
+    /// parenthesized, and nothing else: `TRUE` is a bare name to the
+    /// predicate grammar, which reads None and keeps no tuple, so it is
+    /// not the identity, and folding it would keep every tuple.
     #[test]
-    fn i4_handles_whitespace_and_case() {
+    fn i4_folds_the_literal_true_and_not_a_name_spelled_like_it() {
         let c = clause("k", &[1, 2]);
-        let ast = Comprehension::filter(c.clone(), "  TRUE  ");
-        assert_eq!(apply(&ast), Some(c));
+        for folds in ["  true  ", "(true)", "((true))"] {
+            let ast = Comprehension::filter(c.clone(), folds);
+            assert_eq!(apply(&ast), Some(c.clone()), "{folds}");
+        }
+        for stays in ["  TRUE  ", "True", "!false", "true && true"] {
+            let ast = Comprehension::filter(c.clone(), stays);
+            assert_eq!(apply(&ast), None, "{stays}");
+        }
     }
 
     #[test]

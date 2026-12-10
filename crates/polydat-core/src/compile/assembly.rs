@@ -115,15 +115,15 @@ pub enum AssemblyError {
     /// types were inferred rather than declared, as `(name, inferred
     /// type)` (input_variance.md §4).
     OpenInputs(Vec<(String, PortType)>),
-    /// These coordinates were declared with a type other than `u64`, as
-    /// `(name, declared type)`. A coordinate is positioned with
-    /// `set_inputs` and is always a `u64`: it has no stored value of
+    /// These coordinates were declared with a type that is neither
+    /// `u64` nor a register type, as `(name, declared type)`. A
+    /// coordinate is positioned with `set_inputs` and is one of two
+    /// kinds: a `u64`, or a register word of two `u64` limbs
+    /// (`reg128` and the `reg_*` views). It has no stored value of
     /// another type, so a reader typed by such a declaration would read
     /// the coordinate's number as something it is not. A value of
     /// another type is an extern's, and only an extern can be `dyn`
-    /// (input_variance.md §3). The one exception is a register word, the
-    /// packet of an explicit register graph, which the slot surface
-    /// positions as two `u64` slots.
+    /// (input_variance.md §3).
     TypedCoordinates(Vec<(String, PortType)>),
     /// This input's declared default is not a value its declared type
     /// holds: a value of another type, or a carrier outside a narrow
@@ -259,8 +259,8 @@ impl std::fmt::Display for AssemblyError {
             AssemblyError::TypedCoordinates(inputs) => {
                 writeln!(
                     f,
-                    "these inputs are coordinates and are declared with a type other than \
-                     u64, and a coordinate is always a u64:"
+                    "these inputs are coordinates and are declared with a type that is neither \
+                     u64 nor a register type, and a coordinate is a u64 or a register word:"
                 )?;
                 for (name, ty) in inputs {
                     writeln!(f, "  {name} (declared `{}`)", ty.to_keyword())?;
@@ -268,7 +268,8 @@ impl std::fmt::Display for AssemblyError {
                 write!(
                     f,
                     "A coordinate is positioned with `set_inputs` and never varies in type. \
-                     Declare it `input name: u64` and convert it in the program, or, for a \
+                     Declare it `input name: u64` and convert it in the program (or with a \
+                     register type, `reg128` or a `reg_*` view, for a 128-bit word), or, for a \
                      value of another type that the host writes by name with `set_input`, \
                      declare an extern: `extern name: <type>`, or `extern name: dyn` where \
                      the type may vary."
@@ -356,6 +357,9 @@ pub(crate) struct ResolvedDag {
     /// Per node, why the cone extractor left it out of a native cone;
     /// `None` for a cone. Empty until the extractor has run.
     pub(crate) not_native: Vec<Option<crate::NotNative>>,
+    /// The fold record of the source this graph was assembled from,
+    /// where the source keeps one (engines.md §3.1).
+    pub(crate) folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
 }
 
 impl ResolvedDag {
@@ -371,6 +375,11 @@ impl ResolvedDag {
     /// before any engine folds or fuses it, so every engine's kernel
     /// reports the same canonical hash.
     pub(crate) fn graph_identity(&self) -> [u8; 32] {
+        self.identity().digest()
+    }
+
+    /// The part of this graph its identity covers.
+    fn identity(&self) -> crate::kernel::IdentityGraph<'_> {
         crate::kernel::IdentityGraph {
             nodes: &self.nodes,
             wiring: &self.wiring,
@@ -383,7 +392,38 @@ impl ResolvedDag {
             output_modifiers: &self.output_modifiers,
             const_outputs: &self.const_outputs,
         }
-        .digest()
+    }
+
+    /// This graph's compile-constant nodes as a compiled build seeds
+    /// and records them ([`FoldSites`](crate::compile::fold::FoldSites)),
+    /// when the source it was assembled from keeps a fold record: each
+    /// node's name in the record, from the graph as resolved, and each
+    /// output port's first slot and type in the compiled layout.
+    pub(crate) fn fold_sites(&self) -> Option<crate::compile::fold::FoldSites> {
+        let record = self.folds.clone().filter(|f| f.keeps())?;
+        let classes = PolydatProgram::classify_lifecycle(
+            &self.nodes,
+            &self.wiring,
+            &self.input_defs,
+            &self.output_map,
+            &self.output_modifiers,
+        );
+        let constant: Vec<bool> = classes
+            .lifecycle
+            .iter()
+            .map(|lc| *lc == crate::kernel::EvalLifecycle::CompileConst)
+            .collect();
+        let keys = self.identity().fold_keys(&constant);
+        let layout = slot_layout(self);
+        Some(crate::compile::fold::FoldSites::new(record, keys, |node| {
+            self.nodes[node]
+                .meta()
+                .outs
+                .iter()
+                .enumerate()
+                .map(|(port, out)| (layout.port_offsets[node][port], out.typ))
+                .collect()
+        }))
     }
 }
 
@@ -735,6 +775,12 @@ pub struct PolydatAssembler {
     /// by the DSL compiler so every kernel built from this assembler
     /// knows them.
     cursor_schemas: Vec<crate::iteration::source::SourceSchema>,
+    /// The fold record of the source this assembler was filled from,
+    /// where the source keeps one: a program built from the assembler
+    /// takes the values of the compile-constant steps the record holds
+    /// and runs none of them, and records the ones it does run
+    /// (engines.md §3.1). `None` unless the compiler hands one down.
+    pub(crate) folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
 }
 
 /// `(coord_slots, total_slots, steps, named outputs, ref-slot
@@ -802,6 +848,7 @@ impl PolydatAssembler {
             cursor_schemas: Vec::new(),
             ledger: crate::kernel::CompileLedger::new(),
             resources: crate::resource::ResourceScope::new(),
+            folds: None,
         }
     }
 
@@ -1346,6 +1393,7 @@ impl PolydatAssembler {
             log.as_deref_mut(),
             strict,
             resolved.ledger.clone(),
+            resolved.folds.as_deref(),
         )?;
         kernel.set_resources(resolved.resources.clone());
         kernel.set_graph_identity(identity);
@@ -1488,6 +1536,7 @@ impl PolydatAssembler {
         );
         extras.input_dependents = layout.expand_dependents(resolved, &per_input);
         extras.attribution = std::sync::Arc::new(Self::attribution_of(resolved));
+        extras.folds = resolved.fold_sites();
         // Every node is a closure step, in node order.
         let count = resolved.nodes.len();
         extras.externs.set_regions(crate::EngineRegions::assemble(
@@ -1618,6 +1667,7 @@ impl PolydatAssembler {
         let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
         let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
+        let fold_sites = resolved.fold_sites();
         let alone = Self::side_channels(&resolved);
         let mut k = crate::compile::jit::compile_jit_push_pull(
             coord_count,
@@ -1636,7 +1686,7 @@ impl PolydatAssembler {
         k.set_attribution(attribution);
         // After the attribution, so a constant that fails at build names
         // its node as it would at evaluation.
-        k.fold_constants(&folded, &origin, total_slots)?;
+        k.fold_constants(&folded, &origin, total_slots, fold_sites.as_ref())?;
         Ok(k)
     }
 
@@ -1901,6 +1951,7 @@ impl PolydatAssembler {
         let externs = Self::pure_native_externs(&resolved)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
         let (folded, origin) = Self::constant_steps(&resolved, &jit_steps);
+        let fold_sites = resolved.fold_sites();
         let alone = Self::side_channels(&resolved);
         let mut k = crate::compile::jit::compile_jit_raw_with(
             coord_count,
@@ -1919,7 +1970,7 @@ impl PolydatAssembler {
         k.set_attribution(attribution);
         // After the attribution, so a constant that fails at build names
         // its node as it would at evaluation.
-        k.fold_constants(&folded, &origin, total_slots)?;
+        k.fold_constants(&folded, &origin, total_slots, fold_sites.as_ref())?;
         Ok(k)
     }
 
@@ -1961,6 +2012,7 @@ impl PolydatAssembler {
         let input_types: Vec<PortType> = resolved.input_defs.iter().map(|d| d.port_type).collect();
         let externs = Self::externs_of(&resolved).map_err(Self::refused_by_native)?;
         let attribution = std::sync::Arc::new(Self::attribution_of(&resolved));
+        let fold_sites = resolved.fold_sites();
         // The runtime model's lifecycle classification, the one rule the
         // interpreter's fold applies.
         let classes = PolydatProgram::classify_lifecycle(
@@ -1990,6 +2042,7 @@ impl PolydatAssembler {
             constant,
             classes.nondeterministic,
             attribution,
+            fold_sites,
         )?;
         kernel.retain_nodes(resolved.nodes);
         Ok(kernel)
@@ -2075,33 +2128,43 @@ impl PolydatAssembler {
         // Consts first: a captured const adds inputs, which the variance
         // and extern passes below see like any other.
         self.capture_consts()?;
-        // A coordinate is a `u64` the host positions with `set_inputs`,
-        // and holds no value of another type. Typed otherwise, its
-        // readers would take the number for what it is not, each engine
-        // in its own way: a node body truncates it to a narrow type or
-        // refuses it as a float, native code reads the word as it is,
-        // and a by-reference type reads it as a pointer. A register
-        // word is the exception: the packet of an explicit register
-        // graph, two `u64` slots the slot surface positions.
+        // A coordinate is one of two kinds, both positioned by the host
+        // with `set_inputs`: a `u64`, or a register word of two `u64`
+        // limbs under the lane view of its declared register type. It
+        // holds no value of another type. Typed otherwise, its readers
+        // would take the number for what it is not, each engine in its
+        // own way: a node body truncates it to a narrow type or refuses
+        // it as a float, native code reads the word as it is, and a
+        // by-reference type reads it as a pointer.
         let typed_coordinates: Vec<(String, PortType)> = self
             .input_defs
             .iter()
             .filter(|d| {
                 d.kind == crate::kernel::InputKind::Coordinate
                     && d.port_type != PortType::U64
-                    && !crate::library::register_view::is_reg_port(d.port_type)
+                    && crate::ast::RegLanes::of(d.port_type).is_none()
             })
             .map(|d| (d.name.clone(), d.port_type))
             .collect();
         if !typed_coordinates.is_empty() {
             return Err(AssemblyError::TypedCoordinates(typed_coordinates));
         }
+        // A register coordinate starts as the zero word under its
+        // declared lane view, as a `u64` coordinate starts at zero.
+        for d in &mut self.input_defs {
+            if d.kind == crate::kernel::InputKind::Coordinate
+                && let Some(lanes) = crate::ast::RegLanes::of(d.port_type)
+            {
+                d.default = crate::ast::Value::Reg128(crate::ast::Bits128([0, 0]), lanes);
+            }
+        }
         // Input variance (input_variance.md §4). An input whose type the
         // compiler inferred rather than the author declared is *open*:
         // by the host's setting it keeps its inferred type, stops the
         // build, or takes any value, converted in front of its readers
         // by a node placed below. Coordinates are never open: they are
-        // positioned with `set_inputs` and are always `u64`. Nor is the
+        // positioned with `set_inputs` and are a `u64` or a register
+        // word, as declared. Nor is the
         // slot of an enclosing scope's shared cell: the cell's type is
         // its declaration's.
         let open: Vec<usize> = self
@@ -2148,10 +2211,13 @@ impl PolydatAssembler {
         // An input starts with its default, which enters the slot as a
         // write does and is held to the same rule, by the slot's type:
         // an opened input's `dyn` slot takes any default, and its
-        // converter converts it.
-        for d in &self.input_defs {
+        // converter converts it. The default is kept as the slot holds
+        // it, under the type's carrier, so a slot holds one shape of
+        // value from the start on every engine.
+        for d in &mut self.input_defs {
             if d.kind != crate::kernel::InputKind::Coordinate {
-                crate::kernel::WriteError::check(&d.name, d.port_type, &d.default)
+                let default = std::mem::replace(&mut d.default, crate::ast::Value::None);
+                d.default = crate::kernel::WriteError::admit(&d.name, d.port_type, default)
                     .map_err(AssemblyError::InputDefault)?;
             }
         }
@@ -2243,6 +2309,9 @@ impl PolydatAssembler {
         let mut resolved_wiring: Vec<Vec<WireSource>> = Vec::new();
         // One converter per (input, target type), shared by its readers.
         let mut converters: HashMap<(usize, PortType), usize> = HashMap::new();
+        // One `f64` widening per narrow float wire, shared by every
+        // untyped reader of that wire.
+        let mut widenings: HashMap<WireSource, usize> = HashMap::new();
 
         for node_idx in 0..all_nodes.len() {
             let mut node_wiring = Vec::new();
@@ -2278,7 +2347,53 @@ impl PolydatAssembler {
                 // A `Dyn` input feeding a typed port reads through a
                 // converter to that type (input_variance.md §5), placed
                 // once per input and type and shared by every reader.
-                if source_type == PortType::Dyn
+                //
+                // An `f32` or `f16` wire is carried as its bit pattern
+                // in `Value::U64`. A reader that reads the value by its
+                // variant alone (`Port::untyped_reader`), and a `Dyn`
+                // port, whose values are known by their variant, would
+                // take that pattern for an integer, so such a port
+                // reads the wire through the catalog's exact widening
+                // to `f64` (type_system.md §2.3), placed once per wire
+                // and shared by every such reader.
+                if matches!(source_type, PortType::F32 | PortType::F16)
+                    && (port.untyped_reader || expected_type == PortType::Dyn)
+                {
+                    let widen_idx = match widenings.get(&source) {
+                        Some(&idx) => idx,
+                        None => {
+                            let adapter = auto_adapter(source_type, PortType::F64)
+                                .expect("the catalog widens every narrow float to f64");
+                            let adapter_name = format!("__adapt_{adapter_count}");
+                            adapter_count += 1;
+                            let idx = all_nodes.len();
+                            if let Some(ref mut log) = log {
+                                let from_name = match wire_ref {
+                                    WireRef::Input(n) | WireRef::Node(n, _) => n.clone(),
+                                };
+                                log.push(crate::dsl::events::CompileEvent::TypeWidening {
+                                    from: source_type.to_keyword(),
+                                    to: PortType::F64.to_keyword(),
+                                    context: format!("{from_name} → {}", all_nodes[node_idx].name),
+                                });
+                            }
+                            all_name_to_idx.insert(adapter_name.clone(), idx);
+                            while resolved_wiring.len() <= idx {
+                                resolved_wiring.push(Vec::new());
+                            }
+                            resolved_wiring[idx] = vec![source.clone()];
+                            all_nodes.push(PendingNode {
+                                name: adapter_name,
+                                node: adapter,
+                                inputs: vec![],
+                                strict_values: None,
+                            });
+                            widenings.insert(source, idx);
+                            idx
+                        }
+                    };
+                    node_wiring.push(WireSource::NodeOutput(widen_idx, 0));
+                } else if source_type == PortType::Dyn
                     && !port.accepts_any_type
                     && expected_type != PortType::Dyn
                 {
@@ -2310,7 +2425,14 @@ impl PolydatAssembler {
                         }
                     };
                     node_wiring.push(WireSource::NodeOutput(conv_idx, 0));
-                } else if port.accepts_any_type || source_type == expected_type {
+                } else if port.accepts_any_type
+                    || source_type == expected_type
+                    || expected_type == PortType::Dyn
+                {
+                    // A `Dyn` port, which a polymorphic port is when
+                    // its type is taken from a `Dyn` input (such as
+                    // `default_or`'s fallback beside a `Dyn` value),
+                    // holds a value of any type as it is.
                     node_wiring.push(source);
                 } else if let Some(adapter) = auto_adapter(source_type, expected_type) {
                     if strict {
@@ -2781,6 +2903,7 @@ impl PolydatAssembler {
                 ledger: self.ledger,
                 resources: self.resources,
                 not_native: Vec::new(),
+                folds: self.folds,
             };
             Self::log_forms(&resolved_view, log);
             return Ok(resolved_view);
@@ -2801,6 +2924,7 @@ impl PolydatAssembler {
             ledger: self.ledger,
             resources: self.resources,
             not_native: Vec::new(),
+            folds: self.folds,
         })
     }
 }
@@ -3732,7 +3856,8 @@ impl PolydatAssembler {
             return;
         };
         for (node, slot, ty) in sites {
-            let value = crate::kernel::KernelInternals::slot_value(kernel, slot, ty);
+            let value =
+                crate::kernel::KernelInternals::slot_value(kernel, crate::kernel::SEAL, slot, ty);
             if !matches!(value, crate::ast::Value::None) {
                 log.push(crate::dsl::events::CompileEvent::ConstantFolded {
                     node,

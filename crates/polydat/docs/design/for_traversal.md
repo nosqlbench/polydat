@@ -235,8 +235,9 @@ Element types are determined at compile time from the source:
 | A cursor's partition list, `<cursor>.partitions` | `ext` carrying `Partition` |
 | Any other projection as the whole source, `<cursor>.cursor.idx` | As a reference to the projection's wire: its own type for `u64`, `i64`, `f64` and `bool`, else `dyn` |
 | A named generator call ([comprehension_forms.md](comprehension_forms.md) §3.1.3) | `u64` for `fib`, `fib_until`, `pow2`, `pow2_until`, and `binomial`; `f64` for the others |
-| A range with computed bounds, `0..{n}` or `1..(2 * {k})` | `f64` when a bound or the step is a float, else `u64` |
-| One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `dyn` for a string wire |
+| A range with computed bounds, `0..{n}` or `1..(2 * {k})` | `f64` when a bound or the step is a float, else `u64`; a bound that is an earlier clause's element has that element's type |
+| One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `u128`, `i128`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `json` for a `json` wire, each element of an array or the value whole; `dyn` for a string wire and a `dyn` wire |
+| An element an earlier clause of the same comprehension binds, bare (`q in p`) or as a whole placeholder (`{p}`) | What a wire of the earlier element's type yields, by the row above: an `i64` element yields itself, a `json` element `json`, a string element's tokens `dyn`; an element of another type yields its own type |
 | A composed name (`{a_{b}}`) and a name the scope does not have | `dyn` |
 | A generator node call | The node's declared return type |
 | A generator expression naming a `Streamer` wire | `ext` (the probe's type) |
@@ -250,7 +251,14 @@ element is `dyn` ([input_variance.md](input_variance.md)): the slot
 takes whatever a token is, and a reader of another type converts, so
 `add(s, 1)` adds to a token that is a number and `"<{s}>"` writes any
 token. A composed name and a name the scope does not have yet are read
-when the traversal opens, and are `dyn` for the same reason. A named generator call is typed
+when the traversal opens, and are `dyn` for the same reason. A source
+that names an element an earlier clause binds reads that element's value
+in each tuple, not a wire of the enclosing scope, so it is typed from
+the element, before the scope's wires and the probe are asked: in
+`for p in xs, q in p` over an `i64` vector `xs`, `p` is an `i64`, which
+has no iteration interior, so `q` is that `i64`, once per `p`; over a
+`json` array of arrays, `q` is each inner element, a `json` value; and
+in `q in 0..{p}` over an `f64` vector, `q` is an `f64`. A named generator call is typed
 by its generator, whatever its arguments reference, so a call over a
 wire (`fib({n})`) types as a call over constants does. Any other
 generator call is typed by compiling a one-binding probe program, `__probe := <expr>`, with the
@@ -482,6 +490,21 @@ caches the program keyed on the body's lexical position. The cache key
 is the position rather than the tuple because a body's program does not
 depend on its coordinates.
 
+A body is compiled once per engine and folded once. The interpreter's
+program is built with the root on every engine, as the traversal's
+record, and that build evaluates the body's compile-constant steps and
+writes their values to the body's fold record. The program built for a
+compiled engine at the first activation there takes those values from
+the record: its compile-constant steps are seeded and marked current,
+and none is run. A compile-constant side channel in a body therefore
+fires once, when the root is built, on every engine
+([engines.md](engines.md) §3.1). The record belongs to the body's
+position, so a nested body that is lowered again when the body around
+it is built for a compiled engine is not folded again either. A
+`BodySource` a host builds a program from directly, with no
+interpreter program first, is folded by whichever engine's program is
+asked for first.
+
 For nesting, this means a traversal of any depth compiles one program per
 level:
 
@@ -513,7 +536,8 @@ runs them; a host that wants several trees on one ledger passes it in
 Activation never compiles. It clones the program `Arc`, creates a nested
 kernel over it, binds the tuple and the cascade externs, and narrows the
 cursors. The first activation of a body on an engine pays that engine's
-compilation once; every later activation costs the same constant, which
+compilation once, which evaluates none of the body's compile-constant
+steps (§5.1); every later activation costs the same constant, which
 depends only on the size of the state. This is the affine property:
 compile once, then a per-activation cost that is independent of how many
 coordinates precede it.

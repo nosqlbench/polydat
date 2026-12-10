@@ -129,6 +129,15 @@ source when no rewrite fired and every fragment is source. The module keeps
 the same options and compiles the same statements under them for every other
 engine (`ScopeModule::program_on`).
 
+The options carry the module's fold record (`CompileOptions::folds`), made at
+`finalize`. The interpreter's compile there is the module's one fold: it
+evaluates the body's compile-constant steps and records their values.
+`program_on` compiles under the same record, so the program of any other
+engine, an interpreter in another cone mode included, takes those values and
+runs none of the steps, and a compile-constant side channel in a module body
+fires once, at `finalize`, however many engines the module is instantiated on
+([engines.md](engines.md) §3.1).
+
 The module carries the compile log of its body, `ScopeModule::compile_log()`:
 the events of the interpreter's compile at `finalize`, what each further
 engine's compile reports beyond them, and the builder's own warnings

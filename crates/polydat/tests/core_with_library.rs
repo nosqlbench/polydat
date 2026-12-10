@@ -2093,14 +2093,14 @@ mod iteration_cursor_partition_over_tests {
     use std::sync::Arc;
 
     #[test]
-    fn narrow_cursor_writes_declared_slots() {
+    fn set_cursor_writes_declared_slots() {
         let src = "input cycle: u64\ncursor q = range(0, 100) over \"*/4\"\nn := cardinality(q.cursor)\ns := q.cursor.start_ordinal";
         let mut k = polydat::dsl::compile_polydat_interpreter(src).unwrap();
         let program = k.program().clone();
         let parts =
             cursor_over_partitions(&program, k.state(), &program.cursor_schemas()[0]).unwrap();
         assert_eq!(parts.len(), 4);
-        narrow_cursor(&program, k.state(), "q", &parts[2]);
+        k.set_cursor("q", &parts[2]).expect("q is a cursor");
         k.set_inputs(&[0]);
         assert_eq!(k.pull_ref("n").as_u64(), 25);
         assert_eq!(k.pull_ref("s").as_u64(), 50);
@@ -2150,8 +2150,9 @@ mod dsl_stub_tests {
 }
 
 /// The cursor advancer's item-at-a-time path: `advance` reads one item
-/// from each targeted cursor and `inject_into_state` lands its ordinal
-/// at the cursor's input index, so the program computes over it.
+/// from each targeted cursor and `inject_into` lands its ordinal at the
+/// cursor's input index through the typed write, so the program
+/// computes over it.
 #[test]
 fn the_cursor_advancer_injects_each_ordinal_into_the_state() {
     use polydat::iteration::source::{Cursors, DataSourceFactory, RangeSourceFactory};
@@ -2169,7 +2170,7 @@ fn the_cursor_advancer_injects_each_ordinal_into_the_state() {
     assert_eq!(cursors.target_count(), 1);
     let mut seen = Vec::new();
     while cursors.advance() {
-        cursors.inject_into_state(k.state());
+        cursors.inject_into(&mut k).expect("the ordinal is a u64");
         seen.push(k.pull_ref("out").as_u64());
     }
     assert_eq!(seen, vec![21, 24, 27]);

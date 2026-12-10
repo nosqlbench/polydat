@@ -375,17 +375,23 @@ struct AnchorPlan {
     wires: usize,
 }
 
-/// Where an anchor's wire arguments come from. Under the last three
-/// the first wire argument is `None` and the others have a value, so
-/// that a node which answers for a `None` has something to answer
+/// Where an anchor's wire arguments come from. Under every one from the
+/// third the first wire argument is `None` and the others have a value,
+/// so that a node which answers for a `None` has something to answer
 /// with: a module that reads one declares the externs of
-/// [`NONE_WIRES`] with no value, and a binding computed over one.
+/// [`NONE_WIRES`] with no value, and a binding computed over one. The
+/// last three give the other arguments a type other than the first's,
+/// so a node whose arguments take one type (`default_or`'s fallback is
+/// of its value's type) reads one through the assembler's adapter.
 const WIRES: &[&str] = &[
     "cycle",
     "earlier bindings",
     "a u64 extern with no value, then cycle",
     "a str extern with no value, then a string literal",
     "a binding computed over an extern with no value, then cycle",
+    "an f64 extern with no value, then cycle",
+    "a bool extern with no value, then cycle",
+    "a str extern with no value, then cycle",
 ];
 /// For each `None` entry of [`WIRES`], from index 2: the wire the
 /// first wire argument names, and what the other wire arguments are.
@@ -393,9 +399,13 @@ const NONE_WIRES: &[(&str, &str)] = &[
     ("unset_u", "cycle"),
     ("unset_s", "\"fz\""),
     ("none_c", "cycle"),
+    ("unset_f", "cycle"),
+    ("unset_b", "cycle"),
+    ("unset_s", "cycle"),
 ];
 /// The declarations of [`NONE_WIRES`].
-const NONE_DECLS: &str = "extern unset_u: u64\nextern unset_s: str\nnone_c := add(unset_u, 1)\n";
+const NONE_DECLS: &str = "extern unset_u: u64\nextern unset_s: str\nextern unset_f: f64\n\
+                          extern unset_b: bool\nnone_c := add(unset_u, 1)\n";
 
 /// The widest range of extra variadic repetitions the generator draws.
 const VARIADIC_EXTRA: usize = 6;
@@ -945,9 +955,146 @@ fn nodes_that_take_none_agree_on_every_engine() {
         takers.iter().any(|(n, w)| n == "default_or" && *w == 3),
         "`default_or` over a str extern with no value was not found: {takers:?}"
     );
+    // A fallback of another type than the value's, adapted to it.
+    for (wires, what) in WIRES.iter().enumerate().skip(5) {
+        assert!(
+            takers.iter().any(|(n, w)| n == "default_or" && *w == wires),
+            "`default_or` over {what} was not found: {takers:?}"
+        );
+    }
     assert!(
         failures.is_empty(),
         "nodes over a `None` disagree across engines ({} failures):\n\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+/// Every fuzzable node over an `f32` and an `f16` wire, alone: the one
+/// binding of its module, every wire argument the narrow float. Where
+/// the assembler reads the wire into the node widened to `f64`, at a
+/// typed `f64` port or at an untyped reader's (type_system.md §2.3), the
+/// node must answer what it answers over an `f64` holding the same
+/// number, on every engine: an untyped reader that saw the narrow
+/// float's bit pattern would answer with the integer it is. Values with
+/// no exact short decimal are used, so a misread cannot pass by luck.
+/// `to_json`, `json_array`, `printf`, `type_of` and `debug_repr` must be
+/// among the nodes found.
+#[test]
+fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
+    use polydat::ast::Value;
+    let sigs = fuzzable_sigs();
+    let mut failures = Vec::new();
+    let mut found: Vec<String> = Vec::new();
+    let narrow = [
+        ("f32", "-0.1", f64::from(-0.1f32)),
+        ("f16", "0.1", half::f16::from_f64(0.1).to_f64()),
+    ];
+    for sig in &sigs {
+        let call = anchor_alone(
+            sig,
+            AnchorPlan {
+                optionals: false,
+                extra: 1,
+                wires: 0,
+            },
+        );
+        let Some(call) = call.lines().last() else {
+            continue;
+        };
+        // A node with no wire argument reads no narrow float.
+        let Some((target, args)) = call.split_once(" := ") else {
+            continue;
+        };
+        if !args.contains("cycle") {
+            continue;
+        }
+        let over = |wire: &str| format!("{target} := {}\n", args.replace("cycle", wire));
+        for (ty, literal, wide) in narrow {
+            let source = format!(
+                "input cycle: u64\nextern nf: {ty} = {literal}\n{}",
+                over("nf")
+            );
+            let mut log = CompileEventLog::new();
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_polydat_interpreter_with_log(&source, &mut log).is_ok()
+            }));
+            if !matches!(built, Ok(true)) {
+                continue;
+            }
+            let widened = log.events().iter().any(|e| {
+                matches!(
+                    e,
+                    CompileEvent::TypeWidening { from, to, context }
+                        if *from == ty && *to == "f64" && context.starts_with("nf → ")
+                )
+            });
+            if !widened {
+                continue;
+            }
+            // Every read of `nf` must be widened for the `f64` program
+            // to be the same program; a node that also takes it at a
+            // narrow port is not compared.
+            let narrow_reads = log.events().iter().any(|e| {
+                matches!(
+                    e,
+                    CompileEvent::TypeAdapterInserted { from_node, .. } if from_node == "nf"
+                )
+            });
+            if narrow_reads {
+                continue;
+            }
+            let reference = format!(
+                "input cycle: u64\nextern nf: f64 = {wide:?}\n{}",
+                over("nf")
+            );
+            found.push(sig.name.to_string());
+            let tag = format!("[{} over an {ty}]", sig.name);
+            // The call's outputs, by name, after one cycle.
+            let names: Vec<&str> = target
+                .trim_matches(|c| c == '(' || c == ')')
+                .split(", ")
+                .collect();
+            let read = |src: &str, engine: polydat::Engine| -> Option<Vec<Value>> {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut k = compile_polydat_with(src, engine).ok()?;
+                    k.set_inputs(&[7]);
+                    Some(names.iter().map(|n| k.pull(n)).collect::<Vec<_>>())
+                }))
+                .ok()
+                .flatten()
+            };
+            let Some(want) = read(&reference, sweep_engines()[0]) else {
+                continue;
+            };
+            for engine in sweep_engines() {
+                let Some(got) = read(&source, engine) else {
+                    continue;
+                };
+                if !values_agree(&got, &want) {
+                    failures.push(format!(
+                        "{tag} on {engine}: {got:?}, over the f64 {want:?}\n  source:\n{source}"
+                    ));
+                }
+            }
+            failures.extend(check_module(&source, true, &tag, ""));
+        }
+    }
+    found.dedup();
+    eprintln!(
+        "nodes_that_widen_a_narrow_float: {} node(s): {}",
+        found.len(),
+        found.join(", ")
+    );
+    for name in ["to_json", "json_array", "printf", "type_of", "debug_repr"] {
+        assert!(
+            found.iter().any(|n| n == name),
+            "`{name}` was not found among the nodes that widen a narrow float: {found:?}"
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "nodes over a narrow float disagree with the f64 of its number ({} failures):\n\n{}",
         failures.len(),
         failures.join("\n---\n")
     );

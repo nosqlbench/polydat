@@ -485,6 +485,18 @@ pub struct CompileOptions {
     /// gives the tree a fresh, empty one, read back through the
     /// kernel's `resources()` and installable there.
     pub resources: Option<crate::resource::ResourceScope>,
+    /// The fold record of the source being compiled, for a source that
+    /// is compiled more than once (engines.md §3.1). The first compile
+    /// given a record folds the source's compile-constant steps and
+    /// writes their values to it; every later compile of the same
+    /// source given the same record, on any engine, takes the values
+    /// from it and runs none of those steps, so a compile-constant side
+    /// channel in the source fires once. `None`, the default, is a
+    /// source compiled once: one program, one fold. A scope module
+    /// carries its own record
+    /// ([`ScopeModule`](crate::kernel::subcontext::ScopeModule)), as
+    /// every `for` body and tile projection body does.
+    pub folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
     /// The engine to build on. Defaults to [`Engine::default`](crate::Engine::default), the
     /// most native form this build has; see the type's documentation
     /// for when to set it and what happens when it cannot be realized.
@@ -1123,91 +1135,147 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// Run one of the assembler's str-to-typed coercion nodes over a string
-/// literal at compile time, turning the node's panic diagnostic into a
-/// compile error.
-fn coerce_string_literal(
-    node: Box<dyn crate::ast::PolydatNode>,
-    s: &str,
-) -> Result<crate::ast::Value, String> {
-    use crate::ast::Value;
-    // The coercion node reports a bad value by panicking with its
-    // diagnostic. Silence the default hook so the diagnostic surfaces
-    // once, as the compile error, rather than also on stderr.
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut out = [Value::None];
-        node.eval(&[Value::Str(s.into())], &mut out);
-        out[0].clone()
-    }));
-    std::panic::set_hook(hook);
-    result.map_err(|e| coercion_panic_message(&e))
+/// A literal a typed slot's starting value is written as: an integer or
+/// a float literal, either possibly negated, a string literal, or `true`
+/// or `false`.
+#[derive(Debug, Clone, Copy)]
+enum SlotLiteral<'a> {
+    /// An integer literal, negated where it is written `-n`. Its
+    /// magnitude is a `u64`, so an `i128` holds it either way.
+    Int(i128),
+    /// A float literal, negated where it is written `-x`.
+    Float(f64),
+    /// A string literal.
+    Str(&'a str),
+    /// `true` or `false`.
+    Bool(bool),
 }
 
-fn coercion_panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "string value could not be coerced to the declared type".to_string()
+impl<'a> SlotLiteral<'a> {
+    /// `expr` as a literal, or `None` for any other expression.
+    fn of(expr: &'a crate::dsl::ast::Expr) -> Option<Self> {
+        use crate::dsl::ast::Expr;
+        match expr {
+            Expr::IntLit(v, _) => Some(Self::Int(i128::from(*v))),
+            Expr::FloatLit(v, _) => Some(Self::Float(*v)),
+            Expr::UnaryNeg(inner, _) => match Self::of(inner)? {
+                Self::Int(n) => Some(Self::Int(-n)),
+                Self::Float(x) => Some(Self::Float(-x)),
+                Self::Str(_) | Self::Bool(_) => None,
+            },
+            Expr::StringLit(s, _) => Some(Self::Str(s)),
+            Expr::Ident(name, _) if name == "true" => Some(Self::Bool(true)),
+            Expr::Ident(name, _) if name == "false" => Some(Self::Bool(false)),
+            _ => None,
+        }
+    }
+
+    /// What kind of literal this is, for a refusal.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Int(_) => "an integer literal",
+            Self::Float(_) => "a float literal",
+            Self::Str(_) => "a string literal",
+            Self::Bool(_) => "a boolean literal",
+        }
+    }
+
+    /// This literal as a value of `ty`, in the type's carrier
+    /// (type_system.md §2.1), for a slot declaring `ty` to start with.
+    ///
+    /// - An integer literal is a value of every integer type: `u64`
+    ///   storage for an unsigned one up to `u64`, `i64` storage for a
+    ///   signed one up to `i64`, and the 128-bit carriers for `u128` and
+    ///   `i128`. Whether it fits a narrow type (`256` for a `u8`) is the
+    ///   question of the slot's write rule (`WriteError::admit`), which
+    ///   the assembly asks of every input's default; a number no carrier
+    ///   of the type holds (`-1` for any unsigned type) is refused here.
+    /// - An integer or a float literal is a value of every float type:
+    ///   an `f64` as written, converted to an `f32` or `f16` as
+    ///   `convert::to_port` converts an `f64`.
+    /// - A string literal is a `str`, `true` and `false` a `bool`.
+    /// - A `dyn` slot takes the literal in its own type: a non-negative
+    ///   integer as a `u64`, a float as an `f64`.
+    ///
+    /// A float literal is no value of an integer type, and a string
+    /// literal is converted to another type only by
+    /// [`evaluate_default_expr`], for a default.
+    fn value_of(self, ty: crate::ast::PortType) -> Result<crate::ast::Value, String> {
+        use crate::ast::{Bits128, PortType as P, Value};
+        let outside = |n: i128| format!("value {n} is outside the range of {ty}");
+        match (self, ty) {
+            (Self::Int(n), P::U8 | P::U16 | P::U32 | P::U64) => {
+                u64::try_from(n).map(Value::U64).map_err(|_| outside(n))
+            }
+            (Self::Int(n), P::I8 | P::I16 | P::I32 | P::I64) => {
+                i64::try_from(n).map(Value::I64).map_err(|_| outside(n))
+            }
+            (Self::Int(n), P::U128) => u128::try_from(n)
+                .map(|v| Value::U128(Bits128::from_u128(v)))
+                .map_err(|_| outside(n)),
+            (Self::Int(n), P::I128) => Ok(Value::I128(Bits128::from_i128(n))),
+            (Self::Int(n), P::F64 | P::F32 | P::F16) => float_value(n as f64, ty),
+            (Self::Float(x), P::F64 | P::F32 | P::F16) => float_value(x, ty),
+            (Self::Str(s), P::Str | P::Dyn) => Ok(Value::Str(s.into())),
+            (Self::Bool(b), P::Bool | P::Dyn) => Ok(Value::Bool(b)),
+            (Self::Int(n), P::Dyn) => u64::try_from(n).map(Value::U64).map_err(|_| {
+                format!(
+                    "a `dyn` slot takes a literal in its own type, and {n} is no `u64`; \
+                     declare the slot `i64` for a negative integer"
+                )
+            }),
+            (Self::Float(x), P::Dyn) => Ok(Value::F64(x)),
+            _ => Err(format!("{} is not a value of type {ty}", self.kind())),
+        }
     }
 }
 
-/// Evaluate an `extern name: type = default` default expression
-/// to a typed `Value`. Accepts literal forms only (`IntLit`,
-/// `FloatLit`, `StringLit`, plus identifiers `true`/`false` for
-/// `bool` ports). A string literal fuses to the declared type
-/// through the same `StrToU64`/`StrToF64`/`StrToBool` coercions
-/// the assembler inserts. Non-literal expressions are rejected
-/// with a clear error; complex defaults belong in a binding, not
-/// on the extern declaration.
+/// The `f64` `x` as a value of the float type `ty`, in its carrier: the
+/// `f64` itself, or the `f32` or `f16` bit pattern `convert::to_port`
+/// converts it to.
+fn float_value(x: f64, ty: crate::ast::PortType) -> Result<crate::ast::Value, String> {
+    crate::convert::to_port(crate::ast::Value::F64(x), ty).map_err(|e| e.to_string())
+}
+
+/// Evaluate an `extern name: type = default` default expression to a
+/// value of the declared type, in its carrier ([`SlotLiteral::value_of`]).
+///
+/// The default is a literal: an integer or a float literal, possibly
+/// negated, a string literal, or `true`/`false`. A string literal for a
+/// slot of a type other than `str` and `dyn` is converted to the
+/// declared type by `convert::to_port`, the boundary adapter catalog's
+/// conversion from `str`; this is what lets a host inject `name=value`
+/// text as a program transform (`transform::assign_values`) and leave
+/// typing to the program. A non-literal expression is refused: a
+/// computed starting value belongs in a binding.
+///
+/// The value is held to the declared type's range by the assembly, as
+/// every input's default is (`AssemblyError::InputDefault`), so `256`
+/// for a `u8` is refused at the build in the write rule's words.
 fn evaluate_default_expr(
     expr: &crate::dsl::ast::Expr,
     port_type: crate::ast::PortType,
 ) -> Result<crate::ast::Value, String> {
     use crate::ast::{PortType, Value};
-    use crate::dsl::ast::Expr;
-    match (expr, port_type) {
-        (Expr::IntLit(v, _), PortType::U64) => Ok(Value::U64(*v)),
-        (Expr::IntLit(v, _), PortType::F64) => Ok(Value::F64(*v as f64)),
-        (Expr::FloatLit(v, _), PortType::F64) => Ok(Value::F64(*v)),
-        (Expr::StringLit(s, _), PortType::Str) => Ok(Value::Str(s.as_str().into())),
-        (Expr::Ident(name, _), PortType::Bool) if name == "true" => Ok(Value::Bool(true)),
-        (Expr::Ident(name, _), PortType::Bool) if name == "false" => Ok(Value::Bool(false)),
-        // A string literal default fuses to the declared type through the
-        // same coercions the assembler inserts when a str wire feeds a
-        // typed port. This is what lets a host inject `name=value` text
-        // as a program transform and leave typing to the program.
-        (Expr::StringLit(s, _), PortType::U64) => {
-            coerce_string_literal(Box::new(crate::library::convert::StrToU64::new()), s)
+    let literal = SlotLiteral::of(expr).ok_or_else(|| {
+        format!("default expression must be a literal of type {port_type}; got {expr:?}")
+    })?;
+    match literal {
+        SlotLiteral::Str(s) if !matches!(port_type, PortType::Str | PortType::Dyn) => {
+            crate::convert::to_port(Value::Str(s.into()), port_type).map_err(|e| e.to_string())
         }
-        (Expr::StringLit(s, _), PortType::F64) => {
-            coerce_string_literal(Box::new(crate::library::convert::StrToF64::new()), s)
-        }
-        (Expr::StringLit(s, _), PortType::Bool) => {
-            coerce_string_literal(Box::new(crate::library::convert::StrToBool::new()), s)
-        }
-        // A `dyn` extern takes any value, so its default is the literal
-        // as written, in the literal's own type.
-        (Expr::IntLit(v, _), PortType::Dyn) => Ok(Value::U64(*v)),
-        (Expr::FloatLit(v, _), PortType::Dyn) => Ok(Value::F64(*v)),
-        (Expr::StringLit(s, _), PortType::Dyn) => Ok(Value::Str(s.as_str().into())),
-        (Expr::Ident(name, _), PortType::Dyn) if name == "true" || name == "false" => {
-            Ok(Value::Bool(name == "true"))
-        }
-        _ => Err(format!(
-            "default expression must be a literal of type {port_type:?}; got {expr:?}"
-        )),
+        _ => literal.value_of(port_type),
     }
 }
 
-/// Try to fold a `shared X := <expr>` initializer to a typed
-/// `(Value, PortType)`. Returns `Some` for literal forms, which
-/// become the register slot's default; returns `None` for any other
-/// expression, which the declaring kernel's initialization evaluates
-/// and writes through the register.
+/// Try to fold a `shared X := <expr>` initializer without a type
+/// annotation to a typed `(Value, PortType)`. Returns `Some` for a
+/// literal written without a sign, which becomes the register slot's
+/// default in the literal's own type: an integer literal a `u64`, a
+/// float literal an `f64`, a string a `str`, `true` and `false` a
+/// `bool`. Returns `None` for any other expression, a negated literal
+/// included (`-1` is `f64_sub(0.0, 1)`, an `f64`), which the declaring
+/// kernel's initialization evaluates and writes through the register.
 fn try_fold_shared_init(
     expr: &crate::dsl::ast::Expr,
 ) -> Option<(crate::ast::Value, crate::ast::PortType)> {
@@ -1223,42 +1291,40 @@ fn try_fold_shared_init(
     }
 }
 
-/// Apply the optional `shared name: type := …` annotation
-/// (scope_model.md §"Type stability") to the folded `(value, type)`:
-/// the annotation PINS the cell's type for life, winning over literal
-/// inference. An integer literal widens to an f64-annotated cell (the
-/// natural authoring, `shared m: f64 := 1`); any other mismatch is a
-/// compile error at the declaration — not a runtime surprise.
-fn apply_shared_type_annotation(
+/// Fold a `shared name: type := <literal>` initializer to a value of the
+/// annotated type (scope_model.md §"Type stability", polydat_grammar.md
+/// §5.2). The annotation pins the cell's type for life, and the literal
+/// is a value of it as an extern's default is
+/// ([`SlotLiteral::value_of`]): an integer literal, possibly negated, of
+/// every integer and float type, a float literal of every float type, a
+/// string of `str`, `true` and `false` of `bool`. Any other pairing is a
+/// compile error at the declaration, and a value outside a narrow type's
+/// range is refused at the build, as an input's default is. `None` where
+/// `expr` is no literal: a computed initializer is the declaring
+/// kernel's to evaluate.
+fn fold_annotated_shared_init(
     name: &str,
-    annotation: Option<&String>,
-    init_value: crate::ast::Value,
-    port_type: crate::ast::PortType,
-) -> Result<(crate::ast::Value, crate::ast::PortType), String> {
-    let Some(t) = annotation else {
-        return Ok((init_value, port_type));
+    annotation: &str,
+    expr: &crate::dsl::ast::Expr,
+) -> Option<Result<(crate::ast::Value, crate::ast::PortType), String>> {
+    let literal = SlotLiteral::of(expr)?;
+    let Some(annotated) = crate::ast::PortType::from_keyword(annotation) else {
+        return Some(Err(format!(
+            "shared binding '{name}': unknown type `{annotation}` in annotation"
+        )));
     };
-    let annotated = crate::ast::PortType::from_keyword(t).ok_or_else(|| {
-        format!(
-            "shared binding '{name}': unknown type `{t}` in annotation. \
-             Recognised types: u64, f64, str, bool."
-        )
-    })?;
-    if annotated == port_type {
-        Ok((init_value, annotated))
-    } else if port_type == crate::ast::PortType::U64 && annotated == crate::ast::PortType::F64 {
-        let widened = match init_value {
-            crate::ast::Value::U64(v) => crate::ast::Value::F64(v as f64),
-            other => other,
-        };
-        Ok((widened, annotated))
-    } else {
-        Err(format!(
-            "shared binding '{name}: {t}': the initializer is {port_type:?}, \
-             which doesn't match the annotated type. A cell keeps ONE type \
-             for life — make the initializer match the annotation."
-        ))
-    }
+    Some(
+        literal
+            .value_of(annotated)
+            .map(|value| (value, annotated))
+            .map_err(|e| {
+                format!(
+                    "shared binding '{name}: {annotation}': the initializer is not a value of \
+                     the annotated type: {e}. A cell keeps ONE type for life — make the \
+                     initializer match the annotation."
+                )
+            }),
+    )
 }
 
 /// Extract an integer literal from a positional argument. Returns None
@@ -1381,6 +1447,13 @@ pub(super) struct Compiler {
     /// The compile ledger of the tree being compiled: the root's, handed
     /// to every body compiler and to the assembler of every program.
     pub(super) ledger: std::sync::Arc<crate::kernel::CompileLedger>,
+    /// The fold record of the source being compiled (engines.md §3.1):
+    /// handed to the assembler of every program this compiler builds
+    /// from the source, and the parent of the record of every body
+    /// lowered out of it. A root's keeps no values of its own; a body's
+    /// and a module's do, so the source is folded once however many
+    /// engines it is built for.
+    pub(super) folds: std::sync::Arc<crate::kernel::FoldRecord>,
     /// The program is a template whose inputs a binder supplies — a
     /// `for` body, a module image, a tile's projection body — so its
     /// build is not initialized: each kernel bound from it is.
@@ -1601,6 +1674,7 @@ impl Compiler {
         fresh.pragmas = self.pragmas.clone();
         fresh.resources = self.resources.clone();
         fresh.ledger = self.ledger.clone();
+        fresh.folds = self.folds.clone();
         fresh.template = self.template;
         fresh
     }
@@ -1650,6 +1724,7 @@ impl Compiler {
             projection_uses: Vec::new(),
             pending_events: Vec::new(),
             ledger: crate::kernel::CompileLedger::new(),
+            folds: crate::kernel::FoldRecord::once(),
             template: false,
         }
     }
@@ -2272,6 +2347,16 @@ impl Compiler {
             // The body's program is one of the tree's.
             child_compiler.ledger = self.ledger.clone();
             child_compiler.resources = self.resources.clone();
+            // The body is one source wherever this program is built: its
+            // fold record is this source's record of the body at this
+            // position, so a body lowered again when the program around
+            // it is built for another engine is not folded again.
+            child_compiler.folds = self.folds.child(&format!(
+                "for {} at {}:{}",
+                out.len(),
+                f.span.line,
+                f.span.col
+            ));
             child_compiler.source_text = super::pprint::pp_file(&child);
             child_compiler.context_label = format!(
                 "{} :: for {} (line {}, col {})",
@@ -2312,6 +2397,7 @@ impl Compiler {
                 programs: std::sync::Mutex::new(std::collections::HashMap::new()),
                 ledger: self.ledger.clone(),
                 resources: self.resources.clone(),
+                folds: child_compiler.folds.clone(),
             };
             out.push(Traversal {
                 span: f.span,
@@ -2335,10 +2421,17 @@ impl Compiler {
     /// A `for` body gets these because `compile_traversals` builds its
     /// `BodySource` in this compiler, and a tile's projection body gets
     /// them through this function.
+    ///
+    /// `place` says where the body stands in this program, and is the
+    /// same each time the program is lowered: the body's fold record is
+    /// this source's record of the body at that place, so the body is
+    /// folded once however many times, and for however many engines,
+    /// the program around it is built (engines.md §3.1).
     pub(super) fn body_source_for(
         &self,
         source: &str,
         context_label: &str,
+        place: &str,
     ) -> Result<super::traversal::BodySource, String> {
         let file = super::lexer::lex(source).and_then(super::parser::parse)?;
         let pragmas = self.pragmas.nested(&file.statements);
@@ -2354,6 +2447,7 @@ impl Compiler {
             self.module_cache.clone(),
             self.ledger.clone(),
             self.resources.clone(),
+            self.folds.child(place),
         ))
     }
 
@@ -2375,6 +2469,7 @@ impl Compiler {
         compiler.module_cache = body.modules.clone();
         compiler.ledger = body.ledger.clone();
         compiler.resources = body.resources.clone();
+        compiler.folds = body.folds.clone();
         compiler.template = true;
         compile_file_on_engine(&mut compiler, &body.file, None, engine, None)
     }
@@ -2453,6 +2548,7 @@ impl Compiler {
         let mut asm = PolydatAssembler::new(self.input_names.clone());
         asm.ledger = self.ledger.clone();
         asm.resources = self.resources.clone();
+        asm.folds = Some(self.folds.clone());
         asm.template = self.template;
         for (name, ty) in declared_input_types(file) {
             asm.set_input_type(&name, ty);
@@ -2518,13 +2614,12 @@ impl Compiler {
                             ));
                         }
                         let name = &b.targets[0];
-                        let (init_value, port_type) = match try_fold_shared_init(&b.value) {
-                            Some((init_value, port_type)) => apply_shared_type_annotation(
-                                name,
-                                b.type_annotation.as_ref(),
-                                init_value,
-                                port_type,
-                            )?,
+                        let folded = match b.type_annotation.as_deref() {
+                            Some(t) => fold_annotated_shared_init(name, t, &b.value).transpose()?,
+                            None => try_fold_shared_init(&b.value),
+                        };
+                        let (init_value, port_type) = match folded {
+                            Some(folded) => folded,
                             None => {
                                 let source = format!("__init_{name}");
                                 self.compile_binding(
@@ -2957,6 +3052,9 @@ impl Prepared {
         if let Some(resources) = &options.resources {
             compiler.resources = resources.clone();
         }
+        if let Some(folds) = &options.folds {
+            compiler.folds = folds.clone();
+        }
         Prepared {
             compiler,
             required,
@@ -3101,7 +3199,12 @@ fn compile_file_with<K: Built>(
         let traversals = compiler
             .compile_traversals(&for_stmts, &producers, &type_of)
             .map_err(KernelError::Source)?;
-        crate::kernel::KernelInternals::set_traversals(kernel, traversals, producers);
+        crate::kernel::KernelInternals::set_traversals(
+            kernel,
+            crate::kernel::SEAL,
+            traversals,
+            producers,
+        );
         // Tiles inside the bodies, typed in the child compilers.
         if let Some(log) = log {
             for e in compiler.pending_events.drain(..) {
@@ -3113,10 +3216,10 @@ fn compile_file_with<K: Built>(
     // from the values the build folded, on every engine.
     for deferred in &compiler.deferred_extents {
         let start = kernel
-            .folded_value(&deferred.start_output)
+            .folded_value(crate::kernel::SEAL, &deferred.start_output)
             .map(|v| v.as_u64());
         let end = kernel
-            .folded_value(&deferred.end_output)
+            .folded_value(crate::kernel::SEAL, &deferred.end_output)
             .map(|v| v.as_u64());
         if let (Some(s), Some(e)) = (start, end) {
             let resolved = e.saturating_sub(s);
@@ -3127,7 +3230,7 @@ fn compile_file_with<K: Built>(
             if let Some(schema) = compiler.cursor_schemas.get_mut(deferred.schema_idx) {
                 schema.extent = Some(extent);
             }
-            kernel.set_cursor_extent(deferred.schema_idx, extent);
+            kernel.set_cursor_extent(crate::kernel::SEAL, deferred.schema_idx, extent);
         }
     }
     Ok((built, parent_file))

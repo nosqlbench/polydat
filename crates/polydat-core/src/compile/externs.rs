@@ -57,8 +57,20 @@ pub(crate) struct ExternSlot {
     /// The declared default, what a kernel created from the program
     /// starts with.
     pub default: Value,
-    /// The shared cell a `shared` binding's slot is bound to.
+    /// The shared cell a `shared` binding's slot is bound to, or the
+    /// cell a binder bound an extern's slot to. Set only through
+    /// [`Self::bind`], which keeps `writes` with it.
     pub cell: Option<crate::kernel::SharedCell>,
+    /// The slot is a `shared` binding's: the only kind a host attaches
+    /// a cell to and a created kernel gives a cell of its own. A plain
+    /// extern a binder bound to a parent's cell is not one.
+    pub shared: bool,
+    /// The type a write to the slot is held to: `ty`, or the type of
+    /// the cell the slot is bound to, which is the register's. A cell's
+    /// type is `ty` or one whose every value a `ty` slot reads
+    /// (`WriteError::check_cell`), so the one check against it holds a
+    /// written value to both.
+    pub writes: PortType,
     /// The cell revision the slot last took its value from.
     pub seen: Option<u64>,
     /// The slot holds a `const` binding's value, which only
@@ -76,6 +88,14 @@ pub(crate) struct ExternSlot {
 }
 
 impl ExternSlot {
+    /// Make `cell` the slot's register: writes are held to the cell's
+    /// type from now on, and the next refresh takes its value.
+    fn bind(&mut self, cell: crate::kernel::SharedCell) {
+        self.writes = cell.port_type();
+        self.cell = Some(cell);
+        self.seen = None;
+    }
+
     /// Whether the slot counts toward `Externs::unset_read`.
     #[inline]
     fn counted_unset(&self) -> bool {
@@ -176,6 +196,12 @@ struct ScopeCells {
     /// owning them, sorted: marked by the subscope builder, part of the
     /// canonical hash (scope_model.md §8).
     inherited_outputs: Vec<String>,
+    /// Per coordinate, by input index: the buffer slot of its value
+    /// (of its low limb, for a register word, whose high limb is the
+    /// next slot) and the type it was declared with, `u64` or a
+    /// register type. Read when a reference is resolved and when a
+    /// coordinate's value is reported, never per cycle.
+    coordinate_layout: Vec<(u32, PortType)>,
 }
 
 /// The extern inputs of one compiled kernel.
@@ -274,6 +300,7 @@ impl Clone for Externs {
                 const_inits: self.scope.const_inits.clone(),
                 fixed_outputs: self.scope.fixed_outputs.clone(),
                 inherited_outputs: self.scope.inherited_outputs.clone(),
+                coordinate_layout: self.scope.coordinate_layout.clone(),
             }),
             intent: self.intent.clone(),
             next_bit: std::sync::atomic::AtomicU8::new(
@@ -323,6 +350,8 @@ impl Externs {
                 value: def.default.clone(),
                 default: def.default.clone(),
                 cell: None,
+                shared: false,
+                writes: def.port_type,
                 seen: None,
                 is_const: def.kind == crate::kernel::InputKind::Const,
                 init_only: def.kind == crate::kernel::InputKind::Const,
@@ -355,11 +384,23 @@ impl Externs {
             graph_identity: [0; 32],
         };
         externs.scope.origins = input_defs.iter().map(|d| d.type_origin).collect();
+        externs.scope.coordinate_layout = input_defs
+            .iter()
+            .zip(input_starts)
+            .take(coord_count)
+            .map(|(d, &start)| (start as u32, d.port_type))
+            .collect();
         for name in shared {
             if let Some(&i) = externs.by_name.get(*name) {
-                let cell = externs.new_cell(externs.slots[i].value.clone());
-                externs.slots[i].seen = Some(cell.snapshot().1);
-                externs.slots[i].cell = Some(cell);
+                // The cell has the type of the binding's slot, and
+                // starts at the binding's default, which the build held
+                // to that type (`AssemblyError::InputDefault`).
+                let s = &externs.slots[i];
+                let cell = externs.new_cell(s.ty, s.value.clone());
+                let revision = cell.revision();
+                externs.slots[i].shared = true;
+                externs.slots[i].bind(cell);
+                externs.slots[i].seen = Some(revision);
             }
         }
         externs.recount_unset();
@@ -372,19 +413,42 @@ impl Externs {
     /// from steps directly rather than from a program's inputs.
     #[cfg(feature = "jit")]
     pub(crate) fn coordinates_only(coordinates: usize) -> Self {
-        Self {
+        let mut externs = Self {
             coordinates: coordinates as u32,
             coordinate_slots: coordinates as u32,
             ..Self::default()
-        }
+        };
+        externs.scope.coordinate_layout = (0..coordinates as u32)
+            .map(|slot| (slot, PortType::U64))
+            .collect();
+        externs
     }
 
     /// How many buffer slots the coordinates occupy, from slot 0: the
-    /// words `set_inputs` writes. Not the core's `coord_count`, which
+    /// words `set_inputs` writes, one for a `u64` coordinate and two
+    /// for a register coordinate. Not the core's `coord_count`, which
     /// spans every input's slots, externs included.
     #[inline]
     pub(crate) fn coordinate_slots(&self) -> usize {
         self.coordinate_slots as usize
+    }
+
+    /// The value of the coordinate at input `index`, read from the
+    /// words `word` gives for its buffer slots: a `U64` for a `u64`
+    /// coordinate, and for a register coordinate the `Reg128` of its
+    /// two limbs under the lane view it was declared with. `None` when
+    /// `index` is not a coordinate's.
+    pub(crate) fn coordinate_value(
+        &self,
+        index: usize,
+        word: impl Fn(usize) -> u64,
+    ) -> Option<Value> {
+        let &(slot, ty) = self.scope.coordinate_layout.get(index)?;
+        let slot = slot as usize;
+        Some(match crate::ast::RegLanes::of(ty) {
+            Some(lanes) => Value::Reg128(crate::ast::Bits128([word(slot), word(slot + 1)]), lanes),
+            None => Value::U64(word(slot)),
+        })
     }
 
     /// The compile ledger of the tree this kernel's program belongs to.
@@ -428,16 +492,22 @@ impl Externs {
     }
 
     /// The broadcast cell for the output at `slot`, made on the first
-    /// ask and holding `initial` then. A later ask returns the same
-    /// cell, so every descendant that binds to this output binds to one
-    /// register.
+    /// ask with the output's type `ty` and holding `initial` then: the
+    /// output's current value, read from its slot as that type, or
+    /// `None`. A later ask returns the same cell, so every descendant
+    /// that binds to this output binds to one register.
     /// Behind a mutex, and taking `&self`, because asking a parent for
     /// a cell is a read from the caller's side: a binder holds the
     /// parent by shared reference while it wires a child, and the
     /// parent's evaluation state is not what changes. The interpreter
     /// answers the same question from cells it seeded at construction,
     /// through `&self`, and the two surfaces should not differ in that.
-    pub(crate) fn output_cell(&self, slot: usize, initial: Value) -> crate::kernel::SharedCell {
+    pub(crate) fn output_cell(
+        &self,
+        slot: usize,
+        ty: PortType,
+        initial: Value,
+    ) -> crate::kernel::SharedCell {
         let bit = {
             let cells = self
                 .scope
@@ -452,7 +522,8 @@ impl Externs {
             // same one.
             self.next_cell_bit()
         };
-        let cell = std::sync::Arc::new(crate::kernel::SharedCellInner::new(
+        let cell = std::sync::Arc::new(crate::kernel::SharedCellInner::broadcast(
+            ty,
             initial,
             self.intent.clone(),
             bit,
@@ -515,19 +586,28 @@ impl Externs {
         }
     }
 
-    /// A cell of this kernel's scope holding `initial`, with the next
-    /// bit of the intent word.
-    fn new_cell(&self, initial: Value) -> crate::kernel::SharedCell {
-        std::sync::Arc::new(crate::kernel::SharedCellInner::new(
+    /// A cell of this kernel's scope, of type `ty` and holding
+    /// `initial`, with the next bit of the intent word. `initial` is a
+    /// slot's value and `ty` the slot's type, so it is not checked.
+    fn new_cell(&self, ty: PortType, initial: Value) -> crate::kernel::SharedCell {
+        std::sync::Arc::new(crate::kernel::SharedCellInner::established(
+            ty,
             initial,
             self.intent.clone(),
             self.next_cell_bit(),
         ))
     }
 
-    /// Give every `shared` slot a cell of its own holding its current
-    /// value: what a kernel created from a shared program starts with,
-    /// as an interpreter state seeds its own cells.
+    /// Give every `shared` slot a cell of its own, of the slot's type
+    /// and holding its current value: what a kernel created from a
+    /// shared program starts with, as an interpreter state seeds its
+    /// own cells. A slot that was bound to a cell of a narrower type
+    /// holds a value of that type, which its own type reads.
+    ///
+    /// A plain extern a binder bound to a parent's cell is unbound: the
+    /// new kernel has no parent, and the extern is its own register
+    /// again, holding its current value, as an interpreter state of the
+    /// program has it.
     pub(crate) fn reseed_cells(&mut self) {
         self.intent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.next_bit.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -542,9 +622,18 @@ impl Externs {
             if self.slots[i].cell.is_none() {
                 continue;
             }
-            let cell = self.new_cell(self.slots[i].value.clone());
-            self.slots[i].seen = Some(cell.snapshot().1);
-            self.slots[i].cell = Some(cell);
+            if !self.slots[i].shared {
+                let s = &mut self.slots[i];
+                s.cell = None;
+                s.writes = s.ty;
+                s.seen = None;
+                continue;
+            }
+            let s = &self.slots[i];
+            let cell = self.new_cell(s.ty, s.value.clone());
+            let revision = cell.revision();
+            self.slots[i].bind(cell);
+            self.slots[i].seen = Some(revision);
         }
     }
 
@@ -552,6 +641,13 @@ impl Externs {
     /// kernel reads and writes that register, as every other holder of
     /// the cell does. Returns the slot, for the caller's dirty marking;
     /// the value arrives at the next refresh.
+    ///
+    /// The slot must be a `shared` binding's (`SharedCellError::NotACell`
+    /// for any other extern, a plain one a binder bound to a parent's
+    /// cell included), and the cell's type must be the slot's
+    /// (`SharedCellError::CellType`): every kernel joined to a register
+    /// writes it with its own binding's type. A broadcast cell is no
+    /// register (`SharedCellError::Broadcast`).
     pub(crate) fn attach_cell(
         &mut self,
         name: &str,
@@ -563,19 +659,30 @@ impl Externs {
                 shared: self
                     .slots
                     .iter()
-                    .filter(|s| s.cell.is_some())
+                    .filter(|s| s.shared)
                     .map(|s| s.name.clone())
                     .collect(),
             });
         };
         let s = &mut self.slots[i];
-        if s.cell.is_none() {
+        if !s.shared {
             return Err(crate::kernel::SharedCellError::NotACell {
                 name: name.to_string(),
             });
         }
-        s.cell = Some(cell);
-        s.seen = None;
+        if s.ty != cell.port_type() {
+            return Err(crate::kernel::SharedCellError::CellType {
+                name: name.to_string(),
+                declared: s.ty,
+                cell: cell.port_type(),
+            });
+        }
+        if cell.role() == crate::kernel::CellRole::Broadcast {
+            return Err(crate::kernel::SharedCellError::Broadcast {
+                name: name.to_string(),
+            });
+        }
+        s.bind(cell);
         Ok(s.slot)
     }
 
@@ -594,33 +701,40 @@ impl Externs {
     ///
     /// `seen` is cleared, so the next refresh takes the cell's value.
     ///
-    /// `holds` is the type of the values the cell carries. A refresh
-    /// takes them unchecked, so a narrow slot refuses here a cell whose
-    /// values it cannot hold (`WriteError::check_cell`).
+    /// A refresh takes the cell's values unchecked, so the slot refuses
+    /// here a cell whose type it does not read every value of
+    /// (`WriteError::check_cell`), and from here on its writes are held
+    /// to the cell's type.
     pub(crate) fn bind_cell(
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-        holds: PortType,
     ) -> Result<Option<usize>, WriteError> {
         let Some(&i) = self.by_name.get(name) else {
             return Ok(None);
         };
         let s = &mut self.slots[i];
-        WriteError::check_cell(&s.name, s.ty, holds)?;
-        s.cell = Some(cell);
-        s.seen = None;
+        WriteError::check_cell(&s.name, s.ty, cell.port_type())?;
+        s.bind(cell);
         Ok(Some(s.slot))
     }
 
     /// The cells this kernel's `shared` bindings are bound to.
     pub(crate) fn shared_cells(&self) -> Vec<crate::kernel::SharedCellEntry> {
+        self.bound_cells(|s| s.shared)
+    }
+
+    /// The cell of every slot `keep` selects that is bound to one.
+    fn bound_cells(
+        &self,
+        keep: impl Fn(&ExternSlot) -> bool,
+    ) -> Vec<crate::kernel::SharedCellEntry> {
         self.slots
             .iter()
+            .filter(|s| keep(s))
             .filter_map(|s| {
                 s.cell.as_ref().map(|cell| crate::kernel::SharedCellEntry {
                     name: s.name.clone(),
-                    port_type: s.ty,
                     cell: cell.clone(),
                 })
             })
@@ -631,9 +745,7 @@ impl Externs {
     /// took its value: one Acquire load per cell.
     pub(crate) fn cells_dirty(&self) -> bool {
         self.slots.iter().any(|s| match (&s.cell, s.seen) {
-            (Some(cell), seen) => {
-                Some(cell.revision.load(std::sync::atomic::Ordering::Acquire)) != seen
-            }
+            (Some(cell), seen) => Some(cell.revision()) != seen,
             (None, _) => false,
         })
     }
@@ -642,21 +754,24 @@ impl Externs {
     /// this kernel last read it: the value is stored and written
     /// through, and the slot is recorded for the kernel to mark dirty
     /// (`take_changed`).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn refresh_cells(&mut self, buffer: &mut [u64]) {
         for s in &mut self.slots {
             let Some(cell) = &s.cell else {
                 continue;
             };
-            if Some(cell.revision.load(std::sync::atomic::Ordering::Acquire)) == s.seen {
+            if Some(cell.revision()) == s.seen {
                 continue;
             }
             let (value, revision) = cell.snapshot();
             let was_counted = s.counted_unset();
             s.value = value;
             s.seen = Some(revision);
-            // Revision 0 is the value the cell was made with; any later
-            // one is a write, which seeds a register.
-            if revision > 0 {
+            // A cell a host made holds its register's start, and any
+            // publication seeds a register; a kernel's own cell at
+            // revision 0 holds the binding's default only.
+            if cell.is_seeded() {
                 s.seeded();
             }
             self.unset_read = track_unset(self.unset_read, was_counted, s);
@@ -788,10 +903,21 @@ impl Externs {
         if let Some(&i) = self.by_name.get(name) {
             return Some(self.slots[i].reported);
         }
-        self.input_names
-            .iter()
-            .any(|n| n == name)
-            .then_some(PortType::U64)
+        // A coordinate: `u64`, or the register type it was declared.
+        let index = self.input_names.iter().position(|n| n == name)?;
+        Some(
+            self.scope
+                .coordinate_layout
+                .get(index)
+                .map_or(PortType::U64, |&(_, ty)| ty),
+        )
+    }
+
+    /// The type a write to the extern `name` is held to: its slot's, or
+    /// the type of the cell the slot is bound to (`ExternSlot::writes`).
+    /// `None` for a name that is no extern.
+    pub(crate) fn write_type(&self, name: &str) -> Option<PortType> {
+        self.by_name.get(name).map(|&i| self.slots[i].writes)
     }
 
     /// How input `name`'s type was established (input_variance.md §3).
@@ -819,9 +945,12 @@ impl Externs {
         self.scope.transit_cells = cells;
     }
 
-    /// The cells this kernel's own `shared` slots hold, plus the ones
-    /// it carries forward: every cell a descendant could bind to,
-    /// which is what "in scope" means.
+    /// The cells this kernel's own slots hold, its `shared` bindings'
+    /// and the ones a binder bound its externs to, plus the ones it
+    /// carries forward: every cell a descendant could bind to, which is
+    /// what "in scope" means. A parent's broadcast cell is among them
+    /// with its role (`CellRole::Broadcast`), so a descendant binds it
+    /// read-only and no builder takes it for a register.
     pub(crate) fn cells_in_scope(&self) -> Vec<crate::kernel::SharedCellEntry> {
         let mut by_name: HashMap<String, crate::kernel::SharedCellEntry> = self
             .scope
@@ -829,7 +958,7 @@ impl Externs {
             .iter()
             .map(|e| (e.name.clone(), e.clone()))
             .collect();
-        for entry in self.shared_cells() {
+        for entry in self.bound_cells(|_| true) {
             by_name.insert(entry.name.clone(), entry);
         }
         by_name.into_values().collect()
@@ -910,15 +1039,25 @@ impl Externs {
     /// Write every extern into the buffer, and mark the unset ones in
     /// `none` where the kernel keeps a mask; returns whether any is
     /// unset. What a build and a reset do.
-    pub(crate) fn seed(&self, buffer: &mut [u64], mut none: Option<&mut [bool]>) -> bool {
-        let mut any_none = false;
+    pub(crate) fn seed(&self, buffer: &mut [u64], none: Option<&mut [bool]>) -> bool {
         for s in &self.slots {
             write_through(s, buffer);
+        }
+        match none {
+            Some(mask) => self.mark_unset(mask),
+            None => self.any_unset(),
+        }
+    }
+
+    /// Mark each extern's first slot in `none` as unset or not, as the
+    /// externs now stand, and return whether any is unset. The rest of
+    /// the mask is the caller's: a build and a reset start it clear.
+    pub(crate) fn mark_unset(&self, none: &mut [bool]) -> bool {
+        let mut any_none = false;
+        for s in &self.slots {
             let unset = s.value == Value::None;
             any_none |= unset;
-            if let Some(mask) = none.as_deref_mut() {
-                mask[s.slot] = unset;
-            }
+            none[s.slot] = unset;
         }
         any_none
     }
@@ -1016,10 +1155,12 @@ impl Externs {
         }
     }
 
-    /// The one write rule of every engine (`WriteError::check`): the
+    /// The one write rule of every engine (`WriteError::admit`): the
     /// value is a stored form of the declared type (a carrier's
     /// bit-stuffed forms included) and fits it, or is `None`, which
-    /// clears the extern.
+    /// clears the extern, and it is held under the type's carrier. A
+    /// slot bound to a cell is held to the cell's type, the register's
+    /// (`ExternSlot::writes`).
     fn set_slot(
         &mut self,
         i: usize,
@@ -1027,7 +1168,17 @@ impl Externs {
         buffer: &mut [u64],
     ) -> Result<(usize, bool), WriteError> {
         let s = &mut self.slots[i];
-        WriteError::check(&s.name, s.ty, &value)?;
+        // A slot bound to a parent's broadcast cell reads the parent's
+        // output, which only the parent's pulls write.
+        if s.cell
+            .as_ref()
+            .is_some_and(|cell| cell.role() == crate::kernel::CellRole::Broadcast)
+        {
+            return Err(WriteError::ReadOnly {
+                slot: s.name.clone(),
+            });
+        }
+        let value = WriteError::admit(&s.name, s.writes, value)?;
         let was_counted = s.counted_unset();
         s.value = value;
         // A `shared` binding's slot writes through its cell, so every
@@ -1037,7 +1188,10 @@ impl Externs {
             // The revision recorded is this write's own: one another
             // holder publishes after it is newer, and is taken at the
             // next refresh.
-            s.seen = Some(cell.publish(s.value.clone()));
+            //
+            // Unchecked: the value passed the check above against
+            // `writes`, which is this cell's type (`ExternSlot::bind`).
+            s.seen = Some(cell.publish_established(s.value.clone()));
         }
         s.seeded();
         write_through(s, buffer);

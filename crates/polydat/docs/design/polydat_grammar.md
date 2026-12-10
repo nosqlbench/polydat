@@ -186,7 +186,11 @@ is an ordinary function call, not special syntax.
 ### 2.1 Integer literals
 
 Decimal and `0x`/`0X` hexadecimal only (no binary or octal). Integer
-literals have type `u64`.
+literals have type `u64`, except as the starting value of a typed slot,
+an extern's default (§[12](#sec-externs)) or a typed `shared` cell's
+initializer (§[5.2](#sec-shared-typed)): there an integer literal,
+possibly negated (`-1`), is a value of the declared type, any integer
+type or any float type.
 
 ```polydat
 decimal := 1000
@@ -205,7 +209,10 @@ A digit run becomes a float only when a `.` is **followed by a digit**.
 This is what disambiguates a float from a field access: `1.0` is the
 float one; `1.foo` is `1` `.` `foo`; `.5` is `.` then `5`; `1.` is `1`
 then `.`. Scientific notation (`1e10`, `2.5e3`, `3.14e-2`) is supported,
-with or without a decimal point. Float literals have type `f64`.
+with or without a decimal point. Float literals have type `f64`, except
+as the starting value of a typed slot (§[12](#sec-externs),
+§[5.2](#sec-shared-typed)), where a float literal, possibly negated, is
+a value of the declared float type, `f16`, `f32` or `f64`.
 
 ```polydat
 pi := 3.14
@@ -328,26 +335,33 @@ radix of `0` means unbounded. Paired AST builder:
 ## 4. Inputs
 
 `input name: type` declares a per-cycle coordinate slot driven by
-`set_inputs`. Every coordinate is a `u64`: `set_inputs` positions it
-with one, and it holds no value of another type. The type annotation is
-**optional**, and where it is written it is `u64`; it documents the
-declaration and changes nothing. Any other annotation (`input d: u8`,
-`input d: f64`, `input d: str`, `input d: dyn`) is refused when the
-program is built, naming the input and the type
-([input_variance.md](input_variance.md) §3): a reader typed by it would
-take the coordinate's `u64` for a value of that type. A program that
-wants a coordinate as another type converts it
-(`d8 := __u64_to_u8(d)`, which fails on a value past the type's range),
-and a value of another type that a host writes by name is an `extern`
-(§[12](#sec-externs)). The parser accepts any type keyword here; the
-refusal is the compiler's. One annotation besides `u64` builds: a
-register word (`input packet: reg_i32x4`), the packet of an explicit
-register graph, which the slot surface positions as two `u64` slots
-([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5).
+`set_inputs`. A coordinate is one of two kinds
+([input_variance.md](input_variance.md) §3):
+
+- A **`u64` coordinate**, declared with no type or with `u64`. The
+  annotation is **optional**; written, it documents the declaration and
+  changes nothing. `set_inputs` positions it with one `u64`.
+- A **register coordinate**, declared with a register type: `reg128` or
+  one of the `reg_*` lane views (§[15](#sec-types)). It holds one
+  128-bit register word under that view, and `set_inputs` positions it
+  with two `u64` values, the low limb then the high. It is the packet
+  of an explicit register graph
+  ([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5).
+
+A coordinate holds no value of another type. Any other annotation
+(`input d: u8`, `input d: f64`, `input d: u128`, `input d: str`,
+`input d: dyn`) is refused when the program is built, naming the input
+and the type: a reader typed by it would take the coordinate's words
+for a value of that type. A program that wants a coordinate as another
+type converts it (`d8 := __u64_to_u8(d)`, which fails on a value past
+the type's range), and a value of another type that a host writes by
+name is an `extern` (§[12](#sec-externs)). The parser accepts any type
+keyword here; the refusal is the compiler's.
 
 ```polydat
 input cycle: u64
 input thread
+input packet: reg_i32x4
 ```
 
 The declaration may be **omitted entirely**. A name a program
@@ -464,9 +478,15 @@ A `shared` binding may carry a type annotation between the name and
 `:=`. The annotation pins the cell's type for the cell's lifetime
 ([Scope Model](scope_model.md) §6.1: a cell keeps one `PortType` and a
 write never changes it), so the cell's type does not depend on literal
-inference (`1` versus `1.0`). An integer literal initializer
-widens to an `f64`-annotated cell; any other mismatch between the
-initializer's type and the annotation is a compile error at the
+inference (`1` versus `1.0`). A literal initializer is a value of the
+annotated type by the rule of an extern's default (§[12](#sec-externs)):
+an integer literal, possibly negated, of any integer or float type, a
+float literal, possibly negated, of any float type, a string literal of
+`str`, and `true` or `false` of `bool`. A literal outside a narrow
+type's range is refused at the build, as an extern's default is
+(`shared s: u8 := 256`). A computed initializer has the type of its
+expression, which must be the annotated type. Any other mismatch between
+the initializer and the annotation is a compile error at the
 declaration. The annotation is accepted **only** on `shared` bindings,
 because only a `shared` binding has a cell whose type an annotation can
 pin; on any other binding it is a parse error pointing at
@@ -475,7 +495,10 @@ the canonical projection.
 
 ```text
 shared total: f64 := 0          # a float cell, initialised from an integer literal
+shared level: u8 := 255         # a u8 cell
+shared delta: i64 := -1         # an i64 cell
 shared status: str := "init"
+shared small: u8 := 256         # REJECTED at the build: 256 exceeds u8::MAX
 const scale: f64 := 1           # REJECTED: annotation only on `shared`
 shared count: u64 := 1.5        # REJECTED: initializer does not match the annotation
 ```
@@ -878,6 +901,51 @@ extern balance: f64 = 0.0
 extern session_id: u64 = 0
 ```
 
+A default is a literal, and is a value of the declared type, held in
+the type's carrier ([Type System](type_system.md) §1, §2.1):
+
+- an integer literal, possibly negated, for every integer type, `u8` to
+  `u64`, `i8` to `i64`, `u128` and `i128`, and for every float type;
+- a float literal, possibly negated, for `f16`, `f32` and `f64`, an
+  `f32` or `f16` default being the `f64` converted as
+  `convert::to_port` converts one;
+- a string literal for `str`, and `true` or `false` for `bool`;
+- for a `dyn` extern, the literal in its own type: a non-negative
+  integer as a `u64`, a float as an `f64`, a string, a boolean.
+
+A float literal is no default of an integer type, and a number no
+carrier of the type holds is refused at compile (`-1` for any unsigned
+type, `9223372036854775808` for `i64`). A default is held to the
+declared type by the rule of every typed write
+([Input Variance](input_variance.md) §6): a literal outside a narrow
+type's range is refused at the build with `WriteError::OutOfRange`'s
+words, as a host's write of the same value is.
+
+```polydat compile
+input cycle: u64
+extern level: u8 = 255
+extern offset: i64 = -1
+extern ratio: f32 = 1.5
+extern weight: f64 = 2
+extern low: i8 = -128
+```
+
+```text
+extern level: u8 = 256      # REJECTED at the build: value 256 exceeds u8::MAX (255)
+extern low: i8 = -129       # REJECTED at the build: value -129 out of i8 range [-128, 127]
+extern level: u8 = -1       # REJECTED: value -1 is outside the range of u8
+extern count: u64 = 1.5     # REJECTED: a float literal is not a value of type u64
+```
+
+A host's `name=value` assignment (the `polydat` binary's bare
+`name=value` argument or `--set`, `transform::assign_values`) makes the
+text the extern's default, as a string literal, and a string literal
+default of a type other than `str` and `dyn` is converted to the
+declared type by the catalog's adapter from `str`
+(`convert::to_port`): `d=255` for `extern d: u8` is the `u8` 255, and
+`d=256` is refused at compile with the adapter's words ("cannot convert
+str to u8: … number too large to fit in target type").
+
 ---
 
 <a id="sec-modules"></a>
@@ -1187,7 +1255,27 @@ is refused with an error naming the measure and its parameters. A continuous sou
 projects only under a sampling order, per the order rules below.
 A depth-0 comma starts a new clause only
 when followed by `<ident> in`, so value-list and argument commas stay
-inside one clause. Tuple clauses `(a, b) in (…)` zip in parallel;
+inside one clause.
+
+Every split of the comprehension text (at `where` and `order`, at
+clause commas, at ` in `, at a list's or a call's commas, at a
+measure's ` on `, at a range's `..`) reads a string literal by one
+rule, the expression grammar's: a string opens at a `"` or `'`, a `\`
+inside it escapes the character after it, and it closes at the next
+unescaped quote of its kind. A keyword, a comma or a bracket inside a
+string therefore splits nothing: `w in "a where b"` is a string
+comprehension of three tokens, `w in "x", "a order lex/1"` a list of
+two strings, and `where {w} != "x\" where \"y"` one comparison with the
+string `x" where "y`. A string's value reads the expression grammar's
+escapes (`\n`, `\t`, `\\`, and the delimiting quote), in a source and
+in a predicate alike. Text of any characters is read at character
+boundaries, so a multi-byte character anywhere in it is a character
+like any other. An unbracketed list may hold quoted strings,
+`"x", "y"`, the same list as `["x", "y"]`. A measure's parameters each
+have a domain (a mean is any finite number; a stddev, rate, scale,
+shape, alpha and beta are greater than 0), and one outside it is a
+parse error naming the measure, the parameter, the domain and the
+value (comprehension_forms.md §3.1). Tuple clauses `(a, b) in (…)` zip in parallel;
 `zip_truncate(…)` and `zip_cycle(…)` choose the zip mode.
 
 `where <predicate>` keeps the tuples for which the predicate is true.
@@ -1261,8 +1349,12 @@ value, `outer`, which is the order `shells` walks when no origin is
 written (the shells around the lattice center, from the outermost
 inward; comprehension_forms.md §3.6), so `shells(origin=outer, depth=3)`
 is `shells/3`; any other origin is a parse error. A keyword the
-strategy does not read, or a value that is not a whole number where
-one is expected, is a parse error and never dropped. The set is closed: a name outside it is a parse error that lists
+strategy does not read, a keyword given twice, a positional argument
+the strategy does not take (only `space_filling` takes one, the
+strategy it names), or a value that is not a whole number where one is
+expected, is a parse error and never dropped; whether a `seed` is
+accepted is decided from the strategy that runs, so
+`space_filling(halton, seed=3)` is refused. The set is closed: a name outside it is a parse error that lists
 the set and says so, and there is no form that names a function of the
 author's own. An order after a `where` ranks only the tuples that pass,
 by their positions in the unfiltered space, and keeps its truncation's
@@ -1287,9 +1379,12 @@ Each element name is typed at compile time from its source:
 | `partitions(...)`, `subdivide(...)`, a cursor's `<cursor>.partitions` | `ext` carrying `Partition` |
 | A generator node call | the node's declared return type |
 | A bound `Streamer` used as a source | `Streamer` |
+| A wire of the enclosing scope, or an element an earlier clause binds (`for p in xs, q in p`) | what the value yields: a scalar itself, a vector's lanes (`f64` or `i64`), a `json` value's elements as `json`, a string's tokens as `dyn` |
 
 An integer among floats widens the element to `f64`; a list mixing
-numbers and strings is a compile error.
+numbers and strings is a compile error. The full table, with ranges
+over computed bounds and projections, is
+[The for Construct](for_traversal.md) §3.3.
 
 ```polydat compile
 input cycle: u64

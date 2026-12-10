@@ -135,11 +135,15 @@ The evaluation rule is the same on all four engines
 - A step is current until an input in its provenance changes.
 - A volatile step runs again at every read whose cone reaches
   it, and at most once within one read.
-- Compile-constant nodes are folded once at build.
+- Compile-constant nodes are folded once at build. A source built
+  for more than one engine (a `for` body, a scope module, a tile's
+  projection body) is folded by the first build, and every later
+  build takes the folded values from the source's record
+  ([engines.md](engines.md) §3.1).
 - A `const` is evaluated once, at initialization.
 - A side channel runs only when it is not current, in every
-  provenance mode; a compile-constant one runs once, at build
-  ([engines.md](engines.md) §3.1).
+  provenance mode; a compile-constant one runs once, when its
+  source is first built ([engines.md](engines.md) §3.1).
 - `set_inputs` writes the coordinate prefix.
 - `pull` evaluates the named output's cone and nothing else.
 
@@ -241,7 +245,11 @@ engines use the same classification: the compile-constant nodes
 run once when the kernel is built, and their slots hold the
 folded values from then on. The `ConstantFolded` compile event
 is recorded for the same nodes with the same values on all four
-engines.
+engines. Phase 2 runs once per source: a build given the fold
+record of a source that an earlier build already folded takes
+each recorded value in place of evaluating the node, on the
+interpreter and on the compiled engines alike, and Phase 3 and
+the events are the same ([engines.md](engines.md) §3.1).
 
 Type adapter nodes (`__u64_to_f64`, etc.) are folded like any
 other node. A chain such as `ConstU64(42) → __u64_to_f64 → sin`
@@ -426,11 +434,18 @@ starting value. A literal is the slot's default. Any other
 expression compiles to the output `__init_x` and a `ConstInit`
 record with `register` set, whose `slot` is the register's own
 input `x`. The declaring kernel's initialization evaluates it once,
-in dependency order with the consts, and writes it through the
-register only while the register's cell is unwritten (its revision
-is 0). A child attached to the register, a register attached from
-a host with `attach_shared_cell`, and a second `Kernel::init`
-therefore never seed it again. A starting value that reads a
+in dependency order with the consts, and seeds the register only
+while the register's cell is not seeded
+(`SharedCellInner::is_seeded`). A cell a host makes is seeded from
+the start, holding the host's value; a kernel's own cell is seeded
+by its first publication or by this seed. The test and the seed
+are one step under the cell's lock. A child attached to the
+register, a register attached from a host with
+`attach_shared_cell`, a second `Kernel::init`, and kernels sharing
+the register that initialize on different threads at once
+therefore never seed it again, and a seed never overwrites a
+publication made before it. A slot a binder bound to a parent's
+broadcast cell is not seeded at all. A starting value that reads a
 coordinate is refused at build, for the reason a const that reads
 one is.
 
@@ -541,11 +556,15 @@ Consumer pulls a binding that reads {user_name}
 External-write inputs keep their values across `set_inputs()`
 calls, which write only the leading coordinate-input prefix. A
 host resets the non-coordinate inputs to their declared
-defaults at a scope boundary with
+defaults at a scope boundary with `Kernel::reset_inputs`, on any
+engine, or on the interpreter's raw state with
 `PolydatState::reset_inputs_from`, normally passing
-`program.coord_count()`. Cell-bound inputs are skipped, because
+`program.coord_count()`. A reset is a put of each default, compared
+with nothing, so what reads an input is not current after it whatever
+the input held. Cell-bound inputs are skipped, because
 their lifecycle is controlled by the scope that owns the shared
-cell. Rebuilding or invalidating the whole state also restores
+cell, and `reset_inputs` leaves a const's slot as initialization left
+it. Rebuilding or invalidating the whole state also restores
 ordinary inputs to their defaults.
 
 Hosts give external writes their own application-level names;

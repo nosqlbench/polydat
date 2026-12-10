@@ -88,7 +88,8 @@ cycle 2: user_id=348110 score=0.219 label=user-348110
 
 `set_inputs` takes one value per coordinate (the program's `input`
 declarations, in the order they are declared) and writes them into the
-kernel. Writing a coordinate is a change of it whatever the value: no
+kernel. (A coordinate declared with a register type is two values; see
+below.) Writing a coordinate is a change of it whatever the value: no
 engine compares the value with the one it replaces, so every step that
 reads a coordinate written is evaluated again, and a step that reads
 none of them is not. A host whose coordinates do not all move together
@@ -106,7 +107,7 @@ kernel.set(region, Value::Str("eu-west".into()))?;
 // Several at once, each a reference with its value:
 kernel.assign(&[cycle.to(8), region.to(Value::Str("ap-south".into()))])?;
 // Or bound to this kernel and to a fixed set of its inputs:
-let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &["region"])?;
+let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &[], &["region"])?;
 drive.put(&[9]);
 let id = drive.kernel().pull("user_id");
 ```
@@ -116,6 +117,37 @@ neither is written as the other, and a reference is good for every
 kernel of the program it was resolved on. An `Assigner` holds its
 kernel and resolves its own references on it, so it writes to no
 other; `into_put` turns it into a closure of the coordinates' values.
+Its three lists are the `u64` coordinates, the register coordinates
+and the externs to bind.
+
+A coordinate is a `u64` unless it is declared with a register type
+(`input packet: reg_i32x4`, `reg128`, and the other `reg_*` views). A
+register coordinate holds one 128-bit word, and is a kind of its own:
+
+```rust
+use polydat::ast::Bits128;
+
+// input cycle: u64
+// input packet: reg_i32x4
+let packet = kernel.register_coordinate("packet")?; // a RegisterCoordinateRef
+kernel.put_register(packet, Bits128::from_lanes_i32([1, 2, 3, 4]));
+kernel.assign(&[cycle.to(8), packet.to(Bits128([lo, hi]))])?;
+let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &["packet"], &[])?;
+drive.put(&[9]);                                    // the u64 coordinates
+drive.put_registers(&[Bits128::from_lanes_i32([5, 6, 7, 8])]);
+// The flat form: one value per u64 coordinate, two per word, low limb first.
+kernel.set_inputs(&[10, lo, hi]);
+```
+
+It is one entry of `input_names` and one coordinate of `coord_count`,
+and two values of the flat form `set_inputs` takes, whose length is
+`coord_slots()`. `input_value_at` reports it as a
+`Value::Reg128(limbs, lanes)` under the lanes of its declared type, and
+it starts as the zero word. The two kinds of coordinate are different
+types too: `coordinate("packet")` and `register_coordinate("cycle")`
+are errors that name the method to use, so a `put` cannot write one
+limb of a word. A put of the word alone leaves the steps that read
+only `cycle` current, and the reverse.
 When it is bound, the kernel's engine works out once everything the
 bound coordinates invalidate between them, so `drive.put(&[…])` writes
 the registers and marks that set in one pass: it is the cheapest way to
@@ -166,6 +198,62 @@ cycle 4 by index: user_id=603978 score=0.869 label=user-603978
 `output_index` returns `None` for a name the program does not bind.
 `pull_at` with an index past the last output panics; like a typed
 accessor on the wrong variant, that is a host bug.
+
+Each `pull` and each `pull_at` is a read of its own. A host that reads
+the same few outputs every cycle binds them as a set and reads the set:
+an `Accessor` is bound to one kernel and to the outputs named, resolves
+each once, and has the kernel's engine work out once what reading them
+together takes. `pull_into` then reads them all as one read, into a
+vector the host keeps and reuses, in the order they were named. An
+`Assigner` takes a set of outputs too, with `reading`, so a host that
+puts and then reads every cycle does both through one object.
+
+```rust
+use polydat::kernel::{Accessor, Assigner};
+
+let mut reads = Accessor::bind(kernel.as_mut(), &["user_id", "score", "label"])?;
+let mut row: Vec<Value> = Vec::new();
+for cycle in [5u64, 6] {
+    reads.kernel().set_inputs(&[cycle]);
+    reads.pull_into(&mut row);
+    println!(
+        "cycle {cycle} as a set: user_id={} score={:.3} label={}",
+        row[0].as_u64(), row[1].as_f64(), row[2].as_str()
+    );
+}
+// Put, then read, through one bound object.
+let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &[], &[])?
+    .reading(&["user_id", "label"])?;
+for cycle in [7u64, 8] {
+    drive.put(&[cycle]);
+    drive.pull_into(&mut row);
+    println!(
+        "cycle {cycle} put and read: user_id={} label={}",
+        row[0].as_u64(), row[1].as_str()
+    );
+}
+```
+
+```text
+cycle 5 as a set: user_id=358618 score=0.270 label=user-358618
+cycle 6 as a set: user_id=110592 score=0.452 label=user-110592
+cycle 7 put and read: user_id=374487 label=user-374487
+cycle 8 put and read: user_id=357622 label=user-357622
+```
+
+One read is the unit the runtime model counts in
+([runtime_model.md](../design/runtime_model.md), Terms): a step that
+two outputs of the set share runs once in it, and so does a step that
+runs at every read, such as a clock or a `volatile` binding, where
+pulling the two outputs one after the other runs it twice. An output
+that is not in the set is not evaluated. The values are the ones `pull`
+returns, each an owned `Value`. A name the kernel does not bind is
+refused when the set is bound, with a `ReadError::UnknownOutput` that
+lists the kernel's outputs. A single output has a reference of its own
+as an input has: `kernel.output("label")?` gives an `OutputRef`, which
+carries the output's type, and `kernel.read(output)` reads it. While an
+`Accessor` or an `Assigner` lives it holds the kernel, which is reached
+through its `kernel()`.
 
 The other compile entry points differ from `compile_polydat_kernel` in
 what they take and what they return:
@@ -923,7 +1011,17 @@ engine refuses an extern of a 128-bit integer or register word type. A
 `shared` binding runs on all four engines with the interpreter's cell:
 `shared_cells` on a kernel lists its cells, and `attach_shared_cell`
 binds one kernel's cell into another, so both read and write one
-register.
+register. A cell has the type of its binding for life
+(`SharedCellEntry::port_type`), and `attach_shared_cell` takes a cell
+only on a `shared` binding of that type; any other is
+`SharedCellError::CellType`, naming the binding, its type and the
+cell's. A host that holds a cell can write the register itself with
+`SharedCellEntry::publish(value)`, which returns the revision it made,
+or the error a typed write gives (`WriteError::TypeMismatch`,
+`WriteError::OutOfRange`) for a value the cell's type does not hold,
+and then changes nothing. A host makes a cell of its own, to attach to
+several kernels, with
+`SharedCellInner::standalone(name, port_type, initial)`.
 
 On all four engines, `pull` evaluates the output's cone and nothing
 more. A side channel in the cone fires when the output is pulled and
@@ -1019,7 +1117,10 @@ both ran on the same thread. Five consequences follow:
   extern, on every engine
   ([The Runtime Model](../design/runtime_model.md), Terms). A
   row of nothing but constants is a compile-constant step: it is emitted
-  once, when the program is built, and no pull emits it again. A host that
+  once, when the program is built, and no pull emits it again. In a `for`
+  body, a scope module, or a tile's projection body it is emitted once as
+  well, when that source is first built, whichever engine the activations,
+  instances, or renders then run on. A host that
   wants a row at every pull whatever changed declares the binding
   `volatile`, which runs it at every read. The binary does: `--emit` appends `volatile __emit := emit_row(...)`, so
   `polydat run` emits one row per cycle on every engine, also when

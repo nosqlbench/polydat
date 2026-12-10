@@ -140,16 +140,25 @@ fn json_merge(
 // Serialization: JSON ↔ String
 // =================================================================
 
-/// Serialize a JSON value to a compact string.
+/// A JSON value as text: a JSON string is its own text, and any other
+/// value (an object, an array, a number, a boolean, `null`) is its
+/// compact serialization.
 ///
 /// Signature: `json_to_str(input: json) -> (str)`
 ///
 /// Workload-callable AND the auto-adapter the assembly phase inserts
 /// on Json → Str boundaries; `compile::assembly` constructs the
-/// `JsonToStr` struct for the auto-adapter slot.
+/// `JsonToStr` struct for the auto-adapter slot, and
+/// [`crate::convert::to_port`] reaches it through the boundary
+/// catalog. So `"abc"` held as JSON converts to `abc`, the same text a
+/// tile writes for it in a text position (polytile.md §4.3,
+/// type_system.md §3).
 #[crate::polydat_node(category = Conversions)]
 fn json_to_str(input: &serde_json::Value) -> String {
-    input.to_string()
+    match input {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// Serialize a JSON value to a pretty-printed string.
@@ -746,6 +755,23 @@ mod tests {
         let s = out[0].as_str();
         assert!(s.contains("\"a\":1") || s.contains("\"a\": 1"));
         assert!(s.contains("\"b\":\"hello\"") || s.contains("\"b\": \"hello\""));
+    }
+
+    #[test]
+    fn json_to_str_gives_a_json_string_its_own_text() {
+        let node = JsonToStr::new();
+        for (input, want) in [
+            (json!("it's \"quoted\""), "it's \"quoted\""),
+            (json!(""), ""),
+            (json!([1, "a"]), "[1,\"a\"]"),
+            (json!(2.5), "2.5"),
+            (json!(true), "true"),
+            (json!(null), "null"),
+        ] {
+            let mut out = [Value::None];
+            node.eval(&[Value::Json(std::sync::Arc::new(input))], &mut out);
+            assert_eq!(out[0].as_str(), want);
+        }
     }
 
     #[test]

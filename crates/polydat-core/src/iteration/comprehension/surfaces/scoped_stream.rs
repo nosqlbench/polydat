@@ -55,23 +55,28 @@ impl<K: KernelScope> ScopedKernelStream<K> {
     /// 3. Return the wrapped instance.
     ///
     /// The coordinate stream's error, where it is found, ends this
-    /// stream the same way.
+    /// stream the same way. A tuple the parent's `scope` refuses is
+    /// [`RuntimeError::ScopeBind`], naming the tuple; the stream has
+    /// already moved past it, so the next `advance` binds the next
+    /// tuple.
     pub fn advance(&mut self) -> Result<Option<ScopedKernelInstance<K::Scoped>>, RuntimeError> {
-        Ok(self
-            .coord_stream
+        self.coord_stream
             .advance()?
-            .map(|coords| scope_once_with(&self.parent, &coords)))
+            .map(|coords| scope_once_with(&self.parent, &coords))
+            .transpose()
     }
 }
 
 impl<K: KernelScope> Iterator for ScopedKernelStream<K> {
     type Item = Result<ScopedKernelInstance<K::Scoped>, RuntimeError>;
 
-    /// The next instance or the error that ends the stream; after an
-    /// error, `None`.
+    /// The next instance, or the error of the coordinate stream that
+    /// ends the stream (after which `None`), or the
+    /// [`RuntimeError::ScopeBind`] of a tuple the parent's `scope`
+    /// refuses, which is followed by the next tuple's instance.
     fn next(&mut self) -> Option<Self::Item> {
         let coords = self.coord_stream.next()?;
-        Some(coords.map(|coords| scope_once_with(&self.parent, &coords)))
+        Some(coords.and_then(|coords| scope_once_with(&self.parent, &coords)))
     }
 }
 
@@ -88,8 +93,8 @@ mod tests {
 
     impl KernelScope for MockKernel {
         type Scoped = (String, Vec<(String, TupleValue)>);
-        fn scope(&self, coords: &Tuple) -> Self::Scoped {
-            (self.0.clone(), coords.bindings.clone())
+        fn scope(&self, coords: &Tuple) -> Result<Self::Scoped, crate::KernelError> {
+            Ok((self.0.clone(), coords.bindings.clone()))
         }
     }
 

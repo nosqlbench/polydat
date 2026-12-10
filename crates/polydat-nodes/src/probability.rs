@@ -423,7 +423,15 @@ fn blend(a: u64, b: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] mix: Con
 /// Str / etc.) through unchanged. The output port type tracks the
 /// first PolyWire arg's runtime port type via
 /// `OutputType::SameAsInput`.
-#[polydat::polydat_node(category = Probability)]
+///
+/// The fallback is of the value's type (`same_type`): its port is
+/// declared with the value's type, so the assembler adapts a fallback
+/// of another type through the catalog, as it does any mistyped wire,
+/// and refuses one the catalog has no adapter for (type_system.md
+/// §6.1). `default_or(rate, 1)` over an `f64` `rate` answers `1.0`, and
+/// `default_or(rate, "x")` is a `TypeMismatch` at the build, on every
+/// engine.
+#[polydat::polydat_node(category = Probability, same_type(value, fallback))]
 fn default_or(value: Value, fallback: Value) -> Value {
     if matches!(value, Value::None) {
         fallback
@@ -1051,7 +1059,7 @@ mod tests {
         // Macro-emitted `new(value_type, fallback_type)` — PolyWire
         // args contribute a `<argname>_type: PortType` ctor param
         // each.
-        let node = DefaultOr::new(PortType::Str, PortType::Str);
+        let node = DefaultOr::new(PortType::Str);
         let mut out = [Value::None];
         node.eval(
             &[Value::Str("alice".into()), Value::Str("fallback".into())],
@@ -1062,7 +1070,7 @@ mod tests {
 
     #[test]
     fn default_or_returns_fallback_when_none() {
-        let node = DefaultOr::new(PortType::Str, PortType::Str);
+        let node = DefaultOr::new(PortType::Str);
         let mut out = [Value::None];
         node.eval(&[Value::None, Value::Str("fallback".into())], &mut out);
         assert_eq!(out[0].as_str(), "fallback");
@@ -1070,7 +1078,7 @@ mod tests {
 
     #[test]
     fn default_or_works_with_u64() {
-        let node = DefaultOr::new(PortType::U64, PortType::U64);
+        let node = DefaultOr::new(PortType::U64);
         let mut out = [Value::None];
         // Non-None u64 passes through
         node.eval(&[Value::U64(42), Value::U64(0)], &mut out);
@@ -1112,7 +1120,7 @@ mod tests {
         // default_or wired to extern input + fallback
         asm.add_node(
             "greeting",
-            Box::new(DefaultOr::new(PortType::Str, PortType::Str)),
+            Box::new(DefaultOr::new(PortType::Str)),
             vec![
                 WireRef::node("__port_captured_name"),
                 WireRef::node("fallback"),

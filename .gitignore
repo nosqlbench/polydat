@@ -26,3 +26,6 @@ target
 
 # Local working notes, never committed
 /local/
+
+# Agent worktrees
+.claude/

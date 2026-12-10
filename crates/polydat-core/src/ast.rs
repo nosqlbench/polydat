@@ -279,6 +279,41 @@ pub enum RegLanes {
     F64x2,
 }
 
+impl RegLanes {
+    /// The lane view a register port type names: `Raw` for `reg128`,
+    /// the typed view for each `reg_*` type. `None` for a type that is
+    /// not a register word.
+    #[inline]
+    pub fn of(ty: PortType) -> Option<Self> {
+        Some(match ty {
+            PortType::Reg128 => RegLanes::Raw,
+            PortType::RegI8x16 => RegLanes::I8x16,
+            PortType::RegI16x8 => RegLanes::I16x8,
+            PortType::RegI32x4 => RegLanes::I32x4,
+            PortType::RegI64x2 => RegLanes::I64x2,
+            PortType::RegF16x8 => RegLanes::F16x8,
+            PortType::RegF32x4 => RegLanes::F32x4,
+            PortType::RegF64x2 => RegLanes::F64x2,
+            _ => return None,
+        })
+    }
+
+    /// The register port type that names this lane view.
+    #[inline]
+    pub fn port_type(self) -> PortType {
+        match self {
+            RegLanes::Raw => PortType::Reg128,
+            RegLanes::I8x16 => PortType::RegI8x16,
+            RegLanes::I16x8 => PortType::RegI16x8,
+            RegLanes::I32x4 => PortType::RegI32x4,
+            RegLanes::I64x2 => PortType::RegI64x2,
+            RegLanes::F16x8 => PortType::RegF16x8,
+            RegLanes::F32x4 => PortType::RegF32x4,
+            RegLanes::F64x2 => PortType::RegF64x2,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 /// A typed value on a wire: what a node reads and produces on the
 /// interpreter, and what a host sets and pulls on every engine.
@@ -418,12 +453,11 @@ impl PartialEq for Value {
             (Value::F64(a), Value::F64(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             // Arc-backed variants: pointer-eq fast path before
-            // any content compare. Hot per-cycle callers
-            // (notably `PolydatState::reset_inputs_from`'s
-            // "still at default?" probe) typically test a slot
-            // against a value that was Arc-cloned from the same
-            // source — `Arc::ptr_eq` is O(1) and lets the deep
-            // compare drop out of the per-cycle path.
+            // any content compare. A caller that compares a value
+            // with one Arc-cloned from the same source (a cell's
+            // snapshot against what it last saw) drops the deep
+            // compare: `Arc::ptr_eq` is O(1). No write or reset path
+            // compares the value it writes with the one it replaces.
             (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b) || a == b,
             (Value::Bytes(a), Value::Bytes(b)) => Arc::ptr_eq(a, b) || a == b,
             (Value::Json(a), Value::Json(b)) => Arc::ptr_eq(a, b) || a == b,
@@ -628,16 +662,7 @@ impl Value {
             Value::I64(_) => PortType::I64,
             Value::U128(_) => PortType::U128,
             Value::I128(_) => PortType::I128,
-            Value::Reg128(_, v) => match v {
-                RegLanes::Raw => PortType::Reg128,
-                RegLanes::I8x16 => PortType::RegI8x16,
-                RegLanes::I16x8 => PortType::RegI16x8,
-                RegLanes::I32x4 => PortType::RegI32x4,
-                RegLanes::I64x2 => PortType::RegI64x2,
-                RegLanes::F16x8 => PortType::RegF16x8,
-                RegLanes::F32x4 => PortType::RegF32x4,
-                RegLanes::F64x2 => PortType::RegF64x2,
-            },
+            Value::Reg128(_, v) => v.port_type(),
             Value::F64(_) => PortType::F64,
             Value::Bool(_) => PortType::Bool,
             Value::Str(_) => PortType::Str,
@@ -732,6 +757,62 @@ impl Value {
     #[inline(never)]
     fn fits_as_stuffed_form_of(&self, slot_type: PortType) -> bool {
         self.is_stuffed_form_of(slot_type) && self.fits_range(slot_type)
+    }
+
+    /// This value as a slot declaring `slot_type` holds it, when the
+    /// slot may take it ([`Self::fits_slot`]); `Err` hands the value
+    /// back when it may not.
+    ///
+    /// A slot holds one shape of value per type on every engine: the
+    /// type's carrier, which is what a compiled engine reads back from
+    /// the slot's bits (`marshal::decode_slot`). So a stored form under
+    /// another variant is taken under the carrier, with the same bits:
+    ///
+    /// - `u64` storage for a signed integer type becomes the `i64` with
+    ///   those bits, which is how a signed slot reads it
+    ///   ([`Self::as_i64`]): `U64(u64::MAX)` for an `i16` slot is
+    ///   `I64(-1)`;
+    /// - a register word under another lane view becomes the same word
+    ///   under the slot's view.
+    ///
+    /// Every other value a slot takes is its carrier already and is
+    /// returned as it is: the type's own variant, `None`, any value for
+    /// a `dyn` slot, `u64` storage for a narrower unsigned integer or a
+    /// narrow float's bit pattern, and `i64` storage for a narrower
+    /// signed integer. A node that reads the value by its variant (a
+    /// passthrough, `to_json`, a string's interpolation) then reads the
+    /// same value on every engine; a narrow float reaches an untyped
+    /// reader widened to `f64` ([`Port::untyped_reader`]), since its bit
+    /// pattern read by variant is an integer.
+    #[inline]
+    pub(crate) fn stored_as(self, slot_type: PortType) -> Result<Value, Value> {
+        if self.is_own_form_of(slot_type) {
+            return Ok(self);
+        }
+        self.stored_as_stuffed_form(slot_type)
+    }
+
+    /// [`Self::stored_as`] for a value that is not the slot type's own
+    /// form. Out of line, as [`Self::fits_as_stuffed_form_of`] is.
+    #[inline(never)]
+    fn stored_as_stuffed_form(self, slot_type: PortType) -> Result<Value, Value> {
+        if !self.fits_as_stuffed_form_of(slot_type) {
+            return Err(self);
+        }
+        Ok(match self {
+            Value::U64(bits)
+                if matches!(
+                    slot_type,
+                    PortType::I64 | PortType::I32 | PortType::I16 | PortType::I8
+                ) =>
+            {
+                Value::I64(bits as i64)
+            }
+            Value::Reg128(word, lanes) => {
+                Value::Reg128(word, RegLanes::of(slot_type).unwrap_or(lanes))
+            }
+            carrier => carrier,
+        })
     }
 
     /// The forms with nothing further to check: no value, a `dyn` slot,
@@ -1398,6 +1479,25 @@ pub struct Port {
     /// `pick`'s selector wires must be `Bool` while its value wires are
     /// polymorphic, and one flag per node cannot say that.
     pub accepts_any_type: bool,
+    /// Whether the node reads this port's value by its `Value` variant
+    /// alone, with no output of the node carrying the port's type: an
+    /// *untyped reader* (type_system.md §2.3), such as `to_json`,
+    /// `type_of`, a `printf` or string interpolation argument, a tile
+    /// hole, or a row the `polydat` binary emits.
+    ///
+    /// `f32` and `f16` have no `Value` variant of their own and are
+    /// carried as their bit pattern in `Value::U64`, which such a node
+    /// would read as an integer. So where a wire of either type feeds
+    /// an untyped reader, the assembler places the catalog's exact
+    /// widening to `f64` in front of it, and the node reads a
+    /// `Value::F64` holding the number, on every engine. Every other
+    /// type is carried in a variant that reads as its value.
+    ///
+    /// A passthrough's port is not an untyped reader even when it takes
+    /// any type: `identity`, `inspect` or `pick` hands its value on
+    /// under the port's type, so an `f32` stays the `f32` bit pattern
+    /// its readers and a host's `pull` expect.
+    pub untyped_reader: bool,
 }
 
 impl Port {
@@ -1410,6 +1510,7 @@ impl Port {
             wire_cost: WireCost::Data,
             constraint: None,
             accepts_any_type: false,
+            untyped_reader: false,
         }
     }
 
@@ -1417,6 +1518,13 @@ impl Port {
     /// [`Self::accepts_any_type`].
     pub fn any_type(mut self) -> Self {
         self.accepts_any_type = true;
+        self
+    }
+
+    /// This port, read by its value's variant alone, so a narrow float
+    /// reaches it widened to `f64`. See [`Self::untyped_reader`].
+    pub fn untyped_reader(mut self) -> Self {
+        self.untyped_reader = true;
         self
     }
 
@@ -1429,6 +1537,7 @@ impl Port {
             wire_cost: WireCost::Data,
             constraint: None,
             accepts_any_type: false,
+            untyped_reader: false,
         }
     }
 

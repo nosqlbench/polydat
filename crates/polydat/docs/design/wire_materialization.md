@@ -112,7 +112,7 @@ decide it. `materialize_wiring_from_outer` applies the forms in
 this order, and the first form that applies to a name binds it.
 The diagram shows the decision for one inner input slot `NAME`.
 
-![Decision chain for one inner input slot NAME: if a cell named NAME is visible at the outer scope, it is discarded when the inner scope declares const NAME and otherwise attached (form 1); else the value of outer.lookup is copied when NAME is an outer input slot or const output (form 2); else a computed outer output's broadcast cell is attached (form 3); else a value the outer lookup yields is copied once (form 4); else the registered extern resolver is asked, and failing that the declared default is kept (form 5)](../diagrams/wire_materialization-gradient.png)
+![Decision chain for one inner input slot NAME: if a cell named NAME is visible at the outer scope, it is discarded when the inner scope declares a value of its own for NAME and otherwise attached (form 1); else the value of outer.lookup is copied when NAME is an outer input slot or const output (form 2); else a computed outer output's broadcast cell is attached (form 3); else a value the outer lookup yields is copied once (form 4); else the registered extern resolver is asked, and failing that the declared default is kept (form 5)](../diagrams/wire_materialization-gradient.png)
 
 ### 1. Shared-cell cascade
 
@@ -133,8 +133,10 @@ readers which of the scope's cells have been written) per
 Inner writes are visible to the outer scope, and to siblings
 sharing the cell, on the next read, with no host-side refresh.
 
-A cell whose name the inner scope declares `const` is discarded:
-it is neither attached nor forwarded (transit suppression, below).
+A cell whose name the inner scope declares a value of its own
+for (a `const`, or an output no input slot of the name backs) is
+discarded: it is neither attached nor forwarded (transit
+suppression, below).
 A cell with no matching inner slot is stored on the inner kernel
 as a transit cell, so that a deeper descendant can attach it.
 
@@ -178,7 +180,20 @@ sets the cell's intent bit. Every consumer detects the change on
 its next read through the bulk-mask and per-cell revision compare
 protocol of
 [cross_fiber_invalidation.md](cross_fiber_invalidation.md).
-The inner side cannot write to this cell.
+The inner side cannot write to this cell. The cell is made a
+broadcast cell (`CellRole::Broadcast`), a role it keeps wherever
+it is carried, and on every engine a write to a slot bound to it
+is `WriteError::ReadOnly`, a host's `publish` to it is refused
+the same way, initialization never seeds it, and a subscope
+builder does not take it for a write-through target.
+
+The first ask for the cell gives it the outer output's current
+value, or `None` when the output is not current, under a lock;
+from then on every pull of the output publishes through the
+cell, whether or not an inner kernel still holds it, and a later
+ask returns the cell as it is
+([cross_fiber_invalidation.md](cross_fiber_invalidation.md)
+§3.1).
 
 This form materializes phase bindings that descendants reference
 (`load := add(cycle, 1)`) and any other computed binding that is
@@ -254,37 +269,60 @@ accordingly. As a result:
 
 ### Local-authoritative shadow (transit suppression)
 
-When an inner scope declares `const NAME := …` for a name that an
-outer scope in the chain *also* exports (as a folded constant or a
-passthrough output), the inner declaration becomes the
-authoritative writer of that name for its subtree. The chain must
-not pass the upstream value beyond this scope, or descendants
-would read it instead of the local declaration.
+When an inner scope declares a value of its own for a name that a
+scope further out in the chain *also* has (a `shared` register, a
+folded constant, a passthrough output), the inner declaration is
+the authoritative writer of that name for its subtree, whatever
+kind it is. The chain must not pass the upstream value beyond
+this scope, or descendants would read it instead of the local
+declaration.
+
+A scope declares a value of its own for `NAME` when it declares
+`const NAME := …`, or an output `NAME` that no input slot of the
+same name backs: a computed output such as `NAME := add(cycle, 1)`,
+whatever its modifier. An output an input slot backs, an `extern
+NAME` or a `shared NAME`, is that slot: the cell from further out
+is attached to it (form 1), so an `extern` reads the register
+above and a `shared` binding joins it, and the scope's subtree
+reads that one register through the slot.
 
 The materializer enforces this through **transit suppression**:
 during the cell cascade (step 1), any cell visible at the outer
-scope whose name matches a local `const` output is discarded. It
-is neither attached to a local slot nor forwarded to descendants.
-Step 2 then runs normally: for names that are not shadowed it
-copies the outer's view from `outer.lookup(name)` into the local
-slot, and for shadowed names it leaves the name to the local
-folded buffer, which the scope owns.
+scope whose name the inner scope declares a value of its own for is
+discarded. It is neither attached to a local slot nor forwarded to
+descendants. Step 2 then runs normally: for names that are not
+shadowed it copies the outer's view from `outer.lookup(name)` into
+the local slot; a `const` whose own expression yields `None` takes
+that copy through its same-named input (the conditional shadow);
+and the scope's own value reaches its children by the form its
+kind prescribes, a `const` by value copy (form 2) and a computed
+output through its broadcast cell, read-only below it (form 3). A
+child that binds the broadcast cell carries it to its own
+children on the slot it bound, so a grandchild that reads `NAME`
+reads the same cell. A scope that does not name `NAME` carries
+neither the shadowed cell nor the declaration below it: a computed
+output's broadcast cell is not transit.
 
 Every scope-tree node uses this mechanism: phases, op-templates,
 comprehensions, do-loops, and intermediate binding scopes. The
-synthesizer does not coordinate it; the materializer enforces it
-uniformly. The result is standard lexical shadowing: the closest
-declaration wins, transit cells stop at the first redeclaration,
-and the chain stays self-consistent.
+synthesizer does not coordinate it; the one binder every engine's
+child is bound by (`kernel::bind_under`, through
+`wire_child_under`) enforces it uniformly, so all four engines and
+every pairing of parent and child engine agree. The result is
+standard lexical shadowing: the closest declaration wins, transit
+cells stop at the first redeclaration, and the chain stays
+self-consistent.
 
 ### The gradient on the four engines
 
 The forms above describe the interpreter kernel's materializer.
 The same forms exist on the compiled engines through the `Kernel`
-trait, and the gradient holds on all four engines. Pure native,
-like the closure tier and native, makes an output's broadcast
-cell (form 3) on the first ask and publishes through it on every
-pull ([cross_fiber_invalidation.md](cross_fiber_invalidation.md)
+trait, and the gradient holds on all four engines. Every engine
+gives an output's broadcast cell (form 3) its current value or
+`None` at the first ask and publishes through it on every pull
+after; the interpreter seeds the cell at construction and the
+compiled engines make it at the first ask
+([cross_fiber_invalidation.md](cross_fiber_invalidation.md)
 §3.1). `shared` bindings are bound to cells on all four engines
 (`Kernel::attach_shared_cell`, `Kernel::shared_cells`), so a write
 through any kernel holding the cell is what the others read next.

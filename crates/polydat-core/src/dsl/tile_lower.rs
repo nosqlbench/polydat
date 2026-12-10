@@ -26,7 +26,8 @@ use crate::ast::PortType;
 use crate::compile::assembly::PolydatAssembler;
 use crate::iteration::comprehension::StreamerValue;
 use crate::library::tile_render::{
-    ChildSpec, HoleEncoding, HolePosition, HoleSource, TileOp, TileSpec,
+    ChildSpec, GeneratorRef, HoleEncoding, HolePosition, HoleSource, ScopeRead, TileOp, TileSpec,
+    clause_ordinals,
 };
 
 use super::ast::{Expr, ForSource, ForSourceKind, Statement, TileDef, TileOptions, TilePiece};
@@ -284,6 +285,20 @@ impl TileOrder {
                 Statement::Tile(tile) => {
                     let mut reads = BTreeSet::new();
                     collect_piece_refs(&tile.pieces, producers, &mut reads);
+                    // A composed name reads every wire it can spell.
+                    let mut sources = Vec::new();
+                    projection_sources(&tile.pieces, &mut sources);
+                    let composed: Vec<ComposedName> =
+                        sources.iter().flat_map(|s| composed_names(s)).collect();
+                    if !composed.is_empty() {
+                        reads.extend(
+                            statements
+                                .iter()
+                                .flat_map(declared_names)
+                                .filter(|name| composed.iter().any(|c| c.spells(name)))
+                                .map(str::to_string),
+                        );
+                    }
                     Some((at, tile, reads))
                 }
                 _ => None,
@@ -380,6 +395,39 @@ fn declares(stmt: &Statement, name: &str) -> bool {
         | Statement::ModuleDef(_)
         | Statement::Pragma { .. }
         | Statement::For(_) => false,
+    }
+}
+
+/// The wires `stmt` declares by name: a binding's targets, an extern's
+/// and a tile's names.
+fn declared_names(stmt: &Statement) -> Vec<&str> {
+    match stmt {
+        Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
+        Statement::ExternPort(p) => vec![p.name.as_str()],
+        Statement::Tile(t) => vec![t.name.as_str()],
+        _ => Vec::new(),
+    }
+}
+
+/// The source text of every projection among `pieces`, nested ones
+/// included.
+fn projection_sources(pieces: &[TilePiece], out: &mut Vec<String>) {
+    for piece in pieces {
+        match piece {
+            TilePiece::Static(_) | TilePiece::Hole(_) => {}
+            TilePiece::Projection { source, body, .. } => {
+                out.push(source.to_text());
+                projection_sources(body, out);
+            }
+            TilePiece::Branch {
+                then, otherwise, ..
+            } => {
+                projection_sources(then, out);
+                if let Some(o) = otherwise {
+                    projection_sources(o, out);
+                }
+            }
+        }
     }
 }
 
@@ -557,6 +605,10 @@ impl TileLowering {
                     let reference = |name: &str| self.reference_type(asm, name, None);
                     let elements =
                         super::traversal::element_types(&comprehension, &mut probe, &reference)
+                            .and_then(|elements| {
+                                check_union_arms(&comprehension, &elements, &mut probe, &reference)
+                                    .map(|()| elements)
+                            })
                             .map_err(|e| {
                                 format!(
                                     "tile '{}': projection `for {}`: {e}",
@@ -574,7 +626,7 @@ impl TileLowering {
                     // evaluator, which reads it as None.
                     let mut generators = Vec::new();
                     for ScopeClause {
-                        element: name,
+                        ordinal,
                         expr: expr_text,
                         placeholder,
                     } in generator_clauses(&comprehension)
@@ -607,9 +659,24 @@ impl TileLowering {
                                     source.to_text()
                                 )
                             })?;
-                        let idx = self.push_input(wire);
-                        generators.push((name, idx));
+                        let input = self.push_input(wire);
+                        generators.push(GeneratorRef {
+                            clause: ordinal,
+                            input,
+                        });
                     }
+                    // A composed name is known only once its leaves are
+                    // read, so its leaves and every wire it can spell
+                    // reach the render node as inputs and the
+                    // comprehension reads them by name, as a `for`
+                    // captures them when it opens.
+                    let reads = composed_reads(compiler, asm, &comprehension)
+                        .into_iter()
+                        .map(|name| ScopeRead {
+                            input: self.push_input(name.clone()),
+                            name,
+                        })
+                        .collect();
                     let mut ctx = BodyContext {
                         elements,
                         bindings: Vec::new(),
@@ -649,6 +716,11 @@ impl TileLowering {
                         .body_source_for(
                             &src,
                             &format!("tile '{}' :: projection body", self.tile_name),
+                            &format!(
+                                "tile '{}' projection body {}",
+                                self.tile_name,
+                                self.children.len()
+                            ),
                         )
                         .map_err(|e| format!("tile '{}': projection body: {e}", self.tile_name))?;
                     body.program_on(crate::Engine::Interpreter(crate::JitMode::Auto))
@@ -669,6 +741,7 @@ impl TileLowering {
                         sep: sep.clone().unwrap_or_else(|| default_sep.to_string()),
                         body: body_ops,
                         generators,
+                        reads,
                     });
                 }
             }
@@ -1041,6 +1114,13 @@ impl TileLowering {
     ) -> Result<(), String> {
         let elements = c.coordinate_names();
         for pred in filter_predicates(c) {
+            if let Some(composed) = composed_names(&pred).first() {
+                return Err(format!(
+                    "tile '{}': projection `for {text}`: predicate placeholder `{{{}}}` composes the name of a wire outside the comprehension; \
+                     a projection's predicate sees only its elements",
+                    self.tile_name, composed.text
+                ));
+            }
             for name in placeholder_names(&pred) {
                 if !elements.contains(&name) {
                     return Err(format!(
@@ -1086,15 +1166,18 @@ impl TileLowering {
         let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, Some(&*ctx));
         let reference = |name: &str| self.reference_type(asm, name, Some(&*ctx));
         let nested_elements =
-            super::traversal::element_types(&comprehension, &mut probe, &reference).map_err(
-                |e| {
+            super::traversal::element_types(&comprehension, &mut probe, &reference)
+                .and_then(|elements| {
+                    check_union_arms(&comprehension, &elements, &mut probe, &reference)
+                        .map(|()| elements)
+                })
+                .map_err(|e| {
                     format!(
                         "tile '{}': nested projection `for {}`: {e}",
                         self.tile_name,
                         source.to_text()
                     )
-                },
-            )?;
+                })?;
         // Generator expressions of the nested source read the scope's
         // wires; they must reach the body program too, and so must the
         // wire of a projection that is a whole source.
@@ -1141,6 +1224,11 @@ impl TileLowering {
         for r in placeholder_names(&source.to_text()) {
             self.cascade_ref(asm, r, ctx);
         }
+        // So must every wire a composed name of the nested source can
+        // spell, which the nested tile then reads by name.
+        for r in composed_reads(compiler, asm, &comprehension) {
+            self.cascade_ref(asm, r, ctx);
+        }
         // Every outer wire the nested body reads must reach the body
         // program; the nested tile then cascades it one level further.
         let mut refs = BTreeSet::new();
@@ -1157,7 +1245,18 @@ impl TileLowering {
             body: body.to_vec(),
             span: self.span,
         };
-        let text = render_template(std::slice::from_ref(&piece), &self.options);
+        // Written as it stands here: inside a JSON string its header is
+        // JSON string text, which the nested tile, declared `instring`
+        // below, reads back as such.
+        let at = TileOptions {
+            in_string: self.in_string,
+            ..self.options.clone()
+        };
+        let text = render_template(
+            std::slice::from_ref(&piece),
+            Some(self.encoding.as_str()),
+            &at,
+        );
         let name = format!("__b{}", ctx.counter);
         ctx.counter += 1;
         let defaults = TileOptions::default();
@@ -1232,24 +1331,12 @@ impl TileLowering {
         }
     }
 
-    /// Track whether static JSON text ends inside a string literal.
+    /// Track whether static JSON text ends inside a string literal, by
+    /// the rule the template parser follows too
+    /// ([`super::tile::json_string_state`]).
     fn track_string_state(&mut self, s: &str) {
-        if self.encoding != "json" {
-            return;
-        }
-        let mut escaped = false;
-        for c in s.chars() {
-            if self.in_string {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    self.in_string = false;
-                }
-            } else if c == '"' {
-                self.in_string = true;
-            }
+        if self.encoding == "json" {
+            self.in_string = super::tile::json_string_state(self.in_string, s);
         }
     }
 }
@@ -1361,8 +1448,10 @@ fn collect_piece_refs(
 /// A clause whose source is an expression over the scope a projection
 /// is written in.
 struct ScopeClause {
-    /// The element the clause binds.
-    element: String,
+    /// The clause's position in the comprehension
+    /// ([`clause_ordinals`]), which names it in the skeleton: the
+    /// element it binds does not, since union arms bind the same names.
+    ordinal: usize,
     /// The expression: a generator call, or the name a placeholder
     /// reads.
     expr: String,
@@ -1376,46 +1465,56 @@ struct ScopeClause {
 /// is a placeholder of one plain name, which reads what the bare name
 /// reads (comprehension_forms.md §3.1.5). A source that is one name an
 /// earlier clause of the same product binds reads that element, bare
-/// or as a placeholder, so it is the evaluator's, as it is in a `for`;
-/// so is a placeholder of a composed name.
+/// or as a placeholder, so it is the evaluator's, as it is in a `for`.
+/// A placeholder of a composed name is not a clause's wire: the wires
+/// it reads are read by name ([`composed_reads`]).
 fn generator_clauses(c: &crate::iteration::comprehension::Comprehension) -> Vec<ScopeClause> {
+    let ordinals = clause_ordinals(c);
     let mut out = Vec::new();
-    collect_scope_clauses(c, &[], &mut out);
+    collect_scope_clauses(c, &ordinals, &[], &mut out);
     out
 }
 
 /// [`generator_clauses`] under `prior`, the names the clauses before
 /// `c` in the products around it bind: what the evaluator holds in
-/// front of the scope when it reads `c`'s sources.
+/// front of the scope when it reads `c`'s sources. `ordinals` is every
+/// clause of the whole comprehension by its ordinal.
 fn collect_scope_clauses(
     c: &crate::iteration::comprehension::Comprehension,
+    ordinals: &[&crate::iteration::comprehension::Comprehension],
     prior: &[String],
     out: &mut Vec<ScopeClause>,
 ) {
     use crate::iteration::comprehension::Comprehension as K;
     use crate::iteration::comprehension::source::Source;
     let element = |read: &str| prior.iter().any(|name| name == read);
+    let ordinal = || {
+        ordinals
+            .iter()
+            .position(|clause| std::ptr::eq(*clause, c))
+            .expect("every clause has an ordinal")
+    };
     match c {
         K::Clause {
-            name,
             source: Source::Generator { expr, .. },
+            ..
         } => {
             if !element(expr.trim()) {
                 out.push(ScopeClause {
-                    element: name.clone(),
+                    ordinal: ordinal(),
                     expr: expr.clone(),
                     placeholder: false,
                 });
             }
         }
         K::Clause {
-            name,
             source: Source::WorkloadParamList { name: read, .. },
+            ..
         } => {
             let read = read.trim();
             if super::traversal::is_plain_name(read) && !element(read) {
                 out.push(ScopeClause {
-                    element: name.clone(),
+                    ordinal: ordinal(),
                     expr: read.to_string(),
                     placeholder: true,
                 });
@@ -1427,19 +1526,94 @@ fn collect_scope_clauses(
         K::Cartesian { children } => {
             let mut bound = prior.to_vec();
             for ch in children {
-                collect_scope_clauses(ch, &bound, out);
+                collect_scope_clauses(ch, ordinals, &bound, out);
                 bound.extend(ch.coordinate_names());
             }
         }
         K::Zip { children, .. } | K::Union { children } => {
             for ch in children {
-                collect_scope_clauses(ch, prior, out);
+                collect_scope_clauses(ch, ordinals, prior, out);
             }
         }
         K::Filter { child, .. } | K::Order { child, .. } => {
-            collect_scope_clauses(child, prior, out)
+            collect_scope_clauses(child, ordinals, prior, out)
         }
     }
+}
+
+/// Refuse a union an arm of which yields values its element never
+/// takes (polytile.md §5.4).
+///
+/// A union's element has the type its first arm gives it, in a
+/// projection as in a `for` (for_traversal.md §3.3), and a tuple is
+/// bound by the write rule every input follows, which converts nothing
+/// (type_system.md §3). An arm that yields values of a type that rule
+/// never admits to the element's slot, an `i64` vector's lanes beside
+/// an integer range for instance, is refused here: a `for` over the
+/// same comprehension fails every activation of that arm, and a render,
+/// which binds every tuple, would fail whenever the arm yields one. An
+/// arm whose values are typed as they are read (`dyn`), or whose type
+/// a value may or may not be written as, is left to the binding of each
+/// tuple, which reports a value the slot does not take as a `for`
+/// activation does. `elements` is the comprehension's element types.
+fn check_union_arms(
+    c: &crate::iteration::comprehension::Comprehension,
+    elements: &[(String, PortType)],
+    probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
+    reference: &dyn Fn(&str) -> Option<PortType>,
+) -> Result<(), String> {
+    use crate::iteration::comprehension::Comprehension as K;
+    match c {
+        K::Clause { .. } => Ok(()),
+        K::Union { children } => {
+            for (arm, child) in children.iter().enumerate().skip(1) {
+                for (name, ty) in super::traversal::element_types(child, probe, reference)? {
+                    let Some((_, slot)) = elements.iter().find(|(n, _)| *n == name) else {
+                        continue;
+                    };
+                    if carrier_of(ty).is_some_and(|value| !value.satisfies_slot(*slot)) {
+                        return Err(format!(
+                            "element '{name}' is {}, the type the union's first arm gives it, \
+                             and arm {} yields {} values, which a {} element never takes; a `for` \
+                             over this comprehension fails every activation of that arm, so give \
+                             the arms one element type",
+                            slot.to_keyword(),
+                            arm + 1,
+                            ty.to_keyword(),
+                            slot.to_keyword()
+                        ));
+                    }
+                }
+            }
+            children
+                .iter()
+                .try_for_each(|ch| check_union_arms(ch, elements, probe, reference))
+        }
+        K::Cartesian { children } | K::Zip { children, .. } => children
+            .iter()
+            .try_for_each(|ch| check_union_arms(ch, elements, probe, reference)),
+        K::Filter { child, .. } | K::Order { child, .. } => {
+            check_union_arms(child, elements, probe, reference)
+        }
+    }
+}
+
+/// A value of the variant every value of an element of type `ty`
+/// carries, for the element types a source gives values of that type
+/// alone; `None` for the others, whose values' variants vary. The
+/// write rule ([`crate::ast::Value::satisfies_slot`]) decides a slot by
+/// the value's variant, so this one value answers for all of them.
+fn carrier_of(ty: PortType) -> Option<crate::ast::Value> {
+    use crate::ast::Value;
+    Some(match ty {
+        PortType::U64 => Value::U64(0),
+        PortType::I64 => Value::I64(0),
+        PortType::F64 => Value::F64(0.0),
+        PortType::Bool => Value::Bool(false),
+        PortType::Str => Value::Str("".into()),
+        PortType::Json => Value::Json(std::sync::Arc::new(serde_json::Value::Null)),
+        _ => return None,
+    })
 }
 
 /// Every filter predicate in a comprehension.
@@ -1501,6 +1675,140 @@ fn placeholder_names(text: &str) -> Vec<String> {
         }
         i += 1;
     }
+    out
+}
+
+/// A composed name in comprehension text (`{a_{b}}`,
+/// comprehension_forms.md §3.1.5): a placeholder holding placeholders.
+struct ComposedName {
+    /// The text between its outer braces, `a_{b}`.
+    text: String,
+    /// The literal text around the placeholders directly inside it:
+    /// `["a_", ""]` for `{a_{b}}`, `["t_", "_", "_vals"]` for
+    /// `{t_{a}_{b}_vals}`.
+    parts: Vec<String>,
+}
+
+impl ComposedName {
+    /// Whether this composition can spell `name`: its parts in order,
+    /// with something between each two.
+    fn spells(&self, name: &str) -> bool {
+        let (Some(first), Some(last)) = (self.parts.first(), self.parts.last()) else {
+            return false;
+        };
+        if !name.starts_with(first.as_str()) || name.len() < first.len() + last.len() {
+            return false;
+        }
+        let mut rest = &name[first.len()..];
+        for part in &self.parts[1..self.parts.len() - 1] {
+            match rest.find(part.as_str()) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
+            }
+        }
+        rest.len() >= last.len() && rest.ends_with(last.as_str())
+    }
+}
+
+/// The composed names in `text`, outermost first.
+fn composed_names(text: &str) -> Vec<ComposedName> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '{' {
+            i += 1;
+            continue;
+        }
+        let (mut depth, mut j) = (0usize, i);
+        let mut parts = vec![String::new()];
+        while j < chars.len() {
+            match chars[j] {
+                '{' => {
+                    depth += 1;
+                    if depth == 2 {
+                        parts.push(String::new());
+                    }
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                c if depth == 1 => parts.last_mut().expect("a part").push(c),
+                _ => {}
+            }
+            j += 1;
+        }
+        if parts.len() > 1 && j < chars.len() {
+            out.push(ComposedName {
+                text: chars[i + 1..j].iter().collect(),
+                parts,
+            });
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// The wires of the scope `asm` assembles that the composed names of
+/// `c`'s sources read (polytile.md §5.4): each leaf that names a wire
+/// and is not an element of `c`, and every wire a composition can
+/// spell, as a `for` captures them when its traversal opens
+/// (comprehension_forms.md §3.1.5). Empty when no source is composed.
+fn composed_reads(
+    compiler: &Compiler,
+    asm: &PolydatAssembler,
+    c: &crate::iteration::comprehension::Comprehension,
+) -> Vec<String> {
+    use crate::iteration::comprehension::Comprehension as K;
+    use crate::iteration::comprehension::source::Source;
+    fn sources(c: &K, out: &mut Vec<String>) {
+        match c {
+            K::Clause {
+                source: Source::WorkloadParamList { name, .. },
+                ..
+            } => out.push(format!("{{{name}}}")),
+            K::Clause {
+                source: Source::Generator { expr, .. },
+                ..
+            } => out.push(expr.clone()),
+            K::Clause { .. } => {}
+            K::Cartesian { children } | K::Zip { children, .. } | K::Union { children } => {
+                children.iter().for_each(|ch| sources(ch, out))
+            }
+            K::Filter { child, .. } | K::Order { child, .. } => sources(child, out),
+        }
+    }
+    let mut texts = Vec::new();
+    sources(c, &mut texts);
+    let composed: Vec<ComposedName> = texts.iter().flat_map(|t| composed_names(t)).collect();
+    if composed.is_empty() {
+        return Vec::new();
+    }
+    let elements = c.coordinate_names();
+    let mut out: Vec<String> = Vec::new();
+    for name in &composed {
+        for leaf in placeholder_names(&format!("{{{}}}", name.text)) {
+            if !elements.contains(&leaf) && scope_wire_type(asm, &leaf).is_some() {
+                out.push(leaf);
+            }
+        }
+    }
+    let scope = compiler
+        .all_names
+        .iter()
+        .map(String::as_str)
+        .chain(asm.input_names())
+        .filter(|n| !n.starts_with("__"));
+    for wire in scope {
+        if composed.iter().any(|n| n.spells(wire)) && scope_wire_type(asm, wire).is_some() {
+            out.push(wire.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 

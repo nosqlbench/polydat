@@ -1,0 +1,31 @@
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+ --> tests/ui/plan_seal/a_read_plan_is_not_made_outside_the_crate.rs:8:18
+  |
+8 |     let plan = a.plan_read(&[y]);
+  |                  ^^^^^^^^^ ---- argument #1 of type `kernel::api::internals::Seal` is missing
+  |
+note: method defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+  |
+  |         fn plan_read(
+  |            ^^^^^^^^^
+help: provide the argument
+  |
+8 |     let plan = a.plan_read(/* Seal */, &[y]);
+  |                            +++++++++++
+
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/plan_seal/a_read_plan_is_not_made_outside_the_crate.rs:10:7
+   |
+10 |     a.read_planned(&plan, &mut into);
+   |       ^^^^^^^^^^^^ ----- argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |         fn read_planned(&mut self, _: Seal, plan: &crate::kernel::ReadPlan, into: &mut Vec<Value>);
+   |            ^^^^^^^^^^^^
+help: provide the argument
+   |
+10 |     a.read_planned(/* Seal */, &plan, &mut into);
+   |                    +++++++++++

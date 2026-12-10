@@ -143,6 +143,36 @@ fn section_compile_and_drive() {
         let label = kernel.pull_at(at[2]).as_str().to_string();
         println!("cycle {cycle} by index: user_id={user_id} score={score:.3} label={label}");
     }
+    // The same outputs bound as a set: each cycle's values in one read,
+    // into a vector the host keeps.
+    let mut reads =
+        polydat::kernel::Accessor::bind(kernel.as_mut(), &["user_id", "score", "label"])
+            .expect("named outputs");
+    let mut row: Vec<Value> = Vec::new();
+    for cycle in [5u64, 6] {
+        reads.kernel().set_inputs(&[cycle]);
+        reads.pull_into(&mut row);
+        println!(
+            "cycle {cycle} as a set: user_id={} score={:.3} label={}",
+            row[0].as_u64(),
+            row[1].as_f64(),
+            row[2].as_str()
+        );
+    }
+    // An assigner that carries a set puts and reads through one object.
+    let mut drive = polydat::kernel::Assigner::bind(kernel.as_mut(), &["cycle"], &[], &[])
+        .expect("a coordinate")
+        .reading(&["user_id", "label"])
+        .expect("named outputs");
+    for cycle in [7u64, 8] {
+        drive.put(&[cycle]);
+        drive.pull_into(&mut row);
+        println!(
+            "cycle {cycle} put and read: user_id={} label={}",
+            row[0].as_u64(),
+            row[1].as_str()
+        );
+    }
     println!();
 }
 

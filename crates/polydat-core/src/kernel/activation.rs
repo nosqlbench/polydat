@@ -109,16 +109,39 @@ impl<K> Activation<K> {
     }
 }
 
+/// Write the absolute ordinal of cycle `i` of `slice` into the cursor's
+/// `<cursor>__ordinal` slot, through the typed write, on any engine. A
+/// body without the projection has no slot to write.
+///
+/// # Panics
+///
+/// When the program declares the slot with a type a `u64` ordinal is not
+/// a stored form of: the compiler declares it `u64`, so only a program
+/// that declared an extern of that name itself can refuse it, and a raw
+/// write would have stored the ordinal under the wrong type.
+fn put_cursor_ordinal(kernel: &mut dyn Kernel, slice: &CursorSlice, i: u64) {
+    let ordinal = slice.start.saturating_add(i);
+    let slot = format!("{}__ordinal", slice.cursor);
+    match kernel.set_input(&slot, Value::U64(ordinal)) {
+        Ok(()) | Err(crate::kernel::WriteError::UnknownWire { .. }) => {}
+        Err(e) => panic!(
+            "cursor '{}': its ordinal slot refuses the ordinal: {e}",
+            slice.cursor
+        ),
+    }
+}
+
 impl Activation<Box<dyn Kernel>> {
     /// Position the kernel at cycle `i` and return it ready to pull, as
     /// the interpreter activation's `cycle` does.
+    ///
+    /// # Panics
+    ///
+    /// As [`Activation::cycle`].
     pub fn cycle(&mut self, i: u64) -> &mut dyn Kernel {
         self.kernel.set_inputs(&[i]);
         if let Some(slice) = &self.cursor {
-            let ordinal = slice.start.saturating_add(i);
-            let slot = format!("{}__ordinal", slice.cursor);
-            // A body without the projection has no slot to write.
-            let _ = self.kernel.set_input(&slot, Value::U64(ordinal));
+            put_cursor_ordinal(self.kernel.as_mut(), slice, i);
         }
         self.kernel.as_mut()
     }
@@ -135,15 +158,17 @@ impl Activation<Box<dyn Kernel>> {
 impl Activation {
     /// Position the kernel at cycle `i` and return it ready to pull.
     /// The body's `cycle` coordinate is the local index; the cursor's
-    /// ordinal slot receives the absolute ordinal.
+    /// ordinal slot receives the absolute ordinal, through the typed
+    /// write, as on every engine.
+    ///
+    /// # Panics
+    ///
+    /// When the body declares the cursor's `__ordinal` slot itself with
+    /// a type a `u64` is not a stored form of.
     pub fn cycle(&mut self, i: u64) -> &mut PolydatKernel {
         self.kernel.set_inputs(&[i]);
         if let Some(slice) = &self.cursor {
-            let ordinal = slice.start.saturating_add(i);
-            let slot = format!("{}__ordinal", slice.cursor);
-            if let Some(idx) = self.kernel.program().find_input(&slot) {
-                self.kernel.state().set_input(idx, Value::U64(ordinal));
-            }
+            put_cursor_ordinal(&mut self.kernel, slice, i);
         }
         &mut self.kernel
     }

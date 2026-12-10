@@ -281,3 +281,304 @@ fn a_volatile_read_leaves_its_upstream_cached() {
         );
     }
 }
+
+/// A pure host node with a string output, counting its evaluations
+/// under its key.
+#[polydat::polydat_node(category = Math)]
+fn host_counted_text(which: Const<&str>) -> String {
+    let mut world = outside().lock().unwrap_or_else(|e| e.into_inner());
+    *world.entry(which.0.to_string()).or_insert(0.0) += 1.0;
+    String::from("counted text")
+}
+
+/// A pure host node with a vector output, counting its evaluations
+/// under its key.
+#[polydat::polydat_node(category = Math)]
+fn host_counted_vec(which: Const<&str>) -> Vec<f64> {
+    let mut world = outside().lock().unwrap_or_else(|e| e.into_inner());
+    *world.entry(which.0.to_string()).or_insert(0.0) += 1.0;
+    vec![1.5, 2.5, 8.0]
+}
+
+/// Every engine in every provenance mode it builds.
+fn every_mode() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for mode in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ] {
+        all.push(Engine::Closures(mode));
+    }
+    for mode in [
+        Provenance::Raw,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ] {
+        all.push(Engine::Native(mode));
+    }
+    if cfg!(feature = "jit") {
+        for mode in [Provenance::Raw, Provenance::PushPull, Provenance::Auto] {
+            all.push(Engine::PureNative(mode));
+        }
+    }
+    all
+}
+
+/// A `for` body's pure compile constants are folded once, by the
+/// body's first build, whatever their storage: a scalar, a string, and
+/// a vector (engines.md §3.1). The root's build folds the body on the
+/// interpreter; the program built for a compiled engine at the first
+/// activation is seeded from the body's fold record and evaluates none
+/// of them, so no node's count moves across that build, on any engine
+/// in any mode. The seeded values are the ones the interpreter
+/// computed, on an activation, a fork of it, and a kernel the body's
+/// program creates.
+///
+/// On the interpreter, and on a compiled engine in a mode that keeps
+/// per-step currency, no later read evaluates a constant either: every
+/// kernel starts with the program's constants current, whatever their
+/// storage, so the counts stay where the root's build left them to the
+/// end. A compiled mode without per-step currency may run a current
+/// pure step again, which nothing but this counter observes
+/// (engines.md §3.1), so there the counts are checked only across the
+/// build.
+#[test]
+fn a_body_s_pure_constants_are_folded_once() {
+    let mut reference: Option<Vec<polydat::ast::Value>> = None;
+    for (n, engine) in every_mode().into_iter().enumerate() {
+        let key = |node: &str| format!("fold.{n}.{node}");
+        let source = format!(
+            "input cycle: u64\nfor i in [1, 2] {{\n    \
+             a := host_counted(3, \"{}\")\n    t := host_counted_text(\"{}\")\n    \
+             v := host_counted_vec(\"{}\")\n    r := printf(\"{{}}/{{}}/{{}}\", t, a, i)\n    \
+             d := vec_dot_f64(v, v) + a\n}}\n",
+            key("a"),
+            key("t"),
+            key("v"),
+        );
+        let counts = || [get(&key("a")), get(&key("t")), get(&key("v"))];
+        let read = |k: &mut dyn Kernel| -> Vec<polydat::ast::Value> {
+            ["a", "t", "v", "r", "d"]
+                .iter()
+                .map(|o| k.pull(o))
+                .collect()
+        };
+
+        let mut k =
+            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let folded = counts();
+        assert_eq!(
+            folded[..2],
+            [1.0; 2],
+            "{engine}: the root's build folds the body, once"
+        );
+        k.set_inputs(&[0]);
+        let stream = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let program = stream
+            .traversal()
+            .program_on(engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(
+            counts(),
+            folded,
+            "{engine}: the body's program for this engine evaluates no constant"
+        );
+
+        let mut act = stream
+            .activation_on(0, engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        act.kernel.set_inputs(&[0]);
+        let on_activation = read(act.kernel.as_mut());
+        let want = reference.get_or_insert_with(|| on_activation.clone());
+        assert_eq!(&on_activation, want, "{engine}: an activation");
+        act.kernel.set_inputs(&[1]);
+        assert_eq!(&read(act.kernel.as_mut()), want, "{engine}: the next cycle");
+        let mut fork = act.kernel.fork();
+        drop(act);
+        assert_eq!(&read(fork.as_mut()), want, "{engine}: a fork");
+        let mut created = program.create_kernel();
+        created
+            .set_input("i", polydat::ast::Value::U64(1))
+            .expect("`i` takes a u64");
+        created.set_inputs(&[0]);
+        assert_eq!(&read(created.as_mut()), want, "{engine}: a created kernel");
+
+        let per_step_currency = matches!(
+            engine,
+            Engine::Interpreter(_)
+                | Engine::Closures(Provenance::Push | Provenance::PushPull)
+                | Engine::Native(Provenance::PushPull)
+        );
+        if per_step_currency {
+            assert_eq!(
+                counts(),
+                folded,
+                "{engine}: no kernel of the body's program evaluates a constant"
+            );
+        }
+    }
+    let want = reference.expect("at least one engine");
+    assert_eq!(want[0], polydat::ast::Value::F64(3.0));
+    assert_eq!(want[1].as_str(), "counted text");
+    assert_eq!(want[3].as_str(), "counted text/3.0/1");
+    assert_eq!(want[4], polydat::ast::Value::F64(75.5));
+}
+
+/// Count one run under `key`, and return the count with it.
+fn bump(key: &str) -> f64 {
+    let mut world = outside().lock().unwrap_or_else(|e| e.into_inner());
+    let n = world.entry(key.to_string()).or_insert(0.0);
+    *n += 1.0;
+    *n
+}
+
+/// A host side channel with two outputs, counting its runs under its
+/// key. No stock side channel has more than one output. The first is a
+/// vector, which no literal node holds, so the interpreter's fold
+/// cannot replace the node's readers with literals and leave the node
+/// unreached.
+#[polydat::polydat_node(
+    category = Diagnostic,
+    purity = SideChannel(Other),
+    output_names(low, high)
+)]
+fn host_tap_pair(x: u64, which: Const<&str>) -> (Vec<f64>, u64) {
+    bump(which.0);
+    (vec![x as f64; 2], x + 1)
+}
+
+/// A host side channel that fails the first time it runs under its key
+/// and passes its input through after that.
+#[polydat::polydat_node(category = Diagnostic, purity = SideChannel(Other))]
+fn host_fails_once(x: u64, which: Const<&str>) -> u64 {
+    if bump(which.0) == 1.0 {
+        panic!("the first run of '{}' fails", which.0);
+    }
+    x
+}
+
+/// A compile-constant side channel with two outputs runs once, when the
+/// program is built, on every engine in every mode: the interpreter
+/// evaluates a node with several outputs at build as it does one with
+/// one (engines.md §3.1), and no pull, `eval`, `invalidate_all`, fork,
+/// or kernel the program creates runs it again. Both outputs read their
+/// values throughout.
+#[test]
+fn a_constant_side_channel_with_two_outputs_runs_once() {
+    for (n, engine) in every_mode().into_iter().enumerate() {
+        let key = format!("pair.{n}");
+        let source = format!("input cycle: u64\n(lo, hi) := host_tap_pair(5, \"{key}\")\n");
+        let mut k =
+            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(get(&key), 1.0, "{engine}: the build runs it");
+        let read = |k: &mut dyn Kernel| (k.pull("lo"), k.pull("hi"));
+        let want = (
+            polydat::ast::Value::VecF64(polydat::ast::SliceArc::from_vec(vec![5.0, 5.0])),
+            polydat::ast::Value::U64(6),
+        );
+        assert_eq!(read(k.as_mut()), want, "{engine}: the first pull");
+        k.set_inputs(&[3]);
+        assert_eq!(read(k.as_mut()), want, "{engine}: a new cycle");
+        k.eval();
+        k.invalidate_all();
+        assert_eq!(read(k.as_mut()), want, "{engine}: after invalidate_all");
+        k.invalidate_all();
+        k.eval();
+        let mut fork = k.fork();
+        assert_eq!(read(fork.as_mut()), want, "{engine}: a fork");
+        let program = k.into_program();
+        let mut created = program.clone().create_kernel();
+        assert_eq!(read(created.as_mut()), want, "{engine}: a created kernel");
+        created.invalidate_all();
+        created.eval();
+        assert_eq!(
+            get(&key),
+            1.0,
+            "{engine}: nothing after the build runs it again"
+        );
+    }
+}
+
+/// The same side channel in a `for` body runs once in all: the root's
+/// build folds the body on the interpreter and records both outputs,
+/// and the body's program for every other engine is seeded from that
+/// record, so neither its build nor an activation runs the node again.
+#[test]
+fn a_constant_side_channel_with_two_outputs_in_a_body_runs_once() {
+    for (n, engine) in every_mode().into_iter().enumerate() {
+        let key = format!("body_pair.{n}");
+        let source = format!(
+            "input cycle: u64\nfor i in [1, 2] {{\n    (lo, hi) := host_tap_pair(5, \"{key}\")\n    \
+             s := vec_len_f64(lo) + hi + i\n}}\n"
+        );
+        let mut k =
+            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(get(&key), 1.0, "{engine}: the root's build folds the body");
+        k.set_inputs(&[0]);
+        let stream = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for index in 0..stream.len() {
+            let mut act = stream
+                .activation_on(index, engine)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            act.kernel.set_inputs(&[0]);
+            assert_eq!(
+                act.kernel.pull("s"),
+                polydat::ast::Value::U64(9 + index as u64),
+                "{engine}: activation {index}"
+            );
+        }
+        assert_eq!(
+            get(&key),
+            1.0,
+            "{engine}: no program or activation runs it again"
+        );
+    }
+}
+
+/// A side channel that fails stays not current, and the next read runs
+/// it again (engines.md §3.5), on every engine in every mode, whether
+/// the read is an `eval`, which a mode without per-step currency runs
+/// as one pass over every step, or a `pull`.
+#[test]
+fn a_side_channel_that_fails_runs_again_at_the_next_read() {
+    /// A read a host makes of the kernel.
+    type Read = fn(&mut dyn Kernel);
+    let reads: [(&str, Read); 2] = [
+        ("eval", |k| k.eval()),
+        ("pull", |k| {
+            k.pull("s");
+        }),
+    ];
+    for (n, engine) in every_mode().into_iter().enumerate() {
+        for (what, read) in reads {
+            let key = format!("fails.{what}.{n}");
+            let source = format!(
+                "input cycle: u64\nextern e: u64 = 4\ns := host_fails_once(e + cycle, \"{key}\")\n"
+            );
+            let mut k =
+                compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            k.set_inputs(&[1]);
+            let failed =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(k.as_mut())));
+            assert!(failed.is_err(), "{engine}, {what}: the first run fails");
+            assert_eq!(get(&key), 1.0, "{engine}, {what}: it ran once");
+            read(k.as_mut());
+            assert_eq!(
+                get(&key),
+                2.0,
+                "{engine}, {what}: the next read runs it again, with no write between"
+            );
+            assert_eq!(k.pull("s"), polydat::ast::Value::U64(5), "{engine}, {what}");
+            read(k.as_mut());
+            assert_eq!(get(&key), 2.0, "{engine}, {what}: current once it has run");
+        }
+    }
+}

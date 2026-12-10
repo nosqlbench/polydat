@@ -52,6 +52,7 @@ pub mod cone;
 #[cfg(all(test, feature = "jit"))]
 mod cone_tests;
 pub(crate) mod externs;
+pub(crate) mod fold;
 pub mod fusion;
 #[cfg(feature = "jit")]
 pub(crate) mod fusion_units;
@@ -132,18 +133,25 @@ pub(crate) use ref_readers;
 
 /// The accessors every compiled kernel type carries, whichever tier it
 /// belongs to: reading an output by name or by slot, the externs and
-/// the cursors it declares, and applying the coordinates a `Kernel`
-/// caller left pending before a pull or an eval. Every one of them
-/// delegates to `self.core`, so none decides anything about evaluation
+/// the cursors it declares, applying the coordinates a `Kernel` caller
+/// left pending before a pull or an eval, and the slot surface's
+/// coordinate write. Every one of them delegates to `self.core` and to
+/// three hooks of the type, so none decides anything about evaluation
 /// — which is why seven types can share one copy.
 ///
-/// `$set_coords` is the coordinate writer the type uses: the provenance
-/// modes that track a changed-input mask apply coordinates through
-/// `set_inputs`, the rest through `set_coords`. It is the only thing
-/// that varies, and the closure tier and the hybrid had a macro each to
-/// vary it.
+/// Every mode puts a coordinate alike (`put_coord`): its register is
+/// written and what reads it is marked through the mode's own list. The
+/// hooks are what a provenance mode varies:
+///
+/// - `note_put()` records that the `Kernel` trait put a coordinate: a
+///   kernel with the pull-side guard (engines.md §4.2) runs its next
+///   guarded evaluation whatever its changed-input mask says, and the
+///   others have nothing to record. The trait's own reads do not
+///   consult the guard, so its per-cycle puts keep no mask.
+/// - `note_slot_put(slot)` records a coordinate the slot surface put,
+///   in the changed-input mask of a kernel that keeps one.
 macro_rules! kernel_accessors {
-    ($set_coords:ident) => {
+    () => {
         /// How many inputs are coordinates. (The core's `coord_count`
         /// field counts the buffer slots all inputs occupy.)
         pub fn coord_count(&self) -> usize {
@@ -189,14 +197,53 @@ macro_rules! kernel_accessors {
         /// coordinates are applied, a round begins if a write is pending, and
         /// only the output's cone runs.
         fn pull_value(&mut self, name: &str) -> crate::ast::Value {
-            self.apply_pending_coords();
+            if self.core.drive.stale && self.core.drive.put {
+                return self.put_then_pull(name);
+            }
             self.pull_output(name)
         }
 
-        /// [`Self::pull_value`] by output index.
+        /// The pull of `name` that first applies the coordinates the
+        /// host put, out of line as [`Self::put_then_pull_at`] is.
+        #[inline(never)]
+        fn put_then_pull(&mut self, name: &str) -> crate::ast::Value {
+            self.put_pending();
+            self.pull_output(name)
+        }
+
+        /// [`Self::pull_value`] by output index. The pull that applies a
+        /// put is a function of its own, entered from here as a tail
+        /// call: the put runs once a cycle, and inlined into every pull
+        /// it grew each pull of a program that reads many outputs.
+        #[inline]
         fn pull_value_at(&mut self, index: usize) -> crate::ast::Value {
-            self.apply_pending_coords();
+            if self.core.drive.stale && self.core.drive.put {
+                return self.put_then_pull_at(index);
+            }
             self.core.pull_at(index)
+        }
+
+        /// The pull of the output at `index` that first applies the
+        /// coordinates the host put.
+        #[inline(never)]
+        fn put_then_pull_at(&mut self, index: usize) -> crate::ast::Value {
+            self.put_pending();
+            self.core.pull_at(index)
+        }
+
+        /// The plan for reading `outputs` together: the union of their
+        /// cones as one step order.
+        fn read_plan(&self, outputs: &[crate::kernel::OutputRef]) -> crate::kernel::ReadPlan {
+            self.core.read_plan(outputs)
+        }
+
+        /// A plan's outputs through the `Kernel` trait, as one read:
+        /// the pending coordinates are applied, and the union of the
+        /// outputs' cones runs once.
+        #[inline]
+        fn read_set(&mut self, plan: &crate::kernel::ReadPlan, into: &mut Vec<crate::ast::Value>) {
+            self.apply_pending_coords();
+            self.core.read_planned(plan, into);
         }
 
         /// The coordinates the host put, applied once per put: each
@@ -211,15 +258,24 @@ macro_rules! kernel_accessors {
             }
         }
 
+        /// Put coordinate `i`: the register takes `c` and its
+        /// dependents are not current, whatever value it held.
+        #[inline]
+        fn put_coord(&mut self, i: usize, c: u64) {
+            self.core.buffer[i] = c;
+            self.core.dirty_input(i);
+        }
+
         /// Write the coordinates the host put together, each read from
         /// the pending record by index: the record is not moved out and
         /// back, which would leave a vector to drop on the pull path.
+        /// (Borrowing the record apart from the buffer and the flags, to
+        /// read it unchecked, measured two to four instructions a cycle
+        /// more, not fewer.)
         #[inline]
         fn put_pending(&mut self) {
             self.core.drive.put = false;
-            // Begins the put: a kernel with a changed-input mask
-            // clears it here, and writes nothing.
-            self.$set_coords(&[]);
+            self.note_put();
             let count = self
                 .core
                 .drive
@@ -232,26 +288,93 @@ macro_rules! kernel_accessors {
             }
         }
 
-        /// Put one coordinate now: its register is written and its
-        /// dependents are not current, and no other coordinate is
-        /// touched (`Kernel::put`).
+        /// Put the coordinate word at buffer slot `slot` now: the
+        /// register is written and its dependents are not current, and
+        /// no other coordinate is touched (`Kernel::put`).
         #[inline]
-        fn put_coordinate(&mut self, index: usize, value: u64) {
-            self.put_coord(index, value);
-            self.core.drive.put_one(index, value);
+        fn put_coordinate(&mut self, slot: usize, value: u64) {
+            self.put_coord(slot, value);
+            self.core.drive.put_one(slot, value);
+            self.note_put();
         }
 
-        /// The plan for putting the coordinates at `slots` together:
-        /// the steps that read any of them, each once.
-        fn put_plan(&self, slots: &[usize]) -> crate::kernel::PutPlan {
-            crate::kernel::PutPlan::over(slots, |slot| {
+        /// The slot surface's write of the coordinates, in their flat
+        /// form (`SlotKernel::eval_at`, `eval_for_slot`): a put of each
+        /// coordinate `coords` reaches, made now. The coordinates the
+        /// `Kernel` trait put and no read has applied are applied first,
+        /// since this write begins a read; each coordinate written here
+        /// then takes its value in the record of the coordinates last
+        /// put together, so the trait neither applies nor reports the
+        /// value it replaced (engines.md §3.5).
+        #[inline]
+        fn put_slot_coords(&mut self, coords: &[u64]) {
+            if self.core.drive.put {
+                self.put_pending();
+            }
+            let count = coords.len().min(self.core.externs.coordinate_slots());
+            for (i, &c) in coords[..count].iter().enumerate() {
+                self.put_coord(i, c);
+                self.note_slot_put(i);
+                self.core.drive.put_one(i, c);
+            }
+        }
+
+        /// Put the register word whose low limb is at buffer slot
+        /// `slot` now: both limbs are written and the word's
+        /// dependents are not current, and no other coordinate is
+        /// touched (`Kernel::put_register`). The word's dependents are
+        /// listed under each of its two slots, so they are marked at
+        /// each limb.
+        #[inline]
+        fn put_register_word(&mut self, slot: usize, word: crate::ast::Bits128) {
+            self.put_coordinate(slot, word.0[0]);
+            self.put_coordinate(slot + 1, word.0[1]);
+        }
+
+        /// The plan for putting `coordinates` together: the steps that
+        /// read any of them, each once.
+        fn put_plan(&self, coordinates: &[crate::kernel::CoordinateRef]) -> crate::kernel::PutPlan {
+            let slots: Vec<usize> = coordinates.iter().map(|c| c.slot()).collect();
+            crate::kernel::PutPlan::over(&slots, |slot| {
                 self.core.dirty.get(slot).map_or(&[], Vec::as_slice)
             })
         }
 
+        /// The plan for putting the register coordinates `registers`
+        /// together: the steps that read any of them, each once.
+        fn put_register_plan(
+            &self,
+            registers: &[crate::kernel::RegisterCoordinateRef],
+        ) -> crate::kernel::RegisterPutPlan {
+            crate::kernel::RegisterPutPlan::over_slot_pairs(registers, |slot| {
+                self.core.dirty.get(slot).map_or(&[], Vec::as_slice)
+            })
+        }
+
+        /// Put a plan's register coordinates: both limbs of each word,
+        /// then the plan's steps marked not current, once, and the put
+        /// noted where the kernel keeps the pull-side guard.
+        #[inline]
+        fn put_registers_planned(
+            &mut self,
+            plan: &crate::kernel::RegisterPutPlan,
+            words: &[crate::ast::Bits128],
+        ) {
+            for (&(slot, _), word) in plan.registers.iter().zip(words) {
+                self.core.buffer[slot] = word.0[0];
+                self.core.buffer[slot + 1] = word.0[1];
+                self.core.drive.put_one(slot, word.0[0]);
+                self.core.drive.put_one(slot + 1, word.0[1]);
+            }
+            for &step in &plan.dependents {
+                self.core.clean[step] = false;
+            }
+            self.note_put();
+        }
+
         /// Put a plan's coordinates: the registers, then the plan's
-        /// steps marked not current, once, and the coordinates noted
-        /// as written where the kernel keeps a changed-input mask.
+        /// steps marked not current, once, and the put noted where the
+        /// kernel keeps the pull-side guard.
         #[inline]
         fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
             for (&slot, &value) in plan.slots.iter().zip(values) {
@@ -261,7 +384,7 @@ macro_rules! kernel_accessors {
             for &step in &plan.dependents {
                 self.core.clean[step] = false;
             }
-            self.note_put(&plan.mask);
+            self.note_put();
         }
 
         /// `eval` through the `Kernel` trait: the coordinates the host
@@ -279,6 +402,51 @@ macro_rules! kernel_accessors {
             self.core.externs.names()
         }
 
+        /// Set an extern by name: the one write rule of every engine
+        /// (`WriteError::admit`), on this kernel as through the
+        /// `Kernel` trait. A const's slot is refused with
+        /// `WriteError::ConstSlot`, since only initialization writes it,
+        /// and a write marks the kernel for its next read.
+        pub fn set_input(
+            &mut self,
+            name: &str,
+            value: crate::ast::Value,
+        ) -> Result<(), crate::kernel::WriteError> {
+            if self.core.externs.is_const_name(name) {
+                return Err(crate::kernel::WriteError::ConstSlot {
+                    slot: name.to_string(),
+                });
+            }
+            self.core.drive.stale = true;
+            self.write_extern(name, value)
+        }
+
+        /// [`Self::set_input`] by input index.
+        pub fn set_input_at(
+            &mut self,
+            index: usize,
+            value: crate::ast::Value,
+        ) -> Result<(), crate::kernel::WriteError> {
+            if self.core.externs.is_const_index(index) {
+                return Err(crate::kernel::WriteError::ConstSlot {
+                    slot: self.core.externs.input_names()[index].clone(),
+                });
+            }
+            self.core.drive.stale = true;
+            self.write_extern_at(index, value)
+        }
+
+        /// [`Self::set_input_at`] as initialization writes it: a const's
+        /// slot is accepted (`Kernel::init_input_at`).
+        fn init_extern_at(
+            &mut self,
+            index: usize,
+            value: crate::ast::Value,
+        ) -> Result<(), crate::kernel::WriteError> {
+            self.core.drive.stale = true;
+            self.write_extern_at(index, value)
+        }
+
         /// The cursors the program declares, with the partitions the
         /// compiler resolved where its `over` clause and extent were
         /// constant, as `PolydatProgram::cursor_schemas` reports them.
@@ -286,9 +454,11 @@ macro_rules! kernel_accessors {
             self.core.externs.cursor_schemas()
         }
 
-        /// Narrow a cursor to one partition, as `narrow_cursor` does on
-        /// the interpreter: its `Ext` slot and six scalar projections
-        /// are set as externs.
+        /// Narrow a cursor to one partition, as every engine does
+        /// (`Kernel::set_cursor`): its `Ext` slot and six scalar
+        /// projections are set as externs, each through the typed
+        /// write. A name that is not a declared cursor is
+        /// `WriteError::UnknownWire`.
         pub fn set_cursor(
             &mut self,
             name: &str,
@@ -382,10 +552,15 @@ pub(crate) fn is_literal_constant(node: &dyn crate::ast::PolydatNode) -> bool {
 /// nothing else, because a run more or a run fewer is seen:
 ///
 /// - A side channel no input reaches is compile-constant. It runs once,
-///   when its program is built, as every compile-constant step does,
-///   and no kernel of the program runs it again: not a pull, an `eval`,
-///   a write, `invalidate_all`, a kernel created from the program, or a
-///   fork.
+///   when its source is first built, as every compile-constant step
+///   does, and no kernel of the program runs it again: not a pull, an
+///   `eval`, a write, `invalidate_all`, a kernel created from the
+///   program, or a fork. A source built for more than one engine (a
+///   `for` body, a scope module, a tile's projection body) is folded by
+///   the first program built from it, and a later program takes the
+///   step's value from the source's
+///   [`FoldRecord`](crate::kernel::FoldRecord) and does not run it
+///   ([`fold`]).
 /// - Any other side channel is not current in a new kernel, and stops
 ///   being current when an input in its provenance changes or the host
 ///   calls `invalidate_all`. It runs once at the first read, a `pull`
@@ -492,6 +667,11 @@ pub(crate) fn slot_provenance(
 /// trait's `set_inputs` and `pull` keep between calls.
 #[derive(Clone, Default)]
 pub(crate) struct Drive {
+    /// The coordinates last put together, in their flat form: a word
+    /// per buffer slot, so a register coordinate is two. A later put of
+    /// one coordinate, through the trait or the slot surface, writes its
+    /// value here too, so the record is the registers' values once the
+    /// put is applied, and what `input_value_at` reports.
     pub(crate) coords: Vec<u64>,
     pub(crate) stale: bool,
     /// The host put the coordinates and the kernel has not applied
@@ -507,20 +687,31 @@ impl Drive {
     /// next read applies them.
     #[inline]
     pub(crate) fn put_all(&mut self, coords: &[u64]) {
-        self.coords.clear();
-        self.coords.extend_from_slice(coords);
+        if self.coords.len() == coords.len() {
+            // The per-cycle case, a list as long as the last: written
+            // one by one, since a slice copy of a runtime length is a
+            // call to memcpy, which costs more than the few stores it
+            // replaces.
+            for (pending, &c) in self.coords.iter_mut().zip(coords) {
+                *pending = c;
+            }
+        } else {
+            self.coords.clear();
+            self.coords.extend_from_slice(coords);
+        }
         self.stale = true;
         self.put = true;
     }
 
-    /// The host put coordinate `index` alone, and the kernel has
-    /// written its register: a write is pending evaluation, and the
-    /// record of the coordinates last put together follows the
-    /// register, so a pending put of them all carries this value.
+    /// The host put the coordinate word at buffer slot `slot` alone,
+    /// and the kernel has written its register: a write is pending
+    /// evaluation, and the record of the coordinates last put
+    /// together, which is their flat form, follows the register, so a
+    /// pending put of them all carries this value.
     #[inline]
-    pub(crate) fn put_one(&mut self, index: usize, value: u64) {
+    pub(crate) fn put_one(&mut self, slot: usize, value: u64) {
         self.stale = true;
-        if let Some(pending) = self.coords.get_mut(index) {
+        if let Some(pending) = self.coords.get_mut(slot) {
             *pending = value;
         }
     }
@@ -575,14 +766,29 @@ pub trait SlotKernel: crate::kernel::Kernel {
     /// Set the coordinates, evaluate what `slot` needs, and return its
     /// raw `u64`. The whole read in one call and one `u64`, which is
     /// what a tier benchmark wants: `pull_at` gives the same value
-    /// through a `Value` it has to construct.
+    /// through a `Value` it has to construct. `coords` is the flat
+    /// form [`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)
+    /// takes, written into the buffer's leading slots.
+    ///
+    /// The write is a put of each coordinate `coords` reaches, made now
+    /// (engines.md §3.5): the coordinates the `Kernel` trait put and no
+    /// read applied are applied first, and the trait's record of the
+    /// coordinates last put takes each value written, so a later pull
+    /// neither applies the value replaced nor reports it. In a mode with
+    /// the pull-side guard (engines.md §4.2) the slot is returned as it
+    /// stands when no input in its provenance changed since every step
+    /// last ran, a put through the trait and an extern write included.
     fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64;
 
     /// Set the coordinates and run every step, the whole program in
     /// one call. [`Kernel::eval`](crate::kernel::Kernel::eval) is the
     /// same evaluation over coordinates already written with
     /// `set_inputs`; this is the form that takes them, which is what a
-    /// loop over a coordinate range wants.
+    /// loop over a coordinate range wants. `coords` is the flat form
+    /// `set_inputs` takes, written into the buffer's leading slots: a
+    /// `u64` coordinate is one value and a register coordinate two,
+    /// its low limb then its high. The write is a put, as
+    /// [`Self::eval_for_slot`]'s is.
     fn eval_at(&mut self, coords: &[u64]);
 
     /// Borrow a `vec_f32` output's current contents. The borrow ties to
@@ -655,7 +861,8 @@ pub(crate) use impl_slot_kernel;
 
 /// The [`Kernel`](crate::kernel::Kernel) impl every compiled kernel
 /// shares: the type's inherent `eval_pending`, `pull_value`,
-/// `pull_value_at`, `set_input`, `set_input_at`, `set_cursor`,
+/// `pull_value_at`, `read_plan`, `read_set`, `set_input`,
+/// `set_input_at`, `set_cursor`,
 /// `mark_all_dirty`, and a `core` with `drive`, `externs`,
 /// `coord_count`, `output_types`, `output_map`, `buffer`,
 /// `traversals`, and `plan`/`invalidate_all`/`attach_cell`/
@@ -670,25 +877,36 @@ macro_rules! impl_kernel_trait {
                 self.core.drive.put_all(coords);
             }
             fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
-                let index = coordinate.index();
+                let slot = coordinate.slot();
                 assert!(
-                    index < self.core.externs.coordinate_count(),
-                    "coordinate {index} is not one of this kernel's {}",
-                    self.core.externs.coordinate_count()
+                    slot < self.core.externs.coordinate_slots(),
+                    "coordinate slot {slot} is not one of this kernel's {}",
+                    self.core.externs.coordinate_slots()
                 );
-                self.put_coordinate(index, value);
+                self.put_coordinate(slot, value);
+            }
+            fn put_register(
+                &mut self,
+                coordinate: crate::kernel::RegisterCoordinateRef,
+                word: crate::ast::Bits128,
+            ) {
+                let slot = coordinate.slot();
+                assert!(
+                    slot + 1 < self.core.externs.coordinate_slots(),
+                    "register coordinate slots {slot} and {} are not among this kernel's {}",
+                    slot + 1,
+                    self.core.externs.coordinate_slots()
+                );
+                self.put_register_word(slot, word);
+            }
+            fn coord_slots(&self) -> usize {
+                self.core.externs.coordinate_slots()
             }
             fn set_input(
                 &mut self,
                 name: &str,
                 value: crate::ast::Value,
             ) -> Result<(), crate::kernel::WriteError> {
-                if self.core.externs.is_const_name(name) {
-                    return Err(crate::kernel::WriteError::ConstSlot {
-                        slot: name.to_string(),
-                    });
-                }
-                self.core.drive.stale = true;
                 $ty::set_input(self, name, value)
             }
             fn const_inits(&self) -> &[crate::kernel::ConstInit] {
@@ -699,15 +917,13 @@ macro_rules! impl_kernel_trait {
                 index: usize,
                 value: crate::ast::Value,
             ) -> Result<(), crate::kernel::WriteError> {
-                self.core.drive.stale = true;
-                $ty::set_input_at(self, index, value)
+                $ty::init_extern_at(self, index, value)
             }
             fn set_cursor(
                 &mut self,
                 name: &str,
                 partition: &crate::iteration::cursor_partition::Partition,
             ) -> Result<(), crate::kernel::WriteError> {
-                self.core.drive.stale = true;
                 $ty::set_cursor(self, name, partition)
             }
             fn eval(&mut self) {
@@ -752,14 +968,7 @@ macro_rules! impl_kernel_trait {
                         .input_names()
                         .iter()
                         .position(|n| n == name)?;
-                    if i < self.core.externs.coordinate_count() {
-                        let pending = self.core.drive.coords.get(i).copied();
-                        Some(crate::ast::Value::U64(
-                            pending.unwrap_or(self.core.buffer[i]),
-                        ))
-                    } else {
-                        None
-                    }
+                    crate::kernel::Kernel::input_value_at(self, i)
                 })
             }
             fn traversals(&self) -> &[crate::dsl::traversal::Traversal] {
@@ -783,12 +992,6 @@ macro_rules! impl_kernel_trait {
                 index: usize,
                 value: crate::ast::Value,
             ) -> Result<(), crate::kernel::WriteError> {
-                if self.core.externs.is_const_index(index) {
-                    return Err(crate::kernel::WriteError::ConstSlot {
-                        slot: self.core.externs.input_names()[index].clone(),
-                    });
-                }
-                self.core.drive.stale = true;
                 $ty::set_input_at(self, index, value)
             }
             fn output_index(&self, name: &str) -> Option<usize> {
@@ -839,9 +1042,8 @@ macro_rules! impl_kernel_trait {
                 &mut self,
                 name: &str,
                 cell: crate::kernel::SharedCell,
-                holds: crate::ast::PortType,
             ) -> Result<bool, crate::kernel::WriteError> {
-                let Some(slot) = self.core.externs.bind_cell(name, cell, holds)? else {
+                let Some(slot) = self.core.externs.bind_cell(name, cell)? else {
                     return Ok(false);
                 };
                 // The slot's value is the cell's from the next refresh,
@@ -882,39 +1084,45 @@ macro_rules! impl_kernel_trait {
             }
             fn input_value_at(&self, index: usize) -> Option<crate::ast::Value> {
                 if index < self.core.externs.coordinate_count() {
-                    let pending = self.core.drive.coords.get(index).copied();
-                    return Some(crate::ast::Value::U64(
-                        pending.unwrap_or(self.core.buffer[index]),
-                    ));
+                    // A coordinate's words: pending where the host put
+                    // them and no read has applied them, the buffer's
+                    // otherwise.
+                    return self.core.externs.coordinate_value(index, |slot| {
+                        let pending = self.core.drive.coords.get(slot).copied();
+                        pending.unwrap_or(self.core.buffer[slot])
+                    });
                 }
                 self.core.externs.value_at(index)
             }
             fn input_default_at(&self, index: usize) -> Option<crate::ast::Value> {
                 if index < self.core.externs.coordinate_count() {
-                    return Some(crate::ast::Value::U64(0));
+                    return self.core.externs.coordinate_value(index, |_| 0);
                 }
                 self.core.externs.default_at(index)
             }
             fn input_is_cell_bound(&self, index: usize) -> bool {
                 self.core.externs.is_cell_bound_at(index)
             }
+            /// A put of each extern's default, whatever the extern holds:
+            /// no value is compared with the default, so the reset marks
+            /// what `set_input(default)` marks. A const's slot is left as
+            /// it is, fixed until `init` (runtime_model.md, Terms,
+            /// "Initialization"), and so is a slot bound to a cell.
             fn reset_inputs(&mut self) {
                 let count = self.core.externs.input_names().len();
                 for index in self.core.externs.coordinate_count()..count {
-                    if self.core.externs.is_cell_bound_at(index) {
+                    if self.core.externs.is_cell_bound_at(index)
+                        || self.core.externs.is_const_index(index)
+                    {
                         continue;
                     }
-                    let (Some(now), Some(default)) = (
-                        self.core.externs.value_at(index),
-                        self.core.externs.default_at(index),
-                    ) else {
+                    let Some(default) = self.core.externs.default_at(index) else {
                         continue;
                     };
-                    if now != default {
-                        // The typed write, so what depends on the input
-                        // is marked as any write marks it. A declared
-                        // default satisfies its own slot.
-                        let _ = crate::kernel::Kernel::set_input_at(self, index, default);
+                    // The typed write, so what depends on the input is
+                    // marked as any write marks it.
+                    if let Err(e) = crate::kernel::Kernel::set_input_at(self, index, default) {
+                        unreachable!("a default is held to its slot's type at assembly: {e}");
                     }
                 }
             }
@@ -948,7 +1156,13 @@ macro_rules! impl_kernel_trait {
                 let pairs = self.core.externs.write_throughs().to_vec();
                 let mut pending = Vec::with_capacity(pairs.len());
                 for (export, source) in &pairs {
-                    let Some(slot_type) = self.core.externs.input_port_type(export) else {
+                    // The type the slot writes by: the cell's, where it
+                    // is bound to one, as on every engine.
+                    let externs = &self.core.externs;
+                    let Some(slot_type) = externs
+                        .write_type(export)
+                        .or_else(|| externs.input_port_type(export))
+                    else {
                         continue;
                     };
                     let value = self.pull_value(source);
@@ -975,29 +1189,76 @@ macro_rules! impl_kernel_trait {
         }
 
         impl crate::kernel::KernelInternals for $ty {
-            fn plan_put(&self, slots: &[usize]) -> crate::kernel::PutPlan {
-                self.put_plan(slots)
+            fn plan_put(
+                &self,
+                _: crate::kernel::Seal,
+                coordinates: &[crate::kernel::CoordinateRef],
+            ) -> crate::kernel::PutPlan {
+                self.put_plan(coordinates)
             }
             #[inline]
-            fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+            fn put_planned(
+                &mut self,
+                _: crate::kernel::Seal,
+                plan: &crate::kernel::PutPlan,
+                values: &[u64],
+            ) {
                 $ty::put_planned(self, plan, values);
             }
-            fn set_write_throughs(&mut self, pairs: Vec<(String, String)>) {
+            fn plan_put_registers(
+                &self,
+                _: crate::kernel::Seal,
+                registers: &[crate::kernel::RegisterCoordinateRef],
+            ) -> crate::kernel::RegisterPutPlan {
+                self.put_register_plan(registers)
+            }
+            #[inline]
+            fn put_registers_planned(
+                &mut self,
+                _: crate::kernel::Seal,
+                plan: &crate::kernel::RegisterPutPlan,
+                words: &[crate::ast::Bits128],
+            ) {
+                $ty::put_registers_planned(self, plan, words);
+            }
+            fn plan_read(
+                &self,
+                _: crate::kernel::Seal,
+                outputs: &[crate::kernel::OutputRef],
+            ) -> crate::kernel::ReadPlan {
+                self.read_plan(outputs)
+            }
+            #[inline]
+            fn read_planned(
+                &mut self,
+                _: crate::kernel::Seal,
+                plan: &crate::kernel::ReadPlan,
+                into: &mut Vec<crate::ast::Value>,
+            ) {
+                $ty::read_set(self, plan, into);
+            }
+            fn set_write_throughs(&mut self, _: crate::kernel::Seal, pairs: Vec<(String, String)>) {
                 self.core.externs.set_write_throughs(pairs);
             }
-            fn set_inherited_outputs(&mut self, names: Vec<String>) {
+            fn set_inherited_outputs(&mut self, _: crate::kernel::Seal, names: Vec<String>) {
                 self.core.externs.set_inherited_outputs(names);
             }
             /// A compiled kernel keeps the traversals; each carries the
             /// comprehension its producer resolved to at compile time.
             fn set_traversals(
                 &mut self,
+                _: crate::kernel::Seal,
                 traversals: Vec<crate::dsl::traversal::Traversal>,
                 _producers: Vec<crate::dsl::traversal::Producer>,
             ) {
                 self.core.traversals = traversals.into();
             }
-            fn slot_value(&self, slot: usize, ty: crate::ast::PortType) -> crate::ast::Value {
+            fn slot_value(
+                &self,
+                _: crate::kernel::Seal,
+                slot: usize,
+                ty: crate::ast::PortType,
+            ) -> crate::ast::Value {
                 self.core.slot_value(slot, ty)
             }
             /// Only for an output fixed for the kernel's life, a const or
@@ -1007,7 +1268,11 @@ macro_rules! impl_kernel_trait {
             /// A `const` captured at initialization answers from its slot,
             /// which initialization writes, so its value is there before
             /// anything evaluates its output.
-            fn folded_value(&self, name: &str) -> Option<crate::ast::Value> {
+            fn folded_value(
+                &self,
+                _: crate::kernel::Seal,
+                name: &str,
+            ) -> Option<crate::ast::Value> {
                 if !self.core.externs.is_fixed_output(name) {
                     return None;
                 }
@@ -1024,11 +1289,23 @@ macro_rules! impl_kernel_trait {
                 let ty = *self.core.output_types.get(name)?;
                 Some(self.core.slot_value(slot, ty))
             }
-            fn set_cursor_extent(&mut self, index: usize, extent: u64) {
+            fn set_cursor_extent(&mut self, _: crate::kernel::Seal, index: usize, extent: u64) {
                 self.core.externs.set_cursor_extent(index, extent);
             }
-            fn reset_to_program(&mut self) {
+            fn reset_to_program(&mut self, _: crate::kernel::Seal) {
+                // The coordinates start at zero, as the interpreter's
+                // do in a kernel it creates: whatever was put on the
+                // kernel that became the program is not the new one's,
+                // and no put of it is pending.
+                let slots = self.core.externs.coordinate_slots();
+                self.core.buffer[..slots].fill(0);
+                self.core.drive.coords.clear();
+                self.core.drive.put = false;
                 self.core.externs.reset_to_program(&mut self.core.buffer);
+                // The `None` mask, where the engine keeps one, is the
+                // externs' as they now stand, not the one cloned from
+                // the kernel that became the program.
+                self.core.reseed_none();
                 self.mark_all_dirty();
                 // Nothing is current but what the build folded, whatever
                 // the kernel that became the program had run.
@@ -1165,7 +1442,6 @@ macro_rules! shared_core_methods {
                 }
             }
         }
-
         /// Inlined into every evaluation, so only the check lives here:
         /// a cell refresh changing a slot is rare, and its work is kept
         /// out of line where it does not grow the hot path.
@@ -1212,6 +1488,20 @@ macro_rules! shared_core_methods {
             if was && !self.any_none {
                 self.none.fill(false);
             }
+            if was != self.any_none {
+                self.none_presence_changed();
+            }
+        }
+
+        /// Rebuild the `None` mask from the externs as they now stand,
+        /// as the build seeds it: every slot clear but an unset
+        /// extern's, and `any_none` whether there is one. What a
+        /// kernel created from a program starts with, whatever mask the
+        /// kernel it was cloned from held.
+        fn reseed_none(&mut self) {
+            let was = self.any_none;
+            self.none.fill(false);
+            self.any_none = self.externs.mark_unset(&mut self.none);
             if was != self.any_none {
                 self.none_presence_changed();
             }
@@ -1352,15 +1642,120 @@ macro_rules! shared_core_methods {
             self.slot_value(slot, ty)
         }
 
-        /// Publish the value at `slot` through its broadcast cell, if a
-        /// descendant asked for one.
-        fn publish_slot(&self, slot: usize, value: &crate::ast::Value) {
-            if let Some(cell) = self.externs.published_output(slot) {
-                cell.publish(value.clone());
+        /// The plan for reading `outputs` together
+        /// ([`ReadPlan`](crate::kernel::ReadPlan)): each one's slot and
+        /// decode type, and the union of their cones as one step order.
+        /// A cone lists its steps in step order, which is run order,
+        /// so the sorted union is a run order with each step once.
+        /// Whether a step of it can fail is worked out for both
+        /// answers `step_can_fail_when` gives, so a read tests one flag.
+        fn read_plan(&self, outputs: &[crate::kernel::OutputRef]) -> crate::kernel::ReadPlan {
+            let names = self.externs.output_names();
+            let mut steps: Vec<usize> = Vec::new();
+            let planned = outputs
+                .iter()
+                .map(|output| {
+                    let name = &names[output.index()];
+                    if let Some(cone) = self.plan.cones.get(name) {
+                        steps.extend_from_slice(cone);
+                    }
+                    crate::kernel::PlannedOutput {
+                        index: output.index(),
+                        slot: self.output_map[name],
+                        port: 0,
+                        port_type: self
+                            .output_types
+                            .get(name)
+                            .copied()
+                            .unwrap_or(crate::ast::PortType::U64),
+                    }
+                })
+                .collect();
+            steps.sort_unstable();
+            steps.dedup();
+            let fallible = steps.iter().any(|&i| self.step_can_fail_when(i, false));
+            let fallible_with_none = steps.iter().any(|&i| self.step_can_fail_when(i, true));
+            crate::kernel::ReadPlan::over_steps(planned, steps, fallible, fallible_with_none)
+        }
+
+        /// Read a plan's outputs as one read: the round or the read
+        /// begins once (a pending write, the cells, the volatile
+        /// steps), the plan's one order runs, each step at most once,
+        /// under one failure guard when a step of it can fail, and
+        /// each output is decoded from its slot, published when a
+        /// descendant is bound, and pushed in the plan's order.
+        #[inline]
+        fn read_planned(
+            &mut self,
+            plan: &crate::kernel::ReadPlan,
+            into: &mut Vec<crate::ast::Value>,
+        ) {
+            into.clear();
+            if self.drive.stale {
+                self.begin_epoch();
+            } else {
+                self.refresh_cells();
+                self.rearm_volatile();
+            }
+            let can_fail = if self.any_none {
+                plan.fallible_with_none
+            } else {
+                plan.fallible
+            };
+            if can_fail {
+                self.run_steps(&plan.steps);
+            } else {
+                self.run_order(&plan.steps);
+            }
+            let publishing = self.externs.broadcasts();
+            for output in &plan.outputs {
+                let value = self.slot_value(output.slot, output.port_type);
+                if publishing {
+                    self.publish_slot(output.slot, &value);
+                }
+                into.push(value);
             }
         }
 
+        /// Publish the value at `slot` through its broadcast cell, if a
+        /// descendant asked for one.
+        ///
+        /// Unchecked: the cell was made with the output's type
+        /// (`output_cell_for`), and `value` is the output's slot read as
+        /// that type by the pull that calls this.
+        fn publish_slot(&self, slot: usize, value: &crate::ast::Value) {
+            if let Some(cell) = self.externs.published_output(slot) {
+                cell.publish_established(value.clone());
+            }
+        }
+
+        /// A pull by name: the name is resolved to its output's index
+        /// once, and the pull is then [`Self::pull_at`]'s, which keeps
+        /// the output's slot, type and cone resolved, so a pull by name
+        /// looks one name up and clones nothing. A name that is not a
+        /// declared output is pulled by its cone, as it always was.
+        #[inline]
         fn pull_named(&mut self, name: &str) -> crate::ast::Value {
+            if self.output_positions.is_empty() {
+                self.output_positions = self
+                    .externs
+                    .output_names()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| (name.clone(), index))
+                    .collect();
+            }
+            match self.output_positions.get(name) {
+                Some(&index) => self.pull_at(index),
+                None => self.pull_named_by_cone(name),
+            }
+        }
+
+        /// A pull of `name` by its cone, for a name that is not a
+        /// declared output.
+        #[cold]
+        #[inline(never)]
+        fn pull_named_by_cone(&mut self, name: &str) -> crate::ast::Value {
             if self.drive.stale {
                 self.begin_epoch();
             } else {
@@ -1401,19 +1796,48 @@ macro_rules! shared_core_methods {
         /// Keyed by the output's slot, which is what `output_map`
         /// answers and what the buffer is indexed by, so the vector is
         /// as long as the buffer rather than as long as the output list.
+        #[cold]
+        #[inline(never)]
         fn output_cell_for(&self, name: &str) -> Option<crate::kernel::SharedCell> {
             let slot = *self.output_map.get(name)?;
-            // An output no step has computed yet holds its type's zero
-            // in the buffer; the cell starts at `None`, as the
-            // interpreter's does, until the first pull publishes.
-            let uncomputed = !self.all_ran
-                && matches!(self.slot_step.get(slot), Some(Some(step)) if self.ran[*step] == 0);
-            let initial = if uncomputed {
-                crate::ast::Value::None
+            // The type the output's slot is read as, by `value_of` and
+            // by every pull that publishes: the cell's type.
+            let ty = self
+                .output_types
+                .get(name)
+                .copied()
+                .unwrap_or(crate::ast::PortType::U64);
+            // An output that is not current starts the cell at `None`,
+            // as on every engine, until the next pull publishes.
+            let initial = if self.output_current(slot) {
+                self.slot_value(slot, ty)
             } else {
-                self.value_of(name)
+                crate::ast::Value::None
             };
-            Some(self.externs.output_cell(slot, initial))
+            Some(self.externs.output_cell(slot, ty, initial))
+        }
+
+        /// Whether the value at output `slot` is current: the step that
+        /// writes it has run since the last write the kernel received
+        /// and since the last publication to a cell it holds. This tier
+        /// does not record which steps a write reaches until the round
+        /// it begins, so any pending write, a coordinate put included,
+        /// and any cell moved since its last refresh counts, and from
+        /// then a step is current once it has run in the round. A
+        /// compile-constant step is current for good, and a slot no
+        /// step writes is an input's, current once no put is pending.
+        fn output_current(&self, slot: usize) -> bool {
+            let step = match self.slot_step.get(slot) {
+                Some(Some(step)) => *step,
+                _ => return !self.drive.put,
+            };
+            if self.constant_steps.contains(&step) {
+                return true;
+            }
+            if self.drive.stale || self.externs.cells_dirty() || self.epoch == 0 {
+                return false;
+            }
+            self.all_ran || self.ran[step] == self.epoch
         }
 
         #[inline]

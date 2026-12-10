@@ -468,6 +468,20 @@ pub struct PolydatProgram {
     /// Inputs at indices [0..coord_count) are coordinates.
     /// Inputs at indices [coord_count..) are capture inputs.
     coord_count: usize,
+    /// How many values the coordinates' flat form holds, which
+    /// `set_inputs` takes: one for a `u64` coordinate, two for a
+    /// register coordinate.
+    coord_slots: usize,
+    /// How long a `set_inputs` list may be and still be one value per
+    /// input, written by index: the coordinate count of a program with
+    /// no register coordinate, and zero for a program with one, every
+    /// list of which is read by `register_layout`.
+    indexed_coords: usize,
+    /// Per coordinate, the lane view of a register coordinate and
+    /// `None` for a `u64` one. Kept only when the program has a
+    /// register coordinate: without one the flat form is one value per
+    /// coordinate, and a state writes them by index.
+    register_layout: Option<Arc<[Option<crate::ast::RegLanes>]>>,
     /// Map from output variate name to `(node_index, output_port_index)`.
     pub(crate) output_map: HashMap<String, (usize, usize)>,
     /// Outputs in declaration order: (name, node_index, port_index).
@@ -488,6 +502,15 @@ pub struct PolydatProgram {
     /// Per-node flag: dependency cone contains a
     /// `Purity::SideChannel` node.
     side_channel_nodes: Vec<bool>,
+    /// The compile-constant nodes and the values each answered when the
+    /// program was built, every output in port order, whatever their
+    /// types and however many outputs a node has (engines.md §3.1).
+    /// Every state of the program starts with each of these nodes
+    /// current and holding these values, and `invalidate_all` leaves
+    /// them so: none runs again in any kernel.
+    constants: Arc<[(usize, Box<[crate::ast::Value]>)]>,
+    /// The nodes of [`Self::constants`], for a state's `invalidate_all`.
+    constant_nodes: Arc<[usize]>,
     /// Output binding modifiers: `shared` or `final`.
     /// Only populated for outputs that have a modifier; absent = default.
     output_modifiers: HashMap<String, crate::dsl::ast::BindingModifier>,
@@ -594,17 +617,35 @@ impl PolydatProgram {
         let input_dependents =
             Self::compute_dependents(&inventory.input_provenance, input_defs.len());
         let output_list = Self::build_output_list(&output_order, &output_map);
+        let lanes: Vec<Option<crate::ast::RegLanes>> = input_defs
+            .iter()
+            .take(coord_count)
+            .map(|d| crate::ast::RegLanes::of(d.port_type))
+            .collect();
+        let coord_slots = lanes.iter().map(|l| if l.is_some() { 2 } else { 1 }).sum();
+        let register_layout: Option<Arc<[Option<crate::ast::RegLanes>]>> =
+            lanes.iter().any(Option::is_some).then(|| lanes.into());
+        let indexed_coords = if register_layout.is_some() {
+            0
+        } else {
+            coord_count
+        };
         Self {
             nodes,
             wiring,
             input_defs,
             coord_count,
+            coord_slots,
+            indexed_coords,
+            register_layout,
             output_map,
             output_list,
             input_provenance: inventory.input_provenance,
             input_dependents,
             nondet_nodes: inventory.nondet_nodes,
             side_channel_nodes: inventory.side_channel_nodes,
+            constants: Arc::from([]),
+            constant_nodes: Arc::from([]),
             source: Arc::new(source.to_string()),
             context: Arc::new(context.to_string()),
             output_modifiers: HashMap::new(),
@@ -1233,23 +1274,37 @@ impl PolydatProgram {
             .collect()
     }
 
-    /// Build an EngineCore (shared by all state constructors).
-    fn build_engine_core(&self) -> EngineCore {
-        let buffers: Vec<Vec<Value>> = self
+    /// Each node's output buffers and clean flag as a new state starts
+    /// them: a compile-constant node current and holding the values the
+    /// build folded ([`Self::constants`]), every other node not current
+    /// and holding `None`.
+    fn initial_buffers(&self) -> (Vec<Vec<Value>>, Vec<bool>) {
+        let mut buffers: Vec<Vec<Value>> = self
             .nodes
             .iter()
             .map(|n| vec![Value::None; n.meta().outs.len()])
             .collect();
-        let node_count = self.nodes.len();
+        let mut clean = vec![false; self.nodes.len()];
+        for (node, values) in self.constants.iter() {
+            buffers[*node] = values.to_vec();
+            clean[*node] = true;
+        }
+        (buffers, clean)
+    }
+
+    /// Build an EngineCore (shared by all state constructors).
+    fn build_engine_core(&self) -> EngineCore {
+        let (buffers, node_clean) = self.initial_buffers();
         let inputs: Vec<Value> = self.input_defs.iter().map(|d| d.default.clone()).collect();
         let input_defaults = inputs.clone();
         let max_inputs = self.wiring.iter().map(|w| w.len()).max().unwrap_or(0);
         let input_count = inputs.len();
         EngineCore {
             buffers,
-            node_clean: vec![false; node_count],
+            node_clean,
             inputs,
             input_defaults,
+            input_types: self.input_defs.iter().map(|d| d.port_type).collect(),
             shared_cells: vec![None; input_count],
             // Broadcast cells allocated by `seed_output_cells`
             // (called from kernel constructors;
@@ -1257,6 +1312,8 @@ impl PolydatProgram {
             // empty Vec — the seed pass sizes it to match output
             // count.
             output_cells: Vec::new(),
+            output_asked: Box::default(),
+            output_ask: std::sync::Mutex::new(()),
             broadcasting: std::sync::atomic::AtomicBool::new(false),
             input_scratch: vec![Value::None; max_inputs],
             node_scratch: self.node_scratch(),
@@ -1269,19 +1326,17 @@ impl PolydatProgram {
             // cone's interest mask.
             scope_intent_words: Vec::new(),
             next_cell_bit: 0,
-            last_seen: std::collections::HashMap::new(),
+            last_seen: vec![0; input_count],
             cell_cones: Vec::new(),
         }
     }
 
     /// Create a new evaluation state for this program.
+    ///
+    /// The state starts with every compile-constant node current and
+    /// holding the value the build folded for it.
     pub fn create_state(&self) -> PolydatState {
-        let buffers: Vec<Vec<Value>> = self
-            .nodes
-            .iter()
-            .map(|n| vec![Value::None; n.meta().outs.len()])
-            .collect();
-        let node_count = self.nodes.len();
+        let (buffers, node_clean) = self.initial_buffers();
 
         let inputs: Vec<Value> = self.input_defs.iter().map(|d| d.default.clone()).collect();
         let input_defaults = inputs.clone();
@@ -1296,9 +1351,10 @@ impl PolydatProgram {
         let input_count = inputs.len();
         let core = EngineCore {
             buffers,
-            node_clean: vec![false; node_count],
+            node_clean,
             inputs,
             input_defaults,
+            input_types: self.input_defs.iter().map(|d| d.port_type).collect(),
             shared_cells: vec![None; input_count],
             // Broadcast cells allocated by `seed_output_cells`
             // (called from kernel constructors;
@@ -1306,6 +1362,8 @@ impl PolydatProgram {
             // empty Vec — the seed pass sizes it to match output
             // count.
             output_cells: Vec::new(),
+            output_asked: Box::default(),
+            output_ask: std::sync::Mutex::new(()),
             broadcasting: std::sync::atomic::AtomicBool::new(false),
             input_scratch: vec![Value::None; max_inputs],
             node_scratch: self.node_scratch(),
@@ -1313,11 +1371,18 @@ impl PolydatProgram {
             // (cross_fiber_invalidation.md §3.1).
             scope_intent_words: Vec::new(),
             next_cell_bit: 0,
-            last_seen: std::collections::HashMap::new(),
+            last_seen: vec![0; input_count],
             cell_cones: Vec::new(),
         };
 
-        PolydatState::from_parts(core, self.input_dependents.clone(), nondeterministic_nodes)
+        PolydatState::from_parts(
+            core,
+            self.input_dependents.clone(),
+            nondeterministic_nodes,
+            Arc::clone(&self.constant_nodes),
+            self.register_layout.clone(),
+            self.coord_count(),
+        )
     }
 
     /// Create the provenance-scan engine state (for benchmarking).
@@ -1327,7 +1392,13 @@ impl PolydatProgram {
         // carve-out): precomputed by the ONE inventory walker at
         // construction — see `compute_node_inventory`.
         let nondeterministic_nodes: Vec<usize> = self.nondet_nodes.clone();
-        ProvScanState::from_parts(core, self.input_provenance.clone(), nondeterministic_nodes)
+        ProvScanState::from_parts(
+            core,
+            self.input_provenance.clone(),
+            nondeterministic_nodes,
+            self.register_layout.clone(),
+            self.coord_count(),
+        )
     }
 
     /// Return the names of all inputs.
@@ -1335,9 +1406,25 @@ impl PolydatProgram {
         self.input_defs.iter().map(|d| d.name.clone()).collect()
     }
 
-    /// Return the number of coordinate inputs.
+    /// Return the number of coordinate inputs. A register coordinate
+    /// is one.
     pub fn coord_count(&self) -> usize {
         self.coord_count
+    }
+
+    /// How many values the coordinates' flat form holds, which
+    /// `set_inputs` takes: one for each `u64` coordinate and two for
+    /// each register coordinate, low limb first.
+    pub fn coord_slots(&self) -> usize {
+        self.coord_slots
+    }
+
+    /// How long a `set_inputs` list may be and still be one value per
+    /// input, written by index: the coordinate count of a program with
+    /// no register coordinate, and zero for a program with one.
+    #[inline]
+    pub(crate) fn indexed_coords(&self) -> usize {
+        self.indexed_coords
     }
 
     /// Find an input by name. Returns its index.
@@ -1947,6 +2034,32 @@ impl IdentityGraph<'_> {
         h.finalize().into()
     }
 
+    /// The name each compile-constant node has in a
+    /// [`FoldRecord`](super::FoldRecord): its canonical hash, and its
+    /// ordinal among the nodes `constant` marks that have that hash, in
+    /// node order. `None` for a node `constant` does not mark.
+    ///
+    /// The hash of a compile-constant node covers its own function and
+    /// constants and those of the compile-constant nodes it reads, and
+    /// nothing else, so it is the same in the graph the compiler
+    /// resolved and in the graph an engine made of it. Two nodes with
+    /// one hash are told apart by their order, which the compiler fixes.
+    pub(crate) fn fold_keys(&self, constant: &[bool]) -> Vec<Option<super::FoldKey>> {
+        let mut memo: HashMap<usize, [u8; 32]> = HashMap::new();
+        let mut seen: HashMap<[u8; 32], u32> = HashMap::new();
+        (0..self.nodes.len())
+            .map(|ni| {
+                constant.get(ni).copied().unwrap_or(false).then(|| {
+                    let hash = self.node_canonical_hash(ni, &mut memo);
+                    let ordinal = seen.entry(hash).or_insert(0);
+                    let key = (hash, *ordinal);
+                    *ordinal += 1;
+                    key
+                })
+            })
+            .collect()
+    }
+
     /// Recursive helper: hash a single node's canonical form,
     /// memoising on node index. The hash incorporates the
     /// node's kind (`meta.name`), every const slot's value,
@@ -2282,7 +2395,7 @@ impl PolydatProgram {
     pub fn fold_init_constants(
         &mut self,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(None, false)
+        self.fold_init_constants_impl(None, false, None)
     }
 
     /// Fold init-time constants, emitting diagnostic events to the log.
@@ -2292,7 +2405,7 @@ impl PolydatProgram {
         &mut self,
         log: Option<&mut crate::dsl::events::CompileEventLog>,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(log, false)
+        self.fold_init_constants_impl(log, false, None)
     }
 
     /// Every config wire fed by a cycle-time source, as `(node, port)`
@@ -2439,7 +2552,22 @@ impl PolydatProgram {
         log: Option<&mut crate::dsl::events::CompileEventLog>,
         strict: bool,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(log, strict)
+        self.fold_init_constants_impl(log, strict, None)
+    }
+
+    /// Fold init-time constants as one program of a source that keeps a
+    /// [`FoldRecord`](super::FoldRecord). A compile-constant step the
+    /// record holds a value for takes that value and is not evaluated;
+    /// every other one is evaluated and its value recorded, so the
+    /// source is folded once whichever engine's program is built first
+    /// (engines.md §3.1).
+    pub(crate) fn fold_init_constants_recorded(
+        &mut self,
+        log: Option<&mut crate::dsl::events::CompileEventLog>,
+        strict: bool,
+        folds: Option<&super::FoldRecord>,
+    ) -> Result<usize, crate::compile::assembly::AssemblyError> {
+        self.fold_init_constants_impl(log, strict, folds)
     }
 
     // The `0..n` node-index loops below each fan one index out
@@ -2453,6 +2581,7 @@ impl PolydatProgram {
         &mut self,
         mut log: Option<&mut crate::dsl::events::CompileEventLog>,
         strict: bool,
+        folds: Option<&super::FoldRecord>,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
         use crate::ast::Value;
         use crate::library::fixed::ConstF64;
@@ -2486,7 +2615,7 @@ impl PolydatProgram {
         // is_init is the compile-const subset. Subsequent fold
         // phases below only operate on CompileConst nodes; ScopeInit
         // nodes are deferred to the scope-activation pass.
-        let mut is_init: Vec<bool> = lifecycle
+        let is_init: Vec<bool> = lifecycle
             .iter()
             .map(|lc| *lc == EvalLifecycle::CompileConst)
             .collect();
@@ -2637,13 +2766,36 @@ impl PolydatProgram {
         // constants must not disturb what the root is part-way
         // through.
         let mut state = self.create_state();
-        let dummy_inputs = vec![0u64; self.coord_count];
+        let dummy_inputs = vec![0u64; self.coord_slots];
         state.seed_inputs(&dummy_inputs);
 
+        // The source's fold record, where it keeps one: a step the
+        // record holds was folded by an earlier program of the same
+        // source, so it takes the recorded value and is not evaluated.
+        // The names are taken before any node is replaced, from the
+        // graph as every engine's build sees it.
+        let folds = folds.filter(|f| f.keeps());
+        let fold_keys = folds.map(|_| self.identity_graph().fold_keys(&is_init));
+        let fold_key = |i: usize| fold_keys.as_ref().and_then(|keys| keys[i]);
+
+        // Every compile-constant node is evaluated here, once, whatever
+        // its value's type and however many outputs it has, and its
+        // values are kept with the program (`constants`): every state of
+        // the program starts with it current and holding them, so no
+        // kernel runs it again, a side channel included (engines.md
+        // §3.1). Phase 3 below also replaces a single-output node whose
+        // value a literal node can hold with that literal.
+        let mut constants: Vec<(usize, Box<[Value]>)> = Vec::new();
         for i in 0..n {
             if is_init[i] {
-                if self.nodes[i].meta().outs.len() != 1 {
-                    is_init[i] = false;
+                let ports = self.nodes[i].meta().outs.len();
+                if let (Some(record), Some(key)) = (folds, fold_key(i))
+                    && let Some(recorded) = record.get(&key)
+                    && recorded.len() == ports
+                {
+                    state.core.buffers[i] = recorded.to_vec();
+                    state.core.node_clean[i] = true;
+                    constants.push((i, recorded.to_vec().into()));
                     continue;
                 }
                 // A compile-constant step is one no input reaches, so
@@ -2675,13 +2827,26 @@ impl PolydatProgram {
                         ),
                     ));
                 }
+                // A step with an output that answered `None` is not
+                // recorded: the compiled engines seed no `None` from the
+                // record, so a later build of the source runs it.
+                if let (Some(record), Some(key)) = (folds, fold_key(i))
+                    && !state.core.buffers[i]
+                        .iter()
+                        .any(|v| matches!(v, Value::None))
+                {
+                    record.put(key, std::sync::Arc::from(state.core.buffers[i].clone()));
+                }
+                constants.push((i, state.core.buffers[i].clone().into()));
             }
         }
+        self.constant_nodes = constants.iter().map(|(i, _)| *i).collect();
+        self.constants = constants.into();
 
         // Phase 3: Replace init-time nodes with constants.
         let mut folded = 0;
         for i in 0..n {
-            if !is_init[i] {
+            if !is_init[i] || self.nodes[i].meta().outs.len() != 1 {
                 continue;
             }
 

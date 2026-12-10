@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use super::WireSource;
 use super::program::PolydatProgram;
-use crate::ast::Value;
+use crate::ast::{Bits128, PortType, RegLanes, Value};
+use crate::kernel::WriteError;
 
 /// Cached lookup of the `NBRS_DIRTY_DEBUG` env var. Called from
 /// the per-cycle hot path (`PolydatState::set_input`); reading the
@@ -24,7 +25,8 @@ fn nbrs_dirty_debug_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var("NBRS_DIRTY_DEBUG").is_ok())
 }
 
-/// A cross-kernel mutable cell for a `shared`-modifier wire.
+/// A cross-kernel mutable cell for a `shared`-modifier wire: one typed
+/// register that every kernel holding it reads and writes.
 ///
 /// When a `shared` output in an outer scope is bound into an
 /// inner kernel via `materialize_wiring_from_outer`, both kernels' input
@@ -35,6 +37,32 @@ fn nbrs_dirty_debug_enabled() -> bool {
 /// Concurrent writers serialize at the Mutex, and the observable
 /// value is **last-write-wins** in lock-acquisition order
 /// (scope_model.md §6.2).
+///
+/// ## One type for life
+///
+/// A cell records the [`PortType`] it was made with and keeps it
+/// (scope_model.md §6.1): the `shared` binding's declared type, an
+/// output's type for its broadcast cell, or the type a host states for a
+/// cell it makes. There is no untyped cell. Every value the cell holds
+/// is `None` or a stored form of that type that fits it
+/// (type_system.md §4), which is what lets a kernel attach the cell by
+/// type alone and read it with no check:
+///
+/// - [`Self::publish`], a host's write, refuses any other value with
+///   the error a typed write to an input gives;
+/// - a kernel attaches the cell only to an input whose type reads every
+///   value of the cell's ([`Kernel::attach_shared_cell`],
+///   [`Kernel::bind_input_cell`]).
+///
+/// The type is recorded in the cell and not in its Rust type. Cells are
+/// held in per-slot tables and by-name lists whose slots get their types
+/// from compiled source text, and a `Value` is one dynamic type, so a
+/// `SharedCell<T>` would be erased wherever a cell is stored or handed
+/// between kernels and checked again by the same comparison under a
+/// downcast.
+///
+/// [`Kernel::attach_shared_cell`]: crate::kernel::Kernel::attach_shared_cell
+/// [`Kernel::bind_input_cell`]: crate::kernel::Kernel::bind_input_cell
 ///
 /// ## Cross-fiber validity tracking
 ///
@@ -60,63 +88,355 @@ fn nbrs_dirty_debug_enabled() -> bool {
 /// Release stores; a consumer's `check_clean` walk on its next
 /// read observes the change without any host-side ceremony.
 pub struct SharedCellInner {
+    /// The type the cell was made with, which it keeps for life.
+    ty: PortType,
     /// Cell value. The mutex serialises concurrent writers and
-    /// gives readers single-value atomicity.
-    pub value: Mutex<Value>,
+    /// gives readers single-value atomicity. Written only by
+    /// [`Self::publish`] and [`Self::publish_established`], so it is
+    /// always `None` or a stored form of `ty` that fits it.
+    pub(crate) value: Mutex<Value>,
     /// Monotonic revision counter. Bumped on every write
     /// (Release); compared by consumers (Acquire) against
     /// per-fiber `last_seen`.
-    pub revision: AtomicU64,
+    pub(crate) revision: AtomicU64,
     /// Defining scope's intent-dirty bit-vector. Shared by Arc
     /// across every cell allocated by the same scope. On every
     /// write the producer ORs `1 << self.bit` into this
     /// (Release) so consumers' bulk-mask check sees the scope
     /// as dirty.
-    pub scope_intent_dirty: Arc<AtomicU64>,
+    pub(crate) scope_intent_dirty: Arc<AtomicU64>,
     /// This cell's bit position in `scope_intent_dirty`. Stable
     /// for the cell's lifetime.
-    pub bit: u8,
+    pub(crate) bit: u8,
+    /// What the cell is for, fixed when it is made ([`CellRole`]).
+    role: CellRole,
+    /// The cell was made holding a start value that is the register's:
+    /// every cell a host makes. A kernel's own `shared` cell is made
+    /// holding the binding's default and is seeded by the first
+    /// publication or by [`Self::seed_established`]; whether it has been
+    /// is decided under the value's lock, with the revision
+    /// ([`Self::is_seeded`]).
+    born_seeded: bool,
+}
+
+/// What a cell is for, fixed when it is made: whether a slot bound to it
+/// may write it.
+///
+/// A cell's holders write it through their slots, except a broadcast
+/// cell's: it carries one kernel's computed output to its descendants,
+/// and only that kernel's pulls publish to it
+/// (wire_materialization.md §3, "The inner side cannot write to this
+/// cell"). The role travels with the cell wherever it is carried, as its
+/// type does, so a slot that binds it, a grandchild that finds it in
+/// scope, and a host that holds it all know it is read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRole {
+    /// A register: a `shared` binding's cell, or one a host makes. Every
+    /// holder reads it and writes it.
+    Register,
+    /// A computed output's broadcast cell ([`Kernel::output_cell`]):
+    /// written only by the pulls of the kernel that made it. A slot bound
+    /// to it refuses a write with [`WriteError::ReadOnly`], and a host's
+    /// [`SharedCellInner::publish`] to it is refused the same way.
+    ///
+    /// [`Kernel::output_cell`]: crate::kernel::Kernel::output_cell
+    Broadcast,
+}
+
+/// Why [`SharedCellInner::new`] made no cell.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewCellError {
+    /// The initial value is not one the cell's type admits: the error a
+    /// typed write of it gives.
+    Initial(WriteError),
+    /// The bit is not a position in a 64-bit word.
+    Bit {
+        /// The bit given.
+        bit: u8,
+    },
+}
+
+impl std::fmt::Display for NewCellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NewCellError::Initial(e) => write!(f, "{e}"),
+            NewCellError::Bit { bit } => write!(
+                f,
+                "bit {bit} is not a position in a 64-bit intent word; give a bit below 64"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NewCellError {}
+
+impl From<WriteError> for NewCellError {
+    fn from(e: WriteError) -> Self {
+        NewCellError::Initial(e)
+    }
 }
 
 impl std::fmt::Debug for SharedCellInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedCellInner")
+            .field("ty", &self.ty)
             .field("revision", &self.revision.load(Ordering::Relaxed))
             .field("bit", &self.bit)
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }
 
 impl SharedCellInner {
-    /// Construct a new cell with the given initial value, bound
-    /// to the defining scope's intent-dirty word at the given
-    /// bit position within that word. Callers must allocate
-    /// `(word, bit)` via `EngineCore::allocate_cell_bit` —
-    /// the bit is not reusable for the cell's lifetime.
-    pub fn new(initial: Value, scope_intent_dirty: Arc<AtomicU64>, bit: u8) -> Self {
+    /// A cell of type `ty` holding `initial`, bound to a scope's
+    /// intent-dirty word at the given bit position within that word:
+    /// how a host makes a register that shares an intent word with
+    /// others. [`Self::standalone`] makes one with a word of its own.
+    ///
+    /// `initial` is held to `ty` as a published value is
+    /// ([`Self::publish`]), and `slot` names the binding the cell is for
+    /// in the refusal ([`NewCellError::Initial`]). `bit` is a position in
+    /// the 64-bit word, below 64 ([`NewCellError::Bit`] otherwise).
+    ///
+    /// The cell is a [`CellRole::Register`] and is seeded: `initial` is
+    /// the register's start, which no kernel's initialization replaces
+    /// (scope_model.md §6).
+    pub fn new(
+        slot: &str,
+        ty: PortType,
+        initial: Value,
+        scope_intent_dirty: Arc<AtomicU64>,
+        bit: u8,
+    ) -> Result<Self, NewCellError> {
+        if bit >= 64 {
+            return Err(NewCellError::Bit { bit });
+        }
+        let initial = WriteError::admit(slot, ty, initial)?;
+        Ok(Self::make(
+            ty,
+            initial,
+            scope_intent_dirty,
+            bit,
+            CellRole::Register,
+            true,
+        ))
+    }
+
+    /// A cell of type `ty` holding `initial`, with an intent word of its
+    /// own: a register a host makes to attach to kernels' `shared`
+    /// bindings of that type ([`Kernel::attach_shared_cell`]).
+    ///
+    /// `initial` is held to `ty` as a published value is
+    /// ([`Self::publish`]), and `slot` names the binding the cell is for
+    /// in the refusal. As with [`Self::new`], the cell is seeded: a
+    /// kernel it is attached to keeps `initial` through its
+    /// initialization.
+    ///
+    /// [`Kernel::attach_shared_cell`]: crate::kernel::Kernel::attach_shared_cell
+    pub fn standalone(slot: &str, ty: PortType, initial: Value) -> Result<SharedCell, WriteError> {
+        let initial = WriteError::admit(slot, ty, initial)?;
+        Ok(Arc::new(Self::make(
+            ty,
+            initial,
+            Arc::new(AtomicU64::new(0)),
+            0,
+            CellRole::Register,
+            true,
+        )))
+    }
+
+    /// A kernel's own `shared` cell, with no check of `initial`: the
+    /// caller holds a value already established to be `None` or a
+    /// stored form of `ty` that fits it, the binding's default. The cell
+    /// is not seeded until a publication or the declaring kernel's
+    /// initialization ([`Self::seed_established`]) writes it. Callers
+    /// allocate `(word, bit)` from their scope's allocator
+    /// (`EngineCore::allocate_cell_bit`, the compiled extern table's
+    /// `next_cell_bit`); the bit is not reused for the cell's lifetime.
+    pub(crate) fn established(
+        ty: PortType,
+        initial: Value,
+        scope_intent_dirty: Arc<AtomicU64>,
+        bit: u8,
+    ) -> Self {
+        Self::make(
+            ty,
+            initial,
+            scope_intent_dirty,
+            bit,
+            CellRole::Register,
+            false,
+        )
+    }
+
+    /// A kernel's broadcast cell for one of its computed outputs
+    /// ([`CellRole::Broadcast`]), holding `initial`, unchecked as
+    /// [`Self::established`] is: the output's current value or `None`.
+    pub(crate) fn broadcast(
+        ty: PortType,
+        initial: Value,
+        scope_intent_dirty: Arc<AtomicU64>,
+        bit: u8,
+    ) -> Self {
+        Self::make(
+            ty,
+            initial,
+            scope_intent_dirty,
+            bit,
+            CellRole::Broadcast,
+            true,
+        )
+    }
+
+    /// Every constructor's body: the cell with revision 0.
+    fn make(
+        ty: PortType,
+        initial: Value,
+        scope_intent_dirty: Arc<AtomicU64>,
+        bit: u8,
+        role: CellRole,
+        born_seeded: bool,
+    ) -> Self {
         debug_assert!(
             bit < 64,
             "bit-within-word {bit} must be < 64; the allocator splits >64-bit \
              scope vectors across multiple words"
         );
+        debug_assert!(
+            initial.fits_slot(ty),
+            "a {ty} cell made holding a {} value it does not admit",
+            initial.type_name()
+        );
         Self {
+            ty,
             value: Mutex::new(initial),
             revision: AtomicU64::new(0),
             scope_intent_dirty,
             bit,
+            role,
+            born_seeded,
         }
     }
 
-    /// Producer-side write: replace the cell's value and bump the
-    /// revision under the value's lock, then set the intent bit
-    /// (`cross_fiber_invalidation.md` §4).
+    /// What the cell is for ([`CellRole`]), fixed when it was made.
+    #[inline]
+    pub fn role(&self) -> CellRole {
+        self.role
+    }
+
+    /// Whether the register holds a start value: a host made the cell
+    /// holding one, or something has published to it. A kernel's
+    /// initialization ([`Kernel::init`]) seeds only a cell that does
+    /// not, deciding under the cell's lock.
+    ///
+    /// [`Kernel::init`]: crate::kernel::Kernel::init
+    pub fn is_seeded(&self) -> bool {
+        self.born_seeded || self.revision() > 0
+    }
+
+    /// The type the cell was made with and holds for life.
+    #[inline]
+    pub fn port_type(&self) -> PortType {
+        self.ty
+    }
+
+    /// The revision of the last publication; zero for a cell nothing has
+    /// published to.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// A host's write: replace the cell's value, for every holder to
+    /// read next.
+    ///
+    /// The value is held to the cell's type by the one rule of a typed
+    /// write (`WriteError::admit`): a value that is not a stored form of
+    /// the type is [`WriteError::TypeMismatch`], a carrier outside a
+    /// narrow type's range is [`WriteError::OutOfRange`], and `slot`
+    /// names the binding in either. A value taken is held as the type's
+    /// carrier, as an input holds it (`u64` storage for a signed type
+    /// as the `i64` with those bits), so every holder reads one shape of
+    /// it. A refused value changes nothing: the
+    /// cell keeps its value and its revision. `None` is taken by a cell
+    /// of any type and clears it, as it clears an extern; a holder then
+    /// reads the register as unset.
+    ///
+    /// The check is made before the value's lock is taken and is no part
+    /// of the publication, which is `publish_established`'s
+    /// (`cross_fiber_invalidation.md` §4). Returns the revision the
+    /// publication made.
+    ///
+    /// A put is a change of the register whatever the value: the value
+    /// is not compared with the one it replaces.
+    ///
+    /// A broadcast cell ([`CellRole::Broadcast`]) is written only by the
+    /// pulls of the kernel that made it, and refuses this with
+    /// [`WriteError::ReadOnly`].
+    pub fn publish(&self, slot: &str, value: Value) -> Result<u64, WriteError> {
+        if self.role == CellRole::Broadcast {
+            return Err(WriteError::ReadOnly {
+                slot: slot.to_string(),
+            });
+        }
+        let value = WriteError::admit(slot, self.ty, value)?;
+        Ok(self.publish_established(value))
+    }
+
+    /// Seed the register with its computed start, `value`, if it holds
+    /// none yet ([`Self::is_seeded`]), and return the revision the seed
+    /// made; `None`, writing nothing, when it is seeded already.
+    ///
+    /// The test and the write are one step under the value's lock, under
+    /// which every publication also counts its revision, so two kernels
+    /// initializing over one register seed it once, and a publication
+    /// made before the seed is never overwritten by it. No value is
+    /// compared: the test is of the cell's state.
+    ///
+    /// Unchecked, as [`Self::publish_established`] is: the caller held
+    /// `value` to the cell's type.
+    pub(crate) fn seed_established(&self, value: Value) -> Option<u64> {
+        debug_assert!(
+            value.fits_slot(self.ty),
+            "a {} value seeded unchecked into a {} cell",
+            value.type_name(),
+            self.ty
+        );
+        let revision = {
+            let mut guard = self.value.lock().unwrap();
+            if self.born_seeded || self.revision.load(Ordering::Acquire) > 0 {
+                return None;
+            }
+            *guard = value;
+            self.revision.fetch_add(1, Ordering::Release) + 1
+        };
+        self.scope_intent_dirty
+            .fetch_or(1u64 << self.bit, Ordering::Release);
+        Some(revision)
+    }
+
+    /// Producer-side write of a value already established to be `None`
+    /// or a stored form of the cell's type that fits it: replace the
+    /// cell's value and bump the revision under the value's lock, then
+    /// set the intent bit (`cross_fiber_invalidation.md` §4).
+    ///
+    /// This is a kernel's own publication, on its per-cycle path, and
+    /// makes no check: each caller states why its value is of the cell's
+    /// type. A host's write is [`Self::publish`].
     ///
     /// Returns the revision this publication made. The count is taken
     /// while the value's lock is held, so a revision names one value:
     /// a publisher that records the revision it is handed records its
     /// own write, and a write another holder makes after it shows as a
     /// newer revision.
-    pub fn publish(&self, value: Value) -> u64 {
+    #[inline]
+    pub(crate) fn publish_established(&self, value: Value) -> u64 {
+        debug_assert!(
+            value.fits_slot(self.ty),
+            "a {} value published unchecked into a {} cell",
+            value.type_name(),
+            self.ty
+        );
         let revision = {
             let mut guard = self.value.lock().unwrap();
             *guard = value;
@@ -144,6 +464,25 @@ impl SharedCellInner {
         let revision = self.revision.load(Ordering::Acquire);
         let value = self.value.lock().unwrap().clone();
         (value, revision)
+    }
+}
+
+/// The failure of a raw state write ([`PolydatState::set_input`]) of
+/// `value` to input `idx`, bound to `cell`, which refuses it: a
+/// broadcast cell, or one whose type does not admit the value. A panic
+/// carrying the typed write's error.
+#[cold]
+#[inline(never)]
+fn refuse_raw_write(idx: usize, cell: &SharedCellInner, value: &Value) -> ! {
+    let slot = format!("wire[{idx}]");
+    let refusal = if cell.role() == CellRole::Broadcast {
+        Err(WriteError::ReadOnly { slot })
+    } else {
+        WriteError::check(&slot, cell.port_type(), value)
+    };
+    match refusal {
+        Err(e) => panic!("raw write to a cell-bound input: {e}"),
+        Ok(()) => unreachable!("called for a write the cell refuses"),
     }
 }
 
@@ -207,14 +546,32 @@ pub(crate) struct CellConeEntry {
 /// computes "every cell visible at this scope" and threads the
 /// full set forward — the cascade is transitive by
 /// construction.
+///
+/// The cell's type is the cell's own ([`Self::port_type`]): an entry
+/// carried through a scope whose slot for the name has another type,
+/// such as a converted (`dyn`) one, still names the type the cell was
+/// made with.
 #[derive(Clone, Debug)]
 pub struct SharedCellEntry {
     /// The binding's name.
     pub name: String,
-    /// The cell's declared type.
-    pub port_type: crate::ast::PortType,
     /// The cell.
     pub cell: SharedCell,
+}
+
+impl SharedCellEntry {
+    /// The type of the cell, which it was made with and keeps for life.
+    #[inline]
+    pub fn port_type(&self) -> PortType {
+        self.cell.port_type()
+    }
+
+    /// Publish `value` to the cell as a host's write, held to the cell's
+    /// type and naming this binding in a refusal
+    /// ([`SharedCellInner::publish`]).
+    pub fn publish(&self, value: Value) -> Result<u64, WriteError> {
+        self.cell.publish(&self.name, value)
+    }
 }
 
 /// Set by a host runtime that catches worker panics and renders the full
@@ -456,6 +813,20 @@ pub(crate) fn format_value_for_diag(v: &Value) -> String {
     }
 }
 
+/// A cell's `value` as a slot of type `slot` holds it: the slot type's
+/// carrier ([`Value::stored_as`]), as the compiled engines decode a
+/// cell's value by the slot's type. An unsigned cell's value read by a
+/// signed slot is the `i64` with its bits, and a register word is under
+/// the slot's lane view. The binder admitted the cell's type, so every
+/// value of it is a stored form of `slot`; a value that is not is
+/// handed on as it is. Out of line: only a slot bound to a cell of
+/// another type reads through it.
+#[cold]
+#[inline(never)]
+fn held_as(value: Value, slot: PortType) -> Value {
+    value.stored_as(slot).unwrap_or_else(|value| value)
+}
+
 /// Shared evaluation state for all Polydat engines. Contains the node
 /// output buffers, input values, and the eval loop.
 /// Engine types wrap this and provide their own invalidation strategy.
@@ -471,6 +842,11 @@ pub struct EngineCore {
     pub(crate) inputs: Vec<Value>,
     /// Default values for each input (used by reset_inputs).
     pub(crate) input_defaults: Vec<Value>,
+    /// Each input's declared type: what a read of a cell-bound slot
+    /// holds the cell's value as (`read_input`), where the cell's type
+    /// is a narrower one the slot reads every value of
+    /// (`WriteError::check_cell`).
+    pub(crate) input_types: Arc<[PortType]>,
     /// Optional cross-kernel shared cell per input slot. `None`
     /// = local-only input (the common case). `Some(cell)` =
     /// the slot is bound to a shared cell; writes propagate
@@ -491,7 +867,15 @@ pub struct EngineCore {
     /// the cell so subsequent inner reads return the current
     /// value with no traversal.
     pub(crate) output_cells: Vec<Option<SharedCell>>,
-    /// Whether a descendant has taken one of `output_cells`: the one
+    /// Per output, whether a descendant has asked for its cell: from
+    /// the first ask on, every pull of the output publishes through it.
+    /// Set under `output_ask` after the ask's publication.
+    pub(crate) output_asked: Box<[AtomicBool]>,
+    /// Held while a first ask decides what the cell holds and marks it
+    /// asked, so concurrent first asks under one parent hand out the
+    /// cell only once it holds the output's current value or `None`.
+    pub(crate) output_ask: Mutex<()>,
+    /// Whether a descendant has asked for one of `output_cells`: the one
     /// check a pull makes before publishing, false for every kernel
     /// with no subscope under it.
     pub(crate) broadcasting: AtomicBool,
@@ -523,15 +907,17 @@ pub struct EngineCore {
     /// `next_cell_bit % 64`. Monotonic; bits are never reused
     /// within a scope's lifetime.
     pub(crate) next_cell_bit: u32,
-    /// Per-fiber cache of the last revision this engine observed
-    /// for each cell it has read. Keyed by `Arc::as_ptr` of the
-    /// `SharedCellInner`. Sparse; entries are inserted lazily
-    /// on first observation via `check_cell_clean`.
+    /// Per input slot, the revision of the slot's cell this state last
+    /// observed or published itself; 0 for one it has not. Written by
+    /// `check_cell_clean` when it finds a cell moved, by a write through
+    /// a cell-bound slot with the revision the write made, and reset to
+    /// 0 when a cell is attached to the slot.
     ///
-    /// Per-fiber state — no contention. Pointer keys are stable
-    /// for the cell's lifetime; orphaned entries for dropped
-    /// cells are harmless (the handle is never observed again).
-    pub(crate) last_seen: std::collections::HashMap<*const SharedCellInner, u64>,
+    /// Keyed by slot, not by cell, so an entry names the cell the slot
+    /// holds now and no other: a cell freed and another made at its
+    /// address cannot inherit a revision recorded for the first.
+    /// Per-fiber state, no contention.
+    pub(crate) last_seen: Vec<u64>,
     /// Per-node cone metadata for cell-bound input deps. Lazy:
     /// `None` until first `check_cell_clean` for that node;
     /// then built once and reused. Cleared in bulk on any
@@ -539,18 +925,18 @@ pub struct EngineCore {
     pub(crate) cell_cones: Vec<Option<CellCone>>,
 }
 
-// SAFETY: the only fields Rust will not mark Send/Sync itself are
-// `last_seen`'s `*const SharedCellInner` keys, which are compared by
-// identity and never dereferenced. Sync rests on one invariant: **no
-// `&self` method mutates the core.** Every mutation, `last_seen` and
-// `cell_cones` included, goes through `&mut self`, so any number of
-// threads may read one core at once. Hosts rely on that: a scope
-// parent is an `Arc` shared by every fiber bound under it, and
-// `Kernel: Sync` promises it on every engine (native_scope_trees.md
-// §4). A cache or counter reached through `&self` would break it
-// silently; put it behind a lock or an atomic, or take `&mut self`.
-unsafe impl Send for EngineCore {}
-unsafe impl Sync for EngineCore {}
+// The core is `Send` and `Sync` by its fields, with no `unsafe impl`:
+// every mutation goes through `&mut self` except a first ask for an
+// output's cell, which publishes and marks the output asked under
+// `output_ask`. Hosts rely on that: a scope parent is an `Arc` shared by
+// every fiber bound under it, and `Kernel: Sync` promises it on every
+// engine (native_scope_trees.md §4a). A field Rust cannot share, such
+// as a raw pointer or a `Cell`, fails this assertion rather than
+// breaking that promise silently.
+const _: () = {
+    const fn shared_between_threads<T: Send + Sync>() {}
+    shared_between_threads::<EngineCore>()
+};
 
 impl EngineCore {
     /// Allocate the next bit position from this scope's
@@ -572,14 +958,20 @@ impl EngineCore {
         (word, bit_in_word)
     }
 
-    /// Construct a new `SharedCell` bound to this scope's
+    /// Construct a new `SharedCell` of type `ty` bound to this scope's
     /// intent-dirty vector. Convenience wrapper that allocates
     /// a fresh bit and builds the cell — every cell creation
     /// site goes through here so the scope's bit allocator
     /// stays the single source of truth.
-    pub(crate) fn make_shared_cell(&mut self, initial: Value) -> SharedCell {
+    ///
+    /// `initial` is not checked: the caller hands over an input slot's
+    /// current value for a `shared` binding of the slot's type. The
+    /// cell is a register that is not seeded
+    /// ([`SharedCellInner::established`]). An output's broadcast cell is
+    /// made by `seed_output_cells`.
+    pub(crate) fn make_shared_cell(&mut self, ty: PortType, initial: Value) -> SharedCell {
         let (word, bit) = self.allocate_cell_bit();
-        Arc::new(SharedCellInner::new(initial, word, bit))
+        Arc::new(SharedCellInner::established(ty, initial, word, bit))
     }
 }
 
@@ -597,7 +989,11 @@ impl EngineCore {
     #[inline]
     pub(crate) fn read_input(&self, idx: usize) -> Value {
         if let Some(cell) = self.shared_cells.get(idx).and_then(|c| c.as_ref()) {
-            return cell.value.lock().unwrap().clone();
+            let value = cell.value.lock().unwrap().clone();
+            return match self.input_types.get(idx) {
+                Some(&slot) if slot != cell.port_type() => held_as(value, slot),
+                _ => value,
+            };
         }
         self.inputs[idx].clone()
     }
@@ -668,7 +1064,7 @@ impl EngineCore {
         // immutable borrow of `self.cell_cones`,
         // `self.shared_cells`, and `self.last_seen` coexist
         // because they're disjoint fields of `self`.
-        let mut dirty: Vec<(*const SharedCellInner, u64, usize)> = Vec::new();
+        let mut dirty: Vec<(u64, usize)> = Vec::new();
         {
             let cone = self.cell_cones[node_idx].as_ref().unwrap();
             for group in &cone.groups {
@@ -685,10 +1081,8 @@ impl EngineCore {
                         continue;
                     };
                     let r = cell.revision.load(Ordering::Acquire);
-                    let ptr = Arc::as_ptr(cell);
-                    let prev = self.last_seen.get(&ptr).copied().unwrap_or(0);
-                    if r != prev {
-                        dirty.push((ptr, r, entry.input_slot));
+                    if r != self.seen_revision(entry.input_slot) {
+                        dirty.push((r, entry.input_slot));
                     }
                 }
             }
@@ -711,24 +1105,34 @@ impl EngineCore {
         // detected cross-fiber write invalidates every node whose
         // transitive input provenance covers the dirty slot.
         if !clean {
-            // Exact multi-word mask, so slots >= 64 invalidate too.
-            let mut dirty_mask = crate::kernel::ProvMask::empty();
-            for (ptr, r, slot) in dirty {
-                self.last_seen.insert(ptr, r);
-                dirty_mask.set(slot);
-            }
-            for (node_clean, prov) in self
-                .node_clean
-                .iter_mut()
-                .zip(&program.input_provenance)
-                .take(program.nodes.len())
-            {
-                if prov.intersects(&dirty_mask) {
-                    *node_clean = false;
-                }
-            }
+            self.take_moved_cells(program, dirty);
         }
         clean
+    }
+
+    /// The second pass of `check_cell_clean`, for the cells it found
+    /// moved, each as `(revision, input slot)`: record each revision as
+    /// seen and mark every node over a moved slot not current. Out of
+    /// line, so the memoized read keeps only the first pass.
+    #[cold]
+    #[inline(never)]
+    fn take_moved_cells(&mut self, program: &PolydatProgram, moved: Vec<(u64, usize)>) {
+        // Exact multi-word mask, so slots >= 64 invalidate too.
+        let mut dirty_mask = crate::kernel::ProvMask::empty();
+        for (r, slot) in moved {
+            self.note_seen(slot, r);
+            dirty_mask.set(slot);
+        }
+        for (node_clean, prov) in self
+            .node_clean
+            .iter_mut()
+            .zip(&program.input_provenance)
+            .take(program.nodes.len())
+        {
+            if prov.intersects(&dirty_mask) {
+                *node_clean = false;
+            }
+        }
     }
 
     /// Mark `cell_cones` as stale. Called after any change to
@@ -739,6 +1143,24 @@ impl EngineCore {
         for cone in self.cell_cones.iter_mut() {
             *cone = None;
         }
+    }
+
+    /// The revision of input `slot`'s cell this state last observed or
+    /// made itself; 0 when it has done neither.
+    #[inline]
+    fn seen_revision(&self, slot: usize) -> u64 {
+        self.last_seen.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Record `revision` as the one this state holds input `slot`'s cell
+    /// at: one it observed, or one its own write made, so that it does
+    /// not take its own write for another holder's.
+    #[inline]
+    pub(crate) fn note_seen(&mut self, slot: usize, revision: u64) {
+        if slot >= self.last_seen.len() {
+            self.last_seen.resize(slot + 1, 0);
+        }
+        self.last_seen[slot] = revision;
     }
 
     /// Evaluate a node by index. Shared by all engines.
@@ -874,14 +1296,14 @@ impl EngineCore {
 
     /// Broadcast an output's freshly computed value
     /// through its cell, so a descendant that bound its matching input
-    /// to the cell reads the current value next. Every pull does this,
-    /// by name or by index (cross_fiber_invalidation.md §3.1).
+    /// to the cell reads the current value next. Every pull of an
+    /// output a descendant has asked the cell of does this, by name or
+    /// by index, whether or not a descendant still holds the cell
+    /// (cross_fiber_invalidation.md §3.1), as on the compiled engines.
     ///
-    /// Only once a descendant has taken a cell, and only to a cell a
-    /// descendant still holds: publishing clones the value and takes a
-    /// lock, which a pull with no reader should not pay. A descendant
-    /// bound later gets the current value when it asks for the cell
-    /// (`output_cell`).
+    /// A kernel no descendant has asked pays the one flag check:
+    /// publishing clones the value and takes a lock, which a pull with
+    /// no reader should not pay.
     #[inline]
     pub(crate) fn publish_output(&self, output_idx: usize, node_idx: usize, port_idx: usize) {
         if self.broadcasting.load(Ordering::Acquire) {
@@ -895,13 +1317,21 @@ impl EngineCore {
     #[inline(never)]
     fn publish_output_cold(&self, output_idx: usize, node_idx: usize, port_idx: usize) {
         if let Some(Some(cell)) = self.output_cells.get(output_idx)
-            && Arc::strong_count(cell) > 1
+            && self
+                .output_asked
+                .get(output_idx)
+                .is_some_and(|asked| asked.load(Ordering::Acquire))
         {
-            // `publish` does the mutex write + revision bump +
+            // The publication is the mutex write + revision bump +
             // intent-bit set in three Release stores so the
             // descendant's cone walker observes the change on
             // its next read (cross_fiber_invalidation.md §5).
-            cell.publish(self.buffers[node_idx][port_idx].clone());
+            //
+            // Unchecked: the cell was made with this output port's
+            // type (`seed_output_cells`), and the value is the buffer
+            // the port's node wrote, which is `None` or a value of
+            // that type.
+            cell.publish_established(self.buffers[node_idx][port_idx].clone());
         }
     }
 
@@ -910,7 +1340,10 @@ impl EngineCore {
     /// allocated (size matches the program's output count),
     /// the call is a no-op. Initial cell value is taken from
     /// the current buffer (typically `Value::None` at
-    /// construction, before any pull has fired).
+    /// construction, before any pull has fired). Each cell has the
+    /// type its output's port declares, which is the type of every
+    /// value the port's buffer holds; an output whose port cannot be
+    /// read is given a `dyn` cell, which only a `dyn` input binds.
     ///
     /// Called from kernel constructors and from
     /// `materialize_wiring_from_outer`-style operations that materialize
@@ -925,42 +1358,91 @@ impl EngineCore {
         // buffer lookups) while also borrowing it mutably (for
         // `make_shared_cell`). First collect initial values,
         // then construct the cells.
-        let initials: Vec<Value> = (0..n)
+        let initials: Vec<(PortType, Value)> = (0..n)
             .map(|i| {
                 let name = &program.output_list()[i].0;
                 let (node_idx, port_idx) = program.output_map[name];
+                let ty = program
+                    .node_meta(node_idx)
+                    .outs
+                    .get(port_idx)
+                    .map_or(PortType::Dyn, |out| out.typ);
                 // Defensive bounds-check: an output whose node has
                 // no buffer is seeded with `Value::None` rather than
                 // panicking.
-                self.buffers
+                let init = self
+                    .buffers
                     .get(node_idx)
                     .and_then(|b| b.get(port_idx))
                     .cloned()
-                    .unwrap_or(Value::None)
+                    .unwrap_or(Value::None);
+                (ty, init)
             })
             .collect();
         self.output_cells = initials
             .into_iter()
-            .map(|init| Some(self.make_shared_cell(init)))
+            .map(|(ty, init)| {
+                let (word, bit) = self.allocate_cell_bit();
+                Some(Arc::new(SharedCellInner::broadcast(ty, init, word, bit)))
+            })
             .collect();
+        self.output_asked = (0..n).map(|_| AtomicBool::new(false)).collect();
     }
 
-    /// Output broadcast cell for the named output, if seeded, holding
-    /// the output's current value: pulls publish only while a
-    /// descendant holds the cell (`publish_output`), so a descendant
-    /// asking for it now is handed it up to date.
+    /// Output broadcast cell for the named output, if seeded, by the
+    /// rule of every engine (cross_fiber_invalidation.md §3.1).
+    ///
+    /// The first ask gives the cell the output's current value, or
+    /// `None` when the output is not current ([`Self::output_current`]),
+    /// and marks the output asked, so every pull of it from then on
+    /// publishes through the cell whether or not a descendant still
+    /// holds it. A later ask returns the cell as it is, holding the
+    /// value of the parent's last pull. The decision is made under
+    /// `output_ask`, so threads binding children under one shared parent
+    /// at once each get the cell only after it holds what the first ask
+    /// gave it. No value is compared.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn output_cell(&self, program: &PolydatProgram, name: &str) -> Option<SharedCell> {
         let idx = program.output_index(name)?;
         let cell = self.output_cells.get(idx)?.clone()?;
-        self.broadcasting.store(true, Ordering::Release);
-        let (node_idx, port_idx) = program.output_map[name];
-        if self.node_clean.get(node_idx).copied().unwrap_or(false) {
-            let current = &self.buffers[node_idx][port_idx];
-            if *cell.value.lock().unwrap() != *current {
-                cell.publish(current.clone());
+        let asked = self.output_asked.get(idx)?;
+        if !asked.load(Ordering::Acquire) {
+            let _first = self.output_ask.lock().unwrap_or_else(|p| p.into_inner());
+            if !asked.load(Ordering::Acquire) {
+                let (node_idx, port_idx) = program.output_map[name];
+                let value = if self.output_current(program, node_idx) {
+                    self.buffers[node_idx][port_idx].clone()
+                } else {
+                    Value::None
+                };
+                // Unchecked, as `publish_output_cold` is: the output's
+                // own buffer, or `None`, into the output's own cell.
+                cell.publish_established(value);
+                asked.store(true, Ordering::Release);
+                self.broadcasting.store(true, Ordering::Release);
             }
         }
         Some(cell)
+    }
+
+    /// Whether the value in `node_idx`'s buffer is current: the node
+    /// has run since the last write to an input in its provenance,
+    /// a publication to a cell it reads that this state has not taken
+    /// included. Read-only: the cells are compared with `last_seen`, not
+    /// taken.
+    fn output_current(&self, program: &PolydatProgram, node_idx: usize) -> bool {
+        if !self.node_clean.get(node_idx).copied().unwrap_or(false) {
+            return false;
+        }
+        let Some(prov) = program.input_provenance.get(node_idx) else {
+            return true;
+        };
+        prov.iter_ones()
+            .all(|slot| match self.shared_cells.get(slot) {
+                Some(Some(cell)) => cell.revision() == self.seen_revision(slot),
+                _ => true,
+            })
     }
 }
 
@@ -985,25 +1467,83 @@ pub struct PolydatState {
     /// `counter()`, `current_epoch_millis()`). They are unconditionally
     /// marked dirty on every `set_input()` call so they are never cached.
     nondeterministic_nodes: Vec<usize>,
+    /// The program's compile-constant nodes: current from the state's
+    /// creation, holding the values the build folded, and left current
+    /// by [`Self::invalidate_all`] (engines.md §3.1).
+    constant_nodes: Arc<[usize]>,
+    /// Per coordinate, the lane view of a register coordinate and
+    /// `None` for a `u64` one, when the program has a register
+    /// coordinate; `None` when every coordinate is a `u64`, which is
+    /// then one value of the flat form each.
+    register_layout: Option<Arc<[Option<RegLanes>]>>,
+    /// How many of the inputs are coordinates: the most values a write
+    /// of the flat form takes when every coordinate is a `u64`, so a
+    /// longer list never reaches an extern.
+    coordinates: usize,
+}
+
+/// Write the leading coordinates from their flat form into `inputs`:
+/// a `u64` coordinate takes one value, a register coordinate two, its
+/// low limb then its high, stored as one `Value::Reg128` under the
+/// lane view `layout` gives it. `written` is called with the index of
+/// each coordinate written. A list that ends between a word's limbs
+/// writes the low limb and keeps the high limb the word held.
+fn write_flat_coordinates(
+    inputs: &mut [Value],
+    layout: &[Option<RegLanes>],
+    coords: &[u64],
+    mut written: impl FnMut(usize),
+) {
+    let mut rest = coords;
+    for (index, lanes) in layout.iter().enumerate() {
+        let Some((&low, after)) = rest.split_first() else {
+            break;
+        };
+        match lanes {
+            None => {
+                inputs[index] = Value::U64(low);
+                rest = after;
+            }
+            Some(lanes) => {
+                let (high, after) = match after.split_first() {
+                    Some((&high, after)) => (high, after),
+                    None => (inputs[index].as_reg_bits().0[1], after),
+                };
+                inputs[index] = Value::Reg128(Bits128([low, high]), *lanes);
+                rest = after;
+            }
+        }
+        written(index);
+    }
 }
 
 impl PolydatState {
-    /// Construct a PolydatState from its component parts.
+    /// Construct a PolydatState from its component parts: `coordinates`
+    /// is how many of the inputs are coordinates.
     pub(crate) fn from_parts(
         core: EngineCore,
         input_dependents: Vec<Vec<usize>>,
         nondeterministic_nodes: Vec<usize>,
+        constant_nodes: Arc<[usize]>,
+        register_layout: Option<Arc<[Option<RegLanes>]>>,
+        coordinates: usize,
     ) -> Self {
         Self {
             core,
             input_dependents,
             nondeterministic_nodes,
+            constant_nodes,
+            register_layout,
+            coordinates,
         }
     }
 
-    /// Set all coordinate inputs at once. Wraps each u64 as
-    /// `Value::U64` and sets them at indices 0..N with per-input
-    /// change detection.
+    /// Put the leading coordinates from their flat form: a `u64`
+    /// coordinate is one value, stored as `Value::U64`, and a register
+    /// coordinate is two, its low limb then its high, stored as one
+    /// `Value::Reg128` under its declared lane view. Each coordinate
+    /// written is a change, with no comparison of values. Values past
+    /// the coordinates are not written: an extern is set by name.
     pub fn set_inputs(&mut self, coords: &[u64]) {
         self.write_coordinates(coords);
     }
@@ -1020,13 +1560,56 @@ impl PolydatState {
     /// replaced. The dependent lists are the signal, on every engine
     /// (runtime_model.md, Terms, "Change").
     fn write_coordinates(&mut self, coords: &[u64]) {
-        for (i, &c) in coords.iter().enumerate().take(self.core.inputs.len()) {
-            self.set_coordinate(i, c);
+        if self.register_layout.is_some() {
+            return self.write_register_layout(coords);
+        }
+        self.write_indexed(coords);
+    }
+
+    /// Write `coords` one value per coordinate, by index: the flat form
+    /// of a program with no register coordinate, whose caller knows it
+    /// has none (`PolydatKernel::set_inputs`, by its program). A value
+    /// past the coordinates is not written.
+    #[inline]
+    pub(crate) fn write_indexed(&mut self, coords: &[u64]) {
+        // The coordinates are the leading inputs: their registers are
+        // taken as one slice, so each write below is unchecked.
+        let core = &mut self.core;
+        let registers = &mut core.inputs[..self.coordinates];
+        for (i, (register, &c)) in registers.iter_mut().zip(coords).enumerate() {
+            *register = Value::U64(c);
+            if let Some(dependents) = self.input_dependents.get(i) {
+                for &node_idx in dependents {
+                    core.node_clean[node_idx] = false;
+                }
+            }
         }
     }
 
-    /// Put coordinate `index` alone: its register takes `value` and
-    /// its dependents are not current; no other coordinate is written.
+    /// [`Self::write_coordinates`] for a program with a register
+    /// coordinate, whose flat form is not one value per coordinate.
+    /// Out of line, so a program without one keeps the loop above as
+    /// it is.
+    #[cold]
+    #[inline(never)]
+    fn write_register_layout(&mut self, coords: &[u64]) {
+        let Some(layout) = &self.register_layout else {
+            return;
+        };
+        let core = &mut self.core;
+        let dependents = &self.input_dependents;
+        write_flat_coordinates(&mut core.inputs, layout, coords, |index| {
+            if let Some(nodes) = dependents.get(index) {
+                for &node in nodes {
+                    core.node_clean[node] = false;
+                }
+            }
+        });
+    }
+
+    /// Put the `u64` coordinate at input `index` alone: its register
+    /// takes `value` and its dependents are not current; no other
+    /// coordinate is written.
     #[inline]
     pub(crate) fn set_coordinate(&mut self, index: usize, value: u64) {
         self.core.inputs[index] = Value::U64(value);
@@ -1037,11 +1620,28 @@ impl PolydatState {
         }
     }
 
-    /// The plan for putting the coordinates at `slots` together: the
-    /// nodes that read any of them, each once.
-    pub(crate) fn plan_put(&self, slots: &[usize]) -> crate::kernel::PutPlan {
-        crate::kernel::PutPlan::over(slots, |slot| {
-            self.input_dependents.get(slot).map_or(&[], Vec::as_slice)
+    /// Put the register coordinate at input `index` alone: it takes
+    /// `word` under the lane view `lanes` and its dependents are not
+    /// current; no other coordinate is written.
+    #[inline]
+    pub(crate) fn set_register_coordinate(&mut self, index: usize, word: Bits128, lanes: RegLanes) {
+        self.core.inputs[index] = Value::Reg128(word, lanes);
+        if let Some(dependents) = self.input_dependents.get(index) {
+            for &node_idx in dependents {
+                self.core.node_clean[node_idx] = false;
+            }
+        }
+    }
+
+    /// The plan for putting `coordinates` together: the nodes that
+    /// read any of them, each once.
+    pub(crate) fn plan_put(
+        &self,
+        coordinates: &[crate::kernel::CoordinateRef],
+    ) -> crate::kernel::PutPlan {
+        let inputs: Vec<usize> = coordinates.iter().map(|c| c.index()).collect();
+        crate::kernel::PutPlan::over(&inputs, |input| {
+            self.input_dependents.get(input).map_or(&[], Vec::as_slice)
         })
     }
 
@@ -1051,6 +1651,33 @@ impl PolydatState {
     pub(crate) fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
         for (&slot, &value) in plan.slots.iter().zip(values) {
             self.core.inputs[slot] = Value::U64(value);
+        }
+        for &node in &plan.dependents {
+            self.core.node_clean[node] = false;
+        }
+    }
+
+    /// The plan for putting the register coordinates `registers`
+    /// together: the nodes that read any of them, each once.
+    pub(crate) fn plan_put_registers(
+        &self,
+        registers: &[crate::kernel::RegisterCoordinateRef],
+    ) -> crate::kernel::RegisterPutPlan {
+        crate::kernel::RegisterPutPlan::over_inputs(registers, |input| {
+            self.input_dependents.get(input).map_or(&[], Vec::as_slice)
+        })
+    }
+
+    /// Put a plan's register coordinates: each word under its lane
+    /// view, then the plan's nodes marked not current, once.
+    #[inline]
+    pub(crate) fn put_registers_planned(
+        &mut self,
+        plan: &crate::kernel::RegisterPutPlan,
+        words: &[Bits128],
+    ) {
+        for (&(input, lanes), &word) in plan.registers.iter().zip(words) {
+            self.core.inputs[input] = Value::Reg128(word, lanes);
         }
         for &node in &plan.dependents {
             self.core.node_clean[node] = false;
@@ -1071,21 +1698,146 @@ impl PolydatState {
     /// half of the engine's dirty-tracking. Other engines
     /// (`ProvScanState`) implement different
     /// strategies — see their own `set_inputs` impls.
+    ///
+    /// This is the raw write: a slot's own register takes any value,
+    /// with no type check, and the typed write is
+    /// [`PolydatKernel::set_input`](crate::kernel::PolydatKernel::set_input).
+    /// A cell is not this state's alone, so a write to a cell-bound
+    /// slot is held to the cell's type as any host's publication is
+    /// ([`SharedCellInner::publish`]).
+    ///
+    /// # Panics
+    ///
+    /// When the slot is bound to a cell whose type refuses `value`, or
+    /// to a parent's broadcast cell, which only the parent writes: a raw
+    /// write has no error to return, and the cell keeps its type and
+    /// its writer.
     pub fn set_input(&mut self, idx: usize, value: Value) {
         if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
             // Cell-bound slot: the cell is the register. We do
             // NOT mirror the value into `inputs[idx]`; that
             // array slot is unused for cell-bound inputs.
-            //
-            // `publish` does the mutex write + revision bump +
-            // intent-bit set in three Release stores so the
-            // any other fiber's cone walker observes the
-            // change on its next read
-            // (cross_fiber_invalidation.md §5).
-            cell.publish(value);
+            // The rule of `WriteError::check`, with the slot named only
+            // for a refusal, off the write path.
+            let ty = cell.port_type();
+            if !value.fits_slot(ty) || cell.role() == CellRole::Broadcast {
+                refuse_raw_write(idx, cell, &value);
+            }
+            // Unchecked: checked against this cell's type just above.
+            let revision = cell.publish_established(value);
+            // Its own write, which it does not take again as another
+            // holder's (cross_fiber_invalidation.md §4.1).
+            self.core.note_seen(idx, revision);
         } else {
             self.core.inputs[idx] = value;
         }
+        self.mark_input_written(idx);
+    }
+
+    /// The typed write of every interpreter input write
+    /// (`WriteError::admit`), with one look at the slot's register and
+    /// one check: against the cell's type where the slot is bound to a
+    /// cell, and against `declared`, the slot's own type, otherwise. The
+    /// value is stored under that type's carrier, as every engine
+    /// stores it.
+    ///
+    /// A slot bound to a cell writes by the cell's type because the
+    /// cell is its register. That type is the slot's own or one the
+    /// slot reads every value of (`WriteError::check_cell`), so a value
+    /// that fits the cell fits the slot. A slot bound to a parent's
+    /// broadcast cell is not written: [`WriteError::ReadOnly`].
+    #[inline]
+    pub(crate) fn set_input_typed(
+        &mut self,
+        idx: usize,
+        name: &str,
+        declared: Option<PortType>,
+        value: Value,
+    ) -> Result<(), WriteError> {
+        if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
+            if cell.role() == CellRole::Broadcast {
+                return Err(WriteError::ReadOnly {
+                    slot: name.to_string(),
+                });
+            }
+            let value = WriteError::admit(name, cell.port_type(), value)?;
+            // Unchecked: checked against this cell's type just above.
+            let revision = cell.publish_established(value);
+            // Its own write, which it does not take again as another
+            // holder's.
+            self.core.note_seen(idx, revision);
+        } else {
+            let value = match declared {
+                Some(declared) => WriteError::admit(name, declared, value)?,
+                None => value,
+            };
+            self.core.inputs[idx] = value;
+        }
+        self.mark_input_written(idx);
+        Ok(())
+    }
+
+    /// [`Self::set_input`] for a value the caller has already held to
+    /// the type the slot writes by ([`Self::write_type`]): the
+    /// write-through commit's, which makes the one check a write makes
+    /// and no second one here. The caller has also refused a slot bound
+    /// to a broadcast cell ([`Self::writes_read_only`]).
+    pub(crate) fn set_input_established(&mut self, idx: usize, value: Value) {
+        if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
+            debug_assert!(
+                cell.role() != CellRole::Broadcast,
+                "an established write to a slot bound to a broadcast cell"
+            );
+            // The publication is the mutex write + revision bump +
+            // intent-bit set in three Release stores, so any other
+            // fiber's cone walker observes the change on its next
+            // read (cross_fiber_invalidation.md §5).
+            //
+            // Unchecked: the caller checked the value against this
+            // cell's type, which is what `write_type` answers for a
+            // cell-bound slot.
+            let revision = cell.publish_established(value);
+            // Its own write, which it does not take again as another
+            // holder's.
+            self.core.note_seen(idx, revision);
+        } else {
+            self.core.inputs[idx] = value;
+        }
+        self.mark_input_written(idx);
+    }
+
+    /// The type a write to input `idx` is held to where the slot is
+    /// bound to a cell: the cell's, which is the register's. `None` for
+    /// a slot with a register of its own, whose type is its program's to
+    /// say.
+    ///
+    /// A cell's type is the slot's own or one the slot reads every value
+    /// of (`WriteError::check_cell`), so a value that fits the cell fits
+    /// the slot, and one check against the cell's type decides a write.
+    #[inline]
+    pub(crate) fn write_type(&self, idx: usize) -> Option<PortType> {
+        self.core
+            .shared_cells
+            .get(idx)
+            .and_then(|c| c.as_ref())
+            .map(|cell| cell.port_type())
+    }
+
+    /// Whether input `idx` is bound to a broadcast cell, which only the
+    /// kernel that made it writes ([`CellRole::Broadcast`]).
+    pub(crate) fn writes_read_only(&self, idx: usize) -> bool {
+        self.core
+            .shared_cells
+            .get(idx)
+            .and_then(|c| c.as_ref())
+            .is_some_and(|cell| cell.role() == CellRole::Broadcast)
+    }
+
+    /// The invalidation half of a write to input `idx`, inlined into
+    /// each of the writes: it runs once per write, on the per-cycle
+    /// path.
+    #[inline(always)]
+    fn mark_input_written(&mut self, idx: usize) {
         // Mark every transitive dependent dirty unconditionally.
         // The act of writing an input IS the invalidation
         // signal — we don't gate on value equality because (a)
@@ -1164,11 +1916,22 @@ impl PolydatState {
     /// Dependents are dirtied because the slot's effective
     /// value just changed from the local default to whatever
     /// the cell currently holds.
+    ///
+    /// This is the raw attach: the state has no program to read the
+    /// slot's type from, so the cell's type is not compared with it.
+    /// The attaches that decide by type are the kernel's,
+    /// [`Kernel::attach_shared_cell`](crate::kernel::Kernel::attach_shared_cell)
+    /// and
+    /// [`Kernel::bind_input_cell`](crate::kernel::Kernel::bind_input_cell).
+    /// A write to the slot is held to the cell's type whichever attach
+    /// bound it ([`Self::set_input`]).
     pub fn attach_shared_cell(&mut self, idx: usize, cell: SharedCell) {
         if idx >= self.core.shared_cells.len() {
             self.core.shared_cells.resize(idx + 1, None);
         }
         self.core.shared_cells[idx] = Some(cell);
+        // A new register for the slot: nothing of it has been seen.
+        self.core.note_seen(idx, 0);
         if idx < self.input_dependents.len() {
             for &node_idx in &self.input_dependents[idx] {
                 self.core.node_clean[node_idx] = false;
@@ -1188,10 +1951,17 @@ impl PolydatState {
         self.core.shared_cells.get(idx).and_then(|c| c.clone())
     }
 
-    /// Reset a range of inputs to their defaults. Used at stanza
-    /// boundaries to prevent capture leakage across stanzas.
-    /// `from_idx` is typically `coord_count` (skip coordinates,
-    /// reset only capture inputs).
+    /// Reset a range of inputs to their defaults: a put of each default,
+    /// whatever the input holds, so every dependent is not current, as a
+    /// write of the default makes it. No value is compared with the
+    /// default (runtime_model.md, Terms, "Change"). `from_idx` is
+    /// typically `coord_count` (skip coordinates, reset only capture
+    /// inputs).
+    ///
+    /// This is the raw reset, over every slot in the range, a const's
+    /// included. [`Kernel::reset_inputs`](crate::kernel::Kernel::reset_inputs)
+    /// is the kernel's, which leaves a const's slot as it is until
+    /// `init`, as every engine does.
     ///
     /// Cell-bound slots are skipped: the cell is cross-kernel
     /// shared state with its own lifecycle (managed by the
@@ -1199,21 +1969,20 @@ impl PolydatState {
     /// not clobber other kernels' views.
     pub fn reset_inputs_from(&mut self, from_idx: usize) {
         for i in from_idx..self.core.inputs.len() {
-            // Cell-bound slots: the cell is the register, owned
-            // by the ancestor that declared `shared X := init`.
-            // Don't touch.
-            if self.core.shared_cells.get(i).is_some_and(|c| c.is_some()) {
-                continue;
-            }
-            if self.core.inputs[i] != self.core.input_defaults[i] {
-                self.core.inputs[i] = self.core.input_defaults[i].clone();
-                if i < self.input_dependents.len() {
-                    for &node_idx in &self.input_dependents[i] {
-                        self.core.node_clean[node_idx] = false;
-                    }
-                }
-            }
+            self.put_default(i);
         }
+    }
+
+    /// Put input `idx`'s default, whatever the input holds, and mark its
+    /// dependents not current; a slot bound to a cell is left as it is,
+    /// since the cell is the register and belongs to the scope that
+    /// declared it.
+    pub(crate) fn put_default(&mut self, idx: usize) {
+        if self.core.shared_cells.get(idx).is_some_and(|c| c.is_some()) {
+            return;
+        }
+        self.core.inputs[idx] = self.core.input_defaults[idx].clone();
+        self.mark_input_written(idx);
     }
 
     /// Mark every node dirty and leave the inputs as they are: every
@@ -1221,8 +1990,15 @@ impl PolydatState {
     /// `Kernel::invalidate_all` means on every engine; a host that
     /// wants the inputs back at their defaults calls
     /// [`Self::reset_inputs_from`] as well.
+    ///
+    /// A compile-constant node stays current: it was folded when the
+    /// program was built, has no input to have been written, and runs
+    /// in no kernel again (engines.md §3.1).
     pub fn invalidate_all(&mut self) {
         self.core.node_clean.fill(false);
+        for &node in self.constant_nodes.iter() {
+            self.core.node_clean[node] = true;
+        }
     }
 
     /// Pull a named output variate from the program: one read.
@@ -1231,24 +2007,8 @@ impl PolydatState {
         self.core.pull(program, output_name)
     }
 
-    /// Pre-populate a node's output buffer slot and mark it clean,
-    /// suppressing on-demand evaluation. A caller seeds a state
-    /// with a value another state over the same program already
-    /// evaluated, so the node does not run again at first pull.
-    pub fn seed_node_buffer(&mut self, node_idx: usize, port_idx: usize, value: Value) {
-        if node_idx >= self.core.buffers.len() {
-            return;
-        }
-        if port_idx >= self.core.buffers[node_idx].len() {
-            return;
-        }
-        self.core.buffers[node_idx][port_idx] = value;
-        self.core.node_clean[node_idx] = true;
-    }
-
-    /// Read a node's output buffer slot, the counterpart of
-    /// [`Self::seed_node_buffer`] for carrying an evaluated value
-    /// from one state into another.
+    /// Read a node's output buffer slot: the value the node's last
+    /// evaluation left there, or `None` for a node that has not run.
     pub fn node_buffer(&self, node_idx: usize, port_idx: usize) -> Option<&Value> {
         self.core
             .buffers
@@ -1267,73 +2027,54 @@ impl PolydatState {
         &self.core.buffers[node_idx][port_idx]
     }
 
-    /// Pull all outputs in declaration order, as one read.
-    pub fn pull_all<'a>(&'a mut self, program: &PolydatProgram) -> Vec<&'a Value> {
-        self.rearm_volatile();
-        for i in 0..program.output_count() {
-            let (node_idx, _) = program.resolve_output_by_index(i);
-            self.core.eval_node(program, node_idx);
-        }
-        (0..program.output_count())
-            .map(|i| {
-                let (ni, pi) = program.resolve_output_by_index(i);
-                &self.core.buffers[ni][pi]
-            })
-            .collect()
+    /// The plan for reading `outputs` together: each one's node and
+    /// port, resolved once. The read recurses from each output's node
+    /// through the clean flags, which visits a node two outputs share
+    /// once per read, so there is no combined order to keep.
+    pub(crate) fn plan_read(
+        program: &PolydatProgram,
+        outputs: &[crate::kernel::OutputRef],
+    ) -> crate::kernel::ReadPlan {
+        crate::kernel::ReadPlan::of_outputs(
+            outputs
+                .iter()
+                .map(|output| {
+                    let (node, port) = program.resolve_output_by_index(output.index());
+                    crate::kernel::PlannedOutput {
+                        index: output.index(),
+                        slot: node,
+                        port,
+                        port_type: output.port_type(),
+                    }
+                })
+                .collect(),
+        )
     }
 
-    /// Create a memoized accessor for a named subset of outputs.
-    /// Resolves names to indices once; subsequent access uses indices only.
-    pub fn accessor(program: &PolydatProgram, names: &[&str]) -> OutputAccessor {
-        let indices: Vec<usize> = names
-            .iter()
-            .filter_map(|n| program.output_index(n))
-            .collect();
-        OutputAccessor { indices }
+    /// Read a plan's outputs as one read: the volatile steps are
+    /// re-armed once, and then each output's node is evaluated and its
+    /// value published and copied out, in the plan's order. A step two
+    /// outputs share is clean after the first reaches it, so it runs
+    /// once.
+    pub(crate) fn read_planned(
+        &mut self,
+        program: &PolydatProgram,
+        plan: &crate::kernel::ReadPlan,
+        into: &mut Vec<Value>,
+    ) {
+        into.clear();
+        self.rearm_volatile();
+        for output in &plan.outputs {
+            self.core.eval_node(program, output.slot);
+            self.core
+                .publish_output(output.index, output.slot, output.port);
+            into.push(self.core.buffers[output.slot][output.port].clone());
+        }
     }
 
     /// Evaluate a node by index (exposed for constant folding in PolydatProgram).
     pub(crate) fn eval_node_public(&mut self, program: &PolydatProgram, node_idx: usize) {
         self.core.eval_node(program, node_idx);
-    }
-}
-
-/// Memoized output accessor for a named subset of outputs.
-///
-/// Created once from output names via `PolydatState::accessor()`.
-/// Subsequent pulls use pre-resolved indices — no name lookups.
-pub struct OutputAccessor {
-    indices: Vec<usize>,
-}
-
-impl OutputAccessor {
-    /// Pull all outputs in this accessor from the given state.
-    pub fn pull_all<'a>(
-        &self,
-        state: &'a mut PolydatState,
-        program: &PolydatProgram,
-    ) -> Vec<&'a Value> {
-        for &idx in &self.indices {
-            let (node_idx, _) = program.resolve_output_by_index(idx);
-            state.core.eval_node(program, node_idx);
-        }
-        self.indices
-            .iter()
-            .map(|&idx| {
-                let (ni, pi) = program.resolve_output_by_index(idx);
-                &state.core.buffers[ni][pi]
-            })
-            .collect()
-    }
-
-    /// Number of outputs in this accessor.
-    pub fn len(&self) -> usize {
-        self.indices.len()
-    }
-
-    /// Whether this accessor has no outputs.
-    pub fn is_empty(&self) -> bool {
-        self.indices.is_empty()
     }
 }
 
@@ -1352,31 +2093,54 @@ pub struct ProvScanState {
     input_provenance: Vec<crate::kernel::ProvMask>,
     /// Indices of non-deterministic nodes.
     nondeterministic_nodes: Vec<usize>,
+    /// Per coordinate, the lane view of a register coordinate and
+    /// `None` for a `u64` one, when the program has a register
+    /// coordinate ([`PolydatState`] keeps the same).
+    register_layout: Option<Arc<[Option<RegLanes>]>>,
+    /// How many of the inputs are coordinates ([`PolydatState`] keeps
+    /// the same).
+    coordinates: usize,
 }
 
 impl ProvScanState {
-    /// Construct a ProvScanState from its component parts.
+    /// Construct a ProvScanState from its component parts: `coordinates`
+    /// is how many of the inputs are coordinates.
     pub(crate) fn from_parts(
         core: EngineCore,
         input_provenance: Vec<crate::kernel::ProvMask>,
         nondeterministic_nodes: Vec<usize>,
+        register_layout: Option<Arc<[Option<RegLanes>]>>,
+        coordinates: usize,
     ) -> Self {
         Self {
             core,
             input_provenance,
             nondeterministic_nodes,
+            register_layout,
+            coordinates,
         }
     }
 
-    /// Set new input values and invalidate affected nodes. Volatile
-    /// nodes are re-armed by the read, not here.
+    /// Put the leading coordinates from their flat form, as
+    /// [`PolydatState::set_inputs`] does, and invalidate the nodes any
+    /// of them reaches. Volatile nodes are re-armed by the read, not
+    /// here. Values past the coordinates are not written.
     pub fn set_inputs(&mut self, coords: &[u64]) {
         let mut mask = crate::kernel::ProvMask::empty();
-        for (i, &c) in coords.iter().enumerate().take(self.core.inputs.len()) {
-            self.core.inputs[i] = Value::U64(c);
-            // The write is the signal: the mask takes every
-            // coordinate written, whatever its value.
-            mask.set(i);
+        // The write is the signal: the mask takes every coordinate
+        // written, whatever its value.
+        match &self.register_layout {
+            None => {
+                for (i, &c) in coords.iter().enumerate().take(self.coordinates) {
+                    self.core.inputs[i] = Value::U64(c);
+                    mask.set(i);
+                }
+            }
+            Some(layout) => {
+                write_flat_coordinates(&mut self.core.inputs, layout, coords, |index| {
+                    mask.set(index);
+                });
+            }
         }
         if !mask.is_zero() {
             for (i, clean) in self.core.node_clean.iter_mut().enumerate() {
@@ -1402,7 +2166,14 @@ mod cell_tests {
     use super::*;
 
     fn cell() -> SharedCellInner {
-        SharedCellInner::new(Value::U64(0), Arc::new(AtomicU64::new(0)), 0)
+        SharedCellInner::new(
+            "c",
+            PortType::U64,
+            Value::U64(0),
+            Arc::new(AtomicU64::new(0)),
+            0,
+        )
+        .expect("a u64 cell takes a u64")
     }
 
     /// A publication returns the revision it made, and sets the cell's
@@ -1411,10 +2182,208 @@ mod cell_tests {
     fn publish_returns_its_own_revision() {
         let cell = cell();
         assert_eq!(cell.snapshot(), (Value::U64(0), 0));
-        assert_eq!(cell.publish(Value::U64(7)), 1);
-        assert_eq!(cell.publish(Value::U64(8)), 2);
+        assert_eq!(cell.publish("c", Value::U64(7)), Ok(1));
+        assert_eq!(cell.publish("c", Value::U64(8)), Ok(2));
         assert_eq!(cell.snapshot(), (Value::U64(8), 2));
         assert_eq!(cell.scope_intent_dirty.load(Ordering::Acquire), 1);
+    }
+
+    /// A cell keeps the type it was made with: a value of another type,
+    /// and a carrier outside a narrow type's range, are refused with the
+    /// errors of a typed write, at the making and at a publication, and
+    /// a refused publication leaves the value, the revision and the
+    /// intent word as they were. `None` clears a cell of any type.
+    #[test]
+    fn a_cell_refuses_what_its_type_does_not_admit() {
+        let word = Arc::new(AtomicU64::new(0));
+        let cell = SharedCellInner::new("c", PortType::U8, Value::U64(255), word.clone(), 3)
+            .expect("255 is a u8");
+        assert_eq!(cell.port_type(), PortType::U8);
+        assert_eq!(
+            cell.publish("c", Value::U64(256)),
+            Err(WriteError::OutOfRange {
+                slot: "c".into(),
+                expected: PortType::U8,
+                value: 256,
+            })
+        );
+        assert_eq!(
+            cell.publish("c", Value::Str("no".into())),
+            Err(WriteError::TypeMismatch {
+                slot: "c".into(),
+                expected: PortType::U8,
+                got: PortType::Str,
+            })
+        );
+        assert_eq!(cell.snapshot(), (Value::U64(255), 0));
+        assert_eq!(cell.revision(), 0);
+        assert_eq!(word.load(Ordering::Acquire), 0, "nothing was published");
+
+        assert_eq!(cell.publish("c", Value::U64(7)), Ok(1));
+        assert_eq!(cell.publish("c", Value::None), Ok(2));
+        assert_eq!(cell.snapshot(), (Value::None, 2));
+        assert_eq!(word.load(Ordering::Acquire), 1 << 3);
+
+        assert_eq!(
+            SharedCellInner::new("c", PortType::U8, Value::U64(256), word.clone(), 0).map(|_| ()),
+            Err(NewCellError::Initial(WriteError::OutOfRange {
+                slot: "c".into(),
+                expected: PortType::U8,
+                value: 256,
+            }))
+        );
+        // A bit is a position in a 64-bit word.
+        assert_eq!(
+            SharedCellInner::new("c", PortType::U8, Value::U64(1), word, 64).map(|_| ()),
+            Err(NewCellError::Bit { bit: 64 })
+        );
+        assert_eq!(
+            SharedCellInner::standalone("c", PortType::F64, Value::U64(1)).map(|_| ()),
+            Err(WriteError::TypeMismatch {
+                slot: "c".into(),
+                expected: PortType::F64,
+                got: PortType::U64,
+            })
+        );
+    }
+
+    /// A host's cell is seeded from the start, and a kernel's own
+    /// `shared` cell is seeded by its first publication or its seed:
+    /// a seed of a seeded cell writes nothing, and of the many threads
+    /// seeding one cell at once exactly one writes.
+    #[test]
+    fn a_register_is_seeded_once() {
+        let host = SharedCellInner::standalone("c", PortType::U64, Value::U64(7)).unwrap();
+        assert!(host.is_seeded(), "a host's start value is the register's");
+        assert_eq!(host.seed_established(Value::U64(1)), None);
+        assert_eq!(host.snapshot(), (Value::U64(7), 0));
+
+        let own = SharedCellInner::established(
+            PortType::U64,
+            Value::U64(0),
+            Arc::new(AtomicU64::new(0)),
+            0,
+        );
+        assert!(!own.is_seeded());
+        assert_eq!(own.publish("c", Value::U64(3)), Ok(1));
+        assert!(own.is_seeded(), "a publication seeds it");
+        assert_eq!(own.seed_established(Value::U64(9)), None);
+        assert_eq!(own.snapshot(), (Value::U64(3), 1));
+
+        for _ in 0..200 {
+            let cell = Arc::new(SharedCellInner::established(
+                PortType::U64,
+                Value::U64(0),
+                Arc::new(AtomicU64::new(0)),
+                0,
+            ));
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let seeds: usize = (0..8u64)
+                .map(|t| {
+                    let cell = cell.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        usize::from(cell.seed_established(Value::U64(t)).is_some())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .sum();
+            assert_eq!(seeds, 1, "one seed among the threads");
+            assert_eq!(cell.revision(), 1);
+        }
+    }
+
+    /// A broadcast cell refuses a host's publication: only the kernel
+    /// that made it writes it.
+    #[test]
+    fn a_broadcast_cell_refuses_a_host_s_write() {
+        let cell =
+            SharedCellInner::broadcast(PortType::U64, Value::None, Arc::new(AtomicU64::new(0)), 0);
+        assert_eq!(cell.role(), CellRole::Broadcast);
+        assert_eq!(
+            cell.publish("x", Value::U64(1)),
+            Err(WriteError::ReadOnly { slot: "x".into() })
+        );
+        assert_eq!(cell.snapshot(), (Value::None, 0));
+    }
+
+    /// An interpreter's write through a cell-bound slot is its own: the
+    /// pull after it evaluates the slot's dependents once, and the pull
+    /// after that finds nothing moved and evaluates nothing.
+    #[test]
+    fn an_interpreter_s_own_write_to_a_cell_is_seen() {
+        let mut k = crate::dsl::compile::compile_polydat_with(
+            "input cycle: u64\nshared s := 0\ny := u64_add(s, 1)\n",
+            crate::Engine::Interpreter(crate::JitMode::Off),
+        )
+        .unwrap();
+        k.set_input("s", Value::U64(5)).unwrap();
+        assert_eq!(k.pull("y"), Value::U64(6));
+        let interp = k.as_interpreter_mut().expect("the interpreter");
+        let program = interp.program().clone();
+        let (node, _) = program.output_map["y"];
+        let core = &mut interp.state().core;
+        assert!(core.node_clean[node], "evaluated by the pull");
+        assert!(
+            core.check_cell_clean(&program, node),
+            "the write's own revision is recorded: nothing moved since"
+        );
+    }
+
+    /// The cases of a binder's attach that no source program in the
+    /// integration tests declares: a `dyn` input and a `dyn` cell, the
+    /// register views, and the kinds with no narrower form.
+    #[test]
+    fn an_input_takes_a_cell_by_type() {
+        use PortType as P;
+        let takes = |input: P, cell: P| WriteError::check_cell("t", input, cell).is_ok();
+        // A `dyn` input takes any cell; a `dyn` cell only a `dyn` input.
+        for cell in [P::U8, P::Str, P::F32, P::Reg128, P::Dyn] {
+            assert!(takes(P::Dyn, cell), "{cell} on dyn");
+        }
+        for input in [P::U8, P::U64, P::Str, P::Ext] {
+            assert!(!takes(input, P::Dyn), "dyn on {input}");
+        }
+        // A register word under any view, for an input under any other.
+        for (input, cell) in [
+            (P::Reg128, P::RegI8x16),
+            (P::RegF32x4, P::Reg128),
+            (P::RegI64x2, P::RegF64x2),
+        ] {
+            assert!(takes(input, cell), "{cell} on {input}");
+        }
+        assert!(!takes(P::Reg128, P::U128));
+        assert!(!takes(P::U128, P::Reg128));
+        // The widest integers, which took any cell while only a narrow
+        // input was decided.
+        assert!(takes(P::U64, P::U32));
+        assert!(takes(P::I64, P::U32));
+        assert!(takes(P::I64, P::I8));
+        for (input, cell) in [
+            (P::I64, P::U64),
+            (P::U64, P::I64),
+            (P::U64, P::I8),
+            (P::U64, P::F64),
+            (P::U64, P::Bool),
+            (P::F64, P::F32),
+            (P::F64, P::U64),
+            (P::Str, P::U64),
+            (P::Ext, P::U64),
+            (P::U128, P::U64),
+        ] {
+            assert_eq!(
+                WriteError::check_cell("t", input, cell),
+                Err(WriteError::FromParent {
+                    slot: "t".into(),
+                    expected: input,
+                    got: cell,
+                }),
+                "{cell} on {input}"
+            );
+        }
     }
 
     /// A snapshot never pairs a revision with a value older than it.
@@ -1429,7 +2398,7 @@ mod cell_tests {
             let cell = cell.clone();
             std::thread::spawn(move || {
                 for i in 1..=200_000u64 {
-                    assert_eq!(cell.publish(Value::U64(i)), i);
+                    assert_eq!(cell.publish("c", Value::U64(i)), Ok(i));
                 }
             })
         };

@@ -55,8 +55,12 @@ section.
   A third kind, the const slot (`InputKind::Const`), holds a
   `const` binding's value and is written only by initialization.
 - **Write.** A host act that sets one or more inputs:
-  `set_inputs`, `set_input`, or a cell publication a kernel
-  observes at its next evaluation.
+  `set_inputs`, a put, `set_input`, `set_cursor`, `reset_inputs`
+  (a put of each extern's default), a compiled kernel's slot surface
+  writing coordinates (`eval_at`, `eval_for_slot`), or a cell
+  publication a kernel observes at its next evaluation. A value an
+  input takes is held under its declared type's carrier, one shape
+  per type on every engine ([engines.md](engines.md) §3.5).
 - **Change.** An input changes when it is written. Putting a value
   is a change of the register whatever the value, a coordinate or an
   extern alike, on every engine: no engine compares the value
@@ -64,7 +68,12 @@ section.
   put is the signal, which is what spares both the comparison and
   the recomputation of every step that reads none of them. A host
   puts the coordinates together with `set_inputs`, or one alone with
-  `put`, which leaves the others unwritten.
+  `put` (`put_register` for a register-word coordinate), which leaves
+  the others unwritten. A reset puts each default, compared with
+  nothing, and leaves a const's slot as initialization left it. The
+  slot surface's write of a coordinate is a put of it, made at once,
+  and the pull-side guard counts every put since every step last ran,
+  however it was made ([engines.md](engines.md) §3.5, §4.2).
 - **Pull.** A host request for one named output. A pull
   evaluates what the output needs and returns its value.
 - **Cone.** The steps an output transitively depends on, in
@@ -88,10 +97,14 @@ section.
   returned without running it. Rule R1 (§3) states when a step
   is current. A volatile step is current only within the read
   that ran it.
-- **Read.** One host request that evaluates steps: a `pull` or
-  an `eval`. The interpreter's `pull_all`, which `eval` calls, is
-  one read. Within one read each step runs at most once, whatever
-  the number of outputs it serves.
+- **Read.** One host request that evaluates steps: a `pull`, an
+  `eval`, or a read of a bound set of outputs
+  (`Accessor::pull_into`, and `Assigner::pull_into` over the set
+  an assigner carries; [engines.md](engines.md) §3.5). Within one
+  read each step runs at most once, whatever the number of outputs
+  it serves. A read of a set is one read whatever the number of
+  outputs in it, where a `pull` of each of them is one read per
+  output.
 - **Volatile.** A step whose value is not a function of its
   provenance, because a node in it declares
   `Purity::Nondeterministic` or its wire has the `volatile`
@@ -184,7 +197,7 @@ engine, as the table shows, and never changes a result:
 
 | Engine | Realisation |
 |---|---|
-| Interpreter | A clean flag per node (`node_clean`); per-input dependent lists (`input_dependents`) cleared on every write; the volatile nodes' clean flags cleared at the start of every read (`PolydatState::rearm_volatile`); a cell-revision check at every memoized read (§5). A write is itself the change: the interpreter does not compare the new value with the old, so a same-value rewrite re-runs the dependents, which a side channel in the cone observes. |
+| Interpreter | A clean flag per node (`node_clean`); the compile-constant nodes, whatever their values' types and however many outputs they have, current from a state's creation and holding the values the build folded (`PolydatProgram::constants`), which `invalidate_all` leaves current; per-input dependent lists (`input_dependents`) cleared on every write; the volatile nodes' clean flags cleared at the start of every read (`PolydatState::rearm_volatile`); a cell-revision check at every memoized read (§5). A write is itself the change: the interpreter does not compare the new value with the old, so a same-value rewrite re-runs the dependents, which a side channel in the cone observes. |
 | Closure tier and native tier | An `Invalidation` plan derived from provenance (per-input dependent steps and per-output cone orders); a clean flag per step; a mark per step recording the evaluation it last ran in, which never clears an output. At the start of every read the volatile steps' marks are reset (`rearm_volatile`), so each read runs them again. A coordinate the host put is changed, whatever its value, and the coordinates are applied once per put. A mode without push-side invalidation runs every pure step of a cone once per round and consults the clean flag of a side channel only, which it keeps in every mode. A compile-constant step's flag is set at build and never cleared. |
 | Pure native | A clean flag per fusion unit; per-input dependent units (`PushPull`) cleared on a write, or (`Raw`) every unit but the side channels, and the side channels that depend on the written input; the flag of a compile-constant side channel set at build and never cleared; per-output cone orders of units, closed over each unit's producers; the units holding volatile steps (`volatile_units`) cleared at the start of every read. The program's single native function is entered with the pulled cone's precomputed order and the flags, tests each unit's flag in native code, and dispatches the stale ones. |
 
@@ -198,6 +211,16 @@ iteration externs and const slots; dynamic otherwise. The
 compile-constant fold therefore runs at build on all four
 engines: every value that can be computed at build is computed
 at build, and a failure to compute one is a build error.
+
+A source is folded once. A root is one program, and its build is
+its fold. A `for` body, a scope module, and a tile's projection
+body are each built once per engine, and the first of those
+builds, on whichever engine it is, is the source's fold: it
+evaluates the compile-constant steps and records their values
+(`kernel::FoldRecord`). Each later build of the same source for
+another engine seeds its compile-constant steps from the record,
+marks them current, and runs none of them
+([engines.md](engines.md) §3.1).
 
 The **effectively-const** steps (per the Graph Compiler's
 hoisting analysis) are the special case of the rule with no
@@ -235,10 +258,13 @@ cache.
 
 **A wire is *volatile* when its value is not a function of its
 declared inputs. A volatile step is re-evaluated by every read
-(every `pull` and every `eval`) whose cone reaches it, whether
-or not any input was written since the last read. Within one
-read it runs at most once, and every consumer in that read
-receives the value it computed. Volatility spreads downstream:
+(every `pull`, every `eval`, and every read of a bound set of
+outputs) whose cone reaches it, whether or not any input was
+written since the last read. Within one read it runs at most
+once, and every consumer in that read receives the value it
+computed: two outputs read as one set see one evaluation of a
+volatile step they share, and the same two outputs pulled one
+after the other see two. Volatility spreads downstream:
 the lifecycle classifier marks every step downstream of a
 volatile node volatile. It does not spread upstream: the
 fulcrum, the most upstream volatile node on a path, and
@@ -468,12 +494,17 @@ each of this kernel's pulls publishes, rather than a copy taken
 when the descendant was built
 ([cross_fiber_invalidation.md](cross_fiber_invalidation.md)
 §3.1). Broadcast cells exist on all four engines. A kernel
-makes an output's cell on the first ask, holding the output's
-current value, or `None` when the step computing it has not run
-since the last change; every later pull of that output, by name
-or by index, publishes through the cell. A child bound under a
-parent of any engine therefore reads the parent's computed
-output as a live link.
+gives an output's cell, at the first ask, the output's current
+value, or `None` when the step computing it has not run since
+the last change that reaches it; every later pull of that
+output, by name or by index, publishes through the cell, whether
+or not a descendant still holds it, and a later ask returns the
+cell as it is. The first ask is decided under a lock, so
+descendants bound from many threads at once are each handed the
+cell holding that value. Only the kernel's own pulls write the
+cell: a descendant's slot bound to it refuses a write. A child
+bound under a parent of any engine therefore reads the parent's
+computed output as a live link.
 
 The reading side follows R1: a step is current until an input
 in its provenance changes, and a publication by another kernel
@@ -495,7 +526,10 @@ trait, and each call below has the same meaning on all four.
 
 - **Writing inputs.** A host writes inputs to give the program
   new values to compute from. `set_inputs(coords)` writes the
-  coordinates, the leading `u64` input slots, from a slice. `set_input(name, value)` writes one extern,
+  coordinates from a slice of `u64`, in their flat form: one value for
+  a `u64` coordinate and two, the low limb then the high, for a
+  register-word coordinate ([input_variance.md](input_variance.md) §3).
+  `set_input(name, value)` writes one extern,
   named by its declared name; `set_input_at(index, value)` does
   the same by input index, for a host that resolves the name
   once with `input_index`. `set_cursor(name, partition)` writes
@@ -525,8 +559,11 @@ trait, and each call below has the same meaning on all four.
   value is `None` is refused with `KernelError::Refused`, since
   pure native code cannot hold `None`. In the same order, `init`
   seeds each `shared` register that has a computed starting value,
-  only while the register's cell is unwritten, so a second `init`
-  leaves the register as it is. The kernel is initialized
+  only while the register's cell is not seeded, a test made with
+  the seed under the cell's lock, so a second `init`, a cell a
+  host made, and kernels initializing over one register at once
+  leave the register as its first seed or writer left it. The
+  kernel is initialized
   already when a host receives it (below), so a host that sets
   no const-read extern never calls `init`.
 - **`const_inits()`** lists the program's captured consts, the
@@ -537,7 +574,7 @@ trait, and each call below has the same meaning on all four.
   the input holding the enclosing scope's value, when there is
   one. A record with `register` set is a `shared` register's
   computed starting value: `slot` is the register's input, and
-  `init` writes it only while the register's cell is unwritten
+  `init` writes it only while the register's cell is not seeded
   ([evaluation_model.md](evaluation_model.md), "Shared registers
   and their starting value"). A host reads records but cannot
   construct one. **`init_input_at(index, value)`** is `set_input_at` that
@@ -554,7 +591,18 @@ trait, and each call below has the same meaning on all four.
   cones), running one of its steps runs the whole unit, so a
   pull may also run other nodes in the same unit (R1, R2).
   `pull_at(index)` is the same call by output index, for a host
-  that resolves the name once with `output_index`.
+  that resolves the name once with `output_index`, and
+  `read(output)` the same call through an `OutputRef`, which
+  `output(name)` resolves once. Each is one read.
+- **A read of a set.** `Accessor::bind(kernel, names)` binds a
+  fixed set of outputs to one kernel, and its `pull_into(&mut
+  values)` computes them all as one read: the steps any of them
+  depends on run in order, each at most once, and the values come
+  back in the order the outputs were named. A volatile step two
+  of the outputs share runs once (R1.v), and a step no output of
+  the set depends on does not run (R2). An `Assigner` given a set
+  with `reading(names)` reads it the same way between its puts
+  ([engines.md](engines.md) §3.5).
 - **`eval()`** brings every output up to date without returning
   any. The interpreter pulls every output; a compiled kernel
   runs every step that has not run since the last write, and
@@ -687,8 +735,9 @@ its own, and on pure native a unit of its own
 How often a side channel runs follows from R1 and from nothing
 else, so for the same changes (Terms) and the same reads it is
 the same on all four engines and in every
-provenance mode: once when its program is built if it is
-compile-constant, and never after; otherwise once at the first
+provenance mode: once when its source is first built if it is
+compile-constant, and never after, whichever engines the source
+is built for then; otherwise once at the first
 read whose cone contains it while it is not current, which it is
 in a new kernel, after an input in its provenance changes, and
 after `invalidate_all`; and once in every read that reaches it if

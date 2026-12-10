@@ -299,8 +299,8 @@ fn spec_11_13_three_surfaces_from_one_comprehension() {
     struct K(&'static str);
     impl KernelScope for K {
         type Scoped = (&'static str, Tuple);
-        fn scope(&self, coords: &Tuple) -> Self::Scoped {
-            (self.0, coords.clone())
+        fn scope(&self, coords: &Tuple) -> Result<Self::Scoped, polydat::KernelError> {
+            Ok((self.0, coords.clone()))
         }
     }
 
@@ -309,12 +309,14 @@ fn spec_11_13_three_surfaces_from_one_comprehension() {
 
     let coord_tuples: Vec<_> = compiled.coordinate_stream().collect();
     let kernel_instances: Vec<_> = compiled.scoped_kernel_stream(K("parent")).collect();
-    let one_shot = compiled.scope_once(
-        &K("parent"),
-        &Tuple::new()
-            .with("k", TupleValue::I64(7))
-            .with("profile", TupleValue::I64(99)),
-    );
+    let one_shot = compiled
+        .scope_once(
+            &K("parent"),
+            &Tuple::new()
+                .with("k", TupleValue::I64(7))
+                .with("profile", TupleValue::I64(99)),
+        )
+        .expect("a mock binds");
 
     assert_eq!(coord_tuples.len(), 4);
     assert_eq!(kernel_instances.len(), 4);

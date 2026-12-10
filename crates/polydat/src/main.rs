@@ -793,8 +793,10 @@ fn run(args: RunArgs) -> Result<(), String> {
     } else {
         selected.to_vec()
     };
-    // The coordinates: every input that is not an extern.
-    let coord_count = shape.input_names().len() - shape.externs().len();
+    // The coordinates in their flat form, which `set_inputs` takes: a
+    // value for each `u64` coordinate and two for each register word.
+    // Every one of them takes the cycle.
+    let coord_slots = shape.coord_slots();
 
     let chunk = args.chunk.max(1);
     let total = args.cycles;
@@ -821,7 +823,7 @@ fn run(args: RunArgs) -> Result<(), String> {
         let mut kernel = compiled.root.clone().create_kernel();
         plan.apply(kernel.as_mut(), 0)?;
         let pulls = resolve_pulls(kernel.as_ref(), &pull_names);
-        let mut coords = vec![0u64; coord_count];
+        let mut coords = vec![0u64; coord_slots];
         for c in 0..args.warmup {
             coords.fill(start_cycle.wrapping_add(c));
             drive_cycle(kernel.as_mut(), &coords);
@@ -857,7 +859,7 @@ fn run(args: RunArgs) -> Result<(), String> {
                     .expect("the plan names cursors the program declares");
                 // The outputs resolved once per fiber: no lookup per pull.
                 let pulls = resolve_pulls(kernel.as_ref(), pull_names);
-                let mut coords = vec![0u64; coord_count];
+                let mut coords = vec![0u64; coord_slots];
                 let mut busy = Duration::ZERO;
                 // Shared mode: fibers claim chunks of one cycle range.
                 // Per-fiber mode: every fiber walks the whole range over
@@ -1101,9 +1103,10 @@ fn run_traversals(
                                         let line: Vec<String> = pull_names
                                             .iter()
                                             .map(|name| {
+                                                let value = kernel.pull(name);
                                                 format!(
                                                     "{name}={}",
-                                                    kernel.pull(name).to_display_string()
+                                                    display_as(&value, kernel.output_type(name))
                                                 )
                                             })
                                             .collect();
@@ -1640,7 +1643,12 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                         .unwrap_or_default();
                     let default = program
                         .input_default_by_idx(i)
-                        .map(|v| format!(" default {}", v.to_display_string()))
+                        .map(|v| {
+                            format!(
+                                " default {}",
+                                display_as(v, program.input_port_type_by_idx(i))
+                            )
+                        })
                         .unwrap_or_default();
                     println!("  [{i}] {n:<24} {ty:<8} {kind}{default}");
                 }
@@ -2109,6 +2117,23 @@ fn viz(args: VizArgs) -> Result<(), String> {
     };
     print!("{out}");
     Ok(())
+}
+
+/// `value` as text, read by the type its wire declares: an `f32` or
+/// `f16` is carried as its bit pattern in `Value::U64` and is written
+/// as the float it holds, as the emitted rows write it (type_system.md
+/// §2.3). Every other value is written in its display form.
+fn display_as(value: &polydat::ast::Value, declared: Option<polydat::ast::PortType>) -> String {
+    use polydat::ast::{PortType, Value};
+    match (declared, value) {
+        (Some(PortType::F32), Value::U64(bits)) => {
+            Value::F64(f64::from(f32::from_bits(*bits as u32))).to_display_string()
+        }
+        (Some(PortType::F16), Value::U64(bits)) => {
+            Value::F64(polydat::half::f16::from_bits(*bits as u16).to_f64()).to_display_string()
+        }
+        _ => value.to_display_string(),
+    }
 }
 
 /// An activation driven cycle by cycle through the `Kernel` trait,

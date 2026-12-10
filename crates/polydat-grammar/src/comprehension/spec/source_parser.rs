@@ -31,6 +31,7 @@
 //! this path.
 
 use crate::comprehension::cardinality::{Interval, MeasureName, ProductMeasure};
+use crate::comprehension::scan::{scan, unescape, whole_string};
 use crate::comprehension::source::{LiteralValue, Source};
 
 /// Parse a source-expression string into a typed [`Source`].
@@ -74,18 +75,20 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
             cardinality_hint: None,
         });
     }
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let values = super::super::source::split_string_comprehension(inner)
-            .into_iter()
-            .map(parse_literal_value)
-            .collect();
-        return Ok(Source::Literal { values });
-    }
-    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        let inner = &trimmed[1..trimmed.len() - 1];
+    // One string literal and nothing else, read by the one rule of
+    // `comprehension::scan`: `"a", "b"` is two strings, a list, and
+    // `"x\"y"` is one string holding a quote.
+    if let Some((quote, body)) = whole_string(trimmed) {
+        let inner = unescape(body, quote);
+        if quote == '"' {
+            let values = super::super::source::split_string_comprehension(&inner)
+                .into_iter()
+                .map(|token| parse_literal_value(token, false))
+                .collect();
+            return Ok(Source::Literal { values });
+        }
         return Ok(Source::Literal {
-            values: vec![LiteralValue::String(inner.to_string())],
+            values: vec![LiteralValue::String(inner)],
         });
     }
 
@@ -99,7 +102,7 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     //     carrying the bracket text verbatim, so the runtime
     //     evaluator (`eval::try_eval_bracket_list`) resolves each
     //     element against the kernel and applies spread peeling.
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if trimmed.ends_with(']') && scan(trimmed).is_one_group('[') {
         let inner = &trimmed[1..trimmed.len() - 1];
         if bracket_is_pure_literal(inner) {
             return parse_literal_list(inner);
@@ -159,7 +162,14 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     // require a top-level comma and that no element contains
     // syntax that would suggest a more complex expression
     // (parens, brackets, braces, operators).
-    if trimmed.contains(',') && looks_like_bare_value_list(trimmed) {
+    // An unbracketed list of literals, some of them quoted strings,
+    // `"x", "y"`, is the same list bracketed: each element is a
+    // literal, read as one by the one rule for strings, so a comma or a
+    // keyword inside a string is part of it.
+    if trimmed.contains(',')
+        && (looks_like_bare_value_list(trimmed)
+            || (list_elements(trimmed).len() > 1 && bracket_is_pure_literal(trimmed)))
+    {
         return parse_literal_list(trimmed);
     }
 
@@ -178,16 +188,9 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
 /// that holds an unescaped `{`, a placeholder to substitute, or an
 /// escaped brace (`\{`, `\}`), which the run time writes as the brace.
 fn quoted_with_placeholder(text: &str) -> bool {
-    let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+    let Some((_, inner)) = whole_string(text) else {
         return false;
     };
-    if text.len() < 2 || !text.ends_with(quote) {
-        return false;
-    }
-    let inner = &text[1..text.len() - 1];
-    if inner.contains(quote) {
-        return false;
-    }
     let bytes = inner.as_bytes();
     (0..bytes.len()).any(|i| {
         let escaped = i > 0 && bytes[i - 1] == b'\\';
@@ -252,6 +255,13 @@ fn build_distribution(
         }
         params.push(arg.parse::<f64>().map_err(|_| arguments())?);
     }
+    // A parameter outside its domain is its own error, naming the
+    // measure, the parameter, its domain and the value.
+    if params.len() == measure.parameter_names().len()
+        && let Some(out) = measure.parameter_out_of_domain(&params)
+    {
+        return Err(SourceParseError::MeasureParameterDomain(out));
+    }
     let params = measure.resolve_params(&params).map_err(|_| arguments())?;
     let support = match support_text {
         None => measure.support(&params),
@@ -292,33 +302,13 @@ fn split_call(text: &str) -> Option<(&str, &str)> {
     Some((name, &inner[open + 1..]))
 }
 
-/// Split `text` at `keyword` outside any bracket or quote, the way a
-/// measure's interval is written after its call.
+/// Split `text` at `keyword` outside any bracket or string literal,
+/// the way a measure's interval is written after its call. The scan
+/// is [`scan`]'s, whose positions are character boundaries, so text of
+/// any characters splits without a panic.
 fn split_on_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
-    let bytes = text.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    for i in 0..bytes.len() {
-        let c = bytes[i];
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                b'"' | b'\'' => quote = Some(c),
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth -= 1,
-                _ => {
-                    if depth == 0 && text[i..].starts_with(keyword) {
-                        return Some((&text[..i], &text[i + keyword.len()..]));
-                    }
-                }
-            },
-        }
-    }
-    None
+    let i = scan(text).find_top_level(keyword)?;
+    Some((&text[..i], &text[i + keyword.len()..]))
 }
 
 /// Conservative bare-comma-list detector. The form
@@ -376,33 +366,32 @@ fn strip_dynamic_curly(s: &str) -> Option<String> {
 /// type from the first element; mixed-type lists currently
 /// fall back to string.
 fn parse_literal_list(inner: &str) -> Result<Source, SourceParseError> {
-    let parts: Vec<&str> = inner
-        .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+    let values: Vec<LiteralValue> = list_elements(inner)
+        .into_iter()
+        .map(|s| parse_literal_value(s, true))
         .collect();
-
-    if parts.is_empty() {
-        return Ok(Source::Literal { values: Vec::new() });
-    }
-
-    let values: Vec<LiteralValue> = parts.iter().map(|s| parse_literal_value(s)).collect();
-
     Ok(Source::Literal { values })
 }
 
+/// The elements of a list's inside, split at its commas outside every
+/// bracket and string literal ([`scan`]), trimmed, empty ones dropped.
+fn list_elements(inner: &str) -> Vec<&str> {
+    scan(inner)
+        .split_top_level(',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// True when every element of a bracket list is a pure literal
-/// (integer, float, bool, or quoted string) and there is no
+/// (integer, float, bool, or one string literal) and there is no
 /// spread (`…`/`...`). Such lists bake to `Source::Literal` at
 /// parse time. A bare-identifier element (a reference) or a
 /// spread makes the list eval-time (`Source::Generator`)
 /// (comprehension_forms.md §3.1.4).
 fn bracket_is_pure_literal(inner: &str) -> bool {
-    let elems: Vec<&str> = inner
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let elems = list_elements(inner);
     if elems.is_empty() {
         return true; // `[]` is a (degenerate) literal list
     }
@@ -412,14 +401,17 @@ fn bracket_is_pure_literal(inner: &str) -> bool {
         }
         e.eq_ignore_ascii_case("true")
             || e.eq_ignore_ascii_case("false")
-            || ((e.starts_with('"') && e.ends_with('"'))
-                || (e.starts_with('\'') && e.ends_with('\'')))
+            || whole_string(e).is_some()
             || e.parse::<i64>().is_ok()
             || e.parse::<f64>().is_ok()
     })
 }
 
-fn parse_literal_value(s: &str) -> LiteralValue {
+/// The literal value of one element's text. With `read_quotes`, an
+/// element that is one string literal is the string it denotes, its
+/// escapes read ([`unescape`]); without it, as for a token of a
+/// string comprehension, a quote is a character like any other.
+fn parse_literal_value(s: &str, read_quotes: bool) -> LiteralValue {
     let s = s.trim();
     if s.eq_ignore_ascii_case("true") {
         return LiteralValue::Bool(true);
@@ -428,9 +420,8 @@ fn parse_literal_value(s: &str) -> LiteralValue {
         return LiteralValue::Bool(false);
     }
     // Quoted string
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        let inner = &s[1..s.len() - 1];
-        return LiteralValue::String(inner.to_string());
+    if read_quotes && let Some((quote, body)) = whole_string(s) {
+        return LiteralValue::String(unescape(body, quote));
     }
     // Integer
     if let Ok(n) = s.parse::<i64>() {
@@ -546,9 +537,8 @@ fn try_parse_bare_scalar(s: &str) -> Option<LiteralValue> {
     if s.eq_ignore_ascii_case("false") {
         return Some(LiteralValue::Bool(false));
     }
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        let inner = &s[1..s.len() - 1];
-        return Some(LiteralValue::String(inner.to_string()));
+    if let Some((quote, body)) = whole_string(s) {
+        return Some(LiteralValue::String(unescape(body, quote)));
     }
     if let Ok(n) = s.parse::<i64>() {
         return Some(LiteralValue::Int(n));
@@ -573,25 +563,10 @@ fn looks_like_function_call(s: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Find the first top-level occurrence of `needle`,
-/// respecting `(`, `[`, `{` nesting.
+/// Find the first occurrence of `needle` outside every bracket and
+/// string literal ([`scan`]).
 fn find_top_level(s: &str, needle: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let mut depth = 0i64;
-    let mut i = 0;
-    while i + needle_bytes.len() <= bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 && &bytes[i..i + needle_bytes.len()] == needle_bytes {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    scan(s).find_top_level(needle)
 }
 
 /// Errors that can arise during source-string parsing.
@@ -617,6 +592,10 @@ pub enum SourceParseError {
         /// The argument text between the parentheses, as written.
         found: String,
     },
+    /// A measure called with a parameter outside its domain
+    /// (`exponential(-2)`, `normal(0, 0)`), naming the measure, the
+    /// parameter, its domain and the value.
+    MeasureParameterDomain(crate::comprehension::cardinality::ParameterOutOfDomain),
 }
 
 /// How a measure's call is written: `normal()` for the standard
@@ -673,6 +652,7 @@ impl std::fmt::Display for SourceParseError {
             SourceParseError::InvalidRange(s) => {
                 write!(f, "invalid range expression: {s:?}")
             }
+            SourceParseError::MeasureParameterDomain(out) => write!(f, "{out}"),
         }
     }
 }
@@ -1008,6 +988,92 @@ mod tests {
                 matches!(parse_source(text).unwrap(), Source::Generator { .. }),
                 "{text}"
             );
+        }
+    }
+
+    /// A source's strings are read by the one rule of
+    /// `comprehension::scan`: two quoted strings are a list of two, an
+    /// escaped quote is part of its string, and a comma inside a string
+    /// separates nothing.
+    #[test]
+    fn strings_in_a_source_are_read_by_the_one_rule() {
+        let s = |v: &str| LiteralValue::String(v.to_string());
+        for (text, values) in [
+            (r#""x", "a order lex/1""#, vec![s("x"), s("a order lex/1")]),
+            (r#"["a,b", 'c]d']"#, vec![s("a,b"), s("c]d")]),
+            (
+                r#"["x\"y", 'it\'s', "b\\s"]"#,
+                vec![s("x\"y"), s("it's"), s("b\\s")],
+            ),
+            (r#"'a, b where c'"#, vec![s("a, b where c")]),
+            (r#""a where b""#, vec![s("a"), s("where"), s("b")]),
+            (r#"["é", "b"]"#, vec![s("é"), s("b")]),
+            (r#"[", "]"#, vec![s(", ")]),
+        ] {
+            assert_eq!(
+                parse_source(text).unwrap(),
+                Source::Literal { values },
+                "`{text}`"
+            );
+        }
+    }
+
+    /// A measure parameter outside its domain is refused when the source
+    /// is parsed, naming the measure, the parameter, its domain and the
+    /// value, for every measure that has parameters.
+    #[test]
+    fn a_measure_parameter_outside_its_domain_is_refused_at_parse() {
+        for (text, says) in [
+            (
+                "normal(0, -1)",
+                "`normal`'s parameter stddev is a finite number greater than 0; found -1.0",
+            ),
+            ("normal(0, 0)", "parameter stddev"),
+            (
+                "exponential(-2)",
+                "`exponential`'s parameter rate is a finite number greater than 0; found -2.0",
+            ),
+            ("pareto(0, 1)", "parameter scale"),
+            ("pareto(1, 0)", "parameter shape"),
+            ("beta(0, 0)", "`beta`'s parameter alpha"),
+            ("beta(1, -0.5)", "`beta`'s parameter beta"),
+            ("log_normal(1, 0)", "parameter stddev"),
+            ("gamma(0, 1)", "parameter shape"),
+            ("gamma(1, -1)", "parameter scale"),
+            (
+                "normal(inf, 1)",
+                "`normal`'s parameter mean is a finite number; found inf",
+            ),
+            ("exponential(-2) on 0.0..1.0", "parameter rate"),
+        ] {
+            let err = parse_source(text).unwrap_err();
+            assert!(
+                matches!(err, SourceParseError::MeasureParameterDomain(_)),
+                "`{text}`: {err:?}"
+            );
+            assert!(err.to_string().contains(says), "`{text}`: {err}");
+        }
+        for text in [
+            "normal(-3, 0.5)",
+            "log_normal(-1, 2)",
+            "beta(0.5, 0.5)",
+            "uniform01()",
+        ] {
+            assert!(parse_source(text).is_ok(), "{text}");
+        }
+    }
+
+    /// A measure's ` on ` is found at a character boundary in text of any
+    /// characters (it was a byte scan that panicked inside `é`).
+    #[test]
+    fn a_keyword_scan_over_non_ascii_text_does_not_panic() {
+        for text in [
+            "é on ü",
+            "ü(1) on é..ö",
+            "[\"é\", \"b\"]",
+            "normal(0, 1) on é",
+        ] {
+            let _ = parse_source(text);
         }
     }
 }

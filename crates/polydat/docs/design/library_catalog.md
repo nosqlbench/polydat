@@ -694,7 +694,11 @@ argument, and each refusal has a case under `tests/ui/fail/`.
 **Attributes.** Registration: `category = <FuncCategory>` (required),
 `struct_name = <Ident>`. Semantics:
 `purity = <Purity>`, `identity = <expr>`, `commutativity =
-<Commutativity>`, `variadic_min = <int>`. Shapes: `output_names(...)`.
+<Commutativity>`, `variadic_min = <int>`. Shapes: `output_names(...)`,
+`same_type(a, b, ...)`, which declares the named `Value` arguments of
+one type, the first one's: a later one's port is declared with it, so
+the assembler adapts a wire of another type or refuses it
+(`default_or`'s fallback is of its value's type).
 Engines: `compiled_u64 = <path>`,
 `compiled_slot = <path>`, `state = <path>`, `jit_constants = <path>`,
 `decompose = <path>`, `simd = "<node>"`, `simd_total`. Validation:

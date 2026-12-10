@@ -383,7 +383,7 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
             span.line, span.col
         ));
     }
-    let pieces = super::tile::parse_template(&body, &options, span)
+    let pieces = super::tile::parse_template(&body, encoding.as_deref(), &options, span)
         .map_err(|e| format!("tile '{name}': {e}"))?;
     Ok(Statement::Tile(TileDef {
         name,

@@ -44,7 +44,8 @@ pub fn tile_from_text(
     span: Span,
 ) -> Result<TileDef, String> {
     check_encoding(name, encoding)?;
-    let pieces = parse_template(text, options, span).map_err(|e| format!("tile '{name}': {e}"))?;
+    let pieces = parse_template(text, Some(encoding), options, span)
+        .map_err(|e| format!("tile '{name}': {e}"))?;
     Ok(TileDef {
         name: name.to_string(),
         encoding: Some(encoding.to_string()),
@@ -79,7 +80,8 @@ pub fn tile_from_json_value(
 ) -> Result<TileDef, String> {
     let body =
         template_text_from_value(value, options).map_err(|e| format!("tile '{name}': {e}"))?;
-    let pieces = parse_template(&body, options, span).map_err(|e| format!("tile '{name}': {e}"))?;
+    let pieces = parse_template(&body, Some("json"), options, span)
+        .map_err(|e| format!("tile '{name}': {e}"))?;
     Ok(TileDef {
         name: name.to_string(),
         encoding: Some("json".to_string()),
@@ -166,7 +168,7 @@ impl Textualizer<'_> {
                 self.opts.sigil, self.opts.sigil
             ));
         }
-        let pieces = parse_template(s, self.opts, Span { line: 0, col: 0 })
+        let pieces = parse_template(s, None, self.opts, Span { line: 0, col: 0 })
             .map_err(|e| format!("in string `{s}`: {e}"))?;
         if pieces
             .iter()

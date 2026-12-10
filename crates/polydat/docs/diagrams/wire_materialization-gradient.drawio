@@ -7,7 +7,7 @@
         <mxCell id="q1" value="Is a cell named NAME&lt;br&gt;visible at the outer scope?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
           <mxGeometry x="40" y="40" width="260" height="100" as="geometry"/>
         </mxCell>
-        <mxCell id="q1b" value="Does the inner scope&lt;br&gt;declare const NAME?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
+        <mxCell id="q1b" value="Does the inner scope declare&lt;br&gt;a value of its own for NAME?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
           <mxGeometry x="360" y="40" width="260" height="100" as="geometry"/>
         </mxCell>
         <mxCell id="x" value="Discard the cell&lt;br&gt;(transit suppression)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=13;" vertex="1" parent="1">

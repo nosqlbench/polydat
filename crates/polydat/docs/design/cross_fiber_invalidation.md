@@ -11,8 +11,8 @@ tags: [runtime, scopes]
 This specification defines how a write to a
 `SharedCell` is published and how every kernel that
 reads the cell detects the write. A `SharedCell` is one
-mutex-protected value register that several kernels
-read and write for a `shared` binding. A *producer* is
+mutex-protected value register of one type that several
+kernels read and write for a `shared` binding. A *producer* is
 a kernel that writes a cell; a *consumer* is a kernel
 with an input slot bound to it; a *fiber* is the host
 thread or task that owns a kernel. A producer's write
@@ -94,21 +94,55 @@ indicates change.
 ## 2. Data shapes
 
 - **A cell** (`SharedCellInner`, shared as an `Arc`): the
-  value under a `Mutex`, the revision (`AtomicU64`), the
-  `Arc<AtomicU64>` of its scope's intent word, and its
-  bit within that word. All four engines use the same type.
+  `PortType` it was made with, the value under a `Mutex`,
+  the revision (`AtomicU64`), the `Arc<AtomicU64>` of its
+  scope's intent word, its bit within that word, its role
+  (`CellRole`), and whether it was made seeded. All
+  four engines use the same type. The type is fixed when
+  the cell is made and never changes
+  ([scope_model.md](scope_model.md) §6.1), and the value
+  is always `None` or a stored form of that type that fits
+  it ([type_system.md](type_system.md) §4). A host reads
+  the type with `port_type()`, the revision with
+  `revision()`, the pair of value and revision with
+  `snapshot()`, the role with `role()`, and whether the
+  register holds a start value with `is_seeded()`; the
+  fields are not public.
+- **A cell's role** is fixed when it is made, as its type
+  is, and travels with it. A `CellRole::Register` (a
+  `shared` binding's cell, or one a host makes) is read
+  and written by every holder. A `CellRole::Broadcast`
+  (a computed output's cell, §3.1) is written only by the
+  pulls of the kernel that made it: a slot bound to it
+  refuses a write with `WriteError::ReadOnly` on every
+  engine, a host's `publish` to it is refused the same
+  way, a host's `attach_shared_cell` of it is
+  `SharedCellError::Broadcast`, initialization never seeds
+  it, and a subscope builder does not take it for a
+  write-through target
+  ([wire_materialization.md](wire_materialization.md) §3).
+- **Seeded or not.** A cell a host makes is seeded: its
+  initial value is the register's start. A kernel's own
+  `shared` cell is made holding the binding's default and
+  is seeded by its first publication, or by the declaring
+  kernel's initialization, which seeds it under the cell's
+  lock only while it is not (§3.1).
 - **A scope's allocator.** The interpreter's `EngineCore`
   keeps a `Vec<Arc<AtomicU64>>` of intent words and a
   next-bit cursor; a compiled kernel's extern table
   keeps one word and a next-bit cursor (§9.1).
 - **The interpreter's per-kernel consumer state**: the
   cell attached to each input slot (`shared_cells`), the
-  broadcast cell for each output (`output_cells`), the
-  last revision it observed per cell (`last_seen`, keyed
-  by the cell's `Arc` pointer, compared by identity and
-  never dereferenced), and a per-node cone cache
-  (`cell_cones`) built lazily and cleared whenever a cell
-  is attached.
+  broadcast cell for each output (`output_cells`) and
+  whether a descendant has asked for it (`output_asked`),
+  the last revision of each slot's cell it observed or
+  made by its own write (`last_seen`, one per input slot,
+  reset when a cell is attached to the slot), and a
+  per-node cone cache (`cell_cones`) built lazily and
+  cleared whenever a cell is attached. `last_seen` is
+  keyed by slot rather than by the cell's address, so a
+  freed cell's address taken by a new cell cannot carry
+  over a revision recorded for the old one.
 - **A compiled kernel's per-slot consumer state**: for
   each `shared` extern slot, its cell and the revision
   the slot last took its value from (`seen`); and, keyed
@@ -127,7 +161,9 @@ cells' bits and input slots.
 
 ### 3.1 Cell creation
 
-Four sites create cells. Each draws the next bit from
+Four sites in the kernels create cells, and a host can
+make one. Every site gives the cell its type, so there is
+no untyped cell. Each kernel site draws the next bit from
 its own scope's allocator, so every cell carries the word
 of the scope that created it, wherever it is later
 attached. A compiled kernel's fork is a clone of its
@@ -141,44 +177,108 @@ made by `create_uninitialized` has a word of its own.
 
 - **Interpreter, `shared` bindings.** At kernel
   construction, one cell per `shared` output that has a
-  backing input slot, holding the slot's current value
-  (`seed_shared_cells`, via `EngineCore::make_shared_cell`).
-- **Interpreter, broadcast outputs.** At kernel
-  construction, one cell per output, holding the output's
-  current buffer value (`seed_output_cells`). A descendant
-  whose input matches a computed parent output is
-  attached to this cell by the parent-gated binder
-  ([scope_model.md](scope_model.md) §4), and the parent's
-  every pull of the output publishes through it.
+  backing input slot, of the slot's type and holding the
+  slot's current value (`seed_shared_cells`, via
+  `EngineCore::make_shared_cell`).
+- **Broadcast outputs, every engine.** One rule on all
+  four engines. The first ask for an output's cell
+  (`Kernel::output_cell(name)`) gives the cell the
+  output's current value, or `None` when the output is not
+  current; from then on every pull of that output, by name
+  or by index, publishes through the cell, whether or not
+  a descendant still holds it; a later ask returns the
+  same cell as it is, holding the value of the last pull,
+  and writes nothing. The first ask is decided under a
+  lock, so children bound from many threads under one
+  parent held in an `Arc` are each handed the cell only
+  once it holds what the first ask gave it. No value is
+  compared, and no holder is counted. The cell has the
+  type of the output (`Kernel::output_type`) and the role
+  `CellRole::Broadcast`, and a descendant whose input
+  matches a computed parent output is bound to it by the
+  parent-gated binder ([scope_model.md](scope_model.md)
+  §4).
+
+  *Current* means the step computing the output has run
+  since the last write that reaches it, a publication to a
+  cell it reads that the kernel has not taken included.
+  The interpreter answers from the output node's clean
+  flag and the revisions of the cells in its provenance.
+  The closure tier and native do not record which steps a
+  write reaches until the round it begins, so they count
+  any pending write (a coordinate put included) and any
+  cell moved since their last refresh, and then a step
+  that has run in the round. Pure native answers from the
+  unit's clean flag, a pending write, and a moved cell. An
+  engine that counts more writes than reach the output
+  hands out `None` where the interpreter hands out the
+  value, and never a value older than the last write that
+  reaches it; the next pull publishes the value on every
+  engine.
+
+  The interpreter seeds one cell per output at
+  construction, holding the output's buffer, because it
+  already holds a `Value` per port (`seed_output_cells`),
+  and the first ask publishes the current value or `None`
+  into it. A compiled kernel holds slots, so it makes a
+  cell at the first ask, holding that value, only where a
+  descendant binds to one; a program with no descendant
+  bound to it allocates nothing. On every engine a pull on
+  a kernel no descendant has asked pays one flag check.
+  This holds on the closure tier, native, and pure native
+  alike, so a child bound under a parent on any engine
+  reads a computed output as a live link
+  ([engines.md](engines.md) §3.6).
 - **Compiled kernels, `shared` bindings.** At build, one
   cell per `shared` slot (`compile::externs::Externs::new`,
-  via `new_cell`), holding the slot's value; a kernel
-  created from a shared program reseeds cells of its own
-  (`reseed_cells`), on a fresh word.
-- **Compiled kernels, broadcast outputs.** On the first ask
-  rather than at construction: `Kernel::output_cell(name)`
-  makes one, and every later pull of that output, by name
-  or by index, publishes through it. The cell starts at
-  `None` when the output's step (on pure native, its unit)
-  has not run since the last write, as the interpreter's
-  does, and at the output's current value otherwise. The
-  interpreter can afford to seed one per output at
-  construction because it already holds a `Value` per port;
-  a compiled kernel holds slots, so it makes a cell only
-  where a descendant binds to one, and a program with no
-  descendant bound to it allocates nothing and pays one
-  emptiness check per pull. This holds on the closure tier,
-  native, and pure native alike, so a child bound under a
-  parent on any of the three reads a computed output as a
-  live link ([engines.md](engines.md) §3.6).
+  via `new_cell`), of the slot's type and holding the
+  slot's value; a kernel created from a shared program
+  reseeds cells of its own (`reseed_cells`), of the same
+  types, on a fresh word, for its `shared` slots alone. A
+  plain extern a binder had bound to a parent's cell is
+  unbound in the created kernel and is its own register
+  again.
+
+- **A host.** `SharedCellInner::standalone(name, type,
+  initial)` makes a cell of the type the host states, with
+  an intent word of its own, and `SharedCellInner::new`
+  makes one on a word and bit the host supplies. Both hold
+  `initial` to the type as a publication is held (§4) and
+  return the write's error for a value the type refuses,
+  naming `name` (`NewCellError::Initial` from `new`);
+  `new` refuses a bit of 64 or more with
+  `NewCellError::Bit`. A host's cell is a register and is
+  seeded: a kernel it is attached to keeps `initial`
+  through its initialization.
+
+The kernel sites make their cells with no check of the
+initial value, because each holds a value of the cell's
+type by construction: a `shared` slot's value is the
+binding's default, which the build held to the slot's type
+(`AssemblyError::InputDefault`), or a value a typed write
+left there; an output's buffer or slot holds what its node
+produced for a port of that type.
 
 `Kernel::attach_shared_cell(name, cell)` replaces the cell
 of the `shared` binding `name` with `cell`, a cell another
-kernel holds, on all four engines. The replaced cell keeps
-its word and bit, and the attaching kernel's
-consumer state for the slot starts over: the interpreter
-clears its cone cache, and a compiled kernel clears the
-slot's `seen`.
+kernel holds or one the host made, on all four engines.
+Only a `shared` binding takes one: any other extern, a
+plain one a binder bound to a parent's cell included, is
+`SharedCellError::NotACell`, on every engine.
+The cell's type must be the binding's: any other is
+refused with `SharedCellError::CellType { name, declared,
+cell }`, so two `shared` bindings of different types are
+never one register ([scope_model.md](scope_model.md) §6.1),
+and a broadcast cell is `SharedCellError::Broadcast`.
+The replaced cell keeps its word and bit, and the
+attaching kernel's consumer state for the slot starts
+over: the interpreter clears its cone cache and the
+slot's `last_seen`, and a compiled kernel clears the
+slot's `seen`. The binder's
+attach, `Kernel::bind_input_cell(name, cell)`, decides by
+the cell's type too, by the rule of
+[scope_model.md](scope_model.md) §6.1, and binds no
+coordinate: it answers `false` for one on every engine.
 
 ### 3.2 Cone metadata (interpreter)
 
@@ -197,26 +297,36 @@ attach, since which slots hold cells is what it encodes.
 
 ### 3.3 Per-kernel state
 
-The interpreter's `last_seen` starts empty and is filled
-on first observation in §5's protocol. A compiled slot's
-`seen` starts at the revision of the cell the build gave
-it and is cleared by an attach. Both are per kernel,
-hence per fiber — no contention.
+The interpreter's `last_seen` starts at 0 for every slot,
+is written on observation in §5's protocol and by the
+kernel's own write through a cell-bound slot, with the
+revision the write made, and is reset to 0 by an attach.
+A compiled slot's `seen` starts at the revision of the
+cell the build gave it, is written by the kernel's own
+write likewise, and is cleared by an attach. Both are per
+kernel, hence per fiber — no contention. Recording its
+own write is what keeps a kernel from taking it again as
+another holder's: its dependents are already marked by the
+write, and are evaluated once after it, not twice.
 
 ### 3.4 Scope teardown
 
 Dropping a kernel releases its intent words and consumer
 caches. Cells created in this scope are dropped when
 their `Arc` refcount hits zero (descendants that hold
-clones keep them alive). Consumer `last_seen` entries for
-dropped cells stay in the map but the pointer is never
-observed again — harmless.
+clones keep them alive). A consumer's `last_seen` is one
+entry per input slot, so it holds nothing for a dropped
+cell: the slot's entry is reset when another cell is
+attached to it. A broadcast cell outlives its holders on
+the kernel that made it, and that kernel's pulls go on
+publishing through it once a descendant has asked; how
+many hold it is never consulted.
 
 ---
 
 ## 4. Producer protocol
 
-`SharedCellInner::publish(value)` does, in this order:
+A publication does, in this order:
 
 1. lock the value mutex, store the value, and
    `revision.fetch_add(1, Release)` before unlocking;
@@ -224,29 +334,102 @@ observed again — harmless.
 
 The revision is counted while the lock is held, so a
 revision names exactly one value: two producers cannot
-store in one order and count in the other. `publish`
-returns the revision it made.
+store in one order and count in the other. The
+publication returns the revision it made. A put is a
+change of the register whatever the value: neither entry
+of §4.1 compares the value with the one it replaces.
 
-Every cell-write path calls `publish`, on all four
-engines:
+### 4.1 The type check precedes the publication
 
-- the interpreter's `set_input` on a cell-bound slot,
-  which also covers `commit_write_throughs` and the
-  binder's writes;
-- the interpreter's `pull` of an output whose broadcast
-  cell is attached;
-- a compiled kernel's (closure tier, native, or pure
-  native) `set_input` on a `shared` slot, which then
-  records the revision `publish` returned as seen, so the
-  kernel does not refresh from its own write, and does
-  refresh from a write another holder makes after it;
-- a compiled kernel's (closure tier, native, or pure
-  native) pull, by name or by index, of an output a
-  descendant asked a broadcast cell for (§3.1).
+A cell holds only `None` or a stored form of its type that
+fits it. The check that keeps this is the one rule of a
+typed write (`WriteError::check`,
+[type_system.md](type_system.md) §4), and it is made
+**before the lock is taken**. It reads the value and the
+cell's type, which never changes, and no shared state, so
+it is not part of the publication's atomic step and takes
+no part in the ordering of §6, the proof of §7 or the
+diagram of §10. A refused value never reaches step 1: the
+cell keeps its value, its revision and its intent bit.
 
-Cost: one mutex acquire/release + one `fetch_add` + one
-`fetch_or`. O(1). No upward propagation, no fan-out, no
-consumer enumeration.
+There are two entries, which differ only in who makes the
+check:
+
+- **`SharedCellInner::publish(name, value)`** is a host's
+  write. It makes the check and returns
+  `Result<u64, WriteError>`: the revision, or
+  `WriteError::TypeMismatch` for a value that is no stored
+  form of the cell's type and `WriteError::OutOfRange` for
+  a carrier outside a narrow type's range, each naming
+  `name`, the binding the cell is for.
+  `SharedCellEntry::publish(value)` is the same with the
+  entry's name. `None` is taken by a cell of any type and
+  clears it, as it clears an extern: a holder then reads
+  the register as unset.
+- **The kernels' own publications** go through a
+  crate-private entry that makes no check, because each
+  publishes a value already established to be of the
+  cell's type, and a second check per cycle would buy
+  nothing:
+  - the interpreter's typed write (`set_input`,
+    `set_input_at`, the binder's writes) to a cell-bound
+    slot, which has just passed `WriteError::check`
+    against the cell's type, and then records the revision
+    the publication returned as seen, as a compiled
+    kernel does;
+  - the interpreter's `commit_write_throughs`, whose value
+    `check_write_through_type` returned as one the cell's
+    type admits;
+  - the interpreter's `pull` of an output a descendant
+    asked a broadcast cell for, and the publication the
+    first ask makes: the output's own buffer, or `None`,
+    into the cell made with the output port's type;
+  - a kernel's initialization seeding a `shared` register
+    with its computed start (`seed_established`), whose
+    value has just passed `WriteError::check` against the
+    cell's type: the test of whether the cell is seeded and
+    the write are one step under the cell's lock;
+  - a compiled kernel's (closure tier, native, or pure
+    native) `set_input` on a cell-bound slot, which has
+    just passed `WriteError::check` against the cell's
+    type, and then records the revision the publication
+    returned as seen, so the kernel does not refresh from
+    its own write, and does refresh from a write another
+    holder makes after it; a compiled kernel's
+    `commit_write_throughs` writes through this
+    `set_input`;
+  - a compiled kernel's (closure tier, native, or pure
+    native) pull, by name or by index, of an output a
+    descendant asked a broadcast cell for (§3.1): the
+    output's slot read as the type the cell was made with.
+
+  A debug build asserts the fit at this entry.
+
+A slot bound to a cell writes by the cell's type, which is
+the slot's own or one the slot reads every value of
+([scope_model.md](scope_model.md) §6.1): a `u16` input
+bound to a parent's `u8` cell refuses 256, and a converted
+(`dyn`) input bound to it refuses text. One check against
+the cell's type therefore holds a written value to both.
+
+A slot bound to a broadcast cell is written by no holder:
+every engine's write to it is `WriteError::ReadOnly`,
+before any check of the value, and a host's `publish` to
+the cell is refused the same way. Only the pulls of the
+kernel that made it publish to it (the last entry above).
+
+The interpreter's raw state write
+(`PolydatKernel::state().set_input`) is not a typed write
+and checks nothing for a slot with a register of its own.
+For a cell-bound slot it makes the check and panics on a
+value the cell's type refuses, or on any write to a
+broadcast cell, since it has no error to return and the
+cell is not that state's alone.
+
+Cost of a publication: one mutex acquire/release + one
+`fetch_add` + one `fetch_or`. O(1). No upward propagation,
+no fan-out, no consumer enumeration. A host's `publish`
+adds the type comparison in front of it.
 
 ---
 
@@ -264,8 +447,8 @@ load the intent word (Acquire) and AND it with the
 group's interest mask; if zero, every cell in the group
 is clean for this kernel, skip. Otherwise, for each cell
 whose bit is set, load its revision (Acquire) and compare
-with `last_seen` (absent counts as 0); a mismatch is
-recorded with the cell's input slot.
+with the slot's `last_seen`; a mismatch is recorded with
+the cell's input slot.
 
 **Pass 2 — consume and invalidate.** If nothing
 mismatched, the node is clean. Otherwise update
@@ -473,7 +656,8 @@ three.
 
 ## 10. Happens-before for cell publication
 
-The producer's publish and the consumer's
+The diagram begins after the type check of §4.1, which
+reads no shared state. The producer's publish and the consumer's
 loads form a synchronization pattern that delivers the
 appearance of a single atomic `(value, revision,
 intent_bit)` triple, even though it is several separate
@@ -567,15 +751,13 @@ refresh and never a stale read.
   with cell allocations; cells per scope are unbounded. A
   compiled kernel has one word and the 64-cell bound of
   §9.1.
-- `last_seen` per interpreter kernel is unbounded by type;
-  in practice bounded by the distinct cell handles the
-  kernel has read.
-- Cell handles (`Arc::as_ptr`) are stable for the cell's
-  `Arc` lifetime. Attaching a cell is a construction-time
-  operation on the spawn path and an explicit act through
+- `last_seen` per interpreter kernel is one revision per
+  input slot.
+- Attaching a cell is a construction-time operation on the
+  spawn path and an explicit act through
   `attach_shared_cell` otherwise; both reset the attaching
-  kernel's consumer state for the slot, since the identity
-  token changed.
+  kernel's consumer state for the slot, since the slot's
+  register changed.
 - Per-write cost is O(1). Interpreter clean-read cost is
   O(scope words in the node's cone); interpreter dirty-read
   cost is O(cells in the cone) for the compare plus O(nodes
@@ -586,5 +768,11 @@ refresh and never a stale read.
   precondition violation — coordinate slots have an
   independent write path (`set_inputs`) that bypasses
   cells, producing dual writers. The trait form refuses any
-  slot that is not a `shared` binding; the invariant is
-  stated at [composition_substrate.md] S3.
+  slot that is not a `shared` binding, and the binder binds
+  no coordinate to a cell on any engine (§3.1); the
+  invariant is stated at [composition_substrate.md] S3.
+- A cell's type is fixed at creation, and its value is
+  `None` or a stored form of the type that fits it at
+  every revision. Every way a value enters a cell keeps
+  this: creation, a host's `publish`, and a kernel's
+  write, each checked once (§3.1, §4.1).

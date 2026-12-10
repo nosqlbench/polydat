@@ -6,7 +6,10 @@
 //! The textual form is `var in expr` per clause, comma-separated
 //! at clause boundaries, with paren-respecting splitting so
 //! function-call argument commas and multi-value list commas
-//! aren't mistaken for clause separators.
+//! aren't mistaken for clause separators. Every split here reads
+//! brackets and string literals by the one rule of
+//! [`crate::comprehension::scan`], so a keyword, a comma or a
+//! bracket inside a quoted string splits nothing.
 //!
 //! ## Two entry points
 //!
@@ -30,6 +33,7 @@
 use std::collections::HashMap;
 
 use super::clause_ast::{Clause, Comprehension, ShellOrigin, TraversalOrder, ZipMode};
+use super::scan::{scan, unescape, whole_string};
 
 /// Parse a single clause.
 ///
@@ -49,37 +53,14 @@ use super::clause_ast::{Clause, Comprehension, ShellOrigin, TraversalOrder, ZipM
 /// error message names the clause text so it's surfaceable as
 /// a diagnostic.
 pub fn parse_clause(s: &str) -> Result<Clause, String> {
-    // Find the first top-paren-depth-0 ` in ` separator. The
-    // LHS may be a parenthesised group `(a, b)` whose internal
-    // commas are at depth ≥ 1; the RHS likewise. Walking with
-    // depth-aware lookahead is the only reliable split.
-    let bytes = s.as_bytes();
-    let mut depth: i32 = 0;
-    let mut i: usize = 0;
-    while i + 4 <= bytes.len() {
-        let ch = bytes[i];
-        match ch {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b' ' if depth == 0
-                && bytes.get(i + 1) == Some(&b'i')
-                && bytes.get(i + 2) == Some(&b'n')
-                && bytes.get(i + 3) == Some(&b' ') =>
-            {
-                let lhs = s[..i].trim();
-                let rhs = s[i + 4..].trim();
-                return parse_clause_from_sides(lhs, rhs, s);
-            }
-            _ => {
-                i += 1;
-            }
-        }
+    // The first ` in ` outside every bracket and string literal
+    // (crate::comprehension::scan). The LHS may be a parenthesised
+    // group `(a, b)` whose internal commas are inside a bracket; the
+    // RHS likewise, and a string source may hold ` in ` itself.
+    if let Some(i) = scan(s).find_top_level(" in ") {
+        let lhs = s[..i].trim();
+        let rhs = s[i + 4..].trim();
+        return parse_clause_from_sides(lhs, rhs, s);
     }
     Err(format!(
         "invalid for_each clause: '{s}' (expected 'var in expr')"
@@ -165,63 +146,27 @@ fn strip_zip_mode_prefix(rhs: &str) -> Option<(String, ZipMode)> {
     None
 }
 
-/// True if `s` starts with `(` and the matching close-paren is
-/// the final character (no trailing text). Whitespace inside is
+/// True if `s` starts with `(` and the bracket that closes it is
+/// the final character (no trailing text), reading brackets and
+/// strings by the one rule of [`crate::comprehension::scan`], so a
+/// `)` inside a string literal closes nothing. Whitespace inside is
 /// fine; whitespace outside is the caller's job to trim.
 fn is_paren_wrapped(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
-        return false;
-    }
-    let mut depth: i32 = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i == bytes.len() - 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    s.ends_with(')') && scan(s).is_one_group('(')
 }
 
-/// Split a `(a, b, c)` group on its top-paren-depth-1 commas.
-/// Caller must ensure the input passes [`is_paren_wrapped`].
+/// Split a `(a, b, c)` group on its commas outside every inner
+/// bracket and string literal. Caller must ensure the input passes
+/// [`is_paren_wrapped`].
 fn split_paren_group(s: &str) -> Vec<String> {
     let inner = &s[1..s.len() - 1];
-    let bytes = inner.as_bytes();
-    let mut parts: Vec<String> = Vec::new();
-    let mut start: usize = 0;
-    let mut depth: i32 = 0;
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        match ch {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b',' if depth == 0 => {
-                parts.push(inner[start..i].trim().to_string());
-                start = i + 1;
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail.to_string());
+    let mut parts: Vec<String> = scan(inner)
+        .split_top_level(',')
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .collect();
+    if parts.last().is_some_and(String::is_empty) {
+        parts.pop();
     }
     parts
 }
@@ -362,38 +307,71 @@ fn unknown_strategy(name: &str) -> String {
     )
 }
 
+/// The order a keyword-form spec `name(args)` names. Every argument is
+/// read or refused, never dropped, because dropping one would run an
+/// order other than the one written (polydat_grammar.md §16.2):
+///
+/// - a strategy takes exactly the positional arguments it reads, which
+///   is none, except `space_filling`, which takes one, the strategy it
+///   names;
+/// - a keyword is one the strategy reads, and is given at most once;
+/// - a `seed` is accepted only when the strategy that runs is a seeded
+///   one (`shuffle`, `lhs`), decided from the parsed strategy name, so
+///   `space_filling(halton, seed=3)` is refused whatever else the
+///   arguments hold.
 fn build_order_from_keyword(name: &str, body: &str) -> Result<TraversalOrder, String> {
-    let args = parse_keyword_args(body)?;
-    // The keywords each strategy reads. One it does not read, or a
-    // value that is not a number, is a mistake to report: dropping it
-    // would run an order other than the one written.
-    let known: &[&str] = match name {
-        "lex" | "reverse_lex" | "diagonal" | "antidiagonal" | "halton" | "sobol" => &["count"],
-        "extrema" => &["strata"],
-        "shells" => &["origin", "depth"],
-        "shuffle" | "lhs" => &["count", "seed"],
-        "space_filling" => &["", "count", "seed"],
+    let args = parse_keyword_args(name, body)?;
+    // The keywords each strategy reads, and how many positional
+    // arguments it takes.
+    let (known, positionals): (&[&str], usize) = match name {
+        "lex" | "reverse_lex" | "diagonal" | "antidiagonal" | "halton" | "sobol" => (&["count"], 0),
+        "extrema" => (&["strata"], 0),
+        "shells" => (&["origin", "depth"], 0),
+        "shuffle" | "lhs" => (&["count", "seed"], 0),
+        "space_filling" => (&["count", "seed"], 1),
         other => return Err(unknown_strategy(other)),
     };
-    // A seed on a strategy that reads none has its own message below.
-    if let Some((key, value)) = args
+    let positional: Vec<&str> = args
         .iter()
-        .find(|(k, _)| k != "seed" && !known.contains(&k.as_str()))
-    {
-        return Err(if key.is_empty() {
-            format!("order {name}: takes no positional argument '{value}'")
-        } else {
-            let takes = known
-                .iter()
-                .filter(|k| !k.is_empty())
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("order {name}: takes no '{key}' argument; it takes {takes}")
+        .filter(|(k, _)| k.is_none())
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if let Some(extra) = positional.get(positionals) {
+        return Err(match positionals {
+            0 => format!("order {name}: takes no positional argument '{extra}'"),
+            _ => format!(
+                "order {name}: takes one positional argument, the strategy \
+                 (halton/sobol/lhs); found another, '{extra}'"
+            ),
         });
     }
+    let mut seen: Vec<&str> = Vec::new();
+    for key in args.iter().filter_map(|(k, _)| k.as_deref()) {
+        if seen.contains(&key) {
+            return Err(format!(
+                "order {name}: '{key}' is given more than once; give each argument once"
+            ));
+        }
+        seen.push(key);
+        // A seed on a strategy that reads none has its own message below.
+        if key != "seed" && !known.contains(&key) {
+            return Err(format!(
+                "order {name}: takes no '{key}' argument; it takes {}",
+                known.join(", ")
+            ));
+        }
+    }
+    // The strategy that runs: the one named, or the one
+    // `space_filling` names as its positional argument.
+    let strategy = if name == "space_filling" {
+        *positional
+            .first()
+            .ok_or_else(|| "space_filling: missing strategy name (halton/sobol/lhs)".to_string())?
+    } else {
+        name
+    };
     let number = |key: &str| -> Result<Option<u64>, String> {
-        match args.iter().find(|(k, _)| k == key) {
+        match args.iter().find(|(k, _)| k.as_deref() == Some(key)) {
             None => Ok(None),
             Some((_, v)) => v
                 .parse::<u64>()
@@ -407,8 +385,7 @@ fn build_order_from_keyword(name: &str, body: &str) -> Result<TraversalOrder, St
     let seed = number("seed")?;
     // A seed is read by the seeded strategies (comprehension_forms.md
     // §3.6): naming one elsewhere is a mistake to report, not ignore.
-    let seeded =
-        matches!(name, "shuffle" | "lhs") || (name == "space_filling" && body.contains("lhs"));
+    let seeded = matches!(strategy, "shuffle" | "lhs");
     if seed.is_some() && !seeded {
         return Err(format!(
             "order {name}: takes no seed; a seed applies to shuffle and lhs"
@@ -424,7 +401,7 @@ fn build_order_from_keyword(name: &str, body: &str) -> Result<TraversalOrder, St
         "shells" => {
             let origin = match args
                 .iter()
-                .find_map(|(k, v)| (k == "origin").then_some(v.as_str()))
+                .find_map(|(k, v)| (k.as_deref() == Some("origin")).then_some(v.as_str()))
             {
                 Some("outer") | None => ShellOrigin::Outer,
                 // The shells have one origin (comprehension_forms.md
@@ -444,170 +421,97 @@ fn build_order_from_keyword(name: &str, body: &str) -> Result<TraversalOrder, St
         "sobol" => Ok(TraversalOrder::Sobol { count }),
         "shuffle" => Ok(TraversalOrder::Shuffle { count, seed }),
         "lhs" => Ok(TraversalOrder::Lhs { count, seed }),
-        "space_filling" => {
-            // `space_filling(strategy, count=N, seed=N)` —
-            // strategy is the first positional arg.
-            let strategy = args
-                .iter()
-                .find(|(k, _)| k.is_empty())
-                .map(|(_, v)| v.as_str())
-                .ok_or_else(|| {
-                    "space_filling: missing strategy name (halton/sobol/lhs)".to_string()
-                })?;
-            match strategy {
-                "halton" => Ok(TraversalOrder::Halton { count }),
-                "sobol" => Ok(TraversalOrder::Sobol { count }),
-                "lhs" => Ok(TraversalOrder::Lhs { count, seed }),
-                other => Err(format!(
-                    "space_filling: unknown strategy '{other}' — expected halton/sobol/lhs"
-                )),
-            }
-        }
+        // `space_filling(strategy, count=N, seed=N)`: the strategy is
+        // its one positional argument, read above.
+        "space_filling" => match strategy {
+            "halton" => Ok(TraversalOrder::Halton { count }),
+            "sobol" => Ok(TraversalOrder::Sobol { count }),
+            "lhs" => Ok(TraversalOrder::Lhs { count, seed }),
+            other => Err(format!(
+                "space_filling: unknown strategy '{other}' — expected halton/sobol/lhs"
+            )),
+        },
         other => Err(unknown_strategy(other)),
     }
 }
 
 /// Parse a keyword/positional argument body — `arg, key=val, key2=val2`.
-/// Positional args are returned with an empty key. Splits on commas
-/// at top paren-depth (function-call commas inside arg values are
-/// preserved). Strips matching surrounding quotes from values.
-fn parse_keyword_args(body: &str) -> Result<Vec<(String, String)>, String> {
+/// A positional argument has no key. Splits on the commas outside
+/// every bracket and string literal (crate::comprehension::scan), and
+/// a key ends at the first `=` outside a string. A value that is one
+/// string literal is read as the string it denotes. An argument with
+/// an `=` and nothing before it is refused, since it names nothing.
+fn parse_keyword_args(name: &str, body: &str) -> Result<Vec<(Option<String>, String)>, String> {
     let mut out = Vec::new();
-    let bytes = body.as_bytes();
-    let n = bytes.len();
-    let mut start = 0;
-    let mut i = 0;
-    let mut depth: u32 = 0;
-    let push = |s: &str, out: &mut Vec<(String, String)>| {
-        let trimmed = s.trim();
+    for part in scan(body).split_top_level(',') {
+        let trimmed = part.trim();
         if trimmed.is_empty() {
-            return;
+            continue;
         }
-        let (k, v) = if let Some(eq) = trimmed.find('=') {
-            (
-                trimmed[..eq].trim().to_string(),
-                trimmed[eq + 1..].trim().to_string(),
-            )
-        } else {
-            (String::new(), trimmed.to_string())
+        let (k, v) = match scan(trimmed).find_top_level("=") {
+            Some(eq) => {
+                let key = trimmed[..eq].trim();
+                if key.is_empty() {
+                    return Err(format!(
+                        "order {name}: argument '{trimmed}' has no name before its '='"
+                    ));
+                }
+                (Some(key.to_string()), trimmed[eq + 1..].trim())
+            }
+            None => (None, trimmed),
         };
-        let v = strip_quotes(&v);
-        out.push((k, v));
-    };
-    while i < n {
-        let ch = bytes[i];
-        match ch {
-            b'(' | b'[' | b'{' => {
-                depth = depth.saturating_add(1);
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b',' if depth == 0 => {
-                push(&body[start..i], &mut out);
-                start = i + 1;
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
+        out.push((k, string_value(v)));
     }
-    push(&body[start..], &mut out);
     Ok(out)
 }
 
-fn strip_quotes(s: &str) -> String {
+/// The value an argument's text denotes: the string a string literal
+/// spells, and any other text as written.
+fn string_value(s: &str) -> String {
     let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
+    match whole_string(s) {
+        Some((quote, body)) => unescape(body, quote),
+        None => s.to_string(),
+    }
+}
+
+/// Split `text` at the first occurrence of `keyword` that stands
+/// outside every bracket and string literal (crate::comprehension::scan).
+/// `None` when there is none, or when nothing but whitespace follows it.
+fn split_at_keyword(text: &str, keyword: &str) -> (String, Option<String>) {
+    match scan(text).find_top_level(keyword) {
+        Some(i) => {
+            let tail = text[i + keyword.len()..].trim().to_string();
+            if tail.is_empty() {
+                return (text.to_string(), None);
+            }
+            (text[..i].to_string(), Some(tail))
+        }
+        None => (text.to_string(), None),
     }
 }
 
 /// Split a comprehension text on the top-level ` order `
 /// keyword. Returns `(head, Some(order_spec))` if an order
-/// clause is present at paren-depth 0, or `(text, None)`
-/// otherwise. The `order` keyword is consumed; the spec is
-/// trimmed.
+/// clause is present outside every bracket and string literal, or
+/// `(text, None)` otherwise. The `order` keyword is consumed; the
+/// spec is trimmed.
 pub fn split_at_order(text: &str) -> (String, Option<String>) {
-    const KEYWORD: &str = " order ";
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let mut depth: u32 = 0;
-    let mut i: usize = 0;
-    while i < n {
-        let ch = bytes[i];
-        match ch {
-            b'(' | b'[' | b'{' => {
-                depth = depth.saturating_add(1);
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b' ' if depth == 0 && text.is_char_boundary(i) && text[i..].starts_with(KEYWORD) => {
-                let head = text[..i].to_string();
-                let spec = text[i + KEYWORD.len()..].trim().to_string();
-                if spec.is_empty() {
-                    return (text.to_string(), None);
-                }
-                return (head, Some(spec));
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    (text.to_string(), None)
+    split_at_keyword(text, " order ")
 }
 
 /// Split a comprehension text on the top-level ` where `
 /// keyword. Returns `(clause_text, Some(predicate))` if a
-/// `where` clause is present at paren-depth 0, or
-/// `(text, None)` otherwise. The predicate is trimmed; the
-/// `where` keyword itself is consumed.
+/// `where` clause is present outside every bracket and string
+/// literal, or `(text, None)` otherwise. The predicate is trimmed;
+/// the `where` keyword itself is consumed.
 ///
-/// "Top-level" means paren-depth 0 — `where` substrings inside
-/// `(...)`, `[...]`, or `{...}` are ignored, so a clause
-/// expression like `f(where_clause('foo'))` survives intact.
+/// "Top-level" means outside `(...)`, `[...]`, `{...}` and every
+/// string literal, so a clause expression like
+/// `f(where_clause('foo'))` and a source like `"a where b"` survive
+/// intact.
 pub fn split_at_where(text: &str) -> (String, Option<String>) {
-    const KEYWORD: &str = " where ";
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let mut depth: u32 = 0;
-    let mut i: usize = 0;
-    while i < n {
-        let ch = bytes[i];
-        match ch {
-            b'(' | b'[' | b'{' => {
-                depth = depth.saturating_add(1);
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b' ' if depth == 0 && text.is_char_boundary(i) && text[i..].starts_with(KEYWORD) => {
-                let prefix = text[..i].to_string();
-                let suffix = text[i + KEYWORD.len()..].trim().to_string();
-                if suffix.is_empty() {
-                    return (text.to_string(), None);
-                }
-                return (prefix, Some(suffix));
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    (text.to_string(), None)
+    split_at_keyword(text, " where ")
 }
 
 /// Parse a comma-separated clause list — the textual content
@@ -703,8 +607,8 @@ pub fn comprehension_from_subspaces(subspaces: Vec<Vec<Clause>>) -> Comprehensio
 
 /// Split a comma-separated clause list on clause boundaries.
 ///
-/// A clause boundary is a comma at paren-depth 0 followed
-/// (after whitespace) by an `<ident> in ` token, where
+/// A clause boundary is a comma outside every bracket and string
+/// literal followed (after whitespace) by an `<ident> in ` token, where
 /// `<ident>` is a Rust-style identifier. The lookahead is the
 /// only reliable signal — the YAML grammar above doesn't
 /// supply any other syntactic boundary, so a comma might be a
@@ -715,35 +619,15 @@ pub fn comprehension_from_subspaces(subspaces: Vec<Vec<Clause>>) -> Comprehensio
 /// (consecutive commas, leading/trailing whitespace) are
 /// preserved here and dropped in [`parse_clause_list`].
 pub fn split_respecting_parens(s: &str) -> Vec<String> {
-    let bytes = s.as_bytes();
     let mut parts: Vec<String> = Vec::new();
     let mut start: usize = 0;
-    let mut i: usize = 0;
-    let mut depth: u32 = 0;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        match ch {
-            b'(' | b'[' | b'{' => {
-                depth = depth.saturating_add(1);
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b',' if depth == 0 => {
-                if is_clause_boundary(&s[i + 1..]) {
-                    parts.push(s[start..i].to_string());
-                    start = i + 1;
-                    i += 1;
-                } else {
-                    // Comma is inside a value list — keep walking.
-                    i += 1;
-                }
-            }
-            _ => {
-                i += 1;
-            }
+    // A comma outside every bracket and string literal that is
+    // followed by a clause head ends a clause; any other is inside a
+    // value list and the walk goes on.
+    for c in scan(s).code() {
+        if c.depth == 0 && c.ch == ',' && is_clause_boundary(&s[c.at + 1..]) {
+            parts.push(s[start..c.at].to_string());
+            start = c.at + 1;
         }
     }
     let tail = &s[start..];
@@ -764,23 +648,10 @@ pub fn split_respecting_parens(s: &str) -> Vec<String> {
 fn is_clause_boundary(tail: &str) -> bool {
     let trimmed = tail.trim_start();
     if trimmed.starts_with('(') {
-        // Parallel-iter LHS: walk to matching close-paren.
-        let bytes = trimmed.as_bytes();
-        let mut depth: i32 = 0;
-        for (i, &b) in bytes.iter().enumerate() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let after = &trimmed[i + 1..];
-                        return after.starts_with(" in ");
-                    }
-                }
-                _ => {}
-            }
-        }
-        return false;
+        // Parallel-iter LHS: the bracket that closes the group.
+        return scan(trimmed)
+            .close_of_leading_bracket()
+            .is_some_and(|close| trimmed[close + 1..].starts_with(" in "));
     }
     let mut ident_end = 0;
     for (i, c) in trimmed.char_indices() {
@@ -1433,5 +1304,88 @@ mod tests {
         assert!(err.contains("takes no seed"), "{err}");
         let err = parse_order_spec("space_filling(sobol, count=4, seed=1)").unwrap_err();
         assert!(err.contains("takes no seed"), "{err}");
+        match parse_order_spec("space_filling(lhs, count=2, seed=3)").unwrap() {
+            TraversalOrder::Lhs {
+                count: Some(2),
+                seed: Some(3),
+            } => {}
+            other => panic!("expected Lhs count=2 seed=3, got {other:?}"),
+        }
+    }
+
+    /// Every argument of a keyword-form order is read or refused: an
+    /// extra positional argument, a duplicate keyword, and a seed beside
+    /// a strategy that reads none are each an error, whatever else the
+    /// arguments hold (polydat_grammar.md §16.2).
+    #[test]
+    fn every_order_argument_is_read_or_refused() {
+        for (spec, says) in [
+            ("space_filling(halton, 2)", "found another, '2'"),
+            (
+                "space_filling(halton, lhs, seed=3, count=2)",
+                "found another, 'lhs'",
+            ),
+            ("space_filling(halton, seed=3)", "takes no seed"),
+            ("space_filling(count=2)", "missing strategy name"),
+            (
+                "halton(count=2, count=9)",
+                "'count' is given more than once",
+            ),
+            ("lhs(seed=1, seed=1)", "'seed' is given more than once"),
+            (
+                "shells(depth=1, depth=2)",
+                "'depth' is given more than once",
+            ),
+            ("halton(2)", "takes no positional argument '2'"),
+            ("halton(=2)", "has no name"),
+            (
+                "halton(\"lhs\", count=2)",
+                "takes no positional argument 'lhs'",
+            ),
+        ] {
+            let err = parse_order_spec(spec).expect_err(spec);
+            assert!(err.contains(says), "`{spec}`: {err}");
+        }
+    }
+
+    /// Every splitter of comprehension text reads a string literal by
+    /// one rule, the expression grammar's: a keyword, a comma, a
+    /// bracket or an escaped quote inside a string splits nothing.
+    #[test]
+    fn a_string_hides_keywords_commas_and_brackets_from_every_split() {
+        let (head, filter) = split_at_where(r#"w in "a where b""#);
+        assert_eq!((head.as_str(), filter), (r#"w in "a where b""#, None));
+        let (head, order) = split_at_order(r#"w in "x", "a order lex/1""#);
+        assert_eq!(
+            (head.as_str(), order),
+            (r#"w in "x", "a order lex/1""#, None)
+        );
+        assert_eq!(
+            split_respecting_parens(r#"w in "a, b in c", k in 1..3"#),
+            vec![r#"w in "a, b in c""#.to_string(), " k in 1..3".to_string()]
+        );
+        let (head, filter) = split_at_where(r#"w in a where {w} != "x\" where \"y""#);
+        assert_eq!(head, "w in a");
+        assert_eq!(filter.as_deref(), Some(r#"{w} != "x\" where \"y""#));
+        let clause = parse_clause(r#"w in " in ""#).unwrap();
+        assert_eq!(clause.vars, vec!["w".to_string()]);
+        let clause = parse_clause(r#"(a, b) in ("x, )", [1, 2])"#).unwrap();
+        assert_eq!(clause.vars, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// Non-ASCII text in any position splits at character boundaries:
+    /// nothing in the parser slices inside a multi-byte character.
+    #[test]
+    fn non_ascii_text_parses_without_a_panic() {
+        for text in [
+            r#"w in ["é", "b"]"#,
+            r#"w in "é where ü""#,
+            "w in é, ü where {w} != \"ß\" order lex/1",
+            r#"w in ["é"] order lhs(seed=1)"#,
+            r#"(a, b) in (["é"], ["ü"])"#,
+        ] {
+            let _ = parse_comprehension_text(text);
+            let _ = crate::comprehension::spec::parse_comprehension_algebra(text);
+        }
     }
 }

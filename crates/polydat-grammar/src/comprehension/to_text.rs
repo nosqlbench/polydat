@@ -11,7 +11,10 @@
 //! Both renderings answer `None` rather than a spelling the parser
 //! would read back as something else. A source has no text when a
 //! literal holds a value the text cannot write: a JSON value, or a
-//! string carrying a quote, a comma, or a bracket. A tree has no text
+//! string carrying a brace, which would read as a placeholder. A
+//! string carrying a quote, a backslash, a comma, a bracket or a
+//! keyword is written quoted with its escapes, which every scanner of
+//! the text reads by one rule (crate::comprehension::scan). A tree has no text
 //! when its shape is outside the text grammar's — a clause list or a
 //! bracketed union, each with an optional `where` and `order` — so a
 //! filter under a cartesian, an order under a zip, and a nested
@@ -81,8 +84,7 @@ impl Source {
 /// A literal list as the text writes it: the bare comma list the
 /// grammar's own examples use when every value reads back from it, and
 /// the bracketed, quoted form otherwise. `None` when neither reads
-/// back: a JSON value, or a string carrying a quote, a comma, or a
-/// bracket.
+/// back: a JSON value, or a string carrying a brace.
 fn literal_list_text(values: &[LiteralValue]) -> Option<String> {
     if values.is_empty() {
         return None;
@@ -107,8 +109,9 @@ fn literal_list_text(values: &[LiteralValue]) -> Option<String> {
 }
 
 /// Whether a value reads back from a bare list: a number or a boolean
-/// always does, and a string does when it carries none of the
-/// characters the bare form refuses and does not read back as a number
+/// always does, and a string does when it carries no whitespace, no
+/// `..`, none of the characters the bare form refuses, and does not
+/// read back as a number
 /// or a boolean instead.
 fn bare_value_is_unambiguous(v: &LiteralValue) -> bool {
     match v {
@@ -117,9 +120,12 @@ fn bare_value_is_unambiguous(v: &LiteralValue) -> bool {
         | LiteralValue::Float(_)
         | LiteralValue::Bool(_) => true,
         LiteralValue::String(s) => {
-            let trimmed = s.trim();
-            !trimmed.is_empty()
-                && trimmed == s
+            // No whitespace, so no keyword (` where `, ` order `,
+            // ` in `, ` on `) can stand in it, and no `..`, which
+            // would read as a range.
+            !s.is_empty()
+                && !s.contains(char::is_whitespace)
+                && !s.contains("..")
                 && !s.contains([
                     '(', ')', '[', ']', '{', '}', '\'', '"', '+', '*', '/', '%', '=', '<', '>',
                     '!', '&', '|', '~', '^', '?', ',', '\n',
@@ -145,17 +151,19 @@ fn bare_value_text(v: &LiteralValue) -> Option<String> {
     })
 }
 
-/// One value as a bracketed list writes it, strings quoted. `None`
-/// when the text cannot: a JSON value has no literal spelling, and a
-/// string carrying a quote, a comma, or a bracket is not read back as
-/// one value.
+/// One value as a bracketed list writes it, strings quoted with their
+/// backslashes, quotes, newlines and tabs escaped
+/// ([`crate::comprehension::scan::escape`]), which every scanner of the
+/// text reads back as the one string. `None` when the text cannot: a
+/// JSON value has no literal spelling, and a string carrying a brace
+/// would be read as holding a placeholder.
 fn quoted_value_text(v: &LiteralValue) -> Option<String> {
     Some(match v {
         LiteralValue::String(s) => {
-            if s.contains(['"', '\'', ',', '[', ']', '{', '}', '(', ')', '\n']) {
+            if s.contains(['{', '}']) {
                 return None;
             }
-            format!("\"{s}\"")
+            crate::comprehension::scan::escape(s, '"')
         }
         other => bare_value_text(other)?,
     })
@@ -360,14 +368,65 @@ mod tests {
     fn a_source_the_text_cannot_write_has_no_text() {
         for value in [
             LiteralValue::Json(serde_json::json!({"a": 1})),
-            LiteralValue::String("a,b".into()),
-            LiteralValue::String("say \"hi\"".into()),
-            LiteralValue::String("[bracketed]".into()),
+            LiteralValue::String("a_{b}".into()),
         ] {
             let source = Source::Literal {
                 values: vec![value.clone()],
             };
             assert_eq!(source.to_text(), None, "{value:?}");
+        }
+    }
+
+    /// A string holding a quote, a backslash, a keyword, a comma or a
+    /// bracket is written quoted with its escapes, and every scanner of
+    /// the text reads it back as the one string: the round trip is the
+    /// identity, for the source alone and for a comprehension with
+    /// modifiers after it.
+    #[test]
+    fn a_string_with_quotes_keywords_and_separators_round_trips() {
+        let strings = [
+            "a,b",
+            "say \"hi\"",
+            "it's",
+            "[bracketed]",
+            "(paren",
+            "back\\slash",
+            "trailing\\",
+            "\\\"",
+            "x where y",
+            "a order lex/1",
+            "a, b in c",
+            "line\nbreak",
+            "é ü ß",
+            "for x",
+            " on ",
+        ];
+        for s in strings {
+            let source = Source::Literal {
+                values: vec![
+                    LiteralValue::String(s.into()),
+                    LiteralValue::String("z".into()),
+                ],
+            };
+            let text = source.to_text().expect("the text writes this source");
+            let back = parse_source(&text).unwrap_or_else(|e| panic!("`{text}`: {e:?}"));
+            assert_eq!(back, source, "`{text}`");
+            assert_eq!(back.to_text(), Some(text.clone()));
+
+            let comp = Comprehension::filter(
+                Comprehension::clause("w", source.clone()),
+                "{w} != \"q\"".to_string(),
+            );
+            let comp = Comprehension::Order {
+                child: Box::new(comp),
+                strategy: StrategyName::Lex,
+                truncation: Some(1),
+                seed: None,
+            };
+            let written = comp.to_text().expect("the text writes this tree");
+            let read = parse_comprehension_algebra(&written)
+                .unwrap_or_else(|e| panic!("`{written}`: {e}"));
+            assert_eq!(read, comp, "`{written}`");
         }
     }
 

@@ -283,7 +283,8 @@ impl std::fmt::Display for ValidationError {
             Self::StrictWarning(w) => write!(f, "strict mode: {w}"),
             Self::ContextRequired { name, references } => write!(
                 f,
-                "clause '{name}' needs a scope to bind {}; a coordinate stream has none: \n                 traverse it with `for`, which captures those names when it opens",
+                "clause '{name}' needs a scope to bind {}; a coordinate stream has none: \
+                 traverse it with `for`, which captures those names when it opens",
                 references.join(", ")
             ),
             Self::PredicateContextRequired {
@@ -718,6 +719,20 @@ fn visit_clause(
         report.warnings.push(ValidationWarning::EmptySource {
             var: name.to_string(),
             source: source.to_text(),
+        });
+    }
+    // V8, on the interval a continuous source draws from: an end that
+    // is NaN, or a lower end not below the upper one, leaves no
+    // interval with a measure to normalize (`Interval::defect`).
+    // Inverted, it would also be sampled outside itself.
+    let interval = match source {
+        Source::ContinuousInterval { interval, .. } => Some(interval),
+        Source::Distribution { support, .. } => Some(support),
+        _ => None,
+    };
+    if let Some(defect) = interval.and_then(|i| i.defect()) {
+        return Err(ValidationError::V8ContinuousRequirement {
+            reason: format!("clause `{name}`: {defect}"),
         });
     }
     // V8 source-side check: continuous source must have an
@@ -1388,6 +1403,58 @@ mod tests {
             validate(&bad_lex, Mode::Permissive),
             Err(ValidationError::V8ContinuousRequirement { .. })
         ));
+    }
+
+    /// V8 refuses an interval with no measure to draw from, naming the
+    /// interval: inverted, empty, a single point, or with a NaN end,
+    /// of a uniform source and of a measure restricted to it alike.
+    #[test]
+    fn v8_refuses_an_interval_without_positive_width() {
+        use crate::iteration::comprehension::cardinality::MeasureName;
+        for (interval, says) in [
+            (Interval::half_open(1.0, 0.0), "[1.0, 0.0) is inverted"),
+            (Interval::half_open(1.0, 1.0), "[1.0, 1.0) has no width"),
+            (Interval::closed(1.0, 1.0), "[1.0, 1.0] has no width"),
+            (Interval::closed(f64::NAN, 1.0), "not a number"),
+        ] {
+            let uniform = Comprehension::clause(
+                "x",
+                Source::ContinuousInterval {
+                    interval: interval.clone(),
+                    measure: ProductMeasure::Uniform,
+                },
+            );
+            let restricted = Comprehension::clause(
+                "x",
+                Source::Distribution {
+                    distribution: MeasureName::Normal,
+                    support: interval.clone(),
+                    params: vec![0.0, 1.0],
+                },
+            );
+            for clause in [uniform, restricted] {
+                let sampled = Comprehension::order(clause, StrategyName::Halton, Some(2));
+                let err = validate(&sampled, Mode::Permissive).unwrap_err();
+                assert!(
+                    matches!(err, ValidationError::V8ContinuousRequirement { .. }),
+                    "{err}"
+                );
+                assert!(err.to_string().contains(says), "{err}");
+            }
+        }
+    }
+
+    /// The message of `ContextRequired` is one line, as its sibling's
+    /// is.
+    #[test]
+    fn a_context_required_message_is_one_line() {
+        let err = ValidationError::ContextRequired {
+            name: "k".into(),
+            references: vec!["n".into()],
+        };
+        let text = err.to_string();
+        assert!(!text.contains('\n') && !text.contains("  "), "{text:?}");
+        assert!(text.contains("has none: traverse it with `for`"), "{text}");
     }
 
     #[test]

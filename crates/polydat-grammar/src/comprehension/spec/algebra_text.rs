@@ -12,6 +12,7 @@
 
 use crate::comprehension::ast::Comprehension;
 use crate::comprehension::parse::{parse_comprehension_text, parse_order_spec};
+use crate::comprehension::scan::scan;
 
 use super::from_clauses::{clauses_to_algebra, convert_order, order_over};
 
@@ -25,21 +26,23 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
     // it from the scans below, and a predicate holding one reads
     // differently once it is joined to another or printed in
     // parentheses. Refuse it here, where the text is still whole.
-    if let Some(quote) = unclosed_quote(trimmed) {
+    let scanned = scan(trimmed);
+    if let Some((_, quote)) = scanned.unclosed() {
         return Err(format!(
             "a string opened with `{quote}` is never closed in `{trimmed}`"
         ));
     }
-    let Some(inside_and_tail) = trimmed.strip_prefix('[') else {
+    if !trimmed.starts_with('[') {
         let (head, modifiers) = split_modifiers(trimmed);
         let clauses = parse_comprehension_text(&head)?;
         let body = clauses_to_algebra(&clauses).map_err(|e| e.to_string())?;
         return apply_modifiers(body, modifiers);
-    };
-    let close = matching_close(inside_and_tail)
+    }
+    let close = scanned
+        .close_of_leading_bracket()
         .ok_or_else(|| "union: missing the `]` that closes `[`".to_string())?;
-    let inside = &inside_and_tail[..close];
-    let tail = &inside_and_tail[close + 1..];
+    let inside = &trimmed[1..close];
+    let tail = &trimmed[close + 1..];
 
     let members = split_members(inside)?;
     if members.is_empty() {
@@ -62,22 +65,6 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
     apply_modifiers(comp, modifiers)
 }
 
-/// The quote character of a string literal that `text` opens and does
-/// not close, by the rule the scans of this module read quotes with: a
-/// string runs from a `"` or a `'` to the next one of the same kind.
-fn unclosed_quote(text: &str) -> Option<char> {
-    let mut quote: Option<char> = None;
-    for c in text.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None => {}
-        }
-    }
-    quote
-}
-
 /// A trailing modifier of a comprehension, with its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Modifier {
@@ -90,7 +77,8 @@ enum Modifier {
 /// Split `text` into the comprehension before its first trailing
 /// modifier and the modifiers after it, in source order. A modifier
 /// begins at a ` where ` or ` order ` keyword that stands outside
-/// every bracket and every quoted string, and runs to the next one.
+/// every bracket and every string literal, read by the one rule of
+/// [`crate::comprehension::scan`], and runs to the next one.
 fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
     /// What turns a modifier's text into the modifier.
     type Make = fn(String) -> Modifier;
@@ -99,36 +87,19 @@ fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
     // Each keyword found: where it starts, where its text starts, and
     // which modifier it opens.
     let mut found: Vec<(usize, usize, Make)> = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
     let mut skip_to = 0usize;
-    for (i, c) in text.char_indices() {
-        if i < skip_to {
+    for c in scan(text).code() {
+        if c.at < skip_to || c.depth != 0 || c.ch != ' ' {
             continue;
         }
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
+        for (keyword, make) in KEYWORDS {
+            if text[c.at..].starts_with(keyword) {
+                found.push((c.at, c.at + keyword.len(), make));
+                // The keyword's last space may open the next keyword
+                // only if text follows it.
+                skip_to = c.at + keyword.len() - 1;
+                break;
             }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth = depth.saturating_sub(1),
-                ' ' if depth == 0 => {
-                    for (keyword, make) in KEYWORDS {
-                        if text[i..].starts_with(keyword) {
-                            found.push((i, i + keyword.len(), make));
-                            // The keyword's last space may open the
-                            // next keyword only if text follows it.
-                            skip_to = i + keyword.len() - 1;
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
         }
     }
     let head_end = found.first().map_or(text.len(), |(start, _, _)| *start);
@@ -181,73 +152,28 @@ fn apply_modifiers(
     Ok(comp)
 }
 
-/// The byte index of the `]` that closes the `[` just before `s`,
-/// skipping nested brackets and quoted text.
-fn matching_close(s: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    for (i, c) in s.char_indices() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '(' | '[' | '{' => depth += 1,
-                ')' | '}' => depth = depth.saturating_sub(1),
-                ']' => {
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            },
-        }
-    }
-    None
-}
-
 /// Split the inside of a union's brackets into its members: each is
-/// introduced by the keyword `for` at bracket depth zero, and a comma
-/// may end it.
+/// introduced by the keyword `for` outside every bracket and string
+/// literal, and a comma may end it.
 fn split_members(inside: &str) -> Result<Vec<String>, String> {
     let mut starts: Vec<usize> = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let bytes = inside.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth = depth.saturating_sub(1),
-                'f' if depth == 0 && inside[i..].starts_with("for") => {
-                    let before_ok =
-                        i == 0 || matches!(bytes[i - 1] as char, ' ' | '\t' | '\n' | '\r' | ',');
-                    let after_ok = inside[i + 3..]
-                        .chars()
-                        .next()
-                        .is_none_or(|n| n.is_whitespace() || n == '[');
-                    if before_ok && after_ok {
-                        starts.push(i);
-                        i += 3;
-                        continue;
-                    }
-                }
-                _ => {}
-            },
+    let mut resume = 0usize;
+    for c in scan(inside).code() {
+        if c.at < resume || c.depth != 0 || !inside[c.at..].starts_with("for") {
+            continue;
         }
-        i += 1;
+        let before_ok = inside[..c.at]
+            .chars()
+            .next_back()
+            .is_none_or(|b| matches!(b, ' ' | '\t' | '\n' | '\r' | ','));
+        let after_ok = inside[c.at + 3..]
+            .chars()
+            .next()
+            .is_none_or(|n| n.is_whitespace() || n == '[');
+        if before_ok && after_ok {
+            starts.push(c.at);
+            resume = c.at + 3;
+        }
     }
     let Some(&first) = starts.first() else {
         if inside.trim().is_empty() {

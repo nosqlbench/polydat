@@ -235,21 +235,21 @@ fn peel_or_wrap(v: Value) -> Vec<Value> {
 }
 
 /// The values of a wholly quoted source (comprehension_forms.md
-/// §3.1.3), `None` when `text` is not one. Placeholders inside the
-/// quotes substitute text; then a double-quoted string strips into its
-/// tokens and a single-quoted one is one whole-string element.
+/// §3.1.3), `None` when `text` is not one string literal, read by the
+/// comprehension text's one rule for strings
+/// (`polydat_grammar::comprehension::scan`). Its escapes are read
+/// first, as the parser reads a quoted source that holds no
+/// placeholder; placeholders inside the quotes then substitute text
+/// (an escaped brace, which the escapes keep, is written as the
+/// brace); then a double-quoted string strips into its tokens and a
+/// single-quoted one is one whole-string element.
 fn try_eval_quoted(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>, SpecError> {
-    let t = text.trim();
-    let quote = match t.chars().next() {
-        Some(q @ ('"' | '\'')) if t.len() >= 2 && t.ends_with(q) => q,
-        _ => return Ok(None),
-    };
-    let inner = &t[1..t.len() - 1];
+    use polydat_grammar::comprehension::scan::{unescape, whole_string};
     // One string, not two quoted strings with something between them.
-    if inner.contains(quote) {
+    let Some((quote, body)) = whole_string(text.trim()) else {
         return Ok(None);
-    }
-    let inner = interpolate_reading(inner, kernel)?;
+    };
+    let inner = interpolate_reading(&unescape(body, quote), kernel)?;
     Ok(Some(if quote == '"' {
         crate::iteration::comprehension::source_values::strip_string_tokens(&inner)
     } else {
@@ -1179,31 +1179,15 @@ fn parse_func_call(text: &str) -> Option<(&str, &str)> {
 /// Split a function-argument list on top-level commas. Skips
 /// commas inside parens, brackets, braces, or quoted strings.
 fn split_args_top_level(args: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec::new();
-    let chars: Vec<char> = args.chars().collect();
-    let bytes_per_char: Vec<usize> = chars.iter().map(|c| c.len_utf8()).collect();
-    let mut start_byte = 0usize;
-    let mut byte = 0usize;
-    let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
-    for (i, &c) in chars.iter().enumerate() {
-        match (c, in_quote) {
-            ('"' | '\'', None) => in_quote = Some(c),
-            (q, Some(open_q)) if q == open_q => in_quote = None,
-            ('(' | '[' | '{', None) => depth += 1,
-            (')' | ']' | '}', None) => depth -= 1,
-            (',', None) if depth == 0 => {
-                let seg = &args[start_byte..byte];
-                out.push(seg.trim());
-                start_byte = byte + bytes_per_char[i];
-            }
-            _ => {}
-        }
-        byte += bytes_per_char[i];
-    }
-    let last = &args[start_byte..];
-    if !last.trim().is_empty() || !out.is_empty() {
-        out.push(last.trim());
+    // The commas outside every bracket and string literal, by the
+    // comprehension text's one rule for strings.
+    let mut out: Vec<&str> = polydat_grammar::comprehension::scan::scan(args)
+        .split_top_level(',')
+        .into_iter()
+        .map(str::trim)
+        .collect();
+    if out.len() == 1 && out[0].is_empty() {
+        out.clear();
     }
     out
 }
@@ -2348,7 +2332,8 @@ mod tests {
                 .unwrap()
                 .program()
                 .clone();
-        let child = parent.materialize_subscope(child_program, &[]);
+        let child = crate::kernel::PolydatKernel::materialize_subscope(&parent, child_program, &[])
+            .expect("binds");
         let out = interpolate_via_kernel("values={k_values}", &child).unwrap();
         assert_eq!(out, "values=1, 10");
     }

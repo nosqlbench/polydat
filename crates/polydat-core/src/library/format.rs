@@ -192,11 +192,14 @@ fn format_arg(arg: &FmtArg<'_>, spec: &FormatSpec) -> String {
                 v.to_string()
             }
         }
-        // Extension values render through their reflected display form,
-        // the same text `to_display_string` produces, so a Streamer or
-        // Partition interpolates as the author would expect.
-        FmtArg::Value(val @ Value::Ext(_)) => val.to_display_string(),
-        FmtArg::Value(val) => format!("{val:?}"),
+        // Every other value renders in its display form,
+        // `Value::to_display_string`: an `i64` as `-1`, not the Rust
+        // debug form `I64(-1)`; an extension value through its
+        // reflected display, so a Streamer or Partition interpolates as
+        // the author would expect. `None` never reaches here: `printf`
+        // does not take it, so an interpolation over it is `None`
+        // (none_semantics.md Rule 1).
+        FmtArg::Value(val) => val.to_display_string(),
     }
 }
 
@@ -347,6 +350,24 @@ fn parse_spec(spec: &str, index: usize) -> FormatSpec {
 mod tests {
     use super::*;
     use crate::ast::PolydatNode;
+
+    /// A value with no formatting of its own interpolates in its
+    /// display form, never the Rust debug form (`I64(-1)`).
+    #[test]
+    fn printf_writes_other_values_in_their_display_form() {
+        let node = Printf::new("{} {} {} {}".to_string(), 4);
+        let mut out = [Value::None];
+        node.eval(
+            &[
+                Value::I64(-1),
+                Value::I128(crate::ast::Bits128::from_i128(-2)),
+                Value::Json(std::sync::Arc::new(serde_json::json!({"a": 1}))),
+                Value::VecI64(crate::ast::SliceArc::from_vec(vec![3, 4])),
+            ],
+            &mut out,
+        );
+        assert_eq!(out[0].as_str(), r#"-1 -2 {"a":1} [3,4]"#);
+    }
 
     #[test]
     fn printf_simple() {

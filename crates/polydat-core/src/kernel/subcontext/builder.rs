@@ -139,19 +139,23 @@ impl ParentView {
         &self.resources
     }
 
+    /// The registers among the cells in the parent's scope. A parent's
+    /// broadcast cell, which the parent carries for a slot a binder
+    /// bound to its own parent's computed output, is left out: only that
+    /// output's pulls write it, so it is no write-through target.
     fn cells_of(entries: Vec<crate::kernel::SharedCellEntry>) -> Vec<SharedCellInScope> {
         entries
             .into_iter()
+            .filter(|e| e.cell.role() == crate::kernel::CellRole::Register)
             .map(|e| SharedCellInScope {
                 name: e.name,
-                port_type: e.port_type,
                 cell: e.cell,
             })
             .collect()
     }
 
     /// The shared cells visible at the parent, its own and every
-    /// ancestor's that reached it.
+    /// ancestor's that reached it: the registers, not a broadcast cell.
     pub fn shared_cells(&self) -> &[SharedCellInScope] {
         &self.shared_cells
     }
@@ -424,7 +428,7 @@ impl<P> SubcontextBuilder<P> {
             let in_scope_cells = self.parent.shared_cells();
             let parent_shared_by_name: std::collections::HashMap<&str, PortType> = in_scope_cells
                 .iter()
-                .map(|c| (c.name.as_str(), c.port_type))
+                .map(|c| (c.name.as_str(), c.port_type()))
                 .collect();
             for name in &result_lhs {
                 if let Some(&pt) = parent_shared_by_name.get(name.as_str()) {
@@ -557,11 +561,11 @@ impl<P> SubcontextBuilder<P> {
                 });
             }
             if let Some(in_scope) = in_scope_cells_by_name.get(exp.name.as_str()) {
-                // Port type comes from the typed in-scope record
-                // (sourced from the cell-bound input slot at the
-                // owning ancestor), which is authoritative over the
-                // export spec's declared port type.
-                write_through_specs.push((exp.name.clone(), in_scope.port_type));
+                // Port type comes from the in-scope cell itself, which
+                // keeps the type its owning ancestor made it with and
+                // is authoritative over the export spec's declared
+                // port type.
+                write_through_specs.push((exp.name.clone(), in_scope.port_type()));
             }
         }
 
@@ -680,6 +684,12 @@ impl<P> SubcontextBuilder<P> {
             cell_externs,
             ledger: Some(ledger),
             resources: Some(parent.resources().clone()),
+            // The module is one source built once per engine: the
+            // interpreter's program, compiled below, folds its
+            // compile-constant steps into this record, and the program
+            // `ScopeModule::program_on` builds for any other engine
+            // takes their values from it (engines.md §3.1).
+            folds: Some(crate::kernel::FoldRecord::new()),
             engine: crate::Engine::default(),
         };
         let mut kernel = if !write_throughs.is_empty()

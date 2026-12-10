@@ -380,7 +380,8 @@ have a named lowering on the same ownership that writes into the
 step's entry directly: `__u64_to_string`, `__i64_to_string`, and
 `__f64_to_string` format their digits into the entry, `str_concat`
 over string wires appends each input pair's bytes, and `json_to_str`
-serializes the value the pair names into the entry
+writes the text of the value the pair names into the entry (a JSON
+string's own text, any other value serialized)
 (`jit_u64_to_str` and siblings, jit_boundary.md). Each takes the
 state's scratch and the step's entry index, the buffer and the output
 slot, and its typed arguments, and publishes the pair itself; the

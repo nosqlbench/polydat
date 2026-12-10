@@ -94,13 +94,14 @@ test flow. The `polydat` binary runs it directly.
 The DSL is a literal notation for a directed graph. Each `name := expr` line
 declares a named wire, and each function call in the expression declares a
 node that feeds it. This program derives three related values from four typed
-inputs:
+inputs: two coordinates, which the host positions and which are always `u64`,
+and two externs, which the host sets by name and which may be of any type:
 
 ```text
 input cycle: u64
 input tenant_seed: u64
-input amplitude: f64
-input baseline: f64
+extern amplitude: f64 = 100.0
+extern baseline: f64 = 0.0
 
 hashed  := hash(u64_add(cycle, tenant_seed))
 user_id := mod(hashed, 1000000)

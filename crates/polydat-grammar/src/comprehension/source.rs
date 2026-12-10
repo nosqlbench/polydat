@@ -106,9 +106,13 @@ pub enum Source {
 /// bind. Extension to richer value types lives in the source
 /// evaluator, not the AST.
 ///
-/// Serialized untagged because the variants are primitives;
-/// the JSON/YAML representation is just the bare value
-/// (`1` / `"x"` / `true` / `1.5`).
+/// Serialized untagged, so a scalar literal is its bare value
+/// (`1` / `"x"` / `true` / `1.5`). A [`LiteralValue::Json`] is
+/// written wrapped as `{"$json": <value>}`, because its bare value
+/// would read back as another variant: a JSON string `"a"` as
+/// `String`, a JSON number as `Int`. So every literal reads back as
+/// the literal written. A bare object or array, which no scalar
+/// variant reads, still reads as `Json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LiteralValue {
@@ -128,8 +132,42 @@ pub enum LiteralValue {
     /// A JSON value carrying its own kind: an item of a JSON list a
     /// generator supplied at run time, bound where the element is
     /// declared `json`. Last, so an untagged read tries the scalar
-    /// forms first.
-    Json(serde_json::Value),
+    /// forms first. Written as `{"$json": <value>}`, so it reads back
+    /// as `Json` whatever its kind.
+    Json(#[serde(with = "json_item")] serde_json::Value),
+}
+
+/// The serialized form of [`LiteralValue::Json`]: the item wrapped
+/// as `{"$json": <value>}`, so it reads back as `Json` whatever its
+/// kind. Reading also takes a bare object or array as the item.
+mod json_item {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// The key the item is wrapped under.
+    const KEY: &str = "$json";
+
+    /// Writes `{"$json": value}`.
+    pub fn serialize<S: Serializer>(value: &serde_json::Value, s: S) -> Result<S::Ok, S::Error> {
+        let mut wrapped = serde_json::Map::with_capacity(1);
+        wrapped.insert(KEY.to_owned(), value.clone());
+        serde_json::Value::Object(wrapped).serialize(s)
+    }
+
+    /// Reads `{"$json": value}` as `value`, and a bare object or
+    /// array as itself. A bare scalar is refused here, so an untagged
+    /// read of a scalar never lands on `Json`: it is one of the scalar
+    /// variants, which are tried first.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Object(mut map) if map.len() == 1 && map.contains_key(KEY) => {
+                Ok(map.remove(KEY).unwrap_or(serde_json::Value::Null))
+            }
+            v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_)) => Ok(v),
+            _ => Err(serde::de::Error::custom(
+                "a JSON item is written as {\"$json\": <value>}, or as a bare object or array",
+            )),
+        }
+    }
 }
 
 impl LiteralValue {
@@ -365,6 +403,35 @@ pub fn cursor_of_extent_name(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_literal_reads_back_as_the_literal_written() {
+        use serde_json::json;
+        let literals = [
+            LiteralValue::Int(-3),
+            LiteralValue::UInt(u64::MAX),
+            LiteralValue::Float(1.5),
+            LiteralValue::String("a".into()),
+            LiteralValue::Bool(true),
+            LiteralValue::Json(json!("a")),
+            LiteralValue::Json(json!(7)),
+            LiteralValue::Json(json!(true)),
+            LiteralValue::Json(json!(null)),
+            LiteralValue::Json(json!([1, "b"])),
+            LiteralValue::Json(json!({"k": 1})),
+            LiteralValue::Json(json!({"$json": 1})),
+        ];
+        for lit in literals {
+            let text = serde_json::to_string(&lit).unwrap();
+            let back: LiteralValue = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, lit, "{text}");
+        }
+        // The hand-written forms keep reading as before.
+        let bare: LiteralValue = serde_json::from_str("\"x\"").unwrap();
+        assert_eq!(bare, LiteralValue::String("x".into()));
+        let obj: LiteralValue = serde_json::from_str("{\"k\": 1}").unwrap();
+        assert_eq!(obj, LiteralValue::Json(json!({"k": 1})));
+    }
 
     /// A composed name reads its leaves, and the cursor form reads the
     /// cursor's extent; every other source reads what it references.

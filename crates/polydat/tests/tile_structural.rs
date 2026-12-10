@@ -269,9 +269,10 @@ fn text_fragments_and_built_pieces_compose_into_one_tile() {
 
     // The same body, assembled: a parsed fragment, then a static run
     // built by hand, then another parsed fragment.
-    let mut pieces = parse_template("id=${tenant_id}", &opts, sp).expect("fragment one");
+    let mut pieces =
+        parse_template("id=${tenant_id}", Some("text"), &opts, sp).expect("fragment one");
     pieces.push(TilePiece::Static(" t=".into()));
-    pieces.extend(parse_template("${temp_c | .2}", &opts, sp).expect("fragment two"));
+    pieces.extend(parse_template("${temp_c | .2}", Some("text"), &opts, sp).expect("fragment two"));
     let assembled = TileDef::from_pieces(
         "t",
         Some("text".into()),
@@ -284,7 +285,7 @@ fn text_fragments_and_built_pieces_compose_into_one_tile() {
     // Same tile: same text, and the text re-reads to the same pieces.
     assert_eq!(assembled.body_text(), whole.body_text());
     assert_eq!(
-        parse_template(&assembled.body_text(), &opts, sp)
+        parse_template(&assembled.body_text(), Some("text"), &opts, sp)
             .unwrap()
             .len(),
         assembled.pieces.len()
@@ -301,8 +302,8 @@ fn text_fragments_and_built_pieces_compose_into_one_tile() {
     // Admitting the pieces in a different order builds a different
     // template, as concatenation should: composition is associative,
     // not commutative.
-    let mut swapped = parse_template("${temp_c | .2}", &opts, sp).unwrap();
-    swapped.extend(parse_template("id=${tenant_id}", &opts, sp).unwrap());
+    let mut swapped = parse_template("${temp_c | .2}", Some("text"), &opts, sp).unwrap();
+    swapped.extend(parse_template("id=${tenant_id}", Some("text"), &opts, sp).unwrap());
     let other = TileDef::from_pieces(
         "t",
         Some("text".into()),

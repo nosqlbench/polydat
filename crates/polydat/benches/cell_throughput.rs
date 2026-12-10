@@ -37,13 +37,13 @@
 //!    state grows.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::thread;
 use std::time::Instant;
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
-use polydat::ast::Value;
+use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
 use polydat::kernel::{PolydatKernel, SharedCell, SharedCellInner};
 use polydat::library::arithmetic::Sum;
@@ -52,23 +52,29 @@ use polydat::library::arithmetic::Sum;
 // Helpers
 // =================================================================
 
-/// Build a `SharedCell` in a fresh, standalone scope —
+/// The name the benches give a cell's binding, for a refusal no
+/// bench provokes.
+const CELL: &str = "cell";
+
+/// Build a `u64` `SharedCell` in a fresh, standalone scope —
 /// a brand-new `Arc<AtomicU64>` intent word with this
 /// cell at bit 0. Useful for microbenchmarks where we
 /// don't care about cone grouping.
 fn standalone_cell(initial: Value) -> SharedCell {
-    let intent = Arc::new(AtomicU64::new(0));
-    Arc::new(SharedCellInner::new(initial, intent, 0))
+    SharedCellInner::standalone(CELL, PortType::U64, initial).expect("a u64 for a u64 cell")
 }
 
-/// Build a `SharedCell` whose intent bit lives in the
+/// Build a `u64` `SharedCell` whose intent bit lives in the
 /// caller-provided `intent_word` at `bit`. Lets the
 /// caller control cone-grouping shape directly: cells
 /// sharing the same `Arc<AtomicU64>` end up in one
 /// group (compared via `Arc::ptr_eq`); cells with
 /// different Arcs end up in separate groups.
 fn cell_in_scope(intent_word: Arc<AtomicU64>, bit: u8, initial: Value) -> SharedCell {
-    Arc::new(SharedCellInner::new(initial, intent_word, bit))
+    Arc::new(
+        SharedCellInner::new(CELL, PortType::U64, initial, intent_word, bit)
+            .expect("a u64 for a u64 cell"),
+    )
 }
 
 /// Build a kernel with `n_inputs` cell-attachable input
@@ -102,7 +108,7 @@ fn bench_cell_publish_uncontended(c: &mut Criterion) {
     c.bench_function("cell/publish_uncontended_u64", |b| {
         let mut v = 0u64;
         b.iter(|| {
-            cell.publish(Value::U64(v));
+            cell.publish(CELL, Value::U64(v)).unwrap();
             v = v.wrapping_add(1);
         });
     });
@@ -150,7 +156,7 @@ fn bench_cell_publish_contended(c: &mut Criterion) {
                             thread::spawn(move || {
                                 start.wait();
                                 for i in 0..per_writer {
-                                    cell.publish(Value::U64(i));
+                                    cell.publish(CELL, Value::U64(i)).unwrap();
                                 }
                                 finish.wait();
                             })
@@ -165,7 +171,7 @@ fn bench_cell_publish_contended(c: &mut Criterion) {
                     }
                     // Sanity: revision must equal total writes
                     // exactly — every fetch_add was atomic.
-                    let observed = cell.revision.load(Ordering::Acquire);
+                    let observed = cell.revision();
                     let expected = per_writer * n_writers as u64;
                     assert_eq!(
                         observed, expected,
@@ -233,7 +239,7 @@ fn bench_pull_dirty_one_cell(c: &mut Criterion) {
         let mut v = 0u64;
         group.bench_with_input(BenchmarkId::from_parameter(n_cells), &n_cells, |b, _| {
             b.iter(|| {
-                cells[0].publish(Value::U64(v));
+                cells[0].publish(CELL, Value::U64(v)).unwrap();
                 v = v.wrapping_add(1);
                 black_box(kernel.pull_ref("out"));
             });

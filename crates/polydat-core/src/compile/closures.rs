@@ -39,6 +39,10 @@ pub(crate) struct P2Extras {
     /// itself and so may evaluate its node over typed values
     /// (`compile::none_path`); empty otherwise.
     pub(crate) nodes: std::sync::Arc<Vec<Box<dyn crate::ast::PolydatNode>>>,
+    /// The program's compile-constant nodes and the fold record of its
+    /// source, where the source keeps one: what the build-time fold
+    /// seeds from and records to (`compile::fold`).
+    pub(crate) folds: Option<crate::compile::fold::FoldSites>,
 }
 
 /// A single evaluation step in the compiled kernel.
@@ -150,6 +154,10 @@ struct KernelCore {
     /// Per declared output, its slot, type, and cone, resolved on the
     /// first index-keyed pull (`pull_at`, runtime_model.md §6).
     resolved_outputs: Vec<Option<ResolvedOutput>>,
+    /// Per output name, its index among the declared outputs, found on
+    /// the first pull by name: what a pull by name resolves its name
+    /// through, once, before it takes the path of a pull by index.
+    output_positions: std::collections::HashMap<String, usize>,
     /// The coordinates set through the `Kernel` trait, pending
     /// evaluation; `stale` means a write happened since the last
     /// evaluation round.
@@ -223,6 +231,7 @@ impl Clone for KernelCore {
             externs: self.externs.clone(),
             traversals: self.traversals.clone(),
             resolved_outputs: self.resolved_outputs.clone(),
+            output_positions: self.output_positions.clone(),
             drive: self.drive.clone(),
             none: self.none.clone(),
             ran: self.ran.clone(),
@@ -251,6 +260,13 @@ impl KernelCore {
     /// which may panic.
     #[inline]
     fn step_can_fail(&self, _i: usize) -> bool {
+        true
+    }
+
+    /// [`Self::step_can_fail`] with the presence of a `None` given
+    /// (`any_none`: some slot holds one): the same answer either way
+    /// here.
+    fn step_can_fail_when(&self, _i: usize, _any_none: bool) -> bool {
         true
     }
 
@@ -328,16 +344,28 @@ impl KernelCore {
                 if self.clean[i] && !step.volatile {
                     continue;
                 }
+                self.cur_step = i;
+                run_step_fast(
+                    step,
+                    &mut self.buffer,
+                    &mut self.gather_buf,
+                    &mut self.scatter_buf,
+                    &mut self.scratch,
+                );
+                // Current once it has run: a side channel that fails
+                // stays not current and runs again at the next read
+                // (engines.md §3.5).
                 self.clean[i] = !step.volatile;
+            } else {
+                self.cur_step = i;
+                run_step_fast(
+                    step,
+                    &mut self.buffer,
+                    &mut self.gather_buf,
+                    &mut self.scatter_buf,
+                    &mut self.scratch,
+                );
             }
-            self.cur_step = i;
-            run_step_fast(
-                step,
-                &mut self.buffer,
-                &mut self.gather_buf,
-                &mut self.scatter_buf,
-                &mut self.scratch,
-            );
         }
         self.all_ran = true;
     }
@@ -370,6 +398,7 @@ fn build_core(
         input_dependents,
         attribution,
         nodes,
+        folds,
     } = extras;
     let max_inputs = steps.iter().map(|s| s.input_slots.len()).max().unwrap_or(0);
     let max_outputs = steps
@@ -482,6 +511,7 @@ fn build_core(
         externs,
         traversals: Vec::new().into(),
         resolved_outputs: Vec::new(),
+        output_positions: std::collections::HashMap::new(),
         drive: crate::compile::Drive {
             coords: Vec::new(),
             stale: true,
@@ -508,8 +538,30 @@ fn build_core(
     // step no input reaches runs at build, once, and is current from
     // then on, so what is knowable at build is known at build and fails
     // at build.
+    //
+    // A source is folded once, by the first program built from it: a
+    // step the source's fold record holds takes its recorded values and
+    // does not run, and a step that does run is recorded (every node is
+    // a step here, so a step's index is its node's).
     core.begin_epoch();
-    core.fold_steps(&constants)?;
+    let mut run: Vec<usize> = Vec::with_capacity(constants.len());
+    for &i in &constants {
+        let seeded = folds
+            .as_ref()
+            .is_some_and(|f| f.seed(&[i], &mut core.buffer, &mut core.scratch, &core.ref_scratch));
+        if seeded {
+            core.ran[i] = core.epoch;
+            core.clean[i] = true;
+        } else {
+            run.push(i);
+        }
+    }
+    core.fold_steps(&run)?;
+    if let Some(folds) = &folds {
+        for &i in &run {
+            folds.record(i, &core.buffer, Some(&core.none));
+        }
+    }
     core.drive.stale = true;
     Ok(core)
 }
@@ -536,11 +588,11 @@ fn compute_slot_provenance(
 /// with the hybrid.
 macro_rules! closure_writes {
     () => {
-        /// Set an extern by name, as `PolydatState::set_input` does on
-        /// the interpreter. The value must be of the declared port
-        /// type. Every kind is written through at once, and every step
-        /// downstream of the extern reruns.
-        pub fn set_input(
+        /// Write an extern by name, whatever its kind: the typed write
+        /// under the const guard of `set_input`. The value must be of
+        /// the declared port type. Every kind is written through at
+        /// once, and every step downstream of the extern reruns.
+        fn write_extern(
             &mut self,
             name: &str,
             value: crate::ast::Value,
@@ -550,8 +602,8 @@ macro_rules! closure_writes {
             Ok(())
         }
 
-        /// [`Self::set_input`] by input index.
-        pub fn set_input_at(
+        /// [`Self::write_extern`] by input index.
+        fn write_extern_at(
             &mut self,
             index: usize,
             value: crate::ast::Value,
@@ -611,40 +663,21 @@ impl CompiledKernelRaw {
         self.core.dirty_input(slot);
     }
 
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    /// The `Kernel` trait put a coordinate. This kernel keeps no
+    /// pull-side guard, so there is nothing to note.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.core.dirty_input(i);
-    }
+    fn note_put(&mut self) {}
 
-    /// The coordinates in `mask` were put. This kernel keeps no
-    /// changed-input mask, so there is nothing to note.
+    /// The slot surface put the coordinate at `slot`. This kernel keeps
+    /// no changed-input mask, so there is nothing to note.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        let _ = mask;
-    }
+    fn note_slot_put(&mut self, _slot: usize) {}
 
-    /// The coordinates, written. Putting a value is a change of the
-    /// register whatever the value, so each one written invalidates its
-    /// dependents through the plan, with no comparison against the
-    /// value replaced.
-    #[inline]
-    fn set_coords(&mut self, coords: &[u64]) {
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
-    }
-
-    /// Evaluate every step for `coords`: a new round.
+    /// Evaluate every step for `coords`, a put of each coordinate it
+    /// reaches: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_coords(coords);
+        self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
     }
@@ -657,7 +690,7 @@ impl CompiledKernelRaw {
         self.core.buffer[slot]
     }
 
-    crate::compile::kernel_accessors!(set_coords);
+    crate::compile::kernel_accessors!();
     closure_writes!();
 }
 
@@ -699,41 +732,26 @@ impl CompiledKernelPush {
         })
     }
 
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    /// The `Kernel` trait put a coordinate. This kernel keeps no
+    /// pull-side guard, so there is nothing to note.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.core.dirty_input(i);
-    }
+    fn note_put(&mut self) {}
 
-    /// The coordinates in `mask` were put. This kernel keeps no
-    /// changed-input mask, so there is nothing to note.
+    /// The slot surface put the coordinate at `slot`. This kernel keeps
+    /// no changed-input mask, so there is nothing to note.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        let _ = mask;
-    }
-
-    #[inline]
-    fn set_coords(&mut self, coords: &[u64]) {
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
-    }
+    fn note_slot_put(&mut self, _slot: usize) {}
 
     /// Every step downstream of the slot reruns.
     fn mark_input_changed(&mut self, slot: usize) {
         self.core.dirty_input(slot);
     }
 
-    /// Evaluate every step that is not current for `coords`: a new round.
+    /// Evaluate every step that is not current for `coords`, a put of
+    /// each coordinate it reaches: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_coords(coords);
+        self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
     }
@@ -746,14 +764,14 @@ impl CompiledKernelPush {
         self.core.buffer[slot]
     }
 
-    crate::compile::kernel_accessors!(set_coords);
+    crate::compile::kernel_accessors!();
     closure_writes!();
 }
 
 // ═══════════════════════════════════════════════════════════════
 // Pull: cone guard only, no per-step skip.
-// set_inputs tracks changed_mask. eval_for_slot checks cone
-// then runs ALL steps if dirty.
+// The slot surface's puts join changed_mask. eval_for_slot checks
+// the cone, then runs ALL steps if a put reaches it.
 // ═══════════════════════════════════════════════════════════════
 
 #[derive(Clone)]
@@ -762,9 +780,14 @@ impl CompiledKernelPush {
 pub struct CompiledKernelPull {
     core: KernelCore,
     slot_provenance: Vec<crate::kernel::ProvMask>,
+    /// The coordinates the slot surface put since the last evaluation
+    /// of every step: what the cone guard of `eval_for_slot` tests a
+    /// slot's provenance against.
     changed_mask: crate::kernel::ProvMask,
-    /// Set by `set_input`: an extern changed, so the next evaluation
-    /// runs whatever the cone guard says.
+    /// Something the mask does not hold changed since the last
+    /// evaluation of every step: an extern, a coordinate the `Kernel`
+    /// trait put, or nothing evaluated yet. The next guarded
+    /// evaluation runs whatever the mask says.
     force_run: bool,
 }
 
@@ -793,77 +816,70 @@ impl CompiledKernelPull {
         Ok(Self {
             core,
             slot_provenance,
-            changed_mask: crate::kernel::ProvMask::all_below(coord_count), // all dirty initially
-            force_run: false,
+            changed_mask: crate::kernel::ProvMask::empty(),
+            force_run: true,
         })
     }
 
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    /// The `Kernel` trait put a coordinate: the next guarded evaluation
+    /// runs. The trait's reads do not consult the guard, so its puts
+    /// keep no mask.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.changed_mask.set(i);
-        self.core.dirty_input(i);
+    fn note_put(&mut self) {
+        self.force_run = true;
     }
 
-    /// The coordinates in `mask` were put: they join the changed-input
-    /// mask.
+    /// The slot surface put the coordinate at `slot`: it joins the
+    /// changed-input mask.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        self.changed_mask.union_with(mask);
+    fn note_slot_put(&mut self, slot: usize) {
+        self.changed_mask.set(slot);
     }
 
-    /// Track which inputs were written (for the cone guard), and
-    /// invalidate their dependents through the plan, as in every mode.
-    /// A write is a change whatever the value.
+    /// Every step ran: nothing is changed since.
     #[inline]
-    fn set_coords(&mut self, coords: &[u64]) {
+    fn evaluated(&mut self) {
         self.changed_mask.clear();
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
+        self.force_run = false;
     }
 
-    /// The next evaluation runs regardless of the cone guard, since
-    /// `set_inputs` rebuilds the changed set from the coordinates alone.
+    /// The next guarded evaluation runs whatever the mask says: an
+    /// extern is not in it.
     fn mark_input_changed(&mut self, slot: usize) {
         self.core.dirty_input(slot);
         self.force_run = true;
     }
 
-    /// Evaluate eagerly (no cone guard). Runs all steps: a new round.
+    /// Evaluate eagerly (no cone guard), a put of each coordinate
+    /// `coords` reaches. Runs all steps: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_coords(coords);
-        self.force_run = false;
+        self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
+        self.evaluated();
     }
 
-    /// Cone guard: if the output's cone is clean, skip eval entirely.
-    /// Otherwise run ALL steps (no per-node skip).
+    /// Cone guard: if no input in the output's provenance changed
+    /// since every step last ran, the slot is current and nothing
+    /// runs. Otherwise run ALL steps (no per-node skip).
     #[inline]
     pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.set_coords(coords);
+        self.put_slot_coords(coords);
         if !self.force_run
             && slot < self.slot_provenance.len()
             && !self.slot_provenance[slot].intersects(&self.changed_mask)
         {
             return self.core.buffer[slot];
         }
-        self.force_run = false;
         self.core.drive.stale = true;
         self.core.eval_all();
+        self.evaluated();
         self.core.buffer[slot]
     }
 
-    crate::compile::kernel_accessors!(set_coords);
+    crate::compile::kernel_accessors!();
     closure_writes!();
 }
 
@@ -877,9 +893,14 @@ impl CompiledKernelPull {
 pub struct CompiledKernelPushPull {
     core: KernelCore,
     slot_provenance: Vec<crate::kernel::ProvMask>,
+    /// The coordinates the slot surface put since the last evaluation
+    /// of every step: what the cone guard of `eval_for_slot` tests a
+    /// slot's provenance against.
     changed_mask: crate::kernel::ProvMask,
-    /// Set by `set_input`: an extern changed, so the next evaluation
-    /// runs whatever the cone guard says.
+    /// Something the mask does not hold changed since the last
+    /// evaluation of every step: an extern, a coordinate the `Kernel`
+    /// trait put, or nothing evaluated yet. The next guarded
+    /// evaluation runs whatever the mask says.
     force_run: bool,
 }
 
@@ -908,73 +929,68 @@ impl CompiledKernelPushPull {
         Ok(Self {
             core,
             slot_provenance,
-            changed_mask: crate::kernel::ProvMask::all_below(coord_count),
-            force_run: false,
+            changed_mask: crate::kernel::ProvMask::empty(),
+            force_run: true,
         })
     }
 
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    /// The `Kernel` trait put a coordinate: the next guarded evaluation
+    /// runs. The trait's reads do not consult the guard, so its puts
+    /// keep no mask.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.changed_mask.set(i);
-        self.core.dirty_input(i);
+    fn note_put(&mut self) {
+        self.force_run = true;
     }
 
-    /// The coordinates in `mask` were put: they join the changed-input
-    /// mask.
+    /// The slot surface put the coordinate at `slot`: it joins the
+    /// changed-input mask.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        self.changed_mask.union_with(mask);
+    fn note_slot_put(&mut self, slot: usize) {
+        self.changed_mask.set(slot);
     }
 
+    /// Every step ran: nothing is changed since.
     #[inline]
-    fn set_coords(&mut self, coords: &[u64]) {
+    fn evaluated(&mut self) {
         self.changed_mask.clear();
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
+        self.force_run = false;
     }
 
-    /// Every step downstream of the slot reruns, and the next
-    /// evaluation runs whatever the cone guard says.
+    /// Every step downstream of the slot reruns, and the next guarded
+    /// evaluation runs whatever the mask says.
     fn mark_input_changed(&mut self, slot: usize) {
         self.core.dirty_input(slot);
         self.force_run = true;
     }
 
-    /// Eval with push-side skip (no cone guard): a new round.
+    /// Eval with push-side skip (no cone guard), a put of each
+    /// coordinate `coords` reaches: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_coords(coords);
-        self.force_run = false;
+        self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
+        self.evaluated();
     }
 
     /// Cone guard + push-side skip: the full optimization.
     #[inline]
     pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.set_coords(coords);
+        self.put_slot_coords(coords);
         if !self.force_run
             && slot < self.slot_provenance.len()
             && !self.slot_provenance[slot].intersects(&self.changed_mask)
         {
             return self.core.buffer[slot];
         }
-        self.force_run = false;
         self.core.drive.stale = true;
         self.core.eval_all();
+        self.evaluated();
         self.core.buffer[slot]
     }
 
-    crate::compile::kernel_accessors!(set_coords);
+    crate::compile::kernel_accessors!();
     closure_writes!();
 }
 

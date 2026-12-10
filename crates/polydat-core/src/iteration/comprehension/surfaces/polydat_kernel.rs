@@ -5,11 +5,12 @@
 //! and polydat's [`PolydatKernel`] scope-binding primitives.
 //!
 //! Implements `KernelScope` for a `PolydatKernelScope` wrapper that
-//! holds a `(canonical, parent)` `PolydatKernel` pair. Each
-//! `scope(coords)` call delegates to
+//! holds a canonical `PolydatKernel` and a parent kernel of any
+//! engine. Each `scope(coords)` call delegates to
 //! [`PolydatKernel::for_iteration`] — the established polydat
 //! primitive for "materialize a fresh per-iteration child of
-//! `parent` based on `canonical` with these bindings."
+//! `parent` based on `canonical` with these bindings" — and returns
+//! the binder's refusal as its error.
 //!
 //! This bridge lets `ScopedKernelStream<PolydatKernelScope>`
 //! drive per-iteration kernels from the compiled IR.
@@ -18,33 +19,43 @@ use std::sync::Arc;
 
 use crate::ast::Value;
 use crate::iteration::comprehension::strategies::{Tuple, TupleValue};
-use crate::kernel::PolydatKernel;
+use crate::kernel::{Kernel, PolydatKernel};
 
 use super::instance::KernelScope;
 
-/// Wrapper around a `(canonical, parent)` `PolydatKernel` pair that
-/// implements [`KernelScope`].
+/// Wrapper around a canonical `PolydatKernel` and a parent kernel
+/// that implements [`KernelScope`].
 ///
 /// - `canonical` is the comprehension's prototype kernel —
 ///   built once at scope-synthesis time, materialized fresh
 ///   per iteration via `for_iteration`.
-/// - `parent` is the enclosing scope's kernel — provides the
-///   outer scope chain that `materialize_subscope` wires
-///   into every iteration's child.
+/// - `parent` is the enclosing scope's kernel, on any engine —
+///   provides the outer scope chain the binder wires into every
+///   iteration's child.
 ///
 /// `scope(coords)` converts the algebra-layer `Tuple` to a
 /// polydat `[(String, Value)]` bindings slice and calls
-/// `PolydatKernel::for_iteration(&canonical, &parent, &bindings)`.
-#[derive(Debug, Clone)]
+/// `PolydatKernel::for_iteration(&canonical, parent, &bindings)`.
+#[derive(Clone)]
 pub struct PolydatKernelScope {
     canonical: Arc<PolydatKernel>,
-    parent: Arc<PolydatKernel>,
+    parent: Arc<dyn Kernel>,
+}
+
+impl std::fmt::Debug for PolydatKernelScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolydatKernelScope")
+            .field("canonical", &self.canonical)
+            .field("parent_engine", &self.parent.engine())
+            .finish()
+    }
 }
 
 impl PolydatKernelScope {
     /// Construct the scope wrapper from the comprehension's
-    /// canonical kernel and the enclosing parent kernel.
-    pub fn new(canonical: Arc<PolydatKernel>, parent: Arc<PolydatKernel>) -> Self {
+    /// canonical kernel and the enclosing parent kernel, which may
+    /// run on any engine.
+    pub fn new(canonical: Arc<PolydatKernel>, parent: Arc<dyn Kernel>) -> Self {
         Self { canonical, parent }
     }
 
@@ -56,7 +67,7 @@ impl PolydatKernelScope {
     }
 
     /// Access the parent kernel.
-    pub fn parent(&self) -> &Arc<PolydatKernel> {
+    pub fn parent(&self) -> &Arc<dyn Kernel> {
         &self.parent
     }
 }
@@ -67,13 +78,20 @@ impl KernelScope for PolydatKernelScope {
     /// cheaply if they need multiple references.
     type Scoped = Arc<PolydatKernel>;
 
-    fn scope(&self, coords: &Tuple) -> Arc<PolydatKernel> {
+    /// The iteration's kernel, or the binder's refusal
+    /// ([`PolydatKernel::for_iteration`]): a tuple element the
+    /// canonical program does not declare
+    /// ([`WriteError::UnknownWire`](crate::kernel::WriteError::UnknownWire))
+    /// or whose input refuses it, a parent value its input refuses
+    /// ([`WriteError::FromParent`](crate::kernel::WriteError::FromParent),
+    /// `OutOfRange`), or a const that fails at initialization.
+    fn scope(&self, coords: &Tuple) -> Result<Arc<PolydatKernel>, crate::KernelError> {
         let bindings: Vec<(String, Value)> = coords
             .bindings
             .iter()
             .map(|(name, val)| (name.clone(), tuple_value_to_polydat_value(val)))
             .collect();
-        PolydatKernel::for_iteration(&self.canonical, &self.parent, &bindings)
+        PolydatKernel::for_iteration(&self.canonical, self.parent.as_ref(), &bindings)
     }
 }
 

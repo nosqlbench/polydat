@@ -27,18 +27,38 @@
 //! - Child is `Cartesian`.
 //! - Predicate's `Factorization` is `PerAxis(_)`.
 //! - Every pushed sub-predicate is total over the child it wraps.
+//! - Every child after the first one a sub-predicate moves into cannot
+//!   fail: a pushed filter may empty its child, and the product then
+//!   never evaluates those children, whose failure the filter as
+//!   written would meet.
 //! - No non-`Lex` order ranks the filter's survivors (§5 V5); the
 //!   optimizer's walker enforces this.
+//! - The cache the cartesian then holds has a bound known at compile
+//!   time, or the cartesian held it already (§10.10.2's declared
+//!   trade).
 
+use super::cartesian_cache;
+use super::finding::{ComplexityDelta, MemoryChange};
 use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::predicate::{
     CompiledPredicate, CoordSet, Factorization, PredicateInfo, element_kind,
 };
 
-/// R5's predicate-analyzer interface — accepts a closure so
-/// the optimizer (which doesn't depend on predicate internals)
-/// can pass `analyzer = |p, c| predicate::analyze(p, c)`.
-pub fn apply<F>(ast: &Comprehension, analyze: &F) -> Option<Comprehension>
+/// R5's rewrite of `ast` and what it costs, or `None` when the guard
+/// fails.
+///
+/// The analyzer is a closure so the optimizer (which doesn't depend on
+/// predicate internals) can pass `|p, c| predicate::analyze(p, c)`.
+///
+/// The delta is less compute, and on memory the change to the cache of
+/// the cartesian: none when it already cached the children after its
+/// first, and the declared trade when it read them by position before
+/// and caches them now, bounded by their counts (comprehension_forms.md
+/// §10.10.2). A rewrite that would make the cartesian cache what it did
+/// not, with no bound known at compile time, is not made; a cartesian
+/// that reads by position has every child bounded, so this guards a
+/// case the compiler's shapes do not produce today.
+pub fn apply<F>(ast: &Comprehension, analyze: &F) -> Option<(Comprehension, ComplexityDelta)>
 where
     F: Fn(&str, &CoordSet) -> PredicateInfo,
 {
@@ -114,9 +134,69 @@ where
     if !any_change {
         return None;
     }
-    Some(Comprehension::Cartesian {
-        children: new_children,
-    })
+    // A pushed filter may empty the child it wraps, and the product
+    // then never evaluates the children after it, which the filter as
+    // written, over the whole product, does. Their failure is part of
+    // the outcome (§10.6: the error class is compared), so the filter
+    // moves only when every child after the first one it moves into
+    // cannot fail.
+    let first = new_children
+        .iter()
+        .zip(cart_children)
+        .position(|(new, old)| new != old)
+        .expect("a child changed");
+    if !cart_children[first + 1..].iter().all(cannot_fail) {
+        return None;
+    }
+    // The filter is no longer over the cartesian but in it, so the
+    // cartesian may cache the children after its first. That is the
+    // trade R5 declares, and only with a bound known now.
+    let memory = MemoryChange::between(
+        cartesian_cache(cart_children),
+        cartesian_cache(&new_children),
+    )?;
+    Some((
+        Comprehension::Cartesian {
+            children: new_children,
+        },
+        ComplexityDelta::less_compute(
+            memory,
+            "each pushed predicate is tested once per value of its axis, not once per tuple; \
+             the cartesian may cache the children after its first",
+        ),
+    ))
+}
+
+/// Whether evaluating `c` can never end in an error: its sources are
+/// values the text holds (a literal list, an integer range, a
+/// continuous interval or measure), each filter in it is total over
+/// what it filters, and it holds no strict zip, which fails on
+/// operands of unequal length, and no order, whose selection can fail
+/// to be held. A source evaluated at run time can fail, and is not
+/// counted on.
+fn cannot_fail(c: &Comprehension) -> bool {
+    use crate::iteration::comprehension::source::Source;
+    use crate::iteration::comprehension::strategy::ZipMode;
+    match c {
+        Comprehension::Clause { source, .. } => matches!(
+            source,
+            Source::Literal { .. }
+                | Source::IntRange { .. }
+                | Source::ContinuousInterval { .. }
+                | Source::Distribution { .. }
+        ),
+        Comprehension::Filter { child, predicate } => {
+            cannot_fail(child)
+                && CompiledPredicate::new(predicate).is_total(&|name| element_kind(child, name))
+        }
+        Comprehension::Zip { children, mode } => {
+            *mode != ZipMode::Strict && children.iter().all(cannot_fail)
+        }
+        Comprehension::Cartesian { children } | Comprehension::Union { children } => {
+            children.iter().all(cannot_fail)
+        }
+        Comprehension::Order { .. } => false,
+    }
 }
 
 #[cfg(test)]
@@ -141,7 +221,7 @@ mod tests {
         let cart =
             Comprehension::cartesian(vec![clause("k", &[1, 5, 10]), clause("limit", &[100, 200])]);
         let ast = Comprehension::filter(cart, "{k} > 5");
-        let result = apply(&ast, &analyze).unwrap();
+        let (result, _) = apply(&ast, &analyze).unwrap();
         match result {
             Comprehension::Cartesian { children } => {
                 assert_eq!(children.len(), 2);
@@ -165,7 +245,7 @@ mod tests {
             clause("limit", &[100, 200, 300]),
         ]);
         let ast = Comprehension::filter(cart, "{k} > 5 && {limit} < 200");
-        let result = apply(&ast, &analyze).unwrap();
+        let (result, _) = apply(&ast, &analyze).unwrap();
         match result {
             Comprehension::Cartesian { children } => {
                 assert!(matches!(&children[0], Comprehension::Filter { .. }));
@@ -241,6 +321,41 @@ mod tests {
         ] {
             let ast = Comprehension::filter(product(), moves);
             assert!(apply(&ast, &analyze).is_some(), "{moves}");
+        }
+    }
+
+    /// A filter that would empty a child does not move in front of a
+    /// later child that can fail: the product as written meets that
+    /// failure, and the rewrite, never evaluating the later child,
+    /// would not. Behind a child that cannot fail it moves.
+    #[test]
+    fn r5_keeps_a_later_failure() {
+        let failing = Comprehension::filter(words("w", &["a", "b"]), "{w} > 2");
+        let ast = Comprehension::filter(
+            Comprehension::cartesian(vec![clause("k", &[0, 0]), failing.clone()]),
+            "{k} > 0",
+        );
+        assert_eq!(apply(&ast, &analyze), None);
+        let ast = Comprehension::filter(
+            Comprehension::cartesian(vec![failing, clause("k", &[0, 0])]),
+            "{k} > 0",
+        );
+        assert!(apply(&ast, &analyze).is_some());
+    }
+
+    /// Mixed-case `TRUE` is a bare name, which reads None, and `!true`
+    /// keeps nothing: neither conjunct is dropped as trivially true, so
+    /// the filter stays where it is written.
+    #[test]
+    fn r5_keeps_a_conjunct_that_is_not_the_literal_true() {
+        let product = || Comprehension::cartesian(vec![clause("a", &[1, 2]), clause("b", &[1, 2])]);
+        for stays in [
+            "{a} > 0 && TRUE",
+            "{a} > 0 && !true",
+            "{a} >= 9223372036854775809",
+        ] {
+            let ast = Comprehension::filter(product(), stays);
+            assert_eq!(apply(&ast, &analyze), None, "{stays}");
         }
     }
 }

@@ -165,7 +165,8 @@ impl TileDef {
         body: impl Into<String>,
         span: Span,
     ) -> Result<Self, String> {
-        let pieces = crate::tile::parse_template(&body.into(), &options, span)?;
+        let pieces =
+            crate::tile::parse_template(&body.into(), encoding.as_deref(), &options, span)?;
         Ok(Self::from_pieces(
             name, encoding, options, body_kind, pieces, span,
         ))
@@ -205,7 +206,7 @@ impl TileDef {
     /// not keep the spacing around a binary operator. Re-parsing this
     /// text under the same options yields the same pieces.
     pub fn body_text(&self) -> String {
-        crate::tile::render_template(&self.pieces, &self.options)
+        crate::tile::render_template(&self.pieces, self.encoding.as_deref(), &self.options)
     }
 }
 

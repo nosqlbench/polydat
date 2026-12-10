@@ -290,7 +290,7 @@ fn two_orders_two_barriers() {
         Some(2),
     );
     let b = bounds_for(ast);
-    // The inner order truncates, so R7 keeps the two-stage form
+    // The inner order truncates, so the outer one orders its selection
     // (comprehension_forms.md §7.4 O2) and both orders are barriers.
     assert_eq!(b.barriers.len(), 2);
     // total = 3 (inner) + 2 (outer)
@@ -298,9 +298,10 @@ fn two_orders_two_barriers() {
 }
 
 #[test]
-fn order_chain_folds_when_inner_untruncated_one_barrier() {
-    // R7 fires when inner has no truncation → only the outer
-    // order survives as a barrier.
+fn an_order_reads_through_an_untruncated_inner_order_one_barrier() {
+    // Halton selects from the shape, so its evaluation reads through
+    // the untruncated shuffle under it (comprehension_forms.md §7.4 O1):
+    // only the outer order's selection is held.
     let ast = Comprehension::order(
         Comprehension::order(clause("k", &[1, 2, 3, 4, 5]), StrategyName::Shuffle, None),
         StrategyName::Halton,

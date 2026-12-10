@@ -24,8 +24,8 @@ struct MockKernel(String);
 
 impl KernelScope for MockKernel {
     type Scoped = (String, Vec<(String, TupleValue)>);
-    fn scope(&self, coords: &Tuple) -> Self::Scoped {
-        (self.0.clone(), coords.bindings.clone())
+    fn scope(&self, coords: &Tuple) -> Result<Self::Scoped, polydat::KernelError> {
+        Ok((self.0.clone(), coords.bindings.clone()))
     }
 }
 
@@ -111,7 +111,7 @@ fn scope_once_consistency_with_scoped_stream() {
 
     assert_eq!(stream_instances.len(), coord_tuples.len());
     for (stream_inst, tuple) in stream_instances.iter().zip(coord_tuples.iter()) {
-        let one_shot = scope_once(&parent, tuple);
+        let one_shot = scope_once(&parent, tuple).expect("a mock binds");
         assert_eq!(stream_inst.coords, one_shot.coords);
         assert_eq!(stream_inst.scoped, one_shot.scoped);
     }

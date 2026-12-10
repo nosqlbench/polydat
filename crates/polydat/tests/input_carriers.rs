@@ -15,8 +15,8 @@
 //! value. `convert::to_port` is the function the converter applies and
 //! returns the same carrier to a host.
 //!
-//! A coordinate is always a `u64` and cannot be declared `dyn`, or any
-//! other type (`tests/narrow_inputs.rs`).
+//! A coordinate is a `u64` or a register word and cannot be declared `dyn`,
+//! or any other type (`tests/narrow_inputs.rs`, `tests/register_coordinates.rs`).
 //!
 //! Every value written here is in range of the reader's type. A carrier
 //! outside a narrower reader's range is refused by the converter, as by
@@ -270,7 +270,7 @@ fn a_dyn_coordinate_is_refused_at_the_build() {
                 Err(e) => {
                     let text = e.to_string();
                     assert!(
-                        text.contains("a coordinate is always a u64")
+                        text.contains("a coordinate is a u64 or a register word")
                             && text.contains("\n  d (declared `dyn`)\n"),
                         "{engine} {variance:?}: {text}"
                     );

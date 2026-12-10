@@ -81,15 +81,22 @@ pub struct Hybrid {
 /// Real interval `[lo, hi]` (or open variants) for continuous
 /// sources. Unbounded sides use `f64::NEG_INFINITY` /
 /// `f64::INFINITY`; the V8 integrability check determines
-/// whether such intervals are valid given the measure.
+/// whether such intervals are valid given the measure, and V8
+/// refuses an interval with a NaN end or without positive width
+/// ([`Interval::defect`]).
+///
+/// Each end serializes exactly whatever float it holds: a finite end
+/// as a number, and, in a human-readable format such as JSON, which
+/// has no number for them, `inf`, `-inf` and `NaN` as those strings. A
+/// `null` end, which an earlier writer made of an infinite end, reads
+/// back as `-inf` for the lower end and `inf` for the upper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Interval {
-    /// The lower end. JSON has no infinity and writes one as `null`,
-    /// so a `null` lower end reads back as `f64::NEG_INFINITY`.
-    #[serde(deserialize_with = "lower_end")]
+    /// The lower end.
+    #[serde(serialize_with = "write_end", deserialize_with = "lower_end")]
     pub lo: f64,
-    /// The upper end; a `null` reads back as `f64::INFINITY`.
-    #[serde(deserialize_with = "upper_end")]
+    /// The upper end.
+    #[serde(serialize_with = "write_end", deserialize_with = "upper_end")]
     pub hi: f64,
     /// Whether the lower end is excluded.
     pub lo_open: bool,
@@ -97,18 +104,120 @@ pub struct Interval {
     pub hi_open: bool,
 }
 
-/// An interval's lower end as serialized: a number, or the `null` a
-/// JSON writer makes of an unbounded end.
-fn lower_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NEG_INFINITY))
+/// An interval's end as written: the number itself, or, in a
+/// human-readable format, `inf`, `-inf` or `NaN` for an end that is not
+/// finite, so that reading it back gives the same float.
+fn write_end<S: serde::Serializer>(end: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if end.is_finite() || !s.is_human_readable() {
+        return s.serialize_f64(*end);
+    }
+    s.serialize_str(if end.is_nan() {
+        "NaN"
+    } else if *end > 0.0 {
+        "inf"
+    } else {
+        "-inf"
+    })
 }
 
-/// An interval's upper end as serialized, `null` being unbounded.
+/// An interval's end as serialized: a number, one of the strings
+/// [`write_end`] writes, or `null`, which reads as `null_is`.
+fn read_end<'de, D: serde::Deserializer<'de>>(d: D, null_is: f64) -> Result<f64, D::Error> {
+    struct End(f64);
+    impl<'v> serde::de::Visitor<'v> for End {
+        type Value = f64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a number, `inf`, `-inf`, `NaN`, or null")
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<f64, E> {
+            match v {
+                "inf" => Ok(f64::INFINITY),
+                "-inf" => Ok(f64::NEG_INFINITY),
+                "NaN" => Ok(f64::NAN),
+                other => Err(E::custom(format!(
+                    "an interval end is a number, `inf`, `-inf` or `NaN`, not `{other}`"
+                ))),
+            }
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<f64, E> {
+            Ok(self.0)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<f64, E> {
+            Ok(self.0)
+        }
+        fn visit_some<S: serde::Deserializer<'v>>(self, d: S) -> Result<f64, S::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    if d.is_human_readable() {
+        d.deserialize_any(End(null_is))
+    } else {
+        f64::deserialize(d)
+    }
+}
+
+/// An interval's lower end as serialized, `null` being `-inf`.
+fn lower_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    read_end(d, f64::NEG_INFINITY)
+}
+
+/// An interval's upper end as serialized, `null` being `inf`.
 fn upper_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::INFINITY))
+    read_end(d, f64::INFINITY)
+}
+
+impl std::fmt::Display for Interval {
+    /// The interval in mathematical notation, `[1.0, 0.0)`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}{:?}, {:?}{}",
+            if self.lo_open { '(' } else { '[' },
+            self.lo,
+            self.hi,
+            if self.hi_open { ')' } else { ']' }
+        )
+    }
 }
 
 impl Interval {
+    /// Why the interval cannot carry a measure, or `None` when it can.
+    /// An end that is NaN bounds nothing, and an interval whose lower
+    /// end is not below its upper end has no width: inverted
+    /// (`1.0..0.0`) it holds no point, and empty (`1.0..1.0`) or a
+    /// single point (`1.0..=1.0`) it has zero length, so no measure on
+    /// it can be normalized to draw from (comprehension_forms.md §5
+    /// V8). A source that is one value is a list, `[1.0]`.
+    pub fn defect(&self) -> Option<String> {
+        if self.lo.is_nan() || self.hi.is_nan() {
+            return Some(format!(
+                "the interval {self} has an end that is not a number"
+            ));
+        }
+        if self.lo > self.hi {
+            return Some(format!(
+                "the interval {self} is inverted: its lower end is above its upper end"
+            ));
+        }
+        if self.lo == self.hi {
+            return Some(format!(
+                "the interval {self} has no width: a continuous source needs a lower end below \
+                 its upper end (one value is written as a list, `[{:?}]`)",
+                self.lo
+            ));
+        }
+        None
+    }
+
     /// Closed-closed interval `[lo, hi]`.
     pub fn closed(lo: f64, hi: f64) -> Self {
         Self {
@@ -191,6 +300,45 @@ impl ProductMeasure {
     }
 }
 
+/// A measure's parameter outside its domain
+/// ([`MeasureName::parameter_positive`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParameterOutOfDomain {
+    /// The measure.
+    pub measure: MeasureName,
+    /// The parameter, by its name.
+    pub parameter: &'static str,
+    /// Whether its domain is the numbers above zero; otherwise it is
+    /// every finite number.
+    pub positive: bool,
+    /// The value given.
+    pub value: f64,
+}
+
+impl ParameterOutOfDomain {
+    /// The parameter's domain in words.
+    pub fn domain(&self) -> &'static str {
+        if self.positive {
+            "a finite number greater than 0"
+        } else {
+            "a finite number"
+        }
+    }
+}
+
+impl std::fmt::Display for ParameterOutOfDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the measure `{}`'s parameter {} is {}; found {:?}",
+            self.measure.text(),
+            self.parameter,
+            self.domain(),
+            self.value
+        )
+    }
+}
+
 /// Named continuous distribution. A closed enum, per
 /// comprehension_forms.md §10.7.5's "User-defined extensions"
 /// non-goal: a new distribution is a coordinated addition to it.
@@ -255,9 +403,55 @@ impl MeasureName {
         }
     }
 
+    /// Whether each parameter, in [`MeasureName::parameter_names`]'s
+    /// order, must be greater than zero. A location (a mean) is any
+    /// finite number; a spread, a rate, a scale and a shape are
+    /// positive, since at zero the measure collapses to a point or has
+    /// no density, and below it the formula draws a mirrored or
+    /// undefined measure, not the one named:
+    ///
+    /// | Measure | Domain |
+    /// |---|---|
+    /// | `normal(mean, stddev)` | mean finite, stddev > 0 |
+    /// | `exponential(rate)` | rate > 0 |
+    /// | `pareto(scale, shape)` | scale > 0, shape > 0 |
+    /// | `beta(alpha, beta)` | alpha > 0, beta > 0 |
+    /// | `log_normal(mean, stddev)` | mean finite, stddev > 0 |
+    /// | `gamma(shape, scale)` | shape > 0, scale > 0 |
+    pub fn parameter_positive(self) -> &'static [bool] {
+        match self {
+            MeasureName::Normal | MeasureName::LogNormal => &[false, true],
+            MeasureName::Exponential => &[true],
+            MeasureName::Pareto | MeasureName::Beta | MeasureName::Gamma => &[true, true],
+            MeasureName::Uniform01 => &[],
+        }
+    }
+
+    /// The first of `params` outside its parameter's domain
+    /// ([`MeasureName::parameter_positive`]): a value that is not
+    /// finite, or one that is not above zero where the parameter must
+    /// be. `params` holds the measure's count of parameters.
+    pub fn parameter_out_of_domain(self, params: &[f64]) -> Option<ParameterOutOfDomain> {
+        self.parameter_names()
+            .iter()
+            .zip(self.parameter_positive())
+            .zip(params)
+            .find_map(|((&parameter, &positive), &value)| {
+                let inside = value.is_finite() && (!positive || value > 0.0);
+                (!inside).then_some(ParameterOutOfDomain {
+                    measure: self,
+                    parameter,
+                    positive,
+                    value,
+                })
+            })
+    }
+
     /// The parameters as the sampler takes them: `params` when it
-    /// has the measure's count, the standard parameters when it is
-    /// empty, and an error naming the expected parameters otherwise.
+    /// has the measure's count and each is inside its domain, the
+    /// standard parameters when it is empty, and an error naming the
+    /// expected parameters, or the measure, the parameter, its domain
+    /// and the value outside it, otherwise.
     pub fn resolve_params(self, params: &[f64]) -> Result<Vec<f64>, String> {
         let names = self.parameter_names();
         if params.is_empty() {
@@ -271,8 +465,8 @@ impl MeasureName {
                 params.len()
             ));
         }
-        if let Some(bad) = params.iter().find(|p| !p.is_finite()) {
-            return Err(format!("{self:?}: parameter {bad} is not finite"));
+        if let Some(out) = self.parameter_out_of_domain(params) {
+            return Err(out.to_string());
         }
         Ok(params.to_vec())
     }
@@ -359,6 +553,112 @@ mod tests {
             let json = serde_json::to_string(&interval).unwrap();
             let back: Interval = serde_json::from_str(&json).unwrap();
             assert_eq!(back, interval, "{json}");
+        }
+    }
+
+    /// Every float an end can hold reads back as itself: a NaN or an
+    /// infinite end, at either position, keeps its value, and a `null`
+    /// an earlier writer made of an infinite end reads by position.
+    #[test]
+    fn every_end_round_trips_exactly() {
+        let ends = [
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+            -1.5,
+            0.0,
+            f64::MIN_POSITIVE,
+        ];
+        for lo in ends {
+            for hi in ends {
+                let interval = Interval::half_open(lo, hi);
+                let json = serde_json::to_string(&interval).unwrap();
+                let back: Interval = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.lo.to_bits(), lo.to_bits(), "{json}");
+                assert_eq!(back.hi.to_bits(), hi.to_bits(), "{json}");
+            }
+        }
+        let legacy: Interval =
+            serde_json::from_str(r#"{"lo":null,"hi":null,"lo_open":true,"hi_open":true}"#).unwrap();
+        assert_eq!(legacy, Interval::open(f64::NEG_INFINITY, f64::INFINITY));
+    }
+
+    /// An interval carries a measure only with a lower end below its
+    /// upper end and no NaN end.
+    #[test]
+    fn an_interval_without_positive_width_has_a_defect() {
+        assert_eq!(Interval::half_open(0.0, 1.0).defect(), None);
+        assert_eq!(
+            Interval::open(f64::NEG_INFINITY, f64::INFINITY).defect(),
+            None
+        );
+        for (interval, says) in [
+            (Interval::half_open(1.0, 0.0), "inverted"),
+            (Interval::half_open(1.0, 1.0), "no width"),
+            (Interval::closed(1.0, 1.0), "no width"),
+            (Interval::closed(f64::NAN, 1.0), "not a number"),
+            (Interval::closed(0.0, f64::NAN), "not a number"),
+        ] {
+            let defect = interval.defect().expect("a defect");
+            assert!(defect.contains(says), "{interval}: {defect}");
+        }
+    }
+
+    /// Each measure refuses a parameter outside its domain, naming the
+    /// measure, the parameter, the domain and the value; a location
+    /// takes any finite number.
+    #[test]
+    fn each_measure_refuses_a_parameter_outside_its_domain() {
+        for (measure, params, parameter) in [
+            (MeasureName::Normal, [0.0, 0.0], "stddev"),
+            (MeasureName::Normal, [0.0, -1.0], "stddev"),
+            (MeasureName::LogNormal, [0.0, 0.0], "stddev"),
+            (MeasureName::Pareto, [0.0, 1.0], "scale"),
+            (MeasureName::Pareto, [1.0, -1.0], "shape"),
+            (MeasureName::Beta, [0.0, 0.0], "alpha"),
+            (MeasureName::Beta, [1.0, 0.0], "beta"),
+            (MeasureName::Gamma, [-1.0, 1.0], "shape"),
+            (MeasureName::Gamma, [1.0, 0.0], "scale"),
+            (MeasureName::Normal, [f64::NAN, 1.0], "mean"),
+        ] {
+            let out = measure.parameter_out_of_domain(&params).expect("refused");
+            assert_eq!(out.parameter, parameter, "{measure:?} {params:?}");
+            let message = measure.resolve_params(&params).unwrap_err();
+            assert!(message.contains(measure.text()), "{message}");
+            assert!(message.contains(parameter), "{message}");
+        }
+        for (measure, params) in [
+            (MeasureName::Exponential, &[0.0][..]),
+            (MeasureName::Exponential, &[-2.0][..]),
+            (MeasureName::Exponential, &[f64::INFINITY][..]),
+        ] {
+            let out = measure.parameter_out_of_domain(params).expect("refused");
+            assert_eq!(out.parameter, "rate");
+            assert_eq!(
+                out.to_string(),
+                format!(
+                    "the measure `exponential`'s parameter rate is a finite number greater than 0; \
+                     found {:?}",
+                    params[0]
+                )
+            );
+        }
+        assert!(MeasureName::Normal.resolve_params(&[-5.0, 0.5]).is_ok());
+        assert!(MeasureName::LogNormal.resolve_params(&[-5.0, 0.5]).is_ok());
+        for measure in [
+            MeasureName::Normal,
+            MeasureName::Exponential,
+            MeasureName::Pareto,
+            MeasureName::Beta,
+            MeasureName::LogNormal,
+            MeasureName::Gamma,
+            MeasureName::Uniform01,
+        ] {
+            assert_eq!(
+                measure.parameter_out_of_domain(measure.default_params()),
+                None,
+                "{measure:?}'s standard parameters are inside its domain"
+            );
         }
     }
 

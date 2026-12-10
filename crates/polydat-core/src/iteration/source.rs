@@ -1086,8 +1086,9 @@ impl Cursors {
     /// Advance all targeted cursors. Returns `false` if any targeted
     /// cursor is exhausted (no more data).
     ///
-    /// After advancing, the new ordinals and field projections are
-    /// available via `inject_into_state()`.
+    /// After advancing, the new ordinals are written into a kernel with
+    /// [`Self::inject_into`], and the field projections are in
+    /// [`Self::last_items`].
     pub fn advance(&mut self) -> bool {
         for (i, target) in self.targets.iter_mut().enumerate() {
             match target.reader.next() {
@@ -1101,18 +1102,26 @@ impl Cursors {
         true
     }
 
-    /// Inject the current cursor values into a Polydat state.
+    /// Write the current cursor ordinals into `kernel`, a kernel of the
+    /// program these cursors were found in, on any engine.
     ///
-    /// Sets each cursor's ordinal at its input index. Field projections
-    /// are not written here; a host reads them from `last_items()`.
-    pub fn inject_into_state(&self, state: &mut crate::kernel::PolydatState) {
+    /// Each cursor's ordinal is set at its input index through the typed
+    /// write ([`Kernel::set_input_at`](crate::kernel::Kernel::set_input_at)),
+    /// so a slot that refuses a `u64` returns the write's error, with the
+    /// ordinals before it written. Field projections are not written
+    /// here; a host reads them from [`Self::last_items`].
+    pub fn inject_into(
+        &self,
+        kernel: &mut dyn crate::kernel::Kernel,
+    ) -> Result<(), crate::kernel::WriteError> {
         for (i, target) in self.targets.iter().enumerate() {
             if let Some(ref item) = self.last_items[i] {
-                state.set_input(target.input_index, crate::ast::Value::U64(item.ordinal));
+                kernel.set_input_at(target.input_index, crate::ast::Value::U64(item.ordinal))?;
                 // Field projections (e.g. base__vector) are the host's to
                 // write from `last_items()`; only the ordinal lands here.
             }
         }
+        Ok(())
     }
 
     /// The last items read from all targets, for a host to project fields from.

@@ -168,26 +168,29 @@ impl Strategy for Sobol {
         cardinality: u64,
         truncation: Option<u64>,
         _seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         if index_fn_supports_lookup(index_fn) {
-            let mis = sobol_multi_indices(index_fn, truncation);
-            Selection::from_multi_indices(index_fn, mis, cardinality)
+            let mis = try_sobol_multi_indices(index_fn, truncation)?;
+            Ok(Selection::from_multi_indices(index_fn, mis, cardinality))
         } else {
-            Selection::Positions(naive_sobol_positions(cardinality, truncation))
+            Ok(Selection::Positions(naive_sobol_positions(
+                cardinality,
+                truncation,
+            )?))
         }
     }
 }
 
 /// A 1-D Sobol order of `0..total` positions, as one axis: the order
 /// over a one-axis lattice of that length.
-fn naive_sobol_positions(total: u64, truncation: Option<u64>) -> Vec<u64> {
+fn naive_sobol_positions(total: u64, truncation: Option<u64>) -> Result<Vec<u64>, String> {
     let axis = IndexFn::Lattice {
         axis_sizes: vec![total],
     };
-    sobol_multi_indices(&axis, truncation)
+    Ok(try_sobol_multi_indices(&axis, truncation)?
         .into_iter()
         .map(|mi| mi[0])
-        .collect()
+        .collect())
 }
 
 /// The multi-indices of a Sobol order over `idx`, `truncation` of
@@ -205,6 +208,10 @@ fn naive_sobol_positions(total: u64, truncation: Option<u64>) -> Vec<u64> {
 ///
 /// Over a continuous or hybrid input they are the sequence's first
 /// `truncation` points, one per draw, none skipped.
+///
+/// The tests' form of [`try_sobol_multi_indices`], for counts that are
+/// held.
+#[cfg(test)]
 pub(crate) fn sobol_multi_indices(idx: &IndexFn, truncation: Option<u64>) -> Vec<MultiIndex> {
     try_sobol_multi_indices(idx, truncation).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -258,7 +265,7 @@ fn axis_sizes_for(idx: &IndexFn, dim: usize) -> Vec<u64> {
         IndexFn::Lattice { axis_sizes } => axis_sizes.clone(),
         IndexFn::Modular { .. } => vec![index_fn_size(idx)],
         IndexFn::Lockstep { length } => vec![*length],
-        IndexFn::Concatenation { segment_sizes } => vec![segment_sizes.iter().sum()],
+        IndexFn::Concatenation { .. } => vec![index_fn_size(idx)],
         IndexFn::Continuous { .. } => vec![u64::MAX; dim],
         IndexFn::Hybrid {
             discrete_axes,

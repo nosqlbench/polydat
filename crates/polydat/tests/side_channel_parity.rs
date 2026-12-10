@@ -6,7 +6,10 @@
 //! (engines.md §3.1, runtime_model.md R1 and D2):
 //!
 //! - one no input reaches is compile-constant: it runs once, when its
-//!   program is built, and no kernel of the program runs it again;
+//!   source is first built, and no kernel of any program of the source
+//!   runs it again. A root is one program; a `for` body, a scope
+//!   module and a tile's projection body are each one source with a
+//!   program per engine, folded by the first of them;
 //! - any other runs once at the first read whose cone contains it
 //!   while it is not current: in a new kernel, after an input in its
 //!   provenance changed, and after `invalidate_all`;
@@ -14,12 +17,16 @@
 //!
 //! The side channel here is `emit_row`, which pushes one row per run
 //! onto a thread-local buffer, so the rows drained after a call are the
-//! runs that call caused. Each test drives every engine through one
+//! runs that call caused, or `log_info`, whose value is the value it is
+//! given, of whatever type, and whose lines this binary counts on the
+//! thread that logs them. Each test drives every engine through one
 //! script of writes and reads and compares the counts, call by call,
 //! with the counts the rule gives.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_with};
+use polydat::dsl::traversal::BodySource;
+use polydat::kernel::subcontext::{BodyFragment, SubcontextBuilder};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// Every engine in every provenance mode it builds. Native has no
@@ -58,10 +65,32 @@ fn engines() -> Vec<Engine> {
     all
 }
 
-/// The rows emitted on this thread since the last call: the runs of
-/// the side channel in between.
+thread_local! {
+    /// The `log_info` lines logged on this thread since the last
+    /// [`runs`].
+    static LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Route the audit log through a sink that counts each `log_info` line
+/// on the thread that logs it, and writes every line to stderr as the
+/// default sink does. Installed once for the process.
+fn count_log_info() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        polydat::library::support::audit::set_log_fn(|_, msg| {
+            if msg.starts_with("log_info:") {
+                LOGGED.with(|n| n.set(n.get() + 1));
+            }
+            eprintln!("{msg}");
+        });
+    });
+}
+
+/// The rows emitted and the `log_info` lines logged on this thread
+/// since the last call: the runs of the side channel in between.
 fn runs() -> usize {
-    polydat::library::emit::take_rows().len()
+    count_log_info();
+    polydat::library::emit::take_rows().len() + LOGGED.with(|n| n.replace(0))
 }
 
 /// One call a host makes, and the runs of the side channel it causes.
@@ -386,10 +415,36 @@ const VOLATILE: Shape = Shape {
     ],
 };
 
+/// A compile-constant side channel whose value is JSON, which no
+/// literal node holds: it runs at build and never again, as one whose
+/// value is a word does, on the interpreter as on the compiled engines.
+const A_CONSTANT_JSON: Shape = Shape {
+    name: "a constant side channel whose value is JSON",
+    source: "input cycle: u64\ns := log_info(to_json(5))\n",
+    ..OVER_A_CONSTANT
+};
+
+/// A compile-constant side channel whose value is a vector.
+const A_CONSTANT_VECTOR: Shape = Shape {
+    name: "a constant side channel whose value is a vector",
+    source: "input cycle: u64\ns := log_info(hash_vec(7, 4))\n",
+    ..OVER_A_CONSTANT
+};
+
+/// A compile-constant side channel whose value is an `i64`.
+const A_CONSTANT_I64: Shape = Shape {
+    name: "a constant side channel whose value is an i64",
+    source: "input cycle: u64\ns := log_info(to_i64(5))\n",
+    ..OVER_A_CONSTANT
+};
+
 #[test]
 fn a_side_channel_runs_by_one_rule_on_every_engine_in_every_mode() {
     for shape in [
         OVER_A_CONSTANT,
+        A_CONSTANT_JSON,
+        A_CONSTANT_VECTOR,
+        A_CONSTANT_I64,
         OVER_AN_EXTERN,
         OVER_A_COORDINATE,
         OVER_A_MIX,
@@ -416,11 +471,17 @@ struct Body {
     want: [usize; 5],
 }
 
-const BODIES: [Body; 4] = [
+const BODIES: [Body; 5] = [
     Body {
         name: "a body's side channel over a compile constant",
         source: "input cycle: u64\nfor i in [1, 2] {\n    z := 5\n    \
                  s := emit_row(\"map\", \"z\", z)\n}\n",
+        constant: true,
+        want: [0, 0, 0, 0, 0],
+    },
+    Body {
+        name: "a body's constant side channel whose value is JSON",
+        source: "input cycle: u64\nfor i in [1, 2] {\n    s := log_info(to_json(5))\n}\n",
         constant: true,
         want: [0, 0, 0, 0, 0],
     },
@@ -447,13 +508,15 @@ const BODIES: [Body; 4] = [
     },
 ];
 
-/// A traversal body follows the same rule. A body is one program per
-/// engine (for_traversal.md §5.1), so its compile-constant side channel
-/// runs once per program built: once with the root, which builds the
-/// interpreter's program as the traversal's record on every engine, and
-/// once more when the body is first built for a compiled engine. No
-/// activation runs it, and every other side channel runs per
-/// activation as it does in a root kernel.
+/// A traversal body follows the same rule. A body is one source with
+/// one program per engine (for_traversal.md §5.1), and a source is
+/// folded once: its compile-constant side channel runs when the root is
+/// built, which builds the interpreter's program of the body as the
+/// traversal's record on every engine, and the program built for a
+/// compiled engine takes the folded values from the body's record and
+/// runs nothing. So the total is the same on every engine and in every
+/// mode: one firing per body, none per activation. Every other side
+/// channel runs per activation as it does in a root kernel.
 #[test]
 fn a_side_channel_in_a_traversal_body_runs_by_the_same_rule() {
     for body in &BODIES {
@@ -474,12 +537,11 @@ fn a_side_channel_in_a_traversal_body_runs_by_the_same_rule() {
                 .traversal()
                 .program_on(engine)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
-            let compiled = !matches!(engine, Engine::Interpreter(_));
             assert_eq!(
                 runs(),
-                usize::from(body.constant && compiled),
-                "{what}: the body's program for a compiled engine is a second program, \
-                 built once"
+                0,
+                "{what}: the body's program for this engine is a second program of a \
+                 source already folded"
             );
             assert_eq!(stream.len(), 2, "{what}: two tuples");
             for index in 0..stream.len() {
@@ -501,6 +563,460 @@ fn a_side_channel_in_a_traversal_body_runs_by_the_same_rule() {
                 );
             }
         }
+    }
+}
+
+/// The rows emitted since the last call, which `what` says should be
+/// `want`.
+#[track_caller]
+fn expect_runs(want: usize, what: &str) {
+    assert_eq!(runs(), want, "{what}");
+}
+
+/// A body nested in a body is one source too. Its interpreter program
+/// is built with the root, and again each time the body around it is
+/// built for another engine, and its own program for a compiled engine
+/// is built at its first activation there: every one of those after
+/// the first takes the folded values from the nested body's record, so
+/// its compile-constant side channel fires once in all, at the root's
+/// build.
+#[test]
+fn a_constant_side_channel_in_a_nested_body_fires_once() {
+    let source = "input cycle: u64\nfor i in [1, 2] {\n    for j in [1, 2] {\n        \
+                  z := 5\n        s := emit_row(\"map\", \"z\", z)\n    }\n}\n";
+    for engine in engines() {
+        let _ = runs();
+        let mut k =
+            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        expect_runs(
+            1,
+            &format!("{engine}: the root's build folds the nested body"),
+        );
+        k.set_inputs(&[0]);
+        let outer = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for i in 0..outer.len() {
+            let mut act = outer
+                .activation_on(i, engine)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            act.kernel.set_inputs(&[0]);
+            expect_runs(
+                0,
+                &format!(
+                    "{engine}: outer activation {i} builds the outer body, and with it the nested one's interpreter program"
+                ),
+            );
+            let inner = act
+                .kernel
+                .traverse(0)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            for j in 0..inner.len() {
+                let mut nested = inner
+                    .activation_on(j, engine)
+                    .unwrap_or_else(|e| panic!("{engine}: {e}"));
+                for cycle in 0..2u64 {
+                    nested.kernel.set_inputs(&[cycle]);
+                    nested.kernel.pull("s");
+                }
+                expect_runs(0, &format!("{engine}: nested activation {i}.{j}"));
+            }
+        }
+    }
+}
+
+/// A scope module is one source: the builder's `finalize` compiles the
+/// interpreter's program, which folds it, and `program_on` compiles the
+/// program of any other engine, an interpreter in another cone mode
+/// included, from the module's record. Its compile-constant side
+/// channel fires once, at `finalize`, and no instance on any engine
+/// fires it.
+#[test]
+fn a_constant_side_channel_in_a_scope_module_fires_once() {
+    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    for engine in engines() {
+        let _ = runs();
+        let mut b = SubcontextBuilder::under(&parent);
+        b.body(BodyFragment::PolydatSource(
+            "input cycle: u64\nz := 5\ns := emit_row(\"map\", \"z\", z)\n".into(),
+        ));
+        let module = b.finalize().unwrap_or_else(|e| panic!("{engine}: {e}"));
+        expect_runs(1, &format!("{engine}: `finalize` folds the module"));
+        for instance in 0..2 {
+            let mut child = module
+                .instantiate_under(&parent, engine, &[])
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            for cycle in 0..2u64 {
+                child.set_inputs(&[cycle]);
+                child.pull("s");
+            }
+            child.invalidate_all();
+            child.pull("s");
+            child.fork().pull("s");
+            expect_runs(0, &format!("{engine}: instance {instance}"));
+        }
+        let mut created = module
+            .program_on(engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            .create_kernel();
+        created.pull("s");
+        expect_runs(
+            0,
+            &format!("{engine}: a kernel the module's program creates"),
+        );
+    }
+}
+
+/// A module body that holds a `for`: the module and the body in it are
+/// each one source, and the body's record is the module's record of
+/// the body at its position, so the body is folded at `finalize` and
+/// not again when the module is built for another engine, nor when the
+/// body is.
+#[test]
+fn a_constant_side_channel_in_a_module_s_for_body_fires_once() {
+    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    for engine in engines() {
+        let _ = runs();
+        let mut b = SubcontextBuilder::under(&parent);
+        b.body(BodyFragment::PolydatSource(
+            "input cycle: u64\nfor i in [1, 2] {\n    z := 5\n    \
+             s := emit_row(\"map\", \"z\", z)\n}\n"
+                .into(),
+        ));
+        let module = b.finalize().unwrap_or_else(|e| panic!("{engine}: {e}"));
+        expect_runs(1, &format!("{engine}: `finalize` folds the module's body"));
+        for instance in 0..2 {
+            let mut child = module
+                .instantiate_under(&parent, engine, &[])
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            child.set_inputs(&[0]);
+            expect_runs(0, &format!("{engine}: instance {instance}"));
+            let stream = child
+                .traverse(0)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            for i in 0..stream.len() {
+                let mut act = stream
+                    .activation_on(i, engine)
+                    .unwrap_or_else(|e| panic!("{engine}: {e}"));
+                act.kernel.set_inputs(&[0]);
+                act.kernel.pull("s");
+            }
+            expect_runs(0, &format!("{engine}: instance {instance}'s activations"));
+        }
+    }
+}
+
+/// A tile's projection body is one source: its interpreter program is
+/// built when the program holding the tile is, and the program of a
+/// compiled engine at the first render there, from the body's record.
+/// The tile here reads no input, so the build renders it; its body's
+/// compile-constant side channel fires once, at that build, and no
+/// render, fork or created kernel fires it. Every engine renders the
+/// same text.
+#[test]
+fn a_constant_side_channel_in_a_tile_projection_body_fires_once() {
+    let source = "input cycle: u64\ntile rows : csv := \
+                  <<<@for k in 1..4 sep \",\" {${k}:${emit_row(\"map\", \"z\", 5)}}>>>\n";
+    let mut texts: Vec<(Engine, String)> = Vec::new();
+    for engine in engines() {
+        let _ = runs();
+        let mut k =
+            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        expect_runs(1, &format!("{engine}: the build folds the projection body"));
+        let mut text = String::new();
+        for cycle in 0..3u64 {
+            k.set_inputs(&[cycle]);
+            text = k.pull("rows").as_str().to_string();
+        }
+        let mut fork = k.fork();
+        fork.set_inputs(&[9]);
+        assert_eq!(fork.pull("rows").as_str(), text, "{engine}: a fork's text");
+        let mut created = k.into_program().create_kernel();
+        created.set_inputs(&[1]);
+        assert_eq!(
+            created.pull("rows").as_str(),
+            text,
+            "{engine}: a created kernel's text"
+        );
+        expect_runs(
+            0,
+            &format!("{engine}: renders, a fork, and a created kernel"),
+        );
+        texts.push((engine, text));
+    }
+    let (_, first) = &texts[0];
+    assert_eq!(first, "1:1,2:1,3:1", "the tile's text");
+    for (engine, text) in &texts[1..] {
+        assert_eq!(text, first, "{engine} renders the projection differently");
+    }
+}
+
+/// A tile in a `for` body: the tile's projection body is lowered each
+/// time the `for` body around it is, once for the interpreter with the
+/// root and once more for a compiled engine, and its record is the
+/// `for` body's record of it, so it is folded once. Per-activation
+/// renders of a tile that reads the traversal's element fire nothing.
+#[test]
+fn a_constant_side_channel_in_a_tile_in_a_for_body_fires_once() {
+    for (name, hole, want) in [
+        ("a tile that reads no input", "5", ["5:1,5:1", "5:1,5:1"]),
+        ("a tile that reads the element", "i", ["1:1,1:1", "2:1,2:1"]),
+    ] {
+        let source = format!(
+            "input cycle: u64\nfor i in [1, 2] {{\n    tile rows : csv := \
+             <<<@for k in 1..3 sep \",\" {{${{{hole}}}:${{emit_row(\"map\", \"z\", 5)}}}}>>>\n}}\n"
+        );
+        for engine in engines() {
+            let what = format!("{name} on {engine}");
+            let _ = runs();
+            let mut k =
+                compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{what}: {e}"));
+            expect_runs(
+                1,
+                &format!("{what}: the root's build folds the projection body"),
+            );
+            k.set_inputs(&[0]);
+            let stream = k.traverse(0).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (i, text) in want.iter().enumerate() {
+                let mut act = stream
+                    .activation_on(i, engine)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                for cycle in 0..2u64 {
+                    act.kernel.set_inputs(&[cycle]);
+                    assert_eq!(
+                        act.kernel.pull("rows").as_str(),
+                        *text,
+                        "{what}: activation {i}'s text"
+                    );
+                }
+                expect_runs(0, &format!("{what}: activation {i}"));
+            }
+        }
+    }
+}
+
+/// A body with compile constants of every storage kind (a scalar of
+/// each carrier, a string literal, a computed string, vectors, a JSON
+/// value, bytes), a constant side channel, and steps that read the
+/// constants together with `reader`, an input of the body.
+fn constants_body(reader: &str) -> String {
+    format!(
+        "    n := 5 + 2\n    f := 1.5 * 2.0\n    lit := \"plain\"\n    \
+         s := printf(\"row-{{}}\", n)\n    v := hash_vec(7, 4)\n    \
+         w := str_to_vec_f64(\"[1.5, 2.5]\")\n    x := str_to_vec_i64(\"[1, 2, 3]\")\n    \
+         j := to_json(n)\n    by := u64_to_bytes(n)\n    d := vec_dot_f32(v, v)\n    \
+         e := emit_row(\"map\", \"n\", n)\n    mix := n + {reader}\n    \
+         sl := printf(\"{{}}-{{}}-{{}}\", s, lit, {reader})\n    \
+         vd := vec_dot_f32(v, hash_vec({reader}, 4))\n"
+    )
+}
+
+/// The outputs of [`constants_body`]: the constants, then the steps
+/// that read them with an input.
+const CONSTANT_NAMES: [&str; 14] = [
+    "n", "f", "lit", "s", "v", "w", "x", "j", "by", "d", "e", "mix", "sl", "vd",
+];
+
+/// Every output of [`constants_body`] as `k` holds it, by name.
+fn constants_of(k: &mut dyn Kernel) -> Vec<(&'static str, String)> {
+    CONSTANT_NAMES
+        .iter()
+        .map(|name| (*name, format!("{:?}", k.pull(name))))
+        .collect()
+}
+
+/// A compiled body's constants are the interpreter's. A program built
+/// for a compiled engine after the interpreter's is seeded from the
+/// body's fold record, so each constant, whatever its storage (slot
+/// bits, an interned literal, a string, vector, JSON value or bytes in
+/// the program's own scratch), reads the same on an activation, on a
+/// fork of it, and on a kernel the body's program creates, and the
+/// steps downstream of the constants compute the same from them. The
+/// body's constant side channel fires once in all.
+#[test]
+fn the_constants_of_a_compiled_body_are_the_interpreter_s() {
+    let source = format!(
+        "input cycle: u64\nfor i in [1, 2] {{\n{}}}\n",
+        constants_body("i")
+    );
+    let mut reference: Option<Vec<(&'static str, String)>> = None;
+    for engine in engines() {
+        let _ = runs();
+        let mut k =
+            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.set_inputs(&[0]);
+        let stream = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut act = stream
+            .activation_on(0, engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        act.kernel.set_inputs(&[0]);
+        let on_activation = constants_of(act.kernel.as_mut());
+        let want = reference.get_or_insert_with(|| on_activation.clone());
+        assert_eq!(&on_activation, want, "{engine}: an activation");
+        let mut fork = act.kernel.fork();
+        assert_eq!(&constants_of(fork.as_mut()), want, "{engine}: a fork");
+        // Again after the original is gone: a fork's by-reference
+        // constants live in storage of its own.
+        drop(act);
+        assert_eq!(
+            &constants_of(fork.as_mut()),
+            want,
+            "{engine}: a fork that outlives the kernel it copied"
+        );
+        let mut created = stream
+            .traversal()
+            .program_on(engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            .create_kernel();
+        created
+            .set_input("i", Value::U64(1))
+            .expect("`i` takes a u64");
+        created.set_inputs(&[0]);
+        assert_eq!(
+            &constants_of(created.as_mut()),
+            want,
+            "{engine}: a kernel the body's program creates"
+        );
+        created.invalidate_all();
+        assert_eq!(
+            &constants_of(created.as_mut()),
+            want,
+            "{engine}: after `invalidate_all`"
+        );
+        expect_runs(
+            1,
+            &format!("{engine}: the body's constant side channel, in all"),
+        );
+    }
+    let want = reference.expect("at least one engine");
+    let value = |name: &str| {
+        want.iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("n"), "U64(7)");
+    assert_eq!(value("f"), "F64(3.0)");
+    assert_eq!(value("lit"), "Str(\"plain\")");
+    assert_eq!(value("s"), "Str(\"row-7\")");
+    assert_eq!(value("mix"), "U64(8)");
+    assert_eq!(value("sl"), "Str(\"row-7-plain-1\")");
+}
+
+/// The same constants in a scope module: an instance, a fork of it, and
+/// a kernel the module's program creates read what the interpreter's
+/// instance reads, on every engine.
+#[test]
+fn the_constants_of_a_compiled_module_are_the_interpreter_s() {
+    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    let body = format!(
+        "input cycle: u64\nextern r: u64 = 1\n{}",
+        constants_body("r")
+    );
+    let mut reference: Option<Vec<(&'static str, String)>> = None;
+    for engine in engines() {
+        let _ = runs();
+        let mut b = SubcontextBuilder::under(&parent);
+        b.body(BodyFragment::PolydatSource(body.clone()));
+        let module = b.finalize().unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut child = module
+            .instantiate_under(&parent, engine, &[])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        child.set_inputs(&[0]);
+        let on_instance = constants_of(child.as_mut());
+        let want = reference.get_or_insert_with(|| on_instance.clone());
+        assert_eq!(&on_instance, want, "{engine}: an instance");
+        let mut fork = child.fork();
+        drop(child);
+        assert_eq!(&constants_of(fork.as_mut()), want, "{engine}: a fork");
+        let mut created = module
+            .program_on(engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            .create_kernel();
+        created.set_inputs(&[0]);
+        assert_eq!(
+            &constants_of(created.as_mut()),
+            want,
+            "{engine}: a kernel the module's program creates"
+        );
+        expect_runs(
+            1,
+            &format!("{engine}: the module's constant side channel, in all"),
+        );
+    }
+}
+
+/// Whichever engine builds a source first is its one fold. A
+/// `BodySource` a host holds has no interpreter program until one is
+/// asked for, so its first program may be a compiled engine's: that
+/// build runs the constant side channel and records what it folded,
+/// and the interpreter's program, built after, is seeded from the
+/// record. In either order, and between two compiled engines, the side
+/// channel fires once and both programs' kernels read the same
+/// constants.
+#[test]
+fn a_source_is_folded_by_whichever_engine_builds_it_first() {
+    let source = format!(
+        "input __tuple: u64\nextern r: u64 = 1\n{}",
+        constants_body("r")
+    );
+    let read = |body: &BodySource, engine: Engine| {
+        let mut k = body
+            .program_on(engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            .create_kernel();
+        k.set_inputs(&[0]);
+        constants_of(k.as_mut())
+    };
+    let _ = runs();
+    let alone = BodySource::from_source(&source, "a body built once").expect("it parses");
+    let want = read(&alone, Engine::Interpreter(JitMode::Auto));
+    expect_runs(1, "the interpreter alone");
+    let interpreter = Engine::Interpreter(JitMode::Auto);
+    let compiled: Vec<Engine> = engines()
+        .into_iter()
+        .filter(|e| !matches!(e, Engine::Interpreter(_)))
+        .collect();
+    for &engine in &compiled {
+        for (first, second) in [(engine, interpreter), (interpreter, engine)] {
+            let what = format!("{first} first, then {second}");
+            let body = BodySource::from_source(&source, "a body built twice").expect("it parses");
+            assert_eq!(
+                read(&body, first),
+                want,
+                "{what}: the first program's constants"
+            );
+            expect_runs(1, &format!("{what}: the first build is the fold"));
+            assert_eq!(
+                read(&body, second),
+                want,
+                "{what}: the second program's constants"
+            );
+            expect_runs(0, &format!("{what}: the second build runs nothing"));
+            // Kernels of both programs again, now that both exist.
+            assert_eq!(read(&body, first), want, "{what}: the first program again");
+            assert_eq!(
+                read(&body, second),
+                want,
+                "{what}: the second program again"
+            );
+            expect_runs(0, &format!("{what}: no kernel of either program"));
+        }
+    }
+    for pair in compiled.windows(2) {
+        let (first, second) = (pair[0], pair[1]);
+        let what = format!("{first} first, then {second}");
+        let body = BodySource::from_source(&source, "a body built twice").expect("it parses");
+        assert_eq!(
+            read(&body, first),
+            want,
+            "{what}: the first program's constants"
+        );
+        expect_runs(1, &format!("{what}: the first build is the fold"));
+        assert_eq!(
+            read(&body, second),
+            want,
+            "{what}: the second program's constants"
+        );
+        expect_runs(0, &format!("{what}: the second build runs nothing"));
     }
 }
 

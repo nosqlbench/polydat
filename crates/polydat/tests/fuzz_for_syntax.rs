@@ -347,6 +347,26 @@ const SOURCES: &[&str] = &[
     "the measure uniform01()",
     "a measure with parameters, some restricted with `on`",
     "a range whose bound reads the clause before it",
+    "a list of quoted strings: multi-byte text, keywords, commas, brackets, escaped quotes",
+];
+
+/// Strings a quoted source and a predicate's literal write, as the
+/// program text writes them: multi-byte characters, the keywords a
+/// comprehension splits at (` where `, ` order `, ` in `, ` on `),
+/// commas, brackets, and escaped quotes of both kinds. Each is one
+/// string to every scanner of the comprehension text (polydat_grammar.md
+/// §16.2), so the list's length is its count of tuples.
+const QUOTED: &[&str] = &[
+    "\"é\"",
+    "\"naïve\"",
+    "\"日本\"",
+    "'ü on ß'",
+    "\"a where b\"",
+    "\"x order lex/1\"",
+    "\"p, q in r\"",
+    "\"[br](x\"",
+    "\"q\\\"r\"",
+    "'it\\'s'",
 ];
 
 /// Clause shapes: a single variable, the three zip forms, a flat list
@@ -365,7 +385,7 @@ const UNION: usize = 5;
 /// The source kinds with a closed-form index function: the literal
 /// ranges and lists, and the continuous sources, which a sampling
 /// order indexes.
-const INDEXED: &[usize] = &[0, 1, 2, 5, 6, 9, 18, 19, 20];
+const INDEXED: &[usize] = &[0, 1, 2, 5, 6, 9, 18, 19, 20, 22];
 
 /// `where` shapes: none, one comparison, two joined by `&&`, two by
 /// `||`, and a comparison against a wire of the enclosing scope.
@@ -966,6 +986,14 @@ impl Gen {
                 ]);
                 (src.to_string(), Kind::F64, 1)
             }
+            22 => {
+                let n = 2 + self.rng.range(3);
+                let list = (0..n)
+                    .map(|_| self.rng.pick(QUOTED).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (format!("[{list}]"), Kind::Str, n)
+            }
             _ => {
                 let bound = given(1).unwrap_or_else(|| self.name("k"));
                 let hi = 2 + self.rng.range(3);
@@ -1081,7 +1109,11 @@ impl Gen {
         let e = scalars[self.rng.range(scalars.len())];
         match e.kind {
             Kind::Str | Kind::DynWord => {
-                format!("{{{}}} {cmp} \"{}\"", e.name, self.rng.pick(WORDS))
+                if self.rng.coin(50) {
+                    format!("{{{}}} {cmp} {}", e.name, self.rng.pick(QUOTED))
+                } else {
+                    format!("{{{}}} {cmp} \"{}\"", e.name, self.rng.pick(WORDS))
+                }
             }
             _ => format!("{{{}}} {cmp} {}", e.name, self.rng.range(50)),
         }

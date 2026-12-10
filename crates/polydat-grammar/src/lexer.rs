@@ -987,11 +987,12 @@ fn dedent_block(text: &str) -> String {
 
 /// Capture the raw comprehension text after a `for` keyword.
 ///
-/// Scans from `start` until a `{` at paren/bracket depth zero or a
-/// newline, stopping early at a `//` or `#` comment. String literals
-/// are skipped whole so braces and commas inside them do not count.
-/// Returns the trimmed text and the number of chars consumed; the `{`
-/// and the newline are left for the main loop.
+/// Scans from `start` until a `{` at paren/bracket depth zero, a `)`
+/// or `]` the text did not open, or a newline, stopping early at a
+/// `//` or `#` comment. String literals are skipped whole so braces and
+/// commas inside them do not count. Returns the trimmed text and the
+/// number of chars consumed; the `{`, the closer and the newline are
+/// left for the main loop.
 fn capture_for_text(chars: &[char], start: usize) -> (String, usize) {
     let mut pos = start;
     let mut depth = 0usize;
@@ -1050,7 +1051,11 @@ fn capture_for_text(chars: &[char], start: usize) -> (String, usize) {
                 continue;
             }
             '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
+            // A closer the text never opened closes a bracket around
+            // the `for`, as in `(!for k in 1..3)`, which the printer
+            // writes: the comprehension ends before it.
+            ')' | ']' if depth == 0 => break,
+            ')' | ']' => depth -= 1,
             _ => {}
         }
         text.push(c);
@@ -1165,6 +1170,25 @@ fn skip_comment(chars: &[char], pos: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The comprehension after `for` ends at a closer it did not open,
+    /// so a `for` inside brackets, as the printer writes an operand,
+    /// leaves the closer to the expression.
+    #[test]
+    fn a_for_in_brackets_leaves_the_closer() {
+        let tokens = lex("x := (!for k in [1, 2])\ny := 1").unwrap();
+        let kinds: Vec<&TokenKind> = tokens.iter().map(|t| &t.kind).collect();
+        assert!(
+            kinds
+                .iter()
+                .any(|k| matches!(k, TokenKind::For(text) if text == "k in [1, 2]")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| matches!(k, TokenKind::RParen)),
+            "{kinds:?}"
+        );
+    }
 
     #[test]
     fn lex_cycle_binding() {

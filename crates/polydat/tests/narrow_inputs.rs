@@ -236,6 +236,16 @@ fn same(a: &Value, b: &Value) -> bool {
     format!("{a:?}") == format!("{b:?}")
 }
 
+/// `value` as a slot whose widest type is `wide` holds it: under the
+/// carrier, so `u64` storage of a signed type is the `i64` with its bits,
+/// and every other carrier is held as written (input_variance.md §6).
+fn carried(value: &Value, wide: PortType) -> Value {
+    match (value, wide) {
+        (Value::U64(bits), PortType::I64) => Value::I64(*bits as i64),
+        (other, _) => other.clone(),
+    }
+}
+
 /// The number a refusal holds for `value`: what a slot whose widest
 /// type is `wide` reads in the carrier, `u64` storage of a signed type
 /// by its bits.
@@ -273,10 +283,17 @@ fn a_write_to_a_narrow_input_takes_its_range_and_refuses_the_rest() {
                 for (written, expected) in &narrow.fits {
                     let about = format!("{engine}: `d: {}` written {written:?}", narrow.ty);
                     write(k.as_mut(), written.clone()).unwrap_or_else(|e| panic!("{about}: {e}"));
+                    // The slot holds the value under the type's carrier.
+                    assert_eq!(
+                        k.input_value("d"),
+                        Some(carried(written, narrow.wide)),
+                        "{about}"
+                    );
                     let got = pull(k.as_mut()).unwrap_or_else(|e| panic!("{about}: {e}"));
                     assert!(same(&got, expected), "{about}: read {got:?}");
                 }
-                let (held, read) = narrow.fits.last().expect("a value that fits");
+                let (written, read) = narrow.fits.last().expect("a value that fits");
+                let held = &carried(written, narrow.wide);
                 for (written, reason) in &narrow.refused {
                     let about = format!("{engine}: `d: {}` written {written:?}", narrow.ty);
                     let err = write(k.as_mut(), written.clone())
@@ -735,7 +752,7 @@ fn a_coordinate_is_declared_u64_or_not_at_all() {
                     Err(e) => {
                         let text = e.to_string();
                         assert!(
-                            text.contains("a coordinate is always a u64")
+                            text.contains("a coordinate is a u64 or a register word")
                                 && text.contains(&format!("\n  d (declared `{ty}`)\n")),
                             "{about}: `input d: {ty}`: {text}"
                         );

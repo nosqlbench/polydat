@@ -46,12 +46,14 @@
 //!   as normal Polydat outputs — no separate globals mechanism needed.
 //! ```
 
+mod access;
 pub mod activation;
 mod api;
 mod api_impl;
 mod assign;
 mod bind;
 pub(crate) mod engines;
+mod fold;
 pub mod intern;
 pub mod interp;
 mod manifest;
@@ -63,14 +65,19 @@ pub mod subcontext;
 pub use activation::{Activation, CursorSlice, TraversalStream};
 pub use bind::{bind_under, propagate_inputs};
 
+pub use access::{Accessor, OutputRef, ReadError};
+pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet};
 pub(crate) use api::SharedKernel;
-pub(crate) use api::internals::KernelInternals;
+pub(crate) use api::internals::{KernelInternals, SEAL, Seal};
 pub use api::{
     Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, SharedCellError,
     TraverseError, WireKey, WriteError, WriteThroughError,
 };
-pub use assign::{Assigner, Assignment, CoordinateRef, ExternRef, PutPlan};
+pub use assign::{Assigner, Assignment, CoordinateRef, ExternRef, RegisterCoordinateRef};
+pub(crate) use assign::{PutPlan, RegisterPutPlan};
 pub use engines::*;
+pub(crate) use fold::FoldKey;
+pub use fold::FoldRecord;
 pub use intern::{StaticInterner, static_pair};
 pub use manifest::{ManifestEntry, extract_manifest};
 pub use opt::KernelOptLevel;
@@ -81,7 +88,7 @@ pub use state::*;
 use crate::ast::Value;
 
 /// Source of a value for a node input port.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WireSource {
     /// A named input, by index into the unified input array.
     /// Includes both coordinate inputs and capture inputs.

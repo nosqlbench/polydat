@@ -18,6 +18,7 @@ use crate::iteration::comprehension::eval_source::{EvalClass, SourceEval};
 use crate::iteration::comprehension::flatten::flatten_static_sources;
 use crate::iteration::comprehension::ir::{Program, compile as compile_to_ir};
 use crate::iteration::comprehension::predicate::recognizers::extract_coord_refs;
+use crate::iteration::comprehension::runtime::RuntimeError;
 use crate::iteration::comprehension::validate::{
     Mode, Surface, ValidationError, ValidationReport, ValidationWarning, unresolved_names, validate,
 };
@@ -177,11 +178,16 @@ impl CompiledComprehension {
     /// cursor consulted, no dispense state advanced. Used
     /// for replay, debugging, and point queries where a
     /// specific coord tuple is already known.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::ScopeBind`],
+    /// with `coords`, when the parent's `scope` refuses them.
     pub fn scope_once<K: KernelScope>(
         &self,
         parent: &K,
         coords: &crate::iteration::comprehension::strategies::Tuple,
-    ) -> ScopedKernelInstance<K::Scoped> {
+    ) -> Result<ScopedKernelInstance<K::Scoped>, RuntimeError> {
         scope_once_with(parent, coords)
     }
 }

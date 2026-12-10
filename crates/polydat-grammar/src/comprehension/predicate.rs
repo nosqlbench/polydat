@@ -304,30 +304,20 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             }
         }
         if c == '"' || c == '\'' {
-            let mut value = String::new();
-            let mut j = i + 1;
-            loop {
-                let Some(ch) = text[j..].chars().next() else {
-                    return Err(format!("unterminated string in predicate `{text}`"));
-                };
-                j += ch.len_utf8();
-                if ch == c {
-                    break;
-                }
-                if ch == '\\'
-                    && let Some(escaped) = text[j..].chars().next()
-                {
-                    value.push(escaped);
-                    j += escaped.len_utf8();
-                    continue;
-                }
-                value.push(ch);
-            }
+            // The string ends where the comprehension text's one rule
+            // ends it (crate::comprehension::scan): at the next
+            // unescaped quote of its kind. Its value reads the
+            // expression grammar's escapes.
+            let rest = &text[i..];
+            let Some(end) = super::scan::string_literal_len(rest) else {
+                return Err(format!("unterminated string in predicate `{text}`"));
+            };
+            let value = super::scan::unescape(&rest[1..end - 1], c);
             tokens.push(Token {
                 tok: Tok::Str(value),
-                span: start..j,
+                span: start..i + end,
             });
-            i = j;
+            i += end;
             continue;
         }
         if c.is_ascii_digit() {

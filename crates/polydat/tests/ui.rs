@@ -36,6 +36,17 @@ fn kernel_seal() {
     t.compile_fail("tests/ui/seal/*.rs");
 }
 
+/// The plan seal (engines.md §3.5): the plans an `Assigner` and an
+/// `Accessor` work out for the kernel they hold are applied by hooks
+/// only the crate can call, so a host cannot make a plan on one kernel
+/// and apply it to another, and no path outside the crate names a plan
+/// type. Three compiles, so this one runs by default.
+#[test]
+fn plan_seal() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("tests/ui/plan_seal/*.rs");
+}
+
 /// The comprehension seal (comprehension_forms.md §9.6): an evaluator
 /// and the IR compiler take a validated tree, a `Validated` is built
 /// only by `validate`, and an `ir::Program` only by the compiler. Each

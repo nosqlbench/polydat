@@ -244,17 +244,60 @@ fn template_render_is_the_inverse_of_template_parse() {
     use polydat::dsl::tile::{parse_template, render_template};
     let opts = TileOptions::default();
     let span = polydat::dsl::lexer::Span { line: 1, col: 1 };
-    for text in [
-        "plain",
-        "a ${x} b",
-        "${${x} ${y: u64 | .2 !}",
-        "@for k in 1..3 sep \", \" { ${k} } @if z { p } @else { q }",
+    for (encoding, text) in [
+        (None, "plain"),
+        (None, "a ${x} b"),
+        (None, "${${x} ${y: u64 | .2 !}"),
+        (
+            None,
+            "@for k in 1..3 sep \", \" { ${k} } @if z { p } @else { q }",
+        ),
+        (None, r#"@for k in ['it\'s', "a\"b"] sep "\"" { ${k} }"#),
+        (Some("json"), r#"{"a": [@for k in ['it\'s'] { ${k} }]}"#),
+        // A directive inside a JSON string: its header is JSON string
+        // text, written back escaped.
+        (
+            Some("json"),
+            r#"{"s": "@for k in ['it\\'s', \"b\"] sep \"|\" {${k}} @if x == \"y\" {z}"}"#,
+        ),
     ] {
-        let pieces = parse_template(text, &opts, span).unwrap();
-        let rendered = render_template(&pieces, &opts);
-        let again = parse_template(&rendered, &opts, span).unwrap();
-        assert_eq!(render_template(&again, &opts), rendered, "{text}");
+        let pieces = parse_template(text, encoding, &opts, span).unwrap();
+        let rendered = render_template(&pieces, encoding, &opts);
+        let again = parse_template(&rendered, encoding, &opts, span).unwrap();
+        assert_eq!(render_template(&again, encoding, &opts), rendered, "{text}");
     }
+}
+
+/// A directive header holds a quoted string with an escaped quote,
+/// read by the expression grammar's rule; inside a JSON string the
+/// header is JSON string text, unescaped one level first
+/// (polytile.md §2.2). The three forms read the same source.
+#[test]
+fn a_directive_header_reads_an_escaped_quote_in_and_out_of_a_json_string() {
+    use polydat::dsl::ast::{TileOptions, TilePiece};
+    use polydat::dsl::tile::parse_template;
+    let opts = TileOptions::default();
+    let span = polydat::dsl::lexer::Span { line: 1, col: 1 };
+    let source_of = |encoding: Option<&str>, text: &str| -> (String, Option<String>) {
+        let pieces =
+            parse_template(text, encoding, &opts, span).unwrap_or_else(|e| panic!("{text}: {e}"));
+        pieces
+            .iter()
+            .find_map(|p| match p {
+                TilePiece::Projection { source, sep, .. } => Some((source.to_text(), sep.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{text}: no projection"))
+    };
+    let outside = source_of(None, r#"@for k in ['it\'s', "b"] sep "|" {${k}}"#);
+    let at_value = source_of(Some("json"), r#"[@for k in ['it\'s', "b"] sep "|" {${k}}]"#);
+    let in_string = source_of(
+        Some("json"),
+        r#"{"list": "@for k in ['it\\'s', \"b\"] sep \"|\" {${k}}"}"#,
+    );
+    assert_eq!(outside.1.as_deref(), Some("|"));
+    assert_eq!(at_value, outside);
+    assert_eq!(in_string, outside);
 }
 
 #[test]

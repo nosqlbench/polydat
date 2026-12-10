@@ -128,6 +128,12 @@ Once the extern has a value again the run runs its native code.
 `Kernel::pull` returns `None` for a slot that holds None on the
 interpreter, the closure tier, and native.
 
+A kernel a program creates (`create_kernel`) starts with the program's
+`None`s: an extern with a default holds it and is not `None`, and one
+without holds `None`, whatever the kernel that became the program was
+set to. The closure tier and native rebuild the mask of the created
+kernel from its externs, as the build seeds it.
+
 A comprehension applies the rule to the names its clause sources and
 filter predicates read ([comprehension_forms.md](comprehension_forms.md)
 §5 V3, §10.9.1). A name bound nowhere, outside `pragma strict`, and a
@@ -161,6 +167,24 @@ An author who requires a fallback uses an explicit None-aware node
 such as `default_or(X, fallback)` in the expression graph and then
 interpolates that binding. Empty-string substitution is therefore an
 authored value, never an implicit rendering rule.
+
+The fallback is of `X`'s type, since `default_or` answers one or the
+other on an output of `X`'s type. Its port is declared with that type,
+so the assembler treats a fallback of another type as it treats any
+wire into a typed port ([type_system.md](type_system.md) §6.1): it
+inserts the catalog's adapter, and refuses the program with
+`AssemblyError::TypeMismatch` when the catalog has none, on every
+engine. Over an `f64` extern `rate` with no value, `default_or(rate, 1)`
+is `1.0`; over a `bool`, `default_or(b, 1)` is `true`; over a `str`,
+`default_or(s, 5)` is `"5"`; and `default_or(rate, "x")` does not build.
+
+A node's typed evaluation on a compiled engine (Rule 1, `NonePath`)
+writes each answer by its output port's declared type, as the build
+seeds a folded value: an `f64` port takes an `f64` and nothing else.
+A node that answers a value of another type than its port declares
+fails, attributed to the node as any failure is
+([engines.md](engines.md) §3.4), and no bits of one type are written
+into a slot of another.
 
 ### Rule 3 — Op-template render refuses silent None
 
@@ -286,7 +310,12 @@ inner const evaluates to None.
   (`Externs::unset_read` and the per-output input lists;
   [engines.md](engines.md) §3.3).
 - `default_or` is the explicit None-aware fallback primitive for
-  Rule 2.
+  Rule 2. It declares its two arguments of one type
+  (`#[polydat_node(same_type(value, fallback))]`), so the fallback's
+  port has the value's type and the assembler adapts or refuses a
+  fallback of another. `NonePath` encodes an answer by its port's
+  type through the functions the fold's seeding uses
+  (`compile::fold::carrier_bits`, `limbs_of`, `scratch_holds`).
 - The compiler's conditional-shadow auto-extern rule
   (`assemble_parent`), `materialize_wiring_from_outer`, and
   `Kernel::init`'s fallback implement scope fall-through. Strict mode

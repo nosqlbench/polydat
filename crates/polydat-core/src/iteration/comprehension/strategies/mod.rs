@@ -213,7 +213,8 @@ pub trait Strategy {
     /// space: it samples that space or walks its geometry. It chooses
     /// the same tuples, in the same order, whatever permutation an
     /// untruncated order applied to its input first, so that inner
-    /// order has no effect and is dropped (R7). A strategy that selects
+    /// order has no effect, and the evaluation reads through it
+    /// ([`shape_input`]). A strategy that selects
     /// from the sequence (a prefix, a reversal, a permutation of the
     /// positions it is given) chooses differently after a permutation,
     /// and both orders run.
@@ -242,13 +243,20 @@ pub trait Strategy {
     /// The selection reads no tuple, so a caller that can compute the
     /// tuple at a position computes only the selected ones. V4 is the
     /// caller's responsibility: call `accepts_input` first.
+    ///
+    /// A selection this machine cannot hold, such as an untruncated
+    /// `halton` over a product of 10^10 tuples, is an error naming the
+    /// order and the count (`order halton: a buffer of 10000000000
+    /// elements cannot be allocated on this machine`), never a panic
+    /// or an abort. A selection held as its bounds (`Prefix`,
+    /// `Reverse`) costs nothing to hold.
     fn select(
         &self,
         index_fn: &IndexFn,
         cardinality: u64,
         truncation: Option<u64>,
         seed: Option<u64>,
-    ) -> Selection;
+    ) -> Result<Selection, String>;
 
     /// The positions this strategy emits over an input of which only
     /// the positions in `survivors` (ascending) pass a filter
@@ -265,7 +273,9 @@ pub trait Strategy {
     /// survivors are among them; at the whole input, survivors it does
     /// not reach follow in ascending order. Without a truncation every
     /// survivor is kept. A strategy whose truncation counts something
-    /// other than positions (`Extrema`'s strata) overrides this.
+    /// other than positions (`Extrema`'s strata) overrides this. A
+    /// selection that cannot be held is an error, as
+    /// [`select`](Strategy::select)'s is.
     fn select_surviving(
         &self,
         index_fn: &IndexFn,
@@ -273,7 +283,7 @@ pub trait Strategy {
         truncation: Option<u64>,
         seed: Option<u64>,
         survivors: &[u64],
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         surviving_in_rank(
             &|count| self.select(index_fn, cardinality, count, seed),
             cardinality,
@@ -289,7 +299,7 @@ pub trait Strategy {
     /// V4 is the caller's responsibility — call
     /// `accepts_input(Some(&input.index_fn))` before `apply`
     /// to fire V4 at strategy-invocation time per §10.7.8.
-    fn apply(&self, input: &EvaluatedInput, truncation: Option<u64>) -> Vec<Tuple> {
+    fn apply(&self, input: &EvaluatedInput, truncation: Option<u64>) -> Result<Vec<Tuple>, String> {
         self.apply_seeded(input, truncation, None)
     }
 
@@ -299,11 +309,12 @@ pub trait Strategy {
         input: &EvaluatedInput,
         truncation: Option<u64>,
         seed: Option<u64>,
-    ) -> Vec<Tuple> {
-        self.select(&input.index_fn, input.tuples.len() as u64, truncation, seed)
+    ) -> Result<Vec<Tuple>, String> {
+        Ok(self
+            .select(&input.index_fn, input.tuples.len() as u64, truncation, seed)?
             .iter()
             .filter_map(|p| input.tuples.get(p as usize).cloned())
-            .collect()
+            .collect())
     }
 }
 
@@ -313,19 +324,19 @@ pub trait Strategy {
 /// to `cardinality`, or `select(None)` without a truncation, followed at
 /// the whole input by the survivors it does not reach.
 pub(crate) fn surviving_in_rank(
-    select: &dyn Fn(Option<u64>) -> Selection,
+    select: &dyn Fn(Option<u64>) -> Result<Selection, String>,
     cardinality: u64,
     truncation: Option<u64>,
     survivors: &[u64],
-) -> Selection {
+) -> Result<Selection, String> {
     let want = capped(truncation, survivors.len() as u64) as usize;
     if want == 0 {
-        return Selection::Positions(Vec::new());
+        return Ok(Selection::Positions(Vec::new()));
     }
     let mut count = truncation.map(|t| t.min(cardinality));
     loop {
         let whole = count.is_none_or(|k| k >= cardinality);
-        let selected = select(count);
+        let selected = select(count)?;
         let reached = selected
             .iter()
             .filter(|p| survivors.binary_search(p).is_ok());
@@ -341,7 +352,7 @@ pub(crate) fn surviving_in_rank(
             }
         }
         if out.len() == want || whole {
-            return Selection::Positions(out);
+            return Ok(Selection::Positions(out));
         }
         count = count.map(|k| k.saturating_mul(2).min(cardinality));
     }
@@ -515,7 +526,7 @@ pub fn ranked_filter(
 ///
 /// Returns `None` for out-of-range positions or dimension
 /// mismatches.
-pub fn multi_index_to_flat(idx: &IndexFn, mi: &MultiIndex) -> Option<usize> {
+pub fn multi_index_to_flat(idx: &IndexFn, mi: &[u64]) -> Option<usize> {
     match idx {
         IndexFn::Lattice { axis_sizes } => {
             if mi.len() != axis_sizes.len() {
@@ -546,8 +557,8 @@ pub fn multi_index_to_flat(idx: &IndexFn, mi: &MultiIndex) -> Option<usize> {
             }
             Some(mi[0] as usize)
         }
-        IndexFn::Concatenation { segment_sizes } => {
-            let total: u64 = segment_sizes.iter().copied().sum();
+        IndexFn::Concatenation { .. } => {
+            let total = index_fn_size(idx);
             if mi.len() != 1 || mi[0] >= total {
                 return None;
             }
@@ -680,6 +691,7 @@ mod tests {
             ] {
                 let full: Vec<u64> = for_name(name)
                     .select(idx, total, None, None)
+                    .unwrap()
                     .iter()
                     .collect();
                 let mut sorted = full.clone();
@@ -830,7 +842,11 @@ mod tests {
                 };
                 let total = index_fn_size(&idx);
                 let strategy = for_name(name);
-                let full: Vec<u64> = strategy.select(&idx, total, None, None).iter().collect();
+                let full: Vec<u64> = strategy
+                    .select(&idx, total, None, None)
+                    .unwrap()
+                    .iter()
+                    .collect();
                 let mut sorted = full.clone();
                 sorted.sort_unstable();
                 assert_eq!(
@@ -838,10 +854,15 @@ mod tests {
                     (0..total).collect::<Vec<_>>(),
                     "{name:?} over {axis_sizes:?}"
                 );
-                let again: Vec<u64> = strategy.select(&idx, total, None, None).iter().collect();
+                let again: Vec<u64> = strategy
+                    .select(&idx, total, None, None)
+                    .unwrap()
+                    .iter()
+                    .collect();
                 assert_eq!(full, again, "{name:?} over {axis_sizes:?} is deterministic");
                 let past: Vec<u64> = strategy
                     .select(&idx, total, Some(total + 5), None)
+                    .unwrap()
                     .iter()
                     .collect();
                 assert_eq!(
@@ -866,8 +887,11 @@ mod tests {
                 let strategy = for_name(name);
                 let counts = (0..=total).filter(|n| *n <= 40 || total - n <= 8 || n % 251 == 0);
                 for n in counts {
-                    let cut: Vec<u64> =
-                        strategy.select(&idx, total, Some(n), None).iter().collect();
+                    let cut: Vec<u64> = strategy
+                        .select(&idx, total, Some(n), None)
+                        .unwrap()
+                        .iter()
+                        .collect();
                     assert_eq!(cut.len() as u64, n, "{name:?}/{n} over {axis_sizes:?}");
                     let mut sorted = cut.clone();
                     sorted.sort_unstable();
@@ -895,6 +919,7 @@ mod tests {
             let total = index_fn_size(&idx);
             let cut: Vec<u64> = for_name(name)
                 .select(&idx, total, Some(1000), None)
+                .unwrap()
                 .iter()
                 .collect();
             let set: std::collections::BTreeSet<u64> = cut.iter().copied().collect();

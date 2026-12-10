@@ -269,7 +269,7 @@ fn an_assigner_writes_the_inputs_it_was_bound_to() {
         k.set_inputs(&[1, 2, 3]);
         assert_eq!(ran(k.as_mut()), ["za", "zb", "zc"], "{engine}");
 
-        let mut drive = Assigner::bind(k.as_mut(), &["c", "a"], &["e"]).expect("its inputs");
+        let mut drive = Assigner::bind(k.as_mut(), &["c", "a"], &[], &["e"]).expect("its inputs");
         assert_eq!(drive.coordinates().len(), 2, "{engine}");
         drive.put(&[30, 10]);
         assert_eq!(
@@ -308,21 +308,21 @@ fn an_assigner_writes_the_inputs_it_was_bound_to() {
         // A name of the wrong kind, or of no input, binds nothing.
         assert!(
             matches!(
-                Assigner::bind(k.as_mut(), &["e"], &[]).err(),
+                Assigner::bind(k.as_mut(), &["e"], &[], &[]).err(),
                 Some(WriteError::ExternSlot { .. })
             ),
             "{engine}"
         );
         assert!(
             matches!(
-                Assigner::bind(k.as_mut(), &[], &["a"]).err(),
+                Assigner::bind(k.as_mut(), &[], &[], &["a"]).err(),
                 Some(WriteError::CoordinateSlot { .. })
             ),
             "{engine}"
         );
         assert!(
             matches!(
-                Assigner::bind(k.as_mut(), &["nope"], &[]).err(),
+                Assigner::bind(k.as_mut(), &["nope"], &[], &[]).err(),
                 Some(WriteError::UnknownWire { .. })
             ),
             "{engine}"
@@ -369,7 +369,7 @@ fn an_assigner_s_put_marks_the_union_of_its_coordinates_readers() {
         k.set_inputs(&[1, 2, 3]);
         assert_eq!(fired(k.as_mut()), ["zab", "zbc", "zc"], "{engine}");
 
-        let mut drive = Assigner::bind(k.as_mut(), &["a", "b"], &[]).expect("its inputs");
+        let mut drive = Assigner::bind(k.as_mut(), &["a", "b"], &[], &[]).expect("its inputs");
         drive.put(&[10, 20]);
         assert_eq!(
             fired(drive.kernel()),

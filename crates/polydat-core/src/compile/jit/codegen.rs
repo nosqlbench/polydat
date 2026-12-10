@@ -1123,8 +1123,9 @@ extern "C" fn jit_str_concat(
     })
 }
 
-/// `json_to_str` natively: the compact serialization straight into
-/// the entry, the bytes `serde_json::Value::to_string` produces.
+/// `json_to_str` natively, straight into the entry: a JSON string's
+/// own text, and the compact serialization of any other value, the
+/// bytes `serde_json::Value::to_string` produces for it.
 extern "C" fn jit_json_to_str(
     scratch: *mut crate::ast::ScratchBuf,
     base: u64,
@@ -1140,8 +1141,9 @@ extern "C" fn jit_json_to_str(
             crate::ast::Value::Json(j) => j.as_ref(),
             other => panic!("expected Json wire, got {other:?}"),
         };
-        write_str_entry(scratch, base, buffer, out_slot, |v| {
-            serde_json::to_writer(v, json).expect("a vector accepts every write")
+        write_str_entry(scratch, base, buffer, out_slot, |v| match json {
+            serde_json::Value::String(s) => v.extend_from_slice(s.as_bytes()),
+            other => serde_json::to_writer(v, other).expect("a vector accepts every write"),
         })
     })
 }
@@ -2427,8 +2429,9 @@ pub(crate) fn compile_jit_push_pull(
         core,
         input_dependents,
         slot_provenance,
-        changed_mask: crate::kernel::ProvMask::all_below(coord_count),
-        force_run: false,
+        // Nothing has run: the first guarded read runs its cone.
+        changed_mask: crate::kernel::ProvMask::empty(),
+        force_run: true,
     })
 }
 

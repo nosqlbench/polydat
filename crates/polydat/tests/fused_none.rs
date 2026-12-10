@@ -53,6 +53,18 @@ const UNSET_AT_BUILD: &str = "input cycle: u64\n\
                               text := format_u64(n, 10)\n\
                               tagged := str_concat(text, \"-x\")\n";
 
+/// By-reference outputs of every kind a typed evaluation writes: a JSON
+/// value (`j`), a vector (`v`), and a vector chosen by `default_or`
+/// (`w`), all in the run fed by `e`, beside a scalar read of the vector
+/// (`l`).
+const BY_REFERENCE: &str = "input cycle: u64\n\
+                            extern e: u64 = 3\n\
+                            h := hash(e + cycle)\n\
+                            j := to_json(h)\n\
+                            v := hash_vec(h, 4)\n\
+                            l := vec_len_f32(v)\n\
+                            w := default_or(v, hash_vec(1, 4))\n";
+
 /// The interpreter with cones off: no run is fused, so its answers are
 /// the un-fused ones.
 const REFERENCE: Engine = Engine::Interpreter(JitMode::Off);
@@ -448,5 +460,182 @@ fn a_by_reference_output_first_read_as_none_reads_its_value_after() {
             "on the fork, set",
         );
         assert_eq!(forked[0], Value::Str("10-x".into()), "{engine}");
+    }
+}
+
+/// A JSON value and a vector written by a typed evaluation are right,
+/// in a fused run (a native segment, an interpreter cone) and in a
+/// closure step: after the typed evaluation, on the native run that
+/// follows it, on a fork taken in either condition, and after
+/// `invalidate_all`. A debug build checks every reference pair against
+/// the scratch entry that owns it after each evaluation
+/// (compiled_handles.md S9(a)), so a pair a typed evaluation left
+/// pointing elsewhere fails here.
+#[test]
+fn a_json_value_and_a_vector_survive_the_typed_evaluation() {
+    let outputs = ["j", "v", "l", "w"];
+    for engine in engines() {
+        let mut want = kernel(BY_REFERENCE, REFERENCE);
+        let mut got = kernel(BY_REFERENCE, engine);
+        assert_fused(got.as_ref(), engine, &["j", "v", "l"]);
+        for k in [&mut want, &mut got] {
+            k.set_inputs(&[2]);
+        }
+        let set = same(want.as_mut(), got.as_mut(), &outputs, engine, "set");
+
+        for k in [&mut want, &mut got] {
+            k.set_input("e", Value::None).unwrap();
+        }
+        let cleared = same(want.as_mut(), got.as_mut(), &outputs, engine, "cleared");
+        assert_eq!(cleared[0].to_display_string(), "null", "{engine}: j");
+        assert_eq!(cleared[1], Value::None, "{engine}: v");
+        assert_eq!(cleared[2], Value::None, "{engine}: l");
+        assert!(
+            matches!(cleared[3], Value::VecF32(_)),
+            "{engine}: w is the fallback vector: {:?}",
+            cleared[3]
+        );
+        let mut want_fork = want.fork();
+        let mut got_fork = got.fork();
+
+        for k in [&mut want, &mut got] {
+            k.set_input("e", Value::U64(3)).unwrap();
+        }
+        let again = same(want.as_mut(), got.as_mut(), &outputs, engine, "set again");
+        assert_eq!(again, set, "{engine}: the native run after the typed one");
+        for k in [&mut want, &mut got] {
+            k.invalidate_all();
+        }
+        let invalidated = same(
+            want.as_mut(),
+            got.as_mut(),
+            &outputs,
+            engine,
+            "after invalidate_all",
+        );
+        assert_eq!(invalidated, set, "{engine}");
+
+        let forked = same(
+            want_fork.as_mut(),
+            got_fork.as_mut(),
+            &outputs,
+            engine,
+            "on the fork of the cleared kernel",
+        );
+        assert_eq!(forked, cleared, "{engine}");
+        for k in [&mut want_fork, &mut got_fork] {
+            k.set_input("e", Value::U64(3)).unwrap();
+        }
+        let forked = same(
+            want_fork.as_mut(),
+            got_fork.as_mut(),
+            &outputs,
+            engine,
+            "on the fork, set",
+        );
+        assert_eq!(forked, set, "{engine}");
+
+        // A fork of the kernel with values, cleared on its own.
+        let mut want_fork = want.fork();
+        let mut got_fork = got.fork();
+        drop(want);
+        drop(got);
+        for k in [&mut want_fork, &mut got_fork] {
+            k.set_input("e", Value::None).unwrap();
+        }
+        let forked = same(
+            want_fork.as_mut(),
+            got_fork.as_mut(),
+            &outputs,
+            engine,
+            "on a fork of the set kernel, cleared",
+        );
+        assert_eq!(forked, cleared, "{engine}");
+    }
+}
+
+/// A kernel a program creates starts with the program's `None`s: an
+/// extern at its default has its value, and one with no default has
+/// none, whatever the kernel that became the program had been set to
+/// (engines.md §3.5), on every engine that carries a `None`.
+#[test]
+fn a_created_kernel_starts_with_the_program_s_nones() {
+    let source = "input cycle: u64\n\
+                  extern label: str = \"x\"\n\
+                  extern n: u64\n\
+                  t := str_concat(label, \"-y\")\n\
+                  m := n + 1\n\
+                  d := default_or(n, 9)\n";
+    let outputs = ["t", "m", "d"];
+    let fresh = vec![Value::Str("x-y".into()), Value::None, Value::U64(9)];
+    for engine in engines() {
+        let mut k = kernel(source, engine);
+        let read =
+            |k: &mut dyn Kernel| -> Vec<Value> { outputs.iter().map(|o| k.pull(o)).collect() };
+        assert_eq!(read(k.as_mut()), fresh, "{engine}: as built");
+        // The source kernel's `label` cleared and `n` set: neither is the
+        // created kernel's.
+        k.set_input("label", Value::None).unwrap();
+        k.set_input("n", Value::U64(5)).unwrap();
+        assert_eq!(
+            read(k.as_mut()),
+            vec![Value::None, Value::U64(6), Value::U64(5)],
+            "{engine}: the source kernel"
+        );
+        let program = k.into_program();
+        let mut created = program.clone().create_kernel();
+        assert_eq!(read(created.as_mut()), fresh, "{engine}: a created kernel");
+        created.set_input("n", Value::U64(1)).unwrap();
+        assert_eq!(
+            read(created.as_mut()),
+            vec![Value::Str("x-y".into()), Value::U64(2), Value::U64(1)],
+            "{engine}: the created kernel with `n` set"
+        );
+        created.set_input("n", Value::None).unwrap();
+        assert_eq!(read(created.as_mut()), fresh, "{engine}: `n` cleared again");
+    }
+}
+
+/// `default_or`'s fallback is of the value's type: the assembler adapts
+/// a fallback of another type through the catalog, as it does any wire
+/// into a typed port (type_system.md §6.1), so every engine answers a
+/// value of the output's type, and refuses at the build a fallback the
+/// catalog cannot convert.
+#[test]
+fn default_or_answers_a_value_of_its_output_s_type() {
+    let cases: [(&str, &str, Value); 4] = [
+        ("extern rate: f64", "default_or(rate, 1)", Value::F64(1.0)),
+        ("extern b: bool", "default_or(b, 1)", Value::Bool(true)),
+        ("extern s: str", "default_or(s, 5)", Value::Str("5".into())),
+        ("extern w: u64", "default_or(w, 2 > 1)", Value::U64(1)),
+    ];
+    for (decl, call, fallback) in cases {
+        let source = format!("input cycle: u64\n{decl}\nscaled := {call}\n");
+        for engine in engines() {
+            let mut k = kernel(&source, engine);
+            assert_eq!(k.pull("scaled"), fallback, "{engine}: {call} unset");
+        }
+    }
+    // The value itself when it has one, through the same adapted node.
+    let source = "input cycle: u64\nextern rate: f64 = 2.5\nscaled := default_or(rate, 1)\n";
+    for engine in engines() {
+        let mut k = kernel(source, engine);
+        assert_eq!(k.pull("scaled"), Value::F64(2.5), "{engine}: set");
+    }
+    // No catalog entry turns a string into an `f64` inside a graph.
+    let source = "input cycle: u64\nextern f: f64\nscaled := default_or(f, \"str\")\n";
+    let mut every = engines();
+    if cfg!(feature = "jit") {
+        every.push(Engine::PureNative(Provenance::Auto));
+    }
+    for engine in every {
+        let refused = compile_polydat_with(source, engine)
+            .err()
+            .unwrap_or_else(|| panic!("{engine}: a str fallback for an f64 value builds"));
+        let message = refused.to_string();
+        assert!(
+            message.contains("str") && message.contains("f64"),
+            "{engine}: {message}"
+        );
     }
 }

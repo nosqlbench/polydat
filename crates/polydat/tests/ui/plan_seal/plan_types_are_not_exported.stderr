@@ -1,0 +1,35 @@
+error[E0603]: struct `PutPlan` is private
+ --> tests/ui/plan_seal/plan_types_are_not_exported.rs:4:23
+  |
+4 | use polydat::kernel::{PutPlan, ReadPlan, RegisterPutPlan};
+  |                       ^^^^^^^ private struct
+  |
+note: the struct `PutPlan` is defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/mod.rs
+  |
+  | pub(crate) use assign::{PutPlan, RegisterPutPlan};
+  |                         ^^^^^^^
+
+error[E0603]: struct `ReadPlan` is private
+ --> tests/ui/plan_seal/plan_types_are_not_exported.rs:4:32
+  |
+4 | use polydat::kernel::{PutPlan, ReadPlan, RegisterPutPlan};
+  |                                ^^^^^^^^ private struct
+  |
+note: the struct `ReadPlan` is defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/mod.rs
+  |
+  | pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet};
+  |                                        ^^^^^^^^
+
+error[E0603]: struct `RegisterPutPlan` is private
+ --> tests/ui/plan_seal/plan_types_are_not_exported.rs:4:42
+  |
+4 | use polydat::kernel::{PutPlan, ReadPlan, RegisterPutPlan};
+  |                                          ^^^^^^^^^^^^^^^ private struct
+  |
+note: the struct `RegisterPutPlan` is defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/mod.rs
+  |
+  | pub(crate) use assign::{PutPlan, RegisterPutPlan};
+  |                                  ^^^^^^^^^^^^^^^

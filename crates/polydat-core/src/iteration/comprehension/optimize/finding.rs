@@ -6,8 +6,9 @@
 //!
 //! A finding represents either "no rewrite applies" (empty) or
 //! "this rule rewrites C into the witness AST C'." Findings
-//! also carry a [`ComplexityDelta`] declaring the improvement
-//! the rewrite achieves in compute and/or memory complexity.
+//! also carry a [`ComplexityDelta`] declaring what the rewrite does
+//! to compute and memory, which must be one of the shapes
+//! [`ComplexityDelta::admission`] admits.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,12 @@ use crate::iteration::comprehension::ast::Comprehension;
 
 /// Identifier for each R-rule in the optimizer catalog
 /// (§10.2 + §10.10.3).
+///
+/// R3 and R7 are retired and have no variant; the other identifiers
+/// keep their numbers. R3 (an untruncated `Lex` order commuted with a
+/// filter) never fired, since R0a's I5 drops every such order first;
+/// R7 (an untruncated order under one that selects from the shape)
+/// dropped an order the evaluation already reads through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RuleId {
     /// Identity elimination: a singleton combinator or a trivial filter is dropped.
@@ -25,18 +32,13 @@ pub enum RuleId {
     R1,
     /// Push-down of a truncated order to an index-addressable child's closed form.
     R2,
-    /// An untruncated lexicographic order commutes with a filter.
-    R3,
     /// A filter distributes over a union.
     R4,
     /// A per-axis filter pushes down into a cartesian's axes.
     R5,
     /// A chain of filters folds into one.
     R6,
-    /// A chain of orders folds into one when the inner is untruncated
-    /// and the outer strategy selects from its input's shape.
-    R7,
-    // The catalog ends at R7 (comprehension_forms.md §14.1); R8–R10
+    // The catalog ends at R6 (comprehension_forms.md §14.1); R8–R10
     // name rewrites outside it, which no finding carries.
     /// Range narrowing from a bounded predicate; outside the catalog.
     R8,
@@ -56,7 +58,9 @@ pub struct ReducibilityFinding {
     /// Which rule fired (mirrors `reduction.rule` if it's a
     /// Rewrite). Useful for logging / diagnostics.
     pub rule: Option<RuleId>,
-    /// Asymptotic improvement of the witness over the input.
+    /// What the witness costs against the input, in a shape
+    /// [`ComplexityDelta::admission`] admits when the finding is
+    /// non-empty.
     pub improvement: ComplexityDelta,
 }
 
@@ -78,21 +82,37 @@ pub enum Reduction {
     },
 }
 
-/// Strict-improvement vector along the (compute, memory)
-/// dimensions (comprehension_forms.md §10.10.2 and §10.10.3's catalog
-/// table).
+/// What a rewrite does to the cost of evaluating the tree, along the
+/// (compute, memory) dimensions (comprehension_forms.md §10.10.2 and
+/// §10.10.3's catalog table).
 ///
-/// A non-empty finding must have at least one dimension
-/// `Less` and the other ≤ `Equal`. The optimizer rejects
-/// findings that are `Equal` on both dimensions.
+/// A delta states the worst case over the trees its finding is made
+/// for. Its fields are private, so a delta is one of the shapes its
+/// constructors make, and [`admission`](Self::admission) says which of
+/// them a non-empty finding may carry:
+///
+/// - **an improvement**: strictly less on one dimension and not more on
+///   the other;
+/// - **a declared trade**: strictly less compute for more memory, where
+///   the growth is a working set an op of the rewritten program declares
+///   with a bound the compiler derives from the source cardinalities
+///   (§9.3, §9.4 item 2). [`MemoryChange`] has no variant for a growth
+///   without such a bound, so no rule can declare one;
+/// - **a structural rewrite**: equal on both dimensions, made for the
+///   form it leaves: R4 leaves a filter over each member of a union for
+///   R5 and R6 to act on. It cannot loop, since every rewrite strictly
+///   decreases §10.6 property 3's measure.
+///
+/// The empty finding carries [`equal`](Self::equal), which is none of
+/// these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComplexityDelta {
-    /// How the compute cost of the witness compares to the input's.
-    pub compute_order: Ordering,
-    /// How its memory cost compares.
-    pub memory_order: Ordering,
-    /// Why the ordering holds.
-    pub rationale: &'static str,
+    compute_order: Ordering,
+    memory: MemoryChange,
+    /// Whether an `Equal`/`Equal` delta is a structural rewrite's,
+    /// which is admitted, rather than the empty finding's.
+    structural: bool,
+    rationale: &'static str,
 }
 
 /// Three-way asymptotic ordering for one complexity dimension.
@@ -106,55 +126,154 @@ pub enum Ordering {
     Greater,
 }
 
-impl ComplexityDelta {
-    /// Rule reduces compute, no change to memory.
-    pub fn less_compute() -> Self {
-        Self {
-            compute_order: Ordering::Less,
-            memory_order: Ordering::Equal,
-            rationale: "strictly less compute",
+/// How a rewrite changes the working sets the compiled program declares
+/// (comprehension_forms.md §9.3), in the worst case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryChange {
+    /// Less is declared.
+    Less,
+    /// No more is declared.
+    Equal,
+    /// More is declared: the rewritten program has a working set, of at
+    /// most `bound` tuples, larger than what the input declared in its
+    /// place. The compiler derives `bound` from the source
+    /// cardinalities. A growth whose bound is known only when the
+    /// program runs has no variant.
+    Declared {
+        /// The most tuples the working set that grows holds.
+        bound: u64,
+    },
+}
+
+impl MemoryChange {
+    /// The change from a working set of `before` tuples to one of
+    /// `after`, where `None` is a working set whose count is unknown
+    /// until the program runs.
+    ///
+    /// `None` when the change is a growth to a working set with no
+    /// bound: a rewrite that would make it is not admissible and does
+    /// not fire. Two unbounded working sets compare `Equal`, since one
+    /// replaces the other.
+    pub fn between(before: Option<u64>, after: Option<u64>) -> Option<MemoryChange> {
+        match (before, after) {
+            (None, None) => Some(MemoryChange::Equal),
+            (Some(_), None) => None,
+            (None, Some(_)) => Some(MemoryChange::Less),
+            (Some(b), Some(a)) => Some(match a.cmp(&b) {
+                std::cmp::Ordering::Less => MemoryChange::Less,
+                std::cmp::Ordering::Equal => MemoryChange::Equal,
+                std::cmp::Ordering::Greater => MemoryChange::Declared { bound: a },
+            }),
         }
     }
 
-    /// Rule reduces memory, no change to compute.
-    pub fn less_memory() -> Self {
+    /// The ordering this change is on the memory dimension.
+    pub fn order(self) -> Ordering {
+        match self {
+            MemoryChange::Less => Ordering::Less,
+            MemoryChange::Equal => Ordering::Equal,
+            MemoryChange::Declared { .. } => Ordering::Greater,
+        }
+    }
+}
+
+/// Which of the shapes a non-empty finding may carry a
+/// [`ComplexityDelta`] is (comprehension_forms.md §10.10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// Strictly less on one dimension, not more on the other.
+    Improvement,
+    /// Strictly less compute, for a working set declared with a bound
+    /// derived at compile time.
+    DeclaredTrade,
+    /// Equal on both dimensions; made for the form it leaves.
+    Structural,
+}
+
+impl ComplexityDelta {
+    /// Strictly less compute, with `memory` as the change to the
+    /// declared working sets: `Less` for less of both, `Equal` for less
+    /// compute alone, and `Declared` for the trade of
+    /// comprehension_forms.md §10.10.2.
+    pub fn less_compute(memory: MemoryChange, rationale: &'static str) -> Self {
+        Self {
+            compute_order: Ordering::Less,
+            memory,
+            structural: false,
+            rationale,
+        }
+    }
+
+    /// Strictly less memory, no change to compute.
+    pub fn less_memory(rationale: &'static str) -> Self {
         Self {
             compute_order: Ordering::Equal,
-            memory_order: Ordering::Less,
-            rationale: "strictly less memory",
+            memory: MemoryChange::Less,
+            structural: false,
+            rationale,
         }
     }
 
-    /// Rule reduces both compute and memory.
-    pub fn less_both() -> Self {
+    /// A structural rewrite: no change to either dimension, made for
+    /// the form it leaves.
+    pub fn structural(rationale: &'static str) -> Self {
         Self {
-            compute_order: Ordering::Less,
-            memory_order: Ordering::Less,
-            rationale: "strictly less compute and memory",
+            compute_order: Ordering::Equal,
+            memory: MemoryChange::Equal,
+            structural: true,
+            rationale,
         }
     }
 
-    /// No change in either dimension. Used for the empty
-    /// finding; the optimizer never produces a `Reduction`
-    /// with this delta.
+    /// No rewrite. The empty finding carries it, and no non-empty one
+    /// may.
     pub fn equal() -> Self {
         Self {
             compute_order: Ordering::Equal,
-            memory_order: Ordering::Equal,
-            rationale: "no asymptotic change",
+            memory: MemoryChange::Equal,
+            structural: false,
+            rationale: "no rewrite",
         }
     }
 
-    /// `true` if at least one dimension is strictly Less and
-    /// the other is at most Equal. Per comprehension_forms.md §10.10.2 this is
-    /// the condition for a non-empty finding to be valid.
-    pub fn is_strict_improvement(&self) -> bool {
-        matches!(
-            (self.compute_order, self.memory_order),
-            (Ordering::Less, Ordering::Less)
-                | (Ordering::Less, Ordering::Equal)
-                | (Ordering::Equal, Ordering::Less)
-        )
+    /// How the compute cost of the witness compares to the input's.
+    pub fn compute_order(&self) -> Ordering {
+        self.compute_order
+    }
+
+    /// How the declared memory of the witness compares to the input's.
+    pub fn memory_order(&self) -> Ordering {
+        self.memory.order()
+    }
+
+    /// The change to the declared working sets, with the bound of one
+    /// that grows.
+    pub fn memory(&self) -> MemoryChange {
+        self.memory
+    }
+
+    /// Why the orderings hold.
+    pub fn rationale(&self) -> &'static str {
+        self.rationale
+    }
+
+    /// Which admitted shape this delta is, or `None` when a non-empty
+    /// finding may not carry it (comprehension_forms.md §10.10.2).
+    pub fn admission(&self) -> Option<Admission> {
+        match (self.compute_order, self.memory) {
+            (Ordering::Less, MemoryChange::Less | MemoryChange::Equal)
+            | (Ordering::Equal, MemoryChange::Less) => Some(Admission::Improvement),
+            (Ordering::Less, MemoryChange::Declared { .. }) => Some(Admission::DeclaredTrade),
+            (Ordering::Equal, MemoryChange::Equal) if self.structural => {
+                Some(Admission::Structural)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a non-empty finding may carry this delta.
+    pub fn is_admissible(&self) -> bool {
+        self.admission().is_some()
     }
 }
 
@@ -162,12 +281,59 @@ impl ComplexityDelta {
 mod tests {
     use super::*;
 
+    /// Each constructor's delta is admitted as the shape it is, and the
+    /// empty finding's is not.
     #[test]
-    fn delta_strict_improvement_classifier() {
-        assert!(ComplexityDelta::less_compute().is_strict_improvement());
-        assert!(ComplexityDelta::less_memory().is_strict_improvement());
-        assert!(ComplexityDelta::less_both().is_strict_improvement());
-        assert!(!ComplexityDelta::equal().is_strict_improvement());
+    fn admission_admits_improvements_declared_trades_and_structural_rewrites() {
+        use MemoryChange::{Declared, Equal, Less};
+        let why = "test";
+        assert_eq!(
+            ComplexityDelta::less_compute(Equal, why).admission(),
+            Some(Admission::Improvement)
+        );
+        assert_eq!(
+            ComplexityDelta::less_compute(Less, why).admission(),
+            Some(Admission::Improvement)
+        );
+        assert_eq!(
+            ComplexityDelta::less_memory(why).admission(),
+            Some(Admission::Improvement)
+        );
+        let trade = ComplexityDelta::less_compute(Declared { bound: 12 }, why);
+        assert_eq!(trade.admission(), Some(Admission::DeclaredTrade));
+        assert_eq!(trade.compute_order(), Ordering::Less);
+        assert_eq!(trade.memory_order(), Ordering::Greater);
+        assert_eq!(trade.memory(), Declared { bound: 12 });
+        assert_eq!(
+            ComplexityDelta::structural(why).admission(),
+            Some(Admission::Structural)
+        );
+        assert_eq!(ComplexityDelta::equal().admission(), None);
+        assert!(!ComplexityDelta::equal().is_admissible());
+    }
+
+    /// A growth to a working set with no bound is no change a rule can
+    /// declare; every other pair of working sets is one.
+    #[test]
+    fn a_memory_change_is_declared_only_with_a_bound() {
+        assert_eq!(MemoryChange::between(Some(3), None), None);
+        assert_eq!(MemoryChange::between(None, None), Some(MemoryChange::Equal));
+        assert_eq!(
+            MemoryChange::between(None, Some(9)),
+            Some(MemoryChange::Less)
+        );
+        assert_eq!(
+            MemoryChange::between(Some(9), Some(3)),
+            Some(MemoryChange::Less)
+        );
+        assert_eq!(
+            MemoryChange::between(Some(3), Some(3)),
+            Some(MemoryChange::Equal)
+        );
+        assert_eq!(
+            MemoryChange::between(Some(3), Some(9)),
+            Some(MemoryChange::Declared { bound: 9 })
+        );
     }
 
     #[test]

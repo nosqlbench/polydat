@@ -172,6 +172,10 @@ struct HybridCore {
     /// Per declared output, its slot, type, and cone, resolved on the
     /// first index-keyed pull (`pull_at`, runtime_model.md §6).
     resolved_outputs: Vec<Option<ResolvedOutput>>,
+    /// Per output name, its index among the declared outputs, found on
+    /// the first pull by name: what a pull by name resolves its name
+    /// through, once, before it takes the path of a pull by index.
+    output_positions: std::collections::HashMap<String, usize>,
     /// Keep source nodes alive so JIT-baked pointers remain valid.
     nodes: std::sync::Arc<Vec<Box<dyn PolydatNode>>>,
     /// The coordinates set through the `Kernel` trait, pending
@@ -250,6 +254,7 @@ impl Clone for HybridCore {
             externs: self.externs.clone(),
             traversals: self.traversals.clone(),
             resolved_outputs: self.resolved_outputs.clone(),
+            output_positions: self.output_positions.clone(),
             nodes: self.nodes.clone(),
             drive: self.drive.clone(),
             none: self.none.clone(),
@@ -315,9 +320,21 @@ impl HybridCore {
     /// bodies.
     #[inline]
     fn step_can_fail(&self, i: usize) -> bool {
+        self.step_can_fail_when(i, self.any_none)
+    }
+
+    /// [`Self::step_can_fail`] with the presence of a `None` given
+    /// (`any_none`: some slot holds one) and not read from the kernel
+    /// as it is now: a plan made once for many reads asks both ways.
+    #[inline]
+    fn step_can_fail_when(&self, i: usize, any_none: bool) -> bool {
+        // Without native code there is no segment, and `any_none` has
+        // nothing to decide.
+        #[cfg(not(feature = "jit"))]
+        let _ = any_none;
         match &self.steps[i] {
             #[cfg(feature = "jit")]
-            HybridStep::Jit(seg) => seg.fallible || (self.any_none && seg.none_path.is_some()),
+            HybridStep::Jit(seg) => seg.fallible || (any_none && seg.none_path.is_some()),
             _ => true,
         }
     }
@@ -392,19 +409,34 @@ impl HybridCore {
                 if self.clean[i] && !never {
                     continue;
                 }
+                self.cur_step = i;
+                run_hybrid_step(
+                    step,
+                    &self.nodes,
+                    true,
+                    &mut self.buffer,
+                    &mut self.none,
+                    &mut self.gather_buf,
+                    &mut self.scatter_buf,
+                    &mut self.scratch,
+                );
+                // Current once it has run: a side channel that fails
+                // stays not current and runs again at the next read
+                // (engines.md §3.5).
                 self.clean[i] = !never;
+            } else {
+                self.cur_step = i;
+                run_hybrid_step(
+                    step,
+                    &self.nodes,
+                    true,
+                    &mut self.buffer,
+                    &mut self.none,
+                    &mut self.gather_buf,
+                    &mut self.scatter_buf,
+                    &mut self.scratch,
+                );
             }
-            self.cur_step = i;
-            run_hybrid_step(
-                step,
-                &self.nodes,
-                true,
-                &mut self.buffer,
-                &mut self.none,
-                &mut self.gather_buf,
-                &mut self.scatter_buf,
-                &mut self.scratch,
-            );
         }
         self.all_ran = true;
     }
@@ -476,48 +508,29 @@ pub struct HybridKernelRaw {
 }
 
 impl HybridKernelRaw {
-    crate::compile::kernel_accessors!(set_coords);
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    crate::compile::kernel_accessors!();
+    /// The `Kernel` trait put a coordinate. This kernel keeps no
+    /// pull-side guard, so there is nothing to note.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.core.dirty_input(i);
-    }
+    fn note_put(&mut self) {}
 
-    /// The coordinates in `mask` were put. This kernel keeps no
-    /// changed-input mask, so there is nothing to note.
+    /// The slot surface put the coordinate at `slot`. This kernel keeps
+    /// no changed-input mask, so there is nothing to note.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        let _ = mask;
-    }
+    fn note_slot_put(&mut self, _slot: usize) {}
 
-    /// The coordinates, written. Putting a value is a change of the
-    /// register whatever the value, so each one written invalidates its
-    /// dependents through the plan, with no comparison against the
-    /// value replaced.
-    #[inline]
-    fn set_coords(&mut self, coords: &[u64]) {
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
-    }
-
-    /// Evaluate all hybrid steps unconditionally: a new round.
+    /// Evaluate all hybrid steps unconditionally, a put of each
+    /// coordinate `coords` reaches: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_coords(coords);
+        self.put_slot_coords(coords);
         eval_all_hybrid_steps(&mut self.core);
     }
 
-    /// Set an extern by name, as `PolydatState::set_input` does on the
-    /// interpreter. Every run evaluates everything, so it takes effect
-    /// at the next run.
-    pub fn set_input(
+    /// Write an extern by name, whatever its kind: the typed write under
+    /// the const guard of `set_input`. Every run evaluates everything,
+    /// so it takes effect at the next run.
+    fn write_extern(
         &mut self,
         name: &str,
         value: crate::ast::Value,
@@ -525,8 +538,8 @@ impl HybridKernelRaw {
         self.core.set_extern(name, value).map(|_| ())
     }
 
-    /// [`Self::set_input`] by input index.
-    pub fn set_input_at(
+    /// [`Self::write_extern`] by input index.
+    fn write_extern_at(
         &mut self,
         index: usize,
         value: crate::ast::Value,
@@ -556,8 +569,8 @@ impl HybridKernelRaw {
 
 // ═══════════════════════════════════════════════════════════════
 // Pull: cone guard only, no per-step skip.
-// set_inputs tracks changed_mask. eval_for_slot checks the cone
-// then runs ALL steps if dirty.
+// The slot surface's puts join changed_mask. eval_for_slot checks
+// the cone, then runs ALL steps if a put reaches it.
 // ═══════════════════════════════════════════════════════════════
 
 /// Hybrid kernel with pull-side cone guard.
@@ -569,74 +582,72 @@ impl HybridKernelRaw {
 pub struct HybridKernelPull {
     core: HybridCore,
     slot_provenance: Vec<crate::kernel::ProvMask>,
+    /// The coordinates the slot surface put since the last evaluation
+    /// of every step: what the cone guard of `eval_for_slot` tests a
+    /// slot's provenance against.
     changed_mask: crate::kernel::ProvMask,
-    /// Set by `set_input`: an extern changed, so the next evaluation
-    /// runs whatever the cone guard says.
+    /// Something the mask does not hold changed since the last
+    /// evaluation of every step: an extern, a coordinate the `Kernel`
+    /// trait put, or nothing evaluated yet. The next guarded
+    /// evaluation runs whatever the mask says.
     force_run: bool,
 }
 
 impl HybridKernelPull {
-    crate::compile::kernel_accessors!(set_inputs);
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    crate::compile::kernel_accessors!();
+    /// The `Kernel` trait put a coordinate: the next guarded evaluation
+    /// runs. The trait's reads do not consult the guard, so its puts
+    /// keep no mask.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.changed_mask.set(i);
-        self.core.dirty_input(i);
+    fn note_put(&mut self) {
+        self.force_run = true;
     }
 
-    /// The coordinates in `mask` were put: they join the changed-input
-    /// mask.
+    /// The slot surface put the coordinate at `slot`: it joins the
+    /// changed-input mask.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        self.changed_mask.union_with(mask);
+    fn note_slot_put(&mut self, slot: usize) {
+        self.changed_mask.set(slot);
     }
 
-    /// Track which inputs were written (for the cone guard), and
-    /// invalidate their dependents through the plan, as in every mode.
-    /// A write is a change whatever the value.
+    /// Every step ran: nothing is changed since.
     #[inline]
-    fn set_inputs(&mut self, coords: &[u64]) {
+    fn evaluated(&mut self) {
         self.changed_mask.clear();
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
+        self.force_run = false;
     }
 
-    /// Evaluate all steps (no cone guard): a new round.
+    /// Evaluate all steps (no cone guard), a put of each coordinate
+    /// `coords` reaches: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_inputs(coords);
-        self.force_run = false;
+        self.put_slot_coords(coords);
         eval_all_hybrid_steps(&mut self.core);
+        self.evaluated();
     }
 
-    /// Cone guard: if the output's cone is clean, skip eval entirely.
-    /// Otherwise run ALL steps (no per-step skip).
+    /// Cone guard: if no input in the output's provenance changed
+    /// since every step last ran, the slot is current and nothing
+    /// runs. Otherwise run ALL steps (no per-step skip).
     #[inline]
     pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.set_inputs(coords);
+        self.put_slot_coords(coords);
         if !self.force_run
             && slot < self.slot_provenance.len()
             && !self.slot_provenance[slot].intersects(&self.changed_mask)
         {
             return self.core.buffer[slot];
         }
-        self.force_run = false;
         eval_all_hybrid_steps(&mut self.core);
+        self.evaluated();
         self.core.buffer[slot]
     }
 
-    /// Set an extern by name, as `PolydatState::set_input` does on the
-    /// interpreter. Every kind is written through at once, and the
-    /// next run runs whatever the cone guard says.
-    pub fn set_input(
+    /// Write an extern by name, whatever its kind: the typed write under
+    /// the const guard of `set_input`. Every kind is written through at
+    /// once, and the next guarded run runs whatever the mask says.
+    fn write_extern(
         &mut self,
         name: &str,
         value: crate::ast::Value,
@@ -646,8 +657,8 @@ impl HybridKernelPull {
         Ok(())
     }
 
-    /// [`Self::set_input`] by input index.
-    pub fn set_input_at(
+    /// [`Self::write_extern`] by input index.
+    fn write_extern_at(
         &mut self,
         index: usize,
         value: crate::ast::Value,
@@ -686,19 +697,24 @@ impl HybridKernelPull {
 pub struct HybridKernelPushPull {
     core: HybridCore,
     slot_provenance: Vec<crate::kernel::ProvMask>,
+    /// The coordinates the slot surface put since the last evaluation
+    /// of every step: what the cone guard of `eval_for_slot` tests a
+    /// slot's provenance against.
     changed_mask: crate::kernel::ProvMask,
-    /// Set by `set_input`: an extern changed, so the next evaluation
-    /// runs whatever the cone guard says.
+    /// Something the mask does not hold changed since the last
+    /// evaluation of every step: an extern, a coordinate the `Kernel`
+    /// trait put, or nothing evaluated yet. The next guarded
+    /// evaluation runs whatever the mask says.
     force_run: bool,
 }
 
 impl HybridKernelPushPull {
-    crate::compile::kernel_accessors!(set_inputs);
-    /// Set an extern by name, as `PolydatState::set_input` does on the
-    /// interpreter. Every kind is written through at once. Every step
-    /// downstream of the extern reruns, and the next evaluation runs
-    /// whatever the cone guard says.
-    pub fn set_input(
+    crate::compile::kernel_accessors!();
+    /// Write an extern by name, whatever its kind: the typed write under
+    /// the const guard of `set_input`. Every kind is written through at
+    /// once. Every step downstream of the extern reruns, and the next
+    /// guarded evaluation runs whatever the mask says.
+    fn write_extern(
         &mut self,
         name: &str,
         value: crate::ast::Value,
@@ -708,8 +724,8 @@ impl HybridKernelPushPull {
         Ok(())
     }
 
-    /// [`Self::set_input`] by input index.
-    pub fn set_input_at(
+    /// [`Self::write_extern`] by input index.
+    fn write_extern_at(
         &mut self,
         index: usize,
         value: crate::ast::Value,
@@ -719,58 +735,52 @@ impl HybridKernelPushPull {
         Ok(())
     }
 
-    /// Put coordinate `i`: the register takes `c` and its dependents
-    /// are not current, whatever value it held.
+    /// The `Kernel` trait put a coordinate: the next guarded evaluation
+    /// runs. The trait's reads do not consult the guard, so its puts
+    /// keep no mask.
     #[inline]
-    fn put_coord(&mut self, i: usize, c: u64) {
-        self.core.buffer[i] = c;
-        self.changed_mask.set(i);
-        self.core.dirty_input(i);
+    fn note_put(&mut self) {
+        self.force_run = true;
     }
 
-    /// The coordinates in `mask` were put: they join the changed-input
-    /// mask.
+    /// The slot surface put the coordinate at `slot`: it joins the
+    /// changed-input mask.
     #[inline]
-    fn note_put(&mut self, mask: &crate::kernel::ProvMask) {
-        self.changed_mask.union_with(mask);
+    fn note_slot_put(&mut self, slot: usize) {
+        self.changed_mask.set(slot);
     }
 
-    /// Track which inputs changed and dirty affected steps.
+    /// Every step ran: nothing is changed since.
     #[inline]
-    fn set_inputs(&mut self, coords: &[u64]) {
+    fn evaluated(&mut self) {
         self.changed_mask.clear();
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
+        self.force_run = false;
     }
 
-    /// Evaluate with push-side step skip (no cone guard): a new round.
+    /// Evaluate with push-side step skip (no cone guard), a put of
+    /// each coordinate `coords` reaches: a new round.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_inputs(coords);
-        self.force_run = false;
+        self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
+        self.evaluated();
     }
 
     /// Cone guard + push-side skip: the full optimization.
     #[inline]
     pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.set_inputs(coords);
+        self.put_slot_coords(coords);
         if !self.force_run
             && slot < self.slot_provenance.len()
             && !self.slot_provenance[slot].intersects(&self.changed_mask)
         {
             return self.core.buffer[slot];
         }
-        self.force_run = false;
         self.core.drive.stale = true;
         self.core.eval_all();
+        self.evaluated();
         self.core.buffer[slot]
     }
 
@@ -886,6 +896,7 @@ pub(crate) fn build_hybrid(
     constant: Vec<bool>,
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
+    folds: Option<crate::compile::fold::FoldSites>,
 ) -> Result<HybridKernelPushPull, crate::KernelError> {
     // A native segment's place is taken in step order and filled once
     // every segment is compiled, all of them into one module.
@@ -1206,6 +1217,7 @@ pub(crate) fn build_hybrid(
         volatile,
         attribution,
         node_step,
+        folds,
     )
 }
 
@@ -1307,6 +1319,7 @@ pub(crate) fn build_hybrid(
     constant: Vec<bool>,
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
+    folds: Option<crate::compile::fold::FoldSites>,
 ) -> Result<HybridKernelPushPull, crate::KernelError> {
     let mut steps: Vec<HybridStep> = Vec::new();
     let mut scratch: Vec<crate::ast::ScratchBuf> = Vec::new();
@@ -1375,6 +1388,7 @@ pub(crate) fn build_hybrid(
         volatile,
         attribution,
         node_step,
+        folds,
     )
 }
 
@@ -1510,6 +1524,7 @@ fn build_pushpull_from_steps(
     volatile: Vec<bool>,
     attribution: std::sync::Arc<crate::compile::Attribution>,
     node_step: Vec<usize>,
+    folds: Option<crate::compile::fold::FoldSites>,
 ) -> Result<HybridKernelPushPull, crate::KernelError> {
     let step_count = steps.len();
     debug_assert_eq!(node_step.len(), nodes.len());
@@ -1604,6 +1619,7 @@ fn build_pushpull_from_steps(
             externs,
             traversals: Vec::new().into(),
             resolved_outputs: Vec::new(),
+            output_positions: std::collections::HashMap::new(),
             nodes: std::sync::Arc::new(Vec::new()),
             drive: crate::compile::Drive {
                 coords: Vec::new(),
@@ -1630,16 +1646,50 @@ fn build_pushpull_from_steps(
             constant_steps: constants.as_slice().into(),
         },
         slot_provenance,
-        changed_mask: crate::kernel::ProvMask::all_below(coord_count), // all dirty on first eval
-        force_run: false,
+        changed_mask: crate::kernel::ProvMask::empty(),
+        force_run: true,
     };
     kernel.core.publish_scratch_refs();
     // The compile-constant fold of the runtime model, on this engine: a
     // step no input reaches runs at build, once, and is current from
     // then on, so what is knowable at build is known at build and fails
     // at build.
+    //
+    // A source is folded once, by the first program built from it: a
+    // step whose every node the source's fold record holds takes the
+    // recorded values and does not run, and the nodes of a step that
+    // does run are recorded. A constant step is a closure step of one
+    // node or a native segment of constant nodes alone.
     kernel.core.begin_epoch();
-    kernel.core.fold_steps(&constants)?;
+    let mut run: Vec<usize> = Vec::with_capacity(constants.len());
+    if let Some(folds) = &folds {
+        let mut step_nodes: Vec<Vec<usize>> = vec![Vec::new(); step_count];
+        for (n, &s) in node_step.iter().enumerate() {
+            step_nodes[s].push(n);
+        }
+        for &i in &constants {
+            let core = &mut kernel.core;
+            if folds.seed(
+                &step_nodes[i],
+                &mut core.buffer,
+                &mut core.scratch,
+                &core.ref_scratch,
+            ) {
+                core.ran[i] = core.epoch;
+                core.clean[i] = true;
+            } else {
+                run.push(i);
+            }
+        }
+        kernel.core.fold_steps(&run)?;
+        for &i in &run {
+            for &n in &step_nodes[i] {
+                folds.record(n, &kernel.core.buffer, Some(&kernel.core.none));
+            }
+        }
+    } else {
+        kernel.core.fold_steps(&constants)?;
+    }
     kernel.core.drive.stale = true;
     Ok(kernel)
 }
@@ -1672,18 +1722,16 @@ impl HybridKernelRaw {
 }
 
 impl HybridKernelPull {
-    /// The next evaluation runs whatever the cone guard says.
+    /// The next guarded evaluation runs whatever the mask says.
     fn mark_all_dirty(&mut self) {
-        self.changed_mask = crate::kernel::ProvMask::all_below(self.core.coord_count);
         self.force_run = true;
     }
 }
 
 impl HybridKernelPushPull {
-    /// The next evaluation runs whatever the cone guard says; the
+    /// The next guarded evaluation runs whatever the mask says; the
     /// caller marks the steps not current (`HybridCore::invalidate_all`).
     fn mark_all_dirty(&mut self) {
-        self.changed_mask = crate::kernel::ProvMask::all_below(self.core.coord_count);
         self.force_run = true;
     }
 
@@ -1700,12 +1748,11 @@ impl HybridKernelPushPull {
         let mut core = self.core;
         core.set_use_clean(false);
         core.engine = Engine::Native(Provenance::Pull);
-        let changed_mask = crate::kernel::ProvMask::all_below(core.coord_count);
         HybridKernelPull {
             core,
             slot_provenance: self.slot_provenance,
-            changed_mask,
-            force_run: false,
+            changed_mask: crate::kernel::ProvMask::empty(),
+            force_run: true,
         }
     }
 }

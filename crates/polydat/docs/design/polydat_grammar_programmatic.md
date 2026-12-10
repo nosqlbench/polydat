@@ -324,8 +324,11 @@ There are two constructors, and both produce the same `TileDef`:
 - `TileDef::from_pieces(name, encoding, options, body_kind, pieces, span)`
   takes pieces already built and cannot fail.
 
-`parse_template(text, options, span)` parses a *fragment* of template
-text into pieces, which can be concatenated with hand-built ones, so a
+`parse_template(text, encoding, options, span)` parses a *fragment* of
+template text, for a tile of `encoding` (`None` is `text`; under `json`
+a directive inside a JSON string has a header written as JSON string
+text, [Polytile](polytile.md) §2.2), into pieces, which can be
+concatenated with hand-built ones, so a
 template can be assembled from text, from pieces, or from any mixture in
 any order ([Polytile](polytile.md) §5.7). `body_text()` returns the body
 as canonical text: each hole is printed as its expression, type, format,

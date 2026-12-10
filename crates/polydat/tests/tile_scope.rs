@@ -443,3 +443,348 @@ fn every_engine_writes_an_unspecified_none_hole_the_same() {
     );
     render_on(&src, &none_engines());
 }
+
+/// A hole of an `instring` tile stands where its static text leaves the
+/// JSON string state, which begins inside a string (polytile.md §4.3):
+/// after text that closes the string it is at a value position, where a
+/// `None` writes `null`, and in a projection body the state at the
+/// directive carries in.
+#[test]
+fn an_instring_hole_after_a_closed_string_is_at_a_value_position() {
+    let src = "input cycle: u64\nextern unset_s: str\ntile t : json (instring) := <<<x\", \"h1\": ${unset_s}, \"h2\": \"in ${unset_s} string\", \"p\": [@for k in 1..3 {\"in ${unset_s}\", ${unset_s}}]>>>\n";
+    assert_eq!(
+        render_on(src, &none_engines()),
+        r#"x", "h1": null, "h2": "in  string", "p": ["in ", null,"in ", null]"#
+    );
+}
+
+/// What a `json` tile `[<cell>]` in the body of a `for` statement over
+/// `comprehension` renders per activation, at cycle 1 on `engine`, or
+/// the first activation's error.
+fn for_tuples(
+    preamble: &str,
+    comprehension: &str,
+    cell: &str,
+    engine: Engine,
+) -> Result<Vec<String>, String> {
+    let src = format!("{preamble}for {comprehension} {{\n  tile cell : json := [{cell}]\n}}\n");
+    let mut k = compile(&src, engine);
+    k.set_inputs(&[1]);
+    let mut stream = k
+        .traverse(0)
+        .unwrap_or_else(|e| panic!("{engine}: `for {comprehension}`: {e}"));
+    let mut cells = Vec::new();
+    loop {
+        match stream.advance() {
+            Ok(Some(mut activation)) => activation
+                .for_each_cycle(|_, body| cells.push(body.pull("cell").to_display_string())),
+            Ok(None) => return Ok(cells),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// The wires the comprehensions of the tuple tests read: two scalars,
+/// two integer vectors, a float vector and a string of tokens.
+const TUPLE_PREAMBLE: &str = "input cycle: u64\n\
+    a := cycle + 5\n\
+    b := cycle + 50\n\
+    xs := str_to_vec_i64(\"[1, 2]\")\n\
+    ys := str_to_vec_i64(\"[7, 8, 9]\")\n\
+    fs := str_to_vec_f64(\"[0.5, 1.5]\")\n\
+    extern words: str = \"3, 4\"\n";
+
+/// A projection's tuples are the tuples a `for` statement over the same
+/// comprehension yields, on every engine (polytile.md §5.4): a clause
+/// whose source is a wire of the scope reads its own wire wherever it
+/// stands, so the arms of a union, which bind the same names, two
+/// clauses of one product, and a name repeated in one arm each read
+/// the wire written for them.
+#[test]
+fn a_projection_yields_the_tuples_a_for_yields_on_every_engine() {
+    // (comprehension, the cell each tuple renders)
+    let cases: &[(&str, &str)] = &[
+        // The lead: a union over two scalar wires.
+        ("[ for x in a, for x in b ]", "${x}"),
+        // A union over two vector wires, and with the arms as
+        // placeholders.
+        ("[ for k in xs, for k in ys ]", "${k}"),
+        ("[ for k in {xs}, for k in {ys} ]", "${k}"),
+        // A union of two generator calls, and of a generator call
+        // with a wire. A `for` takes a generator call whose arguments
+        // are constants.
+        (
+            "[ for k in hash_range(7, 100), for k in hash_range(8, 100) ]",
+            "${k}",
+        ),
+        ("[ for k in hash_range(7, 100), for k in a ]", "${k}"),
+        // A union of three arms, a literal one between two wires.
+        ("[ for k in a, for k in 1..3, for k in b ]", "${k}"),
+        // A union whose second arm's values the first arm's element
+        // type takes: `u64` values in an `i64` element.
+        ("[ for k in xs, for k in 0..2 ]", "${k}"),
+        // A union whose arms are products over wires.
+        ("[ for k in xs, j in a, for k in ys, j in b ]", "${k}, ${j}"),
+        // A union under a filter and under an order.
+        ("[ for k in xs, for k in ys ] where {k} > 1", "${k}"),
+        ("[ for k in xs, for k in ys ] order lex/3", "${k}"),
+        // A product with two generator clauses, and with three.
+        ("p in xs, q in ys", "${p}, ${q}"),
+        ("p in a, q in b, r in xs", "${p}, ${q}, ${r}"),
+        // Repeated names, which make a union of the runs they start,
+        // each clause its own wire.
+        ("k in a, j in 1..3, k in b, j in 5..7", "${k}, ${j}"),
+        ("k in a, j in xs, k in b, j in ys", "${k}, ${j}"),
+        // A clause that reads an earlier clause's element, beside one
+        // that reads the scope.
+        ("p in 1..3, q in p, r in fs", "${p}, ${q}, ${r}"),
+        // Tokens of a string beside a vector.
+        ("[ for k in words, for k in fs ]", "${k}"),
+        // A zip of two ranges beside a generator clause.
+        ("(p, q) in (0..3, 5..8), r in xs", "${p}, ${q}, ${r}"),
+    ];
+    for &(comprehension, cell) in cases {
+        let tile =
+            format!("{TUPLE_PREAMBLE}tile t : json := [@for {comprehension} {{ [{cell}] }}]\n");
+        let projected = render(&tile);
+        for engine in engines() {
+            let tuples = for_tuples(TUPLE_PREAMBLE, comprehension, cell, engine)
+                .unwrap_or_else(|e| panic!("{engine}: `for {comprehension}`: {e}"));
+            assert_eq!(
+                format!("[{}]", tuples.join(",")),
+                projected,
+                "{engine}: `for {comprehension}` against the projection"
+            );
+        }
+    }
+    // The lead's bytes at cycle 1, and the vector union's.
+    let lead = format!("{TUPLE_PREAMBLE}tile t := \"@for [for x in a, for x in b] {{${{x}} }}\"\n");
+    assert_eq!(render(&lead), "651");
+    let vectors = format!(
+        "{TUPLE_PREAMBLE}tile t : json := [ @for [ for k in xs, for k in ys ] {{ ${{k}} }} ]\n"
+    );
+    assert_eq!(render(&vectors), "[ 1,2,7,8,9 ]");
+}
+
+/// A projection nested in a projection body reads its own wires by
+/// clause too, one and two levels down, on every engine.
+#[test]
+fn a_nested_projection_over_a_union_reads_each_arm_s_wire() {
+    let src = format!(
+        "{TUPLE_PREAMBLE}tile t : json := [ @for p in xs {{ [ @for [ for k in xs, for k in ys ] {{ \"${{p}}-${{k}}\" }} ] }} ]\n"
+    );
+    assert_eq!(
+        render(&src),
+        "[ [ \"1-1\",\"1-2\",\"1-7\",\"1-8\",\"1-9\" ],[ \"2-1\",\"2-2\",\"2-7\",\"2-8\",\"2-9\" ] ]"
+    );
+    let src = format!(
+        "{TUPLE_PREAMBLE}tile t : json := [ @for p in 1..2 {{ [ @for q in xs {{ [ @for [ for k in {{a}}, for k in {{b}} ] {{ ${{k}} }} ] }} ] }} ]\n"
+    );
+    assert_eq!(render(&src), "[ [ [ 6,51 ],[ 6,51 ] ] ]");
+}
+
+/// A union an arm of which yields values the element's type never takes
+/// is refused at build on every engine, naming the element, both types
+/// and the arm, since a `for` over it fails every activation of that
+/// arm; a union whose arm yields values typed as they are read binds
+/// each tuple as a `for` binds each activation, and a token the
+/// element does not take fails the tile with the error that activation
+/// gets.
+#[test]
+fn a_union_whose_arms_yield_different_types_is_bound_as_a_for_binds_it() {
+    let preamble = "input cycle: u64\nivec := str_to_vec_i64(\"[7, 8]\")\n";
+    for (comprehension, element, first, arm, second) in [
+        ("[ for k in 0..2, for k in ivec ]", "k", "u64", 2, "i64"),
+        ("[ for k in 0..2, for k in 0.5, 1.5 ]", "k", "u64", 2, "f64"),
+        (
+            "[ for k in load, read, for k in 1..3 ]",
+            "k",
+            "str",
+            2,
+            "u64",
+        ),
+        (
+            "[ for k in 0..2, for k in 3..4, for k in true ]",
+            "k",
+            "u64",
+            3,
+            "bool",
+        ),
+    ] {
+        // What `for` does with it: every activation of the arm fails.
+        let failed = for_tuples(preamble, comprehension, "${k}", engines()[0])
+            .expect_err("the `for` fails an activation");
+        assert!(
+            failed.contains("type mismatch writing to slot 'k'"),
+            "{failed}"
+        );
+        let tile = format!("{preamble}tile t : json := [ @for {comprehension} {{ ${{k}} }} ]\n");
+        let want = format!(
+            "element '{element}' is {first}, the type the union's first arm gives it, and arm {arm} yields {second} values"
+        );
+        for engine in engines() {
+            match compile_polydat_with(&tile, engine) {
+                Ok(_) => panic!("{engine}: `{comprehension}` compiled"),
+                Err(e) => {
+                    let e = e.to_string();
+                    assert!(e.contains("tile 't'") && e.contains(&want), "{engine}: {e}");
+                }
+            }
+        }
+    }
+    // Tokens are typed as they are read: numbers an integer element
+    // takes render as `for` binds them, and a word fails the tile as
+    // it fails the `for`'s activation.
+    let numbers = "input cycle: u64\nextern words: str = \"3, 4\"\n";
+    let comprehension = "[ for k in 0..2, for k in words ]";
+    let tile = format!("{numbers}tile t : json := [@for {comprehension} {{ [${{k}}] }}]\n");
+    let projected = render(&tile);
+    assert_eq!(projected, "[[0],[1],[3],[4]]");
+    for engine in engines() {
+        let tuples = for_tuples(numbers, comprehension, "${k}", engine).unwrap();
+        assert_eq!(format!("[{}]", tuples.join(",")), projected, "{engine}");
+    }
+    let word = "input cycle: u64\nextern words: str = \"3, x\"\n";
+    let failed = for_tuples(word, comprehension, "${k}", engines()[0]).unwrap_err();
+    let mismatch = "type mismatch writing to slot 'k': expected U64, got Str";
+    assert!(failed.contains(mismatch), "{failed}");
+    // The extern is read per render, so the tuple fails the render, the
+    // way any node's failure does.
+    let tile = format!("{word}tile t : json := [ @for {comprehension} {{ ${{k}} }} ]\n");
+    for engine in engines() {
+        let mut k = compile(&tile, engine);
+        k.set_inputs(&[1]);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("t")))
+            .expect_err("the word is not bound");
+        let text = failed
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| failed.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(text.contains(mismatch), "{engine}: {text}");
+    }
+}
+
+/// The tile `t` of `src` at each of `cycles`, joined by `|`, the same
+/// on every engine.
+fn render_cycles(src: &str, cycles: &[u64]) -> String {
+    let mut rendered: Option<String> = None;
+    for engine in engines() {
+        let mut k = compile(src, engine);
+        let text = cycles
+            .iter()
+            .map(|&c| {
+                k.set_inputs(&[c]);
+                k.pull("t").to_display_string()
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        match &rendered {
+            None => rendered = Some(text),
+            Some(first) => assert_eq!(&text, first, "{engine}\n{src}"),
+        }
+    }
+    rendered.expect("at least one engine")
+}
+
+/// A projection over a composed name reads the wire the name composes
+/// to, as a `for` over the same source does (polytile.md §5.4): its
+/// leaves and every wire it can spell are read per render, written
+/// before the tile or after it, at the top level and in a nested
+/// projection, on every engine.
+#[test]
+fn a_projection_over_a_composed_name_reads_the_wire_it_spells() {
+    let wires = "b := mod(cycle, 2) + 1\na_1 := cycle + 100\na_2 := cycle + 200\n";
+    for (tile, want) in [
+        ("tile t := \"@for k in {a_{b}} {${k}}\"\n", "100|201|102"),
+        (
+            "tile t : json := [@for k in {a_{b}} {${k}}]\n",
+            "[100]|[201]|[102]",
+        ),
+        (
+            "tile t : json := [@for j in 1..3 { [@for k in {a_{b}} {\"${k}-${j}\"}] }]\n",
+            "[[\"100-1\"],[\"100-2\"]]|[[\"201-1\"],[\"201-2\"]]|[[\"102-1\"],[\"102-2\"]]",
+        ),
+        (
+            "tile t : json := {\"s\": \"@for k in {a_{b}} {${k}}\"}\n",
+            "{\"s\": \"100\"}|{\"s\": \"201\"}|{\"s\": \"102\"}",
+        ),
+    ] {
+        let before = format!("input cycle: u64\n{wires}{tile}");
+        let after = format!("input cycle: u64\n{tile}{wires}");
+        assert_eq!(render_cycles(&before, &[0, 1, 2]), want, "{tile}");
+        assert_eq!(render_cycles(&after, &[0, 1, 2]), want, "{tile}");
+    }
+    // A composition that spells no wire of the scope yields nothing.
+    let none = "input cycle: u64\nb := 7\na_1 := 1\ntile t := \"[@for k in {a_{b}} {${k}}]\"\n";
+    assert_eq!(render_cycles(none, &[0, 1]), "[]|[]");
+    // A predicate sees only the comprehension's elements, so a
+    // composed name in one, which names a wire outside it, is refused.
+    let refused =
+        "input cycle: u64\na_1 := 1\ntile t := \"@for k in 1..3 where {a_{k}} > 0 {${k}}\"\n";
+    let e = compile_polydat_with(refused, Engine::Interpreter(JitMode::Off))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(e.contains("tile 't'") && e.contains("{a_{k}}"), "{e}");
+}
+
+/// A projection whose comprehension reads no wire of the scope is
+/// evaluated once and renders the same bytes at every render on every
+/// engine: a filtered range, and a filtered list of quoted strings,
+/// whose predicates' placeholders name only their elements
+/// (polytile.md §7.1).
+#[test]
+fn a_projection_that_reads_nothing_renders_the_same_on_every_engine() {
+    let src = "input cycle: u64\ntile t : json := [@for k in 0..2000 where {k} > 1996 { [${k}, ${cycle}] }, @for w in [\"it's\", 'a \\'q\\'', \"x\"] where {w} != \"x\" {\"${w}\"}]\n";
+    assert_eq!(
+        render_cycles(src, &[0, 1]),
+        "[[1997, 0],[1998, 0],[1999, 0], \"it's\",\"a 'q'\"]|[[1997, 1],[1998, 1],[1999, 1], \"it's\",\"a 'q'\"]"
+    );
+}
+
+/// A directive header reads a quoted string with an escaped quote by
+/// the expression grammar's rule, and inside a JSON string the header
+/// is JSON string text, unescaped one level first (polytile.md §2.2),
+/// on every engine.
+#[test]
+fn a_directive_header_holds_an_escaped_quote_on_every_engine() {
+    for (tile, want) in [
+        (
+            r#"tile t := <<<@for k in ['it\'s', "a \"q\""] sep "|" {${k}}>>>"#,
+            r#"it's|a "q""#,
+        ),
+        (
+            r#"tile t : json := [@for k in ['it\'s', "a \"q\""] {${k}}]"#,
+            r#"["it's","a \"q\""]"#,
+        ),
+        (
+            r#"tile t : json := {"s": "@for k in ['it\\'s', \"a \\\"q\\\"\"] sep \"|\" {${k}}"}"#,
+            r#"{"s": "it's|a \"q\""}"#,
+        ),
+        (
+            r#"tile t : json := {"s": "@if x == \"y\" {yes} @else {no}"}"#,
+            r#"{"s": "yes"}"#,
+        ),
+    ] {
+        let src = format!("input cycle: u64\nx := \"y\"\n{tile}\n");
+        assert_eq!(render(&src), want, "{tile}");
+    }
+}
+
+/// A JSON string is its text wherever a tile writes text, through a
+/// declaration `: str` as much as in a text position, and every other
+/// JSON value is serialized (polytile.md §4.3, type_system.md §3).
+#[test]
+fn a_json_string_is_its_text_in_every_text_position_on_every_engine() {
+    let src = "input cycle: u64\nj := str_to_json(\"\\\"a\\\\\\\"b\\\"\")\no := json_array(1, \"x\")\ns := j as str\n";
+    let json = format!(
+        "{src}tile t : json := {{\"a\": ${{j: str}}, \"b\": \"${{j}}\", \"c\": ${{j}}, \"d\": ${{o: str}}, \"e\": \"${{o}}\"}}\n"
+    );
+    assert_eq!(
+        render(&json),
+        r#"{"a": "a\"b", "b": "a\"b", "c": "a\"b", "d": "[1,\"x\"]", "e": "[1,\"x\"]"}"#
+    );
+    let text = format!("{src}tile t := \"${{j}}|${{j: str}}|${{s}}|${{o}}|${{o: str}}\"\n");
+    assert_eq!(render(&text), r#"a"b|a"b|a"b|[1,"x"]|[1,"x"]"#);
+}

@@ -33,6 +33,8 @@ mod binary_perf;
 mod binary_run;
 #[path = "body_carrier.rs"]
 mod body_carrier;
+#[path = "broadcast_cells.rs"]
+mod broadcast_cells;
 #[path = "compile_determinism.rs"]
 mod compile_determinism;
 #[path = "compile_events.rs"]
@@ -119,8 +121,12 @@ mod input_variance;
 mod ir_end_to_end;
 #[path = "lint_pragmas.rs"]
 mod lint_pragmas;
+#[path = "literal_defaults.rs"]
+mod literal_defaults;
 #[path = "local_modules.rs"]
 mod local_modules;
+#[path = "narrow_float_readers.rs"]
+mod narrow_float_readers;
 #[path = "narrow_inputs.rs"]
 mod narrow_inputs;
 #[path = "nodes_reference.rs"]
@@ -129,6 +135,8 @@ mod nodes_reference;
 mod none_source_reads;
 #[path = "optimizer_worked_examples.rs"]
 mod optimizer_worked_examples;
+#[path = "output_reads.rs"]
+mod output_reads;
 #[path = "placeholder_operands.rs"]
 mod placeholder_operands;
 #[path = "polydat_examples_test.rs"]
@@ -139,6 +147,8 @@ mod polydat_files_test;
 mod predicate_analyzer_soundness;
 #[path = "program_identity.rs"]
 mod program_identity;
+#[path = "register_coordinates.rs"]
+mod register_coordinates;
 #[path = "resource_bounds_verification.rs"]
 mod resource_bounds_verification;
 #[path = "rustdoc_examples.rs"]
@@ -183,6 +193,8 @@ mod tile_structural;
 mod tile_syntax;
 #[path = "tile_typing.rs"]
 mod tile_typing;
+#[path = "typed_cells.rs"]
+mod typed_cells;
 #[path = "ui.rs"]
 mod ui;
 #[path = "v3_names.rs"]
@@ -199,3 +211,5 @@ mod vectordata_fixture;
 mod volatile_is_never_current;
 #[path = "wire_type_fidelity.rs"]
 mod wire_type_fidelity;
+#[path = "write_paths.rs"]
+mod write_paths;

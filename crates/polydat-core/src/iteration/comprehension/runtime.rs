@@ -158,6 +158,19 @@ pub enum RuntimeError {
         /// Each operand's tuple count, in operand order.
         lengths: Vec<u64>,
     },
+    /// The kernel of one tuple could not be bound under the traversal's
+    /// parent ([`KernelScope::scope`](crate::iteration::comprehension::surfaces::KernelScope::scope)):
+    /// a tuple element the kernel does not declare
+    /// ([`WriteError::UnknownWire`](crate::kernel::WriteError::UnknownWire))
+    /// or whose input refuses it, a parent value the kernel's input
+    /// refuses ([`WriteError::FromParent`](crate::kernel::WriteError::FromParent),
+    /// `OutOfRange`), or a const that fails at initialization.
+    ScopeBind {
+        /// The tuple the kernel was being bound for.
+        coords: crate::iteration::comprehension::strategies::Tuple,
+        /// Why binding failed.
+        error: std::sync::Arc<crate::KernelError>,
+    },
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -186,11 +199,28 @@ impl std::fmt::Display for RuntimeError {
             RuntimeError::ZipLengthMismatch { lengths } => {
                 write!(f, "zip strict: child lengths differ ({lengths:?})")
             }
+            RuntimeError::ScopeBind { coords, error } => {
+                write!(f, "binding the scope of tuple (")?;
+                for (i, (name, value)) in coords.bindings.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{name}={value:?}")?;
+                }
+                write!(f, "): {error}")
+            }
         }
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RuntimeError::ScopeBind { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Evaluate a comprehension against a scope and produce the
 /// typed coordinate-tuple list.
@@ -1706,7 +1736,9 @@ fn order_selection(
             &fallback
         }
     };
-    Ok(dispatch.select(index_fn, cardinality, truncation, seed))
+    dispatch
+        .select(index_fn, cardinality, truncation, seed)
+        .map_err(|message| RuntimeError::OrderEval { strategy, message })
 }
 
 /// The positions `strategy` selects among `survivors`, the positions of
@@ -1728,7 +1760,9 @@ fn surviving_selection(
             index_fn: index_fn.cloned(),
         });
     };
-    Ok(dispatch.select_surviving(index_fn, cardinality, truncation, seed, survivors))
+    dispatch
+        .select_surviving(index_fn, cardinality, truncation, seed, survivors)
+        .map_err(|message| RuntimeError::OrderEval { strategy, message })
 }
 
 /// How many times a sampled order redraws, doubling the count each
@@ -1829,7 +1863,8 @@ fn draw_sample(
         sobol::try_sobol_multi_indices,
     };
     if matches!(strategy, StrategyName::Extrema) {
-        return Ok(extrema_multi_indices(index_fn, count));
+        return extrema_multi_indices(index_fn, count)
+            .map_err(|message| RuntimeError::OrderEval { strategy, message });
     }
     let Some(n) = count else {
         return Err(RuntimeError::OrderEval {

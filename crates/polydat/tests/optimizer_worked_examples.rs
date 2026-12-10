@@ -11,6 +11,7 @@ use polydat::iteration::comprehension::optimize::{
 };
 use polydat::iteration::comprehension::source::{LiteralValue, Source};
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
+use polydat::iteration::comprehension::surfaces::CompiledComprehension;
 
 fn clause(name: &str, vs: &[i64]) -> Comprehension {
     Comprehension::clause(
@@ -65,27 +66,27 @@ fn spec_section_11_5_filter_distribution_shrinking() {
 }
 
 #[test]
-fn optimizer_eliminates_redundant_inner_order() {
-    // R7: Halton selects from its input's shape, so the untruncated
-    // shuffle under it has no effect and is dropped
-    // (comprehension_forms.md §7.4 O1).
-    let inner_order =
-        Comprehension::order(clause("k", &[1, 2, 3, 4, 5]), StrategyName::Shuffle, None);
+fn an_order_that_selects_from_the_shape_reads_through_an_inner_order() {
+    // Halton selects from its input's shape, so the untruncated
+    // shuffle under it has no effect (comprehension_forms.md §7.4 O1):
+    // the evaluation reads through it, and the optimizer leaves the
+    // tree as written.
+    let base = clause("k", &[1, 2, 3, 4, 5]);
+    let inner_order = Comprehension::order(base.clone(), StrategyName::Shuffle, None);
     let outer_order = Comprehension::order(inner_order, StrategyName::Halton, Some(3));
 
-    let optimized = optimize(outer_order);
+    assert_eq!(optimize(outer_order.clone()), outer_order);
 
-    match optimized {
-        Comprehension::Order {
-            child,
-            strategy: StrategyName::Halton,
-            truncation: Some(3),
-            ..
-        } => {
-            assert!(matches!(&*child, Comprehension::Clause { .. }));
-        }
-        other => panic!("expected Order(Halton, Some(3)) wrapping a Clause, got {other:?}"),
-    }
+    let tuples = |ast: &Comprehension| -> Vec<_> {
+        CompiledComprehension::from_ast(ast)
+            .unwrap()
+            .coordinate_stream()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let direct = Comprehension::order(base, StrategyName::Halton, Some(3));
+    assert_eq!(tuples(&outer_order), tuples(&direct));
+    assert_eq!(tuples(&direct).len(), 3);
 }
 
 #[test]
@@ -163,8 +164,14 @@ fn reducibility_finding_carries_rule_id_on_fire() {
     assert_eq!(finding.rule, Some(RuleId::R0a));
     assert!(finding.reduction.is_some());
     // R0a's improvement is `less_compute`.
-    assert_eq!(finding.improvement.compute_order, ComplexityOrdering::Less);
-    assert_eq!(finding.improvement.memory_order, ComplexityOrdering::Equal);
+    assert_eq!(
+        finding.improvement.compute_order(),
+        ComplexityOrdering::Less
+    );
+    assert_eq!(
+        finding.improvement.memory_order(),
+        ComplexityOrdering::Equal
+    );
 }
 
 #[test]

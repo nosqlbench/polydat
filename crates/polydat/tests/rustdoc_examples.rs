@@ -59,3 +59,69 @@ fn eval_const_expr_examples() {
     let v = eval_const_expr("4.0 * 4.0").unwrap();
     assert_eq!(v.as_f64(), 16.0); // both float literals → f64_mul
 }
+
+/// `kernel::Assigner`, through the facade's paths.
+#[test]
+fn assigner_example() {
+    use polydat::ast::Value;
+    use polydat::kernel::Assigner;
+
+    let mut kernel = polydat::dsl::compile_polydat_kernel(
+        r#"
+        input cycle: u64
+        input shard: u64
+        extern region: str = "us-east"
+        label := "{region}/{shard}"
+        key   := "{label}/row-{cycle}"
+    "#,
+    )
+    .unwrap();
+    let mut drive = Assigner::bind(kernel.as_mut(), &["cycle", "shard"], &[], &["region"])
+        .unwrap()
+        .reading(&["key"])
+        .unwrap();
+    drive.set_at(0, Value::Str("eu-west".into())).unwrap();
+    let mut row: Vec<Value> = Vec::new();
+    for cycle in 0..3u64 {
+        drive.put(&[cycle, 7]);
+        drive.pull_into(&mut row);
+        assert_eq!(row[0].as_str(), format!("eu-west/7/row-{cycle}"));
+    }
+    drive.put_at(0, 9);
+    assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
+    assert_eq!(drive.kernel().pull("label").as_str(), "eu-west/7");
+    assert!(Assigner::bind(kernel.as_mut(), &["region"], &[], &[]).is_err());
+}
+
+/// `kernel::Accessor`, through the facade's paths.
+#[test]
+fn accessor_example() {
+    use polydat::ast::Value;
+    use polydat::kernel::Accessor;
+
+    let mut kernel = polydat::dsl::compile_polydat_kernel(
+        r#"
+        input cycle: u64
+        input shard: u64
+        label := "row-{cycle}"
+        key   := "{shard}/{label}"
+        other := "shard-{shard}"
+    "#,
+    )
+    .unwrap();
+    let mut reads = Accessor::bind(kernel.as_mut(), &["key", "cycle", "label"]).unwrap();
+    let mut row: Vec<Value> = Vec::new();
+    for cycle in 0..3u64 {
+        reads.kernel().set_inputs(&[cycle, 7]);
+        reads.pull_into(&mut row);
+        assert_eq!(row[0].as_str(), format!("7/row-{cycle}"));
+        assert_eq!(row[1].as_u64(), cycle);
+        assert_eq!(row[2].as_str(), format!("row-{cycle}"));
+    }
+    // One output of the set, by its position in it.
+    assert_eq!(reads.read_at(1), row[1]);
+    // Between reads the kernel is driven through the accessor.
+    assert_eq!(reads.kernel().pull("other").as_str(), "shard-7");
+    // A name the kernel does not bind is refused when the set is bound.
+    assert!(Accessor::bind(kernel.as_mut(), &["nope"]).is_err());
+}

@@ -709,28 +709,44 @@ impl ZipStream {
         let planned = self.plan.len() == self.children.len();
         let mut holds: Vec<Option<Hold>> = Vec::with_capacity(self.children.len());
         let mut buffered: Vec<(usize, Option<u64>)> = Vec::new();
-        for (i, child) in self.children.iter().enumerate() {
+        for i in 0..self.children.len() {
             let want = if planned {
                 self.plan[i].clone()
-            } else if child.indexed_len().is_some() {
+            } else if self.children[i].indexed_len().is_some() {
                 CycleOperand::Indexed
             } else if self.streamed.is_none() {
                 CycleOperand::Streamed
             } else {
                 CycleOperand::Buffered { bound: None }
             };
-            let hold = match (want, child.indexed_len()) {
+            let hold = match (want, self.children[i].indexed_len()) {
                 (CycleOperand::Indexed, Some(len)) => Some(Hold::Indexed(len)),
-                (CycleOperand::Streamed, _) if self.streamed.is_none() => {
+                // The plan addresses this operand (its metadata has an
+                // index function), but its stream addresses no tuples.
+                // That happens only where its evaluation fails: a strict
+                // zip whose operands differ in length, an order whose
+                // selection cannot be held, a product past `u64`. Its
+                // failure is the zip's, so it is pulled, holding
+                // nothing, until it reports it; the zip never buffers an
+                // operand the plan did not declare buffered.
+                (CycleOperand::Indexed, None) => {
+                    while self.children[i].advance()?.is_some() {}
+                    return Err(RuntimeError::UnsupportedShape(format!(
+                        "zip cycle: operand {i} is addressable by its shape, but its stream \
+                         addresses no tuples"
+                    )));
+                }
+                (CycleOperand::Streamed, _) => {
+                    assert!(
+                        self.streamed.is_none(),
+                        "a cycle plan streams at most one operand (metadata::cycle_operands), \
+                         and the unplanned choice streams only the first"
+                    );
                     self.streamed = Some(i);
                     Some(Hold::Streamed)
                 }
                 (CycleOperand::Buffered { bound }, _) => {
                     buffered.push((i, bound));
-                    None
-                }
-                _ => {
-                    buffered.push((i, None));
                     None
                 }
             };

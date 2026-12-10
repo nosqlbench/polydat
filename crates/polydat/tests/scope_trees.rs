@@ -487,3 +487,222 @@ fn a_subscope_and_a_spawned_child_run_on_the_parent_s_engine() {
         assert_eq!(inner.pull("out"), Value::U64(42), "{engine}");
     }
 }
+
+/// A kernel of `source` on `engine`, bound under `parent` by the spawn
+/// binder.
+fn bind(parent: &dyn Kernel, source: &str, engine: Engine, pair: &str) -> Box<dyn Kernel> {
+    bind_under(parent, compile(source, engine).into_program(), &[])
+        .unwrap_or_else(|e| panic!("{pair}: {e}"))
+}
+
+const GRANDPARENT_SHARED: &str = "input cycle: u64\nshared x := 7\n";
+const READS_X: &str = "input cycle: u64\nextern x: u64\nv := u64_add(x, 0)\n";
+const READS_X_TOO: &str = "input cycle: u64\nextern x: u64\nw := u64_add(x, 1)\n";
+
+/// The nearest declaration of a name is what a scope below reads: a
+/// parent's computed output `x` shadows a grandparent's `shared x`, so
+/// the child binds the parent's broadcast cell, read-only, and carries
+/// that cell to a grandchild that reads `x` too. The grandparent's
+/// register is not reached from below the parent, and a write to it
+/// does not reach the child. Every engine pair, alternating down the
+/// tree.
+#[test]
+fn a_computed_output_shadows_an_ancestor_s_shared_cell() {
+    for outer in engines() {
+        for inner in engines() {
+            let pair = format!("{outer} → {inner}");
+            let mut grandparent = compile(GRANDPARENT_SHARED, outer);
+            let mut parent = bind(
+                grandparent.as_ref(),
+                "input cycle: u64\nx := u64_add(cycle, 100)\n",
+                inner,
+                &pair,
+            );
+            let mut child = bind(parent.as_ref(), READS_X, outer, &pair);
+            let mut grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
+            child.set_inputs(&[0]);
+            grandchild.set_inputs(&[0]);
+            for cycle in [1u64, 2] {
+                parent.set_inputs(&[cycle]);
+                assert_eq!(parent.pull("x"), Value::U64(100 + cycle), "{pair}");
+                assert_eq!(
+                    child.pull("v"),
+                    Value::U64(100 + cycle),
+                    "{pair}: the child reads the parent's x, not the grandparent's"
+                );
+                assert_eq!(
+                    grandchild.pull("w"),
+                    Value::U64(101 + cycle),
+                    "{pair}: the grandchild reads the parent's x through the child"
+                );
+            }
+            grandparent
+                .set_input("x", Value::U64(1000))
+                .unwrap_or_else(|e| panic!("{pair}: {e}"));
+            grandparent.set_inputs(&[0]);
+            assert_eq!(grandparent.pull("x"), Value::U64(1000), "{pair}");
+            assert_eq!(child.pull("v"), Value::U64(102), "{pair}: after the write");
+            assert!(
+                matches!(
+                    child.set_input("x", Value::U64(5)),
+                    Err(polydat::kernel::WriteError::ReadOnly { .. })
+                ),
+                "{pair}: the parent's broadcast cell is read-only below it"
+            );
+        }
+    }
+}
+
+/// A parent's `const x` shadows a grandparent's `shared x` the same
+/// way: the child and the grandchild read the const.
+#[test]
+fn a_const_shadows_an_ancestor_s_shared_cell() {
+    for outer in engines() {
+        for inner in engines() {
+            let pair = format!("{outer} → {inner}");
+            let grandparent = compile(GRANDPARENT_SHARED, outer);
+            let parent = bind(grandparent.as_ref(), "const x := 50\n", inner, &pair);
+            let mut child = bind(parent.as_ref(), READS_X, outer, &pair);
+            let mut grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
+            child.set_inputs(&[0]);
+            grandchild.set_inputs(&[0]);
+            assert_eq!(child.pull("v"), Value::U64(50), "{pair}");
+            assert_eq!(grandchild.pull("w"), Value::U64(51), "{pair}");
+        }
+    }
+}
+
+/// A shadowed cell stops at the scope that declares the name: below a
+/// parent whose computed `x` shadows the grandparent's `shared x`, a
+/// child that does not name `x` carries neither, so a grandchild that
+/// reads `x` holds no value for it.
+#[test]
+fn a_shadowed_cell_does_not_pass_a_silent_scope() {
+    for outer in engines() {
+        for inner in engines() {
+            let pair = format!("{outer} → {inner}");
+            let grandparent = compile(GRANDPARENT_SHARED, outer);
+            let mut parent = bind(
+                grandparent.as_ref(),
+                "input cycle: u64\nx := u64_add(cycle, 100)\n",
+                inner,
+                &pair,
+            );
+            let child = bind(parent.as_ref(), "input cycle: u64\n", outer, &pair);
+            let grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
+            parent.set_inputs(&[1]);
+            assert_eq!(parent.pull("x"), Value::U64(101), "{pair}");
+            let x = grandchild.input_index("x").expect("declared");
+            assert_eq!(
+                grandchild.input_value_at(x),
+                Some(Value::None),
+                "{pair}: the grandparent's register is shadowed"
+            );
+        }
+    }
+}
+
+/// A comprehension traversal binds one kernel per tuple under a parent
+/// of any engine, and a tuple the binder refuses is an error to
+/// whoever drives the traversal, naming the tuple, not a panic: a
+/// parent value the kernel's declared input refuses (`FromParent`,
+/// `OutOfRange`) and a tuple element the kernel does not declare
+/// (`UnknownWire`). The stream and the one-shot surface agree, and a
+/// kernel that takes everything binds.
+#[test]
+fn a_traversal_reports_a_refused_binding() {
+    use polydat::KernelError;
+    use polydat::iteration::comprehension::Comprehension;
+    use polydat::iteration::comprehension::runtime::RuntimeError;
+    use polydat::iteration::comprehension::source::{LiteralValue, Source};
+    use polydat::iteration::comprehension::surfaces::{PolydatKernelScope, compile as traversal};
+    use polydat::kernel::WriteError;
+    use std::sync::Arc;
+
+    let clause = Comprehension::clause(
+        "k",
+        Source::Literal {
+            values: vec![LiteralValue::Int(1), LiteralValue::Int(2)],
+        },
+    );
+    let compiled = traversal(&clause).expect("compiles");
+    let canonical = |src: &str| {
+        Arc::new(polydat::dsl::compile_polydat_interpreter(src).expect("the canonical compiles"))
+    };
+    type Refusal = fn(&KernelError) -> bool;
+    let cases: [(&str, &str, Refusal); 3] = [
+        (
+            "const x := \"text\"\n",
+            "extern k: u64\nextern x: u64\nv := u64_add(x, k)\n",
+            |e| matches!(e, KernelError::Write(WriteError::FromParent { slot, .. }) if slot == "x"),
+        ),
+        (
+            "const x := 300\n",
+            "extern k: u64\nextern x: u8\nv := u64_add(x, k)\n",
+            |e| matches!(e, KernelError::Write(WriteError::OutOfRange { slot, .. }) if slot == "x"),
+        ),
+        (
+            "const x := 1\n",
+            "extern x: u64\nv := u64_add(x, 1)\n",
+            |e| matches!(e, KernelError::Write(WriteError::UnknownWire { .. })),
+        ),
+    ];
+    for engine in engines() {
+        for (parent_src, canonical_src, refused) in cases {
+            let parent: Arc<dyn Kernel> = compile(parent_src, engine).into();
+            let scope = PolydatKernelScope::new(canonical(canonical_src), parent);
+            let items: Vec<_> = compiled.scoped_kernel_stream(scope.clone()).collect();
+            assert_eq!(items.len(), 2, "{engine}: {canonical_src}");
+            for item in items {
+                match item {
+                    Err(RuntimeError::ScopeBind { coords, error }) => {
+                        assert!(refused(&error), "{engine}: {canonical_src}: {error}");
+                        assert_eq!(coords.bindings.len(), 1, "{engine}");
+                        assert_eq!(coords.bindings[0].0, "k", "{engine}");
+                    }
+                    Err(other) => panic!("{engine}: {canonical_src}: {other}"),
+                    Ok(_) => panic!("{engine}: {canonical_src}: bound"),
+                }
+            }
+            let mut stream = compiled.scoped_kernel_stream(scope.clone());
+            assert!(
+                matches!(stream.advance(), Err(RuntimeError::ScopeBind { .. })),
+                "{engine}: advance"
+            );
+            assert!(
+                matches!(stream.advance(), Err(RuntimeError::ScopeBind { .. })),
+                "{engine}: the next tuple is bound after a refusal"
+            );
+            assert!(matches!(stream.advance(), Ok(None)), "{engine}: ended");
+            let coords = polydat::iteration::comprehension::strategies::Tuple::new().with(
+                "k",
+                polydat::iteration::comprehension::strategies::TupleValue::U64(1),
+            );
+            assert!(
+                matches!(
+                    compiled.scope_once(&scope, &coords),
+                    Err(RuntimeError::ScopeBind { .. })
+                ),
+                "{engine}: one-shot"
+            );
+        }
+
+        // A kernel that takes the parent's value and the tuple binds.
+        let parent: Arc<dyn Kernel> = compile("const x := 5\n", engine).into();
+        let scope = PolydatKernelScope::new(
+            canonical("extern k: u64\nextern x: u64\nv := u64_add(x, k)\n"),
+            parent,
+        );
+        let values: Vec<Value> = compiled
+            .scoped_kernel_stream(scope)
+            .map(|item| {
+                let kernel = item.unwrap_or_else(|e| panic!("{engine}: {e}"));
+                Arc::try_unwrap(kernel.scoped)
+                    .expect("the stream hands over its only reference")
+                    .pull("v")
+                    .clone()
+            })
+            .collect();
+        assert_eq!(values, vec![Value::U64(6), Value::U64(7)], "{engine}");
+    }
+}

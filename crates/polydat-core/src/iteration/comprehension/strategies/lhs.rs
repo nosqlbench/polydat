@@ -90,32 +90,43 @@ impl Strategy for Lhs {
         cardinality: u64,
         truncation: Option<u64>,
         seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         if index_fn_supports_lookup(index_fn) {
-            let mis = lhs_multi_indices(index_fn, truncation, seed);
-            Selection::from_multi_indices(index_fn, mis, cardinality)
+            let mis = try_lhs_multi_indices(index_fn, truncation, seed)?;
+            Ok(Selection::from_multi_indices(index_fn, mis, cardinality))
         } else {
-            Selection::Positions(naive_lhs_positions(cardinality, truncation, seed))
+            Ok(Selection::Positions(naive_lhs_positions(
+                cardinality,
+                truncation,
+                seed,
+            )?))
         }
     }
 }
 
 /// A seeded permutation of `0..total` positions, as one axis, cut to
-/// the truncation.
-fn naive_lhs_positions(total: u64, truncation: Option<u64>, seed: Option<u64>) -> Vec<u64> {
+/// the truncation; an error when the positions cannot be held.
+fn naive_lhs_positions(
+    total: u64,
+    truncation: Option<u64>,
+    seed: Option<u64>,
+) -> Result<Vec<u64>, String> {
     if total == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n = capped(truncation, total);
     let mut rng = Prng::new(seed.unwrap_or(SEED).wrapping_add(total));
-    let mut indices: Vec<u64> = (0..total).collect();
+    let mut indices: Vec<u64> = crate::derive_support::try_buffer_for(total, "order lhs")?;
+    indices.extend(0..total);
     rng.shuffle(&mut indices);
     indices.truncate(n as usize);
-    indices
+    Ok(indices)
 }
 
 /// The multi-indices of a Latin hypercube over `idx`, `truncation`
-/// of them, from the authored `seed` or the default.
+/// of them, from the authored `seed` or the default: the tests' form
+/// of [`try_lhs_multi_indices`], for counts that are held.
+#[cfg(test)]
 pub(crate) fn lhs_multi_indices(
     idx: &IndexFn,
     truncation: Option<u64>,
@@ -152,9 +163,13 @@ pub(crate) fn try_lhs_multi_indices(
 
     let axis_sizes = axis_sizes_for(idx, dim);
 
+    // The draws are reserved first: a count that cannot be held is
+    // refused before any per-axis permutation is built, so the refusal
+    // never follows a permutation of an axis it could hold.
+    let mut out = crate::derive_support::try_buffer_for(n, "order lhs")?;
     let mut rng = Prng::new(seed.unwrap_or(SEED).wrapping_add(n));
     if axis_sizes.iter().all(|size| *size < n) {
-        return balanced_design(&axis_sizes, n, &mut rng);
+        return balanced_design(&axis_sizes, n, &mut rng, out);
     }
     let mut per_axis_perms: Vec<Vec<u64>> = Vec::with_capacity(dim);
     for _ in 0..dim {
@@ -164,7 +179,6 @@ pub(crate) fn try_lhs_multi_indices(
         per_axis_perms.push(perm);
     }
 
-    let mut out = crate::derive_support::try_buffer_for(n, "order lhs")?;
     for i in 0..n {
         let mut mi: MultiIndex = Vec::with_capacity(dim);
         for axis in 0..dim {
@@ -176,7 +190,12 @@ pub(crate) fn try_lhs_multi_indices(
                 let jitter = (rng.next_u64() >> 11) as f64 / UNIT_SCALE;
                 ((stratum as f64 + jitter) / n as f64 * UNIT_SCALE) as u64
             } else if size >= n {
-                (stratum * size) / n
+                // The stratum's first value: `⌊stratum · size / n⌋`,
+                // below `size` since `stratum < n`. The product is taken
+                // in `u128`, where it cannot overflow (both factors are
+                // below 2^64), so a large axis never wraps to a wrong or
+                // repeated position.
+                ((u128::from(stratum) * u128::from(size)) / u128::from(n)) as u64
             } else {
                 stratum % size
             });
@@ -191,8 +210,14 @@ pub(crate) fn try_lhs_multi_indices(
 /// first `n` points of the balanced enumeration, each axis's values
 /// relabelled by a permutation drawn from `rng`, in an order drawn
 /// from `rng`. Each value of an axis of size `s` is used `⌊n / s⌋` or
-/// `⌈n / s⌉` times.
-fn balanced_design(axis_sizes: &[u64], n: u64, rng: &mut Prng) -> Result<Vec<MultiIndex>, String> {
+/// `⌈n / s⌉` times. They are pushed to `out`, which the caller has
+/// reserved for `n`.
+fn balanced_design(
+    axis_sizes: &[u64],
+    n: u64,
+    rng: &mut Prng,
+    mut out: Vec<MultiIndex>,
+) -> Result<Vec<MultiIndex>, String> {
     let mut labels: Vec<Vec<u64>> = Vec::with_capacity(axis_sizes.len());
     for size in axis_sizes {
         let mut perm: Vec<u64> = crate::derive_support::try_buffer_for(*size, "order lhs")?;
@@ -204,7 +229,6 @@ fn balanced_design(axis_sizes: &[u64], n: u64, rng: &mut Prng) -> Result<Vec<Mul
     order.extend(0..n);
     rng.shuffle(&mut order);
 
-    let mut out = crate::derive_support::try_buffer_for(n, "order lhs")?;
     for point in order {
         let mut mi = balanced_point(axis_sizes, point);
         for (value, relabel) in mi.iter_mut().zip(&labels) {
@@ -246,7 +270,10 @@ fn balanced_point(axis_sizes: &[u64], i: u64) -> MultiIndex {
             .iter()
             .fold(1u64, |a, b| a.saturating_mul(*b));
         let block = (before / gcd(before, size)).saturating_mul(size);
-        mi[axis] = ((index % size) + (index / block) % size) % size;
+        // Each term is below `size`; their sum is taken in `u128` so
+        // it cannot overflow before the reduction.
+        mi[axis] = ((u128::from(index % size) + u128::from((index / block) % size))
+            % u128::from(size)) as u64;
         index %= before;
     }
     mi
@@ -269,7 +296,7 @@ fn axis_sizes_for(idx: &IndexFn, dim: usize) -> Vec<u64> {
         IndexFn::Lattice { axis_sizes } => axis_sizes.clone(),
         IndexFn::Modular { .. } => vec![index_fn_size(idx)],
         IndexFn::Lockstep { length } => vec![*length],
-        IndexFn::Concatenation { segment_sizes } => vec![segment_sizes.iter().sum()],
+        IndexFn::Concatenation { .. } => vec![index_fn_size(idx)],
         IndexFn::Continuous { .. } => vec![u64::MAX; dim],
         IndexFn::Hybrid {
             discrete_axes,
@@ -452,7 +479,11 @@ mod tests {
                         .all(|mi| mi.iter().zip(&axis_sizes).all(|(v, s)| v < s)),
                     "{axis_sizes:?}: {out:?}"
                 );
-                let positions: Vec<u64> = Lhs.select(&idx, total, None, seed).iter().collect();
+                let positions: Vec<u64> = Lhs
+                    .select(&idx, total, None, seed)
+                    .unwrap()
+                    .iter()
+                    .collect();
                 let mut sorted = positions.clone();
                 sorted.sort_unstable();
                 assert_eq!(sorted, (0..total).collect::<Vec<_>>(), "{axis_sizes:?}");
@@ -541,5 +572,41 @@ mod tests {
             let ones = out.iter().filter(|mi| mi[axis] == 1).count();
             assert_eq!(ones, 500, "axis {axis}");
         }
+    }
+
+    /// A stratum's first value is `⌊stratum · size / n⌋` exactly, for
+    /// an axis whose `stratum · size` passes `u64` (it overflowed, and
+    /// in a release build wrapped to a wrong or repeated position): the
+    /// samples are distinct, each in its own stratum of the axis.
+    #[test]
+    fn a_large_axis_places_each_stratum_without_overflow() {
+        for size in [4_000_000_000_000u64, u64::MAX / 2, u64::MAX - 1] {
+            let idx = IndexFn::Lattice {
+                axis_sizes: vec![size],
+            };
+            let n = 7u64;
+            let out = try_lhs_multi_indices(&idx, Some(n), None).unwrap();
+            let mut firsts: Vec<u64> = out.iter().map(|mi| mi[0]).collect();
+            firsts.sort();
+            let expected: Vec<u64> = (0..n)
+                .map(|s| ((u128::from(s) * u128::from(size)) / u128::from(n)) as u64)
+                .collect();
+            assert_eq!(firsts, expected, "size {size}");
+        }
+    }
+
+    /// An untruncated design over a lattice too large to hold is refused
+    /// with the order and the count before any per-axis permutation is
+    /// built.
+    #[test]
+    fn a_design_that_cannot_be_held_is_refused_first() {
+        let idx = IndexFn::Lattice {
+            axis_sizes: vec![1 << 32, 1 << 31],
+        };
+        let err = try_lhs_multi_indices(&idx, None, None).unwrap_err();
+        assert!(
+            err.contains("order lhs") && err.contains(&(1u64 << 63).to_string()),
+            "{err}"
+        );
     }
 }

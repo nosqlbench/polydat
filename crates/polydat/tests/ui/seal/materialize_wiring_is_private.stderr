@@ -1,10 +1,13 @@
 error[E0624]: method `materialize_wiring_from_outer` is private
  --> tests/ui/seal/materialize_wiring_is_private.rs:8:11
   |
-8 |     inner.materialize_wiring_from_outer(&outer);
-  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private method
+8 |       inner.materialize_wiring_from_outer(&outer);
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private method
   |
  ::: $WORKSPACE/crates/polydat-core/src/kernel/state.rs
   |
-  |     fn materialize_wiring_from_outer(&mut self, outer: &dyn crate::kernel::Kernel) {
-  |     ------------------------------------------------------------------------------ private method defined here
+  | /     fn materialize_wiring_from_outer(
+  | |         &mut self,
+  | |         outer: &dyn crate::kernel::Kernel,
+  | |     ) -> Result<(), crate::KernelError> {
+  | |_______________________________________- private method defined here

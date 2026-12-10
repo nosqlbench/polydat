@@ -18,7 +18,7 @@ use crate::iteration::comprehension::strategies::Tuple;
 /// comprehension_forms.md §9.5.3's one-shot map function applies.
 ///
 /// For polydat kernels this is
-/// `PolydatKernel::for_iteration(&canonical, &parent, &bindings)`.
+/// `PolydatKernel::for_iteration(&canonical, parent, &bindings)`.
 /// For tests it can be any type that derives a scoped value
 /// from a tuple.
 pub trait KernelScope {
@@ -28,7 +28,15 @@ pub trait KernelScope {
     /// Apply `coords` to this parent and produce a scoped
     /// instance. Pure function — same `(parent, coords)`
     /// always produces equivalent output.
-    fn scope(&self, coords: &Tuple) -> Self::Scoped;
+    ///
+    /// # Errors
+    ///
+    /// Why the instance could not be bound: for a polydat kernel, the
+    /// binder's refusal ([`crate::kernel::bind_under`]). The surfaces
+    /// report it as
+    /// [`RuntimeError::ScopeBind`](crate::iteration::comprehension::runtime::RuntimeError::ScopeBind)
+    /// with the tuple.
+    fn scope(&self, coords: &Tuple) -> Result<Self::Scoped, crate::KernelError>;
 }
 
 /// The result of scoping a parent kernel against a coord
@@ -70,11 +78,11 @@ mod tests {
 
     impl KernelScope for MockKernel {
         type Scoped = MockScoped;
-        fn scope(&self, coords: &Tuple) -> MockScoped {
-            MockScoped {
+        fn scope(&self, coords: &Tuple) -> Result<MockScoped, crate::KernelError> {
+            Ok(MockScoped {
                 parent_name: self.name.clone(),
                 coords: coords.clone(),
-            }
+            })
         }
     }
 
@@ -84,7 +92,7 @@ mod tests {
             name: "phase_x".into(),
         };
         let coords = Tuple::new().with("k", TupleValue::I64(42));
-        let scoped = parent.scope(&coords);
+        let scoped = parent.scope(&coords).expect("a mock binds");
         assert_eq!(scoped.parent_name, "phase_x");
         assert_eq!(scoped.coords.bindings[0].0, "k");
     }

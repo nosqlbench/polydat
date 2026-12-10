@@ -1078,6 +1078,9 @@ mod jit_impl {
             // kernel is recorded nowhere.
             ledger: crate::kernel::CompileLedger::new(),
             resources: dag.resources.clone(),
+            // A cone holds no compile-constant node: the fold owns
+            // those, in the program the cone stands in.
+            folds: None,
             not_native: Vec::new(),
         };
 

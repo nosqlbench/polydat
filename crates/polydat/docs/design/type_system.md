@@ -136,10 +136,14 @@ only knows "u-bits" or "s-bits".
   reader checks it, and the readers depend on it: a node body truncates
   the carrier to the type's width, and native code reads the whole
   word, so a value outside the range would be two different numbers.
-  The surfaces that write a slot with no type to check are outside it,
-  and are the caller's to keep: a cell a host attaches itself or
-  publishes to directly, and the interpreter's raw state
-  (`PolydatKernel::state`)
+  A shared cell is held to it as a slot is: the value a host makes a
+  cell with and a host's publication to it are checked against the
+  cell's type (`SharedCellInner::new`, `standalone`, `publish`, §4).
+  The surface that writes a slot with no type to check is outside it,
+  and is the caller's to keep: the interpreter's raw state
+  (`PolydatKernel::state`), whose write to a slot no cell is bound to
+  is unchecked and whose `attach_shared_cell` compares no types; its
+  write to a cell-bound slot is held to the cell's type
   ([input_variance.md](input_variance.md) §11).
 - **JIT (P3)** — because every width occupies one slot, narrow widths
   compile at no extra cost: widening is `uextend`/`sextend`, narrowing
@@ -147,6 +151,12 @@ only knows "u-bits" or "s-bits".
 - **Conversions** — widening (`u8 → u64`, `u32 → i64`, …) is class A
   and auto-inserted; narrowing is class B (range-checked, boundary
   only). See §3.
+- **Literals** — an integer literal in an expression is a `U64`. As a
+  typed slot's starting value, an extern's default or a typed `shared`
+  cell's initializer, an integer literal, possibly negated, is a value
+  of the declared width in its carrier (`extern d: i16 = -300` is
+  `Value::I64(-300)`), held to the width's range at the build
+  ([polydat_grammar.md](polydat_grammar.md) §12, §5.2).
 - **Use** — `U64` is the workhorse (hashes, counters, keys); the
   narrow widths exist so a node can declare the *real* column width
   (CQL `tinyint`/`smallint`/`int`) and bind it natively without a
@@ -193,6 +203,12 @@ refused as a value of another type (§4). A `Value::U64` above
 `u32::MAX` is not a bit pattern of an `F32`, nor one above `u16::MAX`
 of an `F16`, and is refused as out of range.
 
+- **Literals** — a float literal in an expression is an `F64`. As a
+  typed slot's starting value (an extern's default, a typed `shared`
+  cell's initializer), an integer or a float literal, possibly negated,
+  is a value of the declared float type: the `f64` itself, or the `F32`
+  or `F16` bit pattern `convert::to_port` converts it to
+  ([polydat_grammar.md](polydat_grammar.md) §12).
 - **`F128` is absent** — stable Rust has no `f128` carrier, so the
   scalar float set stops at `F64` (alignment §2).
 - **Conversions** — `f16 → f32 → f64` widens exactly (every `f16`
@@ -249,14 +265,28 @@ word:
   and `reg_shuffle_bytes` (arbitrary byte permutation from a
   16-entry const mask). Nodes live in `polydat-nodes/src/register.rs`;
   the retag nodes in `polydat-core/src/library/register_view.rs`.
+- **As a coordinate** — the register types are, with `u64`, the only
+  types a coordinate is declared with
+  ([input_variance.md](input_variance.md) §3). `input packet: reg_i32x4`
+  is a register coordinate: one word, positioned by the host as two
+  `u64` limbs with the low limb first, held as
+  `Value::Reg128(limbs, RegLanes::I32x4)` on the interpreter and as two
+  `Imm2` slots of limb data on the compiled engines, and read by its
+  consumers under any view through the same retag nodes. It starts as
+  the zero word. Every pair of limbs is a valid word under every view,
+  so the write needs no check. The 128-bit integers are not coordinate
+  types.
 
 ### 1.6 Strings, bytes, JSON — `Str` / `Bytes` / `Json`
 
 The Arc-backed scalar containers. Each clones in one atomic
 increment with no allocation:
 
-- **`Str`** — `Arc<str>`, UTF-8. The universal sink: every numeric,
-  `Bool`, and `Json` renders to `Str` via Display (class A).
+- **`Str`** — `Arc<str>`, UTF-8. The universal sink: every numeric
+  and `Bool` renders to `Str` via Display (class A), and so does
+  `Json` (class A, `json_to_str`): a JSON string converts to its own
+  text, so `"abc"` held as JSON is `abc`, and every other JSON value
+  to its compact serialization (`{"a":1}`, `[1,2]`, `true`, `null`).
   Template interpolation shares the string by pointer rather than
   allocating a copy on each evaluation.
 - **`Bytes`** — `Arc<[u8]>`. Little-endian serialisation target for
@@ -409,9 +439,13 @@ PortType, which collapses the narrow widths into their
 carriers — U32/U16/U8 → U64, I32/I16/I8 → I64, F32/F16
 → their stuffed carrier — (or returns `PortType::U64`
 for `None` as a placeholder). The static slot's declared `PortType`
-is the canonical type contract; `Value::port_type()`
-is only used at boundary check sites
-(`adapt_boundary_value`) to detect mismatches.
+is the canonical type contract; `Value::port_type()` names
+the carrier, and is read where the carrier is what matters: to check
+a value against a carrier type (`adapt_boundary_value`, the SIMD
+tier's lane checks), to choose a conversion from what the value holds
+(`convert::to_port`), to name what a refused value is in a
+`WriteError`, and to choose a tile hole's JSON form when the hole
+declares no type.
 
 ### 2.1 Carriers
 
@@ -445,6 +479,49 @@ depends on an unset extern and serves every other pull, so no `None`
 arises there ([engines.md](engines.md) §3.3). `None` is not a
 `PortType`: no wire declares `None`, and `port_type()` reports `U64`
 as a placeholder.
+
+### 2.3 Untyped readers of a narrow float
+
+Most ports read a value under their declared type, and a node reading
+an `f32` port reads the bit pattern as the `f32` it is. Some ports
+read a value by its `Value` variant alone: the node has no type to read
+it by, and none of its outputs carries the port's type. These are the
+*untyped readers* (`Port::untyped_reader`), and every `Value`
+argument and `&[Value]` element of a library node is one unless the
+node's `Value` return hands that value on:
+
+| Reader | Port |
+| --- | --- |
+| String interpolation, `printf`, `str_concat` | each argument |
+| `to_json`, `json_text`, `json_array`, `json_object`, `json_with` | the value(s) |
+| `type_of`, `debug_repr`, `exactly_one_value` | the value |
+| A tile (`tile_render`) and `tile_encode` | each hole |
+| `emit_row`, the row the `polydat` binary emits for `--emit` | each value |
+
+Every type but two reads correctly by its variant: a narrow integer is
+the number in `Value::U64` or `Value::I64`, a register word carries its
+lane view in `Value::Reg128`, and a vector or a string has a variant of
+its own. `f32` and `f16` have none, and their bit pattern in a
+`Value::U64` reads as an integer: `"{x}"` of the `f32` 1.5 would be
+`"1069547520"`. So wherever an `f32` or `f16` wire feeds an untyped
+reader, or a `dyn` port (whose values are known by their variant), the
+assembler reads it through the catalog's exact widening to `f64`
+(`F32ToF64`, `F16ToF64`), one adapter per wire shared by all such
+readers, and the reader sees a `Value::F64` holding the number. This
+is the same on every engine: the adapter is in the graph each engine
+receives (§6.1), and native code runs it natively. So an `f32` reads
+as the `f64` of its number would: `"{x}"` is `"1.5"`, `to_json(x)` is
+`1.5`, a tile hole writes `1.5` under any encoding, `type_of(x)` is
+`"f64"`, and an infinity or `NaN` is written as an `f64`'s is.
+
+A passthrough is not an untyped reader. `v := x`, `identity(x)`,
+`inspect(x)` and the other nodes whose `Value` return carries their
+argument's type keep the `f32`: a host's `pull("v")` returns the bit
+pattern, as the type's carrier documents, and a host decodes it by the
+output's declared type (`Kernel::output_type`), as the `polydat` binary
+does for a traversal's rows when nothing is emitted. `inspect` and the
+`log_*` nodes print what they pass on, which for an `f32` is its bit
+pattern.
 
 ---
 
@@ -484,8 +561,11 @@ functions** in `compile/assembly.rs` (the cell-level source of
 truth) and covers every conversion type that has at least one
 catalog entry. Cells: **A** (in `auto_adapter` — intra-graph +
 boundary, never panics), **B** (in `boundary_adapter` only —
-lossy/parseable/shape-checking, can panic on bad input), **·**
-(no adapter — fails with `TypeMismatch`), **─** (identity).
+lossy/parseable/shape-checking, or a parser kept to the boundary
+because its source is text), **·** (no adapter — refused as above:
+a host write with `WriteError::TypeMismatch`, a binder's copy with
+`WriteError::FromParent`, a wire by the assembler at compile time),
+**─** (identity).
 
 The narrow widths (`u8`/`i8`/`u16`/`i16`/`f16`) live in
 `library/polyfill_narrow.rs`, the 128-bit integers in
@@ -525,7 +605,8 @@ vS        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   
 v8        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   A   A   ─
 
   A = always-defined (auto_adapter: intra-graph + boundary)
-  B = can panic on input (boundary_adapter only — keeps intra-graph strict)
+  B = boundary_adapter only — keeps intra-graph strict: can panic on
+      input, or parses text (`str → js`, which never fails, §3.2)
       A is totality, not losslessness: a conversion that always
       produces a value is class A even where it rounds. `i32 → f32`
       and `i64 → f64` round past their mantissa, and `VecI32 → VecF32`
@@ -550,8 +631,14 @@ undefined (§3.3). Two type groups have no row or column in the grid:
 
 **Class A — always-defined** (lossless or fully-
 defined for every valid runtime input). The
-catalog's test encodes this set as a predicate
-and proves `auto_adapter` covers all of it.
+catalog's test (`class_a_spec` in
+`tests/adapter_catalog_invariants.rs`) encodes the
+numeric widenings and `Bool ↔ numeric` as a predicate
+and proves `auto_adapter` covers every pair it admits.
+The rest of class A below (`i32 → f32`, the `Str`,
+`Bytes` and `Json` targets, the lane casts) is held by
+the same test's re-derivation of the grid above from the
+catalog (§3.3).
 
 Always-defined is weaker than lossless, and the two are not
 interchangeable: `u64 → f64` and `u64 → bool` are both class A and
@@ -572,8 +659,12 @@ computed from the two types' numeric domains and is what the
   answer (the matrix legend); every other `int → f32`/`f16` is a
   class-B cast.
 - **X → Str** — every scalar numeric (narrow widths and
-  `U128`/`I128` included) plus `Bool` and `Json` render as a
-  string via Display.
+  `U128`/`I128` included) plus `Bool` render as a string via
+  Display. `Json → Str` (`json_to_str`) gives a JSON string its own
+  text, so `"abc"` held as JSON is `abc`, and every other JSON value
+  (an object, an array, a number, a boolean, `null`) its compact
+  serialization, the same text a tile writes for it in a text
+  position ([polytile.md](polytile.md) §4.3).
 - **Bool ↔ numeric** — 1/0 mapping out, nonzero test in, both
   total and never panicking. Covers **every** numeric width in both
   directions, including `U128`/`I128`.
@@ -591,12 +682,19 @@ computed from the two types' numeric domains and is what the
   because non-finite floats are not representable in
   standard JSON.
 - **Widening lane casts** — every element-wise
-  widening (`VecI8`→any, `VecI16`→…,
+  widening (`VecI8`→any lane,
+  `VecI16→VecI32/VecI64/VecF32/VecF64`,
   `VecI32→VecF32/VecF64/VecI64`, `VecI64→VecF64`,
-  `VecF16→VecF32/VecF64`), lossless per element.
+  `VecF16→VecF32/VecF64`, `VecF32→VecF64`), each total
+  per element. All are exact but two, which round as
+  their scalar casts do: `VecI32→VecF32` past the `f32`
+  mantissa, and `VecI64→VecF64` above 2⁵³.
 
-**Class B — can panic on input** (lossy, parseable,
-or shape-checking):
+**Class B — boundary only** (lossy, parseable, or
+shape-checking). Every class-B adapter but one can panic on
+input; `Str→Json` never fails (§3.2) and is class B because it
+parses text, which a wire inside a graph never does implicitly
+(§4):
 
 - **Numeric narrowings + non-widening casts** —
   `U64→{U32, I64, I32, F32}`, `I64→{U64, U32, I32,
@@ -613,7 +711,8 @@ or shape-checking):
 - **Str → X parsers** — every scalar numeric
   (`Str→{Bool, U8…I128, F16…F64}`) plus
   `Str→{Bytes, Json}` and `Str→` every `Vec*` lane. Trim +
-  parse; panic on unparseable. Workload-param flow
+  parse; panic on unparseable, except `Str→Json`, which wraps
+  malformed text as a structured error value (§3.2). Workload-param flow
   (YAML interpolation, comma-split iter-values)
   lives here.
 - **Bytes → X parsers** — length-checked, little-
@@ -645,9 +744,11 @@ or shape-checking):
   single collection-to-scalar convention (or scalar-to-
   collection length) is natural (first? last? length?
   sum? mean?). When the
-  boundary rejects this pair, `WriteError::TypeMismatch`
+  boundary rejects a vector of any lane type written to a
+  numeric or `Bool` slot, `WriteError::TypeMismatch`
   appends a hint that the reduction is the author's
-  choice (§3.3).
+  choice (§3.3); no other mismatch, a vector written to
+  another vector included, carries it.
 - **`Ext` / `Handle`** — never in the auto-adapter
   catalog. `Ext` exposes typed access via
   `ReflectedValue::try_as_str` etc. at consume
@@ -762,7 +863,11 @@ a useful diagnostic is what the host expects.
 A typed write into an input slot is decided by two tests, applied
 together by every such write on every engine (`WriteError::check`):
 a host's `set_input` and `set_input_at`, a binder's copy, an input's
-default at the build.
+default at the build. A shared cell has a type as a slot has, and the
+same two tests decide what enters one: the value a host makes a cell
+with, a host's publication (`SharedCellInner::publish`), a kernel's
+write to a slot bound to the cell, and a write-through commit
+([scope_model.md](scope_model.md) §6.1).
 
 `Value::satisfies_slot(slot_type)` returns true when a value's stored
 form is acceptable for a slot of type `slot_type`, taking
@@ -798,10 +903,33 @@ gives the reason in the words of the catalog's narrowing adapter: "out
 of range writing to slot 'd', declared u8: value 256 exceeds u8::MAX
 (255)". It is never wrapped, truncated or passed on. A converter and
 `convert::to_port` apply the same test to a carrier
-([input_variance.md](input_variance.md) §5), and a binder applies it by
-type to a cell it attaches to a narrow input (§7 there). This is what
+([input_variance.md](input_variance.md) §5). This is what
 keeps the carrier invariant of §1.1 for values that come from outside
 the graph.
+
+A cell's values reach a slot bound to it with no test at all, at each
+write another holder makes, so the two tests are applied once, by
+type, when the cell is attached. An input takes a cell only when every
+value of the cell's type passes both tests for the input's type and
+reads there as the same number:
+
+| Input type | Cell types it takes |
+| --- | --- |
+| any type | the same type |
+| `dyn` | every type |
+| `u16`, `u32`, `u64` | an unsigned integer type no wider |
+| `i16`, `i32`, `i64` | a signed integer type no wider, or an unsigned one strictly narrower |
+| a register word under any view | a register word under any view |
+
+A `u64` cell is not taken by an `i64` input, although `Value::U64` is a
+stored form of `i64`: the input would read a value above `i64::MAX` as
+a negative number. An `f32` cell is not taken by an `f64` input, whose
+stored form is `Value::F64` and not the bit pattern. A binder applies
+this table (`Kernel::bind_input_cell`), and a host joining two `shared`
+bindings its first row alone (`Kernel::attach_shared_cell`), since each
+of the two kernels writes the register with its own binding's type
+([scope_model.md](scope_model.md) §6.1). A slot bound to a cell of a
+narrower type is written by the cell's type.
 
 The binder's conversion, `adapt_boundary_value`, compares strictly
 before it adapts: `value.port_type() == slot_type` returns the value,
@@ -858,6 +986,9 @@ the consumer's input `PortType`, and:
 - Mismatch with no catalog entry → fail construction
   with `AssemblyError::TypeMismatch` carrying both
   port types and the offending wire path.
+- An `f32` or `f16` wire into an untyped reader's port or a `dyn`
+  port → the catalog's exact widening to `f64`, one per wire however
+  many such ports it feeds, recorded as `TypeWidening` (§2.3).
 
 This pass runs once, before any engine is built, so the resolved graph
 that each of the four engines (the interpreter, the closure tier,

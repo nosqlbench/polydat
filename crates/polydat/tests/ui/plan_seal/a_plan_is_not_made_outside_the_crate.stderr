@@ -1,0 +1,31 @@
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+ --> tests/ui/plan_seal/a_plan_is_not_made_outside_the_crate.rs:8:18
+  |
+8 |     let plan = a.plan_put(&[x]);
+  |                  ^^^^^^^^ ---- argument #1 of type `kernel::api::internals::Seal` is missing
+  |
+note: method defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+  |
+  |         fn plan_put(
+  |            ^^^^^^^^
+help: provide the argument
+  |
+8 |     let plan = a.plan_put(/* Seal */, &[x]);
+  |                           +++++++++++
+
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+ --> tests/ui/plan_seal/a_plan_is_not_made_outside_the_crate.rs:9:7
+  |
+9 |     a.put_planned(&plan, &[5]);
+  |       ^^^^^^^^^^^ ----- argument #1 of type `kernel::api::internals::Seal` is missing
+  |
+note: method defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+  |
+  |         fn put_planned(&mut self, _: Seal, plan: &crate::kernel::PutPlan, values: &[u64]);
+  |            ^^^^^^^^^^^
+help: provide the argument
+  |
+9 |     a.put_planned(/* Seal */, &plan, &[5]);
+  |                   +++++++++++

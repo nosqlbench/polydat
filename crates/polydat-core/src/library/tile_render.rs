@@ -146,11 +146,20 @@ pub enum TileOp {
         body: Vec<TileOp>,
         /// The clauses whose sources compiled to wires of the enclosing
         /// program, a generator call or a placeholder that names a wire
-        /// there: `(element, node input index)`. At render the clause
-        /// reads the input's value, as a `for` source that names a wire
-        /// reads the wire.
+        /// there, each by its position in the comprehension and the
+        /// render input that carries its value ([`GeneratorRef`]). At
+        /// render the clause reads the input's value, as a `for` source
+        /// that names a wire reads the wire.
         #[serde(default)]
-        generators: Vec<(String, usize)>,
+        generators: Vec<GeneratorRef>,
+        /// The wires of the enclosing program a composed name in the
+        /// comprehension's sources reads (`k in {a_{b}}`): its leaves
+        /// and every wire the composition can spell, each by its name
+        /// and the render input that carries its value ([`ScopeRead`]).
+        /// At render the comprehension reads them by name, as a `for`
+        /// reads the wires it captures when it opens.
+        #[serde(default)]
+        reads: Vec<ScopeRead>,
     },
     /// A branch on a condition hole.
     Branch {
@@ -161,6 +170,62 @@ pub enum TileOp {
         /// The skeleton otherwise.
         otherwise: Vec<TileOp>,
     },
+}
+
+/// A projection clause whose source is a wire of the enclosing program,
+/// and the render input that carries the wire's value.
+///
+/// A clause is named by its position, not by the element it binds: the
+/// arms of a union bind the same names, and so may two clauses of one
+/// product, so a name does not say which clause reads which wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratorRef {
+    /// The clause's ordinal among every clause of the comprehension,
+    /// counted from 0 depth first, each node's children in the order
+    /// they are written, so the first clause written is 0.
+    pub clause: usize,
+    /// The render node's input that carries the clause's value.
+    pub input: usize,
+}
+
+/// A wire of the enclosing program that a projection's comprehension
+/// reads by name, and the render input that carries the wire's value.
+///
+/// A composed name (`{a_{b}}`) is known only once its leaves are read,
+/// so the comprehension cannot be rewritten to read an input in its
+/// place, as a generator clause is ([`GeneratorRef`]): the render puts
+/// each such wire's value in front of the scope the comprehension is
+/// evaluated in, under the wire's own name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeRead {
+    /// The wire's name in the enclosing program.
+    pub name: String,
+    /// The render node's input that carries the wire's value.
+    pub input: usize,
+}
+
+/// Every clause of `c`, at the index that is its ordinal, the position
+/// a [`GeneratorRef`] names it by: depth first, each node's children in
+/// the order they are written, so the first clause written is 0. The
+/// tile lowering and the renderer both count clauses with this walk.
+pub(crate) fn clause_ordinals(
+    c: &crate::iteration::comprehension::Comprehension,
+) -> Vec<&crate::iteration::comprehension::Comprehension> {
+    use crate::iteration::comprehension::Comprehension as K;
+    fn walk<'a>(c: &'a K, out: &mut Vec<&'a K>) {
+        match c {
+            K::Clause { .. } => out.push(c),
+            K::Cartesian { children } | K::Zip { children, .. } | K::Union { children } => {
+                for ch in children {
+                    walk(ch, out);
+                }
+            }
+            K::Filter { child, .. } | K::Order { child, .. } => walk(child, out),
+        }
+    }
+    let mut out = Vec::new();
+    walk(c, &mut out);
+    out
 }
 
 /// A projection body: a program compiled once at setup, and the outer
@@ -219,6 +284,9 @@ enum RtOp {
         body: Vec<RtOp>,
         /// The render inputs the generator clauses read, by index.
         generators: Vec<usize>,
+        /// The wires a composed name reads, each by its name and the
+        /// render input that carries it.
+        reads: Vec<(String, usize)>,
     },
     Branch {
         cond: RtSource,
@@ -265,20 +333,21 @@ fn lower_ops(ops: &[TileOp]) -> Result<Vec<RtOp>, String> {
                     sep,
                     body,
                     generators,
+                    reads,
                 } => {
                     let stream = StreamerValue::from_json(stream);
-                    let comprehension = validate(
-                        &reference_generators(&stream.ast, generators),
-                        Mode::Permissive,
-                    )
-                    .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
+                    let referenced = reference_generators(&stream.ast, generators)
+                        .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
+                    let comprehension = validate(&referenced, Mode::Permissive)
+                        .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
                     RtOp::Repeat {
                         text: stream.text,
                         comprehension,
                         child: *child,
                         sep: StaticInterner::intern(sep),
                         body: lower_ops(body)?,
-                        generators: generators.iter().map(|(_, index)| *index).collect(),
+                        generators: generators.iter().map(|g| g.input).collect(),
+                        reads: reads.iter().map(|r| (r.name.clone(), r.input)).collect(),
                     }
                 }
                 TileOp::Branch {
@@ -314,8 +383,9 @@ pub struct TileProgram {
     /// comprehension evaluator installs tuple values into.
     canonicals: Vec<Arc<PolydatKernel>>,
     /// Per body, its projection's tuples when the comprehension is the
-    /// same every render: no generator clause and no placeholder in
-    /// its sources. Evaluated once at construction.
+    /// same every render: it reads no wire of the enclosing program,
+    /// through a generator clause or a composed name. Evaluated once at
+    /// construction.
     memo: Vec<Option<Arc<[RuntimeTuple]>>>,
     /// Per body, the program a render on each compiled engine runs:
     /// the engine's own, or the interpreter's where the engine refused
@@ -401,6 +471,17 @@ impl Projection<'_> {
 
 /// Evaluate every projection whose tuples cannot change between
 /// renders, once.
+///
+/// A comprehension's tuples change between renders only through what it
+/// reads from outside itself, and the lowering gives everything it can
+/// read from the enclosing program a render input: each clause whose
+/// source is an expression over the scope or a placeholder of a wire is
+/// a generator, and each wire a composed name reads is a scope read. A
+/// predicate's placeholders name only the comprehension's own elements
+/// (polytile.md §5.4), and a placeholder that names nothing in the scope
+/// reads `None` on every render. A projection with neither generators
+/// nor scope reads therefore yields the same tuples on every render,
+/// whatever its text holds, a predicate or a `{` in a string included.
 fn memoize(
     ops: &[RtOp],
     canonicals: &[Arc<PolydatKernel>],
@@ -409,18 +490,18 @@ fn memoize(
     for op in ops {
         match op {
             RtOp::Repeat {
-                text,
                 comprehension,
                 child,
                 body,
                 generators,
+                reads,
                 ..
             } => {
                 // The memo holds the tuples a render iterates, computed
                 // once; an order over a large product computes only
                 // its selected tuples.
                 if generators.is_empty()
-                    && !text.contains('{')
+                    && reads.is_empty()
                     && let Ok(tuples) = evaluate_indexed(comprehension, &*canonicals[*child])
                 {
                     memo[*child] = Some(tuples.to_vec().into());
@@ -562,6 +643,11 @@ impl TileProgram {
     /// as the interpreter's program standing in for that engine's. The
     /// lock is held across the compile, so renders on several fibers
     /// that reach an unsettled body together compile it once.
+    ///
+    /// The compile folds nothing: the body's interpreter program, built
+    /// with the [`TileProgram`], was the body's one fold, and the
+    /// engine's program takes its compile-constant steps' values from
+    /// the body's fold record (engines.md §3.1).
     fn body_program_on(&self, child: usize, engine: crate::Engine) -> Arc<dyn KernelProgram> {
         if matches!(engine, crate::Engine::Interpreter(_)) {
             return self.children[child].clone();
@@ -671,6 +757,7 @@ impl TileProgram {
                     sep,
                     body,
                     generators,
+                    reads,
                 } => {
                     // The tuples: memoized when the comprehension is the
                     // same every render, otherwise evaluated now with the
@@ -683,18 +770,23 @@ impl TileProgram {
                     // refers to, so a generator's value yields its
                     // elements as a wire a `for` source names does: a
                     // list its items, each the value it is, and anything
-                    // else itself.
+                    // else itself. The wires a composed name reads are
+                    // in front under their own names, as a `for` holds
+                    // the wires it captures when it opens.
                     let memoized = self.memo[*child_idx].clone();
                     let tuples = match &memoized {
                         Some(t) => Projection::Memo(&t[..]),
                         None => {
+                            let input =
+                                |index: usize| inputs.get(index).map_or(Value::None, |v| owned(*v));
                             let values: Vec<(String, Value)> = generators
                                 .iter()
-                                .map(|&index| {
-                                    let value =
-                                        inputs.get(index).map_or(Value::None, |v| owned(*v));
-                                    (generator_name(index), value)
-                                })
+                                .map(|&index| (generator_name(index), input(index)))
+                                .chain(
+                                    reads
+                                        .iter()
+                                        .map(|(name, index)| (name.clone(), input(*index))),
+                                )
                                 .collect();
                             let scope = Layered {
                                 prefix: &values,
@@ -847,66 +939,96 @@ fn generator_name(index: usize) -> String {
 /// §3.1.2): a list value (a stream, a vector, a JSON array, a partition
 /// list, the tokens of a string) yields its items, each the value it
 /// is, and any other value yields itself.
+///
+/// Each clause is found by its ordinal ([`clause_ordinals`]), so two
+/// clauses that bind one name, as the arms of a union do, each read
+/// their own input. A reference to a clause the comprehension does not
+/// have, or to one whose source is not a generator or a placeholder,
+/// is a malformed skeleton and the error.
 fn reference_generators(
     c: &crate::iteration::comprehension::Comprehension,
-    generators: &[(String, usize)],
-) -> crate::iteration::comprehension::Comprehension {
+    generators: &[GeneratorRef],
+) -> Result<crate::iteration::comprehension::Comprehension, String> {
     use crate::iteration::comprehension::Comprehension as K;
     use crate::iteration::comprehension::source::Source;
-    let each = |children: &[K]| -> Vec<K> {
-        children
-            .iter()
-            .map(|ch| reference_generators(ch, generators))
-            .collect()
-    };
-    match c {
-        K::Clause {
-            name,
-            source:
-                Source::Generator {
-                    cardinality_hint: count,
+    let clauses = clause_ordinals(c);
+    let mut reads: Vec<(&K, usize)> = Vec::with_capacity(generators.len());
+    for g in generators {
+        match clauses.get(g.clause) {
+            Some(
+                clause @ K::Clause {
+                    source: Source::Generator { .. } | Source::WorkloadParamList { .. },
                     ..
-                }
-                | Source::WorkloadParamList {
-                    len_hint: count, ..
                 },
-        } => match generators.iter().find(|(n, _)| n == name) {
-            Some((_, index)) => K::Clause {
-                name: name.clone(),
-                source: Source::Generator {
-                    expr: generator_name(*index),
-                    cardinality_hint: *count,
-                },
-            },
-            None => c.clone(),
-        },
-        K::Clause { .. } => c.clone(),
-        K::Cartesian { children } => K::Cartesian {
-            children: each(children),
-        },
-        K::Zip { children, mode } => K::Zip {
-            children: each(children),
-            mode: *mode,
-        },
-        K::Union { children } => K::Union {
-            children: each(children),
-        },
-        K::Filter { child, predicate } => K::Filter {
-            child: Box::new(reference_generators(child, generators)),
-            predicate: predicate.clone(),
-        },
-        K::Order {
-            child,
-            strategy,
-            truncation,
-            seed,
-        } => K::Order {
-            child: Box::new(reference_generators(child, generators)),
-            strategy: *strategy,
-            truncation: *truncation,
-            seed: *seed,
-        },
+            ) => reads.push((*clause, g.input)),
+            Some(_) => {
+                return Err(format!(
+                    "the skeleton's generator reads clause {}, whose source is not a wire of the scope",
+                    g.clause
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the skeleton's generator reads clause {}, and the comprehension has {} clauses",
+                    g.clause,
+                    clauses.len()
+                ));
+            }
+        }
     }
+    fn rebuild(c: &K, reads: &[(&K, usize)]) -> K {
+        let each =
+            |children: &[K]| -> Vec<K> { children.iter().map(|ch| rebuild(ch, reads)).collect() };
+        match c {
+            K::Clause {
+                name,
+                source:
+                    Source::Generator {
+                        cardinality_hint: count,
+                        ..
+                    }
+                    | Source::WorkloadParamList {
+                        len_hint: count, ..
+                    },
+            } => match reads.iter().find(|(clause, _)| std::ptr::eq(*clause, c)) {
+                Some((_, input)) => K::Clause {
+                    name: name.clone(),
+                    source: Source::Generator {
+                        expr: generator_name(*input),
+                        cardinality_hint: *count,
+                    },
+                },
+                None => c.clone(),
+            },
+            K::Clause { .. } => c.clone(),
+            K::Cartesian { children } => K::Cartesian {
+                children: each(children),
+            },
+            K::Zip { children, mode } => K::Zip {
+                children: each(children),
+                mode: *mode,
+            },
+            K::Union { children } => K::Union {
+                children: each(children),
+            },
+            K::Filter { child, predicate } => K::Filter {
+                child: Box::new(rebuild(child, reads)),
+                predicate: predicate.clone(),
+            },
+            K::Order {
+                child,
+                strategy,
+                truncation,
+                seed,
+            } => K::Order {
+                child: Box::new(rebuild(child, reads)),
+                strategy: *strategy,
+                truncation: *truncation,
+                seed: *seed,
+            },
+        }
+    }
+    Ok(rebuild(c, &reads))
 }
 
 /// Recover a typed value from the display text a cascaded wire arrives
@@ -1501,6 +1623,97 @@ mod tests {
         assert_eq!(clone.created(), 0, "a clone is a new state's empty set");
     }
 
+    /// A projection whose comprehension reads nothing of the enclosing
+    /// program has its tuples evaluated once, when the `TileProgram` is
+    /// built, whatever its text holds: a predicate's placeholders, an
+    /// order, quoted strings, a placeholder that names nothing. One that
+    /// reads a wire through a generator clause or a composed name is
+    /// evaluated at every render, and renders the tuples of that
+    /// render's values.
+    #[test]
+    fn a_projection_that_reads_no_wire_of_the_scope_is_evaluated_once() {
+        let program = |source: &str, generators: Vec<GeneratorRef>, reads: Vec<ScopeRead>| {
+            TileProgram::from_json(
+                &TileSpec {
+                    name: "t".into(),
+                    encoding: "text".into(),
+                    ops: vec![TileOp::Repeat {
+                        stream: StreamerValue::parse_text(source).unwrap().to_json(),
+                        child: 0,
+                        sep: ",".into(),
+                        body: vec![TileOp::Hole(HoleSource::Child {
+                            name: "out".into(),
+                            spec: "text|text".into(),
+                        })],
+                        generators,
+                        reads,
+                    }],
+                    children: vec![ChildSpec {
+                        source: "input __tuple: u64\nextern k: dyn\nout := k\n".to_string(),
+                        cascade: Vec::new(),
+                    }],
+                }
+                .to_json(),
+            )
+        };
+        for source in [
+            "k in 0..2000 where {k} > 1996",
+            "k in [\"it's\", 'x'] where {k} != \"x\"",
+            "k in 0..4 where {k} != 2 order reverse_lex",
+            "k in {nowhere}",
+        ] {
+            let p = program(source, Vec::new(), Vec::new());
+            assert!(p.memo[0].is_some(), "`{source}` is evaluated once");
+            let once = p.render(&[], &mut BodyKernels::default());
+            assert_eq!(p.render(&[], &mut BodyKernels::default()), once, "{source}");
+        }
+        assert_eq!(
+            program("k in 0..2000 where {k} > 1996", Vec::new(), Vec::new())
+                .render(&[], &mut BodyKernels::default()),
+            "1997,1998,1999"
+        );
+        // A generator clause reads its render input.
+        let generated = program(
+            "k in hash_range(cycle, 3)",
+            vec![GeneratorRef {
+                clause: 0,
+                input: 0,
+            }],
+            Vec::new(),
+        );
+        assert!(generated.memo[0].is_none());
+        for (value, want) in [(Value::U64(4), "4"), (Value::U64(7), "7")] {
+            assert_eq!(
+                generated.render(&[value], &mut BodyKernels::default()),
+                want
+            );
+        }
+        // A composed name reads the wires it spells by name.
+        let composed = program(
+            "k in {a_{b}}",
+            Vec::new(),
+            vec![
+                ScopeRead {
+                    name: "b".into(),
+                    input: 0,
+                },
+                ScopeRead {
+                    name: "a_1".into(),
+                    input: 1,
+                },
+                ScopeRead {
+                    name: "a_2".into(),
+                    input: 2,
+                },
+            ],
+        );
+        assert!(composed.memo[0].is_none());
+        for (b, want) in [(1, "10"), (2, "20")] {
+            let inputs = [Value::U64(b), Value::U64(10), Value::U64(20)];
+            assert_eq!(composed.render(&inputs, &mut BodyKernels::default()), want);
+        }
+    }
+
     fn enc(
         encoding: &str,
         position: HolePosition,
@@ -1555,6 +1768,55 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, "null");
+    }
+
+    /// A generator reference names its clause by position, so the arms
+    /// of a union, which bind one name, each read their own input; a
+    /// reference to a clause the comprehension does not have, or to
+    /// one whose source is no wire, is refused as a malformed skeleton.
+    #[test]
+    fn a_generator_reads_the_clause_at_its_position() {
+        use crate::iteration::comprehension::Comprehension as K;
+        use crate::iteration::comprehension::source::Source;
+        let c = crate::iteration::comprehension::spec::parse_comprehension_algebra(
+            "[ for k in a, for k in 1..3, for k in b ]",
+        )
+        .unwrap();
+        assert_eq!(clause_ordinals(&c).len(), 3);
+        let refs = [
+            GeneratorRef {
+                clause: 0,
+                input: 4,
+            },
+            GeneratorRef {
+                clause: 2,
+                input: 7,
+            },
+        ];
+        let read: Vec<String> = clause_ordinals(&reference_generators(&c, &refs).unwrap())
+            .into_iter()
+            .map(|clause| match clause {
+                K::Clause {
+                    source: Source::Generator { expr, .. },
+                    ..
+                } => expr.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(read[0], generator_name(4));
+        assert_eq!(read[2], generator_name(7));
+        assert!(!read[1].starts_with("__tile_generator"), "{}", read[1]);
+        for clause in [1, 3] {
+            let refused = reference_generators(&c, &[GeneratorRef { clause, input: 0 }]);
+            assert!(refused.is_err(), "clause {clause}: {refused:?}");
+        }
+        // The reference serializes by position.
+        let json = serde_json::to_string(&refs[1]).unwrap();
+        assert_eq!(json, "{\"clause\":2,\"input\":7}");
+        assert_eq!(
+            serde_json::from_str::<GeneratorRef>(&json).unwrap(),
+            refs[1]
+        );
     }
 
     #[test]
@@ -1688,6 +1950,7 @@ mod tests {
                 spec: "text|text".into(),
             })],
             generators: Vec::new(),
+            reads: Vec::new(),
         };
 
         // Statics, holes, and a branch over them: nothing re-runs.

@@ -42,8 +42,9 @@ use super::program::Program;
 /// validation judged. Per §9.4 and §10.6 a surface compiles the
 /// optimized tree ([`Validated::optimized`]). Compiling the tree as
 /// written is well-defined, and is what the optimizer's equivalence
-/// tests compare against, but may produce catastrophic working sets
-/// (§10's motivating example).
+/// tests compare against: an `ORDER_MATERIALIZE` evaluates its input
+/// by position either way, so the tree as written costs more work, not
+/// a larger order working set (§12 item 5).
 pub fn compile(ast: &Validated) -> Program {
     compile_tree(ast.tree())
 }
@@ -168,7 +169,12 @@ fn stream_shape(c: &Comprehension) -> StreamShape {
 /// by position when every operand's stream is sure to be addressed and
 /// the product fits a position, and otherwise in a cache bounded by
 /// the sum of those operands' tuple counts.
-fn cartesian_hold(children: &[Comprehension]) -> CartesianHold {
+///
+/// The optimizer asks it too, for the working set a rewrite that
+/// reshapes a cartesian's operands makes it declare (R0b, R5).
+pub(in crate::iteration::comprehension) fn cartesian_hold(
+    children: &[Comprehension],
+) -> CartesianHold {
     let shapes: Vec<StreamShape> = children.iter().map(stream_shape).collect();
     let fits = shapes
         .iter()

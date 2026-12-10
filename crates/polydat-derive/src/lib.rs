@@ -28,7 +28,10 @@
 //!   `#[constraint(Variant)]` attaches a `ConstConstraint` to a
 //!   wire input.
 //! - **PolyWire** — a `Value` argument: any runtime type; the output
-//!   type of a `Value` return tracks the first PolyWire input.
+//!   type of a `Value` return tracks the first PolyWire input. A
+//!   `Value` argument or `&[Value]` element that a `Value` return does
+//!   not hand on is an untyped reader (`Port::untyped_reader`), so an
+//!   `f32` or `f16` reaches it widened to `f64`.
 //! - **Variadic** — a `&[T]` argument for `T` in `u64`, `bool`,
 //!   `&str`, `String`, `Value`; two consecutive slices form a
 //!   split-halves shape. `variadic_min` and `identity` describe the
@@ -76,6 +79,8 @@
 //! - `purity = <Purity>`, `identity = <expr>`,
 //!   `commutativity = <Commutativity>`, `variadic_min = <int>`.
 //! - `output_names(a, b, ...)` — the ports of a tuple return.
+//! - `same_type(a, b, ...)` — `Value` arguments that take one type,
+//!   the first one's.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -113,6 +118,16 @@ use syn::{
 ///   variadic nodes answer `None` for a `None` input, and one that
 ///   writes something for it (a tile's render writes `null`) says so
 ///   with this flag.
+/// - `same_type(a, b, ...)` declares that the named `Value` arguments
+///   take one port type, the type of the first of them in the
+///   signature. A `Value` argument's port is otherwise typed by the wire
+///   that feeds it; a later one named here is declared with the first
+///   one's type instead, so the assembler adapts a wire of another type
+///   to it through the catalog or refuses the program
+///   (type_system.md §6.1), and `new()` takes no type of its own for
+///   it. A node whose `Value` return may be any of these arguments,
+///   such as `default_or`, declares it so that what it answers is of
+///   its output's type.
 #[proc_macro_attribute]
 pub fn polydat_node(attr: TokenStream, item: TokenStream) -> TokenStream {
     let func = parse_macro_input!(item as ItemFn);
@@ -215,6 +230,9 @@ struct NodeAttrs {
     /// absent. Length must match tuple arity — operator gets a
     /// compile error otherwise.
     output_names: Option<Vec<Ident>>,
+    /// `Value` arguments that take one port type, the first one's
+    /// (`same_type(a, b, ...)`).
+    same_type: Option<Vec<Ident>>,
     /// Rust name for the generated node struct. Defaults to the
     /// function name in PascalCase; set it when that name would
     /// collide with a type the operator already has in scope,
@@ -253,6 +271,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
     let mut commutativity: Option<Ident> = None;
     let mut variadic_min: Option<syn::LitInt> = None;
     let mut output_names: Option<Vec<Ident>> = None;
+    let mut same_type: Option<Vec<Ident>> = None;
     let mut struct_name: Option<Ident> = None;
 
     for item in items {
@@ -494,7 +513,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                                  `simd = \"<node>\"`, `simd_total`. \
                                  Semantics: `purity = <Purity>`, `identity = <expr>`, \
                                  `commutativity = <Commutativity>`, `variadic_min = <int>`. \
-                                 Shapes: `output_names(...)`.",
+                                 Shapes: `output_names(...)`, `same_type(...)`.",
                             ),
                         ));
                     }
@@ -523,12 +542,23 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                         }
                         output_names = Some(names.into_iter().collect());
                     }
+                    "same_type" => {
+                        let names: Punctuated<Ident, Token![,]> =
+                            list.parse_args_with(Punctuated::parse_terminated)?;
+                        if names.len() < 2 {
+                            return Err(syn::Error::new_spanned(
+                                &list,
+                                "`same_type(...)` names at least two `Value` arguments.",
+                            ));
+                        }
+                        same_type = Some(names.into_iter().collect());
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             &key,
                             format!(
                                 "#[polydat_node] does not recognize list-form key `{other}`. \
-                                 Recognised: `output_names(...)`.",
+                                 Recognised: `output_names(...)`, `same_type(...)`.",
                             ),
                         ));
                     }
@@ -567,6 +597,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
         commutativity,
         variadic_min,
         output_names,
+        same_type,
         struct_name,
     })
 }
@@ -2091,6 +2122,41 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         ));
     }
 
+    // `same_type(a, b, ...)`: every named `Value` argument after the
+    // first is declared with the first one's port type, so the port
+    // type of a follower is the leader's `<leader>_type` and `new()`
+    // takes no parameter of its own for it. Keyed by follower name.
+    let mut same_type_leader: std::collections::HashMap<String, Ident> =
+        std::collections::HashMap::new();
+    if let Some(names) = &attrs.same_type {
+        for name in names {
+            let Some(arg) = args.iter().find(|a| a.name == *name) else {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    format!("`same_type` names `{name}`, which is not an argument"),
+                ));
+            };
+            if !matches!(arg.kind, ArgKind::PolyWire) {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    format!(
+                        "`same_type` names `{name}`, which is not a `Value` argument; \
+                         only a `Value` argument's port type is resolved from its wire"
+                    ),
+                ));
+            }
+        }
+        let position = |n: &Ident| args.iter().position(|a| a.name == *n).unwrap_or(0);
+        let leader = names
+            .iter()
+            .min_by_key(|n| position(n))
+            .expect("same_type has at least two names");
+        let leader_type = format_ident!("{}_type", leader);
+        for name in names.iter().filter(|n| *n != leader) {
+            same_type_leader.insert(name.to_string(), leader_type.clone());
+        }
+    }
+
     // Map a bare wire-arg type to a PortType expression.
     //
     // The canonical answer is `<#ty as Wire>::PORT` —
@@ -2147,6 +2213,41 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // dispatched by kind. Wire args get `Slot::Wire(...)`;
     // const args get `Slot::Const { ... }` populated with the
     // captured field value at construction time.
+    //
+    // A `Value` argument or `&[Value]` element whose value the node
+    // does not hand on as its output is an untyped reader
+    // (`Port::untyped_reader`): the body reads it by its variant
+    // alone. One that a `Value` return carries under its own type (the
+    // first `Value` argument and its `same_type` followers, or a
+    // `&[Value]` variadic when there is no `Value` argument) is a
+    // passthrough and is not.
+    let returns_value = match &func.sig.output {
+        ReturnType::Type(_, t) => {
+            let ty = classify_result_return(t).unwrap_or_else(|| (**t).clone());
+            classify_polywire(&ty)
+        }
+        ReturnType::Default => false,
+    };
+    let carried_type: Option<Ident> = if returns_value {
+        args.iter()
+            .find(|a| matches!(a.kind, ArgKind::PolyWire))
+            .map(|a| format_ident!("{}_type", a.name))
+    } else {
+        None
+    };
+    let poly_arg_is_untyped = |a: &ClassifiedArg| -> bool {
+        match &carried_type {
+            Some(out) => {
+                let own = same_type_leader
+                    .get(&a.name.to_string())
+                    .cloned()
+                    .unwrap_or_else(|| format_ident!("{}_type", a.name));
+                own != *out
+            }
+            None => !returns_value,
+        }
+    };
+    let variadic_value_is_untyped = !returns_value || carried_type.is_some();
     let mut slot_exprs: Vec<TokenStream2> = Vec::new();
     for a in &args {
         let name_str = a.name.to_string();
@@ -2222,10 +2323,20 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 // Port type is the `<argname>_type` parameter
                 // passed to `new()`; the variable is in scope
                 // because the macro emits it as a `new()` param.
-                let pt_param = format_ident!("{}_type", a.name);
+                // A `same_type` follower is declared with its
+                // leader's type.
+                let pt_param = same_type_leader
+                    .get(&a.name.to_string())
+                    .cloned()
+                    .unwrap_or_else(|| format_ident!("{}_type", a.name));
+                let untyped = if poly_arg_is_untyped(a) {
+                    quote!(.untyped_reader())
+                } else {
+                    quote!()
+                };
                 slot_exprs.push(quote! {
                     polydat::ast::Slot::Wire(polydat::ast::Port::new(
-                        #name_str, #pt_param))
+                        #name_str, #pt_param)#untyped)
                 });
             }
             ArgKind::Variadic(_) => {
@@ -2277,8 +2388,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 // A `&[Value]` variadic takes each wire as it is: the
                 // body reads the `Value` variant, so an adapter into
                 // the slot's nominal type would change what it sees.
+                // Unless the node hands the values on as its output,
+                // it reads them untyped.
                 let any_type = if matches!(elem, VariadicElement::Value) {
-                    quote!(.any_type())
+                    if variadic_value_is_untyped {
+                        quote!(.any_type().untyped_reader())
+                    } else {
+                        quote!(.any_type())
+                    }
                 } else {
                     quote!()
                 };
@@ -2625,6 +2742,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 Some(quote!(#n: Vec<#ft>))
             }
             ArgKind::Setup(_) => None,
+            ArgKind::PolyWire if same_type_leader.contains_key(&a.name.to_string()) => None,
             ArgKind::PolyWire => {
                 let n = format_ident!("{}_type", a.name);
                 Some(quote!(#n: polydat::ast::PortType))
@@ -3010,6 +3128,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 let n = &a.name;
                 Some(quote!(#n))
             }
+            ArgKind::PolyWire if same_type_leader.contains_key(&a.name.to_string()) => None,
             ArgKind::PolyWire => {
                 let n = format_ident!("{}_type", a.name);
                 Some(quote!(#n))
@@ -3103,6 +3222,12 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     // Variadic args consume the REMAINDER of the
                     // wire slots.
                     wire_idx += 0; // no positional increment
+                }
+                // A `same_type` follower's port is declared with its
+                // leader's type, whatever its wire carries: the
+                // assembler adapts the wire to it or refuses it.
+                ArgKind::PolyWire if same_type_leader.contains_key(&a.name.to_string()) => {
+                    wire_idx += 1;
                 }
                 ArgKind::PolyWire => {
                     let pt_ident = format_ident!("{}_type", a.name);

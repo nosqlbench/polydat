@@ -322,7 +322,7 @@ fn a_body_reading_an_outer_shared_wire_sees_the_value_at_open() {
         let mut k = compile_polydat_with_engine(SRC, engine, &CompileOptions::default(), None)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         k.set_inputs(&[0]);
-        let cell = k.shared_cells()[0].cell.clone();
+        let cell = k.shared_cells()[0].clone();
 
         let y_at = |stream: &TraversalStream, i: usize| -> u64 {
             let mut a = stream.activation(i).unwrap();
@@ -334,7 +334,7 @@ fn a_body_reading_an_outer_shared_wire_sees_the_value_at_open() {
 
         // Moving the cell mid-traversal reaches no activation of the
         // stream already open, whether one already read or not.
-        cell.publish(Value::U64(100));
+        cell.publish(Value::U64(100)).unwrap();
         assert_eq!(y_at(&stream, 1), 20, "{engine}: k=2 still at the snapshot");
         assert_eq!(y_at(&stream, 0), 10, "{engine}: k=1 re-read, unchanged");
         drop(stream);
@@ -464,5 +464,126 @@ fn a_nested_source_reads_a_wire_from_beyond_the_body_it_is_written_in() {
         assert_eq!(inner.len(), 3, "{engine}");
         let mut last = inner.activation_on(2, engine).unwrap();
         assert_eq!(last.cycle(0).pull("z"), Value::U64(4), "{engine}");
+    }
+}
+
+/// Every engine in every provenance mode, for a root and the
+/// activations it opens. A mode an engine does not have is refused at
+/// the build, and the test skips it.
+fn every_mode() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+    ];
+    for mode in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ] {
+        all.push(Engine::Closures(mode));
+        if cfg!(feature = "jit") {
+            all.push(Engine::Native(mode));
+            all.push(Engine::PureNative(mode));
+        }
+    }
+    all
+}
+
+/// A clause whose source names an element an earlier clause binds
+/// (`for p in xs, q in p`, `q in 0..{p}`) is typed from that element
+/// (for_traversal.md §3.3), not as a `u64`: over an `i64` vector `q` is
+/// an `i64`, over an `f64` vector an `f64`, over a string's tokens
+/// `dyn`, over a `json` array a `json` value, and a range bounded by an
+/// `f64` element yields `f64`s. Every activation binds its tuple and
+/// computes the same values on every engine, in every provenance mode,
+/// and a tile's projection over the same comprehension renders them.
+#[test]
+fn a_clause_over_an_earlier_element_is_typed_by_that_element() {
+    let json = |text: &str| Value::Json(Arc::new(serde_json::from_str(text).unwrap()));
+    let cases: Vec<(&str, &str, Vec<Value>, Option<&str>)> = vec![
+        (
+            "str_to_vec_i64(\"[2, -3]\")",
+            "q in p",
+            vec![Value::I64(2), Value::I64(-3)],
+            Some("[ 2,-3 ]"),
+        ),
+        (
+            "str_to_vec_f64(\"[2.5, 3]\")",
+            "q in p",
+            vec![Value::F64(2.5), Value::F64(3.0)],
+            Some("[ 2.5,3.0 ]"),
+        ),
+        (
+            "\"alpha 7\"",
+            "q in p",
+            vec![Value::Str("alpha".into()), Value::U64(7)],
+            Some("[ \"alpha\",7 ]"),
+        ),
+        (
+            "str_to_json(\"[[1, 2], [3]]\")",
+            "q in p",
+            vec![json("1"), json("2"), json("3")],
+            Some("[ 1,2,3 ]"),
+        ),
+        (
+            "str_to_json(\"[1, \\\"a\\\"]\")",
+            "q in p",
+            vec![json("1"), json("\"a\"")],
+            Some("[ 1,\"a\" ]"),
+        ),
+        (
+            "str_to_vec_f64(\"[1.5, 2]\")",
+            "q in 0..{p}",
+            vec![
+                Value::F64(0.0),
+                Value::F64(1.0),
+                Value::F64(0.0),
+                Value::F64(1.0),
+            ],
+            None,
+        ),
+    ];
+    for (source, clause, want, tile) in cases {
+        // A tile's projection over the same comprehension, where a tile
+        // has the source form: a range over a `{name}` placeholder is a
+        // `for` source only.
+        let projection = tile
+            .map(|_| format!("tile t : json := [ @for p in xs, {clause} {{ ${{q}} }} ]\n"))
+            .unwrap_or_default();
+        let src = format!(
+            "input cycle: u64\nxs := {source}\nfor p in xs, {clause} {{\n    out := q\n}}\n\
+             {projection}"
+        );
+        for engine in every_mode() {
+            let mut root =
+                match compile_polydat_with_engine(&src, engine, &CompileOptions::default(), None) {
+                    Ok(k) => k,
+                    Err(polydat::KernelError::Refused { .. })
+                        if !matches!(engine, Engine::Interpreter(_)) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("{engine}: {e}\n{src}"),
+                };
+            root.set_inputs(&[1]);
+            if let Some(tile) = tile {
+                assert_eq!(
+                    root.pull("t").to_display_string(),
+                    tile,
+                    "{engine}: the projection\n{src}"
+                );
+            }
+            let stream = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let mut got = Vec::new();
+            for index in 0..stream.len() {
+                let mut act = stream
+                    .activation(index)
+                    .unwrap_or_else(|e| panic!("{engine}: activation {index}: {e}\n{src}"));
+                got.push(act.cycle(0).pull("out"));
+            }
+            assert_eq!(got, want, "{engine}\n{src}");
+        }
     }
 }

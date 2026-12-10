@@ -139,11 +139,23 @@ type. The spawn binder (`kernel::bind_under`, whose wiring pass takes
 1. Join the child program's resource scope to the parent's (§4.1).
 2. Collect every shared cell visible at the parent, including transit cells
    inherited from ancestors.
-3. Attach a matching cell to the child's same-named input slot. A visible cell
-   with no matching child slot is retained on the child as transit for deeper
-   descendants.
-4. Suppress an ancestor transit cell when the child has a local authoritative
-   `const` output of the same name.
+3. Attach a matching cell to the child's same-named input slot, when the
+   slot's type reads the cell's (§6.1); a cell it does not read fails binding
+   with `KernelError::Write(WriteError::FromParent { slot, expected, got })`.
+   A coordinate is never bound to a cell, on any engine: a cell whose name
+   is a child coordinate's is neither attached nor carried further.
+   A visible cell with no matching child slot is retained on the child as
+   transit for deeper descendants. A cell keeps its own type and its role
+   wherever it is carried, so a descendant binds to it by the type its owner
+   made it with, whatever the types of the slots it passed through, and a
+   parent's broadcast cell stays read-only below the child that bound it.
+4. Suppress a cell from the parent or further out, so that it is neither
+   attached nor carried, when the child declares a value of its own for the
+   name: a `const`, or an output no input slot of the name backs (a computed
+   output, whatever its modifier). The nearest declaration of a name is what
+   the child's subtree reads (§5). An `extern` or a `shared` binding is an
+   input slot, and step 3 binds it to the cell, so an `extern` reads the
+   register above and a `shared` binding joins it.
 5. For a parent output that is backed by a parent input slot or is a `const`,
    copy the parent's current cell-aware lookup result into the child's
    input under the host-write rule. A declared input takes the value as it
@@ -154,10 +166,18 @@ type. The spawn binder (`kernel::bind_under`, whose wiring pass takes
    ([input_variance.md](input_variance.md) §7). A coordinate is never
    copied.
 6. For a computed parent output consumed by the child, attach the parent's
-   output cell to the child's slot; every pull of that output on the parent
-   publishes the fresh value through the cell. Output cells exist on all
-   four engines, so the link is live whatever engines the parent and
-   child run on.
+   output cell, which has the output's type, to the child's slot by the same
+   rule as step 3. The first ask for the cell gives it the output's current
+   value, or `None` when the output is not current, under a lock; from then
+   on every pull of that output on the parent publishes the fresh value
+   through the cell, whether or not a child still holds it, and a later
+   child is handed the cell as it is
+   ([cross_fiber_invalidation.md](cross_fiber_invalidation.md) §3.1). The
+   child's slot is read-only:
+   only the parent's pulls write the cell, and a write to the slot is
+   `WriteError::ReadOnly` ([wire_materialization.md](wire_materialization.md)
+   §3). Output cells exist on all four engines, so the link is live
+   whatever engines the parent and child run on.
 7. Initialize the child (`Kernel::init`), after its extern inputs have been
    filled, so each `const` is evaluated once and fixed for the child's life.
 8. Refresh the child's own coordinate stratum and append the parent's frozen
@@ -235,9 +255,21 @@ wired input instead, so the inherited value remains visible
 consts, by reading each const's own expression (`__init_<name>`), for strict
 callers that reject conditional fall-through.
 
-A defined local constant shadows an inherited value for the whole subtree. A
-local declaration also suppresses a stale same-named transit cell so deeper
-descendants see the local authority.
+The nearest declaration of a name wins, whatever kind it is, as lexical
+scoping means. A scope that declares a value of its own for a name (a
+`const`, or a computed output, which no input slot of the name backs)
+shadows every same-named value and cell from further out over its whole
+subtree: the binder neither attaches such a cell to the scope nor carries it
+past (§4, step 4). The scope's children read the scope's own declaration, a
+`const` as a copy and a computed output through its broadcast cell,
+read-only (§4, steps 5 and 6), and a child that binds that cell carries it to
+its own children on the slot it bound. A scope between them that does not
+name the value carries neither the declaration nor the shadowed cell. An
+`extern` or a `shared` binding is an input slot bound to what is further
+out, so below it the name reads that same register
+([wire_materialization.md](wire_materialization.md), "Local-authoritative
+shadow"). The rule is the one binder's, so every engine, and every pairing of
+parent and child engine, agrees.
 
 The specialized reads have narrower contracts:
 
@@ -261,18 +293,27 @@ engines. A compiled kernel (closure tier, native, or pure native) binds each
 it, and every run and every pull refresh the slot from the cell when the
 cell's revision has moved. `Kernel::shared_cells` returns the cells a
 kernel's `shared` bindings are bound to, and `Kernel::attach_shared_cell`
-binds a `shared` binding to a cell another kernel holds (§2). A register is
+binds a `shared` binding to a cell of the binding's type, one another kernel
+holds or one the host made (§2, §6.1). Only a `shared` binding is listed and
+takes a host's cell, on every engine: a plain `extern` a binder bound to a
+parent's cell is neither (`SharedCellError::NotACell`). A register is
 therefore shared between kernels, on the same or different engines, only by
 an explicit act. A kernel created from a shared program starts
-with a cell of its own per `shared` binding.
+with a cell of its own per `shared` binding, and with every plain `extern`
+its own register again.
 
 A register's starting value is written in its declaration. `shared x := 0`
 makes the literal the slot's default. `shared x := <expr>` with any other
 expression is evaluated once, by the declaring scope's initialization, and
-written through the register only while its cell is unwritten, so an
-attached child, a cell a host attaches, or a second `Kernel::init` never
-seeds it again ([evaluation_model.md](evaluation_model.md), "Shared
-registers and their starting value"). A starting value that reads a
+seeds the register only while its cell is not seeded
+(`SharedCellInner::is_seeded`): a cell a host makes is seeded from the
+start, and a kernel's own cell is seeded by its first publication or by
+this seed. The test and the seed are one step under the cell's lock, so an
+attached child, a cell a host attaches, a second `Kernel::init`, and kernels
+initializing over one register on different threads at once never seed it
+again ([evaluation_model.md](evaluation_model.md), "Shared registers and
+their starting value"). A slot a binder bound to a parent's broadcast cell
+is never seeded. A starting value that reads a
 coordinate is refused at build, and `shared const` is a parse error, since
 a value fixed for the kernel's life cannot also be a register other scopes
 write.
@@ -286,20 +327,80 @@ pull that reads it refused, on all four engines
 There is no scope-exit copy and no `propagate_shared_to` API. Ordinary inner
 writes become visible to parent and sibling scopes through the shared cell.
 Result-binding rewrites use `commit_write_throughs`: the child pulls each
-synthetic source output, checks it against the cell's declared type, and then
+synthetic source output, checks it against the cell's type, and then
 writes it through the cell-bound export slot.
 
 ### 6.1 Type stability
 
-A shared cell has one `PortType` for its lifetime. A write:
+A shared cell has one `PortType` for its lifetime, recorded in the cell when
+it is made (`SharedCellInner::port_type`). There is no untyped cell:
 
-- passes when the runtime value satisfies that type;
-- may use a registered lossless boundary adapter on the write-through path;
-  and
-- fails at the write site when no adapter can satisfy the type.
+| Cell | Its type |
+| --- | --- |
+| a `shared` binding's | the type of the binding's slot, its declaration's |
+| an output's broadcast cell, read-only to its holders (`CellRole::Broadcast`) | the output's type (`Kernel::output_type`) |
+| one a host makes (`SharedCellInner::standalone`, `SharedCellInner::new`) | the type the host states |
+
+A cell's value is always `None` or a stored form of its type that fits it
+([type_system.md](type_system.md) §4). Every way into a cell keeps that, by
+the one rule of a typed write (`WriteError::check`), on all four engines:
+
+- **A host's publication**, `SharedCellInner::publish(name, value)` or
+  `SharedCellEntry::publish(value)`, returns `WriteError::TypeMismatch` for a
+  value that is no stored form of the type and `WriteError::OutOfRange` for a
+  carrier outside a narrow type's range. The cell keeps its value and its
+  revision. A cell is made holding a value by the same rule. `None` clears a
+  cell of any type, as it clears an extern.
+- **A kernel's write** to a slot bound to a cell is held to the cell's type,
+  with the same two errors. The slot's own type is the cell's, or one that
+  reads every value of the cell's, so a value that fits the cell fits the
+  slot.
+- **A write-through commit** passes a value that is a stored form of the
+  cell's type and fits it, a `u64` carrier within a `u8` cell's range
+  included; refuses one that is a stored form and does not fit with
+  `WriteThroughError::Write` holding the `WriteError::OutOfRange`; converts a
+  value of another type through the catalog where the conversion is one of a
+  fixed list of lossless widenings; and refuses any other with
+  `WriteThroughError::CellType`.
 
 Narrowing and semantic kind changes require explicit graph nodes. A write never
-changes the cell's declared type.
+changes the cell's type.
+
+**Attaching a cell is decided by type**, since a kernel reads the values of a
+cell it holds with no check. There are two attaches, with one rule each on
+all four engines:
+
+- **A host joins two registers** with `Kernel::attach_shared_cell(name,
+  cell)`. The cell's type must be the `shared` binding's. Every kernel joined
+  to a register writes it with its own binding's declared type, so two
+  `shared` bindings of different types are never joined, a `u8` one and a
+  `u16` one included. Any other cell is
+  `SharedCellError::CellType { name, declared, cell }`.
+- **A binder gives a child's input a parent's register** with
+  `Kernel::bind_input_cell(name, cell)` (§4, steps 3 and 6). The input takes
+  a cell whose every value is a stored form of the input's type that fits it
+  and reads there as the number it is:
+
+  | Input | Cells it takes |
+  | --- | --- |
+  | any type | a cell of that type |
+  | `dyn` (a converted input) | any cell; its converter checks each value |
+  | `u16`, `u32`, `u64` | an unsigned integer cell no wider |
+  | `i16`, `i32`, `i64` | a signed integer cell no wider, or an unsigned one strictly narrower |
+  | a register word under any lane view | a register word under any other |
+
+  Every other cell is `WriteError::FromParent { slot, expected, got }`,
+  naming the input's type and the cell's: a wider integer, a `u64` cell on
+  an `i64` input, an `f32` cell on an `f64` input, a `dyn` cell on a typed
+  input, a cell of another kind. The bound slot then writes by the cell's
+  type: `set_input` on a `u16` input bound to a `u8` cell refuses 256, and on
+  a `dyn` input bound to it refuses text.
+
+The interpreter's raw state (`PolydatKernel::state()`) attaches a cell to a
+slot by index with no comparison of types, as it writes a slot's own register
+with no check; it has no program to read a type from. Its write to a
+cell-bound slot is still held to the cell's type, and panics on a value the
+type refuses.
 
 ### 6.2 Concurrent semantics
 

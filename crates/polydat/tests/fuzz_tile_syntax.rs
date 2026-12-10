@@ -24,10 +24,14 @@
 //! 2, projection or branch as the nesting directive, the projection
 //! comprehensions of [`COMPREHENSIONS`] (literal, zipped, united,
 //! generator, wire, continuous and producer sources, with filters and
-//! orders), a separator or none, an else or none, the hole expressions
+//! orders, unions, products and repeated names whose clauses read
+//! wires of the scope, and quoted strings of multi-byte text holding
+//! keywords, commas, brackets and escaped quotes, and a composed name),
+//! a separator or none, an else or none, the hole expressions
 //! of [`EXPRS`] (coordinates, computed wires, literal constants, a
 //! `const`, and externs with no value), no type or each of six, no
-//! format or each of six, raw or not, the eight static words, a
+//! format or each of six, raw or not, the nine static words (one of
+//! multi-byte text), a
 //! doubled-open escape or none, the layout of [`LAYOUTS`] (free text,
 //! or under the `json` encoding a JSON document with each hole at a
 //! value position or inside a string), and the refusal of
@@ -38,30 +42,43 @@
 //! keep the escape out of a block body whose open delimiter holds a
 //! bracket, since a block body must balance. Each combination's
 //! program goes through the well-formed invariants, the engine sweep,
-//! and one mutation, and through three checks of its own:
+//! and one mutation, and through four checks of its own:
 //!
 //! - **A declared wire is known.** Every wire the program declares is
 //!   a wire of the tile's scope, which a hole reads wherever it
 //!   stands, in a projection body too (polytile.md §5.3, §5.4): a
 //!   program that ends at `unknown wire` naming one is a violation.
-//!   `x`, which the program declares after the tile, is one of them.
+//!   `x` and `a_3`, which the program declares after the tile, are
+//!   among them.
 //! - **A hole whose wire is `None`** (polytile.md §4.3, §7.2). When
-//!   the planned hole reads an extern with no value, bare, the tile is
-//!   rendered again with the extern set, and the two renderings must
-//!   differ only at the hole: `null` at a JSON value position, nothing
-//!   inside a JSON string or under another encoding. A hole at a JSON
-//!   value position is `null` under any declared type and format; a
-//!   raw hole, and one of a tile declared `instring`, is text and
-//!   writes nothing. The interpreter,
+//!   the planned hole reads an extern with no value, bare, the tile
+//!   must render as the same tile with each hole replaced by what a
+//!   `None` writes where it stands: `null` at a JSON value position,
+//!   nothing inside a JSON string or under another encoding. Where a
+//!   hole stands follows the JSON string state of the static text
+//!   before it, which begins inside a string in a tile declared
+//!   `instring`, so text that closes that string puts the holes after
+//!   it at value positions. A raw hole writes nothing. A hole at a JSON
+//!   value position of a document is `null` under any declared type
+//!   and format. The extern set shows in the tile. The interpreter,
 //!   the closure tier and native agree by the sweep, and pure native,
 //!   which carries no `None`, must refuse the read and render nothing.
 //! - **A refusal.** When the program renders, the combination's
 //!   refused hole replaces the planned one, and every engine must then
 //!   refuse the program with the message the hole earns.
+//! - **The tuples of a `for`** (polytile.md §5.4). When the program
+//!   renders and holds a projection, the combination's comprehension
+//!   is projected by a tile and traversed by a `for` statement, each
+//!   writing one array per tuple of every element it binds, and the
+//!   two must agree on the interpreter and, under the sweep, on every
+//!   engine. A comprehension the `for` does not traverse (a generator
+//!   call over a per-cycle wire, which only a projection reads) is not
+//!   compared; `every_comprehension_projects_the_tuples_a_for_yields`
+//!   requires the ones whose clauses read wires to be.
 //!
 //! The combinations run in the stratified order of `common::superfuzz`,
 //! which reaches every value of every dimension, depths included,
-//! within the first 17 combinations, the count of projection
+//! within the first 23 combinations, the count of projection
 //! comprehensions. The run stops at 1000 combinations or 60 seconds,
 //! whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
 //! `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default, a
@@ -175,42 +192,65 @@ const STATIC_WORDS: &[&str] = &[
     "50% off",
     "x=1;",
     "tail ",
+    "café ü 日本",
 ];
 
 /// Tile encodings: none, and the three the header names.
 const ENCODINGS: &[Option<&str>] = &[None, Some("json"), Some("text"), Some("csv")];
 /// Body forms: a brace block, a heredoc, a quoted string.
 const BODY_FORMS: &[&str] = &["block", "heredoc", "string"];
-/// The comprehensions a projection draws from. Each binds `k`, which
-/// a hole may read, but for the second. `{n}` is a small number the
-/// seed picks.
-const COMPREHENSIONS: &[&str] = &[
+/// The comprehensions a projection draws from, each with the elements
+/// it binds, as the holes of a JSON array. Each binds `k`, which a hole
+/// may read, but for the second. `{n}` is a small number the seed
+/// picks.
+const COMPREHENSIONS: &[(&str, &str)] = &[
     // The four the generator has always drawn: a range, a cartesian,
     // a filter, a producer.
-    "k in 1..{n}",
-    "s in 0..4, t in 10,20",
-    "k in 1..9 where {k} > {n}",
-    "sweep",
+    ("k in 1..{n}", "${k}"),
+    ("s in 0..4, t in 10,20", "${s}, ${t}"),
+    ("k in 1..9 where {k} > {n}", "${k}"),
+    ("sweep", "${k}"),
     // A generator source: an expression over the enclosing scope.
-    "k in hash_range(cycle, 100)",
-    "k in json_array(\"a\", \"b\"), j in 0..2",
+    ("k in hash_range(cycle, 100)", "${k}"),
+    ("k in json_array(\"a\", \"b\"), j in 0..2", "${k}, ${j}"),
     // A wire of the enclosing scope, a string of tokens.
-    "k in words",
+    ("k in words", "${k}"),
     // Lists: words, and integers mixed with floats.
-    "k in load,read,warm",
-    "k in [1, 2.5, {n}]",
+    ("k in load,read,warm", "${k}"),
+    ("k in [1, 2.5, {n}]", "${k}"),
     // A zip, a bracketed union, and repeated names.
-    "(k, j) in (0..3, 5..8)",
-    "[ for k in 1..3, for k in 7..9 ]",
-    "k in 10, j in 1..3, k in 100, j in 5..7",
+    ("(k, j) in (0..3, 5..8)", "${k}, ${j}"),
+    ("[ for k in 1..3, for k in 7..9 ]", "${k}"),
+    ("k in 10, j in 1..3, k in 100, j in 5..7", "${k}, ${j}"),
     // Explicit orders: keyword and seeded, and chained modifiers.
-    "k in 1..9 order shuffle(count=3, seed={n})",
-    "k in 1..9 where {k} > 2 where {k} < 8 order reverse_lex",
+    ("k in 1..9 order shuffle(count=3, seed={n})", "${k}"),
+    (
+        "k in 1..9 where {k} > 2 where {k} < 8 order reverse_lex",
+        "${k}",
+    ),
     // Continuous sources under a sampling order.
-    "k in 0.0..1.0 order halton/3",
-    "k in normal(0, 1) order lhs(count=2, seed={n})",
+    ("k in 0.0..1.0 order halton/3", "${k}"),
+    ("k in normal(0, 1) order lhs(count=2, seed={n})", "${k}"),
     // A derivation of a producer.
-    "sweep where {k} > 1 order lex/2",
+    ("sweep where {k} > 1 order lex/2", "${k}"),
+    // Quoted strings of multi-byte text holding the keywords, commas,
+    // and brackets a comprehension splits at, and quotes escaped inside
+    // them, in the source and in the predicate. Where the directive
+    // stands inside a JSON string the generator writes its header as
+    // JSON string text, so these escapes are escaped once more.
+    (
+        "k in [\"é\", \"a where b\", \"it's\", 'it\\'s', \"say \\\"hi\\\"\", \"p, [q]\"] where {k} != \"日本 order x\"",
+        "${k}",
+    ),
+    // A composed name: `a_{b}` reads `b`, then the wire it spells.
+    ("k in {a_{b}}", "${k}"),
+    // Clauses that read wires of the scope, each its own: a union
+    // over two wires, which bind one name, a product of two, repeated
+    // names over wires, and a zip beside a wire.
+    ("[ for k in a, for k in b ]", "${k}"),
+    ("k in a, j in b", "${k}, ${j}"),
+    ("k in a, j in 1..3, k in b, j in 5..7", "${k}, ${j}"),
+    ("(k, j) in (0..2, 3..5), i in b", "${k}, ${j}, ${i}"),
 ];
 /// How the planned pieces are laid out: as free text, or, under the
 /// `json` encoding, as the members of a JSON object with each hole at
@@ -262,6 +302,17 @@ struct Gen {
     plan: Option<TilePlan>,
     /// Whether every hole is the plan's refused one.
     refusing: bool,
+    /// Under the `json` encoding, whether the static text emitted so
+    /// far leaves the template inside a JSON string, by the rule the
+    /// parser and the lowering follow (polytile.md §2.2, §4.3): a
+    /// directive there has its header written as JSON string text.
+    in_json_string: bool,
+    /// Whether a header was written as JSON string text with an escape
+    /// in it. A block body is captured as JSON read from outside every
+    /// string (polytile.md §2.1), and such a header, inside a string
+    /// only because an `instring` tile begins in one, is not, so that
+    /// tile's body is written as a heredoc instead.
+    escaped_header: bool,
 }
 
 /// One combination of the superfuzz's dimensions. Each field fixes a
@@ -334,6 +385,8 @@ impl Gen {
             body_form,
             plan: None,
             refusing: false,
+            in_json_string: encoding == Some("json") && in_string,
+            escaped_header: false,
         }
     }
 
@@ -352,6 +405,27 @@ impl Gen {
             body_form: plan.body_form,
             plan: Some(plan),
             refusing: false,
+            in_json_string: ENCODINGS[plan.encoding] == Some("json") && plan.in_string,
+            escaped_header: false,
+        }
+    }
+
+    /// Follow `text`, emitted as static text, in the JSON string state.
+    fn note_static(&mut self, text: &str) {
+        if self.encoding == Some("json") {
+            self.in_json_string = json_string_after(self.in_json_string, text);
+        }
+    }
+
+    /// `header` as it is written where the next directive stands: as
+    /// JSON string text, its backslashes and quotes escaped, inside a
+    /// JSON string, and as it is elsewhere.
+    fn header(&mut self, header: &str) -> String {
+        if self.in_json_string && header.contains(['\\', '"']) {
+            self.escaped_header = true;
+            header.replace('\\', "\\\\").replace('"', "\\\"")
+        } else {
+            header.to_string()
         }
     }
 
@@ -457,7 +531,9 @@ impl Gen {
             Some(p) => p.comprehension,
             None => self.rng.range(COMPREHENSIONS.len()),
         };
-        COMPREHENSIONS[kind].replace("{n}", &(2 + self.rng.range(5)).to_string())
+        COMPREHENSIONS[kind]
+            .0
+            .replace("{n}", &(2 + self.rng.range(5)).to_string())
     }
 
     fn pieces(&mut self, depth: usize) -> (String, Vec<Shape>) {
@@ -467,7 +543,9 @@ impl Gen {
         for _ in 0..n {
             match self.rng.range(if depth > 0 { 6 } else { 4 }) {
                 0 | 1 => {
-                    text.push_str(&self.static_text());
+                    let s = self.static_text();
+                    self.note_static(&s);
+                    text.push_str(&s);
                     shapes.push(Shape::Static);
                 }
                 2 | 3 => {
@@ -497,14 +575,16 @@ impl Gen {
             Some(p) => p.sep,
             None => self.rng.coin(40),
         };
-        let (body, body_shapes) = self.body(depth);
-        text.push_str(&format!(
-            "{}for {}{} {{{}}}",
-            self.opts.sigil,
-            comp,
-            if sep { " sep \", \"" } else { "" },
-            body
+        let header = self.header(&format!(
+            "for {comp}{}",
+            if sep { " sep \", \"" } else { "" }
         ));
+        // The body begins in the string state at the directive, and the
+        // text after it continues from that state.
+        let at = self.in_json_string;
+        let (body, body_shapes) = self.body(depth);
+        self.in_json_string = at;
+        text.push_str(&format!("{}{header} {{{}}}", self.opts.sigil, body));
         shapes.push(Shape::Projection {
             sep,
             body: body_shapes,
@@ -512,13 +592,17 @@ impl Gen {
     }
 
     fn branch(&mut self, depth: usize, text: &mut String, shapes: &mut Vec<Shape>) {
+        let at = self.in_json_string;
         let (then, then_shapes) = self.body(depth);
+        self.in_json_string = at;
         let has_else = match self.plan {
             Some(p) => p.has_else,
             None => self.rng.coin(50),
         };
         let (otherwise, else_shapes) = if has_else {
-            self.body(depth)
+            let otherwise = self.body(depth);
+            self.in_json_string = at;
+            otherwise
         } else {
             (String::new(), Vec::new())
         };
@@ -546,7 +630,9 @@ impl Gen {
         for k in 0..slots {
             match (first + k) % slots {
                 0 => {
-                    text.push_str(&self.static_text());
+                    let s = self.static_text();
+                    self.note_static(&s);
+                    text.push_str(&s);
                     shapes.push(Shape::Static);
                 }
                 1 => {
@@ -574,13 +660,18 @@ impl Gen {
         let mut members = Vec::new();
         let mut shapes = Vec::new();
         for k in 0..slots {
+            if k > 0 {
+                self.note_static(", ");
+            }
             match (first + k) % slots {
                 0 => {
                     let text = self
                         .static_text()
                         .replace('\\', "\\\\")
                         .replace('"', "\\\"");
-                    members.push(format!("\"s{k}\": \"{text}\""));
+                    let member = format!("\"s{k}\": \"{text}\"");
+                    self.note_static(&member);
+                    members.push(member);
                     shapes.push(Shape::Static);
                 }
                 1 => {
@@ -589,29 +680,42 @@ impl Gen {
                     // position.
                     let (hole, shape) = self.hole();
                     members.push(if plan.layout == 2 && !hole.contains('"') {
+                        self.note_static(&format!("\"h{k}\": \"in "));
+                        self.note_static(" string\"");
                         format!("\"h{k}\": \"in {hole} string\"")
                     } else {
+                        self.note_static(&format!("\"h{k}\": "));
                         format!("\"h{k}\": {hole}")
                     });
                     shapes.push(shape);
                 }
                 _ if plan.directive == 0 => {
+                    self.note_static(&format!("\"d{k}\": [ "));
                     let comp = self.comprehension();
-                    let (body, body_shapes) = self.planned_members(plan, depth - 1);
                     let sep = if plan.sep { " sep \", \"" } else { "" };
-                    members.push(format!(
-                        "\"d{k}\": [ {sigil}for {comp}{sep} {{ {{ {body} }} }} ]"
-                    ));
+                    let header = self.header(&format!("for {comp}{sep}"));
+                    let at = self.in_json_string;
+                    self.note_static("{ ");
+                    let (body, body_shapes) = self.planned_members(plan, depth - 1);
+                    self.in_json_string = at;
+                    self.note_static(" ]");
+                    members.push(format!("\"d{k}\": [ {sigil}{header} {{ {{ {body} }} }} ]"));
                     shapes.push(Shape::Projection {
                         sep: plan.sep,
                         body: body_shapes,
                     });
                 }
                 _ => {
+                    self.note_static(&format!("\"d{k}\": "));
+                    let at = self.in_json_string;
+                    self.note_static("{ ");
                     let (then, then_shapes) = self.planned_members(plan, depth - 1);
+                    self.in_json_string = at;
                     let mut text = format!("\"d{k}\": {sigil}if x > 1 {{ {{ {then} }} }}");
                     let else_shapes = if plan.has_else {
+                        self.note_static("{ ");
                         let (otherwise, else_shapes) = self.planned_members(plan, depth - 1);
+                        self.in_json_string = at;
                         text.push_str(&format!(" {sigil}else {{ {{ {otherwise} }} }}"));
                         else_shapes
                     } else {
@@ -636,7 +740,10 @@ impl Gen {
             Some(p) if p.json_layout() => {
                 let (members, shapes) = self.planned_members(p, p.depth);
                 // A block body's braces are the object's own.
-                if BODY_FORMS[self.body_form] == "block" && !members.contains('\n') {
+                if BODY_FORMS[self.body_form] == "block"
+                    && !members.contains('\n')
+                    && !self.escaped_header
+                {
                     (members, shapes)
                 } else {
                     (format!("{{ {members} }}"), shapes)
@@ -671,7 +778,8 @@ impl Gen {
         }
         let body_form = match self.body_form {
             // A block body must be brace-balanced as a whole; wrap it.
-            0 if !body.contains('\n') => format!("{{ {body} }}"),
+            0 if !body.contains('\n') && !self.escaped_header => format!("{{ {body} }}"),
+            0 if !body.contains('\n') => format!("<<<\n{body}\n>>>"),
             1 => format!("<<<\n{body}\n>>>"),
             _ => format!("\"{}\"", body.replace('\\', "\\\\").replace('"', "\\\"")),
         };
@@ -684,7 +792,7 @@ impl Gen {
         } else {
             shapes
         };
-        let src = format!("{PREAMBLE}{header} := {body_form}\nx := hash(cycle)\n");
+        let src = format!("{PREAMBLE}{header} := {body_form}\n{FOLLOWING}");
         (src, shapes)
     }
 }
@@ -706,10 +814,16 @@ const PREAMBLE: &str = "input cycle: u64\n\
     k := 5\n\
     sweep := for k in 1..3\n";
 
-/// The wires a generated program declares: [`PREAMBLE`]'s, and `x`,
-/// which follows the tile.
+/// The wires every generated program declares after its tile, which
+/// the tile reads wherever they stand (polytile.md §5.3): `x`, and
+/// `a_3`, the wire the composed name `{a_{b}}` spells.
+const FOLLOWING: &str = "x := hash(cycle)\na_3 := cycle + 1\n";
+
+/// The wires a generated program declares: [`PREAMBLE`]'s, and
+/// [`FOLLOWING`]'s.
 const DECLARED: &[&str] = &[
-    "cycle", "unset", "unset_s", "words", "limit", "a", "b", "s", "temp_c", "k", "sweep", "x",
+    "cycle", "unset", "unset_s", "words", "limit", "a", "b", "a_3", "s", "temp_c", "k", "sweep",
+    "x",
 ];
 
 fn parse(src: &str) -> Result<PolydatFile, String> {
@@ -935,10 +1049,11 @@ fn wellformed_failures(
     }
     // Template renderer inverts the template parser.
     let span = polydat::dsl::lexer::Span { line: 1, col: 1 };
-    let rendered = render_template(&t.pieces, &t.options);
-    match parse_template(&rendered, &t.options, span) {
+    let encoding = t.encoding.as_deref();
+    let rendered = render_template(&t.pieces, encoding, &t.options);
+    match parse_template(&rendered, encoding, &t.options, span) {
         Ok(pieces) => {
-            if render_template(&pieces, &t.options) != rendered {
+            if render_template(&pieces, encoding, &t.options) != rendered {
                 failures.push(format!("{tag}render/parse of template is not a fixed point.\n  rendered:\n{rendered}\n  {}", repro));
                 return (failures, stopped());
             }
@@ -1087,12 +1202,90 @@ fn hole_values<'a>(doc: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Val
     }
 }
 
+/// Whether static JSON text that begins inside a string when
+/// `in_string` is set ends inside one (polytile.md §4.3): a `"` outside
+/// a string opens one, and inside one a `\` escapes the character after
+/// it and an unescaped `"` closes it.
+fn json_string_after(mut in_string: bool, text: &str) -> bool {
+    let mut escaped = false;
+    for c in text.chars() {
+        if !in_string {
+            in_string = c == '"';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            in_string = false;
+        }
+    }
+    in_string
+}
+
+/// `pieces` with every hole replaced by a raw hole of the text a hole whose wire is
+/// `None` writes where it stands (polytile.md §4.3): `null` at a JSON
+/// value position of a `json` tile, unless the hole is raw, and nothing
+/// inside a JSON string or under another encoding. A hole stands where
+/// the static text before it leaves the JSON string state, which begins
+/// inside a string when the tile is `instring`; each static run is read
+/// from that state, a directive's body begins in the state at the
+/// directive, and the text after a directive continues from it.
+fn none_written(pieces: &[TilePiece], json: bool, mut in_string: bool) -> Vec<TilePiece> {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            TilePiece::Static(s) => {
+                if json {
+                    in_string = json_string_after(in_string, s);
+                }
+                piece.clone()
+            }
+            // A raw hole of the text, rather than static text, so the
+            // pieces around it are what they were: a nested body is
+            // compiled from its text, which trims the blanks at the
+            // ends of a block.
+            TilePiece::Hole(h) => {
+                let at_value = json && !in_string && !h.raw;
+                let text = if at_value { "\"null\"" } else { "\"\"" };
+                TilePiece::Hole(polydat::dsl::ast::TileHole {
+                    expr: polydat::dsl::tile::parse_hole_expr(text).expect("a string literal"),
+                    decl_type: None,
+                    format: None,
+                    raw: true,
+                    span: h.span,
+                })
+            }
+            TilePiece::Projection {
+                source,
+                sep,
+                body,
+                span,
+            } => TilePiece::Projection {
+                source: source.clone(),
+                sep: sep.clone(),
+                body: none_written(body, json, in_string),
+                span: *span,
+            },
+            TilePiece::Branch {
+                cond,
+                then,
+                otherwise,
+                span,
+            } => TilePiece::Branch {
+                cond: cond.clone(),
+                then: none_written(then, json, in_string),
+                otherwise: otherwise.as_ref().map(|o| none_written(o, json, in_string)),
+                span: *span,
+            },
+        })
+        .collect()
+}
+
 /// A hole whose wire is `None` (the module's header describes the
 /// invariant). `None` when the plan's hole is not a bare read of an
-/// extern with no value, or no rule here says what it writes: in a
-/// `json` tile laid out as free text its position is not known, and
-/// outside a JSON value position a format or a declared type shapes
-/// the text. Each failure starts with `tag`.
+/// extern with no value, or no rule here says what it writes: outside
+/// a JSON value position a format or a declared type shapes the text.
+/// Each failure starts with `tag`.
 fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Option<Vec<String>> {
     use polydat::ast::Value;
     use polydat::{Engine, JitMode, Provenance};
@@ -1106,12 +1299,13 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
         _ => return None,
     };
     let json = ENCODINGS[plan.encoding] == Some("json");
-    // A hole is encoded as a JSON value unless it is raw, which skips
-    // the encoder, or the tile says it sits inside a string of
-    // another grammar (`instring`), where every hole is text.
+    // A tile laid out as a JSON document, not `instring`, holds every
+    // hole at a value position, where it is encoded as a JSON value
+    // unless it is raw, which skips the encoder, and the rendering is a
+    // document whose hole members say so themselves.
     let at_value = json && plan.layout == 1 && !plan.raw && !plan.in_string;
     let plain = plan.ty == 0 && plan.format == 0;
-    if (json && plan.layout == 0) || !(at_value || plain) {
+    if !(at_value || plain) {
         return None;
     }
     // The tile on `engine`, with the extern set to the sentinel or
@@ -1158,26 +1352,51 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
              interpreter with no cones: {other:?}\n  source:\n{source}"
         )),
     }
-    // Elsewhere the tile reads as it does with the extern set, less
-    // the value: nothing inside a JSON string or under another
-    // encoding, and `null` at a value position.
+    // Every plain hole writes what a `None` writes where it stands, so
+    // the tile reads as the same tile with each hole replaced by that
+    // text ([`none_written`]): `null` at a JSON value position, and
+    // nothing inside a JSON string or under another encoding. The
+    // extern set to its sentinel shows in the tile.
     if let (true, Ok(Ok(none))) = (plain, &unset) {
         match render(oracle, true) {
             Ok(Ok(set)) => {
-                let fill = if at_value { "null" } else { "" };
-                let want = set
-                    .replace(&format!("\"{shown}\""), fill)
-                    .replace(&shown, fill);
+                // The pieces are compiled as they are: a printed body
+                // read back would lose the blanks a block trims.
+                let mut file = parse(source).expect("the program parsed above");
+                for stmt in &mut file.statements {
+                    if let Statement::Tile(t) = stmt {
+                        let in_string = json && t.options.in_string;
+                        t.pieces = none_written(&t.pieces, json, in_string);
+                    }
+                }
+                let written = pp_file(&file);
+                let want = std::panic::catch_unwind(|| {
+                    use polydat::Kernel as _;
+                    use polydat::dsl::compile::{
+                        CompileOptions, compile_ast_interpreter_with_options,
+                    };
+                    let mut k = compile_ast_interpreter_with_options(
+                        &file,
+                        source,
+                        &CompileOptions::default(),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    k.set_inputs(&[1]);
+                    Ok::<String, String>(k.pull("t").to_display_string())
+                })
+                .map_err(|p| panic_text(&p));
                 if !set.contains(&shown) {
                     failures.push(format!(
                         "{tag}none hole: `{name}` set to {shown} does not show in the tile: \
                          {set:?}\n  source:\n{source}"
                     ));
-                } else if *none != want {
+                } else if want.as_ref().ok().and_then(|w| w.as_ref().ok()) != Some(none) {
                     failures.push(format!(
-                        "{tag}none hole: with `{name}` unset the tile must read as it does \
-                         with it set, `{fill}` in place of the value.\n  set:      {set:?}\n  \
-                         expected: {want:?}\n  unset:    {none:?}\n  source:\n{source}"
+                        "{tag}none hole: with `{name}` unset the tile must read as the tile \
+                         with each hole replaced by what a `None` writes there.\n  set:      \
+                         {set:?}\n  expected: {want:?}\n  unset:    {none:?}\n  source:\n{source}\n  \
+                         holes replaced:\n{written}"
                     ));
                 }
             }
@@ -1198,6 +1417,84 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
         ));
     }
     Some(failures)
+}
+
+/// A projection's tuples are the tuples a `for` statement over the same
+/// comprehension yields (polytile.md §5.4): the comprehension
+/// `COMPREHENSIONS[kind]` under [`PREAMBLE`], projected by a `json`
+/// tile into one array per tuple and traversed by a `for` whose body
+/// renders the same array per activation, must give the same arrays in
+/// the same order, on the interpreter and, under `sweep`, on every
+/// engine of [`sweep_engines`]. `None` when the `for` does not traverse
+/// the comprehension at all, as it does not a generator call over a
+/// per-cycle wire, which only a projection reads (§5.4); the tile must
+/// then still render, and agrees with nothing. Each failure starts with
+/// `tag`.
+fn check_for_tuples(kind: usize, seed: u64, sweep: bool, tag: &str) -> Option<Vec<String>> {
+    use polydat::{Engine, JitMode};
+    let (comprehension, cells) = COMPREHENSIONS[kind];
+    let comprehension = comprehension.replace("{n}", &(2 + seed % 5).to_string());
+    let tile =
+        format!("{PREAMBLE}tile t : json := [@for {comprehension} {{ [{cells}] }}]\n{FOLLOWING}");
+    let traversal = format!(
+        "{PREAMBLE}for {comprehension} {{\n  tile cell : json := [{cells}]\n}}\n{FOLLOWING}"
+    );
+    // `Ok(None)`: the engine declines the program, as it may any.
+    let projected = |engine: Engine| -> Result<Option<String>, String> {
+        std::panic::catch_unwind(|| {
+            let mut k = match polydat::dsl::compile_polydat_with(&tile, engine) {
+                Ok(k) => k,
+                Err(polydat::KernelError::Refused { .. }) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            k.set_inputs(&[1]);
+            Ok(Some(k.pull("t").to_display_string()))
+        })
+        .map_err(|p| format!("panicked: {}", panic_text(&p)))?
+    };
+    let traversed = |engine: Engine| -> Option<Result<String, String>> {
+        std::panic::catch_unwind(|| {
+            let mut k = polydat::dsl::compile_polydat_with(&traversal, engine).ok()?;
+            k.set_inputs(&[1]);
+            let index = k.traversals().len().checked_sub(1)?;
+            let mut stream = k.traverse(index).ok()?;
+            let mut cells = Vec::new();
+            loop {
+                match stream.advance() {
+                    Ok(Some(mut activation)) => activation.for_each_cycle(|_, body| {
+                        cells.push(body.pull("cell").to_display_string())
+                    }),
+                    Ok(None) => return Some(Ok(format!("[{}]", cells.join(",")))),
+                    Err(e) => return Some(Err(e.to_string())),
+                }
+            }
+        })
+        .unwrap_or_else(|p| Some(Err(format!("panicked: {}", panic_text(&p)))))
+    };
+    let mut engines = vec![Engine::Interpreter(JitMode::Off)];
+    if sweep {
+        engines.extend(sweep_engines());
+    }
+    let mut failures = Vec::new();
+    let mut compared = false;
+    for engine in engines {
+        let Some(want) = traversed(engine) else {
+            continue;
+        };
+        compared = true;
+        match (want, projected(engine)) {
+            (_, Ok(None)) => {}
+            (Ok(want), Ok(Some(got))) if want == got => {}
+            // A tuple the element's slot does not take fails the
+            // `for`'s activation and the tile alike.
+            (Err(e), Err(t)) if t.contains("type mismatch") && e.contains("type mismatch") => {}
+            (want, got) => failures.push(format!(
+                "{tag}{engine}: the projection's tuples are not the `for` statement's over \
+                 `{comprehension}`:\n  for:  {want:?}\n  tile: {got:?}\n  tile source:\n{tile}"
+            )),
+        }
+    }
+    compared.then_some(failures)
 }
 
 /// A program holding a refused hole is refused with the message the
@@ -1584,6 +1881,12 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
             .checks
             .push("none hole: the tile with the extern unset and set");
     }
+    if projection && let Some(failures) = check_for_tuples(plan.comprehension, seed, sweep, &tag) {
+        checked.failures.extend(failures);
+        checked
+            .checks
+            .push("for tuples: the projection's tuples are the `for` statement's");
+    }
     // The refused hole goes into a program that otherwise renders, so
     // the refusal is the hole's.
     if plan.refusal > 0 {
@@ -1597,6 +1900,27 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
             .push("refusal: the hole refused by its message");
     }
     checked
+}
+
+#[test]
+fn every_comprehension_projects_the_tuples_a_for_yields() {
+    // Each comprehension of the `comprehension` dimension, on every
+    // engine, whatever the planned combinations draw. Those whose
+    // clauses read wires of the scope must be compared: the `for`
+    // traverses them.
+    let mut failures = Vec::new();
+    for (kind, (comprehension, _)) in COMPREHENSIONS.iter().enumerate() {
+        match check_for_tuples(kind, kind as u64, true, &format!("`{comprehension}`: ")) {
+            Some(found) => failures.extend(found),
+            None if [" in a", " in b"].iter().any(|w| comprehension.contains(w)) => {
+                failures.push(format!(
+                    "`{comprehension}`: the `for` did not traverse it, so nothing was compared"
+                ))
+            }
+            None => {}
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
 #[test]

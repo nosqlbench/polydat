@@ -111,7 +111,7 @@ impl Lookup for KernelLookup<'_> {
     /// two-tier read of a conditional shadow.
     fn lookup(&self, name: &str) -> Option<Value> {
         if self.0.output_modifier(name) == crate::dsl::ast::BindingModifier::CONST
-            && let Some(v) = self.0.folded_value(name)
+            && let Some(v) = self.0.folded_value(crate::kernel::SEAL, name)
             && !matches!(v, Value::None)
         {
             return Some(v);
@@ -121,7 +121,7 @@ impl Lookup for KernelLookup<'_> {
         {
             return Some(v);
         }
-        if let Some(v) = self.0.folded_value(name)
+        if let Some(v) = self.0.folded_value(crate::kernel::SEAL, name)
             && !matches!(v, Value::None)
         {
             return Some(v);

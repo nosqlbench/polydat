@@ -188,6 +188,10 @@ pub(super) struct JitCore {
     /// filled on the first pull by index so a pull does not look an
     /// output up by name.
     pub(super) outputs_at: Vec<(usize, crate::ast::PortType)>,
+    /// Per output name, its index among the declared outputs, found on
+    /// the first pull by name, so a pull by name looks its name up
+    /// once and then reads `outputs_at`.
+    pub(super) output_positions: HashMap<String, usize>,
     /// The units that are side channels and not volatile, sorted. A
     /// side channel is a unit of its own, and its run is observed, so
     /// its flag is cleared only by a write to an input it depends on or
@@ -344,40 +348,74 @@ impl ConePlan {
             self.by_slot.resize(slot + 1, None);
             self.reads_by_slot.resize(slot + 1, None);
         }
-        {
-            let mut unit_seen = vec![false; self.members.len()];
-            let producer_of = |s: usize| self.producer.get(s).copied().filter(|&p| p != usize::MAX);
-            let mut stack: Vec<usize> = producer_of(slot).into_iter().collect();
-            let mut units: Vec<u32> = Vec::new();
-            let mut reads: Vec<usize> = Vec::new();
-            if stack.is_empty() {
-                reads.push(slot);
+        let (units, reads) = self.trace(slot);
+        self.by_slot[slot] = Some(units.into());
+        self.reads_by_slot[slot] = Some(reads.into());
+    }
+
+    /// The cone `slot` ends: its units in order, and the slots no step
+    /// writes that they read, sorted.
+    fn trace(&self, slot: usize) -> (Vec<u32>, Vec<usize>) {
+        let mut unit_seen = vec![false; self.members.len()];
+        let producer_of = |s: usize| self.producer.get(s).copied().filter(|&p| p != usize::MAX);
+        let mut stack: Vec<usize> = producer_of(slot).into_iter().collect();
+        let mut units: Vec<u32> = Vec::new();
+        let mut reads: Vec<usize> = Vec::new();
+        if stack.is_empty() {
+            reads.push(slot);
+        }
+        while let Some(step) = stack.pop() {
+            let unit = self.unit_of[step];
+            if unit_seen[unit as usize] {
+                continue;
             }
-            while let Some(step) = stack.pop() {
-                let unit = self.unit_of[step];
-                if unit_seen[unit as usize] {
-                    continue;
-                }
-                unit_seen[unit as usize] = true;
-                units.push(unit);
-                for &m in self.members[unit as usize].iter() {
-                    for &s in self.inputs[m].iter() {
-                        match producer_of(s) {
-                            Some(p) => stack.push(p),
-                            None => reads.push(s),
-                        }
+            unit_seen[unit as usize] = true;
+            units.push(unit);
+            for &m in self.members[unit as usize].iter() {
+                for &s in self.inputs[m].iter() {
+                    match producer_of(s) {
+                        Some(p) => stack.push(p),
+                        None => reads.push(s),
                     }
                 }
             }
-            // Unit numbers are in dependency order, so sorted is a valid
-            // order to run them in.
-            units.sort_unstable();
-            units.dedup();
-            reads.sort_unstable();
-            reads.dedup();
-            self.by_slot[slot] = Some(units.into());
-            self.reads_by_slot[slot] = Some(reads.into());
         }
+        // Unit numbers are in dependency order, so sorted is a valid
+        // order to run them in.
+        units.sort_unstable();
+        units.dedup();
+        reads.sort_unstable();
+        reads.dedup();
+        (units, reads)
+    }
+
+    /// The cones of `slots` as one: the units any of them holds, each
+    /// once, in order, and the slots no step writes that those units
+    /// read, sorted. A cone found already is taken from the table, and
+    /// another is traced.
+    fn union(&self, slots: impl IntoIterator<Item = usize>) -> (Vec<u32>, Vec<usize>) {
+        let mut units: Vec<u32> = Vec::new();
+        let mut reads: Vec<usize> = Vec::new();
+        for slot in slots {
+            let found = self.by_slot.get(slot).and_then(|c| c.as_deref());
+            let found_reads = self.reads_by_slot.get(slot).and_then(|r| r.as_deref());
+            match (found, found_reads) {
+                (Some(cone), Some(cone_reads)) => {
+                    units.extend_from_slice(cone);
+                    reads.extend_from_slice(cone_reads);
+                }
+                _ => {
+                    let (cone, cone_reads) = self.trace(slot);
+                    units.extend(cone);
+                    reads.extend(cone_reads);
+                }
+            }
+        }
+        units.sort_unstable();
+        units.dedup();
+        reads.sort_unstable();
+        reads.dedup();
+        (units, reads)
     }
 }
 
@@ -406,6 +444,7 @@ impl Clone for JitCore {
             volatile_units: self.volatile_units.clone(),
             entry: self.entry,
             outputs_at: self.outputs_at.clone(),
+            output_positions: self.output_positions.clone(),
             side_units: self.side_units.clone(),
             folded_side_units: self.folded_side_units.clone(),
             side_dependents: self.side_dependents.clone(),
@@ -428,6 +467,23 @@ impl JitCore {
     /// raw kernel) when it takes the value.
     fn dirty_input(&mut self, _slot: usize) {}
 
+    /// Write a register plan's words into their slots, the low limb
+    /// then the high, and carry each into the record of the
+    /// coordinates last put together.
+    #[inline]
+    fn write_register_words(
+        &mut self,
+        plan: &crate::kernel::RegisterPutPlan,
+        words: &[crate::ast::Bits128],
+    ) {
+        for (&(slot, _), word) in plan.registers.iter().zip(words) {
+            self.buffer[slot] = word.0[0];
+            self.buffer[slot + 1] = word.0[1];
+            self.drive.put_one(slot, word.0[0]);
+            self.drive.put_one(slot + 1, word.0[1]);
+        }
+    }
+
     /// The program's identity: the node list, which every kernel created
     /// from the program and every fork shares, and no other program has.
     fn program_identity(&self) -> usize {
@@ -435,26 +491,34 @@ impl JitCore {
     }
 
     /// The broadcast cell for a named output, created on the first ask,
-    /// as the other compiled engines make theirs. An output whose unit
-    /// has not run in this round starts the cell at `None`, as the
-    /// interpreter's does, until the first pull publishes.
+    /// as the other compiled engines make theirs. An output that is not
+    /// current starts the cell at `None`, as on every engine, until the
+    /// next pull publishes: its unit has not run since the last write
+    /// that reached it, or a write or a cell publication is pending that
+    /// the next read takes, which this test counts whatever it reaches.
+    #[cold]
+    #[inline(never)]
     fn output_cell_for(&self, name: &str) -> Option<crate::kernel::SharedCell> {
         let slot = *self.output_map.get(name)?;
-        let uncomputed = self
-            .cones
-            .unit_of_slot(slot)
-            .is_some_and(|u| self.unit_clean[u] == 0);
+        let uncomputed = self.drive.stale
+            || self.externs.cells_dirty()
+            || self
+                .cones
+                .unit_of_slot(slot)
+                .is_some_and(|u| self.unit_clean[u] == 0);
+        // The type the output's slot is read as, by this and by every
+        // pull that publishes: the cell's type.
+        let ty = self
+            .output_types
+            .get(name)
+            .copied()
+            .unwrap_or(crate::ast::PortType::U64);
         let initial = if uncomputed {
             crate::ast::Value::None
         } else {
-            let ty = self
-                .output_types
-                .get(name)
-                .copied()
-                .unwrap_or(crate::ast::PortType::U64);
             self.slot_value(slot, ty)
         };
-        Some(self.externs.output_cell(slot, initial))
+        Some(self.externs.output_cell(slot, ty, initial))
     }
 
     /// Publish the value at `slot` through its broadcast cell, if a
@@ -462,9 +526,13 @@ impl JitCore {
     /// under reaches it, and the pull path keeps only the flag check.
     #[cold]
     #[inline(never)]
+    ///
+    /// Unchecked: the cell was made with the output's type
+    /// (`output_cell_for`), and `value` is the output's slot read as that
+    /// type by the pull that calls this.
     pub(super) fn publish_slot(&self, slot: usize, value: &crate::ast::Value) {
         if let Some(cell) = self.externs.published_output(slot) {
-            cell.publish(value.clone());
+            cell.publish_established(value.clone());
         }
     }
 
@@ -507,6 +575,11 @@ impl JitCore {
         clear_except(&mut self.unit_clean, &self.folded_side_units);
         self.drive.stale = true;
     }
+
+    /// Pure native keeps no `None` mask: it counts the unset externs its
+    /// code reads (`Externs::unset_read`), which a reset recounts. So a
+    /// created kernel has no mask to rebuild.
+    pub(super) fn reseed_none(&mut self) {}
 
     /// Record which steps are side channels (`alone`, per step) and,
     /// for the raw kernel, per input slot the units that read the slot
@@ -599,6 +672,7 @@ impl JitCore {
             volatile_units,
             entry,
             outputs_at: Vec::new(),
+            output_positions: HashMap::new(),
             side_units: Vec::new(),
             folded_side_units: Vec::new(),
             side_dependents: Vec::new(),
@@ -633,10 +707,38 @@ impl JitCore {
             Some(s) => self.cones.of(s),
             None => self.cones.all(),
         };
-        // The order lives behind an `Arc` the run does not touch, so
-        // its address holds across the call.
         let list = units.as_ptr();
         let len = units.len() as u64;
+        // SAFETY: the order lives behind an `Arc` the run does not
+        // touch, so its address holds across the call.
+        unsafe { self.enter(list, len) };
+    }
+
+    /// Run the units of a read plan that are not current: the union of
+    /// its outputs' cones, handed to the function as one list, so the
+    /// function is entered once for the set. An unset extern is refused
+    /// as [`Self::run_units`] refuses one, when the plan's units read
+    /// it.
+    #[inline]
+    fn run_planned(&mut self, plan: &crate::kernel::ReadPlan) {
+        if self.externs.any_unset_read() {
+            self.refuse_unset_among(&plan.unit_reads);
+        }
+        // SAFETY: the plan is borrowed for the call and the run does
+        // not touch it, so the list's address holds; its units are
+        // this program's, since this kernel made the plan.
+        unsafe { self.enter(plan.units.as_ptr(), plan.units.len() as u64) };
+    }
+
+    /// Hand the program's function the `len` units at `list`, with the
+    /// clean flags, inside the catch.
+    ///
+    /// # Safety
+    ///
+    /// `list` points at `len` unit numbers of this program, and stays
+    /// valid for the call.
+    #[inline(always)]
+    unsafe fn enter(&mut self, list: *const u32, len: u64) {
         let entry = self.entry;
         let buf_const = self.buffer.as_ptr();
         let buf_mut = self.buffer.as_mut_ptr();
@@ -693,6 +795,46 @@ impl JitCore {
             .outputs_at
             .get(index)
             .unwrap_or_else(|| panic!("no output at index {index}"))
+    }
+
+    /// The plan for reading `outputs` together
+    /// ([`ReadPlan`](crate::kernel::ReadPlan)): each one's slot and
+    /// decode type, the union of their cones as one unit list, and the
+    /// inputs those units read.
+    fn read_plan(&self, outputs: &[crate::kernel::OutputRef]) -> crate::kernel::ReadPlan {
+        let names = self.externs.output_names();
+        let planned: Vec<crate::kernel::PlannedOutput> = outputs
+            .iter()
+            .map(|output| {
+                let name = &names[output.index()];
+                crate::kernel::PlannedOutput {
+                    index: output.index(),
+                    slot: self.output_map[name],
+                    port: 0,
+                    port_type: self
+                        .output_types
+                        .get(name)
+                        .copied()
+                        .unwrap_or(crate::ast::PortType::U64),
+                }
+            })
+            .collect();
+        let (units, unit_reads) = self.cones.union(planned.iter().map(|output| output.slot));
+        crate::kernel::ReadPlan::over_units(planned, units, unit_reads)
+    }
+
+    /// Each output of a plan, decoded from its slot and appended in the
+    /// plan's order, and published when a descendant is bound.
+    #[inline]
+    fn push_outputs(&self, plan: &crate::kernel::ReadPlan, into: &mut Vec<crate::ast::Value>) {
+        let publishing = self.externs.broadcasts();
+        for output in &plan.outputs {
+            let value = self.slot_value(output.slot, output.port_type);
+            if publishing {
+                self.publish_slot(output.slot, &value);
+            }
+            into.push(value);
+        }
     }
 
     /// Whether the program has a volatile step, which every read
@@ -769,7 +911,11 @@ impl JitCore {
     /// Run one native evaluation inside the longjmp catch. The caller
     /// has taken what cells other holders published and refused an
     /// unset extern the run reads.
-    #[inline]
+    ///
+    /// Always inlined: a pull's cone and a set's union both reach it,
+    /// and out of line it costs every pull a call (23 instructions,
+    /// measured).
+    #[inline(always)]
     fn run(&mut self, native: impl FnOnce()) {
         // Code that calls no helper cannot fail: it runs bare. Otherwise
         // native code names the step it is in before each helper call;
@@ -811,6 +957,24 @@ impl JitCore {
                     .first_unset(|x| reads.binary_search(&x).is_ok())
             }
         };
+        Self::refuse_unset(unset);
+    }
+
+    /// Refuse the run of a read plan's units when one of them reads an
+    /// unset extern: `reads` is the sorted list of the slots no step
+    /// writes that the units read.
+    #[cold]
+    #[inline(never)]
+    fn refuse_unset_among(&self, reads: &[usize]) {
+        Self::refuse_unset(
+            self.externs
+                .first_unset(|x| reads.binary_search(&x).is_ok()),
+        );
+    }
+
+    /// The refusal of a run that reads the unset extern `unset`; a run
+    /// that reads none is not refused.
+    fn refuse_unset(unset: Option<(&str, crate::ast::PortType)>) {
         let Some((name, ty)) = unset else {
             return;
         };
@@ -845,19 +1009,28 @@ impl JitCore {
     /// externs are still unset folds its constants anyway. That is the
     /// difference from a pull or an evaluation, whose caller refuses an
     /// unset extern the run reads before [`Self::run`] (engines.md §3.3).
+    ///
+    /// A source is folded once, by the first program built from it:
+    /// with `folds`, a step the source's fold record holds takes its
+    /// recorded values and is left out of the entry, and a step the
+    /// entry does run is recorded. When the record holds every step,
+    /// no entry is compiled.
     pub(super) fn fold_constants(
         &mut self,
         folded: &[(super::codegen::JitOp, Vec<usize>, Vec<usize>)],
         origin: &[usize],
         total_slots: usize,
+        folds: Option<&crate::compile::fold::FoldSites>,
     ) -> Result<(), crate::KernelError> {
         if folded.is_empty() {
             return Ok(());
         }
-        // A constant side channel is observed here, once, and its unit
-        // is current from now on, so no pull runs it a second time.
-        // Other constant steps may share a unit with steps that are not
-        // constant, so their units run as the rest do.
+        // A constant side channel is observed at the source's fold,
+        // once, and its unit is current from now on, whether this build
+        // ran it or took its value from the record, so no pull runs it
+        // a second time. Other constant steps may share a unit with
+        // steps that are not constant, so their units run as the rest
+        // do.
         let mut ran: Vec<usize> = origin
             .iter()
             .map(|&step| self.cones.unit_of(step))
@@ -865,6 +1038,35 @@ impl JitCore {
             .collect();
         ran.sort_unstable();
         ran.dedup();
+        // With a record, the entry is compiled over the steps the
+        // record does not hold, each with the program step it came
+        // from.
+        let mut unseeded: Vec<(super::codegen::JitOp, Vec<usize>, Vec<usize>)> = Vec::new();
+        let mut unseeded_origin: Vec<usize> = Vec::new();
+        let (folded, origin) = match folds {
+            None => (folded, origin),
+            Some(folds) => {
+                for (step, &node) in folded.iter().zip(origin) {
+                    if !folds.seed(
+                        &[node],
+                        &mut self.buffer,
+                        &mut self.scratch,
+                        &self.ref_scratch,
+                    ) {
+                        unseeded.push(step.clone());
+                        unseeded_origin.push(node);
+                    }
+                }
+                (unseeded.as_slice(), unseeded_origin.as_slice())
+            }
+        };
+        if folded.is_empty() {
+            for &u in &ran {
+                self.unit_clean[u] = 1;
+            }
+            self.folded_side_units = ran;
+            return Ok(());
+        }
         // Graph order is topological and a constant depends on
         // constants alone, so the filtered order is a valid order.
         let (code_fn, code) = super::codegen::compile_jit_entry(folded, Some(total_slots))
@@ -899,6 +1101,11 @@ impl JitCore {
         // `code` owns the executable memory the call ran in, so it is
         // kept alive to here and dropped after, not before.
         drop(code);
+        if let Some(folds) = folds {
+            for &node in origin {
+                folds.record(node, &self.buffer, None);
+            }
+        }
         for &u in &ran {
             self.unit_clean[u] = 1;
         }
@@ -983,16 +1190,17 @@ macro_rules! jit_accessors {
             folded: &[(super::codegen::JitOp, Vec<usize>, Vec<usize>)],
             origin: &[usize],
             total_slots: usize,
+            folds: Option<&crate::compile::fold::FoldSites>,
         ) -> Result<(), crate::KernelError> {
-            self.core.fold_constants(folded, origin, total_slots)
+            self.core.fold_constants(folded, origin, total_slots, folds)
         }
 
-        /// Set an extern by name, as `PolydatState::set_input` does on
-        /// the interpreter. The value must be of the declared port
-        /// type. The value is written through into the buffer at once,
-        /// whatever its color, and every step downstream of the extern
-        /// reruns at the next evaluation.
-        pub fn set_input(
+        /// Write an extern by name, whatever its kind: the typed write
+        /// under the const guard of `set_input`. The value must be of
+        /// the declared port type. The value is written through into
+        /// the buffer at once, whatever its color, and every step
+        /// downstream of the extern reruns at the next evaluation.
+        fn write_extern(
             &mut self,
             name: &str,
             value: crate::ast::Value,
@@ -1002,8 +1210,8 @@ macro_rules! jit_accessors {
             Ok(())
         }
 
-        /// [`Self::set_input`] by input index.
-        pub fn set_input_at(
+        /// [`Self::write_extern`] by input index.
+        fn write_extern_at(
             &mut self,
             index: usize,
             value: crate::ast::Value,
@@ -1018,6 +1226,51 @@ macro_rules! jit_accessors {
             self.core.externs.names()
         }
 
+        /// Set an extern by name: the one write rule of every engine
+        /// (`WriteError::admit`), on this kernel as through the
+        /// `Kernel` trait. A const's slot is refused with
+        /// `WriteError::ConstSlot`, since only initialization writes it,
+        /// and a write marks the kernel for its next read.
+        pub fn set_input(
+            &mut self,
+            name: &str,
+            value: crate::ast::Value,
+        ) -> Result<(), crate::kernel::WriteError> {
+            if self.core.externs.is_const_name(name) {
+                return Err(crate::kernel::WriteError::ConstSlot {
+                    slot: name.to_string(),
+                });
+            }
+            self.core.drive.stale = true;
+            self.write_extern(name, value)
+        }
+
+        /// [`Self::set_input`] by input index.
+        pub fn set_input_at(
+            &mut self,
+            index: usize,
+            value: crate::ast::Value,
+        ) -> Result<(), crate::kernel::WriteError> {
+            if self.core.externs.is_const_index(index) {
+                return Err(crate::kernel::WriteError::ConstSlot {
+                    slot: self.core.externs.input_names()[index].clone(),
+                });
+            }
+            self.core.drive.stale = true;
+            self.write_extern_at(index, value)
+        }
+
+        /// [`Self::set_input_at`] as initialization writes it: a const's
+        /// slot is accepted (`Kernel::init_input_at`).
+        fn init_extern_at(
+            &mut self,
+            index: usize,
+            value: crate::ast::Value,
+        ) -> Result<(), crate::kernel::WriteError> {
+            self.core.drive.stale = true;
+            self.write_extern_at(index, value)
+        }
+
         /// Every step downstream of a coordinate reruns at the next
         /// evaluation: the state a kernel created from a shared program
         /// starts in.
@@ -1030,8 +1283,24 @@ macro_rules! jit_accessors {
         /// The named output through the `Kernel` trait: the pending
         /// writes are applied and the output's cone runs, and nothing
         /// else (engines.md §3.1). The value is published through the
-        /// output's broadcast cell when a descendant asked for one.
+        /// output's broadcast cell when a descendant asked for one. The
+        /// name is resolved to its output's index once, and the pull is
+        /// then the pull by index; a name that is not a declared output
+        /// is read through its slot, as it always was.
         fn pull_value(&mut self, name: &str) -> crate::ast::Value {
+            if self.core.output_positions.is_empty() {
+                self.core.output_positions = self
+                    .core
+                    .externs
+                    .output_names()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| (name.clone(), index))
+                    .collect();
+            }
+            if let Some(&index) = self.core.output_positions.get(name) {
+                return self.pull_value_at(index);
+            }
             let slot = self.core.output_map[name];
             let ty = self
                 .core
@@ -1062,6 +1331,24 @@ macro_rules! jit_accessors {
             self.pull_slot(slot, ty)
         }
 
+        /// The plan for reading `outputs` together: the union of their
+        /// cones as one unit list.
+        fn read_plan(&self, outputs: &[crate::kernel::OutputRef]) -> crate::kernel::ReadPlan {
+            self.core.read_plan(outputs)
+        }
+
+        /// A plan's outputs through the `Kernel` trait, as one read:
+        /// the read begins once, the function is entered once with the
+        /// union of the outputs' cones, and each output is decoded and
+        /// published as a pull publishes it.
+        #[inline]
+        fn read_set(&mut self, plan: &crate::kernel::ReadPlan, into: &mut Vec<crate::ast::Value>) {
+            into.clear();
+            self.begin_read();
+            self.core.run_planned(plan);
+            self.core.push_outputs(plan, into);
+        }
+
         /// `eval` through the `Kernel` trait: the coordinates the host
         /// put, if it put any since they were last applied, then every
         /// unit.
@@ -1078,6 +1365,7 @@ macro_rules! jit_accessors {
         #[inline]
         fn put_pending(&mut self) {
             self.core.drive.put = false;
+            self.note_put();
             let count = self
                 .core
                 .drive
@@ -1090,13 +1378,46 @@ macro_rules! jit_accessors {
             }
         }
 
-        /// Put one coordinate now: its register is written and its
-        /// dependents are not current, and no other coordinate is
-        /// touched (`Kernel::put`).
+        /// Put the coordinate word at buffer slot `slot` now: the
+        /// register is written and its dependents are not current, and
+        /// no other coordinate is touched (`Kernel::put`).
         #[inline]
-        fn put_coordinate(&mut self, index: usize, value: u64) {
-            self.put_coord(index, value);
-            self.core.drive.put_one(index, value);
+        fn put_coordinate(&mut self, slot: usize, value: u64) {
+            self.put_coord(slot, value);
+            self.core.drive.put_one(slot, value);
+            self.note_put();
+        }
+
+        /// The slot surface's write of the coordinates, in their flat
+        /// form (`SlotKernel::eval_at`, `eval_for_slot`): a put of each
+        /// coordinate `coords` reaches, made now, as on the other
+        /// compiled engines (`compile::kernel_accessors`). The
+        /// coordinates the `Kernel` trait put and no read has applied
+        /// are applied first, and each coordinate written here takes its
+        /// value in the record of the coordinates last put together.
+        #[inline]
+        fn put_slot_coords(&mut self, coords: &[u64]) {
+            if self.core.drive.put {
+                self.put_pending();
+            }
+            let count = coords.len().min(self.core.externs.coordinate_slots());
+            for (i, &c) in coords[..count].iter().enumerate() {
+                self.put_coord(i, c);
+                self.note_slot_put(i);
+                self.core.drive.put_one(i, c);
+            }
+        }
+
+        /// Put the register word whose low limb is at buffer slot
+        /// `slot` now: both limbs are written and the word's
+        /// dependents are not current, and no other coordinate is
+        /// touched (`Kernel::put_register`). The word's dependents are
+        /// listed under each of its two slots, so they are marked at
+        /// each limb.
+        #[inline]
+        fn put_register_word(&mut self, slot: usize, word: crate::ast::Bits128) {
+            self.put_coordinate(slot, word.0[0]);
+            self.put_coordinate(slot + 1, word.0[1]);
         }
 
         /// The cursors the program declares, with the partitions the
@@ -1106,9 +1427,11 @@ macro_rules! jit_accessors {
             self.core.externs.cursor_schemas()
         }
 
-        /// Narrow a cursor to one partition, as `narrow_cursor` does on
-        /// the interpreter: its `Ext` slot and six scalar projections
-        /// are set as externs.
+        /// Narrow a cursor to one partition, as every engine does
+        /// (`Kernel::set_cursor`): its `Ext` slot and six scalar
+        /// projections are set as externs, each through the typed
+        /// write. A name that is not a declared cursor is
+        /// `WriteError::UnknownWire`.
         pub fn set_cursor(
             &mut self,
             name: &str,
@@ -1140,6 +1463,16 @@ impl JitKernelRaw {
     /// A pull through the `Kernel` trait: a pending write begins a
     /// round, then the output's cone runs.
     fn pull_slot(&mut self, slot: usize, ty: crate::ast::PortType) -> crate::ast::Value {
+        self.begin_read();
+        self.core.run_units(Some(slot));
+        self.core.slot_value(slot, ty)
+    }
+
+    /// Begin a read: a pending write or a cell another holder
+    /// published to begins a round, in which every pure unit is dirty;
+    /// otherwise the volatile units alone are dirty again (R1.v).
+    #[inline(always)]
+    fn begin_read(&mut self) {
         if self.core.drive.stale || self.core.externs.cells_dirty() {
             // The coordinates are written once per put by the host.
             if self.core.drive.put {
@@ -1151,8 +1484,6 @@ impl JitKernelRaw {
         } else if self.core.has_volatile() {
             self.core.dirty_volatile_units();
         }
-        self.core.run_units(Some(slot));
-        self.core.slot_value(slot, ty)
     }
 
     /// Put coordinate `i`: the register takes `c`, and the side
@@ -1165,17 +1496,46 @@ impl JitKernelRaw {
         }
     }
 
-    /// The plan for putting the coordinates at `slots` together. A raw
-    /// kernel runs every pure unit of a cone at each round, so what a
-    /// put invalidates is the side channels that read the coordinates,
+    /// The plan for putting `coordinates` together. A raw kernel runs
+    /// every pure unit of a cone at each round, so what a put
+    /// invalidates is the side channels that read the coordinates,
     /// each once.
-    fn put_plan(&self, slots: &[usize]) -> crate::kernel::PutPlan {
-        crate::kernel::PutPlan::over(slots, |slot| {
+    fn put_plan(&self, coordinates: &[crate::kernel::CoordinateRef]) -> crate::kernel::PutPlan {
+        let slots: Vec<usize> = coordinates.iter().map(|c| c.slot()).collect();
+        crate::kernel::PutPlan::over(&slots, |slot| {
             self.core
                 .side_dependents
                 .get(slot)
                 .map_or(&[], Vec::as_slice)
         })
+    }
+
+    /// The plan for putting the register coordinates `registers`
+    /// together: the side channels that read any of them, each once.
+    fn put_register_plan(
+        &self,
+        registers: &[crate::kernel::RegisterCoordinateRef],
+    ) -> crate::kernel::RegisterPutPlan {
+        crate::kernel::RegisterPutPlan::over_slot_pairs(registers, |slot| {
+            self.core
+                .side_dependents
+                .get(slot)
+                .map_or(&[], Vec::as_slice)
+        })
+    }
+
+    /// Put a plan's register coordinates: both limbs of each word,
+    /// then the plan's side channels marked not current, once.
+    #[inline]
+    fn put_registers_planned(
+        &mut self,
+        plan: &crate::kernel::RegisterPutPlan,
+        words: &[crate::ast::Bits128],
+    ) {
+        self.core.write_register_words(plan, words);
+        for &unit in &plan.dependents {
+            self.core.unit_clean[unit] = 0;
+        }
     }
 
     /// Put a plan's coordinates: the registers, then the plan's side
@@ -1191,40 +1551,19 @@ impl JitKernelRaw {
         }
     }
 
-    /// The coordinates, written into the buffer. Each one written makes
-    /// the side channels that read it not current, whatever its value.
+    /// The `Kernel` trait put a coordinate. This kernel keeps no
+    /// pull-side guard, so there is nothing to note.
     #[inline]
-    fn write_coords(&mut self, coords: &[u64]) {
-        if !self.core.side_units.is_empty() {
-            return self.write_coords_observed(coords);
-        }
-        // Written one by one, as the other kernels write them: a slice
-        // copy of a runtime length is a call to memcpy, which costs
-        // more than the three stores it replaces.
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.core.buffer[i] = c;
-        }
-    }
+    fn note_put(&mut self) {}
 
-    /// `write_coords` for a program with a side channel. Out of line, so
-    /// a program without one keeps the loop above as it is.
-    #[cold]
-    #[inline(never)]
-    fn write_coords_observed(&mut self, coords: &[u64]) {
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.core.buffer[i] = c;
-            self.core.dirty_side_dependents(i);
-        }
-    }
-    /// Evaluate the kernel with the given coordinate values.
+    /// The slot surface put the coordinate at `slot`. This kernel keeps
+    /// no changed-input mask, so there is nothing to note.
+    #[inline]
+    fn note_slot_put(&mut self, _slot: usize) {}
+
+    /// Evaluate the kernel with the given coordinate values, a put of
+    /// each coordinate they reach: a new round, which every pure unit
+    /// runs in.
     ///
     /// Predicate violations (`is_positive`, `in_range`,
     /// `is_one_of`) from JIT-lowered code surface as normal
@@ -1235,24 +1574,36 @@ impl JitKernelRaw {
     /// runs bare.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.write_coords(coords);
+        self.put_slot_coords(coords);
         self.refresh_cells();
         self.core.dirty_all_units();
+        // The round is begun: what was written is applied.
+        self.core.drive.stale = false;
         self.core.run_units(None);
     }
 
     /// Take what cells other holders published. Every caller begins a
     /// round that dirties every pure unit, so a changed slot dirties
-    /// only the side channels that read it.
+    /// only the side channels that read it. Only the check is inlined:
+    /// a refresh is rare, and its work is kept out of line, as the
+    /// push-pull kernel keeps it.
     #[inline]
     fn refresh_cells(&mut self) {
         if self.core.externs.cells_dirty() {
-            let changed = self.core.take_refreshed();
-            for &slot in &changed {
-                self.core.dirty_side_dependents(slot);
-            }
-            self.core.externs.return_changed(changed);
+            self.dirty_refreshed();
         }
+    }
+
+    /// The side channels that read a slot a refresh changed are not
+    /// current.
+    #[cold]
+    #[inline(never)]
+    fn dirty_refreshed(&mut self) {
+        let changed = self.core.take_refreshed();
+        for &slot in &changed {
+            self.core.dirty_side_dependents(slot);
+        }
+        self.core.externs.return_changed(changed);
     }
 
     /// Evaluate and return the value at the given buffer slot index.
@@ -1282,9 +1633,15 @@ pub struct JitKernelPushPull {
     /// Per input slot, the units that read it, directly or not.
     pub(super) input_dependents: Vec<Vec<usize>>,
     pub(super) slot_provenance: Vec<ProvMask>,
+    /// The coordinates the slot surface put since the last evaluation
+    /// of every unit: what the cone guard of `eval_for_slot` tests a
+    /// slot's provenance against. A guarded read runs one cone, so it
+    /// leaves the mask as it is.
     pub(super) changed_mask: ProvMask,
-    /// Set by `set_input`: an extern changed, so the next evaluation
-    /// runs whatever the cone guard says.
+    /// Something the mask does not hold changed since the last
+    /// evaluation of every unit: an extern, a coordinate the `Kernel`
+    /// trait put, a volatile unit, or nothing evaluated yet. The next
+    /// guarded evaluation runs whatever the mask says.
     pub(super) force_run: bool,
 }
 
@@ -1294,21 +1651,62 @@ impl JitKernelPushPull {
     #[inline]
     fn put_coord(&mut self, i: usize, c: u64) {
         self.core.buffer[i] = c;
-        self.changed_mask.set(i);
         self.dirty_dependents(i);
     }
 
-    /// The plan for putting the coordinates at `slots` together: the
-    /// fusion units that read any of them, each once.
-    fn put_plan(&self, slots: &[usize]) -> crate::kernel::PutPlan {
-        crate::kernel::PutPlan::over(slots, |slot| {
+    /// The `Kernel` trait put a coordinate: the next guarded evaluation
+    /// runs. The trait's reads do not consult the guard, so its puts
+    /// keep no mask.
+    #[inline]
+    fn note_put(&mut self) {
+        self.force_run = true;
+    }
+
+    /// The slot surface put the coordinate at `slot`: it joins the
+    /// changed-input mask.
+    #[inline]
+    fn note_slot_put(&mut self, slot: usize) {
+        self.changed_mask.set(slot);
+    }
+
+    /// The plan for putting `coordinates` together: the fusion units
+    /// that read any of them, each once.
+    fn put_plan(&self, coordinates: &[crate::kernel::CoordinateRef]) -> crate::kernel::PutPlan {
+        let slots: Vec<usize> = coordinates.iter().map(|c| c.slot()).collect();
+        crate::kernel::PutPlan::over(&slots, |slot| {
             self.input_dependents.get(slot).map_or(&[], Vec::as_slice)
         })
     }
 
+    /// The plan for putting the register coordinates `registers`
+    /// together: the fusion units that read any of them, each once.
+    fn put_register_plan(
+        &self,
+        registers: &[crate::kernel::RegisterCoordinateRef],
+    ) -> crate::kernel::RegisterPutPlan {
+        crate::kernel::RegisterPutPlan::over_slot_pairs(registers, |slot| {
+            self.input_dependents.get(slot).map_or(&[], Vec::as_slice)
+        })
+    }
+
+    /// Put a plan's register coordinates: both limbs of each word,
+    /// then the plan's units marked not current, once, and the put
+    /// noted for the guard.
+    #[inline]
+    fn put_registers_planned(
+        &mut self,
+        plan: &crate::kernel::RegisterPutPlan,
+        words: &[crate::ast::Bits128],
+    ) {
+        self.core.write_register_words(plan, words);
+        for &unit in &plan.dependents {
+            self.core.unit_clean[unit] = 0;
+        }
+        self.note_put();
+    }
+
     /// Put a plan's coordinates: the registers, then the plan's units
-    /// marked not current, once, and the coordinates joined to the
-    /// changed-input mask.
+    /// marked not current, once, and the put noted for the guard.
     #[inline]
     fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
         for (&slot, &value) in plan.slots.iter().zip(values) {
@@ -1318,20 +1716,7 @@ impl JitKernelPushPull {
         for &unit in &plan.dependents {
             self.core.unit_clean[unit] = 0;
         }
-        self.changed_mask.union_with(&plan.mask);
-    }
-
-    #[inline]
-    fn set_inputs(&mut self, coords: &[u64]) {
-        self.changed_mask.clear();
-        for (i, &c) in coords
-            .iter()
-            .enumerate()
-            .take(self.core.externs.coordinate_slots())
-        {
-            self.put_coord(i, c);
-        }
-        self.after_write();
+        self.note_put();
     }
 
     /// A write makes every never-current unit run again (R1.v),
@@ -1365,13 +1750,20 @@ impl JitKernelPushPull {
     /// A pull through the `Kernel` trait: the pending coordinates dirty
     /// their dependents, then the output's cone runs its dirty units.
     fn pull_slot(&mut self, slot: usize, ty: crate::ast::PortType) -> crate::ast::Value {
+        self.begin_read();
+        self.core.run_units(Some(slot));
+        self.core.slot_value(slot, ty)
+    }
+
+    /// Begin a read: the pending coordinates dirty their dependents,
+    /// a cell another holder published to dirties its readers, and the
+    /// volatile units are dirty again (R1.v).
+    #[inline(always)]
+    fn begin_read(&mut self) {
         if self.core.drive.stale {
-            // The coordinates are written once per put by the host; a
-            // write of something else writes none of them.
-            // The coordinates the host put together, once per put,
-            // under a changed-input mask that begins empty.
+            // The coordinates the host put together are written once
+            // per put; a write of something else writes none of them.
             if self.core.drive.put {
-                self.changed_mask.clear();
                 self.put_pending();
             }
             self.after_write();
@@ -1382,17 +1774,21 @@ impl JitKernelPushPull {
         if self.core.has_volatile() {
             self.core.dirty_volatile_units();
         }
-        self.core.run_units(Some(slot));
-        self.core.slot_value(slot, ty)
     }
 
-    /// Evaluate the kernel with the given coordinate values.
+    /// Evaluate the kernel with the given coordinate values, a put of
+    /// each coordinate they reach, running every unit that is not
+    /// current.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.set_inputs(coords);
+        self.put_slot_coords(coords);
+        self.after_write();
         self.refresh_cells();
-        self.force_run = false;
         self.core.run_units(None);
+        // Every unit ran, and what was written is applied.
+        self.changed_mask.clear();
+        self.force_run = false;
+        self.core.drive.stale = false;
     }
 
     /// A cell another holder published to is a changed input: take its
@@ -1415,10 +1811,15 @@ impl JitKernelPushPull {
     }
 
     /// Evaluate and return the value at the given buffer slot index,
-    /// applying both push and pull optimizations.
+    /// applying both push and pull optimizations. The guard returns the
+    /// slot as it stands when no input in its provenance changed since
+    /// every unit last ran; otherwise the slot's cone runs its units
+    /// that are not current. That run is one cone, so what it noted
+    /// stays noted for the next guarded read of another slot.
     #[inline]
     pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
-        self.set_inputs(coords);
+        self.put_slot_coords(coords);
+        self.after_write();
         self.refresh_cells();
         if !self.force_run
             && slot < self.slot_provenance.len()
@@ -1426,7 +1827,6 @@ impl JitKernelPushPull {
         {
             return self.core.buffer[slot];
         }
-        self.force_run = false;
         self.core.run_units(Some(slot));
         self.core.buffer[slot]
     }

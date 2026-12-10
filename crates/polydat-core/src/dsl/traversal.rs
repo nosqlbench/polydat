@@ -86,6 +86,11 @@ pub struct BodySource {
     /// The resource scope of the tree, which the body's nodes reach on
     /// every engine.
     pub(crate) resources: crate::resource::ResourceScope,
+    /// The body's fold record: the first program built from the body,
+    /// on whichever engine, folds its compile-constant steps and writes
+    /// their values here, and every later program takes them from here
+    /// and runs none of the steps (engines.md §3.1).
+    pub(crate) folds: Arc<crate::kernel::FoldRecord>,
 }
 
 impl BodySource {
@@ -98,6 +103,13 @@ impl BodySource {
 
     /// The body's program on `engine`, compiled on the first call for
     /// that engine and shared by every use after it.
+    ///
+    /// One body, one fold. The first program built here, on whichever
+    /// engine asks first, evaluates the body's compile-constant steps
+    /// and records their values; a program built after it for another
+    /// engine is given those values and evaluates none of the steps, so
+    /// a compile-constant side channel in the body fires once, not once
+    /// per engine (engines.md §3.1).
     ///
     /// One body, one carrier. A `for` body and a tile's projection
     /// body are the same thing — a statement list compiled once per
@@ -134,6 +146,7 @@ impl BodySource {
         modules: HashMap<String, super::modules::ResolvedModule>,
         ledger: Arc<crate::kernel::CompileLedger>,
         resources: crate::resource::ResourceScope,
+        folds: Arc<crate::kernel::FoldRecord>,
     ) -> Self {
         BodySource {
             file,
@@ -148,6 +161,7 @@ impl BodySource {
             programs: Mutex::new(HashMap::new()),
             ledger,
             resources,
+            folds,
         }
     }
 
@@ -158,7 +172,8 @@ impl BodySource {
     /// projection body, which travels in the `tile_render` node's
     /// serialized spec. `context_label` names it in a diagnostic. The
     /// body is a tree of its own, with a fresh compile ledger and
-    /// resource scope.
+    /// resource scope, and a source of its own, with a fold record no
+    /// other body shares.
     pub fn from_source(source: &str, context_label: &str) -> Result<Self, String> {
         Self::from_source_in(
             source,
@@ -192,6 +207,7 @@ impl BodySource {
             programs: Mutex::new(HashMap::new()),
             ledger,
             resources,
+            folds: crate::kernel::FoldRecord::new(),
         })
     }
 }
@@ -393,7 +409,7 @@ pub fn resolve_source_with(
             if let Some(pred) = filter {
                 // A `where` over a base that already ends in one is one
                 // filter with both predicates, as two `where`s written
-                // in one statement are (comprehension_forms.md §7.3 F1).
+                // in one statement are (comprehension_forms.md §7.2 F1).
                 c = match c {
                     Comprehension::Filter { child, predicate } => {
                         Comprehension::filter(*child, format!("({predicate}) && ({pred})"))
@@ -450,6 +466,14 @@ fn parse_order(
 /// a whole placeholder, or the wire of a projection that is the whole
 /// source ([`reference_element`]), and `None` for a name the scope does
 /// not have or whose values are typed at run time.
+///
+/// A source that names an element an earlier clause of the same
+/// comprehension binds (`for p in xs, q in p`, `q in 0..{p}`) reads that
+/// element's value in each tuple, not a wire of the enclosing scope, so
+/// it is typed from the earlier element's type, as a source naming a
+/// wire of that type is ([`reference_element`], or the type itself
+/// where that leaves it to the probe), whatever `reference` and `probe`
+/// say of the name.
 pub fn element_types(
     comprehension: &Comprehension,
     probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
@@ -463,14 +487,24 @@ pub fn element_types(
 /// The type of each value a source yields when the source is a
 /// reference to a wire of type `ty` (comprehension_forms.md §3.1.2): a
 /// scalar is itself, a float vector's lanes are `f64`, and an integer
-/// vector's are `i64`. A string yields its tokens, each typed as it is
-/// read, a number as a number and a word as a string, so its element
-/// is `dyn` ([input_variance.md]): the slot takes whatever a token is,
-/// and a reader of another type converts. `None` for the other types,
+/// vector's are `i64`. A `json` wire yields the elements of an array,
+/// each a `json` value, or the value whole, so its element is `json`.
+/// A string yields its tokens, each typed as it is read, a number as a
+/// number and a word as a string, so its element is `dyn`
+/// ([input_variance.md]): the slot takes whatever a token is, and a
+/// reader of another type converts; a `dyn` wire's values are typed as
+/// they are read for the same reason. `None` for the other types,
 /// which keep the probe's answer.
 pub fn reference_element(ty: PortType) -> Option<PortType> {
     match ty {
-        PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool => Some(ty),
+        PortType::U64
+        | PortType::I64
+        | PortType::U128
+        | PortType::I128
+        | PortType::F64
+        | PortType::Bool
+        | PortType::Json
+        | PortType::Dyn => Some(ty),
         PortType::VecF32 | PortType::VecF64 | PortType::VecF16 => Some(PortType::F64),
         PortType::VecI8 | PortType::VecI16 | PortType::VecI32 | PortType::VecI64 => {
             Some(PortType::I64)
@@ -478,6 +512,19 @@ pub fn reference_element(ty: PortType) -> Option<PortType> {
         PortType::Str => Some(PortType::Dyn),
         _ => None,
     }
+}
+
+/// The type of each value a source naming the element `name` yields,
+/// where an earlier clause of the comprehension binds `name` with the
+/// element type `ty`: what a source naming a wire of type `ty` yields
+/// ([`reference_element`]), so an `i64` element yields itself and a
+/// string's yields its tokens, and `ty` itself for a type
+/// [`reference_element`] leaves to the probe, such as `ext`, as the
+/// probe types a wire of that type. `None` where no earlier clause
+/// binds `name`.
+fn earlier_element(earlier: &[(String, PortType)], name: &str) -> Option<PortType> {
+    let (_, ty) = earlier.iter().find(|(e, _)| e == name)?;
+    Some(reference_element(*ty).unwrap_or(*ty))
 }
 
 /// Whether `text` is one identifier.
@@ -500,7 +547,13 @@ fn collect_element_types(
             if out.iter().any(|(n, _)| n == name) {
                 return Ok(());
             }
-            let ty = source_type(name, source, probe, reference)?;
+            let earlier: &[(String, PortType)] = out;
+            let reference = |n: &str| earlier_element(earlier, n).or_else(|| reference(n));
+            let mut probe = |expr: &str| match earlier.iter().find(|(e, _)| e == expr.trim()) {
+                Some((_, ty)) => Ok(*ty),
+                None => probe(expr),
+            };
+            let ty = source_type(name, source, &mut probe, &reference)?;
             out.push((name.clone(), ty));
             Ok(())
         }
@@ -622,40 +675,18 @@ fn source_type(
 
 /// The bounds and step of a range source, `a..b`, `a..=b`, `a..b..s`,
 /// when `text` is one: the parts between its `..` operators that stand
-/// outside every bracket and quoted string. `None` for text with no
-/// such operator.
+/// outside every bracket and string literal, read by the comprehension
+/// text's one rule for strings (`polydat_grammar::comprehension::scan`).
+/// `None` for text with no such operator.
 fn range_parts(text: &str) -> Option<Vec<&str>> {
-    let bytes = text.as_bytes();
     let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
     let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                b'"' | b'\'' => quote = Some(c),
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                b'.' if depth == 0 && bytes.get(i + 1) == Some(&b'.') => {
-                    parts.push(text[start..i].trim());
-                    i += 2;
-                    if bytes.get(i) == Some(&b'=') {
-                        i += 1;
-                    }
-                    start = i;
-                    continue;
-                }
-                _ => {}
-            },
+    for at in polydat_grammar::comprehension::scan::scan(text).top_level_matches("..") {
+        parts.push(text[start..at].trim());
+        start = at + 2;
+        if text[start..].starts_with('=') {
+            start += 1;
         }
-        i += 1;
     }
     if parts.is_empty() {
         return None;

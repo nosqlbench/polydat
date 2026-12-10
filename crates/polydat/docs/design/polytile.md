@@ -164,17 +164,35 @@ Both are overridable per tile (§2.3) and per program by a host
 - The `instring` option declares that the body begins inside a JSON
   string literal, so holes encode as escaped text from the first byte.
   The compiler sets it on the tile it makes for a projection nested in
-  a string position; authors rarely need it.
+  a string position; authors rarely need it. The string state then
+  follows the body's static text as it does in any `json` tile
+  (§4.3), so a hole after text that closes the string stands at a
+  value position. A block body is captured as JSON read from outside
+  every string (§2.1), so an `instring` body whose text escapes a quote
+  is written as a heredoc or a string.
 - A block body (`{ ... }` or `[ ... ]` after the header) keeps the
   author's layout but not the indentation of the statement around it:
   the common leading whitespace of the lines after the first is
   removed. A tile inside a `for` body therefore renders the same bytes
   as the same tile at top level. Heredoc and string bodies are exact.
 - A hole cannot appear in a directive header. Polydat's `{name}`
-  interpolation may, as in `where {k} > 0`; a free-standing `{word}`
+  interpolation may, as in `where {k} > 0`, and so may a composed name,
+  `{a_{b}}`, which a `for` header takes too; a free-standing `{word}`
   after the header is the block itself (`@if x {plain}`), and `{name}`
   is read as interpolation only when it is attached to header
-  punctuation (`1..{n}`) or followed by an operator.
+  punctuation (`1..{n}`), when the header is not complete without it
+  (`@for k in {words} {…}`), or when an operator follows it.
+- A quoted string in a directive header is read by the expression
+  grammar's rule: a `\` escapes the character after it, so
+  `@for k in ['it\'s', "a \"q\""] {…}` holds two strings, and a `{`
+  inside a string does not open the block. A `sep` text is such a
+  string. A directive of a `json` tile that stands inside a JSON
+  string literal (§4.3) has a header that is JSON string text, its
+  quotes and backslashes escaped as the string requires:
+  `{"list": "@for w in x,y sep \"|\" {${w}}"}`, and
+  `"@for k in ['it\\'s'] {${k}}"` for the header above. That header is
+  unescaped one level, as JSON reads the string, before it is read;
+  every other header is read as written.
 
 Examples:
 
@@ -340,6 +358,12 @@ binding: literals, declared inputs and externs, node return types, and
 `for` elements all have types. Most holes are typed this way; it is how
 `"${ts}"` in a structural template renders as a number.
 
+A hole of an `f32` or `f16`, by its wire's type or declared, renders
+the number it holds in every encoding: the renderer reads its holes by
+value, and the assembler reads a narrow float into it widened to `f64`
+([type_system.md](type_system.md) §2.3), so `${x}` of the `f32` 1.5 is
+`1.5`, as the hole of an `f64` holding the same number is.
+
 ### 4.3 Contextual type
 
 Where an encoding assigns a meaning to a position, that position has an
@@ -353,11 +377,28 @@ expected type, and the hole is checked against it:
 | `csv` | field | text | any type renders as text, quoted when needed |
 | `text` | anywhere | text | display form |
 
+Whether a hole of a `json` tile stands inside a string literal or at a
+value position is decided by the static text before it: the text
+begins outside a string, or inside one under `instring`; a `"` outside
+a string opens one, and inside a string a `\` escapes the character
+after it and an unescaped `"` closes it. Holes and directive headers
+leave the state as it is. A directive's body, each arm of a branch,
+begins in the state at the directive, and the text after the directive
+continues from that state. So the body `x", "h": ${v}` of an
+`instring` tile closes the string after `x` and holds the hole at a
+value position, where a `None` writes `null`, while the body `x ${v}`
+holds it inside the string, where a `None` writes nothing.
+
 Contextual expectations never silently change a value's meaning. A `Str`
 wire at a JSON value position stays a string; if the author wants a
 number there, the declaration `: u64` says so and the conversion is
-explicit. A `Json` wire inside a string literal is serialized and
-escaped, not spliced.
+explicit. A `Json` wire in a text position (inside a JSON string, a
+`text` or `csv` tile, under a format, or declared `: str`) writes its
+text: a JSON string is its own text, and any other JSON value is its
+compact serialization, escaped as the position requires and never
+spliced. The declaration `: str` converts by the `Json → Str` adapter
+(`json_to_str`), which gives the same text
+([Type System](type_system.md) §3).
 
 ### 4.4 Diagnostics and strict mode
 
@@ -463,6 +504,18 @@ they are read, a number as a number and a word as a string. A `dyn`
 element is encoded by the value it holds. Any other generator call is
 typed by the type its expression has in the scope.
 
+A union's element has the type its first arm gives it, as in a `for`,
+and each tuple is bound by the write rule every input follows, which
+converts nothing ([Type System](type_system.md) §3). An arm that
+yields values of a type that rule never admits to the element's slot,
+the lanes of an `i64` vector beside an integer range for instance, is
+a compile error naming the element, both types and the arm: a `for`
+over the same comprehension fails every activation of that arm, and a
+render binds every tuple. An arm whose values are typed as they are
+read (`dyn`) binds each tuple as a `for` binds each activation, and a
+value the slot does not take fails the render with the error that
+activation gets.
+
 A body may contain further projections; each nests as one compiled
 program per lexical position, exactly as the `for` construct nests
 bodies, and reads outer elements and scope wires alike. Sources resolve
@@ -470,8 +523,10 @@ through the `for` construct's resolver and tuples are evaluated with the
 `for` runtime's evaluator, so order strategies, truncation, and
 predicates behave exactly as in `for`. A generator-call source is an
 expression over the enclosing scope: it compiles as a wire there, so it
-may read any wire in scope, and the clause reads that wire's value as a
-`for` source that names a wire reads it
+may read any wire in scope, and the clause reads that wire's value, its
+own wire wherever the clause stands, so the arms of a union, which bind
+the same names, and two clauses of one product each read the wire
+written for them, as a `for` source that names a wire reads it
 ([comprehension_forms.md](comprehension_forms.md) §3.1.2): one tuple
 for a scalar and one per item for a list (a stream, a vector, a JSON
 array, a partition list, the tokens of a string), each item the value
@@ -481,13 +536,22 @@ that is a whole source and names a wire of the scope (`k in {words}`)
 is read the same way, and one that names nothing in the scope reads
 `None`. A source that is one name an earlier clause of the same product
 binds, bare or as a placeholder (`a in 1..3, b in a`), reads that
-element, as it does in a `for`. The body's own input is the tuple
+element, as it does in a `for`. A composed name (`k in {a_{b}}`,
+[comprehension_forms.md](comprehension_forms.md) §3.1.5) reads its
+leaves and then the wire they compose to, as a `for` does: each leaf
+that is a wire of the scope, and every wire of the scope the
+composition can spell, wherever it is declared, reaches the render
+node as an input and is read by its name at each render, so `b` at 2
+reads `a_2`, and a composition that spells no wire reads `None` and
+yields no tuple. A leaf the comprehension binds is read from the
+tuple. The body's own input is the tuple
 index. The enclosing program's `cycle`, like any other outer wire the
 body references, is passed into the body as an extern input (a
 **cascade** extern, as in [The `for` Construct](for_traversal.md) §3.2).
 Render-node inputs are bound into the body as typed values, not display
 text. A filter predicate sees the comprehension's
-elements; a `{name}` that names a wire outside it is a compile error. (A
+elements; a `{name}` that names a wire outside it, and a composed name,
+which names one, are compile errors. (A
 `for` predicate differs: a name its tuple does not bind resolves in the
 scope the traversal opens in.) A continuous source has no finite tuple set of its own; it
 projects when its order names a sampling strategy (`halton`, `sobol`,
@@ -576,9 +640,14 @@ A tile's body is admitted as text, as pieces, or as any mixture:
 ```text
 TileDef::from_body(name, encoding, options, kind, text, span)   text
 TileDef::from_pieces(name, encoding, options, kind, pieces, span)  pieces
-parse_template(text, options, span) -> Vec<TilePiece>           a fragment
+parse_template(text, encoding, options, span) -> Vec<TilePiece>  a fragment
+render_template(pieces, encoding, options) -> String            back to text
 TileDef::body_text(&self) -> String                             back to text
 ```
+
+The encoding is part of reading and writing text: under `json` a
+directive inside a JSON string has a header written as JSON string
+text (§2.2).
 
 `from_body` parses its text and is equivalent to parsing a fragment and
 passing the pieces to `from_pieces`. A fragment's pieces are ordinary
@@ -688,16 +757,28 @@ encodes at the hole, from a borrowed view of the value, into whatever
 sink the engine provides, so on all four engines a hole costs one encode
 and one copy, and no spec is parsed at render time.
 
-**Memoized tuples.** A projection whose comprehension names no generator
-clause and no `{name}` placeholder in its sources has the same tuples
-every render. They are evaluated once, when the `TileProgram` is
-constructed, and reused. Any other projection evaluates its tuples at
-render time with the evaluator the `for` runtime opens a traversal with.
-Each generator clause is, in the `TileProgram`, a reference to the
-render input that carries its value, and a render evaluates the
-comprehension in a scope that holds this render's values under those
-names, so a generator's value yields its elements as any wire a source
-names does.
+**Memoized tuples.** A projection whose comprehension reads nothing
+from outside itself has the same tuples every render. The lowering
+gives everything a comprehension can read from the enclosing program a
+render input: each clause whose source is an expression over the scope
+or a placeholder of a wire is a generator, and each wire a composed
+name reads is a scope read; a predicate's placeholders name only the
+comprehension's own elements (§5.4), and a placeholder that names
+nothing in the scope reads `None` every render. So a projection with no
+generator clause and no scope read, whatever its text holds (a
+predicate, an order, quoted strings), has its tuples evaluated once,
+when the `TileProgram` is constructed, and reused. Any other projection
+evaluates its tuples at render time with the evaluator the `for`
+runtime opens a traversal with. Each generator clause is, in the
+`TileProgram`, a reference to the render input that carries its value,
+and a render evaluates the comprehension in a scope that holds this
+render's values under those names, so a generator's value yields its
+elements as any wire a source names does; each scope read is in that
+scope under the wire's own name (`ScopeRead`), as a `for` holds the
+wires it captures when it opens. The skeleton names a generator clause
+by its position in the comprehension, its ordinal among the clauses
+counted depth first in the order they are written (`GeneratorRef`),
+not by the element it binds, which the arms of a union share.
 That evaluator takes only a validated comprehension
 (comprehension_forms.md §9.6), and the skeleton carries the
 projection's comprehension serialized, so the `TileProgram` validates
@@ -713,7 +794,11 @@ hands the whole set to the render node inside the `Arc<TileProgram>`
 rather than as source text; each body's program per engine is built
 the first time a render on that engine asks for it
 (`BodySource::program_on`). The interpreter's is built when the
-`TileProgram` is constructed, since the tuples are memoized there. The
+`TileProgram` is constructed, since the tuples are memoized there, and
+it is the body's one fold: a program built later for a compiled engine
+takes the values of the body's compile-constant steps from the body's
+fold record and runs none of them, so a compile-constant side channel
+in a projection body fires once ([engines.md](engines.md) §3.1). The
 comprehension and the static runs are parsed and interned once, at that
 construction. The body's inputs (the tuple elements and the cascade) and
 its holes are resolved to indices on the first tuple and kept, so a

@@ -82,6 +82,8 @@ impl Construction for PolydatKernel {
                     cell_externs: Vec::new(),
                     ledger: None,
                     resources: None,
+                    // A root is one source built once.
+                    folds: None,
                     engine: crate::Engine::default(),
                 };
                 crate::dsl::compile::compile_polydat_interpreter_with_options(
@@ -113,6 +115,8 @@ impl Construction for PolydatKernel {
                     cell_externs: Vec::new(),
                     ledger: None,
                     resources: None,
+                    // A root is one source built once.
+                    folds: None,
                     engine: crate::Engine::default(),
                 };
                 crate::dsl::compile::compile_ast_interpreter_with_options(&file, "", &options, log)
@@ -164,6 +168,16 @@ impl crate::kernel::Kernel for PolydatKernel {
     }
     fn put(&mut self, coordinate: crate::kernel::CoordinateRef, value: u64) {
         PolydatKernel::put(self, coordinate, value);
+    }
+    fn put_register(
+        &mut self,
+        coordinate: crate::kernel::RegisterCoordinateRef,
+        word: crate::ast::Bits128,
+    ) {
+        PolydatKernel::put_register(self, coordinate, word);
+    }
+    fn coord_slots(&self) -> usize {
+        self.program().coord_slots()
     }
     fn set_input(&mut self, name: &str, value: Value) -> Result<(), crate::kernel::WriteError> {
         PolydatKernel::set_input(self, name, value)
@@ -258,7 +272,22 @@ impl crate::kernel::Kernel for PolydatKernel {
         self.state().invalidate_all();
     }
     fn shared_cells(&self) -> Vec<crate::kernel::SharedCellEntry> {
-        self.shared_cells_in_scope()
+        // The cells of the `shared` bindings alone, as on every engine:
+        // not a cell a binder bound a plain extern to, nor one carried
+        // forward for a descendant.
+        let program = self.program();
+        program
+            .shared_outputs()
+            .into_iter()
+            .filter_map(|name| {
+                let idx = program.find_input(name)?;
+                let cell = self.state_ref().shared_cell(idx)?;
+                Some(crate::kernel::SharedCellEntry {
+                    name: name.to_string(),
+                    cell,
+                })
+            })
+            .collect()
     }
     fn output_cell(&self, name: &str) -> Option<crate::kernel::SharedCell> {
         // Seeded for every output at construction, so this is a read.
@@ -288,17 +317,23 @@ impl crate::kernel::Kernel for PolydatKernel {
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-        holds: crate::ast::PortType,
     ) -> Result<bool, crate::kernel::WriteError> {
         // The state's own attach does not require the slot to be
         // `shared`: the filter is on the host-facing
-        // `attach_shared_cell` above, and the binder binds through
-        // here.
-        let Some(idx) = self.program().find_input(name) else {
+        // `attach_shared_cell` below, and the binder binds through
+        // here. The slot's type decides whether it reads the cell's.
+        // A coordinate is never bound: it is positioned with
+        // `set_inputs`, as on the compiled engines, which have no extern
+        // slot for it.
+        let Some(idx) = self
+            .program()
+            .find_input(name)
+            .filter(|&idx| idx >= self.program().coord_count())
+        else {
             return Ok(false);
         };
         if let Some(declared) = self.program().input_slot_type_by_idx(idx) {
-            crate::kernel::WriteError::check_cell(name, declared, holds)?;
+            crate::kernel::WriteError::check_cell(name, declared, cell.port_type())?;
         }
         self.state().attach_shared_cell(idx, cell);
         Ok(true)
@@ -323,6 +358,23 @@ impl crate::kernel::Kernel for PolydatKernel {
                 }
             });
         };
+        // A `shared` binding joins a register of its own type alone.
+        let declared = program
+            .input_slot_type_by_idx(idx)
+            .expect("find_input answered this index");
+        if declared != cell.port_type() {
+            return Err(crate::kernel::SharedCellError::CellType {
+                name: name.to_string(),
+                declared,
+                cell: cell.port_type(),
+            });
+        }
+        // A broadcast cell is no register a binding can write.
+        if cell.role() == crate::kernel::CellRole::Broadcast {
+            return Err(crate::kernel::SharedCellError::Broadcast {
+                name: name.to_string(),
+            });
+        }
         self.state().attach_shared_cell(idx, cell);
         Ok(())
     }
@@ -351,9 +403,16 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn input_is_cell_bound(&self, index: usize) -> bool {
         self.state_ref().shared_cell(index).is_some()
     }
+    /// A put of each extern's default, whatever the extern holds, as on
+    /// every engine; a const's slot is fixed until `init` and is left as
+    /// it is, and so is a slot bound to a cell.
     fn reset_inputs(&mut self) {
-        let from = self.program().coord_count();
-        self.state().reset_inputs_from(from);
+        let program = self.program().clone();
+        for idx in program.coord_count()..self.state_ref().core.inputs.len() {
+            if program.input_kind(idx) != Some(crate::kernel::InputKind::Const) {
+                self.state().put_default(idx);
+            }
+        }
     }
     fn fork(&self) -> Box<dyn crate::kernel::Kernel> {
         Box::new(self.fork_kernel())
@@ -379,16 +438,55 @@ impl crate::kernel::Kernel for PolydatKernel {
 }
 
 impl crate::kernel::KernelInternals for PolydatKernel {
-    fn plan_put(&self, slots: &[usize]) -> crate::kernel::PutPlan {
-        self.state_ref().plan_put(slots)
+    fn plan_put(
+        &self,
+        _: crate::kernel::Seal,
+        coordinates: &[crate::kernel::CoordinateRef],
+    ) -> crate::kernel::PutPlan {
+        self.state_ref().plan_put(coordinates)
     }
-    fn put_planned(&mut self, plan: &crate::kernel::PutPlan, values: &[u64]) {
+    fn put_planned(
+        &mut self,
+        _: crate::kernel::Seal,
+        plan: &crate::kernel::PutPlan,
+        values: &[u64],
+    ) {
         self.state().put_planned(plan, values);
     }
-    fn set_inherited_outputs(&mut self, names: Vec<String>) {
+    fn plan_put_registers(
+        &self,
+        _: crate::kernel::Seal,
+        registers: &[crate::kernel::RegisterCoordinateRef],
+    ) -> crate::kernel::RegisterPutPlan {
+        self.state_ref().plan_put_registers(registers)
+    }
+    fn put_registers_planned(
+        &mut self,
+        _: crate::kernel::Seal,
+        plan: &crate::kernel::RegisterPutPlan,
+        words: &[crate::ast::Bits128],
+    ) {
+        self.state().put_registers_planned(plan, words);
+    }
+    fn plan_read(
+        &self,
+        _: crate::kernel::Seal,
+        outputs: &[crate::kernel::OutputRef],
+    ) -> crate::kernel::ReadPlan {
+        crate::kernel::PolydatState::plan_read(self.program(), outputs)
+    }
+    fn read_planned(
+        &mut self,
+        _: crate::kernel::Seal,
+        plan: &crate::kernel::ReadPlan,
+        into: &mut Vec<Value>,
+    ) {
+        PolydatKernel::read_planned(self, plan, into);
+    }
+    fn set_inherited_outputs(&mut self, _: crate::kernel::Seal, names: Vec<String>) {
         PolydatKernel::mark_inherited_outputs(self, names);
     }
-    fn set_write_throughs(&mut self, pairs: Vec<(String, String)>) {
+    fn set_write_throughs(&mut self, _: crate::kernel::Seal, pairs: Vec<(String, String)>) {
         PolydatKernel::set_write_throughs(
             self,
             pairs
@@ -404,6 +502,7 @@ impl crate::kernel::KernelInternals for PolydatKernel {
     }
     fn set_traversals(
         &mut self,
+        _: crate::kernel::Seal,
         traversals: Vec<crate::dsl::traversal::Traversal>,
         producers: Vec<crate::dsl::traversal::Producer>,
     ) {
@@ -411,13 +510,13 @@ impl crate::kernel::KernelInternals for PolydatKernel {
     }
     /// Only for an output fixed for the kernel's life: a computed output's
     /// buffer holds its last pulled value, which is not the scope's.
-    fn folded_value(&self, name: &str) -> Option<Value> {
+    fn folded_value(&self, _: crate::kernel::Seal, name: &str) -> Option<Value> {
         if !self.program().is_fixed_output(name) {
             return None;
         }
         self.get_constant(name).cloned()
     }
-    fn set_cursor_extent(&mut self, index: usize, extent: u64) {
+    fn set_cursor_extent(&mut self, _: crate::kernel::Seal, index: usize, extent: u64) {
         let mut schemas = self.program().cursor_schemas().to_vec();
         if let Some(schema) = schemas.get_mut(index) {
             schema.extent = Some(extent);

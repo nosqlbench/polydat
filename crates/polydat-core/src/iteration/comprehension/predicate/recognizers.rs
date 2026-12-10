@@ -3,18 +3,26 @@
 
 //! Pattern recognizer catalog — comprehension_forms.md §10.9.5.
 //!
-//! Each recognizer matches one syntactic shape against a
-//! predicate string and produces partial [`PredicateInfo`]
-//! data. The analyzer ([`super::analyzer::analyze`])
-//! composes the recognizers to build the full info.
+//! Each recognizer matches one shape of the predicate's parsed tree
+//! (`parse_predicate`, the tree the runtime evaluates) and produces
+//! partial [`PredicateInfo`] data. The analyzer
+//! ([`super::analyzer::analyze`]) composes the recognizers to build
+//! the full info. A literal is what the predicate grammar reads it as
+//! (`true` and `false` in lowercase alone; `TRUE` is a bare name), and
+//! every sub-predicate the info carries is the text the author wrote,
+//! never one rebuilt from a parsed value.
 //!
 //! ## Catalog (§10.9.5)
 //!
-//! - `{a} OP K` for OP ∈ {==, !=, <, <=, >, >=}
+//! - `true` (trivially true) and `false` (trivially false)
+//! - `{a} OP K` for OP ∈ {==, !=, <, <=, >, >=}, with `K` a literal the
+//!   analyzer holds exactly (an integer within `i64`, a float, a
+//!   string, a boolean)
 //! - `{a} OP {b}` (cross-axis)
 //! - `p1 && p2` (recursive)
 //! - `p1 || p2` (recursive)
-//! - `!p`
+//! - `!p`; the negation of a trivially-true predicate is trivially
+//!   false
 //! - `K1 <= {a} && {a} <= K2` (range fold)
 //! - `{a} in [K1, K2, K3]` (discrete-set membership)
 //!
@@ -28,7 +36,7 @@ use super::info::{
     ConstValue, Determinism, Factorization, Monotonicity, OpaqueReason, PerAxisMap, PredicateInfo,
     RangeConstraint,
 };
-use super::{Predicate, PredicateKind, parse_predicate};
+use super::{Comparison, Predicate, PredicateKind, PredicateLiteral, parse_predicate};
 
 /// Extract `{name}` interpolation references from a predicate
 /// string. Mirrors the helper in `validate.rs`'s V3 check.
@@ -75,87 +83,101 @@ pub fn recognize(predicate: &str, coords: &CoordSet) -> PredicateInfo {
         }
     }
 
-    // Try recognizers in priority order:
-    //   1. Range-fold (`K1 OP {a} OP K2`) — most specific.
-    //   2. Discrete-set (`{a} in [...]`).
-    //   3. Negation (`!p`).
-    //   4. Conjunction (`p1 && p2`).
-    //   5. Disjunction (`p1 || p2`).
-    //   6. Per-axis comparison (`{a} OP K`).
-    //   7. Cross-axis comparison (`{a} OP {b}`).
-    //   8. Trivially-true / trivially-false.
-
+    // The predicate is recognized from its tree, the one the runtime
+    // evaluates (`parse_predicate`), never from a second reading of
+    // its text: a literal is what the grammar reads it as (`true` is
+    // the literal only in lowercase; `TRUE` is a bare name), and every
+    // per-axis sub-predicate a rewrite moves is the text the author
+    // wrote for it. Text the grammar does not parse is evaluated
+    // whole as an expression, and is opaque here.
     let trimmed = predicate.trim();
-
-    // 8. Trivially-true / -false. Folded by R0a; we still
-    //    report so callers see the shape.
-    if trimmed.eq_ignore_ascii_case("true") {
-        return PredicateInfo {
-            factorization: Factorization::PerAxis(PerAxisMap::new()),
-            monotonicity: PerAxisMap::new(),
-            range_constraint: PerAxisMap::new(),
-            determinism: Determinism::Deterministic,
-            coords_referenced: coord_refs,
-        };
-    }
-    if trimmed.eq_ignore_ascii_case("false") {
-        return PredicateInfo {
-            factorization: Factorization::Conjunctive(vec!["false".to_string()]),
-            monotonicity: PerAxisMap::new(),
-            range_constraint: PerAxisMap::new(),
-            determinism: Determinism::Deterministic,
-            coords_referenced: coord_refs,
-        };
-    }
-
-    // 3–5. Disjunction, conjunction, and negation, as the predicate
-    // grammar groups them: `!` binds tighter than `&&`, and `&&`
-    // tighter than `||`. Each operand is recognized from its text.
-    if let Ok(tree) = parse_predicate(trimmed) {
-        let texts = |parts: &[Predicate]| -> Vec<String> {
-            parts.iter().map(|p| p.text(trimmed).to_string()).collect()
-        };
-        match &tree.kind {
-            PredicateKind::Or(parts) => {
-                return recognize_disjunction(&texts(parts), coords, coord_refs);
-            }
-            PredicateKind::And(parts) => {
-                return recognize_conjunction(&texts(parts), coords, coord_refs);
-            }
-            PredicateKind::Not(inner) => {
-                let inner_info = recognize(inner.text(trimmed), coords);
-                return invert_predicate(&inner_info, coord_refs);
-            }
-            _ => {}
-        }
-    }
-    let trimmed = unparenthesized(trimmed);
-
-    // 2. Discrete-set — `{a} in [K1, K2, …]`.
-    if let Some(info) = recognize_discrete_set(trimmed, coords, &coord_refs) {
-        return info;
-    }
-
-    // 1. Range-fold — `K1 OP {a} OP K2` (already in conjunction
-    //    branch if user wrote `K1 <= {a} && {a} <= K2`).
-
-    // 6. Per-axis comparison `{a} OP K`.
-    if let Some(info) = recognize_per_axis_comparison(trimmed, coords, &coord_refs) {
-        return info;
-    }
-
-    // 7. Cross-axis comparison `{a} OP {b}`.
-    if let Some(info) = recognize_cross_axis_comparison(trimmed, coords, &coord_refs) {
-        return info;
-    }
-
-    // Fallback — unknown pattern.
-    PredicateInfo {
-        factorization: Factorization::Opaque(OpaqueReason::UnknownPattern),
+    let opaque = |reason: OpaqueReason, coord_refs: Vec<String>| PredicateInfo {
+        factorization: Factorization::Opaque(reason),
         monotonicity: PerAxisMap::new(),
         range_constraint: PerAxisMap::new(),
         determinism: classify_determinism(trimmed),
         coords_referenced: coord_refs,
+    };
+    let Ok(tree) = parse_predicate(trimmed) else {
+        return opaque(OpaqueReason::UnknownPattern, coord_refs);
+    };
+    let texts = |parts: &[Predicate]| -> Vec<String> {
+        parts.iter().map(|p| p.text(trimmed).to_string()).collect()
+    };
+    let recognized = match &tree.kind {
+        // Trivially true: the literal `true`. Folded by R0a; reported
+        // so callers see the shape.
+        PredicateKind::Literal(PredicateLiteral::Bool(true)) => Some(PredicateInfo {
+            factorization: Factorization::PerAxis(PerAxisMap::new()),
+            monotonicity: PerAxisMap::new(),
+            range_constraint: PerAxisMap::new(),
+            determinism: Determinism::Deterministic,
+            coords_referenced: coord_refs.clone(),
+        }),
+        // Trivially false: the literal `false`, as written.
+        PredicateKind::Literal(PredicateLiteral::Bool(false)) => {
+            Some(trivially_false(trimmed, coord_refs.clone()))
+        }
+        // Disjunction, conjunction, and negation, as the predicate
+        // grammar groups them: `!` binds tighter than `&&`, and `&&`
+        // tighter than `||`. Each operand is recognized from its text.
+        PredicateKind::Or(parts) => {
+            return recognize_disjunction(&texts(parts), coords, coord_refs);
+        }
+        PredicateKind::And(parts) => {
+            return recognize_conjunction(&texts(parts), coords, coord_refs);
+        }
+        PredicateKind::Not(inner) => {
+            let inner_info = recognize(inner.text(trimmed), coords);
+            return invert_predicate(&inner_info, trimmed, coord_refs);
+        }
+        // Discrete set — `{a} in [K1, K2, …]`.
+        PredicateKind::In(needle, items) => {
+            recognize_discrete_set(trimmed, needle, items, coords, &coord_refs)
+        }
+        // Per-axis `{a} OP K` / `K OP {a}`, and cross-axis `{a} OP {b}`.
+        PredicateKind::Compare(op, lhs, rhs) => {
+            recognize_comparison(trimmed, *op, lhs, rhs, coords, &coord_refs)
+        }
+        _ => None,
+    };
+    recognized.unwrap_or_else(|| opaque(OpaqueReason::UnknownPattern, coord_refs))
+}
+
+/// A predicate that holds for no tuple, the literal `false` or the
+/// negation of a trivially-true one, as `text` writes it.
+fn trivially_false(text: &str, coord_refs: Vec<String>) -> PredicateInfo {
+    PredicateInfo {
+        factorization: Factorization::Conjunctive(vec![text.to_string()]),
+        monotonicity: PerAxisMap::new(),
+        range_constraint: PerAxisMap::new(),
+        determinism: Determinism::Deterministic,
+        coords_referenced: coord_refs,
+    }
+}
+
+/// The analyzer's value of a literal, or `None` when it cannot hold
+/// the literal exactly: an integer outside `i64`, which the grammar
+/// reads as `i128`. A predicate holding such a literal is opaque, so
+/// no rewrite carries a value other than the one written.
+fn literal_value(node: &Predicate) -> Option<ConstValue> {
+    match &node.kind {
+        PredicateKind::Literal(PredicateLiteral::Int(n)) => {
+            i64::try_from(*n).ok().map(ConstValue::Int)
+        }
+        PredicateKind::Literal(PredicateLiteral::Float(f)) => Some(ConstValue::Float(*f)),
+        PredicateKind::Literal(PredicateLiteral::Str(s)) => Some(ConstValue::String(s.clone())),
+        PredicateKind::Literal(PredicateLiteral::Bool(b)) => Some(ConstValue::Bool(*b)),
+        _ => None,
+    }
+}
+
+/// The element a node reads when it is one `{name}` of the
+/// comprehension's coordinates.
+fn coordinate<'a>(node: &'a Predicate, coords: &CoordSet) -> Option<&'a str> {
+    match &node.kind {
+        PredicateKind::Element(name) if coords.contains(name) => Some(name),
+        _ => None,
     }
 }
 
@@ -184,76 +206,59 @@ fn classify_determinism(predicate: &str) -> Determinism {
     Determinism::Deterministic
 }
 
-// ---- per-axis comparison ----
+// ---- comparisons ----
 
-const COMPARISON_OPS: &[(&str, ComparisonKind)] = &[
-    ("==", ComparisonKind::Eq),
-    ("!=", ComparisonKind::Ne),
-    ("<=", ComparisonKind::Le),
-    (">=", ComparisonKind::Ge),
-    // Strict variants AFTER non-strict so the longest match wins.
-    ("<", ComparisonKind::Lt),
-    (">", ComparisonKind::Gt),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ComparisonKind {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-fn recognize_per_axis_comparison(
-    predicate: &str,
+/// A comparison of one coordinate with a literal, `{a} OP K` or
+/// `K OP {a}`, is per-axis on `a`, its sub-predicate the authored
+/// `text`; a comparison of two coordinates, `{a} OP {b}`, is a
+/// cross-axis conjunct. Anything else, and a literal the analyzer
+/// cannot hold exactly, is not recognized.
+fn recognize_comparison(
+    text: &str,
+    op: Comparison,
+    lhs: &Predicate,
+    rhs: &Predicate,
     coords: &CoordSet,
     coord_refs: &[String],
 ) -> Option<PredicateInfo> {
-    // Looks for `{name} OP literal` or `literal OP {name}`.
-    let trimmed = predicate.trim();
-    for (op_str, op_kind) in COMPARISON_OPS {
-        if let Some((lhs, rhs)) = split_top_level_op(trimmed, op_str) {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            // Case A: `{name} OP literal`
-            if let Some(name) = strip_curly(lhs)
-                && let Some(value) = parse_literal(rhs)
-                && coords.contains(&name)
-            {
-                return Some(per_axis_info(&name, *op_kind, value, coord_refs));
-            }
-            // Case B: `literal OP {name}` — invert op direction.
-            if let Some(name) = strip_curly(rhs)
-                && let Some(value) = parse_literal(lhs)
-                && coords.contains(&name)
-            {
-                let inv = invert_op_position(*op_kind);
-                return Some(per_axis_info(&name, inv, value, coord_refs));
-            }
+    match (coordinate(lhs, coords), coordinate(rhs, coords)) {
+        (Some(axis), None) => {
+            let value = literal_value(rhs)?;
+            Some(per_axis_info(axis, op, value, text, coord_refs))
         }
+        (None, Some(axis)) => {
+            let value = literal_value(lhs)?;
+            Some(per_axis_info(axis, op.swapped(), value, text, coord_refs))
+        }
+        (Some(a), Some(b)) if a != b => Some(PredicateInfo {
+            factorization: Factorization::Conjunctive(vec![text.to_string()]),
+            monotonicity: PerAxisMap::new(),
+            range_constraint: PerAxisMap::new(),
+            determinism: Determinism::Deterministic,
+            coords_referenced: coord_refs.to_vec(),
+        }),
+        _ => None,
     }
-    None
 }
 
+/// `{axis} OP value`, written as `text`: per-axis on `axis` with
+/// `text` as its sub-predicate, monotone for an ordering comparison,
+/// and the range the comparison bounds the axis to.
 fn per_axis_info(
     axis: &str,
-    op: ComparisonKind,
+    op: Comparison,
     rhs: ConstValue,
+    text: &str,
     coord_refs: &[String],
 ) -> PredicateInfo {
     let mut factor = PerAxisMap::new();
-    factor.insert(
-        axis,
-        format!("{{{axis}}} {} {}", op_str(op), const_repr(&rhs)),
-    );
+    factor.insert(axis, text.to_string());
 
     let mut mono = PerAxisMap::new();
     let direction = match op {
-        ComparisonKind::Lt | ComparisonKind::Le => Monotonicity::Decreasing,
-        ComparisonKind::Gt | ComparisonKind::Ge => Monotonicity::Increasing,
-        ComparisonKind::Eq | ComparisonKind::Ne => Monotonicity::None,
+        Comparison::Lt | Comparison::Le => Monotonicity::Decreasing,
+        Comparison::Gt | Comparison::Ge => Monotonicity::Increasing,
+        Comparison::Eq | Comparison::Ne => Monotonicity::None,
     };
     if !matches!(direction, Monotonicity::None) {
         mono.insert(axis, direction);
@@ -261,27 +266,27 @@ fn per_axis_info(
 
     let mut range = PerAxisMap::new();
     let constraint = match op {
-        ComparisonKind::Eq => RangeConstraint::Discrete(vec![rhs.clone()]),
-        ComparisonKind::Ne => RangeConstraint::None,
-        ComparisonKind::Lt => RangeConstraint::Bounded {
+        Comparison::Eq => RangeConstraint::Discrete(vec![rhs.clone()]),
+        Comparison::Ne => RangeConstraint::None,
+        Comparison::Lt => RangeConstraint::Bounded {
             lo: None,
             hi: Some(rhs.clone()),
             lo_inclusive: false,
             hi_inclusive: false,
         },
-        ComparisonKind::Le => RangeConstraint::Bounded {
+        Comparison::Le => RangeConstraint::Bounded {
             lo: None,
             hi: Some(rhs.clone()),
             lo_inclusive: false,
             hi_inclusive: true,
         },
-        ComparisonKind::Gt => RangeConstraint::Bounded {
+        Comparison::Gt => RangeConstraint::Bounded {
             lo: Some(rhs.clone()),
             hi: None,
             lo_inclusive: false,
             hi_inclusive: false,
         },
-        ComparisonKind::Ge => RangeConstraint::Bounded {
+        Comparison::Ge => RangeConstraint::Bounded {
             lo: Some(rhs.clone()),
             hi: None,
             lo_inclusive: true,
@@ -297,63 +302,6 @@ fn per_axis_info(
         determinism: Determinism::Deterministic,
         coords_referenced: coord_refs.to_vec(),
     }
-}
-
-fn invert_op_position(op: ComparisonKind) -> ComparisonKind {
-    match op {
-        ComparisonKind::Lt => ComparisonKind::Gt,
-        ComparisonKind::Le => ComparisonKind::Ge,
-        ComparisonKind::Gt => ComparisonKind::Lt,
-        ComparisonKind::Ge => ComparisonKind::Le,
-        ComparisonKind::Eq => ComparisonKind::Eq,
-        ComparisonKind::Ne => ComparisonKind::Ne,
-    }
-}
-
-fn op_str(op: ComparisonKind) -> &'static str {
-    match op {
-        ComparisonKind::Eq => "==",
-        ComparisonKind::Ne => "!=",
-        ComparisonKind::Lt => "<",
-        ComparisonKind::Le => "<=",
-        ComparisonKind::Gt => ">",
-        ComparisonKind::Ge => ">=",
-    }
-}
-
-fn const_repr(v: &ConstValue) -> String {
-    match v {
-        ConstValue::Int(n) => n.to_string(),
-        ConstValue::Float(f) => f.to_string(),
-        ConstValue::String(s) => format!("\"{s}\""),
-        ConstValue::Bool(b) => b.to_string(),
-    }
-}
-
-// ---- cross-axis comparison ----
-
-fn recognize_cross_axis_comparison(
-    predicate: &str,
-    coords: &CoordSet,
-    coord_refs: &[String],
-) -> Option<PredicateInfo> {
-    for (op_str, _) in COMPARISON_OPS {
-        if let Some((lhs, rhs)) = split_top_level_op(predicate.trim(), op_str)
-            && let (Some(a), Some(b)) = (strip_curly(lhs.trim()), strip_curly(rhs.trim()))
-            && coords.contains(&a)
-            && coords.contains(&b)
-            && a != b
-        {
-            return Some(PredicateInfo {
-                factorization: Factorization::Conjunctive(vec![predicate.trim().to_string()]),
-                monotonicity: PerAxisMap::new(),
-                range_constraint: PerAxisMap::new(),
-                determinism: Determinism::Deterministic,
-                coords_referenced: coord_refs.to_vec(),
-            });
-        }
-    }
-    None
 }
 
 // ---- conjunction ----
@@ -393,17 +341,39 @@ fn recognize_conjunction(
     // Merge per-axis monotonicity + range. For PerAxis merges,
     // intersection rules apply: monotonicity must agree;
     // range_constraint Bounded variants intersect.
+    //
+    // The conjunction is monotone in an axis only when every conjunct
+    // that reads the axis is monotone in it, in the same direction. A
+    // conjunct that reads the axis and reports no direction for it
+    // (`{a} != 7`, `{a} in [...]`, `{a} < {b}`, an opaque one) can turn
+    // the conjunction false again at a greater value, so it demotes the
+    // axis to `None`: `{a} > 3 && {a} != 7` is not increasing in `a`.
+    // A conjunct that does not read the axis leaves it as it is.
     let mut merged_mono = PerAxisMap::<Monotonicity>::new();
     let mut merged_range = PerAxisMap::<RangeConstraint>::new();
     for info in &sub_infos {
-        for (axis, dir) in info.monotonicity.iter() {
+        let axes = info
+            .monotonicity
+            .iter()
+            .map(|(axis, _)| axis.to_string())
+            .chain(info.coords_referenced.iter().cloned())
+            .collect::<Vec<_>>();
+        for axis in &axes {
+            if !coords.contains(axis) {
+                continue;
+            }
+            let dir = info
+                .monotonicity
+                .get(axis)
+                .copied()
+                .unwrap_or(Monotonicity::None);
             match merged_mono.get(axis).copied() {
-                None => merged_mono.insert(axis, *dir),
-                Some(existing) if existing == *dir => {}
+                None => merged_mono.insert(axis.as_str(), dir),
+                Some(existing) if existing == dir => {}
                 // Conflicting directions: the conjunction is monotone
                 // in neither, and `None` stays `None` against whatever
                 // a later conjunct says.
-                _ => merged_mono.insert(axis, Monotonicity::None),
+                _ => merged_mono.insert(axis.as_str(), Monotonicity::None),
             }
         }
         for (axis, range) in info.range_constraint.iter() {
@@ -629,19 +599,26 @@ fn union_ranges(a: &RangeConstraint, b: &RangeConstraint) -> RangeConstraint {
 
 // ---- negation ----
 
-fn invert_predicate(inner: &PredicateInfo, coord_refs: Vec<String>) -> PredicateInfo {
-    // Inverting a predicate over ONE axis inverts that axis's
-    // sub-predicate. A per-axis predicate over several axes is the
-    // conjunction of its parts, and its negation is the disjunction of
-    // their negations, which is not per-axis: `!(A && B)` keeps a
-    // tuple that fails either part, where `!A && !B` keeps only one
-    // that fails both. That and every other shape is Opaque, so no
-    // rewrite moves it.
+/// The negation `text` of a predicate whose analysis is `inner`.
+///
+/// The negation of a trivially-true predicate (per-axis over no axis)
+/// is trivially false, never trivially true: `!true` keeps no tuple.
+/// Inverting a predicate over ONE axis is per-axis on that axis, its
+/// sub-predicate the authored negation `text`. A per-axis predicate
+/// over several axes is the conjunction of its parts, and its negation
+/// is the disjunction of their negations, which is not per-axis:
+/// `!(A && B)` keeps a tuple that fails either part, where `!A && !B`
+/// keeps only one that fails both. That and every other shape is
+/// Opaque, so no rewrite moves it.
+fn invert_predicate(inner: &PredicateInfo, text: &str, coord_refs: Vec<String>) -> PredicateInfo {
     let factorization = match &inner.factorization {
-        Factorization::PerAxis(m) if m.len() <= 1 => {
+        Factorization::PerAxis(m) if m.is_empty() => {
+            return trivially_false(text, coord_refs);
+        }
+        Factorization::PerAxis(m) if m.len() == 1 => {
             let mut inverted = PerAxisMap::<String>::new();
-            for (axis, expr) in m.iter() {
-                inverted.insert(axis, format!("!({expr})"));
+            for (axis, _) in m.iter() {
+                inverted.insert(axis, text.to_string());
             }
             Factorization::PerAxis(inverted)
         }
@@ -675,34 +652,26 @@ fn invert_predicate(inner: &PredicateInfo, coord_refs: Vec<String>) -> Predicate
 
 // ---- discrete-set membership ----
 
+/// `{a} in [K1, K2, …]`, written as `text`, over a coordinate `a` and
+/// literals the analyzer holds exactly: per-axis on `a` with `text` as
+/// its sub-predicate, and the discrete range of the literals.
 fn recognize_discrete_set(
-    predicate: &str,
+    text: &str,
+    needle: &Predicate,
+    items: &[Predicate],
     coords: &CoordSet,
     coord_refs: &[String],
 ) -> Option<PredicateInfo> {
-    // Form: `{name} in [v1, v2, ...]`
-    let trimmed = predicate.trim();
-    let in_pos = trimmed.find(" in ")?;
-    let lhs = trimmed[..in_pos].trim();
-    let rhs = trimmed[in_pos + 4..].trim();
-    let name = strip_curly(lhs)?;
-    if !coords.contains(&name) {
-        return None;
-    }
-    // RHS should be `[…]`
-    let inner = rhs.strip_prefix('[')?.strip_suffix(']')?;
-    let values: Vec<ConstValue> = inner
-        .split(',')
-        .map(|s| parse_literal(s.trim()))
-        .collect::<Option<Vec<_>>>()?;
+    let name = coordinate(needle, coords)?;
+    let values: Vec<ConstValue> = items.iter().map(literal_value).collect::<Option<_>>()?;
     if values.is_empty() {
         return None;
     }
 
     let mut factor = PerAxisMap::new();
-    factor.insert(name.clone(), predicate.trim().to_string());
+    factor.insert(name, text.to_string());
     let mut range = PerAxisMap::new();
-    range.insert(name.clone(), RangeConstraint::Discrete(values));
+    range.insert(name, RangeConstraint::Discrete(values));
 
     Some(PredicateInfo {
         factorization: Factorization::PerAxis(factor),
@@ -711,106 +680,6 @@ fn recognize_discrete_set(
         determinism: Determinism::Deterministic,
         coords_referenced: coord_refs.to_vec(),
     })
-}
-
-// ---- string parsing helpers ----
-
-/// Strip `{name}` wrapper from a string; return the inner name
-/// if matched, else `None`. Only matches a fully-wrapped
-/// `{name}` with no surrounding text.
-fn strip_curly(s: &str) -> Option<String> {
-    let s = s.trim();
-    if s.starts_with('{') && s.ends_with('}') {
-        let inner = &s[1..s.len() - 1];
-        let trimmed = inner.trim();
-        if trimmed.chars().all(|c| c.is_alphanumeric() || c == '_') && !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
-/// Parse a literal value (int, float, string, bool). Returns
-/// `None` if the input isn't a recognizable literal.
-fn parse_literal(s: &str) -> Option<ConstValue> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("true") {
-        return Some(ConstValue::Bool(true));
-    }
-    if s.eq_ignore_ascii_case("false") {
-        return Some(ConstValue::Bool(false));
-    }
-    // Quoted string?
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        return Some(ConstValue::String(s[1..s.len() - 1].to_string()));
-    }
-    // Integer or float?
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(ConstValue::Int(n));
-    }
-    if let Ok(f) = s.parse::<f64>() {
-        return Some(ConstValue::Float(f));
-    }
-    None
-}
-
-/// `s` without the parentheses that enclose all of it, however many
-/// pairs.
-fn unparenthesized(s: &str) -> &str {
-    let mut s = s.trim();
-    while s.starts_with('(') && s.ends_with(')') {
-        let mut depth = 0i64;
-        let closes_at_end = s.char_indices().all(|(i, c)| {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
-            }
-            depth > 0 || i == s.len() - 1
-        });
-        if !closes_at_end {
-            break;
-        }
-        s = s[1..s.len() - 1].trim();
-    }
-    s
-}
-
-/// Split exactly once on the first top-level occurrence of a
-/// 2-character operator. Used for binary comparison
-/// recognition where we want `lhs OP rhs` not `lhs OP rhs OP foo`.
-fn split_top_level_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
-    let mut depth = 0i64;
-    let bytes = s.as_bytes();
-    let op_bytes = op.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0
-            && i + op_bytes.len() <= bytes.len()
-            && &bytes[i..i + op_bytes.len()] == op_bytes
-        {
-            // For the shorter ops (<, >) ensure we don't catch
-            // <=, >= (longer ops are checked first by the
-            // caller's loop order).
-            if op.len() == 1 {
-                let next = bytes.get(i + 1).copied();
-                if next == Some(b'=') {
-                    i += 1;
-                    continue;
-                }
-            }
-            return Some((&s[..i], &s[i + op_bytes.len()..]));
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1064,12 +933,130 @@ mod tests {
         }
     }
 
-    /// A parenthesized comparison is the comparison.
+    /// A parenthesized comparison is the comparison, and its
+    /// sub-predicate is the text as written, parentheses included.
     #[test]
     fn parentheses_around_a_comparison_are_transparent() {
         let info = recognize("(({k} > 10))", &coords(&["k"]));
+        match &info.factorization {
+            Factorization::PerAxis(m) => assert_eq!(m.get("k").unwrap(), "(({k} > 10))"),
+            other => panic!("expected PerAxis, got {other:?}"),
+        }
+        let info = recognize("(({k} > 1) && ({k} < 9))", &coords(&["k"]));
         assert!(matches!(info.factorization, Factorization::PerAxis(_)));
-        assert_eq!(unparenthesized("(a) && (b)"), "(a) && (b)");
-        assert_eq!(unparenthesized("((a) && (b))"), "(a) && (b)");
+    }
+
+    /// A literal is what the predicate grammar reads it as: only
+    /// lowercase `true` and `false` are literals, and `TRUE`, `FALSE`
+    /// and `True` are bare names, which read None. So a conjunct `TRUE`
+    /// is not dropped as trivially true, and `{flag} == TRUE` is not
+    /// rewritten to `{flag} == true`.
+    #[test]
+    fn only_lowercase_true_and_false_are_literals() {
+        let c = coords(&["a", "flag"]);
+        assert_eq!(
+            recognize("true", &c).factorization,
+            Factorization::PerAxis(PerAxisMap::new())
+        );
+        for name in ["TRUE", "True", "FALSE", "{flag} == TRUE", "{a} > 0 && TRUE"] {
+            let info = recognize(name, &c);
+            assert!(
+                !matches!(&info.factorization, Factorization::PerAxis(m) if !m.iter().any(|(_, t)| t.contains("TRUE"))),
+                "`{name}`: {:?}",
+                info.factorization
+            );
+        }
+        assert!(matches!(
+            recognize("{a} > 0 && TRUE", &c).factorization,
+            Factorization::Conjunctive(_)
+        ));
+        assert!(matches!(
+            recognize("{flag} == TRUE", &c).factorization,
+            Factorization::Opaque(_)
+        ));
+    }
+
+    /// The negation of a trivially-true predicate is trivially false:
+    /// `!true` keeps no tuple, so a conjunction holding it is not
+    /// per-axis on the other conjuncts alone.
+    #[test]
+    fn the_negation_of_true_is_false() {
+        let c = coords(&["a"]);
+        assert_eq!(
+            recognize("!true", &c).factorization,
+            Factorization::Conjunctive(vec!["!true".to_string()])
+        );
+        assert!(matches!(
+            recognize("{a} > 0 && !true", &c).factorization,
+            Factorization::Conjunctive(_)
+        ));
+        // The negation of that is not claimed trivially true again: it
+        // is opaque, which no rewrite moves, and is sound.
+        assert!(matches!(
+            recognize("!!true", &c).factorization,
+            Factorization::Opaque(_)
+        ));
+    }
+
+    /// A per-axis sub-predicate is the authored text, and a literal the
+    /// analyzer cannot hold exactly makes the predicate opaque rather
+    /// than rounded: `9223372036854775809` is not an `i64`.
+    #[test]
+    fn a_sub_predicate_is_the_authored_text() {
+        let c = coords(&["a"]);
+        for text in [
+            "{a} >= 1.50",
+            "5 < {a}",
+            "{a} == 'x'",
+            "{a} in [1, 2.0, \"q\"]",
+            "!({a} > 3)",
+        ] {
+            match &recognize(text, &c).factorization {
+                Factorization::PerAxis(m) => assert_eq!(m.get("a").unwrap(), text),
+                other => panic!("`{text}`: expected PerAxis, got {other:?}"),
+            }
+        }
+        for text in [
+            "{a} >= 9223372036854775809",
+            "{a} in [1, 9223372036854775809]",
+            "{a} > 0 && {a} < 99999999999999999999",
+        ] {
+            let info = recognize(text, &c);
+            assert!(
+                !matches!(info.factorization, Factorization::PerAxis(_)),
+                "`{text}`: {:?}",
+                info.factorization
+            );
+        }
+    }
+
+    /// A conjunction is monotone in an axis only when every conjunct
+    /// that reads it is monotone in it the same way: `!=`, `in`, a
+    /// cross-axis comparison and an opaque conjunct each demote it.
+    #[test]
+    fn a_non_monotone_conjunct_demotes_its_axis() {
+        let c = coords(&["a", "b"]);
+        assert_eq!(
+            recognize("{a} > 3 && {a} > 5", &c).monotonicity.get("a"),
+            Some(&Monotonicity::Increasing)
+        );
+        assert_eq!(
+            recognize("{a} > 3 && {b} == 5", &c).monotonicity.get("a"),
+            Some(&Monotonicity::Increasing)
+        );
+        for text in [
+            "{a} > 3 && {a} != 7",
+            "{a} != 7 && {a} > 3",
+            "{a} > 3 && {a} in [4, 9]",
+            "{a} > 3 && {a} < {b}",
+            "{a} > 3 && u64_mod({a}, 2) == 0",
+            "{a} > 3 && {a} < 9",
+        ] {
+            let mono = recognize(text, &c).monotonicity;
+            assert!(
+                matches!(mono.get("a"), None | Some(Monotonicity::None)),
+                "`{text}`: {mono:?}"
+            );
+        }
     }
 }

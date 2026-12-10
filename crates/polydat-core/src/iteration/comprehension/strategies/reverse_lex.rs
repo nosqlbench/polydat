@@ -15,7 +15,9 @@
 //!   colex from the high end. The exact reversal is cross-checked in
 //!   `tests::reverse_lex_multi_indices_2d`.
 
-use super::{MultiIndex, Selection, Strategy, capped, index_fn_size, lex::lex_multi_indices};
+#[cfg(test)]
+use super::{MultiIndex, index_fn_size, lex::lex_multi_indices};
+use super::{Selection, Strategy, capped};
 use crate::iteration::comprehension::metadata::IndexFn;
 use crate::iteration::comprehension::strategy::StrategyName;
 
@@ -49,27 +51,27 @@ impl Strategy for ReverseLex {
         cardinality: u64,
         truncation: Option<u64>,
         _seed: Option<u64>,
-    ) -> Selection {
+    ) -> Result<Selection, String> {
         // The input's natural enumeration is its Lex order, so the
         // reverse is its positions from the last down, cut to the
         // truncation.
-        Selection::Reverse {
+        Ok(Selection::Reverse {
             total: cardinality,
             len: capped(truncation, cardinality),
-        }
+        })
     }
 }
 
-/// Reverse-Lex multi-indices over `idx`. Public to crate for
-/// tests + future R2 push-down consumers.
-#[allow(dead_code)] // exposed for tests and future R2 consumers
+/// Reverse-Lex multi-indices over `idx`, for the tests that check the
+/// selection against them.
+#[cfg(test)]
 pub(crate) fn reverse_lex_multi_indices(idx: &IndexFn, truncation: Option<u64>) -> Vec<MultiIndex> {
     let total = index_fn_size(idx);
     let n = match truncation {
         Some(t) => t.min(total),
         None => total,
     };
-    let lex = lex_multi_indices(idx, None);
+    let lex = lex_multi_indices(idx, None, "order reverse_lex").expect("held");
     let mut rev: Vec<MultiIndex> = lex.into_iter().rev().collect();
     rev.truncate(n as usize);
     rev
@@ -98,14 +100,14 @@ mod tests {
     #[test]
     fn apply_reverses() {
         let inp = input_with(vec![tup(1), tup(2), tup(3)]);
-        let out = ReverseLex.apply(&inp, None);
+        let out = ReverseLex.apply(&inp, None).unwrap();
         assert_eq!(out, vec![tup(3), tup(2), tup(1)]);
     }
 
     #[test]
     fn apply_truncates_after_reverse() {
         let inp = input_with(vec![tup(1), tup(2), tup(3), tup(4)]);
-        let out = ReverseLex.apply(&inp, Some(2));
+        let out = ReverseLex.apply(&inp, Some(2)).unwrap();
         assert_eq!(out, vec![tup(4), tup(3)]);
     }
 

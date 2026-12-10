@@ -1283,7 +1283,7 @@ impl Shapes {
             6 | 7 => {
                 let child = self.shape(depth - 1, bound);
                 let names = child.coordinate_names();
-                let predicate = match (names.first(), self.rng.below(8)) {
+                let predicate = match (names.first(), self.rng.below(13)) {
                     (Some(n), 0) => format!("{{{n}}} > {}", self.rng.below(3)),
                     (Some(n), 1) => format!("{{{n}}} != {}", self.rng.below(3)),
                     (Some(n), 2) if names.len() > 1 => format!("{{{n}}} <= {{{}}}", names[1]),
@@ -1305,6 +1305,40 @@ impl Shapes {
                         let outer = if self.rng.coin(50) { "cycle" } else { "zz" };
                         format!("{{{n}}} != {{{outer}}}")
                     }
+                    // A literal spelled in another case is a bare name
+                    // to the predicate grammar, which reads None: alone,
+                    // beside a per-axis conjunct, and compared with.
+                    (Some(n), 8) => {
+                        let word = ["TRUE", "FALSE", "True"][self.rng.below(3) as usize];
+                        match self.rng.below(3) {
+                            0 => word.to_string(),
+                            1 => format!("{{{n}}} > {} && {word}", self.rng.below(3)),
+                            _ => format!("{{{n}}} == {word}"),
+                        }
+                    }
+                    // A negated literal: `!true` keeps nothing, beside a
+                    // per-axis conjunct too.
+                    (Some(n), 9) => match self.rng.below(3) {
+                        0 => "!true".to_string(),
+                        1 => format!("{{{n}}} > {} && !true", self.rng.below(3)),
+                        _ => format!("!false && {{{n}}} != {}", self.rng.below(3)),
+                    },
+                    // An integer beyond `i64`, which the grammar holds as
+                    // `i128` and the analyzer cannot.
+                    (Some(n), 10) => match self.rng.below(3) {
+                        0 => format!("{{{n}}} >= 9223372036854775809"),
+                        1 => format!("{{{n}}} < 18446744073709551617"),
+                        _ => format!(
+                            "{{{n}}} > {} && {{{n}}} != 9223372036854775808",
+                            self.rng.below(3)
+                        ),
+                    },
+                    // `!=` and `in` beside a monotone conjunct on the
+                    // same axis.
+                    (Some(n), 11) => match self.rng.below(2) {
+                        0 => format!("{{{n}}} > 0 && {{{n}}} != {}", 1 + self.rng.below(3)),
+                        _ => format!("{{{n}}} >= 1 && {{{n}}} in [1, 3, \"s2\"]"),
+                    },
                     _ => if self.rng.coin(50) { "true" } else { "false" }.to_string(),
                 };
                 Comprehension::filter(child, predicate)
@@ -1938,6 +1972,7 @@ fn every_strategy_orders_every_order() {
                                 };
                                 for_name(outer)
                                     .select(&axis, len, outer_cut, outer_seed)
+                                    .expect("a selection of a held chain is held")
                                     .iter()
                                     .map(|p| selected[p as usize].clone())
                                     .collect()
@@ -1991,14 +2026,16 @@ fn every_strategy_orders_every_order() {
         Comprehension::order_seeded(points.clone(), StrategyName::Shuffle, None, Some(3));
     validate(&shuffled, Mode::Permissive).unwrap();
     let drawn = rows(&points);
-    let order = for_name(StrategyName::Shuffle).select(
-        &IndexFn::Lattice {
-            axis_sizes: vec![50],
-        },
-        50,
-        None,
-        Some(3),
-    );
+    let order = for_name(StrategyName::Shuffle)
+        .select(
+            &IndexFn::Lattice {
+                axis_sizes: vec![50],
+            },
+            50,
+            None,
+            Some(3),
+        )
+        .expect("fifty positions are held");
     let expected: Vec<_> = order.iter().map(|p| drawn[p as usize].clone()).collect();
     assert_eq!(rows(&shuffled), expected);
     assert_ne!(rows(&shuffled), drawn);
@@ -2327,6 +2364,99 @@ fn a_large_product_opens_at_the_cost_of_its_selection() {
     assert_eq!(huge.len(), 100);
     assert!(huge.get(99).is_some());
     eprintln!("open, 10^6 x 10^6 order halton/100: indexed {huge_time:?}");
+}
+
+/// An order whose selection cannot be held is refused with an error
+/// naming the order and the count, on the traversal evaluators and the
+/// stream alike, never a panic or an abort: every strategy that holds
+/// positions, untruncated over a product of 2^63 tuples, which no
+/// machine can reserve whatever its memory (comprehension_forms.md
+/// §3.6). The same product under `extrema/1` and `shells/4` walks only
+/// what those keep.
+#[test]
+fn a_selection_that_cannot_be_held_is_an_error() {
+    let scope = scope();
+    let product =
+        || Comprehension::cartesian(vec![range("a", 0, 1 << 32, 1), range("b", 0, 1 << 31, 1)]);
+    for strategy in [
+        StrategyName::Halton,
+        StrategyName::Sobol,
+        StrategyName::Lhs,
+        StrategyName::Shuffle,
+        StrategyName::Diagonal,
+        StrategyName::Antidiagonal,
+        StrategyName::Extrema,
+        StrategyName::Shells,
+    ] {
+        let ast = Comprehension::order(product(), strategy, None);
+        let name = strategy.as_str();
+        let says = |e: &RuntimeError| {
+            let text = e.to_string();
+            assert!(
+                matches!(e, RuntimeError::OrderEval { .. })
+                    && text.contains(&format!("order {name}"))
+                    && text.contains(&(1u64 << 63).to_string()),
+                "{name}: {text}"
+            );
+        };
+        let checked = valid(&ast);
+        says(&evaluate_indexed(&checked, &scope).unwrap_err());
+        let stream = streamed(&ast).expect("the order compiles");
+        assert!(stream.tuples.is_empty(), "{name}");
+        says(stream.error.as_ref().expect("the stream fails"));
+    }
+    for (strategy, n, len) in [
+        (StrategyName::Extrema, 1, 4),
+        (StrategyName::Shells, 4, 4),
+        (StrategyName::Lhs, 5, 5),
+    ] {
+        // The materialized reference would hold the product itself, so
+        // the index-addressed traversal and the stream are compared.
+        let ast = Comprehension::order(product(), strategy, Some(n));
+        let indexed = evaluate_indexed(&valid(&ast), &scope).unwrap().to_vec();
+        assert_eq!(indexed.len(), len, "{strategy:?}/{n}");
+        let stream = streamed(&ast).expect("the order compiles");
+        assert!(
+            stream.error.is_none(),
+            "{strategy:?}/{n}: {:?}",
+            stream.error
+        );
+        let traversal_rows: Vec<_> = indexed.iter().map(|t| traversal_row(t)).collect();
+        let stream_rows: Vec<_> = stream.tuples.iter().map(stream_row).collect();
+        assert_eq!(traversal_rows, stream_rows, "{strategy:?}/{n}");
+    }
+}
+
+/// A cycle zip whose operand is addressable by its shape but not by its
+/// stream, a strict zip of unequal operands, fails as the traversal
+/// does, with the strict zip's mismatch: the stream pulls the operand
+/// until it reports it, and buffers nothing it did not declare.
+#[test]
+fn a_cycle_zip_over_a_mismatched_strict_zip_fails_on_both_paths() {
+    let scope = scope();
+    let ast = Comprehension::zip(
+        vec![
+            Comprehension::zip(
+                vec![range("a", 0, 2, 1), range("b", 0, 3, 1)],
+                ZipMode::Strict,
+            ),
+            range("c", 0, 4, 1),
+        ],
+        ZipMode::Cycle,
+    );
+    let traversal = evaluate_indexed(&valid(&ast), &scope).unwrap_err();
+    assert!(
+        matches!(traversal, RuntimeError::ZipLengthMismatch { .. }),
+        "{traversal}"
+    );
+    let stream = streamed(&ast).expect("the zip compiles");
+    let error = stream.error.expect("the stream fails");
+    assert_eq!(
+        std::mem::discriminant(&error),
+        std::mem::discriminant(&traversal),
+        "{error}"
+    );
+    assert!(stream.tuples.is_empty());
 }
 
 /// A traversal over a 10^12-tuple product opens, reports its length,

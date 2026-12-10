@@ -17,7 +17,7 @@
 //!   `PartitionSpec` against a known base extent.
 //!
 //! The parser, the resolution math, and the host-side `over` narrowing
-//! helpers (`resolve_over`, `cursor_over_partitions[_on]`, `narrow_cursor`)
+//! helpers (`resolve_over`, `cursor_over_partitions[_on]`, `cursor_slot_writes`)
 //! live here; the compiler's handling of the `over` clause is in
 //! `dsl::compile` and the cursor source factories are in
 //! `iteration::source`. The Polydat `Value`
@@ -2934,8 +2934,9 @@ pub fn cursor_partition_list(
 
 /// The inputs narrowing a cursor to one partition writes, by name: the
 /// `<cursor>__cursor` slot and its six scalar projections. This is what
-/// `narrow_cursor` writes on the interpreter and `set_cursor` on every
-/// compiled kernel.
+/// [`Kernel::set_cursor`](crate::kernel::Kernel::set_cursor) writes on
+/// every engine, through the typed write, into the slots the program
+/// declares.
 pub fn cursor_slot_writes(cursor_name: &str, partition: &Partition) -> [(String, Value); 7] {
     let slot = |suffix: &str| format!("{cursor_name}__cursor{suffix}");
     [
@@ -2950,24 +2951,6 @@ pub fn cursor_slot_writes(cursor_name: &str, partition: &Partition) -> [(String,
         (slot("__start_ordinal"), Value::U64(partition.start_ord)),
         (slot("__end_ordinal"), Value::U64(partition.end_ord)),
     ]
-}
-
-/// Write one resolved partition into a cursor's `<cursor>__cursor` slot
-/// and its six scalar projection slots. Slots the program does not
-/// declare are skipped. The interpreter-state form of `set_cursor` on
-/// the [`Kernel`](crate::kernel::Kernel) trait, which does the same on
-/// a kernel of any engine.
-pub fn narrow_cursor(
-    program: &crate::kernel::PolydatProgram,
-    state: &mut crate::kernel::PolydatState,
-    cursor_name: &str,
-    partition: &Partition,
-) {
-    for (slot, v) in cursor_slot_writes(cursor_name, partition) {
-        if let Some(idx) = program.find_input(&slot) {
-            state.set_input(idx, v);
-        }
-    }
 }
 
 #[cfg(test)]

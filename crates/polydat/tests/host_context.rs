@@ -334,6 +334,7 @@ fn resource_skeleton() -> String {
                 spec: "text|text".into(),
             })],
             generators: Vec::new(),
+            reads: Vec::new(),
         }],
         children: vec![ChildSpec {
             source: "input cycle: u64\nextern k: u64\ns := host_resource(\"session\")\n".into(),

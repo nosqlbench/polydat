@@ -1089,3 +1089,107 @@ fn a_tile_projection_reads_its_scope_and_binds_partitions_on_every_engine() {
         }
     }
 }
+
+/// Emitted rows write an `f32` or `f16` output as the float it holds,
+/// in every format and in a tile, on every engine in each provenance
+/// mode it has, and so does a traversal's row when nothing is emitted
+/// (type_system.md §2.3). The values have no exact short decimal, a
+/// sign, an infinity and a `NaN`, which are written as an `f64`'s are,
+/// and an unset one is written as an unset `f64` is.
+#[test]
+fn emitted_narrow_floats_are_their_numbers_on_every_engine() {
+    let program = "input cycle: u64\n\
+                   extern a: f32 = 0.1\n\
+                   extern b: f32 = -2.5\n\
+                   extern h: f16 = 0.1\n\
+                   extern i: f32\n\
+                   extern z: f16\n\
+                   extern n: f32\n\
+                   extern m: f64\n\
+                   s :=\"{a}|{h}\"\n\
+                   tile t : json := { \"a\": ${a}, \"b\": ${b: f32}, \"h\": ${h} }\n";
+    let path = write_temp("narrow_floats", program);
+    let file = path.to_str().unwrap();
+    let a = f64::from(0.1f32);
+    let h = half::f16::from_f64(0.1).to_f64();
+    let mut runs: Vec<Vec<&str>> = vec![
+        vec!["--engine", "interpreter"],
+        vec!["--engine", "interpreter", "--cones", "off"],
+    ];
+    for mode in ["raw", "push", "pull", "push-pull"] {
+        runs.push(vec!["--engine", "closures", "--provenance", mode]);
+    }
+    if cfg!(feature = "jit") {
+        for mode in ["raw", "pull", "push-pull"] {
+            runs.push(vec!["--engine", "native", "--provenance", mode]);
+        }
+        for mode in ["raw", "push-pull"] {
+            runs.push(vec!["--engine", "pure-native", "--provenance", mode]);
+        }
+    }
+    for run in &runs {
+        let emitted = |format: &str, outputs: &str| -> Vec<String> {
+            let mut args = vec!["run", file, "--cycles", "1", "--emit", format, "-q"];
+            if !outputs.is_empty() {
+                args.extend(["--outputs", outputs]);
+            }
+            args.extend(["i=-inf", "z=NaN"]);
+            args.extend(run.iter().copied());
+            let (ok, stdout, stderr) = run_binary(&args);
+            assert!(ok, "{run:?} {format}: {stderr}");
+            rows(&stdout)
+        };
+        let outputs = "a,b,h,i,z,s";
+        assert_eq!(
+            emitted("jsonl", outputs),
+            [format!(
+                r#"{{"a":{a:?},"b":-2.5,"h":{h:?},"i":null,"z":null,"s":"{a:?}|{h:?}"}}"#
+            )],
+            "{run:?}"
+        );
+        assert_eq!(
+            emitted("map", outputs),
+            [format!("a={a:?} b=-2.5 h={h:?} i=-inf z=NaN s={a:?}|{h:?}")],
+            "{run:?}"
+        );
+        assert_eq!(
+            emitted("csv", outputs),
+            [
+                "a,b,h,i,z,s".to_string(),
+                format!("{a:?},-2.5,{h:?},-inf,NaN,{a:?}|{h:?}")
+            ],
+            "{run:?}"
+        );
+        assert_eq!(
+            emitted("tile:t", ""),
+            [format!(r#"{{ "a": {a:?}, "b": -2.5, "h": {h:?} }}"#)],
+            "{run:?}"
+        );
+        // An unset narrow float is emitted as an unset `f64` is. Pure
+        // native carries no `None`, and refuses the read of one.
+        if !run.contains(&"pure-native") {
+            assert_eq!(emitted("jsonl", "n"), emitted("jsonl", "m"), "{run:?}");
+            assert_eq!(emitted("map", "s,n"), emitted("map", "s,m"), "{run:?}");
+        }
+    }
+
+    // A traversal's rows, with nothing emitted, write each output by
+    // its declared type.
+    let path = write_temp(
+        "narrow_floats_traversal",
+        "input cycle: u64\nextern a: f32 = 0.1\nfor k in 1..2 {\n  y := a\n}\n",
+    );
+    for engine in run_engines() {
+        let (ok, stdout, stderr) = run_binary(&[
+            "run",
+            path.to_str().unwrap(),
+            "--cycles",
+            "1",
+            "-q",
+            "--engine",
+            engine,
+        ]);
+        assert!(ok, "{engine}: {stderr}");
+        assert_eq!(rows(&stdout), [format!("0/0/0 y={a:?}")], "{engine}");
+    }
+}

@@ -251,6 +251,123 @@ fn unknown_pattern_marked_opaque_not_factored() {
     ));
 }
 
+/// Predicates whose analysis the two grid checks below hold to the
+/// evaluator: mixed-case literals (bare names to the grammar, which
+/// read None), negated literals, integers beyond `i64`, and `!=`, `in`,
+/// cross-axis and opaque conjuncts beside a monotone one.
+const GRID_PREDICATES: &[&str] = &[
+    "{a} > 3",
+    "{a} > 3 && {a} > 5",
+    "{a} > 3 && {a} != 7",
+    "{a} != 7 && {a} > 3",
+    "{a} > 3 && {a} in [4, 9]",
+    "{a} > 3 && {a} < {b}",
+    "{a} > 3 && {a} * 2 != 10",
+    "{a} > 3 && {b} == 5",
+    "{a} <= 6 && {b} > 2",
+    "!({a} > 3)",
+    "{a} > 3 && TRUE",
+    "{a} > 3 && True",
+    "TRUE",
+    "FALSE",
+    "{a} == TRUE",
+    "!true",
+    "!false",
+    "{a} > 0 && !true",
+    "!false && {a} < 9",
+    "{a} >= 9223372036854775809",
+    "{a} < 18446744073709551617 && {b} > 4",
+    "{a} > 1 && {a} != 9223372036854775808",
+];
+
+/// Whether `predicate` keeps the tuple `(a, b)`, as the evaluator every
+/// surface filters with decides it.
+fn keeps(predicate: &str, a: u64, b: u64) -> bool {
+    use polydat::ast::Value;
+    use polydat::iteration::comprehension::predicate::CompiledPredicate;
+    let tuple = vec![
+        ("a".to_string(), Value::U64(a)),
+        ("b".to_string(), Value::U64(b)),
+    ];
+    CompiledPredicate::new(predicate)
+        .keeps(&tuple, &polydat::kernel::interp::NoScope::new())
+        .unwrap_or_else(|e| panic!("`{predicate}` at ({a}, {b}): {e}"))
+}
+
+/// A per-axis factorization is exact: over every tuple of a grid, the
+/// predicate keeps a tuple exactly when every per-axis sub-predicate
+/// does, so pushing them down dispenses what the filter as written
+/// does (§10.9.4 property 1).
+#[test]
+fn a_per_axis_claim_keeps_what_the_predicate_keeps() {
+    use polydat::iteration::comprehension::predicate::CompiledPredicate;
+    let coords = CoordSet::all_discrete(["a", "b"]);
+    for predicate in GRID_PREDICATES {
+        let info = analyze(predicate, &coords);
+        let Factorization::PerAxis(parts) = &info.factorization else {
+            continue;
+        };
+        for a in 0..12 {
+            for b in 0..12 {
+                let tuple = vec![
+                    ("a".to_string(), polydat::ast::Value::U64(a)),
+                    ("b".to_string(), polydat::ast::Value::U64(b)),
+                ];
+                let scope = polydat::kernel::interp::NoScope::new();
+                let factored = parts.iter().all(|(_, sub)| {
+                    CompiledPredicate::new(sub)
+                        .keeps(&tuple, &scope)
+                        .unwrap_or_else(|e| panic!("`{sub}`: {e}"))
+                });
+                assert_eq!(
+                    keeps(predicate, a, b),
+                    factored,
+                    "`{predicate}` at ({a}, {b}) against {parts:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A monotonicity claim holds: where the analyzer says a predicate is
+/// increasing in an axis, a tuple it keeps stays kept at every greater
+/// value of that axis, the other held; decreasing, at every lesser one.
+#[test]
+fn a_monotonicity_claim_holds_over_the_grid() {
+    use polydat::iteration::comprehension::predicate::Monotonicity;
+    let coords = CoordSet::all_discrete(["a", "b"]);
+    for predicate in GRID_PREDICATES {
+        let info = analyze(predicate, &coords);
+        for (axis, dir) in info.monotonicity.iter() {
+            let step: i64 = match dir {
+                Monotonicity::Increasing => 1,
+                Monotonicity::Decreasing => -1,
+                Monotonicity::None => continue,
+            };
+            for x in 0..12u64 {
+                for other in 0..12u64 {
+                    let at = |v: u64| match axis {
+                        "a" => keeps(predicate, v, other),
+                        _ => keeps(predicate, other, v),
+                    };
+                    if !at(x) {
+                        continue;
+                    }
+                    let mut y = x as i64 + step;
+                    while (0..12).contains(&y) {
+                        assert!(
+                            at(y as u64),
+                            "`{predicate}` claims {axis}: {dir:?}, but keeps {axis} = {x} \
+                             and not {axis} = {y} (other = {other})"
+                        );
+                        y += step;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn determinism_preserved_across_calls() {
     let coords = CoordSet::all_discrete(["k", "limit"]);

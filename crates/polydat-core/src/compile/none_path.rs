@@ -31,6 +31,7 @@
 //! its native code.
 
 use crate::ast::{PolydatNode, PortType, ScratchBuf, SlotColor, SlotShape, Value};
+use crate::compile::fold::{carrier_bits, limbs_of, scratch_holds};
 
 /// Where one output port's value goes.
 #[derive(Clone, Copy)]
@@ -52,8 +53,8 @@ pub(crate) struct NonePath {
     /// type of the wire feeding it.
     inputs: Vec<(usize, PortType)>,
     /// Per output port: its offset among the step's output slots, its
-    /// width in slots, and where its value goes.
-    outputs: Vec<(usize, usize, Home)>,
+    /// declared type, and where its value goes.
+    outputs: Vec<(usize, PortType, Home)>,
 }
 
 impl NonePath {
@@ -106,7 +107,7 @@ impl NonePath {
                     Home::Scratch(entry.1)
                 }
             };
-            outputs.push((offset, width, home));
+            outputs.push((offset, port.typ, home));
             offset += width;
         }
         Ok(NonePath {
@@ -187,33 +188,36 @@ impl NonePath {
             .collect();
         let mut values = vec![Value::None; self.outputs.len()];
         node.eval(&inputs, &mut values);
-        for (value, &(at, width, home)) in values.iter().zip(&self.outputs) {
+        for (port, (value, &(at, ty, home))) in values.iter().zip(&self.outputs).enumerate() {
             let none = matches!(value, Value::None);
-            output_none[at..at + width].fill(none);
+            output_none[at..at + ty.slot_width()].fill(none);
             if none {
                 continue;
             }
-            match (home, value) {
-                (Home::Carrier, Value::U64(n)) => scatter[at] = *n,
-                (Home::Carrier, Value::I64(n)) => scatter[at] = *n as u64,
-                (Home::Carrier, Value::F64(f)) => scatter[at] = f.to_bits(),
-                (Home::Carrier, Value::Bool(b)) => scatter[at] = u64::from(*b),
-                (
-                    Home::Limbs,
-                    Value::U128(limbs) | Value::I128(limbs) | Value::Reg128(limbs, _),
-                ) => {
-                    scatter[at] = limbs.0[0];
-                    scatter[at + 1] = limbs.0[1];
-                }
-                (Home::Scratch(entry), value) => {
+            // Encoded by the port's declared type, as a fold seeds a
+            // slot (`compile::fold`): a value of another type has no
+            // bits in this port, and is a failure of the node, which
+            // the step's guard reports under the node's name.
+            let written = match home {
+                Home::Carrier => carrier_bits(ty, value).map(|bits| scatter[at] = bits),
+                Home::Limbs => limbs_of(ty, value).map(|limbs| {
+                    scatter[at] = limbs[0];
+                    scatter[at + 1] = limbs[1];
+                }),
+                Home::Scratch(entry) => scratch_holds(&scratch[entry], ty, value).then(|| {
                     scratch[entry].set_from_value(value);
                     (scatter[at], scatter[at + 1]) = scratch[entry].ptr_len();
-                }
-                (_, other) => panic!(
-                    "node '{}' answered a {} where its output port declares another type",
-                    node.meta().name,
-                    other.port_type()
-                ),
+                }),
+            };
+            if written.is_none() {
+                let meta = node.meta();
+                panic!(
+                    "node '{}' answered a {} on its output '{}', which declares {}",
+                    meta.name,
+                    value.type_name(),
+                    meta.outs[port].name,
+                    ty
+                );
             }
         }
     }

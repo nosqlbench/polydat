@@ -244,7 +244,7 @@ it rarely needs to, and
 | `floor_to_u64` |  |
 | `format_f64` | Format an f64 with controlled decimal precision. |
 | `format_u64` | Format a u64 as a string with a specific radix (2, 8, 10, 16). |
-| `json_to_str` | Serialize a JSON value to a compact string. |
+| `json_to_str` | A JSON value as text: a JSON string is its own text, and any other value (an object, an array, a number, a boolean, `null`) is its compact serialization. |
 | `reg_to_vec_f32` | `reg_to_vec_f32(r)` — the inverse projection. |
 | `round_to_u64` |  |
 | `round_u64` | Round an `f64` half-away-from-zero into a `u64` (saturating; NaN → 0). Rounding twin of `trunc_u64`. |

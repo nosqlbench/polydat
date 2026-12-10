@@ -82,7 +82,7 @@ fn kernels_attached_to_one_cell_read_and_write_one_register() {
         // The cell itself holds the last write.
         assert_eq!(a.shared_cells()[0].cell.snapshot().0, Value::U64(30));
         // A write outside both kernels, through the cell, reaches both.
-        a.shared_cells()[0].cell.publish(Value::U64(40));
+        a.shared_cells()[0].publish(Value::U64(40)).unwrap();
         assert_eq!(a.pull("out"), Value::U64(43), "{engine}: published to a");
         assert_eq!(b.pull("out"), Value::U64(140), "{engine}: published to b");
     }

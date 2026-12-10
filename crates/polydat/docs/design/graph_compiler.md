@@ -479,7 +479,8 @@ pass performs these steps in order:
 1. **Cell cascade.** Every cell visible at `outer` (the cells
    on its own input slots and its transit cells) is attached to
    the inner input slot of the same name. A cell whose name the
-   inner scope declares `const` is dropped (transit
+   inner scope declares a value of its own for (a `const`, or an
+   output no input slot of the name backs) is dropped (transit
    suppression, [wire_materialization.md](wire_materialization.md)).
    A cell with no matching inner slot is recorded on the inner
    kernel's transit list, so that a deeper descendant can

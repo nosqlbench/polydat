@@ -296,7 +296,17 @@ active.
 There are two supported SIMD execution forms:
 
 - **Explicit register graph:** the author supplies register-typed nodes and
-  normal type checking and engine selection apply.
+  normal type checking and engine selection apply. Its packet is a register
+  coordinate: an `input` declared with a register type
+  (`input packet: reg_i32x4`), which is a coordinate kind of its own
+  ([input_variance.md](input_variance.md) §3) and runs on all four engines.
+  A host positions it in the flat coordinate form, two `u64` values per
+  word with the low limb first, through `Kernel::set_inputs` or the slot
+  surface's `eval_at`, which on a compiled kernel are the buffer's leading
+  slots written as they are given; or it puts the word alone with
+  `Kernel::put_register`. A register-typed input is always a coordinate
+  here: a register-typed `extern` has no compiled form
+  ([Engines](engines.md) §8).
 - **Explicit Tier-1 scalar-flow promotion:** the caller selects a driving input
   and output through the Tier-1 compile API.
 
@@ -555,9 +565,8 @@ The executor's own tests verify:
 - scope-stable scalar broadcasts;
 - arbitrary drain bursts and unaligned lease fragments;
 - recovery after part of a register packet has committed;
-- out-of-order lease rejection with ownership returned;
-- rejection of a second externally writable input; and
-- an explicit Cranelift `i32x4` register graph.
+- out-of-order lease rejection with ownership returned; and
+- rejection of a second externally writable input.
 
 The ordinal clock's tests verify:
 
@@ -566,8 +575,19 @@ The ordinal clock's tests verify:
 - packet reuse across arbitrary burst partitions;
 - scalar and padded fragment policies without out-of-lease visibility;
 - payload-free checkpoint rematerialization by ordinal;
-- dependency invalidation without consumer-frontier rewind; and
-- stream, generation, activation, and lease identity checks.
+- dependency invalidation without consumer-frontier rewind;
+- refusal of a checkpoint whose source generation or lease range
+  differs from the stream it is restored into; and
+- an explicit Cranelift `i32x4` register graph, compiled on the pure
+  native engine, driving an `OrdinalI32x4Stream` (with the `jit`
+  feature).
+
+The executor's refusals of a lease for another input
+(`LeaseInputMismatch`), of a stream or generation change within one
+activation (`LeaseStreamMismatch`), and of an activation epoch that
+moves backwards (`ActivationWentBackwards`), and the checkpoint's
+refusal of a different stream id, activation epoch or dependency epoch,
+have no test of their own.
 
 Every change to Tier-1 qualification or execution must preserve AP1–AP12 and
 must compare the promoted result stream with the retained scalar oracle.
