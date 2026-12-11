@@ -152,3 +152,56 @@ fn a_group_with_two_programs_is_an_error() {
     assert!(!ok);
     assert!(err.contains("more than once"), "{err}");
 }
+
+/// `perf` takes its engine flags as `run` does: each value a clap enum,
+/// `auto` among them, an unknown one refused naming every value it
+/// takes, and `interpreter` the interpreter with the cones `--cones`
+/// says, reported in the header.
+#[test]
+fn perf_takes_the_engine_flags_run_takes() {
+    let (ok, out, err) = perf(&[
+        "--group",
+        "conversions",
+        "--engine",
+        "interpreter",
+        "--engine",
+        "auto",
+        "--cones",
+        "off",
+        "--provenance",
+        "push-pull",
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("provenance push-pull; interpreter cones off"),
+        "{out}"
+    );
+    // The built-in groups name no `auto` rung, so the filter keeps the
+    // interpreter's alone.
+    assert!(
+        out.contains("interpreter") && !out.contains("closures"),
+        "{out}"
+    );
+    for (flag, value, names) in [
+        ("--engine", "interpreter-cones", "pure-native"),
+        ("--provenance", "eager", "push-pull"),
+        ("--cones", "some", "force"),
+    ] {
+        let (ok, _, err) = perf(&[flag, value]);
+        assert!(!ok, "{flag} {value}");
+        assert!(err.contains(value) && err.contains(names), "{err}");
+    }
+    // A suite's names are checked when it loads, with the same values.
+    let suite = temp("cones.toml");
+    std::fs::write(
+        &suite,
+        "[settings]\ncones = \"sometimes\"\n[[group]]\nname = \"g\"\nsource = \"input cycle: u64\\nout := hash(cycle)\"\nengines = [\"interpreter\"]\n",
+    )
+    .unwrap();
+    let (ok, _, err) = perf(&["--config", suite.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(
+        err.contains("unknown cones `sometimes`") && err.contains("force"),
+        "{err}"
+    );
+}

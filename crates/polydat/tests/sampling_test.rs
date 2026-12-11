@@ -8,6 +8,7 @@
 //! tests/examples/.
 
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
+use polydat::kernel::Kernel as _;
 use polydat::library::arithmetic::{Add, Interleave, MixedRadix, Mod};
 use polydat::library::hash::Hash;
 use polydat::library::sampling::alias::AliasSample;

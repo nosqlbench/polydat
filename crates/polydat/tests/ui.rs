@@ -28,8 +28,9 @@ fn node_attribute_diagnostics() {
 
 /// The subcontext seal (`kernel/subcontext`): the two crate-private
 /// entry points a caller could use to bypass the typed child
-/// construction must not compile from outside the crate. Two compiles,
-/// so this one runs by default.
+/// construction must not compile from outside the crate, nor the
+/// interpreter kernel's construction and scope hooks, nor the register
+/// behind a `SharedCell`. Five compiles, so this one runs by default.
 #[test]
 fn kernel_seal() {
     let t = trybuild::TestCases::new();

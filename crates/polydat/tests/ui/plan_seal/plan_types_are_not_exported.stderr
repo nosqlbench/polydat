@@ -19,7 +19,7 @@ error[E0603]: struct `ReadPlan` is private
 note: the struct `ReadPlan` is defined here
  --> $WORKSPACE/crates/polydat-core/src/kernel/mod.rs
   |
-  | pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet};
+  | pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet, too_many_coordinates, unknown_output};
   |                                        ^^^^^^^^
 
 error[E0603]: struct `RegisterPutPlan` is private

@@ -493,7 +493,7 @@ fn binding(
                 SlotType::ConstU64 => format!("{}", rng.next_u64() % 100),
                 SlotType::ConstF64 => format!("{:.2}", rng.f64()),
                 SlotType::ConstStr => format!("\"s{}\"", rng.range(100)),
-                SlotType::ConstBool => format!("{}", rng.range(2)),
+                SlotType::ConstBool => format!("{}", rng.range(2) == 1),
                 SlotType::ConstVecU64 | SlotType::ConstVecF64 | SlotType::ConstVec => {
                     unreachable!()
                 }
@@ -970,11 +970,15 @@ fn nodes_that_take_none_agree_on_every_engine() {
         takers.iter().any(|(n, w)| n == "default_or" && *w == 3),
         "`default_or` over a str extern with no value was not found: {takers:?}"
     );
-    // A fallback of another type than the value's, adapted to it.
+    // A fallback of another type than the value's, adapted to it; but a
+    // number is no `bool` (polydat_grammar.md §7.2): a `u64` fallback
+    // for a `bool` value is refused, so it is never swept.
     for (wires, what) in WIRES.iter().enumerate().skip(5) {
-        assert!(
+        let bool_value = wires == 6;
+        assert_eq!(
             takers.iter().any(|(n, w)| n == "default_or" && *w == wires),
-            "`default_or` over {what} was not found: {takers:?}"
+            !bool_value,
+            "`default_or` over {what}: {takers:?}"
         );
     }
     assert!(
@@ -1216,10 +1220,10 @@ fn nodes_over_arithmetic_edge_values_agree_on_every_engine() {
         ("checked_mul", "u64::MAX"),
         ("trunc_u64", "an f64 NaN"),
         ("round_u64", "an f64 NaN"),
-        ("f64_to_u64", "an f64 NaN"),
-        ("round_to_u64", "an f64 NaN"),
-        ("floor_to_u64", "an f64 NaN"),
-        ("ceil_to_u64", "an f64 NaN"),
+        ("trunc_u64", "an f64 NaN"),
+        ("round_u64", "an f64 NaN"),
+        ("floor_u64", "an f64 NaN"),
+        ("ceil_u64", "an f64 NaN"),
         ("floor_base10", "an f64 NaN"),
         ("closest_fibonacci", "a negative f64"),
         ("ceiling_binomial", "a negative f64"),
@@ -1342,7 +1346,12 @@ fn wrong_kind_literals(slot: SlotType) -> Vec<(&'static str, polydat::dsl::facto
             ("9007199254740993", ConstArg::Int(9_007_199_254_740_993)),
         ],
         SlotType::ConstStr => vec![int, float],
-        SlotType::ConstBool => vec![("2", ConstArg::Int(2)), float, string],
+        SlotType::ConstBool => vec![
+            ("1", ConstArg::Int(1)),
+            ("2", ConstArg::Int(2)),
+            float,
+            string,
+        ],
         _ => Vec::new(),
     }
 }
@@ -1615,7 +1624,9 @@ fn strict_values_skips_assertion_when_source_is_constant() {
 
 /// A constant source that fails the sink port's constraint is a
 /// compile error under strict_values, naming the port, the
-/// constraint, and the value; without the pragma the program builds.
+/// constraint, and the value; without the pragma it is a compile error
+/// too, a call with no answer for any input, in words that name no
+/// pragma (graph_compiler.md §2.3).
 #[test]
 fn strict_values_rejects_a_constant_that_fails_the_constraint() {
     let err = compile_polydat_interpreter("pragma strict_values\nb := mod_wire(cycle, 0)\n")
@@ -1628,7 +1639,23 @@ fn strict_values_rejects_a_constant_that_fails_the_constraint() {
             && text.contains("constant 0"),
         "{text}"
     );
-    compile_polydat_interpreter("b := mod_wire(cycle, 0)\n").expect("builds without the pragma");
+    let text = compile_polydat_interpreter("b := mod_wire(cycle, 0)\n")
+        .expect_err("a constant zero divisor builds in no scope")
+        .to_string();
+    assert!(
+        !text.contains("strict_values")
+            && text.contains("'divisor'")
+            && text.contains("constant 0")
+            && text.contains("has no answer for any input"),
+        "{text}"
+    );
+}
+
+/// Whether `err` is a constant's refusal where no `strict_values` is in
+/// force: how a scope shows it is not strict.
+fn refused_lax(err: &dyn std::fmt::Display) -> bool {
+    let text = err.to_string();
+    !text.contains("strict_values") && text.contains("has no answer for any input")
 }
 
 /// A nondeterministic zero-input node is never a constant: `counter()`
@@ -1653,8 +1680,9 @@ fn strict_values_guards_a_nondeterministic_source() {
 }
 
 /// A pragma in a `for` body applies to that body: its constant zero
-/// divisor fails the build, while the same divisor in the program
-/// around it, outside the pragma's scope, builds.
+/// divisor fails the build naming the pragma, while the same divisor in
+/// the program around it, outside the pragma's scope, fails it as a
+/// call with no answer, naming none.
 #[test]
 fn a_for_body_pragma_applies_to_the_body_only() {
     let err = compile_polydat_interpreter(
@@ -1666,7 +1694,7 @@ fn a_for_body_pragma_applies_to_the_body_only() {
     )
     .expect_err("the body's pragma must check the body");
     assert!(err.to_string().contains("strict_values"), "{err}");
-    compile_polydat_interpreter(
+    let err = compile_polydat_interpreter(
         "input cycle: u64\n\
          b := mod_wire(cycle, 0)\n\
          for k in 1..3 {\n\
@@ -1674,7 +1702,11 @@ fn a_for_body_pragma_applies_to_the_body_only() {
              c := mod_wire(k, 7)\n\
          }\n",
     )
-    .expect("the body's pragma must not reach the program");
+    .expect_err("a constant zero divisor builds in no scope");
+    assert!(
+        refused_lax(&err),
+        "the body's pragma must not reach the program: {err}"
+    );
 }
 
 /// A nested scope inherits the enclosing scope's pragmas: a program's
@@ -1706,7 +1738,7 @@ fn a_nested_scope_inherits_the_enclosing_pragmas() {
 /// its host.
 #[test]
 fn a_module_pragma_does_not_reach_its_host() {
-    let module = |body: &str| {
+    let module = |body: &str, divisor: u64| {
         format!(
             "input cycle: u64\n\
              checked(a: u64) -> (out: u64) := {{\n\
@@ -1714,12 +1746,16 @@ fn a_module_pragma_does_not_reach_its_host() {
                  out := {body}\n\
              }}\n\
              s := checked(cycle)\n\
-             b := mod_wire(cycle, 0)\n"
+             b := mod_wire(cycle, {divisor})\n"
         )
     };
-    compile_polydat_interpreter(&module("mod_wire(a, 7)"))
-        .expect("the module's pragma must not check the host's divisor");
-    let err = compile_polydat_interpreter(&module("mod_wire(a, 0)"))
+    let err = compile_polydat_interpreter(&module("mod_wire(a, 7)", 0))
+        .expect_err("a constant zero divisor builds in no scope");
+    assert!(
+        refused_lax(&err),
+        "the module's pragma must not check the host's divisor: {err}"
+    );
+    let err = compile_polydat_interpreter(&module("mod_wire(a, 0)", 7))
         .expect_err("the module's pragma must check the module's divisor");
     assert!(err.to_string().contains("strict_values"), "{err}");
 }
@@ -1828,7 +1864,7 @@ fn sanity_u64_to_f64_is_reported_as_a_widening() {
 fn sanity_f64_to_u64_rejects_without_cast() {
     // F64 → U64 is narrowing and must not auto-insert — the compiler
     // should report a type mismatch so the author is forced to pick
-    // `f64_to_u64` / `round_to_u64` / `floor_to_u64` explicitly.
+    // `trunc_u64` / `round_u64` / `floor_u64` explicitly.
     let source = "\
         input cycle: u64\n\
         x := to_f64(cycle)\n\
@@ -1908,22 +1944,15 @@ fn strict_value_assertion_fails_alike_on_every_engine() {
         d := mod(cycle, 1)\n\
         b := mod_wire(cycle, d)\n\
     ";
-    // The message less the line that names where the panic was raised,
-    // which is the node's own eval on the interpreter and its compiled
-    // form elsewhere.
+    // The whole message: no engine names where the panic was raised.
     fn failure(kernel: &mut dyn Kernel) -> String {
         kernel.set_inputs(&[7]);
         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.pull("b")));
         let err = hit.expect_err("a zero divisor must trip the assertion");
-        let text = err
-            .downcast_ref::<String>()
+        err.downcast_ref::<String>()
             .cloned()
             .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        text.lines()
-            .filter(|l| !l.contains("panicked at"))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .unwrap_or_default()
     }
     let mut interpreter = compile_polydat_interpreter(source).expect("interpreter compile");
     let mut default = polydat::dsl::compile::compile_polydat_kernel_with_options(

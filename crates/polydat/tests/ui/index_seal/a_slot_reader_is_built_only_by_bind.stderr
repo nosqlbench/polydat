@@ -1,11 +1,11 @@
-error[E0451]: fields `kernel`, `slots` and `types` of struct `SlotReader` are private
+error[E0451]: fields `kernel`, `outputs` and `slots` of struct `SlotReader` are private
   --> tests/ui/index_seal/a_slot_reader_is_built_only_by_bind.rs:16:9
    |
 15 |     let _ = SlotReader {
    |             ---------- in this type
 16 |         kernel: b.as_mut(),
    |         ^^^^^^ private field
-17 |         slots: vec![0],
-   |         ^^^^^ private field
-18 |         types: vec![polydat::ast::PortType::U64],
+17 |         outputs: Vec::new(),
+   |         ^^^^^^^ private field
+18 |         slots: vec![0],
    |         ^^^^^ private field

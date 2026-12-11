@@ -278,7 +278,9 @@ mod tests {
         // PolyWire-in node; pass the input's port type so the
         // input slot's port-type metadata matches the upstream
         // wire. (Output port is fixed `Str` regardless of input.)
-        let node = ExactlyOneValue::new(input.port_type());
+        // `None` has no type; its port is typed `u64` here, as any
+        // type serves a value that never reaches the body.
+        let node = ExactlyOneValue::new(input.port_type().unwrap_or(crate::ast::PortType::U64));
         let mut out = [Value::None];
         node.eval(&[input], &mut out);
         out.into_iter().next().unwrap()

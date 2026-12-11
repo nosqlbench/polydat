@@ -106,7 +106,7 @@ fn adapter(from: PortType, to: PortType) -> String {
 /// What the catalog's adapter from `value`'s type to `to` fails with on
 /// `value`, less the adapter's name.
 fn adapter_refusal(value: Value, to: PortType) -> String {
-    let node = boundary_adapter(value.port_type(), to).expect("a catalog entry");
+    let node = boundary_adapter(value.port_type().expect("a value"), to).expect("a catalog entry");
     let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut out = vec![Value::None];
         node.eval(&[value], &mut out);
@@ -396,7 +396,7 @@ fn a_converter_refuses_a_carrier_that_does_not_fit_its_readers() {
                         .expect_err(&format!("{about}: a value out of range was read"));
                     let expected = format!(
                         "input 'd': out of range converting {} to {}: {reason}",
-                        written.port_type(),
+                        written.type_name(),
                         narrow.ty
                     );
                     assert!(failure.contains(&expected), "{about}: {failure}");
@@ -446,13 +446,13 @@ fn to_port_refuses_a_carrier_out_of_range_in_the_adapter_s_words() {
             );
             assert_eq!(
                 (err.from, err.to),
-                (value.port_type(), narrow.ty),
+                (value.port_type().expect("a value"), narrow.ty),
                 "{value:?}"
             );
             // The catalog's adapter from the carrier's own type says the
             // same of an integer; a narrow float's bit pattern has no
             // adapter, the catalog's `u64` to `f32` being a cast.
-            let carrier_is_the_value_s = value.port_type() == narrow.wide;
+            let carrier_is_the_value_s = value.port_type() == Some(narrow.wide);
             if carrier_is_the_value_s && narrow.wide != PortType::F64 {
                 assert_eq!(
                     &adapter_refusal(value.clone(), narrow.ty),
@@ -672,7 +672,7 @@ fn a_converter_refuses_a_number_out_of_range_in_the_form_written() {
                 let failure = pull(k.as_mut()).expect_err(&about);
                 let expected = format!(
                     "input 'd': out of range converting {} to {ty}: {}",
-                    value.port_type(),
+                    value.type_name(),
                     given.reason(ty)
                 );
                 assert!(failure.contains(&expected), "{about}: {failure}");
@@ -718,12 +718,12 @@ fn a_cell_of_a_wider_type_is_not_bound_to_a_narrow_input() {
             let narrow_child = "input cycle: u64\nextern total: u8\nout := __u8_to_u64(total)\n";
             let refused = |outcome: Result<Box<dyn Kernel>, KernelError>, what: &str| match outcome
             {
-                Err(KernelError::Write(e)) => assert_eq!(
+                Err(KernelError::Cell(e)) => assert_eq!(
                     e,
-                    WriteError::FromParent {
-                        slot: "total".into(),
-                        expected: PortType::U8,
-                        got: PortType::U64,
+                    polydat::kernel::SharedCellError::CellType {
+                        name: "total".into(),
+                        declared: PortType::U8,
+                        cell: PortType::U64,
                     },
                     "{pair}: {what}"
                 ),

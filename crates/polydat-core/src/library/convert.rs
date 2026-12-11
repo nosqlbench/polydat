@@ -29,9 +29,15 @@ fn __u64_to_string(input: u64) -> String {
     input.to_string()
 }
 
+/// The text of an `f64` (type_system.md §3.5): the shortest decimal
+/// that reads back as the float, with `.0` on a whole number (`1.0`,
+/// `0.1`, `1e20`), and `NaN`, `inf`, `-inf`. Interpolation, `printf`,
+/// `+` and every emitted row write a float so.
+///
+/// Lowered natively: `JitOp::F64ToStr` writes the same text.
 #[crate::polydat_node(category = Conversions)]
 fn __f64_to_string(input: f64) -> String {
-    input.to_string()
+    crate::library::support::float_text::shortest_string(input)
 }
 
 #[crate::polydat_node(category = Conversions)]
@@ -101,9 +107,13 @@ fn __i64_to_string(input: i64) -> String {
     input.to_string()
 }
 
+/// The text of an `f32`: the text of the `f64` holding its number,
+/// its exact widening, as every text of an `f32` is (type_system.md
+/// §3.5): `1.5` is `1.5`, and `0.1` as an `f32` is
+/// `0.10000000149011612`.
 #[crate::polydat_node(category = Conversions)]
 fn __f32_to_string(input: f32) -> String {
-    input.to_string()
+    crate::library::support::float_text::shortest_string(f64::from(input))
 }
 
 #[crate::polydat_node(category = Conversions)]
@@ -124,19 +134,49 @@ fn __u32_to_string(input: u32) -> String {
 // crash. NaN is not a number and has no integer: it is `None`
 // (none_semantics.md, "Nodes that answer None").
 
-/// Truncate an `f64` toward zero into a `u64` (saturating; NaN →
-/// `None`). The explicit escape hatch for writing an f64 expression
-/// (e.g. `floor_decade(...)`) into a u64-typed cell or port.
+/// Truncate an `f64` toward zero into a `u64`, saturating at `0` and
+/// `u64::MAX`; NaN has no integer and is `None`. The explicit escape
+/// hatch for writing an f64 expression (e.g. `floor_decade(...)`) into
+/// a u64-typed cell or port: `trunc_u64(lerp(t, 0.0, 1000.0))`.
+///
+/// One of four, one per rounding: `trunc_u64` toward zero, `round_u64`
+/// half away from zero, `floor_u64` down, `ceil_u64` up.
+///
+/// JIT level: P3 (native lowering, `JitOp::F64ToU64`).
 #[crate::polydat_node(category = Conversions)]
 fn trunc_u64(input: f64) -> Option<u64> {
     (!input.is_nan()).then_some(input as u64)
 }
 
-/// Round an `f64` half-away-from-zero into a `u64` (saturating; NaN →
-/// `None`). Rounding twin of `trunc_u64`.
+/// Round an `f64` half away from zero into a `u64`, saturating at `0`
+/// and `u64::MAX`; NaN has no integer and is `None`. Rounding twin of
+/// `trunc_u64`.
+///
+/// JIT level: P3 (native lowering, `JitOp::RoundToU64`).
 #[crate::polydat_node(category = Conversions)]
 fn round_u64(input: f64) -> Option<u64> {
     (!input.is_nan()).then(|| input.round() as u64)
+}
+
+/// Floor an `f64` into a `u64` (round toward negative infinity),
+/// saturating at `0` and `u64::MAX`; NaN has no integer and is `None`.
+///
+/// JIT level: P3 (native lowering, `JitOp::FloorToU64`).
+#[crate::polydat_node(category = Conversions)]
+fn floor_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then(|| input.floor() as u64)
+}
+
+/// Ceiling an `f64` into a `u64` (round toward positive infinity),
+/// saturating at `0` and `u64::MAX`; NaN has no integer and is `None`.
+/// Use when the discrete result must be at least as large as the
+/// continuous input, for example computing a minimum allocation size
+/// or page count from a byte length.
+///
+/// JIT level: P3 (native lowering, `JitOp::CeilToU64`).
+#[crate::polydat_node(category = Conversions)]
+fn ceil_u64(input: f64) -> Option<u64> {
+    (!input.is_nan()).then(|| input.ceil() as u64)
 }
 
 // =================================================================
@@ -252,52 +292,6 @@ fn __str_to_f64(input: &str) -> f64 {
 // =================================================================
 // Explicit conversions (user-placed, deliberate intent)
 // =================================================================
-
-/// Truncate f64 to u64 (floor toward zero). Lossy -- requires explicit use.
-///
-/// Signature: `f64_to_u64(input: f64) -> (u64)`
-///
-/// Explicit conversion that truncates the fractional part toward zero,
-/// saturating at `0` and `u64::MAX`; NaN has no integer and is `None`.
-/// Use after distribution sampling or lerp when you need a discrete
-/// integer result: `f64_to_u64(lerp(t, 0.0, 1000.0))`. For
-/// round-to-nearest, floor, or ceil semantics, use the dedicated
-/// `round_to_u64`, `floor_to_u64`, or `ceil_to_u64` nodes instead.
-///
-/// JIT level: P3 (native lowering, `JitOp::F64ToU64`).
-#[crate::polydat_node(category = Conversions)]
-fn f64_to_u64(input: f64) -> Option<u64> {
-    (!input.is_nan()).then_some(input as u64)
-}
-
-/// Round f64 half away from zero to u64, saturating at `0` and
-/// `u64::MAX`; NaN has no integer and is `None`.
-#[crate::polydat_node(category = Conversions)]
-fn round_to_u64(input: f64) -> Option<u64> {
-    (!input.is_nan()).then(|| input.round() as u64)
-}
-
-/// Floor f64 to u64, saturating at `0` and `u64::MAX`; NaN has no
-/// integer and is `None`.
-#[crate::polydat_node(category = Conversions)]
-fn floor_to_u64(input: f64) -> Option<u64> {
-    (!input.is_nan()).then(|| input.floor() as u64)
-}
-
-/// Ceiling f64 to u64 (round toward positive infinity).
-///
-/// Signature: `ceil_to_u64(input: f64) -> (u64)`
-///
-/// Always rounds up, saturating at `0` and `u64::MAX`; NaN has no
-/// integer and is `None`. Use when the discrete result must be at least
-/// as large as the continuous input, for example computing a minimum
-/// allocation size or page count from a byte length.
-///
-/// JIT level: P3 (native lowering, `JitOp::CeilToU64`).
-#[crate::polydat_node(category = Conversions)]
-fn ceil_to_u64(input: f64) -> Option<u64> {
-    (!input.is_nan()).then(|| input.ceil() as u64)
-}
 
 /// Discretize: bin a continuous f64 into N equal-width buckets.
 ///
@@ -459,8 +453,8 @@ mod tests {
     use crate::ast::{PolydatNode, Value};
 
     #[test]
-    fn f64_to_u64_truncates() {
-        let node = F64ToU64::new();
+    fn trunc_u64_truncates() {
+        let node = TruncU64::new();
         let mut out = [Value::None];
         node.eval(&[Value::F64(3.7)], &mut out);
         assert_eq!(out[0].as_u64(), 3);
@@ -469,8 +463,8 @@ mod tests {
     }
 
     #[test]
-    fn round_to_u64_rounds() {
-        let node = RoundToU64::new();
+    fn round_u64_rounds() {
+        let node = RoundU64::new();
         let mut out = [Value::None];
         node.eval(&[Value::F64(3.7)], &mut out);
         assert_eq!(out[0].as_u64(), 4);
@@ -479,16 +473,16 @@ mod tests {
     }
 
     #[test]
-    fn floor_to_u64_floors() {
-        let node = FloorToU64::new();
+    fn floor_u64_floors() {
+        let node = FloorU64::new();
         let mut out = [Value::None];
         node.eval(&[Value::F64(3.9)], &mut out);
         assert_eq!(out[0].as_u64(), 3);
     }
 
     #[test]
-    fn ceil_to_u64_ceils() {
-        let node = CeilToU64::new();
+    fn ceil_u64_ceils() {
+        let node = CeilU64::new();
         let mut out = [Value::None];
         node.eval(&[Value::F64(3.1)], &mut out);
         assert_eq!(out[0].as_u64(), 4);
@@ -498,13 +492,11 @@ mod tests {
     /// it, and saturates a number out of range.
     #[test]
     fn a_float_to_u64_of_nan_is_none() {
-        let nodes: [Box<dyn PolydatNode>; 6] = [
-            Box::new(F64ToU64::new()),
-            Box::new(RoundToU64::new()),
-            Box::new(FloorToU64::new()),
-            Box::new(CeilToU64::new()),
+        let nodes: [Box<dyn PolydatNode>; 4] = [
             Box::new(TruncU64::new()),
             Box::new(RoundU64::new()),
+            Box::new(FloorU64::new()),
+            Box::new(CeilU64::new()),
         ];
         for node in &nodes {
             assert!(node.may_answer_none(), "{}", node.meta().name);

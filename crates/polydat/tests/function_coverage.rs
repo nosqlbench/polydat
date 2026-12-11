@@ -10,6 +10,7 @@ use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_to_asse
 use polydat::kernel::PolydatKernel;
 
 use super::common;
+use polydat::kernel::Kernel as _;
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -230,7 +231,9 @@ fn sum_variadic() {
 
 #[test]
 fn sum_identity() {
-    let mut k = polydat("out := sum()");
+    // The overloaded `sum` resolves by its arguments' family and takes
+    // at least one; a form called by name with none is its identity.
+    let mut k = polydat("out := sum_u64()");
     assert_eq!(eval_u64(&mut k, 999), 0);
 }
 
@@ -354,7 +357,7 @@ fn quantize_snaps() {
 
 #[test]
 fn f64_to_u64_truncates() {
-    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 100.0)\nout := f64_to_u64(f)");
+    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 100.0)\nout := trunc_u64(f)");
     for cycle in 0..100 {
         let v = eval_u64(&mut k, cycle);
         assert!(v < 100, "cycle={cycle} gave {v}");
@@ -364,7 +367,7 @@ fn f64_to_u64_truncates() {
 #[test]
 fn round_to_u64_rounds() {
     // scale_range output in [0, 10), round should produce [0, 10]
-    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 10.0)\nout := round_to_u64(f)");
+    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 10.0)\nout := round_u64(f)");
     for cycle in 0..100 {
         let v = eval_u64(&mut k, cycle);
         assert!(v <= 10, "cycle={cycle} gave {v}");
@@ -373,7 +376,7 @@ fn round_to_u64_rounds() {
 
 #[test]
 fn floor_to_u64_floors() {
-    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 10.0)\nout := floor_to_u64(f)");
+    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 10.0)\nout := floor_u64(f)");
     for cycle in 0..100 {
         let v = eval_u64(&mut k, cycle);
         assert!(v < 10, "cycle={cycle} gave {v}");
@@ -382,7 +385,7 @@ fn floor_to_u64_floors() {
 
 #[test]
 fn ceil_to_u64_ceils() {
-    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 10.0)\nout := ceil_to_u64(f)");
+    let mut k = polydat("f := scale_range(hash(cycle), 0.0, 10.0)\nout := ceil_u64(f)");
     for cycle in 0..100 {
         let v = eval_u64(&mut k, cycle);
         assert!(v <= 10, "cycle={cycle} gave {v}");
@@ -528,17 +531,15 @@ fn n_of_exact() {
 }
 
 #[test]
-fn chance_returns_u64_encoded_f64() {
-    // chance() returns U64 containing f64 bits (0.0 or 1.0)
-    let mut k = polydat("out := chance(hash(cycle), 0.5)");
-    let zero_bits = 0.0f64.to_bits();
-    let one_bits = 1.0f64.to_bits();
+fn chance_returns_an_f64_indicator() {
+    // chance() answers the f64 1.0 or 0.0, the indicator of the event
+    // `unfair_coin` answers as a bool, on the same hash.
+    let mut k = polydat("out := chance(hash(cycle), 0.5)\nc := unfair_coin(hash(cycle), 0.5)");
     for cycle in 0..100 {
-        let v = eval_u64(&mut k, cycle);
-        assert!(
-            v == zero_bits || v == one_bits,
-            "chance should return bits of 0.0 or 1.0, got {v}"
-        );
+        k.set_inputs(&[cycle]);
+        let v = k.pull("out");
+        let coin = k.pull("c").as_bool();
+        assert_eq!(v, Value::F64(if coin { 1.0 } else { 0.0 }), "cycle {cycle}");
     }
 }
 
@@ -1907,7 +1908,7 @@ fn fp_negative_zero() {
 #[test]
 fn fp_roundtrip_u64_to_f64_small() {
     // Small u64 values round-trip exactly
-    let mut k = polydat("f := to_f64(cycle)\nout := f64_to_u64(f)");
+    let mut k = polydat("f := to_f64(cycle)\nout := trunc_u64(f)");
     assert_eq!(eval_u64(&mut k, 0), 0);
     assert_eq!(eval_u64(&mut k, 1), 1);
     assert_eq!(eval_u64(&mut k, 1000000), 1000000);
@@ -1916,7 +1917,7 @@ fn fp_roundtrip_u64_to_f64_small() {
 #[test]
 fn fp_roundtrip_u64_to_f64_loses_precision_above_2_53() {
     // u64 values above 2^53 can't all be represented in f64
-    let mut k = polydat("f := to_f64(cycle)\nout := f64_to_u64(f)");
+    let mut k = polydat("f := to_f64(cycle)\nout := trunc_u64(f)");
     let big = (1u64 << 53) + 1; // 2^53 + 1: not exactly representable
     let result = eval_u64(&mut k, big);
     // The round-trip may lose the +1

@@ -5,6 +5,7 @@
 //! compiled and rendered here so the document's output is real.
 
 use polydat::dsl::{compile_polydat_kernel, compile_polydat_with};
+use polydat::kernel::Kernel as _;
 use polydat::{Engine, JitMode, Provenance};
 
 fn show(title: &str, src: &str, cycles: &[u64], outputs: &[&str]) {

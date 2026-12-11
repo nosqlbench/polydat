@@ -165,7 +165,25 @@ wire twice evaluates it once. The value comes back as an owned `Value`
 with typed accessors (`as_u64`, `as_f64`, `as_str`, `as_bool`) that
 panic on a type mismatch. A mismatch is a host bug: the program's types
 are known at compile time, and the host is expected to read the types
-it declared. `engine()` returns the name of the engine the kernel runs
+it declared. Each scalar accessor reads its type's own carrier, a stored
+form of the type as a slot of it reads one (`u64` storage of an `i64`,
+by its bits), and the catalog's exact widenings (a `bool` as `0` or
+`1`, a `u64` as the same `u128` or `i128`, an `i64` as the same
+`i128`), and nothing else; its `try_as_*` form answers `None` where it
+panics. `Value::None` has no type: its `port_type()` is `None`.
+
+A name is answered by one rule on every engine. `pull` of a name the
+kernel has no output for panics with the text of
+`ReadError::UnknownOutput`, which lists the outputs it has, and
+`try_pull` returns that error instead. Every reader that answers an
+`Option` (`input_value`, `input_default`, `input_port_type`,
+`input_is_cell_bound`, `output_type`, `output_modifier`, `output_cell`,
+`dataset_sources`) answers `None` for a name the kernel does not have
+and for nothing else, and every method that writes, resolves or
+attaches by name returns an error naming the names it has
+(`WriteError::UnknownWire { name, known }`,
+`ReadError::UnknownOutput { name, known }`,
+`SharedCellError::NotShared { name, known }`). `engine()` returns the name of the engine the kernel runs
 on and, in parentheses, its provenance mode, which decides how much
 work the kernel skips when inputs repeat. Here that is native code with
 `Raw` provenance, which the `Auto` selector picks for a program this
@@ -369,8 +387,8 @@ an extern after creating the kernel and want the const recomputed, call
 `kernel.init()`. It evaluates every const again, in dependency order,
 from the inputs as they are now, keeps every input's value, and returns
 `Ok(())`, or `KernelError::ConstInit` naming the const whose expression
-failed. `create_kernel` panics with that message instead, since it has
-no error return. Writing a const's own slot (`__const_<name>`) with
+failed. `create_kernel` panics with that message instead, and
+`try_create_kernel` returns the error. Writing a const's own slot (`__const_<name>`) with
 `set_input` is refused with `WriteError::ConstSlot`; `init` is the only
 way a const changes.
 
@@ -418,9 +436,12 @@ cycle 10 by index: ap-south/466
 
 ### When an input's type varies
 
-The design is [input_variance.md](../design/input_variance.md). The
-interpreter's `Dataflow::set_wire`, which converted at the write, is
-deprecated in favor of what follows.
+The design is [input_variance.md](../design/input_variance.md). No
+write converts: `set_input`, an `Assigner`'s `set` and `set_at`, and a
+scoped expression's `ScopedExpr::set` refuse a value of another type
+than the input's. A host converts the value first, as follows, or calls
+`ScopedExpr::set_converted`, which converts by the same rule and keeps
+the converter's reason in `WriteError::Conversion`.
 
 A declared input's type is fixed for the kernel's lifetime. A write of
 a value of another type is a host bug, and the write is refused with
@@ -553,7 +574,7 @@ them again.
 | bind a precompiled program under a parent | `kernel::bind_under(parent, program, &iteration_bindings)` |
 | carry a parent's extern values into a child | `kernel::propagate_inputs(parent, child)` |
 | start a fiber from a scope's kernel | `kernel.fork()` |
-| read a name the way a scope resolves it | `KernelLookup::new(kernel).lookup(name)` |
+| read a name the way a scope resolves it | `KernelLookup::new(kernel).lookup(name)`, with `kernel::interp::Lookup` in scope |
 
 A module is compiled once per engine, and each instance adds only a new
 kernel state, so instantiating one per iteration tuple compiles nothing
@@ -566,8 +587,9 @@ same program, by `fork()`, with nothing resolved again; a kernel the
 program creates is bound by name. An input's value, default, and whether
 it is bound to a cell are read by name (`input_value`, `input_default`,
 `input_is_cell_bound`). `program_id()` is equal for every kernel of one
-program and for its forks, which is what a host keys a cache of
-bindings or plans of its own on.
+program and for its forks, and different for two programs alive at
+once, which is what a host keys a cache of bindings or plans of its own
+on.
 
 The rule above, one kernel per thread, applies to kernels you evaluate.
 A scope *parent* is different: every `Kernel` is `Sync`, so a parent may
@@ -993,8 +1015,8 @@ for cycle in [0u64, 1] {
 
 ```text
 Engine::default() is native (Pull)
-P3 plan: 2 native segment(s)
-`j = tile_render` runs in region 1 of 2, a native segment of 14 nodes
+P3 plan: 3 native segment(s)
+`j = tile_render` runs in region 2 of 3, a native segment of 13 nodes
 cycle 0: j={"h": 16294208416658607535, "name": "user-16294208416658607535", "tag": "job-7535", "cell": "L4:10:13"}
   closures (Pull) agrees: true
   native (Pull) agrees: true
@@ -1036,8 +1058,12 @@ cell's. A host that holds a cell can write the register itself with
 or the error a typed write gives (`WriteError::TypeMismatch`,
 `WriteError::OutOfRange`) for a value the cell's type does not hold,
 and then changes nothing. A host makes a cell of its own, to attach to
-several kernels, with
-`SharedCellInner::standalone(name, port_type, initial)`.
+several kernels, with `SharedCell::new(name, port_type, initial)`, the
+one constructor of the one cell type; `snapshot()` reads its value and
+revision together (`CellSnapshot { value, revision }`). A cell of
+another type than the slot takes is `SharedCellError::CellType`
+whether a host attaches it or a binder binds it under a parent (where
+`kernel::bind_under` returns it as `KernelError::Cell`).
 
 On all four engines, `pull` evaluates the output's cone and nothing
 more. A side channel in the cone fires when the output is pulled and
@@ -1045,8 +1071,8 @@ the side channel is not current (§12, "A pull emits when the node
 runs"), and a
 failing node fails when it is pulled, as on the interpreter, with the
 same message: the original panic, the node's name, the outputs it
-feeds, the program's context, and its input values (only the
-`panicked at` line names the engine's own code). A constant that no
+feeds, the program's context, and its input values, byte for byte
+(no engine names a source location of its own). A constant that no
 input feeds is computed once when the kernel is built, on all four
 engines, so a failure in it surfaces at build; a step that depends on
 an extern is computed at the first pull that needs it and kept until
@@ -1240,16 +1266,16 @@ compile events: 18
   Info: OutputDeclared { name: "f__anon_0" }
   Info: OutputDeclared { name: "f" }
   Info: OutputDeclared { name: "t" }
-  Info: CompileLevelSelected { node: "const_f64", level: "native" }
+  Info: CompileLevelSelected { node: "cycle", level: "native" }
   Info: CompileLevelSelected { node: "h", level: "native" }
   Info: CompileLevelSelected { node: "f__anon_0", level: "native" }
+  Info: CompileLevelSelected { node: "const_f64", level: "native" }
   Info: CompileLevelSelected { node: "f", level: "native" }
   Info: CompileLevelSelected { node: "t", level: "native" }
-  Info: CompileLevelSelected { node: "cycle", level: "native" }
   Info: ConstantFolded { node: "const_f64", value: "3.0" }
   Info: Summary { nodes: 6, outputs: 5, constants_folded: 1 }
 nodes: 3, deterministic: true
-node names: ["const_f64", "__port_cycle", "jit_cone[hash+to_f64+f64_div+tile_render]"]
+node names: ["__port_cycle", "const_f64", "jit_cone[hash+to_f64+f64_div+tile_render]"]
 compile events on the default engine: 18
 ```
 

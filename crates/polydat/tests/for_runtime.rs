@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use polydat::ast::Value;
 use polydat::dsl::compile_polydat_interpreter;
+use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 
 fn compile(src: &str) -> PolydatKernel {
@@ -22,7 +23,7 @@ fn trace(
     k: &mut PolydatKernel,
     traversal: usize,
     outputs: &[&str],
-) -> Vec<(u64, u64, String, Value)> {
+) -> Vec<(usize, u64, String, Value)> {
     let mut stream = k.traverse(traversal).unwrap();
     let mut out = Vec::new();
     while let Some(mut act) = stream.advance().unwrap() {
@@ -77,7 +78,7 @@ fn elements_and_cascade_bind_into_each_activation() {
 
 #[test]
 fn t1_two_kernels_over_one_program_agree_exactly() {
-    let program = compile(SWEEP).into_program();
+    let program = compile(SWEEP).program().clone();
     let mut host_a = PolydatKernel_from(&program);
     let mut host_b = PolydatKernel_from(&program);
     host_a.set_inputs(&[42]);
@@ -160,7 +161,7 @@ fn fibers_partition_a_traversal_by_index_without_coordination() {
     let stream = k.traverse(0).unwrap();
     let n = stream.len();
     let fibers = 3;
-    let mut parallel: Vec<(u64, u64, String, Value)> = std::thread::scope(|s| {
+    let mut parallel: Vec<(usize, u64, String, Value)> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..fibers)
             .map(|f| {
                 let stream = &stream;
@@ -194,7 +195,10 @@ fn over_resolving_to_many_partitions_inside_a_body_is_an_error() {
     k.set_inputs(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let err = stream.advance().unwrap_err();
-    assert!(err.contains("resolved to 4 partitions"), "{err}");
+    assert!(
+        err.to_string().contains("resolved to 4 partitions"),
+        "{err}"
+    );
 }
 
 #[test]

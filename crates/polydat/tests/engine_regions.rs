@@ -225,7 +225,7 @@ fn the_fallback_example_is_placed_as_each_engine_places_it() {
     );
     assert_eq!(
         placed(&native, "a"),
-        (RegionKind::NativeSegment, names(&["a", "c", "x"]), None)
+        (RegionKind::NativeSegment, names(&["x", "a", "c"]), None)
     );
     assert_eq!(
         placed(&native, "b"),

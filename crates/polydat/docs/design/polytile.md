@@ -365,7 +365,11 @@ A hole of an `f32` or `f16`, by its wire's type or declared, renders
 the number it holds in every encoding: the renderer reads its holes by
 value, and the assembler reads a narrow float into it widened to `f64`
 ([type_system.md](type_system.md) §2.3), so `${x}` of the `f32` 1.5 is
-`1.5`, as the hole of an `f64` holding the same number is.
+`1.5`, as the hole of an `f64` holding the same number is, and `${x}`
+of the `f32` 0.1 is `0.10000000149011612`, the text of that `f64`. A
+hole writes every value in its type's one text form
+([type_system.md](type_system.md) §3.5): a float with `.0` on a whole
+number, bytes as lowercase hex.
 
 A comparison, `&&` and `||` are `bool`s
 ([polydat_grammar.md](polydat_grammar.md) §7), so `${x > 1}` renders
@@ -380,7 +384,7 @@ expected type, and the hole is checked against it:
 | Encoding | Position | Expected | Rule |
 | --- | --- | --- | --- |
 | `json` | inside a string literal | text | any type renders as text, escaped |
-| `json` | value position | any JSON value | the wire's type picks the JSON form; `Str` is quoted, numbers bare, `Bool` bare, `Json` serialized, a list bare as its JSON array (a `vec_str` an array of JSON strings, `["a","b"]`), `None` is `null`, and a float JSON has no number for (NaN, `inf`, `-inf`) is `null`, alone or as a list's element |
+| `json` | value position | any JSON value | the wire's type picks the JSON form; `Str` is quoted, numbers bare but a `u128` or `i128`, which is the JSON string of its digits as its JSON is everywhere (a number past 2^53 loses digits in many readers), `bytes` the JSON string of its hex, `Bool` bare, `Json` serialized, a list bare as its JSON array (a `vec_str` an array of JSON strings, `["a","b"]`), `None` is `null`, and a float JSON has no number for (NaN, `inf`, `-inf`) is `null`, alone or as a list's element |
 | `json` | object key | text | any type renders as text, escaped |
 | `csv` | field | text | any type renders as text, quoted when needed |
 | `text` | anywhere | text | display form |
@@ -537,9 +541,12 @@ Element names are typed from the comprehension's sources by the same
 table as [The `for` Construct](for_traversal.md) §3.3, and an element
 reaches its body with that type and the value its source yields, on
 every engine, as a `for` statement over the same comprehension binds
-it: an integer range `u64`; a continuous source under a sampling order
-`f64`; a literal list the type of its values, a list that mixes
-integers with floats `f64` with each integer bound as a float; a
+it: an integer range `u64`, or `i64` when a value is negative
+(`@for k in -2..1`); a continuous source under a sampling order
+`f64`; a literal list the type its values take by the operator
+families, its numbers read as an expression reads them (`-1, 0x2, 1K`
+is the `i64`s −1, 2 and 1000), a list that mixes integers with floats
+`f64` with each integer bound as a float; a
 partition list, from `partitions(...)`, `subdivide(...)` or a cursor's
 `partitions` projection (`p in rows.partitions`), `ext`, each element
 the partition it is; a source that is one name of the scope, written

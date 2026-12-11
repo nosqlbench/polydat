@@ -263,8 +263,10 @@ pub use compile::select::{
     RegionNode,
 };
 /// The slot surface of a compiled kernel: the extended API, opt-in at
-/// the import, over and above the `Kernel` trait every engine answers.
-pub use compile::{SlotKernel, SlotReader};
+/// the import, over and above the `Kernel` trait every engine answers,
+/// with the reader bound to one such kernel and the forms it holds the
+/// kernel in.
+pub use compile::{HeldSlotKernel, SlotKernel, SlotReader};
 /// One kernel API for every engine, and the one error a write to a
 /// declared slot can fail with. `WriteError` sits beside `KernelError`
 /// at the root because they are the pair a host handles: one for

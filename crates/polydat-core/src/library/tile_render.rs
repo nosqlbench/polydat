@@ -790,10 +790,7 @@ impl TileProgram {
                                         .map(|(name, index)| (name.clone(), input(*index))),
                                 )
                                 .collect();
-                            let scope = Layered {
-                                prefix: &values,
-                                inner: &*self.canonicals[*child_idx],
-                            };
+                            let scope = Layered::new(&values, &*self.canonicals[*child_idx]);
                             Projection::Indexed(
                                 evaluate_indexed(comprehension, &scope).unwrap_or_else(|e| {
                                     panic!(
@@ -1310,13 +1307,16 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
     match (enc.encoding.as_str(), enc.position) {
         ("json", HolePosition::InString) => push_json_escaped(&text, out),
         ("json", HolePosition::Value) => {
-            let kind = ty.unwrap_or_else(|| value.port_type().to_keyword());
+            let kind = ty.unwrap_or_else(|| value.port_type().map_or("none", |t| t.to_keyword()));
             match (kind, value) {
                 ("bool", _) => out.put(if value.is_truthy() { "true" } else { "false" }),
                 ("json", ValueRef::Json(j)) => {
                     let _ = write!(out, "{j}");
                 }
-                ("str", _) | ("string", _) => {
+                // A 128-bit integer is the JSON string of its digits, as
+                // its JSON is everywhere (type_system.md §3.5): a JSON
+                // number past 2^53 loses digits in many readers.
+                ("str" | "string" | "u128" | "i128", _) => {
                     out.put_char('"');
                     push_json_escaped(&text, out);
                     out.put_char('"');
@@ -1921,8 +1921,14 @@ mod tests {
             render(&mixed, enc("text", HolePosition::Value, None, None, false)),
             "[NaN,-0.0,inf,1.5,-inf]"
         );
+        // A narrow float element is written as the `f64` holding its
+        // number, as its JSON and a scalar `f32` are (type_system.md
+        // §3.5).
         let narrow = Value::VecF32(crate::ast::SliceArc::from_vec(vec![f32::NAN, 0.1]));
-        assert_eq!(render(&narrow, value(None, None, false)), "[null,0.1]");
+        assert_eq!(
+            render(&narrow, value(None, None, false)),
+            "[null,0.10000000149011612]"
+        );
         let half = Value::VecF16(crate::ast::SliceArc::from_vec(vec![
             half::f16::INFINITY,
             half::f16::from_f64(0.5),

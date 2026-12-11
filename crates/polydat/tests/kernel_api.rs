@@ -334,7 +334,12 @@ fn a_const_reading_an_unset_extern_is_refused_by_pure_native_naming_both() {
     for provenance in [Provenance::Auto, Provenance::Raw, Provenance::PushPull] {
         let engine = Engine::PureNative(provenance);
         match compile_polydat_with(SRC, engine) {
-            Err(KernelError::ConstInit { name, reason }) => {
+            Err(KernelError::ConstInit {
+                name,
+                binding,
+                reason,
+            }) => {
+                assert_eq!(binding, polydat::kernel::InitBinding::Const, "{engine}");
                 assert_eq!(name, "c", "{engine}");
                 assert!(reason.contains("extern 'o' (u64)"), "{engine}: {reason}");
                 assert!(reason.contains("pure native"), "{engine}: {reason}");
@@ -343,7 +348,12 @@ fn a_const_reading_an_unset_extern_is_refused_by_pure_native_naming_both() {
                         && reason.contains("run this program on `native`"),
                     "{engine}: {reason}"
                 );
-                let shown = KernelError::ConstInit { name, reason }.to_string();
+                let shown = KernelError::ConstInit {
+                    name,
+                    binding,
+                    reason,
+                }
+                .to_string();
                 assert!(
                     shown.starts_with(
                         "the const 'c' could not be computed when the kernel was \
@@ -531,7 +541,7 @@ fn every_engine_writes_by_one_rule() {
         // A name the kernel does not have: the key back, and the slots
         // it does have, which is exactly what `input_names` reports.
         match k.set_input("nope", Value::U64(1)) {
-            Err(WriteError::UnknownWire { key, known }) => {
+            Err(WriteError::UnknownWire { name: key, known }) => {
                 assert_eq!(key, "nope", "{engine}");
                 assert_eq!(known, inputs, "{engine}: `known` is the kernel's inputs");
             }

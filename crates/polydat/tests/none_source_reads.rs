@@ -229,10 +229,7 @@ fn a_composed_target_that_reads_none_yields_nothing_and_is_reported() {
         let k = kernel(src, engine);
         let kernel_scope = KernelLookup::new(k.as_ref());
         let prefix = [("k_9_limits".to_string(), Value::None)];
-        let scope = Layered {
-            prefix: &prefix,
-            inner: &kernel_scope,
-        };
+        let scope = Layered::new(&prefix, &kernel_scope);
         let found = traverse(&ast, &scope, &format!("{engine}"));
         assert_eq!(
             rows(&found.evaluated),

@@ -229,12 +229,17 @@ conditional ops, selection nodes, and flag computation. Every
 comparison (`== != < > <= >=` over every type, and the `u64_*`,
 `f64_*`, `str_*` and `bool_*` nodes they lower to), `&&`, `||`, `!`
 over anything but an integer, and `truth(x)` produce a `Bool`
-([polydat_grammar.md](polydat_grammar.md) §6.3, §7). `Bool`
-widens to **every** numeric width as `1`/`0` (class A) and every
-numeric reduces to `Bool` by a nonzero test (class A) — both
-directions are total, so the matrix row/column for `Bool` is
-almost entirely `A`. So a comparison is a number wherever a number is
-wanted: `(x > 1) + (y > 1)` is a `u64` count, its operands widened.
+([polydat_grammar.md](polydat_grammar.md) §6.3, §7). `true` and
+`false` are its literals, and no number is one. `Bool` widens to
+**every** numeric width as `1`/`0` (class A), so a comparison is a
+number wherever a number is wanted: `(x > 1) + (y > 1)` is a `u64`
+count, its operands widened. The other way is no widening: a value's
+truth is a reading a program writes (`x as bool`, `truth(x)`, a
+condition), by the language's one truth rule (polydat_grammar.md §7.2),
+so the catalog's conversions of a number to `Bool` (a nonzero test,
+`NaN` true) are class B, the boundary's alone: a number wired to a
+`Bool` port is refused, and a host's number written to a `bool` slot is
+read for its truth.
 
 - **Native code** — a `Bool` occupies one slot holding the word `0`
   or `1`, the bits a comparison wrote when it answered a `u64`, so a
@@ -542,7 +547,7 @@ declares `None`, and `port_type()` reports `U64` as a placeholder.
 A node's constant parameter has a type, its slot (`SlotType`): `u64`,
 `f64`, `str`, `bool`, or a list of one of them. A literal fills it only
 when it is of that type: an integer for a `u64`, a float for an `f64`,
-a string for a `str`, `1` or `0` for a `bool`. The one conversion a
+a string for a `str`, `true` or `false` for a `bool`. The one conversion a
 constant takes is the lossless widening of an integer literal into an
 `f64` slot, when the `f64` holds it exactly; a float is never read as
 an integer, and nothing is read as a string. Any other literal is
@@ -560,7 +565,7 @@ the literal of that value does: `const p := 0.9` then
 `unfair_coin(cycle, p)` is `unfair_coin(cycle, 0.9)`, and `const p :=
 "0.9"` is refused as the literal `"0.9"` is. A known value of `i64`
 below zero is its negated literal, which an `f64` parameter takes as
-`-4` is taken; a `bool` is `1` or `0` for a `bool` parameter and of the
+`-4` is taken; a `bool` is `true` or `false` for a `bool` parameter and of the
 wrong kind for any other; a value no literal writes (a vector, JSON,
 bytes) is of the wrong kind for every parameter. An expression whose
 value is not known when the program is built (it reads an extern, an
@@ -655,11 +660,13 @@ they hand on is the value as it came, an `f32` still its bit pattern.
 ## 3. Adapter catalogs
 
 Two catalogs live in
-`polydat-core/src/compile/assembly.rs`:
+`polydat-core/src/compile/assembly.rs`, with a third, the one `as`
+reads, made from them:
 
 ```rust
 pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>>;
 pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>>;
+pub fn cast_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>>;
 ```
 
 Each function takes the source type `from` and the target type `to`
@@ -678,7 +685,19 @@ and returns the adapter node that converts a `from` value to `to`, or
   extractors) for boundary values whose source is text or whose
   conversion can lose information.
 
-When either function returns `Some(node)`, that adapter node is
+- **`cast_adapter`** is what `<expr> as <type>` inserts
+  (polydat_grammar.md §10): every `auto_adapter` entry, every parse of
+  text `boundary_adapter` has (`str → T` for each `T` it parses: `"5"
+  as u8`, `"-5" as i64`, `"2.5" as f64`, `"[1]" as json`, `"ff" as
+  bytes`, `"[1,2]" as vec_i32`), the same reading an extern's or a
+  shared cell's text default takes, and a float's or a float list's
+  JSON (`f as json`, §3.4) and a float list's text. The program asked
+  for the conversion by name, so a parse that can fail on its input is
+  the program's to make; a lossy numeric narrowing is not here, since
+  `as` does not choose a rounding (`f as u64` is refused and names
+  `trunc_u64`, `round_u64`, `floor_u64` and `ceil_u64`).
+
+When any of these returns `Some(node)`, that adapter node is
 inserted into the wire chain. When it returns `None`, a bind fails
 with `WriteError::FromParent`, or at compile time the assembler
 returns an error, with `from` and `to` in the diagnostic.
@@ -706,22 +725,22 @@ widening invariant and total coverage.
 
 ```
 from╲to  u8  i8 u16 i16 f16 u32 i32 f32 u64 i64 f64 u12 i12  bl str  by  js  vF  vI  vD  vL  vH  vS  v8  vT
-u8        ─   B   A   A   A   A   A   A   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i8        B   ─   B   A   A   B   A   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-u16       B   B   ─   B   B   A   A   A   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i16       B   B   B   ─   B   B   A   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-f16       B   B   B   B   ─   B   B   A   B   B   A   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
-u32       B   B   B   B   B   ─   B   B   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i32       B   B   B   B   B   B   ─   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-f32       B   B   B   B   B   B   B   ─   B   B   A   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
-u64       B   B   B   B   B   B   B   B   ─   B   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i64       B   B   B   B   B   B   B   B   B   ─   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-f64       B   B   B   B   B   B   B   B   B   B   ─   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
-u12       B   B   B   B   B   B   B   B   B   B   A   ─   B   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i12       B   B   B   B   B   B   B   B   B   B   A   B   ─   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+u8        ─   B   A   A   A   A   A   A   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i8        B   ─   B   A   A   B   A   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+u16       B   B   ─   B   B   A   A   A   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i16       B   B   B   ─   B   B   A   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+f16       B   B   B   B   ─   B   B   A   B   B   A   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
+u32       B   B   B   B   B   ─   B   B   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i32       B   B   B   B   B   B   ─   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+f32       B   B   B   B   B   B   B   ─   B   B   A   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
+u64       B   B   B   B   B   B   B   B   ─   B   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i64       B   B   B   B   B   B   B   B   B   ─   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+f64       B   B   B   B   B   B   B   B   B   B   ─   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
+u12       B   B   B   B   B   B   B   B   B   B   A   ─   B   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i12       B   B   B   B   B   B   B   B   B   B   A   B   ─   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
 bl        A   A   A   A   A   A   A   A   A   A   A   A   A   ─   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
 str       B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   B   B
-by        B   B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   ·
+by        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   ─   B   B   B   B   B   B   B   B   ·
 js        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   B   ─   B   B   B   B   B   B   B   B
 vF        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   ─   B   A   B   B   B   B   ·
 vI        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   ─   A   A   B   B   B   ·
@@ -772,8 +791,8 @@ the same test's re-derivation of the grid above from the
 catalog (§3.3).
 
 Always-defined is weaker than lossless, and the two are not
-interchangeable: `u64 → f64` and `u64 → bool` are both class A and
-neither keeps the value. Whether a conversion keeps the value is
+interchangeable: `u64 → f64` is class A and does not keep a value
+above 2⁵³. Whether a conversion keeps the value is
 computed from the two types' numeric domains and is what the
 `_strict` embedding surfaces gate on — see
 [expression_engine.md](expression_engine.md) §5.4.2.
@@ -796,9 +815,9 @@ computed from the two types' numeric domains and is what the
   (an object, an array, a number, a boolean, `null`) its compact
   serialization, the same text a tile writes for it in a text
   position ([polytile.md](polytile.md) §4.3).
-- **Bool ↔ numeric** — 1/0 mapping out, nonzero test in, both
-  total and never panicking. Covers **every** numeric width in both
-  directions, including `U128`/`I128`.
+- **Bool → numeric** — the 1/0 mapping, total and never panicking,
+  to **every** numeric width, `U128`/`I128` included. The other
+  direction, a number's truth, is class B (below).
 - **X → Bytes** — little-endian serialize for every
   scalar numeric (narrow + 128-bit included), Bool,
   and every `Vec*` lane; always succeeds.
@@ -831,6 +850,10 @@ input; `Str→Json` never fails (§3.2) and is class B because it
 parses text, which a wire inside a graph never does implicitly
 (§4):
 
+- **Numeric → Bool** — a number's truth by the one rule
+  (polydat_grammar.md §7.2): false at zero (`0.0` and `-0.0`), true
+  otherwise, `NaN` among them. Total, and kept to the boundary because
+  a truth is a reading a program writes, never a widening.
 - **Numeric narrowings + non-widening casts** —
   `U64→{U32, I64, I32, F32}`, `I64→{U64, U32, I32,
   F32}`, `F64→{U64, U32, I64, I32, F32}`, etc.
@@ -899,6 +922,36 @@ parses text, which a wire inside a graph never does implicitly
   to the concrete type. The matrix above doesn't
   list these rows / columns.
 
+<a id="widening-relation"></a>
+### The widening relation
+
+One relation decides what a value of one type reaches a typed slot of
+another as, at every typed boundary of a program: a wire into a node's
+port, a module's parameter and its declared output
+([module_system.md](module_system.md) §4), and a typed `shared` cell's
+starting value ([polydat_grammar.md](polydat_grammar.md) §5.2). A type
+widens to another when they are the same, or both are numbers (a
+`bool` among them as the source) and the catalog converts the one to
+the other in class A, or both are lists of numbers and the catalog
+widens the one to the other element by element:
+
+- an unsigned integer to a wider integer of either sign, and a signed
+  one to a wider signed one;
+- a float to a wider float;
+- every integer to `f64`, the canonical float, which rounds an integer
+  above 2⁵³ to the nearest it holds; an `i32` to `f32`, and an integer
+  that fits a narrow float's exact window to it;
+- a `bool` to every number, as `0` or `1`;
+- a list of numbers to a list of a wider element (`vec_i32` to
+  `vec_f64`).
+
+Nothing widens to `bool`: a truth is read, by `as bool`. A rendering to
+`str`, `json` or `bytes` is no widening either. A node's port takes the
+relation and also a value rendered to the text, JSON or bytes it reads
+(class A of the grid), which a declared slot does not: a module
+parameter or output declared `str` takes a `str`. A pair outside the
+relation is refused where it is written, naming both types.
+
 ### 3.1 Bytes conventions
 
 | Axis | Convention |
@@ -906,7 +959,8 @@ parses text, which a wire inside a graph never does implicitly
 | Numeric ↔ Bytes | little-endian, exactly `sizeof(N)` bytes (panic on wrong length) |
 | Bool ↔ Bytes | 1 byte (`0x01` / `0x00`) |
 | Vec ↔ Bytes | little-endian element bytes; length must be a multiple of `sizeof(element)` |
-| Bytes ↔ Str | lowercase hex (`data_encoding::HEXLOWER`) — roundtrip-lossless, unambiguous, JSON-safe |
+| Bytes → Str | lowercase hex (`data_encoding::HEXLOWER`), class A — roundtrip-lossless, unambiguous, JSON-safe; the text of bytes everywhere (§3.5) |
+| Str → Bytes | hex decode, class B (text that is not hex has no bytes) |
 | Bytes ↔ Json | `Json::String` holding the lowercase hex |
 
 **Little-endian** matches native CPU layout
@@ -958,8 +1012,8 @@ widening invariant, and it re-derives the grid above so that the grid
 cannot diverge from the catalog unnoticed. Three properties hold:
 
 - **Widening totality** — every lossless widening, canonical
-  `int → f64`, and the full `Bool ↔ numeric` / `int → bool`
-  families are class A.
+  `int → f64`, and the full `Bool → numeric` family are class A;
+  `numeric → Bool`, a truth, is class B.
 - **Scalar block total** — the 14×14 scalar block is fully A/B:
   every narrowing, cross-sign cast, `float → int`, and
   `int → narrow-float` outside the class-A pairs above is a class-B
@@ -1015,6 +1069,34 @@ encoding writes a float's own text, where `NaN`, `inf` and `-inf` are a
 fine spelling: a tile hole inside a JSON string or under the `text` or
 `csv` encoding, a CSV, `map` or text row, `printf`, an interpolation,
 and the `Str` display of a float (`"{x}"`).
+
+<a id="text-forms"></a>
+### 3.5 One text form per type
+
+Every type has one text form and one JSON form, and every path that
+writes a value as text or JSON writes that one: `as str` and the
+`→ Str` adapters, interpolation (`"{x}"`), `printf`'s `{}`, `+` and
+`str_concat`, the JSON nodes (`to_json`, `json_with`, `json_array`), a
+tile hole, an emitted row (`--emit map|csv|jsonl|text`) and a host's
+`Value::to_display_string` / `to_json_value`.
+
+| Type | Text | JSON |
+| --- | --- | --- |
+| integers to 64 bits | decimal (`-3`) | number |
+| `u128`, `i128` | decimal | string of the decimal digits (`"340282366920938463463374607431768211455"`): a JSON number past 2^53 loses digits in many readers, a string loses none |
+| `f64` | the shortest text that reads back as the float, `.0` on a whole number (`1.0`, `0.1`, `1e20`); `NaN`, `inf`, `-inf` | number; `null` for NaN and the infinities (§3.4) |
+| `f32`, `f16` | the text of the `f64` holding its number, its exact widening: an `f32` `0.1` is `0.10000000149011612` | that `f64`'s number |
+| float lists and lanes | each element as its scalar is written | array of the elements' JSON |
+| `bool` | `true` / `false` | `true` / `false` |
+| `bytes` | lowercase hex (`7879`) | string of the lowercase hex |
+| `str` | itself | string |
+| `json` | compact JSON text; a JSON string's own text in a tile's text position | itself |
+
+A narrow float is written as its `f64` because that is the number every
+reader computes with: an untyped reader (`printf`, `+`, `json_array`, a
+row, a tile) reads an `f32` wire through the catalog's exact widening
+(§2.3) and has only the `f64`, so a typed path writing the `f32`'s own
+shortest text (`0.1`) would write the same value two ways.
 
 ---
 
@@ -1162,10 +1244,10 @@ Defined in `polydat-core/src/library/convert.rs`:
 
 | Node | Signature | Semantics |
 | --- | --- | --- |
-| `f64_to_u64` | `(f64) → u64` | Truncating cast (`as u64`) |
-| `round_to_u64` | `(f64) → u64` | Round half-up to nearest |
-| `floor_to_u64` | `(f64) → u64` | Truncate down |
-| `ceil_to_u64` | `(f64) → u64` | Round up |
+| `trunc_u64` | `(f64) → u64` | Truncating cast (`as u64`) |
+| `round_u64` | `(f64) → u64` | Round half-up to nearest |
+| `floor_u64` | `(f64) → u64` | Truncate down |
+| `ceil_u64` | `(f64) → u64` | Round up |
 | `discretize` | `(input, range, buckets) → u64` | Bin a continuous f64 into `buckets` equal-width buckets over `[0, range)`; clamps out-of-range |
 | `format_u64` | `(u64, radix) → str` | Binary, octal, decimal or hex rendering with its prefix; the radix is 2, 8, 10 or 16 |
 | `format_f64` | `(f64, precision) → str` | Fixed-precision decimal |

@@ -113,7 +113,7 @@ struct EvaluatedNode {
 }
 
 /// Errors the runtime evaluator surfaces.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
     /// Source evaluation failed (interpolation error,
     /// eval_const_expr error, unsupported source shape, etc.).
@@ -444,8 +444,14 @@ enum Indexed {
 /// A clause's values, each computed from its position.
 #[derive(Debug, Clone)]
 enum ClauseValues {
-    /// `lo, lo + step, …`, `len` of them: an integer range.
-    Range { lo: i64, step: i64, len: u64 },
+    /// `lo, lo + step, …`, `len` of them: an integer range, its values
+    /// of `kind`.
+    Range {
+        lo: i64,
+        step: i64,
+        len: u64,
+        kind: Option<crate::iteration::comprehension::source::LiteralKind>,
+    },
     /// Any other source's evaluated values.
     List(Vec<Value>),
 }
@@ -460,10 +466,10 @@ impl ClauseValues {
 
     fn at(&self, i: u64) -> Value {
         match self {
-            // A range's values are unsigned coordinates, as its
-            // evaluated source gives them.
-            ClauseValues::Range { lo, step, .. } => {
-                Value::U64((i128::from(*lo) + i128::from(i) * i128::from(*step)) as i64 as u64)
+            // A range's values are of its kind, as its evaluated
+            // source gives them.
+            ClauseValues::Range { lo, step, kind, .. } => {
+                crate::iteration::comprehension::eval_source::int_range_value(*kind, *lo, *step, i)
             }
             ClauseValues::List(values) => values[i as usize].clone(),
         }
@@ -637,6 +643,11 @@ struct EvalState<'a> {
     /// Per leaf clause, parallel to `yields`, the names whose reads of
     /// None made an evaluation yield nothing.
     none_reads: Vec<Vec<NoneRead>>,
+    /// Per leaf clause, parallel to `yields`, the kernels its source's
+    /// expressions are evaluated in, kept across its evaluations (once
+    /// per tuple of the axes before it), so each evaluation writes its
+    /// operands and pulls, and builds nothing.
+    kernels: Vec<crate::dsl::compile::BoundKernels>,
     /// Leaf identity → index into `yields`. Keyed by the address of the
     /// clause's own `Source` inside the borrowed tree, which is what
     /// distinguishes two clauses that share a name across the branches
@@ -656,6 +667,7 @@ impl<'a> EvalState<'a> {
             scope,
             yields: Vec::new(),
             none_reads: Vec::new(),
+            kernels: Vec::new(),
             by_leaf: std::collections::HashMap::new(),
             mult: 1,
         };
@@ -689,6 +701,7 @@ impl<'a> EvalState<'a> {
                     values: 0,
                 });
                 self.none_reads.push(Vec::new());
+                self.kernels.push(crate::dsl::compile::BoundKernels::new());
             }
             Comprehension::Cartesian { children }
             | Comprehension::Zip { children, .. }
@@ -805,8 +818,16 @@ impl EvalState<'_> {
             scope: self.scope,
             prefix,
         };
+        let fresh;
+        let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
+            Some(&i) => &self.kernels[i],
+            None => {
+                fresh = crate::dsl::compile::BoundKernels::new();
+                &fresh
+            }
+        };
         let (evaluated, reads_none) =
-            evaluate_reading(source, Some(&ctx)).map_err(|e| match e {
+            evaluate_reading(source, Some(&ctx), kernels).map_err(|e| match e {
                 crate::iteration::comprehension::eval_source::EvalError::EvalFailed {
                     var,
                     source,
@@ -1406,14 +1427,14 @@ impl EvalState<'_> {
             // A range's values are its bounds; the source's own
             // evaluation would hold every value.
             Source::IntRange { lo, hi, step } => {
-                let step = (*step).max(1);
-                let len = if hi <= lo {
-                    0
-                } else {
-                    ((i128::from(*hi) - i128::from(*lo)) as u128).div_ceil(step as u128) as u64
-                };
+                let len = crate::iteration::comprehension::source::int_range_len(*lo, *hi, *step);
                 self.record_yield(source, len as usize, Vec::new());
-                ClauseValues::Range { lo: *lo, step, len }
+                ClauseValues::Range {
+                    lo: *lo,
+                    step: *step,
+                    len,
+                    kind: source.int_range_kind(),
+                }
             }
             _ => {
                 let evaluated = self.evaluate_source(name, source, prefix)?;

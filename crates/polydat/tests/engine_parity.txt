@@ -1,11 +1,17 @@
 # node	P1	P2	P3	pure — outcomes per engine (pure: native code alone, the differential tier); regenerate with ENGINE_PARITY=overwrite
 abs_f64	ok	ok	ok	ok
+abs_i64	ok	ok	ok	ok
 acos	ok	ok	ok	ok
 add	ok	ok	ok	ok
 alias_sample	ok	ok	ok	ok
 array_at	ok	ok	ok	ok
 array_len	ok	ok	ok	ok
 asin	ok	ok	ok	ok
+assert_defined	ok	ok	ok	ok
+assert_in_range	ok	ok	ok	ok
+assert_matches	ok	ok	ok	ok
+assert_one_of	ok	ok	ok	ok
+assert_positive	ok	ok	ok	ok
 at	ok	ok	ok	ok
 atan	ok	ok	ok	ok
 atan2	ok	ok	ok	ok
@@ -25,10 +31,11 @@ bool_or	ok	ok	ok	ok
 bool_xor	ok	ok	ok	ok
 byte_image_extract	ok	ok	ok	ok
 byte_slice	ok	ok	ok	ok
+bytes_eq	ok	ok	ok	ok
 bytes_from_hash	ok	ok	ok	ok
 cardinality	ok	ok	ok	ok
 ceil_to_multiple	ok	ok	ok	ok
-ceil_to_u64	ok	ok	ok	ok
+ceil_u64	ok	ok	ok	ok
 ceiling_base10	ok	ok	ok	ok
 ceiling_binomial	ok	ok	ok	ok
 ceiling_decade	ok	ok	ok	ok
@@ -39,9 +46,10 @@ char_image_extract	ok	ok	ok	ok
 checked_add	ok	ok	ok	ok
 checked_mul	ok	ok	ok	ok
 checked_sub	ok	ok	ok	ok
-clamp	ok	ok	ok	ok
 clamp_f64	ok	ok	ok	ok
+clamp_i64	ok	ok	ok	ok
 clamp_in	ok	ok	ok	ok
+clamp_u64	ok	ok	ok	ok
 closest_base10	ok	ok	ok	ok
 closest_binomial	ok	ok	ok	ok
 closest_decade	ok	ok	ok	ok
@@ -96,7 +104,6 @@ f64_mul	ok	ok	ok	ok
 f64_ne	ok	ok	ok	ok
 f64_neg	ok	ok	ok	ok
 f64_sub	ok	ok	ok	ok
-f64_to_u64	ok	ok	ok	ok
 fair_coin	ok	ok	ok	ok
 fft_analyze	ok	ok	ok	ok
 file_line_at	ok	ok	ok	ok
@@ -107,7 +114,7 @@ floor_base10	ok	ok	ok	ok
 floor_binomial	ok	ok	ok	ok
 floor_decade	ok	ok	ok	ok
 floor_fibonacci	ok	ok	ok	ok
-floor_to_u64	ok	ok	ok	ok
+floor_u64	ok	ok	ok	ok
 format_f64	ok	ok	ok	ok
 format_u64	ok	ok	ok	ok
 fractal_noise_1d	ok	ok	ok	ok
@@ -147,14 +154,12 @@ icd_exponential	ok	ok	ok	ok
 icd_normal	ok	ok	ok	ok
 identity	ok	ok	ok	ok
 idx_of	ok	ok	ok	ok
-in_range	ok	ok	ok	ok
 inspect	ok	ok	ok	ok
 interleave	ok	ok	ok	ok
 inv_lerp	ok	ok	ok	ok
-is_one_of	ok	ok	ok	ok
-is_positive	ok	ok	ok	ok
 is_stable	ok	ok	ok	ok
 json_array	ok	ok	ok	ok
+json_eq	ok	ok	ok	ok
 json_field	ok	ok	ok	ok
 json_merge	ok	ok	ok	ok
 json_object	ok	ok	ok	ok
@@ -174,7 +179,6 @@ log_debug	ok	ok	ok	ok
 log_error	ok	ok	ok	ok
 log_info	ok	ok	ok	ok
 log_warn	ok	ok	ok	ok
-matches	ok	ok	ok	ok
 max_f64	ok	ok	ok	ok
 max_i64	ok	ok	ok	ok
 max_u64	ok	ok	ok	ok
@@ -204,7 +208,9 @@ perlin_2d	ok	ok	ok	ok
 pick	ok	ok	ok	ok
 pow	ok	ok	ok	ok
 printf	ok	ok	ok	ok
-product	ok	ok	ok	ok
+product_f64	ok	ok	ok	ok
+product_i64	ok	ok	ok	ok
+product_u64	ok	ok	ok	ok
 quantize	ok	ok	ok	ok
 random_bool	ok	ok	ok	ok
 random_bytes	ok	ok	ok	ok
@@ -249,11 +255,9 @@ regex_extract	ok	ok	ok	ok
 regex_match	ok	ok	ok	ok
 regex_replace	ok	ok	ok	ok
 remap	ok	ok	ok	ok
-required	ok	ok	ok	ok
 round_ceiling	ok	ok	ok	ok
 round_floor	ok	ok	ok	ok
 round_nearest	ok	ok	ok	ok
-round_to_u64	ok	ok	ok	ok
 round_u64	ok	ok	ok	ok
 scale_range	ok	ok	ok	ok
 scatter	ok	ok	ok	ok
@@ -269,6 +273,7 @@ select_str_on_bool	ok	ok	ok	ok
 select_str_on_u64	ok	ok	ok	ok
 select_u64_on_bool	ok	ok	ok	ok
 select_u64_on_u64	ok	ok	ok	ok
+select_value	ok	ok	ok	ok
 set_or_get	ok	ok	ok	ok
 sha256	ok	ok	ok	ok
 shuffle	ok	ok	ok	ok
@@ -280,7 +285,11 @@ start_of	ok	ok	ok	ok
 str_concat	ok	ok	ok	ok
 str_digit_suffix	ok	ok	ok	ok
 str_eq	ok	ok	ok	ok
+str_ge	ok	ok	ok	ok
+str_gt	ok	ok	ok	ok
+str_le	ok	ok	ok	ok
 str_lower	ok	ok	ok	ok
+str_lt	ok	ok	ok	ok
 str_ne	ok	ok	ok	ok
 str_to_json	ok	ok	ok	ok
 str_to_u64	ok	ok	ok	ok
@@ -292,7 +301,9 @@ str_to_vec_str	ok	ok	ok	ok
 str_upper	ok	ok	ok	ok
 streamer	ok	ok	ok	ok
 subdivide	ok	ok	ok	ok
-sum	ok	ok	ok	ok
+sum_f64	ok	ok	ok	ok
+sum_i64	ok	ok	ok	ok
+sum_u64	ok	ok	ok	ok
 tan	ok	ok	ok	ok
 this_or	ok	ok	ok	ok
 thread_id	ok	ok	ok	ok
@@ -429,7 +440,6 @@ vec_to_reg_f32	ok	ok	ok	ok
 weighted_pick	ok	ok	ok	ok
 weighted_strings	ok	ok	ok	ok
 weighted_u64	ok	ok	ok	ok
-xxh3	ok	ok	ok	ok
 xxhash3	ok	ok	ok	ok
 xxhash3_vec	ok	ok	ok	ok
 zero_pad_u64	ok	ok	ok	ok

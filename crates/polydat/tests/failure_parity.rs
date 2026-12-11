@@ -6,8 +6,8 @@
 //! enriches a node's panic with the node's name, the outputs it
 //! feeds, the program's context, and the input values; a compiled
 //! kernel catches the step's panic at the step boundary and enriches
-//! it the same way. Only the `panicked at` line differs, since it
-//! names the code that raised the panic, which is the engine's own.
+//! it the same way, to the byte: no engine names a source location of
+//! its own, since native code that fails in an inline check has none.
 
 use polydat::dsl::compile::compile_polydat_to_assembler;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
@@ -36,14 +36,6 @@ fn payload_text(p: Box<dyn std::any::Any + Send>) -> String {
         .cloned()
         .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_else(|| "<non-string payload>".into())
-}
-
-/// The message without its `panicked at` line.
-fn without_location(msg: &str) -> String {
-    msg.lines()
-        .filter(|l| !l.trim_start().starts_with("↳ panicked at"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Compile on `engine`, drive with `drive`, pull every output; the
@@ -81,7 +73,8 @@ fn failure_with(
 }
 
 /// Every engine that accepts the program fails with the interpreter's
-/// message, location aside, and the message carries the attribution.
+/// message, byte for byte, and the message carries the attribution and
+/// no source location.
 fn assert_same_failure(src: &str, drive: &dyn Fn(&mut dyn Kernel), expect: &[&str]) {
     let want = failure(src, Engine::Interpreter(JitMode::Off), drive)
         .expect("the interpreter runs everything");
@@ -89,16 +82,15 @@ fn assert_same_failure(src: &str, drive: &dyn Fn(&mut dyn Kernel), expect: &[&st
         assert!(want.contains(e), "interpreter message lacks {e:?}:\n{want}");
     }
     assert!(
-        want.contains("↳ panicked at"),
-        "interpreter message lacks the location:\n{want}"
+        !want.contains("panicked at"),
+        "the interpreter's message names a source location:\n{want}"
     );
     for engine in engines() {
         let Some(got) = failure(src, engine, drive) else {
             continue;
         };
         assert_eq!(
-            without_location(&got),
-            without_location(&want),
+            got, want,
             "{engine} reports the failure differently from the interpreter"
         );
     }
@@ -106,13 +98,14 @@ fn assert_same_failure(src: &str, drive: &dyn Fn(&mut dyn Kernel), expect: &[&st
 
 #[test]
 fn a_predicate_violation_reads_the_same_on_every_engine() {
-    let src = "input cycle: u64\ndoubled := mul(cycle, 2)\nchecked := in_range(doubled, 0, 5)\n";
+    let src =
+        "input cycle: u64\ndoubled := mul(cycle, 2)\nchecked := assert_in_range(doubled, 0, 5)\n";
     assert_same_failure(
         src,
         &|k| k.set_inputs(&[10]),
         &[
-            "in_range",
-            "↳ in node `in_range` (output checked)",
+            "assert_in_range",
+            "↳ in node `assert_in_range` (output checked)",
             "↳ inputs: [[0]=U64(20)]",
         ],
     );
@@ -138,14 +131,14 @@ fn a_string_coercion_failure_reads_the_same_on_every_engine() {
 
 #[test]
 fn the_attribution_names_the_context_and_the_original_message() {
-    let src = "input cycle: u64\nchecked := in_range(cycle, 0, 5)\n";
+    let src = "input cycle: u64\nchecked := assert_in_range(cycle, 0, 5)\n";
     for engine in engines() {
         let Some(got) = failure(src, engine, &|k| k.set_inputs(&[7])) else {
             continue;
         };
         let first = got.lines().next().unwrap_or("");
         assert!(
-            first.starts_with("in_range: value 7 outside [0, 5]"),
+            first.starts_with("assert_in_range: value 7 outside [0, 5]"),
             "{engine}: the original message is not first:\n{got}"
         );
         assert!(
@@ -162,7 +155,8 @@ fn the_attribution_names_the_context_and_the_original_message() {
 #[cfg(feature = "jit")]
 #[test]
 fn a_cone_names_the_member_that_failed() {
-    let src = "input cycle: u64\ndoubled := mul(cycle, 2)\nchecked := in_range(doubled, 0, 5)\n";
+    let src =
+        "input cycle: u64\ndoubled := mul(cycle, 2)\nchecked := assert_in_range(doubled, 0, 5)\n";
     let got = failure_with(
         src,
         Engine::Interpreter(JitMode::Force),
@@ -171,8 +165,8 @@ fn a_cone_names_the_member_that_failed() {
     )
     .expect("the interpreter runs everything");
     for e in [
-        "in_range: value 20 outside [0, 5]",
-        "↳ in node `in_range` (output checked) while evaluating (polydat)",
+        "assert_in_range: value 20 outside [0, 5]",
+        "↳ in node `assert_in_range` (output checked) while evaluating (polydat)",
         "↳ inputs: [[0]=U64(20)]",
     ] {
         assert!(got.contains(e), "cone failure lacks {e:?}:\n{got}");
@@ -195,13 +189,11 @@ fn a_cone_names_the_member_that_failed() {
 /// with the same sentence on every engine — and that sentence is a
 /// diagnosis, not a crash report.
 ///
-/// Evaluation failures keep the `panicked at` line, and the module doc
-/// above says why: it names the code that raised, which is the engine's
-/// own. A build failure is a different thing. The reason is a property
-/// of the program (`bad spec 's97'`), the user has none of polydat's
-/// source, and a file and line there reads as an internal defect. No
-/// engine carries one, so the same program fails one way on every
-/// engine: `ConstantFold`, an error and never a panic.
+/// The reason is a property of the program (`bad spec 's97'`), the user
+/// has none of polydat's source, and a file and line there would read
+/// as an internal defect. No engine carries one, at build or at
+/// evaluation, so the same program fails one way on every engine:
+/// `ConstantFold`, an error and never a panic.
 #[test]
 fn a_fold_failure_reads_the_same_on_every_engine() {
     let src = "p := partitions(\"s97\")\n";
@@ -275,7 +267,7 @@ fn inverted_literal_clamp_bounds_are_refused_on_every_engine() {
         ),
         (
             "input cycle: u64\nb := clamp(cycle, 53, 20)\n",
-            "bad constant clamp: min (53) must be <= max (20)",
+            "bad constant clamp_u64: min (53) must be <= max (20)",
         ),
     ] {
         for (engine, mode) in clamp_engines() {
@@ -331,7 +323,7 @@ fn ordered_clamp_bounds_answer_alike_on_every_engine() {
 #[test]
 fn a_directly_built_clamp_with_inverted_bounds_fails_alike_on_every_engine() {
     use polydat::compile::assembly::{PolydatAssembler, WireRef};
-    use polydat::library::arithmetic::Clamp;
+    use polydat::library::arithmetic::ClampU64;
     use polydat::library::sampling::icd::{ClampF64, UnitInterval};
 
     type Build = fn() -> PolydatAssembler;
@@ -360,7 +352,7 @@ fn a_directly_built_clamp_with_inverted_bounds_fails_alike_on_every_engine() {
         let mut asm = PolydatAssembler::new(vec!["cycle".into()]);
         asm.add_node(
             "c",
-            Box::new(Clamp::new(53, 20)),
+            Box::new(ClampU64::new(53, 20)),
             vec![WireRef::input("cycle")],
         );
         asm.add_output("out", WireRef::node("c"));
@@ -386,7 +378,7 @@ fn a_directly_built_clamp_with_inverted_bounds_fails_alike_on_every_engine() {
             }));
             let got = match r {
                 Ok(v) => panic!("{label} on {engine} ({mode:?}) answered {v:?}"),
-                Err(p) => without_location(&payload_text(p)),
+                Err(p) => payload_text(p),
             };
             assert!(
                 got.contains(expect),
@@ -399,6 +391,146 @@ fn a_directly_built_clamp_with_inverted_bounds_fails_alike_on_every_engine() {
                     "{label}: {engine} ({mode:?}) reports the failure differently"
                 ),
             }
+        }
+    }
+}
+
+/// Every engine and mode a build offers, the interpreter under each
+/// cone mode among them.
+fn every_engine_and_mode() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for m in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+    ] {
+        all.push(Engine::Closures(m));
+        if m != Provenance::Push {
+            all.push(Engine::Native(m));
+        }
+    }
+    if cfg!(feature = "jit") {
+        all.push(Engine::PureNative(Provenance::Raw));
+        all.push(Engine::PureNative(Provenance::PushPull));
+    }
+    all
+}
+
+/// A read a test makes, by its label.
+type Read<'a> = (&'a str, &'a dyn Fn(&mut dyn Kernel));
+
+/// The message of the first read of `read` on `engine` after `drive`,
+/// which must fail.
+fn first_failure(
+    src: &str,
+    engine: Engine,
+    drive: &dyn Fn(&mut dyn Kernel),
+    read: &dyn Fn(&mut dyn Kernel),
+) -> String {
+    let mut k = polydat::dsl::compile::compile_polydat_with(src, engine)
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    drive(&mut *k);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&mut *k)));
+    match r {
+        Ok(()) => panic!("{engine}: the read did not fail"),
+        Err(p) => payload_text(p),
+    }
+}
+
+/// When two nodes fail in one read, every engine reports the same one:
+/// the failing node first in the program's canonical order, which is
+/// declaration order where the wiring allows (engines.md §3.4). The
+/// interpreter's pull reaches nodes by recursion, operands in port
+/// order, and a compiled engine runs its steps and fused units in an
+/// order of its own; neither decides which failure is reported. Here
+/// `p` is `x`'s first operand and `q` is declared first, so the
+/// recursion meets `p` first and the report is still `q`'s, whether
+/// the read is a pull of `x`, a pull of every output, `eval`, or a read
+/// of a set.
+#[test]
+fn of_two_failures_every_engine_reports_the_first_in_canonical_order() {
+    use polydat::ast::Value;
+    let src = "input cycle: u64\n\
+        extern v: vec_f64\n\
+        extern w: vec_f64\n\
+        q := vec_add_f64(v, w)\n\
+        p := vec_dot_f64(v, w)\n\
+        x := p + vec_len_f64(q)\n";
+    let drive = |k: &mut dyn Kernel| {
+        k.set_input(
+            "v",
+            Value::VecF64(polydat::ast::SliceArc::from_vec(vec![1.0])),
+        )
+        .unwrap();
+        k.set_input(
+            "w",
+            Value::VecF64(polydat::ast::SliceArc::from_vec(vec![1.0, 2.0])),
+        )
+        .unwrap();
+        k.set_inputs(&[3]);
+    };
+    let reads: [Read; 4] = [
+        ("a pull of x", &|k| {
+            let _ = k.pull("x");
+        }),
+        ("a pull of every output", &|k| {
+            for o in k.output_names() {
+                let _ = k.pull(&o);
+            }
+        }),
+        ("eval", &|k| k.eval()),
+        ("a read of a set", &|k| {
+            let mut accessor =
+                polydat::kernel::Accessor::bind(k, &["x", "p"]).expect("its outputs");
+            let mut row = Vec::new();
+            accessor.pull_into(&mut row);
+        }),
+    ];
+    for (label, read) in reads {
+        let want = first_failure(src, Engine::Interpreter(JitMode::Off), &drive, read);
+        assert!(
+            want.contains("in node `vec_add_f64` (output q)"),
+            "{label}: the interpreter reports another node:\n{want}"
+        );
+        for engine in every_engine_and_mode() {
+            let got = first_failure(src, engine, &drive, read);
+            assert_eq!(got, want, "{label} on {engine}");
+        }
+    }
+}
+
+/// The same over two chains a compiled engine or a cone fuses: `a`'s
+/// is declared first and fails at its last node, `b`'s fails too, and
+/// `c` reads `b` first; every engine reports `a`'s, the first in the
+/// canonical order, whichever chain it reached or ran first.
+#[test]
+fn of_two_failing_chains_every_engine_reports_the_first_declared() {
+    let src = "input cycle: u64\n\
+        extern s: u64 = 9223372036854775807\n\
+        a := to_i64(hash(cycle) % 2 + s + 1)\n\
+        b := to_i64(cycle + s)\n\
+        c := b + a\n";
+    let drive = |k: &mut dyn Kernel| k.set_inputs(&[5]);
+    let reads: [Read; 2] = [
+        ("a pull of c", &|k| {
+            let _ = k.pull("c");
+        }),
+        ("eval", &|k| k.eval()),
+    ];
+    for (label, read) in reads {
+        let want = first_failure(src, Engine::Interpreter(JitMode::Off), &drive, read);
+        assert!(
+            want.contains("(output a)"),
+            "{label}: the interpreter reports another node:\n{want}"
+        );
+        for engine in every_engine_and_mode() {
+            let got = first_failure(src, engine, &drive, read);
+            assert_eq!(got, want, "{label} on {engine}");
         }
     }
 }

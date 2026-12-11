@@ -8,6 +8,7 @@
 
 use polydat::ast::PortType;
 use polydat::dsl::compile_polydat_interpreter;
+use polydat::kernel::Kernel as _;
 use polydat::kernel::{InputKind, PolydatProgram};
 
 fn compile(src: &str) -> polydat::kernel::PolydatKernel {
@@ -256,12 +257,12 @@ fn over_naming_a_non_partition_wire_is_a_compile_error() {
         "input cycle: u64\nfor k in 1..3 {\n    cursor rows = range(0, 100) over k\n    v := rows.ordinal\n}\n",
     )
     .unwrap_err();
-    assert!(err.to_string().contains("`over` names a U64 wire"), "{err}");
+    assert!(err.to_string().contains("`over` names a u64 wire"), "{err}");
     let err = compile_polydat_interpreter(
         "input cycle: u64\ncursor rows = range(0, 100) over 42\nv := rows.ordinal\n",
     )
     .unwrap_err();
-    assert!(err.to_string().contains("`over` names a U64 wire"), "{err}");
+    assert!(err.to_string().contains("`over` names a u64 wire"), "{err}");
 }
 
 /// A cursor's `partitions` projection as a `for` source

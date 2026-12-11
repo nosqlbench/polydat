@@ -82,7 +82,8 @@ impl SourceContext {
 /// binder could not build under its parent. An import's type and modifier are
 /// checked by the compiler and the kernel's slot types, not here
 /// (subcontext_construction.md §2.2).
-#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContractViolation {
     /// Rule 1 — Import resolution: an artifact import has no
     /// matching parent export.
@@ -115,8 +116,12 @@ pub enum ContractViolation {
     },
     /// Polydat compile-time error — the body failed to compile (most
     /// commonly an unbound identifier: a free identifier in the body
-    /// that no import, parent name, or local binding supplies).
-    Compile(String),
+    /// that no import, parent name, or local binding supplies). The
+    /// compiler's error, as a compile entry point returns it: a source
+    /// that does not lex or parse, or a module the builder cannot form,
+    /// is [`KernelError::Source`](crate::KernelError::Source) with the
+    /// front end's message.
+    Compile(std::sync::Arc<crate::KernelError>),
     /// L2.f strict-mode hardening: an intermediate-layer
     /// `const` binding's initialization yielded
     /// `Value::None`, and the build was running with strict
@@ -184,10 +189,71 @@ impl std::fmt::Display for ContractViolation {
     }
 }
 
+impl ContractViolation {
+    /// A [`Self::Compile`] of a source the front end refused, or of a
+    /// module the builder could not form, with its message.
+    pub(crate) fn source(message: impl Into<String>) -> Self {
+        Self::Compile(std::sync::Arc::new(crate::KernelError::Source(
+            message.into(),
+        )))
+    }
+
+    /// A [`Self::Compile`] of the compiler's error.
+    pub(crate) fn compile(error: crate::KernelError) -> Self {
+        Self::Compile(std::sync::Arc::new(error))
+    }
+}
+
 impl From<crate::KernelError> for ContractViolation {
     fn from(e: crate::KernelError) -> Self {
         Self::Bind(std::sync::Arc::new(e))
     }
 }
 
-impl std::error::Error for ContractViolation {}
+impl std::error::Error for ContractViolation {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bind(e) => Some(e.as_ref()),
+            Self::Compile(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// Why [`PolydatMatterBuilder::build`](super::PolydatMatterBuilder::build)
+/// made no matter: matter is exactly one of a source, a statement list
+/// or a compiled program.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatterError {
+    /// No form was set.
+    NoForm,
+    /// More than one form was set.
+    MultipleForms {
+        /// The forms set, of `source`, `statements` and `program`.
+        forms: Vec<&'static str>,
+    },
+}
+
+impl std::fmt::Display for MatterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MatterError::NoForm => f.write_str(
+                "PolydatMatter::builder: no input form set (use .source / .statements / .program)",
+            ),
+            MatterError::MultipleForms { forms } => write!(
+                f,
+                "PolydatMatter::builder: multiple input forms set ({}); choose exactly one",
+                forms.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MatterError {}
+
+impl From<MatterError> for String {
+    fn from(e: MatterError) -> Self {
+        e.to_string()
+    }
+}

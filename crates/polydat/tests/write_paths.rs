@@ -286,7 +286,7 @@ fn set_cursor_needs_a_declared_cursor() {
             .set_cursor("foo", &whole_extent_partition(10))
             .expect_err("no cursor named foo");
         assert!(
-            matches!(&err, WriteError::UnknownWire { key, .. } if key == "foo"),
+            matches!(&err, WriteError::UnknownWire { name: key, .. } if key == "foo"),
             "{engine}: {err:?}"
         );
         assert_eq!(
@@ -297,20 +297,26 @@ fn set_cursor_needs_a_declared_cursor() {
     }
 }
 
-// ── The interpreter clips at the coordinates (W7b) ────────────────
+// ── The interpreter writes only the coordinates (W7b) ─────────────
 
 /// The interpreter's kernel writes the coordinates of a flat list and
-/// no further: a value past them would land in an extern. A list longer
-/// than the coordinates takes the interpreter's state's own write of the
-/// flat form. (`polydat-core`'s own tests hold the provenance-scan state
-/// it is measured against to the same.)
+/// no further: a value past them would land in an extern, so a list
+/// longer than the coordinates is refused before anything is written,
+/// as on every engine. (`polydat-core`'s own tests hold the
+/// provenance-scan state it is measured against to writing the
+/// coordinates alone.)
 #[test]
 fn raw_state_writes_only_coordinates() {
     let source = "input a: u64\nextern e: u64 = 7\nout := e\n";
     let mut k = polydat::dsl::compile_polydat_interpreter(source).expect("builds");
-    k.set_inputs(&[1, 2]);
-    assert_eq!(Kernel::input_value(&k, "a"), Some(Value::U64(1)));
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        k.set_inputs(&[1, 2]);
+    }));
+    assert!(refused.is_err(), "a list longer than the coordinates");
+    assert_eq!(Kernel::input_value(&k, "a"), Some(Value::U64(0)));
     assert_eq!(Kernel::input_value(&k, "e"), Some(Value::U64(7)));
+    k.set_inputs(&[1]);
+    assert_eq!(Kernel::input_value(&k, "a"), Some(Value::U64(1)));
     assert_eq!(k.pull_ref("out"), &Value::U64(7));
 }
 

@@ -91,7 +91,7 @@ pub fn assign_values(
 /// every input the author left untyped. A name that is not a top-level
 /// `extern` is an error: a coordinate is positioned with `set_inputs`
 /// and never varies in type.
-pub fn convert_input(file: &mut PolydatFile, name: &str) -> Result<(), String> {
+pub fn convert_input(file: &mut PolydatFile, name: &str) -> Result<(), TransformError> {
     for stmt in &mut file.statements {
         if let Statement::ExternPort(port) = stmt
             && port.name == name
@@ -100,22 +100,70 @@ pub fn convert_input(file: &mut PolydatFile, name: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    let externs: Vec<&str> = file
+    let known: Vec<String> = file
         .statements
         .iter()
         .filter_map(|s| match s {
-            Statement::ExternPort(p) => Some(p.name.as_str()),
+            Statement::ExternPort(p) => Some(p.name.clone()),
             _ => None,
         })
         .collect();
-    Err(format!(
-        "cannot convert '{name}': no extern by that name; declared externs: {}",
-        if externs.is_empty() {
-            "(none)".to_string()
-        } else {
-            externs.join(", ")
+    Err(TransformError::UnknownExtern {
+        name: name.to_string(),
+        known,
+    })
+}
+
+/// Why a transform of a parsed program refused it ([`convert_input`],
+/// [`add_tiles`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformError {
+    /// The program declares no top-level `extern` of the name. The same
+    /// fields as every unknown-name error: the name asked for, and the
+    /// names the program has.
+    UnknownExtern {
+        /// The name asked for.
+        name: String,
+        /// The program's top-level externs.
+        known: Vec<String>,
+    },
+    /// The program already declares a tile of the name, which a host tile
+    /// cannot replace.
+    DuplicateTile {
+        /// The tile's name.
+        name: String,
+    },
+}
+
+impl std::fmt::Display for TransformError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransformError::UnknownExtern { name, known } => write!(
+                f,
+                "cannot convert '{name}': no extern by that name; declared externs: {}",
+                if known.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+            TransformError::DuplicateTile { name } => write!(
+                f,
+                "the program already declares a tile named '{name}'; a host tile cannot \
+                 replace one the program declares. Rename the host tile, or rewrite \
+                 the declared one in place with `tile_named`."
+            ),
         }
-    ))
+    }
+}
+
+impl std::error::Error for TransformError {}
+
+impl From<TransformError> for String {
+    fn from(e: TransformError) -> Self {
+        e.to_string()
+    }
 }
 
 /// Split `name=value` text into its parts.
@@ -145,7 +193,7 @@ pub fn parse_assignment(text: &str) -> Result<(String, String), String> {
 /// it, rather than a second declaration for the compiler to resolve.
 /// The check reaches module and `for` bodies, so a host cannot shadow
 /// a nested tile without knowing it.
-pub fn add_tiles(file: &mut PolydatFile, tiles: Vec<TileDef>) -> Result<(), String> {
+pub fn add_tiles(file: &mut PolydatFile, tiles: Vec<TileDef>) -> Result<(), TransformError> {
     let mut declared: Vec<String> = Vec::new();
     each_tile::<std::convert::Infallible>(&mut file.statements, &mut |tile| {
         declared.push(tile.name.clone());
@@ -154,12 +202,9 @@ pub fn add_tiles(file: &mut PolydatFile, tiles: Vec<TileDef>) -> Result<(), Stri
     .expect("the closure never fails");
     for tile in &tiles {
         if declared.contains(&tile.name) {
-            return Err(format!(
-                "the program already declares a tile named '{}'; a host tile cannot \
-                 replace one the program declares. Rename the host tile, or rewrite \
-                 the declared one in place with `tile_named`.",
-                tile.name,
-            ));
+            return Err(TransformError::DuplicateTile {
+                name: tile.name.clone(),
+            });
         }
         declared.push(tile.name.clone());
     }

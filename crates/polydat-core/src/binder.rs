@@ -215,7 +215,7 @@ pub fn verify_against_kernel(
     binders: &[Binder],
     kernel: &crate::kernel::PolydatKernel,
 ) -> Result<(), Vec<BinderViolation>> {
-    use crate::kernel::Metadata;
+    use crate::kernel::{Kernel, Metadata};
     let violations = verify_binders(binders, |name: &str| {
         // Output first (most common: phase-scope bindings,
         // op-template binding outputs). Fall back to input
@@ -223,7 +223,7 @@ pub fn verify_against_kernel(
         // typed input slots).
         kernel
             .output_port_type(name)
-            .or_else(|| kernel.input_port_type(name))
+            .or_else(|| Kernel::input_port_type(kernel, name))
     });
     if violations.is_empty() {
         Ok(())

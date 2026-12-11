@@ -68,6 +68,10 @@ use crate::kernel::PolydatKernel;
 /// bits, whichever scope answers. A scope whose values are known by
 /// their variant (a host's own parameters, a tuple's elements) declares
 /// them [`PortType::Dyn`].
+///
+/// [`Self::lookup`] is the one read, on every scope: the interpreter's
+/// kernel, a kernel of any engine through [`KernelLookup`], a
+/// [`Layered`] view, [`NoScope`], and a host's own.
 pub trait Lookup {
     /// The value `name` denotes here, as its wire carries it, with the
     /// type the wire declares; `None` when the name resolves to nothing.
@@ -76,21 +80,38 @@ pub trait Lookup {
     /// The compile ledger of the program tree this scope belongs to:
     /// what a source or predicate that has to compile is charged to.
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger>;
-}
 
-impl dyn Lookup + '_ {
     /// The value `name` denotes here, read as its declared type reads it
     /// ([`DeclaredValue::into_untyped`]): an `f32` or `f16` is the `f64`
     /// holding its number, and every other value is itself. This is the
     /// read every source and predicate makes of a scope.
-    pub fn lookup(&self, name: &str) -> Option<Value> {
+    fn lookup(&self, name: &str) -> Option<Value> {
         self.lookup_declared(name).map(DeclaredValue::into_untyped)
     }
 }
 
 impl Lookup for PolydatKernel {
+    /// The canonical scope-aware read (scope_model.md §5): own-scope
+    /// folded outputs shadow inherited extern values, with
+    /// auto-passthrough outputs falling through to the input slot
+    /// transparently.
+    ///
+    /// Resolution order:
+    /// 1. Folded output buffer (compile-time constants).
+    /// 2. Cell-aware input read (covers extern values bound by the
+    ///    binder, auto-passthrough outputs from `input ...: u64` /
+    ///    `extern`, and `shared`-cell-backed slots — the cell is queried
+    ///    on every read so reads pick up writes from sibling kernels
+    ///    intrinsically).
+    ///
+    /// `None` when the name doesn't resolve in either tier or when the
+    /// resolved value is `Value::None` (unset). A dotted name follows the
+    /// field-access wire convention: `a.b` is the wire `a__b`.
+    ///
+    /// The value is declared with a constant's output type, or an
+    /// input's type as its readers see it.
     fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
-        PolydatKernel::lookup_declared(self, name)
+        self.scope_lookup_declared(name)
     }
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
         self.program().ledger()
@@ -116,15 +137,6 @@ impl<'a> KernelLookup<'a> {
     pub fn new(kernel: &'a dyn crate::kernel::Kernel) -> Self {
         KernelLookup(kernel)
     }
-
-    /// The value `name` denotes in the kernel, read as its declared type
-    /// reads it, as a source or a predicate reads it: the read of
-    /// `<dyn Lookup>::lookup`, so an `f32` or `f16` is the `f64`
-    /// holding its number. [`Lookup::lookup_declared`] gives the value
-    /// as the wire carries it.
-    pub fn lookup(&self, name: &str) -> Option<Value> {
-        (self as &dyn Lookup).lookup(name)
-    }
 }
 
 impl Lookup for KernelLookup<'_> {
@@ -149,7 +161,7 @@ impl Lookup for KernelLookup<'_> {
     fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
         let as_output =
             |v: Value| DeclaredValue::new(v, self.0.output_type(name).unwrap_or(PortType::Dyn));
-        if self.0.output_modifier(name) == crate::dsl::ast::BindingModifier::CONST
+        if self.0.output_modifier(name) == Some(crate::dsl::ast::BindingModifier::CONST)
             && let Some(v) = self.0.folded_value(crate::kernel::SEAL, name)
             && !matches!(v, Value::None)
         {
@@ -233,9 +245,17 @@ impl Lookup for NoScope {
 pub struct Layered<'a> {
     /// The bindings consulted first, in order, each a value known by
     /// its variant.
-    pub prefix: &'a [(String, Value)],
+    prefix: &'a [(String, Value)],
     /// Where every other name resolves.
-    pub inner: &'a dyn Lookup,
+    inner: &'a dyn Lookup,
+}
+
+impl<'a> Layered<'a> {
+    /// `prefix`, consulted first and in order, in front of `inner`,
+    /// where every other name resolves.
+    pub fn new(prefix: &'a [(String, Value)], inner: &'a dyn Lookup) -> Self {
+        Layered { prefix, inner }
+    }
 }
 
 impl Lookup for Layered<'_> {
@@ -277,26 +297,99 @@ pub fn interpolate_via_kernel(
     interpolate_with_lookup(text, |name| {
         kernel.lookup(name).map(|v| v.to_display_string())
     })
-    .map_err(|msg| classify_interpolate_error(text, msg))
+    .map_err(|e| match e {
+        InterpolationError::Unresolved { name, .. } => {
+            crate::dsl::compile::EmbeddingError::UnresolvedPlaceholder {
+                name,
+                source: text.to_string(),
+            }
+        }
+        // A text that does not stabilise or does not scan is text that
+        // could not be read as a template.
+        other => crate::dsl::compile::EmbeddingError::Parse {
+            source: text.to_string(),
+            message: other.to_string(),
+            position: other.position(),
+        },
+    })
 }
 
-fn classify_interpolate_error(text: &str, msg: String) -> crate::dsl::compile::EmbeddingError {
-    // "interpolation: unresolved placeholder '{name}' in '...'"
-    if let Some(rest) = msg.strip_prefix("interpolation: unresolved placeholder '{")
-        && let Some(end) = rest.find('}')
-    {
-        let name = rest[..end].to_string();
-        return crate::dsl::compile::EmbeddingError::UnresolvedPlaceholder {
-            name,
-            source: text.to_string(),
-        };
+/// Why [`interpolate_with_lookup`] substituted nothing.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterpolationError {
+    /// A placeholder survived every round: no binding names it.
+    Unresolved {
+        /// The placeholder's name.
+        name: String,
+        /// The text interpolated.
+        text: String,
+    },
+    /// Substitution did not stabilise in the round cap: the
+    /// placeholders are cyclic.
+    Cyclic {
+        /// The text interpolated.
+        text: String,
+        /// The rounds run.
+        rounds: usize,
+    },
+    /// A `{` has no `}` after it.
+    Unmatched {
+        /// The text as it stood when the brace was found.
+        text: String,
+        /// The byte offset of the brace in it.
+        at: usize,
+    },
+    /// A placeholder has an empty body, `{}`.
+    Empty {
+        /// The text as it stood when the placeholder was found.
+        text: String,
+    },
+}
+
+impl InterpolationError {
+    /// The byte offset of the error in the text, where the error has one.
+    pub fn position(&self) -> Option<usize> {
+        match self {
+            InterpolationError::Unmatched { at, .. } => Some(*at),
+            _ => None,
+        }
     }
-    // Cyclic placeholder fall-through: classify as Parse since
-    // the text didn't stabilise.
-    crate::dsl::compile::EmbeddingError::Parse {
-        source: text.to_string(),
-        message: msg,
-        position: None,
+}
+
+impl std::fmt::Display for InterpolationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InterpolationError::Unresolved { name, text } => write!(
+                f,
+                "interpolation: unresolved placeholder '{{{name}}}' in '{text}' — \
+                 not bound by any outer for_each var or workload param. \
+                 Use \\{{ \\}} to write literal braces."
+            ),
+            InterpolationError::Cyclic { text, rounds } => write!(
+                f,
+                "interpolation: '{text}' did not stabilize in {rounds} rounds — \
+                 cyclic placeholders?"
+            ),
+            InterpolationError::Unmatched { text, at } => write!(
+                f,
+                "interpolation: unmatched '{{' in '{text}' starting at byte {at} — \
+                 write \\{{ for a literal opening brace"
+            ),
+            InterpolationError::Empty { text } => write!(
+                f,
+                "interpolation: empty placeholder '{{}}' in '{text}' — \
+                 write \\{{\\}} for literal braces"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InterpolationError {}
+
+impl From<InterpolationError> for String {
+    fn from(e: InterpolationError) -> Self {
+        e.to_string()
     }
 }
 
@@ -307,7 +400,7 @@ fn classify_interpolate_error(text: &str, msg: String) -> crate::dsl::compile::E
 /// Public so callers like the synthesis-time clause probe can
 /// compose their own lookup (parent kernel + workload params +
 /// clause probes) without reimplementing the iterative loop.
-pub fn interpolate_with_lookup<F>(text: &str, lookup: F) -> Result<String, String>
+pub fn interpolate_with_lookup<F>(text: &str, lookup: F) -> Result<String, InterpolationError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -325,18 +418,17 @@ where
             break;
         }
         if round == ROUND_HARD {
-            return Err(format!(
-                "interpolation: '{text}' did not stabilize in {ROUND_HARD} rounds — \
-                 cyclic placeholders?"
-            ));
+            return Err(InterpolationError::Cyclic {
+                text: text.to_string(),
+                rounds: ROUND_HARD,
+            });
         }
     }
     if let Some(unresolved) = first_unresolved(&s) {
-        return Err(format!(
-            "interpolation: unresolved placeholder '{{{unresolved}}}' in '{text}' — \
-             not bound by any outer for_each var or workload param. \
-             Use \\{{ \\}} to write literal braces."
-        ));
+        return Err(InterpolationError::Unresolved {
+            name: unresolved.to_string(),
+            text: text.to_string(),
+        });
     }
     Ok(unescape(&s))
 }
@@ -414,7 +506,7 @@ pub const OPERAND_PREFIX: &str = "__operand_";
 ///
 /// A placeholder is a whole operand when it stands outside a quoted
 /// string and no character of a larger token touches it: in
-/// `f({size}, 1)` and `{n} + 1` it is one, and in `x_{size}`,
+/// `f({size}, 1)`, `{n} + 1` and a range's `0..{n}` it is one, and in `x_{size}`,
 /// `{a}.{b}` and `"{size}"` it is not. A whole operand whose name
 /// (composed from its leaves first, for `{a_{b}}`) is bound is replaced
 /// by a name of its own, `__operand_<i>`, bound to the value, so the
@@ -426,7 +518,7 @@ pub const OPERAND_PREFIX: &str = "__operand_";
 /// [`interpolate_with_lookup`] does, and a whole operand whose name is
 /// not bound is left to that rule, so an unresolved name is reported
 /// the same way.
-pub fn bind_operands<F>(text: &str, lookup: F) -> Result<BoundOperands, String>
+pub fn bind_operands<F>(text: &str, lookup: F) -> Result<BoundOperands, InterpolationError>
 where
     F: Fn(&str) -> Option<Value>,
 {
@@ -444,13 +536,18 @@ where
     // A piece that fails is reported as the whole text's failure, which
     // names the text the author wrote.
     let whole_text_error = || match interpolate_with_lookup(text, as_text) {
-        Err(message) => message,
-        Ok(_) => format!("interpolation: '{text}' could not be read"),
+        Err(error) => error,
+        // A piece of the text failed where the whole did not: the piece's
+        // brace, which the whole closes, is the one unmatched.
+        Ok(_) => InterpolationError::Unmatched {
+            text: text.to_string(),
+            at: 0,
+        },
     };
     // A piece with no brace and no backslash has nothing to substitute
     // or unescape, and is itself.
     let plain = |piece: &str| !piece.contains(['{', '}', '\\']);
-    let push_piece = |out: &mut String, piece: &str| -> Result<(), String> {
+    let push_piece = |out: &mut String, piece: &str| -> Result<(), InterpolationError> {
         if plain(piece) {
             out.push_str(piece);
         } else {
@@ -556,14 +653,44 @@ fn operand_spans(text: &str) -> Vec<std::ops::Range<usize>> {
         let Some(close) = close else {
             break;
         };
-        let before = text[..i].chars().next_back();
-        let after = text[close + 1..].chars().next();
+        // A range's `..` (and `..=`) is an operator, not a path's dot,
+        // so `0..{n}` and `{a}..{b}` take whole operands.
+        let before = match text[..i].strip_suffix("..") {
+            Some(_) => None,
+            None => text[..i].chars().next_back(),
+        };
+        let after = match text[close + 1..].strip_prefix("..") {
+            Some(_) => None,
+            None => text[close + 1..].chars().next(),
+        };
         if !before.is_some_and(joins) && !after.is_some_and(joins) && close > i + 1 {
             spans.push(i..close + 1);
         }
         i = close + 1;
     }
     spans
+}
+
+/// `text` with each placeholder that is a whole operand
+/// ([`bind_operands`]) and names one name, `{n}` in `fib({n})` or
+/// `{n} + 1`, written as that bare name, `fib(n)` and `n + 1`: the
+/// expression the operand reads, as the language writes it, for a
+/// reader that types an expression rather than evaluating it. A
+/// composed placeholder (`{a_{b}}`) and one inside a string or beside
+/// a larger token are left as written.
+pub fn unbrace_operands(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for span in operand_spans(text) {
+        let body = text[span.start + 1..span.end - 1].trim();
+        if is_name_path(body) {
+            out.push_str(&text[at..span.start]);
+            out.push_str(body);
+            at = span.end;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Extract every leaf `{name}` placeholder mentioned inside
@@ -628,7 +755,7 @@ pub fn collect_string_interp_refs(src: &str, refs: &mut HashSet<String>) {
 /// resolved value via the supplied `lookup` closure. Returns
 /// `Ok(true)` if any replacement happened, `Ok(false)` if the
 /// pass was a no-op (fixed point reached).
-fn one_pass<F>(s: &mut String, lookup: &F) -> Result<bool, String>
+fn one_pass<F>(s: &mut String, lookup: &F) -> Result<bool, InterpolationError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -672,19 +799,15 @@ where
                 continue;
             }
             let Some(end_idx) = end else {
-                return Err(format!(
-                    "interpolation: unmatched '{{' in '{s}' starting at byte {i} — \
-                     write \\{{ for a literal opening brace"
-                ));
+                return Err(InterpolationError::Unmatched {
+                    text: s.clone(),
+                    at: i,
+                });
             };
-            let name = std::str::from_utf8(&bytes[i + 1..end_idx])
-                .map_err(|e| format!("interpolation: non-utf8 placeholder in '{s}': {e}"))?
-                .to_string();
+            // Between two ASCII braces of a `String`: always UTF-8.
+            let name = s[i + 1..end_idx].to_string();
             if name.is_empty() {
-                return Err(format!(
-                    "interpolation: empty placeholder '{{}}' in '{s}' — \
-                     write \\{{\\}} for literal braces"
-                ));
+                return Err(InterpolationError::Empty { text: s.clone() });
             }
             let value = lookup(&name);
             let Some(value) = value else {
@@ -849,7 +972,7 @@ mod tests {
         // An unbound whole operand is reported as the text rule does.
         let err = bind_operands("f({nope}, {size})", lookup).unwrap_err();
         assert!(
-            err.starts_with(
+            err.to_string().starts_with(
                 "interpolation: unresolved placeholder '{nope}' in 'f({nope}, {size})'"
             ),
             "{err}"
@@ -896,7 +1019,7 @@ mod tests {
     fn interpolate_with_lookup_errors_on_unresolved() {
         let m = h(&[]);
         let err = interpolate_with_lookup("missing: {nope}", |n| m.get(n).cloned()).unwrap_err();
-        assert!(err.contains("unresolved placeholder"));
+        assert!(err.to_string().contains("unresolved placeholder"));
     }
 
     #[test]

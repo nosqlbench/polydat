@@ -152,14 +152,32 @@ fn random_string(
     out
 }
 
-/// Random boolean with probability of true.
+/// `random_bool(p)` — `true` with probability `p`, drawn from the
+/// thread's generator.
+///
+/// The nondeterministic twin of `coin_flip(input, p)`: the same
+/// parameter `p` (default `0.5`, a constant in `[0.0, 1.0]`, refused
+/// when the program is built otherwise) and the same comparison against
+/// the same threshold, with the next draw in place of `coin_flip`'s
+/// input.
 #[polydat::polydat_node(
     category = Probability,
     purity = Nondeterministic("thread-local PRNG"),
 )]
-fn random_bool(#[poly_default(0.5f64)] probability: polydat::derive_support::Const<f64>) -> bool {
-    let threshold = (probability.clamp(0.0, 1.0) * u64::MAX as f64) as u64;
-    next_u64() < threshold
+fn random_bool(
+    #[poly_default(0.5f64)]
+    #[constraint(RangeF64 { min: 0.0, max: 1.0 })]
+    p: polydat::derive_support::Const<f64>,
+    #[poly_const(coin_threshold, from = p)] threshold: &u64,
+) -> bool {
+    let _ = p; // read into `threshold` at construction
+    next_u64() < *threshold
+}
+
+/// The draw below which `random_bool(p)` is `true`: `p` of the word's
+/// range, as `coin_flip`'s threshold is.
+fn coin_threshold(p: f64) -> u64 {
+    (p * u64::MAX as f64) as u64
 }
 
 impl RandomString {

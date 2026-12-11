@@ -159,15 +159,6 @@ fn payload_text(p: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "<non-string payload>".into())
 }
 
-/// The message without its `panicked at` line, which names the code
-/// that raised the panic.
-fn without_location(msg: &str) -> String {
-    msg.lines()
-        .filter(|l| !l.trim_start().starts_with("↳ panicked at"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Clearing an extern after the build gives the un-fused answers from
 /// a fused run: `default_or` its fallback, `to_json` a `null`, the
 /// tile a `null` for its hole. Setting the extern again gives the
@@ -314,13 +305,13 @@ fn a_member_that_fails_in_the_typed_evaluation_is_named() {
         assert_ne!(k.pull("p"), Value::None, "{engine}: p with e set again");
         message
     };
-    let want = without_location(&failure(REFERENCE, false));
+    let want = failure(REFERENCE, false);
     assert!(want.contains("in node `__str_to_u64` (output p)"), "{want}");
     assert!(want.contains("Str(\"nope\")"), "{want}");
     for engine in engines() {
         for by_index in [false, true] {
             assert_eq!(
-                without_location(&failure(engine, by_index)),
+                failure(engine, by_index),
                 want,
                 "{engine}, by index: {by_index}"
             );
@@ -600,11 +591,15 @@ fn a_created_kernel_starts_with_the_program_s_nones() {
 /// catalog cannot convert.
 #[test]
 fn default_or_answers_a_value_of_its_output_s_type() {
-    let cases: [(&str, &str, Value); 4] = [
+    // A literal fallback is a value of the value's type where it is one
+    // (polydat_grammar.md §8): `1` an `f64` `1.0`, `-1` an `i64`.
+    let cases: [(&str, &str, Value); 6] = [
         ("extern rate: f64", "default_or(rate, 1)", Value::F64(1.0)),
-        ("extern b: bool", "default_or(b, 1)", Value::Bool(true)),
+        ("extern b: bool", "default_or(b, true)", Value::Bool(true)),
         ("extern s: str", "default_or(s, 5)", Value::Str("5".into())),
         ("extern w: u64", "default_or(w, 2 > 1)", Value::U64(1)),
+        ("extern i: i64", "default_or(i, -1)", Value::I64(-1)),
+        ("extern n: u8", "default_or(n, 7)", Value::U64(7)),
     ];
     for (decl, call, fallback) in cases {
         let source = format!("input cycle: u64\n{decl}\nscaled := {call}\n");
@@ -619,20 +614,33 @@ fn default_or_answers_a_value_of_its_output_s_type() {
         let mut k = kernel(source, engine);
         assert_eq!(k.pull("scaled"), Value::F64(2.5), "{engine}: set");
     }
-    // No catalog entry turns a string into an `f64` inside a graph.
-    let source = "input cycle: u64\nextern f: f64\nscaled := default_or(f, \"str\")\n";
+    // No catalog entry turns a string into an `f64` inside a graph, and
+    // no number is a `bool` (polydat_grammar.md §2.6, §7.2).
     let mut every = engines();
     if cfg!(feature = "jit") {
         every.push(Engine::PureNative(Provenance::Auto));
     }
-    for engine in every {
-        let refused = compile_polydat_with(source, engine)
-            .err()
-            .unwrap_or_else(|| panic!("{engine}: a str fallback for an f64 value builds"));
-        let message = refused.to_string();
-        assert!(
-            message.contains("str") && message.contains("f64"),
-            "{engine}: {message}"
-        );
+    for (source, from, to) in [
+        (
+            "input cycle: u64\nextern f: f64\nscaled := default_or(f, \"str\")\n",
+            "str",
+            "f64",
+        ),
+        (
+            "input cycle: u64\nextern b: bool\nscaled := default_or(b, 1)\n",
+            "u64",
+            "bool",
+        ),
+    ] {
+        for engine in &every {
+            let refused = compile_polydat_with(source, *engine)
+                .err()
+                .unwrap_or_else(|| panic!("{engine}: a {from} fallback for a {to} value builds"));
+            let message = refused.to_string();
+            assert!(
+                message.contains(from) && message.contains(to),
+                "{engine}: {message}"
+            );
+        }
     }
 }

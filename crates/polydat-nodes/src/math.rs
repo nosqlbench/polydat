@@ -42,9 +42,35 @@ fn sqrt(input: f64) -> f64 {
     input.sqrt()
 }
 
+/// `abs(x)` over a float: its magnitude, `-0.0` made `0.0` and a NaN a
+/// NaN.
+///
+/// `abs` is a name overloaded on its argument's operator family
+/// (polydat_grammar.md §6.2, `Overload::by_family`): `abs_i64` over
+/// integers `i64` holds, `abs_f64` beside a float. An unsigned integer
+/// is its own magnitude and has no form; `abs` of one is refused where
+/// it meets the `i64` port.
 #[polydat::polydat_node(category = Math)]
 fn abs_f64(input: f64) -> f64 {
     input.abs()
+}
+
+/// `abs(x)` over a signed integer: its magnitude. `i64::MIN` has none
+/// in `i64` and is itself, as two's complement negation wraps it, on
+/// every engine (`JitOp::AbsI64`, `iabs`).
+#[polydat::polydat_node(category = Math)]
+fn abs_i64(input: i64) -> i64 {
+    input.wrapping_abs()
+}
+
+polydat::inventory::submit! {
+    polydat::dsl::registry::Overload::by_family(
+        "abs",
+        &[
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::I64], "abs_i64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::F64], "abs_f64"),
+        ],
+    )
 }
 
 #[polydat::polydat_node(category = Math)]

@@ -13,6 +13,7 @@
 //! to rather than on `Engine::default()`.
 
 use polydat::dsl::traversal::BodySource;
+use polydat::kernel::Kernel as _;
 use polydat::{Engine, JitMode, Provenance};
 
 const BODY: &str = "input __tuple: u64\nextern k: u64\nn := u64_mul(k, 3)\n";

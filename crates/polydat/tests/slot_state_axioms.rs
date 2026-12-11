@@ -80,7 +80,7 @@ fn s5_skip_engines_match_raw_oracle() {
     // at 1.
     fn bind<'k>(
         k: &'k mut (dyn polydat::SlotKernel + 'k),
-    ) -> polydat::SlotReader<'k, dyn polydat::SlotKernel + 'k> {
+    ) -> polydat::SlotReader<&'k mut (dyn polydat::SlotKernel + 'k)> {
         polydat::SlotReader::bind(k, &["out", "vsum"]).expect("out, vsum")
     }
     let mut raw = bind(raw.as_mut());

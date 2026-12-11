@@ -88,13 +88,22 @@ fn coin_flip_jit_constants(node: &CoinFlip) -> Vec<u64> {
     vec![node.threshold]
 }
 
-/// Probabilistic boolean with a precomputed threshold from a
-/// const probability arg.
+/// `coin_flip(input, p)` — `true` when a uniformly distributed (hashed)
+/// `input` falls in the lowest `p` of the word's range, so with
+/// probability `p` over such inputs.
+///
+/// `random_bool(p)` is its nondeterministic twin: the same parameter
+/// `p` (default `0.5`, a constant in `[0.0, 1.0]`, refused when the
+/// program is built otherwise) and the same threshold, compared with
+/// the thread generator's next draw in place of `input`. The input is
+/// read as it is; `unfair_coin` hashes its input first.
 #[crate::polydat_node(category = Probability, jit_constants = coin_flip_jit_constants)]
 fn coin_flip(
     input: u64,
-    #[poly_default(0.5f64)] probability: crate::derive_support::Const<f64>,
-    #[poly_const(compute_threshold, from = probability)] threshold: &u64,
+    #[poly_default(0.5f64)]
+    #[constraint(RangeF64 { min: 0.0, max: 1.0 })]
+    p: crate::derive_support::Const<f64>,
+    #[poly_const(compute_threshold, from = p)] threshold: &u64,
 ) -> bool {
     input < *threshold
 }

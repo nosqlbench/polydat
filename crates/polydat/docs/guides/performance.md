@@ -276,13 +276,18 @@ polydat perf --config suite.toml --compare before.json
 
 A suite is TOML. Each `[[group]]` is one program, from `program` (a path
 relative to the suite file) or `source`, measured on each of its `engines`
-(`interpreter`, `interpreter-cones`, `closures`, `native`, `pure-native`).
+(`auto`, `interpreter`, `closures`, `native`, `pure-native`, the engines
+`polydat run --engine` names, each meaning what it means there).
 `outputs` lists what each cycle pulls, every output when it is left out;
 `cycle` names the input advanced each cycle, and `inputs` fixes the others.
-`[settings]` holds `rounds`, `warmup_ms`, `measure_ms`, `batch_ms`, and
-`provenance`, which defaults to `auto`, the setting a host gets by default. The command line's
-`--rounds`, `--warmup-ms`, `--measure-ms`, `--provenance`, `--group`, and
-`--engine` override the file.
+`[settings]` holds `rounds`, `warmup_ms`, `measure_ms`, `batch_ms`,
+`provenance`, which defaults to `auto`, the setting a host gets by
+default, and `cones`, the interpreter's native cones (`auto`, `off` or
+`force`, as `run --cones` takes them), which defaults to `auto`; `off`
+measures the interpreter with no native code. The command line's
+`--rounds`, `--warmup-ms`, `--measure-ms`, `--provenance`, `--cones`,
+`--group`, and `--engine` override the file, and an engine, provenance
+or cones name either does not know is refused naming the ones it takes.
 
 A group can also build its program, with `generate` in place of `program`
 or `source`, to measure how an engine scales with the shape of a graph and

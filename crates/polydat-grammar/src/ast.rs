@@ -702,7 +702,11 @@ pub enum Expr {
     FloatLit(f64, Span),
     /// A string literal (may contain `{name}` interpolation): `"hello {name}"`
     StringLit(String, Span),
-    /// An array literal: `[60.0, 20.0, 15.0]`
+    /// A boolean literal, `true` or `false`: a `bool` wherever it is
+    /// written (polydat_grammar.md §2.6, T-BoolLit).
+    BoolLit(bool, Span),
+    /// A list literal: `[60.0, 20.0, 15.0]`, a constant typed list
+    /// (polydat_grammar.md §2.5, T-ArrayLit).
     ArrayLit(Vec<Expr>, Span),
     /// A function call: `hash(cycle)`, `dist_normal(mean: 72.0, stddev: 5.0)`
     Call(CallExpr),

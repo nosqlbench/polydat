@@ -130,6 +130,7 @@ pub fn pp_expr(expr: &Expr) -> String {
         Expr::IntLit(v, _) => v.to_string(),
         Expr::FloatLit(v, _) => format_float(*v),
         Expr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
+        Expr::BoolLit(b, _) => b.to_string(),
         Expr::ArrayLit(elts, _) => {
             let parts: Vec<String> = elts.iter().map(pp_expr).collect();
             format!("[{}]", parts.join(", "))

@@ -1,4 +1,4 @@
-error[E0599]: no method named `put` found for struct `Box<dyn Kernel>` in the current scope
+error[E0599]: no method named `put` found for struct `Box<dyn polydat::Kernel>` in the current scope
   --> tests/ui/reference_seal/a_coordinate_reference_puts_no_kernel.rs:10:7
    |
 10 |     b.put(x, 5);

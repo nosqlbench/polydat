@@ -11,6 +11,7 @@
 //! Connectivity is structural: how many predecessors feed into each
 //! node's position in the DAG, creating reuse of upstream outputs.
 
+use polydat::kernel::Kernel as _;
 use std::fmt::Write;
 use std::path::PathBuf;
 

@@ -112,10 +112,40 @@ normal graph assembly still type-checks all resulting wires.
 
 ## 4. Argument contract
 
-Named arguments map by parameter name. Positional arguments map in
-signature order. Formal modules enforce exact parameter coverage, known
-argument names, literal compatibility with declared parameter types, and
-output arity. Wire arguments are checked by the assembler after inlining.
+A call's arguments are matched to the module's parameters by the rule
+every call follows ([polydat_grammar.md](polydat_grammar.md) §8): a
+named argument fills the parameter of its name, and each positional
+argument the first parameter no argument has filled yet, in order. An
+argument past the parameters, a name the module has no parameter of,
+and a parameter given twice are refused, naming the module, in the
+words a library node's call is refused in (``line 5, col 6: `m` takes 1
+argument (`x`), and got 2``). A formal module's every parameter is
+required; a compatibility module's may fall through to a name of the
+caller's. A call binds no more targets than the module has outputs.
+
+A formal module's parameter is a typed slot: the argument reaches the
+body as a value of the declared type.
+
+- A wire argument reaches it by the language's one widening relation
+  ([type_system.md](type_system.md) §3, "The widening relation"): a
+  `u8` for a `u64`, a `u64` for an `f64`, a `bool` for a `u64`. Any
+  other is refused, naming the module, the parameter, the argument and
+  both types: `mt(x: u8)` called with `cycle` is ``module `mt`: its u8
+  parameter `x` takes `cycle`, a u64, which does not widen to u8``.
+- A literal argument is a value of the declared type by the rule of a
+  call's literal ([polydat_grammar.md](polydat_grammar.md) §8): `mu8(5)`
+  passes the `u8` `5`, `mi(2)` the `i64` `2`, `mf(2)` the `f64` `2.0`.
+  One outside the type's range is refused in the words of the range
+  refusal, and one of another kind (`1.5` for a `u64`, `"[1]"` for a
+  `json`, `1` for a `bool`) is refused, naming the parameter.
+- A list literal is a constant list of the declared list type.
+- A `dyn` parameter takes any argument as it is.
+
+In the body the parameter is of its declared type, so `type_of(x)` of a
+`u8` parameter is `"u8"` whatever the caller passed. An argument whose
+value is known when the program is built (a literal, a known `const`)
+stays known through the parameter, so a constant parameter of a node in
+the body takes it.
 
 Parameter and output types are the port-type keywords of the type system
 ([polydat_grammar.md](polydat_grammar.md) §15), one keyword per type: a
@@ -127,22 +157,24 @@ An output's declared type is the module's contract with its caller, who
 reads the output as that type whatever the body computes it with:
 
 - a body that answers the declared type gives it as it is;
-- a body that answers a type the declared one holds every value of
-  gives it through the catalog's exact widening
-  ([type_system.md](type_system.md) §1.1, §1.4): `bool` to any integer
-  or float, `u8` to `u64`, `u32` to `i64`, `i16` to `f32`, `f32` to
-  `f64`, and the rest of that family. So
+- a body that answers a type that widens to the declared one, by the
+  language's one widening relation, the one a parameter applies
+  ([type_system.md](type_system.md) §3, "The widening relation"), gives
+  it widened: `bool` to any integer or float, `u8` to `u64`, `u32` to
+  `i64`, `i16` to `f32`, `f32` to `f64`, every integer to `f64` (which
+  rounds above 2^53, as `u64 as f64` and an operator's `to_f64` do), and
+  the rest of that family. So
   `is_big(x: u64) -> (c: u64) := { c := x > 3 }` answers the `u64` `0`
   or `1`, not the comparison's `bool`;
 - a body that answers any other type is refused when the program is
   built, naming the module, its line, the output and both types:
   ``module 'half' (line 3): output 'c' is declared u64 but its body
-  answers f64, which u64 does not hold every value of``. That covers a
-  narrowing (an `f64` for `u64`, an `i64` for `u64`), a widening that
-  rounds (a `u64` for `f64`, above 2^53), and a conversion that is not
-  a widening (a `str` for `u64`, a `u64` for `str`). Declare the output
+  answers f64, which does not widen to u64``. That covers a narrowing
+  (an `f64` for `u64`, an `i64` for `u64`), a truth (a `u64` for
+  `bool`, which `as bool` reads), and a conversion that is not a
+  widening (a `str` for `u64`, a `u64` for `str`). Declare the output
   as the body's type, or convert in the body with the node that says
-  how (`round_to_u64`, `format_u64`, …).
+  how (`round_u64`, `format_u64`, …).
 
 An output declared with no type, a compatibility module's (§3), keeps
 the type its body answers.
@@ -169,7 +201,9 @@ A module call is a compile-time graph operation. For each call, the
 compiler:
 
 1. allocates a unique prefix for internal binding names;
-2. maps module parameters to caller expressions;
+2. maps module parameters to caller expressions, each through a typed
+   slot of the parameter's declared type where the argument is of
+   another (§4);
 3. rewrites and compiles body bindings in source order;
 4. verifies that every declared output was produced, of a type its
    declared type holds (§4); and

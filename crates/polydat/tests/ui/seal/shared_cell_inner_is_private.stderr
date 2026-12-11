@@ -1,0 +1,11 @@
+error[E0603]: struct `SharedCellInner` is private
+ --> tests/ui/seal/shared_cell_inner_is_private.rs:7:22
+  |
+7 | use polydat::kernel::SharedCellInner;
+  |                      ^^^^^^^^^^^^^^^ private struct
+  |
+note: the struct `SharedCellInner` is defined here
+ --> $WORKSPACE/crates/polydat-core/src/kernel/mod.rs
+  |
+  | pub use engines::*;
+  |         ^^^^^^^

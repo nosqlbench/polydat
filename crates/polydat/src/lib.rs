@@ -38,6 +38,7 @@
 //! For programmatic construction:
 //!
 //! ```rust
+//! use polydat::Kernel;
 //! use polydat::compile::assembly::{PolydatAssembler, WireRef};
 //! use polydat::library::hash::Hash;
 //! use polydat::library::arithmetic::Mod;
@@ -81,12 +82,19 @@
 #![warn(missing_docs)]
 
 pub use polydat_core::{
-    Const, Engine, EnginePlan, EngineRegions, JitMode, Kernel, KernelError, KernelProgram,
-    NotNative, ProgramId, Provenance, Region, RegionKind, RegionNode, ResourceAccessor,
-    ResourceScope, ScopeJoinError, SlotKernel, SlotReader, ast, audit, binder, compile, convert,
-    dataset_value, derive_support, dsl, half, inventory, iteration, kernel, numeric, polydat_node,
-    resource, set_panic_reporting_downstream, tile, viz,
+    Const, Engine, EnginePlan, EngineRegions, HeldSlotKernel, JitMode, Kernel, KernelError,
+    KernelProgram, NotNative, ProgramId, Provenance, Region, RegionKind, RegionNode,
+    ResourceAccessor, ResourceScope, ScopeJoinError, SlotKernel, SlotReader, WriteError, ast,
+    audit, binder, compile, convert, dataset_value, derive_support, dsl, half, inventory,
+    iteration, kernel, numeric, polydat_node, resource, set_panic_reporting_downstream, tile, viz,
 };
+
+/// Register a node module's signatures and builder with the runtime
+/// ([`dsl::registry::NodeRegistration`]): the core's macro, which a host
+/// that depends on `polydat` alone calls as `polydat::register_nodes!`.
+/// It names `inventory` through the crate it is exported from, so the
+/// host needs no `inventory` dependency of its own.
+pub use polydat_core::register_nodes;
 
 /// The node library: the nodes the compiler keeps
 /// (`polydat_core::library`) and the node library (`polydat_nodes`),

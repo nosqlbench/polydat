@@ -110,6 +110,34 @@ impl std::fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
+/// The panic of [`Kernel::set_inputs`] given more values than the
+/// kernel has coordinate slots, on every engine.
+#[cold]
+#[inline(never)]
+#[track_caller]
+pub(crate) fn too_many_coordinates(given: usize, slots: usize) -> ! {
+    panic!(
+        "set_inputs: {given} values for {slots} coordinate slot(s); a value past the \
+         coordinates has no register to go to"
+    )
+}
+
+/// The panic of a read by name of an output the kernel does not have:
+/// the text of [`ReadError::UnknownOutput`], which every engine's
+/// [`Kernel::pull`] raises alike. `known` is the kernel's outputs.
+#[cold]
+#[inline(never)]
+#[track_caller]
+pub(crate) fn unknown_output(name: &str, known: Vec<String>) -> ! {
+    panic!(
+        "{}",
+        ReadError::UnknownOutput {
+            name: name.to_string(),
+            known,
+        }
+    )
+}
+
 impl From<ReadError> for String {
     fn from(e: ReadError) -> Self {
         e.to_string()
@@ -418,5 +446,23 @@ impl<K: HeldKernel> Accessor<K> {
             kernel: self.kernel.kernel_ref().fork(),
             set: self.set.clone(),
         }
+    }
+
+    /// This accessor as a closure that reads the bound outputs into a
+    /// vector ([`Self::pull_into`]): for a caller that wants a function
+    /// and nothing else, as
+    /// [`Assigner::into_put`](super::Assigner::into_put) is for the
+    /// write side.
+    pub fn into_pull(mut self) -> impl FnMut(&mut Vec<Value>) {
+        move |into| self.pull_into(into)
+    }
+}
+
+impl<K: HeldKernel> std::fmt::Debug for Accessor<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accessor")
+            .field("engine", &self.kernel.kernel_ref().engine())
+            .field("outputs", &self.set.outputs())
+            .finish()
     }
 }

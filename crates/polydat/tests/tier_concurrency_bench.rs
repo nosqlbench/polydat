@@ -85,7 +85,7 @@ fn mock_const_args(name: &str, slot_type: &SlotType) -> ConstArg {
     match slot_type {
         SlotType::ConstU64 => ConstArg::Int(42),
         SlotType::ConstF64 => ConstArg::Float(1.5),
-        SlotType::ConstBool => ConstArg::Int(1),
+        SlotType::ConstBool => ConstArg::Bool(true),
         SlotType::ConstStr => {
             if name.contains("weighted") || name.contains("pick") {
                 ConstArg::Str("alpha:10;beta:20".into())
@@ -268,8 +268,6 @@ fn run_all_functions_concurrency_benchmarks() {
                 | JitOp::U64Mul2
                 | JitOp::U64Div2
                 | JitOp::U64Mod2
-                | JitOp::U64DivWire
-                | JitOp::U64ModWire
                 | JitOp::F64Add
                 | JitOp::F64Sub
                 | JitOp::F64Mul

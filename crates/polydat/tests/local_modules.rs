@@ -7,6 +7,7 @@
 //! node of the same name.
 
 use polydat::dsl::compile_polydat_interpreter;
+use polydat::kernel::Kernel as _;
 
 #[test]
 fn a_module_defined_in_the_same_source_resolves_without_a_source_directory() {
@@ -81,7 +82,7 @@ fn as_casts_through_the_adapter_catalog() {
     // Narrowing is still refused with the explicit alternatives.
     let e = compile_polydat_interpreter("input cycle: u64\nf := to_f64(cycle)\nn := f as u64\n")
         .unwrap_err();
-    assert!(e.to_string().contains("floor_to_u64"), "{e}");
+    assert!(e.to_string().contains("floor_u64"), "{e}");
 }
 
 #[test]
@@ -129,7 +130,12 @@ fn module_string_parameters_spell_str_like_inputs_and_externs() {
         "input cycle: u64\nf(name: str) -> (line: str) := {\n line := name\n}\na := f(7)\n",
     )
     .unwrap_err();
-    assert!(e.to_string().contains("expects str, got u64"), "{e}");
+    assert!(
+        e.to_string().contains(
+            "its parameter `name` is str, and an integer literal is not a value of type str"
+        ),
+        "{e}"
+    );
 }
 
 #[test]

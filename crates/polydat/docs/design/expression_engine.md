@@ -879,9 +879,11 @@ with no adapter is rejected by the typed write surface.
 
 The third is **typed return conversion**. When the host calls
 `eval_const_expr_typed::<bool>` and the expression
-produces `U64`, the surface applies the catalog's
-`U64 → Bool` rule (`auto_adapter`), and the host receives a
-`bool` with no risk of an accessor panic.
+produces a value of another type, the surface reads the value's truth
+by the language's one rule (polydat_grammar.md §7.2: `1` is `true`,
+`""`, `0.0` and an empty list `false`, `NaN` `true`), the one
+conversion to `bool`, and the host receives a `bool` with no risk of
+an accessor panic.
 
 #### 5.4.2 The contract's rules for boundary adapters
 

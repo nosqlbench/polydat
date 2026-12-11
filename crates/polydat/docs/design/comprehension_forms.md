@@ -283,13 +283,54 @@ placeholder reads the names in it like any other source: V3 checks
 them (§5), and a coordinate stream refuses one that reads an earlier
 element or a name of the enclosing scope (§9.5.2).
 
+**Literals in a source.** A number in a source list, a bracketed list,
+a bare scalar, a range's bounds and its step, and in a predicate's
+membership list (`{k} in [0x1, 2]`) is read by the expression lexer's
+rules (polydat_grammar.md §2.3), so it is the number an expression
+reads: `0x10` is 16, `1K` is 1000, `2Mi` is 2097152, `5m` is the float
+0.005, and `-1` is the `i64` `-1`. A word that is not a number is a
+string in a bare list (`a, b, c`, §3.1.4). A literal the lexer refuses
+(`0x` past `u64`, an SI product past `u64`) and a negated integer below
+`i64::MIN` are refused when the source is parsed, never read as words.
+(A token of a double-quoted string comprehension is typed as the
+run time strips it, above, decimal only.)
+
+A literal list's element has the one type its values take by the
+operator families of polydat_grammar.md §6.2, each literal a constant:
+integers that are all at least 0 are `u64` (`1, 2`); integers with a
+negative one are `i64` (`-1, 2`), unless one is above `i64::MAX`, which
+no integer type holds beside a negative, and the list is refused; a
+float makes the list `f64` (`5m, 1` is 0.005 and 1.0); a `bool` among
+numbers is the number `0` or `1` (`true, 2` is `u64`); `bool`s alone
+are `bool` and strings alone `str`. A string beside a value of
+another kind is refused (`the list mixes str and u64 values`).
+
+**Ranges.** A range of integer literals, `lo..hi`, `lo..=hi`,
+`lo..hi..step` or `lo..hi step s`, yields `lo, lo + step, …` while
+the values are short of `hi`, or reach it for `..=`, in the step's
+direction: a negative step walks down (`10..0 step -3` is 10, 7, 4, 1)
+and a step that runs away from the end yields nothing. Its element is
+`i64` when a value is negative (`-2..1` is −2, −1, 0) and `u64`
+otherwise. A range of float literals is a continuous interval. A step
+of 0 never reaches the end and is refused when the source is parsed,
+whether the bounds are literals or are computed (`1..4 step 0`, `0..{n}
+step 0`: `the range ... has a step of 0`); a computed step that is 0 is
+refused when the range is evaluated. A range whose bounds or step are
+computed (`0..{n}`, `1..(2 * {k})`, `0.0..{f} step 0.5`) is evaluated
+when the traversal opens, by the same rules over the bounds' types: a
+float makes it `f64`, a signed integer `i64`, and it is `u64`
+otherwise; a float bound or step that is not finite is refused.
+
 **Named generators.** A *named generator* is a call in source
 position that expands its arguments into a finite list of values
-(`iteration::comprehension::eval::NamedGenerator`). The arguments are
-literal numbers after `{name}` interpolation. An argument named `n`,
-and the `max` of `fib_until` and `pow2_until`, is a non-negative
-integer; every other argument is any number. The table lists every
-named generator.
+(`iteration::comprehension::eval::NamedGenerator`). Each argument is
+an expression, whose placeholders that are whole operands are bound
+to the values they read (§3.1.5): `fib({n})` reads `n`'s value, never
+its text. An argument named `n`, and the `max` of `fib_until` and
+`pow2_until`, is an integer at least 0, a `u64` or an `i64`; every
+other argument is any number. A `bool`, a string, a float where an
+integer is read, and any other value are refused, naming the value
+and its type. The table lists every named generator.
 
 | Call | Yields | Example | Ends | Count |
 |---|---|---|---|---|
@@ -329,10 +370,11 @@ A call is an error when:
 
 - it has the wrong number of arguments (`fib(n): expected 1 argument,
   got 2`);
-- an integer argument is negative, fractional, or not a number
-  (`fib.n: expected non-negative integer, got '-1'`), or another
+- an integer argument is negative, a float, or not a number
+  (`fib.n: expected non-negative integer, got '-1' (i64)`, `fib.n:
+  expected non-negative integer, got 'true' (bool)`), or another
   argument is not a number (`geometric.start: expected numeric, got
-  'a'`);
+  'a' (str)`);
 - a term passes `u64::MAX`, naming the call, its first term past
   `u64::MAX`, and the largest valid argument (`fib(94): term 94 is past
   u64::MAX; fib.n is at most 93`, `pow2(65): term 65, 2^64, is past
@@ -413,27 +455,43 @@ it stands:
   entire operand, it reads the value its name is bound to, with its
   type, exactly as the bare name does (§3.1.4). The operands are a
   whole source (`x in {name}`), a whole list element (`[{name}]`,
-  `[{name}…]`), and a whole operand of a predicate's expression, such
-  as a call argument (`regex_match({size}, "^1m$")`, §10.9.1). A `str`
-  bound to `30m` is the string `30m` in each; it is not written into
-  the source and read back as the number 0.03.
+  `[{name}…]`), a whole operand of an expression in a source — a
+  named generator's or a set operator's argument (`fib({n})`,
+  `take(xs, {n})`), a range's bound or step (`0..{n}`, `{a}..{b}`), a
+  list element's expression (`[{n} + 1]`), a source that is one
+  expression (`{i} + 1`) — and a whole operand of a predicate's
+  expression, such as a call argument (`regex_match({size}, "^1m$")`,
+  §10.9.1). A `str` bound to `30m` is the string `30m` in each; it is
+  not written into the source and read back as the number 0.03.
 
-  In a predicate's expression the operand is bound to its value and
-  never written into the expression's text
+  In a source and in a predicate's expression the operand is bound to
+  its value and never written into the text
   (`kernel::interp::bind_operands`, `dsl::compile::eval_bound_expr_for`).
-  So every value reaches a call as itself, including those no literal
-  of the language spells: `where f64_add({x}, 0.5) > 2` adds to an
-  infinity, a NaN or `-0.0` as it is, whether `x` is an `f64` or an
-  `f32` (read as the `f64` holding its number, §9.6), and a string
-  holding quotes or braces, an `i64`, a `bool`, JSON, a vector, a
-  `vec_str` and bytes each arrive unchanged. A `u64`, an `f64` and a
-  string are known when the expression is built, as the literal each
-  exactly is, so one may stand in a constant parameter
-  (`regex_match("abc", {pattern})`, a pattern holding braces
-  included). Any other value, and a string holding a brace anywhere
-  but a constant parameter, is an input of the expression, written
-  before it is evaluated; a constant parameter refuses such a value as
-  it refuses any value not known when the program is built.
+  So every value reaches a generator, a range or a call as itself,
+  including those no literal of the language spells: `where
+  f64_add({x}, 0.5) > 2` adds to an infinity, a NaN or `-0.0` as it
+  is, whether `x` is an `f64` or an `f32` (read as the `f64` holding
+  its number, §9.6), and a string holding quotes, braces or commas, an
+  `i64`, a `bool`, JSON, a vector, a `vec_str` and bytes each arrive
+  unchanged: `fib({b})` over a `bool` is refused naming the `bool`,
+  `{i}..2` over the `i64` `-3` is −3 through 1, and `{f}..2.0` over an
+  infinity is refused naming it. A `u64`, an `f64` and a string are
+  known when the expression is built, as the literal each exactly is,
+  so one may stand in a constant parameter (`regex_match("abc",
+  {pattern})`, a pattern holding braces included). Any other value,
+  and a string holding a brace anywhere but a constant parameter, is
+  an input of the expression, written before it is evaluated; a
+  constant parameter refuses such a value as it refuses any value not
+  known when the program is built.
+
+  A source keeps the kernels its expressions are evaluated in across
+  its evaluations, as a predicate does (`dsl::compile::BoundKernels`):
+  a source that depends on an earlier axis is evaluated once per tuple
+  of the axes before it, and each evaluation writes its operands into
+  the kernel it built the first time and pulls. An operand that is a
+  whole argument or bound, `fib({n})` and `0..{n}`, is its value with
+  no expression built, and an expression whose operands are all
+  literals is folded once.
 - **Anything else substitutes text.** A placeholder that is part of a
   larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
   string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's

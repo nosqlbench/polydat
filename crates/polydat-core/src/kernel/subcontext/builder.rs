@@ -22,10 +22,11 @@ use crate::dsl::parser::parse;
 use crate::kernel::PolydatKernel;
 
 use super::error::{ContractViolation, SourceContext};
-use super::kernel::{Child, SharedCellInScope};
+use super::kernel::Child;
 use super::module::{BodyFragment, ScopeContract, ScopeModule, WriteThroughBinding};
 use super::pull::{PullConsumer, RegisteredPullConsumer};
 use super::spec::{ExportSpec, ImportSpec};
+use crate::kernel::SharedCellEntry;
 
 /// Prefix applied to the synthetic write-through output produced
 /// by the Rule 2 rewrite. The child program emits this output as
@@ -80,7 +81,7 @@ pub struct ParentView {
     output_modifiers: std::collections::HashMap<String, crate::dsl::ast::BindingModifier>,
     ledger: Arc<crate::kernel::CompileLedger>,
     resources: crate::resource::ResourceScope,
-    shared_cells: Vec<SharedCellInScope>,
+    shared_cells: Vec<SharedCellEntry>,
 }
 
 impl ParentView {
@@ -90,7 +91,7 @@ impl ParentView {
         let output_names: Vec<String> = parent.output_names();
         let output_modifiers = output_names
             .iter()
-            .map(|n| (n.clone(), parent.output_modifier(n)))
+            .filter_map(|n| Some((n.clone(), parent.output_modifier(n)?)))
             .collect();
         Self {
             output_names,
@@ -118,13 +119,11 @@ impl ParentView {
         &self.input_names
     }
 
-    /// The modifier on a named output; `NONE` for a name the parent
-    /// does not declare.
-    pub fn output_modifier(&self, name: &str) -> crate::dsl::ast::BindingModifier {
-        self.output_modifiers
-            .get(name)
-            .copied()
-            .unwrap_or(crate::dsl::ast::BindingModifier::NONE)
+    /// The modifier on a named output; `None` for a name the parent
+    /// does not declare, as [`Kernel::output_modifier`](crate::kernel::Kernel::output_modifier)
+    /// answers.
+    pub fn output_modifier(&self, name: &str) -> Option<crate::dsl::ast::BindingModifier> {
+        self.output_modifiers.get(name).copied()
     }
 
     /// The ledger the child's compile is charged to: a subscope is a
@@ -143,20 +142,16 @@ impl ParentView {
     /// broadcast cell, which the parent carries for a slot a binder
     /// bound to its own parent's computed output, is left out: only that
     /// output's pulls write it, so it is no write-through target.
-    fn cells_of(entries: Vec<crate::kernel::SharedCellEntry>) -> Vec<SharedCellInScope> {
+    fn cells_of(entries: Vec<crate::kernel::SharedCellEntry>) -> Vec<SharedCellEntry> {
         entries
             .into_iter()
             .filter(|e| e.cell.role() == crate::kernel::CellRole::Register)
-            .map(|e| SharedCellInScope {
-                name: e.name,
-                cell: e.cell,
-            })
             .collect()
     }
 
     /// The shared cells visible at the parent, its own and every
     /// ancestor's that reached it: the registers, not a broadcast cell.
-    pub fn shared_cells(&self) -> &[SharedCellInScope] {
+    pub fn shared_cells(&self) -> &[SharedCellEntry] {
         &self.shared_cells
     }
 }
@@ -318,8 +313,8 @@ impl<P> SubcontextBuilder<P> {
         if trimmed.is_empty() {
             return Ok(self);
         }
-        let tokens = lex(source).map_err(|e| ContractViolation::Compile(e.to_string()))?;
-        let file = parse(tokens).map_err(|e| ContractViolation::Compile(e.to_string()))?;
+        let tokens = lex(source).map_err(ContractViolation::source)?;
+        let file = parse(tokens).map_err(ContractViolation::source)?;
 
         // Collect locally-declared names (LHS of `:=` and
         // `init <name> = ...` and `extern <name>` so the magic-
@@ -362,7 +357,7 @@ impl<P> SubcontextBuilder<P> {
         // injection would fight the LHS rename.
         for forbidden in ["body", "count", "ok"] {
             if result_lhs.iter().any(|n| n == forbidden) {
-                return Err(ContractViolation::Compile(format!(
+                return Err(ContractViolation::source(format!(
                     "result-bindings: '{forbidden}' is a runtime-injected wire and \
                      cannot be reassigned in `result:` (subcontext_construction.md §3.2)."
                 )));
@@ -543,7 +538,7 @@ impl<P> SubcontextBuilder<P> {
         // * No parent export and no in-scope cell → child-only
         //   export, registered locally (no rewrite).
         let in_scope_cells = parent.shared_cells();
-        let in_scope_cells_by_name: std::collections::HashMap<&str, &SharedCellInScope> =
+        let in_scope_cells_by_name: std::collections::HashMap<&str, &SharedCellEntry> =
             in_scope_cells
                 .iter()
                 .map(|c| (c.name.as_str(), c))
@@ -554,7 +549,7 @@ impl<P> SubcontextBuilder<P> {
         let mut write_through_specs: Vec<(String, PortType)> = Vec::new();
         for exp in &exports {
             let parent_modifier = parent.output_modifier(&exp.name);
-            if parent_modifier.is_const() && parent_outputs.contains(&exp.name) {
+            if parent_modifier.is_some_and(|m| m.is_const()) && parent_outputs.contains(&exp.name) {
                 return Err(ContractViolation::FinalShadow {
                     export: exp.name.clone(),
                     site: context.clone(),
@@ -574,17 +569,16 @@ impl<P> SubcontextBuilder<P> {
         // directly so it doesn't need a source-string round-trip;
         // PolydatSource fragments parse here once. -----
         if body.is_empty() {
-            return Err(ContractViolation::Compile(
-                "scope module body is empty — at least one fragment is required".into(),
+            return Err(ContractViolation::source(
+                "scope module body is empty — at least one fragment is required",
             ));
         }
         let mut statements: Vec<Statement> = Vec::new();
         for fragment in &body {
             match fragment {
                 BodyFragment::PolydatSource(src) => {
-                    let tokens = lex(src).map_err(|e| ContractViolation::Compile(e.to_string()))?;
-                    let file =
-                        parse(tokens).map_err(|e| ContractViolation::Compile(e.to_string()))?;
+                    let tokens = lex(src).map_err(ContractViolation::source)?;
+                    let file = parse(tokens).map_err(ContractViolation::source)?;
                     statements.extend(file.statements);
                 }
                 BodyFragment::Statements(stmts) => statements.extend(stmts.iter().cloned()),
@@ -709,7 +703,7 @@ impl<P> SubcontextBuilder<P> {
                 &dsl_options,
                 Some(&mut log),
             )
-            .map_err(|e| ContractViolation::Compile(e.to_string()))?
+            .map_err(ContractViolation::compile)?
         } else {
             // No rewrite, no Statements fragments — reconstruct
             // the source string and compile it from source, so the
@@ -733,7 +727,7 @@ impl<P> SubcontextBuilder<P> {
                 &dsl_options,
                 Some(&mut log),
             )
-            .map_err(|e| ContractViolation::Compile(e.to_string()))?
+            .map_err(ContractViolation::compile)?
         };
 
         // ----- Apply inherited-output marking, before the program Arc
@@ -783,7 +777,7 @@ impl<P> SubcontextBuilder<P> {
         // (2) the synthetic `__write_<name>` output. -----
         for wt in &write_throughs {
             if kernel.program().find_input(&wt.export_name).is_none() {
-                return Err(ContractViolation::Compile(format!(
+                return Err(ContractViolation::source(format!(
                     "Rule 2 write-through rewrite for `{}` produced no input slot — \
                      check that the body's binding compiled to an input/output pair",
                     wt.export_name
@@ -794,7 +788,7 @@ impl<P> SubcontextBuilder<P> {
                 .output_map_lookup(&wt.source_output)
                 .is_none()
             {
-                return Err(ContractViolation::Compile(format!(
+                return Err(ContractViolation::source(format!(
                     "Rule 2 write-through rewrite produced no `{}` output — \
                      the rewritten binding did not surface as a kernel output",
                     wt.source_output
@@ -852,7 +846,7 @@ fn collect_expr_idents(expr: &Expr, out: &mut std::collections::HashSet<String>)
         Expr::Ident(name, _) => {
             out.insert(name.clone());
         }
-        Expr::IntLit(_, _) | Expr::FloatLit(_, _) => {}
+        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) => {}
         Expr::StringLit(_, _) => {
             // String interpolation `{name}` references aren't
             // expanded at the AST level — they're resolved by

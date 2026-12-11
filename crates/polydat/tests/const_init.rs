@@ -8,6 +8,7 @@
 
 use polydat::ast::Value;
 use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_with};
+use polydat::kernel::interp::Lookup as _;
 use polydat::kernel::subcontext::{BodyFragment, SubcontextBuilder};
 use polydat::{Engine, JitMode, Provenance};
 

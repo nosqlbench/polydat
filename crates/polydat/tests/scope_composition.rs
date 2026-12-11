@@ -16,6 +16,8 @@ use polydat::ast::Value;
 use polydat::dsl::ast::BindingModifier;
 use polydat::dsl::compile::compile_polydat_interpreter;
 use polydat::kernel::Construction;
+use polydat::kernel::Kernel as _;
+use polydat::kernel::interp::Lookup as _;
 use polydat::kernel::subcontext::PolydatMatter;
 
 // =========================================================================

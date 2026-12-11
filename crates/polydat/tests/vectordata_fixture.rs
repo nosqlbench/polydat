@@ -1253,7 +1253,8 @@ fn fibers_sharing_a_program_read_what_one_fiber_reads() {
     let (src, outputs) = every_accessor_of(SOURCE);
     let program = compile_polydat_interpreter(&src)
         .unwrap_or_else(|e| panic!("{e}\n{src}"))
-        .into_program();
+        .program()
+        .clone();
     let read = |kernel: &mut dyn Kernel, c: u64| -> Vec<String> {
         kernel.set_inputs(&[c]);
         outputs

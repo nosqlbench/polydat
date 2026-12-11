@@ -315,6 +315,16 @@ impl HeldKernel for Box<dyn Kernel> {
     }
 }
 
+/// The panic of a write through a binding given another count of values
+/// than it bound of `kind`: made before anything is written, out of line
+/// so the per-cycle write carries only the comparison.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn wrong_count(kind: &str, given: usize, bound: usize) -> ! {
+    panic!("one value per bound {kind}: {given} given for {bound} bound")
+}
+
 /// A fixed set of one kernel's inputs, bound to that kernel: the `u64`
 /// coordinates, register coordinates and externs named when it was
 /// made, each resolved once.
@@ -524,16 +534,23 @@ impl<K: HeldKernel> Assigner<K> {
     ///
     /// # Panics
     ///
-    /// If `values` does not hold one value per bound extern.
-    pub fn set(&mut self, values: impl IntoIterator<Item = Value>) -> Result<(), WriteError> {
-        let mut written = 0;
-        for (value, &ext) in values.into_iter().zip(&self.externs) {
-            self.kernel
-                .kernel_mut()
-                .set_input_at(crate::kernel::SEAL, ext.index(), value)?;
-            written += 1;
+    /// If `values` does not hold one value per bound extern, before any
+    /// is written, as every write of several values through a binding
+    /// checks the count first ([`Self::put`], [`Self::put_registers`]).
+    pub fn set<I>(&mut self, values: I) -> Result<(), WriteError>
+    where
+        I: IntoIterator<Item = Value>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let values = values.into_iter();
+        let externs = self.externs.as_slice();
+        if values.len() != externs.len() {
+            wrong_count("extern", values.len(), externs.len());
         }
-        assert_eq!(written, self.externs.len(), "one value per bound extern");
+        let kernel = self.kernel.kernel_mut();
+        for (ext, value) in externs.iter().zip(values) {
+            kernel.set_input_at(crate::kernel::SEAL, ext.index(), value)?;
+        }
         Ok(())
     }
 
@@ -639,5 +656,29 @@ impl<K: HeldKernel> Assigner<K> {
     /// The outputs named to [`Self::reading`], in order.
     pub fn outputs(&self) -> &[crate::kernel::OutputRef] {
         self.reads.outputs()
+    }
+
+    /// How many outputs are named to [`Self::reading`]: the positions
+    /// [`Self::read_at`] takes, and the length [`Self::pull_into`] leaves
+    /// its vector at, as for an [`Accessor`](crate::kernel::Accessor).
+    pub fn len(&self) -> usize {
+        self.reads.outputs().len()
+    }
+
+    /// Whether no output is named to [`Self::reading`].
+    pub fn is_empty(&self) -> bool {
+        self.reads.outputs().is_empty()
+    }
+}
+
+impl<K: HeldKernel> std::fmt::Debug for Assigner<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Assigner")
+            .field("engine", &self.kernel.kernel_ref().engine())
+            .field("coordinates", &self.coordinates)
+            .field("registers", &self.registers)
+            .field("externs", &self.externs)
+            .field("outputs", &self.reads.outputs())
+            .finish()
     }
 }

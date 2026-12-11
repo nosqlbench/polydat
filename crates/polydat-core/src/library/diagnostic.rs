@@ -47,6 +47,9 @@ fn debug_repr(input: DeclaredValue) -> String {
 /// form read by the type its wire declares, as `debug_repr` writes it:
 /// an `f32` 1.5 prints as `F32(1.5)`, not the `U64` its bit pattern
 /// rides in. The output is the input as it came, bit pattern and all.
+/// It accepts `None`, as the log nodes do: a value that is not there
+/// prints as `None` and is passed on as `None` (none_semantics.md,
+/// "Side channels").
 #[crate::polydat_node(category = Diagnostic, purity = SideChannel(Stderr))]
 fn inspect(
     input: DeclaredValue,

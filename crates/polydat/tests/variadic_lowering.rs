@@ -16,6 +16,7 @@
 use polydat::JitMode;
 use polydat::ast::Value;
 use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 
 /// Whether the native tier lowers steps with reference-pair ports.

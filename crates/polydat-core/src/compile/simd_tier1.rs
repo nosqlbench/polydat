@@ -387,11 +387,13 @@ impl Tier1SimdExecutor {
         }) else {
             return Err(Tier1SimdError::UnknownBroadcast(name.to_string()));
         };
-        if !value.satisfies_slot(self.shape.scalar) || value.port_type() != self.shape.scalar {
+        let got = value.port_type();
+        if !value.satisfies_slot(self.shape.scalar) || got != Some(self.shape.scalar) {
             return Err(Tier1SimdError::BroadcastTypeMismatch {
                 name: name.to_string(),
                 expected: self.shape.scalar,
-                got: value.port_type(),
+                // `None` has no type, and no lane holds it.
+                got: got.unwrap_or(crate::ast::PortType::Dyn),
             });
         }
         self.scalar.state().set_input(input_index, value);
@@ -806,7 +808,7 @@ pub(crate) fn compile_tier1_ordinal(
             }
             BoundaryKey::Constant(node_idx) => {
                 let value = evaluate_constant_boundary(&resolved, *node_idx)?;
-                if value.port_type() != shape.scalar {
+                if value.port_type() != Some(shape.scalar) {
                     return Err(Tier1SimdError::BoundaryTypeMismatch {
                         boundary: resolved.nodes[*node_idx].meta().name.clone(),
                         expected: shape.scalar,

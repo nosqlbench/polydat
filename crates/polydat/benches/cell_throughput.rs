@@ -37,7 +37,6 @@
 //!    state grows.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::thread;
 use std::time::Instant;
 
@@ -46,8 +45,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, 
 use polydat::Kernel;
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
-use polydat::kernel::{InputKind, PolydatKernel, SharedCell, SharedCellInner};
-use polydat::library::arithmetic::Sum;
+use polydat::kernel::{InputKind, PolydatKernel, SharedCell};
+use polydat::library::arithmetic::SumU64;
 
 // =================================================================
 // Helpers
@@ -57,25 +56,33 @@ use polydat::library::arithmetic::Sum;
 /// bench provokes.
 const CELL: &str = "cell";
 
-/// Build a `u64` `SharedCell` in a fresh, standalone scope —
-/// a brand-new `Arc<AtomicU64>` intent word with this
-/// cell at bit 0. Useful for microbenchmarks where we
-/// don't care about cone grouping.
+/// Build a `u64` `SharedCell` as a host makes one: a fresh,
+/// standalone scope, an intent word of its own. Useful for
+/// microbenchmarks where we don't care about cone grouping.
 fn standalone_cell(initial: Value) -> SharedCell {
-    SharedCellInner::standalone(CELL, PortType::U64, initial).expect("a u64 for a u64 cell")
+    SharedCell::new(CELL, PortType::U64, initial).expect("a u64 for a u64 cell")
 }
 
-/// Build a `u64` `SharedCell` whose intent bit lives in the
-/// caller-provided `intent_word` at `bit`. Lets the
-/// caller control cone-grouping shape directly: cells
-/// sharing the same `Arc<AtomicU64>` end up in one
-/// group (compared via `Arc::ptr_eq`); cells with
-/// different Arcs end up in separate groups.
-fn cell_in_scope(intent_word: Arc<AtomicU64>, bit: u8, initial: Value) -> SharedCell {
-    Arc::new(
-        SharedCellInner::new(CELL, PortType::U64, initial, intent_word, bit)
-            .expect("a u64 for a u64 cell"),
-    )
+/// `n` `u64` cells of one scope: the registers of one kernel's `shared`
+/// bindings `s0`…`s{n-1}`, which share the scope's intent words, one
+/// word per 64 cells, as every kernel allocates them. Cell `i` holds
+/// `i`. Cells sharing a word end up in one cone group; cells of
+/// different words, in separate groups.
+fn scope_cells(n: usize) -> Vec<SharedCell> {
+    let src: String = (0..n).map(|i| format!("shared s{i} := 0\n")).collect();
+    let scope = polydat::dsl::compile::compile_polydat_interpreter(&src).expect("a scope of cells");
+    let mut cells = Kernel::shared_cells(&scope);
+    cells.sort_by_key(|e| e.name[1..].parse::<usize>().expect("s<i>"));
+    cells
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            e.cell
+                .publish(CELL, Value::U64(i as u64))
+                .expect("a u64 for a u64 cell");
+            e.cell
+        })
+        .collect()
 }
 
 /// Build a kernel with `n_inputs` cell-attachable `u64` extern
@@ -90,7 +97,7 @@ fn build_n_input_kernel(n_inputs: usize) -> PolydatKernel {
         asm.add_input(name, Value::U64(0), PortType::U64, InputKind::ExternalWrite);
     }
     let refs: Vec<WireRef> = input_names.iter().map(WireRef::input).collect();
-    asm.add_node("sum", Box::new(Sum::new(n_inputs)), refs);
+    asm.add_node("sum", Box::new(SumU64::new(n_inputs)), refs);
     asm.add_output("out", WireRef::node("sum"));
     asm.compile().unwrap()
 }
@@ -213,9 +220,7 @@ fn bench_pull_clean_one_scope(c: &mut Criterion) {
     for &n_cells in &[1usize, 8, 32, 64] {
         group.throughput(Throughput::Elements(1));
         let mut kernel = build_n_input_kernel(n_cells);
-        let intent = Arc::new(AtomicU64::new(0));
-        for i in 0..n_cells {
-            let cell = cell_in_scope(intent.clone(), i as u8, Value::U64(i as u64));
+        for (i, cell) in scope_cells(n_cells).into_iter().enumerate() {
             attach(&mut kernel, i, cell);
         }
         warm_up(&mut kernel);
@@ -240,12 +245,9 @@ fn bench_pull_dirty_one_cell(c: &mut Criterion) {
     for &n_cells in &[1usize, 8, 32, 64] {
         group.throughput(Throughput::Elements(1));
         let mut kernel = build_n_input_kernel(n_cells);
-        let intent = Arc::new(AtomicU64::new(0));
-        let mut cells: Vec<SharedCell> = Vec::with_capacity(n_cells);
-        for i in 0..n_cells {
-            let cell = cell_in_scope(intent.clone(), i as u8, Value::U64(i as u64));
+        let cells = scope_cells(n_cells);
+        for (i, cell) in cells.iter().enumerate() {
             attach(&mut kernel, i, cell.clone());
-            cells.push(cell);
         }
         warm_up(&mut kernel);
         let mut v = 0u64;
@@ -275,8 +277,8 @@ fn bench_pull_clean_multi_scope(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
         let mut kernel = build_n_input_kernel(n_scopes);
         for i in 0..n_scopes {
-            let intent = Arc::new(AtomicU64::new(0));
-            let cell = cell_in_scope(intent, 0, Value::U64(i as u64));
+            // One scope per cell: a word of its own.
+            let cell = standalone_cell(Value::U64(i as u64));
             attach(&mut kernel, i, cell);
         }
         warm_up(&mut kernel);
@@ -305,15 +307,8 @@ fn bench_pull_clean_wide_spill(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
         let mut kernel = build_n_input_kernel(n_cells);
         // Per cross_fiber_invalidation.md §9.1: one fresh
-        // Arc<AtomicU64> per 64 cells. Allocate the words
-        // up front and dole out bits.
-        let n_words = n_cells.div_ceil(64);
-        let words: Vec<Arc<AtomicU64>> =
-            (0..n_words).map(|_| Arc::new(AtomicU64::new(0))).collect();
-        for i in 0..n_cells {
-            let word_idx = i / 64;
-            let bit = (i % 64) as u8;
-            let cell = cell_in_scope(words[word_idx].clone(), bit, Value::U64(i as u64));
+        // intent word per 64 cells, which the scope allocates.
+        for (i, cell) in scope_cells(n_cells).into_iter().enumerate() {
             attach(&mut kernel, i, cell);
         }
         warm_up(&mut kernel);

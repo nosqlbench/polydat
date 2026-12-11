@@ -63,11 +63,11 @@ mod scope;
 mod state;
 pub mod subcontext;
 mod widened;
-pub use activation::{Activation, CursorSlice, TraversalStream};
+pub use activation::{Activation, ActivationError, CursorSlice, TraversalStream};
 pub use bind::{bind_under, propagate_inputs};
 
 pub use access::{Accessor, OutputRef, ReadError};
-pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet};
+pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet, too_many_coordinates, unknown_output};
 pub(crate) use api::SharedKernel;
 pub(crate) use api::internals::{KernelInternals, SEAL, Seal};
 pub use api::{
@@ -162,6 +162,40 @@ pub struct ConstInit {
     pub(crate) source_index: usize,
     /// `fallback`'s index among the kernel's inputs.
     pub(crate) fallback_index: Option<usize>,
+}
+
+/// What a [`ConstInit`] initializes, which a failure to initialize it
+/// names ([`KernelError::ConstInit`](crate::KernelError::ConstInit)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitBinding {
+    /// A `const` binding.
+    Const,
+    /// The computed starting value of a `shared` register.
+    SharedStart,
+}
+
+impl InitBinding {
+    /// The phrase naming the binding `name` in a message: "the const
+    /// 'k'", or "the starting value of the shared register 'h'".
+    pub fn describe(self, name: &str) -> String {
+        match self {
+            InitBinding::Const => format!("the const '{name}'"),
+            InitBinding::SharedStart => {
+                format!("the starting value of the shared register '{name}'")
+            }
+        }
+    }
+}
+
+impl ConstInit {
+    /// What this initializes: a const, or a shared register's start.
+    pub fn binding(&self) -> InitBinding {
+        if self.register {
+            InitBinding::SharedStart
+        } else {
+            InitBinding::Const
+        }
+    }
 }
 
 /// The text of a caught panic: its `String` or `&str` payload.
@@ -447,7 +481,7 @@ mod tests {
 
         let mut log = CompileEventLog::new();
         let k = asm.compile_with_log(Some(&mut log)).unwrap();
-        let _program = k.into_program();
+        let _program = k.program().clone();
 
         // Check: no ConfigWireCycleWarning in events
         let warnings: Vec<_> = log
@@ -516,7 +550,7 @@ mod tests {
     /// A config wire fed by a cycle-time source warns by default and is
     /// refused under strict, and both of the assembler's strict checks
     /// run through one function that every engine's build calls
-    /// (`refuse_strict` → `strict_violation`). The adapter half is
+    /// (`PolydatAssembler::audit` → `PolydatProgram::audit`). The adapter half is
     /// pinned across engines in `entry_points`; this pins the config
     /// half, which needs a node with a config-typed wire port and so
     /// lives beside the one that has it.

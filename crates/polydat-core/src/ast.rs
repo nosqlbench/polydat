@@ -544,51 +544,111 @@ impl Clone for Box<dyn ReflectedValue> {
     }
 }
 
+/// # The scalar accessors
+///
+/// `as_u64`, `as_i64`, `as_u128`, `as_i128`, `as_f64` and `as_bool` read
+/// a value as their type by one rule, and their `try_as_*` forms answer
+/// `None` where the panicking form panics:
+///
+/// - the type's own carrier;
+/// - a stored form of the type, read as a slot of the type reads it
+///   ([`Value::satisfies_slot`]): `u64` storage of an `i64` is the `i64`
+///   with the same bits;
+/// - an exact widening of the catalog (type_system.md §3, class A): a
+///   `bool` is `0` or `1` of every integer type and `0.0` or `1.0` of
+///   `f64`, a `u64` is the same number as a `u128` or an `i128`, and an
+///   `i64` the same number as an `i128`.
+///
+/// Nothing else is read: no narrowing, no float from an integer that
+/// may round, no number from text. A host that wants a conversion makes
+/// it with [`convert::to_port`](crate::convert::to_port).
 impl Value {
-    /// The `U64` payload; panics on any other variant, naming both types.
+    /// The value as a `u64`: a `U64`, or a `Bool` as `0` or `1`. Panics
+    /// on any other value, naming its type ([`Self::try_as_u64`]).
     #[inline]
     pub fn as_u64(&self) -> u64 {
+        self.try_as_u64()
+            .unwrap_or_else(|| self.accessor_refused("U64"))
+    }
+
+    /// [`Self::as_u64`], `None` where it panics.
+    #[inline]
+    pub fn try_as_u64(&self) -> Option<u64> {
         match self {
-            Value::U64(v) => *v,
-            _ => panic!("expected U64, got {}", self.type_name()),
+            Value::U64(v) => Some(*v),
+            Value::Bool(b) => Some(u64::from(*b)),
+            _ => None,
         }
     }
 
-    /// Read a signed 64-bit integer. Accepts the honest `Value::I64`
-    /// carrier and a bit-stuffed `Value::U64` whose bits are
-    /// reinterpreted as the `i64` they store.
+    /// The value as an `i64`: an `I64`; `u64` storage, the stored form
+    /// of a signed type, read by its bits as an `i64` slot reads it; or
+    /// a `Bool` as `0` or `1`. Panics on any other value
+    /// ([`Self::try_as_i64`]).
     #[inline]
     pub fn as_i64(&self) -> i64 {
+        self.try_as_i64()
+            .unwrap_or_else(|| self.accessor_refused("I64"))
+    }
+
+    /// [`Self::as_i64`], `None` where it panics.
+    #[inline]
+    pub fn try_as_i64(&self) -> Option<i64> {
         match self {
-            Value::I64(v) => *v,
-            Value::U64(v) => *v as i64,
-            _ => panic!("expected I64, got {}", self.type_name()),
+            Value::I64(v) => Some(*v),
+            Value::U64(v) => Some(*v as i64),
+            Value::Bool(b) => Some(i64::from(*b)),
+            _ => None,
         }
     }
 
-    /// Read an unsigned 128-bit integer. Accepts the honest
-    /// `Value::U128` carrier plus zero-extended `U64` (widening
-    /// is implicit at read sites the way `as_i64` accepts the
-    /// bit-stuffed form).
+    /// The value as a `u128`: a `U128`, or the exact widening of a
+    /// `U64` or a `Bool`. Panics on any other value
+    /// ([`Self::try_as_u128`]).
     #[inline]
     pub fn as_u128(&self) -> u128 {
+        self.try_as_u128()
+            .unwrap_or_else(|| self.accessor_refused("U128"))
+    }
+
+    /// [`Self::as_u128`], `None` where it panics.
+    #[inline]
+    pub fn try_as_u128(&self) -> Option<u128> {
         match self {
-            Value::U128(b) => b.as_u128(),
-            Value::U64(v) => *v as u128,
-            _ => panic!("expected U128, got {}", self.type_name()),
+            Value::U128(b) => Some(b.as_u128()),
+            Value::U64(v) => Some(u128::from(*v)),
+            Value::Bool(b) => Some(u128::from(*b)),
+            _ => None,
         }
     }
 
-    /// Read a signed 128-bit integer. Accepts `Value::I128` plus
-    /// sign-extended `I64` and zero-extended `U64`.
+    /// The value as an `i128`: an `I128`, or the exact widening of an
+    /// `I64`, a `U64` or a `Bool`. Panics on any other value
+    /// ([`Self::try_as_i128`]).
     #[inline]
     pub fn as_i128(&self) -> i128 {
+        self.try_as_i128()
+            .unwrap_or_else(|| self.accessor_refused("I128"))
+    }
+
+    /// [`Self::as_i128`], `None` where it panics.
+    #[inline]
+    pub fn try_as_i128(&self) -> Option<i128> {
         match self {
-            Value::I128(b) => b.as_i128(),
-            Value::I64(v) => *v as i128,
-            Value::U64(v) => *v as i128,
-            _ => panic!("expected I128, got {}", self.type_name()),
+            Value::I128(b) => Some(b.as_i128()),
+            Value::I64(v) => Some(i128::from(*v)),
+            Value::U64(v) => Some(i128::from(*v)),
+            Value::Bool(b) => Some(i128::from(*b)),
+            _ => None,
         }
+    }
+
+    /// The panic of a scalar accessor that does not read this value.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn accessor_refused(&self, asked: &str) -> ! {
+        panic!("expected {asked}, got {}", self.type_name())
     }
 
     /// Read a 128-bit register word under any view (views are
@@ -602,21 +662,40 @@ impl Value {
         }
     }
 
-    /// The `F64` payload; panics on any other variant, naming both types.
+    /// The value as an `f64`: an `F64`, or a `Bool` as `0.0` or `1.0`.
+    /// Panics on any other value ([`Self::try_as_f64`]); an integer is
+    /// not read, since a `u64` or an `i64` may round.
     #[inline]
     pub fn as_f64(&self) -> f64 {
+        self.try_as_f64()
+            .unwrap_or_else(|| self.accessor_refused("F64"))
+    }
+
+    /// [`Self::as_f64`], `None` where it panics.
+    #[inline]
+    pub fn try_as_f64(&self) -> Option<f64> {
         match self {
-            Value::F64(v) => *v,
-            _ => panic!("expected F64, got {}", self.type_name()),
+            Value::F64(v) => Some(*v),
+            Value::Bool(b) => Some(f64::from(u8::from(*b))),
+            _ => None,
         }
     }
 
-    /// The `Bool` payload; panics on any other variant, naming both types.
+    /// The `Bool` payload; panics on any other value
+    /// ([`Self::try_as_bool`]). A number is not read: its truth is
+    /// [`Self::is_truthy`].
     #[inline]
     pub fn as_bool(&self) -> bool {
+        self.try_as_bool()
+            .unwrap_or_else(|| self.accessor_refused("Bool"))
+    }
+
+    /// [`Self::as_bool`], `None` where it panics.
+    #[inline]
+    pub fn try_as_bool(&self) -> Option<bool> {
         match self {
-            Value::Bool(v) => *v,
-            _ => panic!("expected Bool, got {}", self.type_name()),
+            Value::Bool(v) => Some(*v),
+            _ => None,
         }
     }
 
@@ -661,10 +740,12 @@ impl Value {
         }
     }
 
-    /// Return the `PortType` corresponding to this value's variant.
+    /// The `PortType` of this value's variant, or `None` for
+    /// [`Value::None`], the absence of a value, which no port type
+    /// names.
     #[inline]
-    pub fn port_type(&self) -> PortType {
-        match self {
+    pub fn port_type(&self) -> Option<PortType> {
+        Some(match self {
             Value::U64(_) => PortType::U64,
             Value::I64(_) => PortType::I64,
             Value::U128(_) => PortType::U128,
@@ -686,26 +767,17 @@ impl Value {
             Value::VecI16(_) => PortType::VecI16,
             Value::VecI8(_) => PortType::VecI8,
             Value::VecStr(_) => PortType::VecStr,
-            // `None` is the absence of a value, which no port type
-            // names. `U64` is what this has always answered, and
-            // callers that care read it through
-            // [`Self::type_name`] or test for `None` first
-            // ([`Self::satisfies_slot`] does).
-            Value::None => PortType::U64,
-        }
+            Value::None => return None,
+        })
     }
 
-    /// The name of this value's type, for a diagnostic.
-    ///
-    /// Distinct from [`Self::port_type`] in the one case that
-    /// matters: an absent value reads as "none" rather than as the
-    /// `u64` its port type answers. A reader told "expected Handle,
-    /// got U64" goes looking for a number; the value was not there
-    /// at all, which is a different fault with a different cause.
+    /// The name of this value's type, for a diagnostic: its port type,
+    /// and "none" for an absent value, which has none
+    /// ([`Self::port_type`]).
     pub fn type_name(&self) -> String {
-        match self {
-            Value::None => "none".to_string(),
-            other => other.port_type().to_string(),
+        match self.port_type() {
+            Some(ty) => ty.to_string(),
+            None => "none".to_string(),
         }
     }
 
@@ -828,15 +900,20 @@ impl Value {
     /// (input_variance.md §5), and the type's own variant.
     #[inline]
     fn is_own_form_of(&self, slot_type: PortType) -> bool {
-        matches!(self, Value::None) || slot_type == PortType::Dyn || self.port_type() == slot_type
+        matches!(self, Value::None)
+            || slot_type == PortType::Dyn
+            || self.port_type() == Some(slot_type)
     }
 
     /// The bit-stuffed forms: a carrier that serves a type with no
     /// variant of its own, and a register word under another view.
     #[inline]
     fn is_stuffed_form_of(&self, slot_type: PortType) -> bool {
+        let Some(own) = self.port_type() else {
+            return false;
+        };
         matches!(
-            (self.port_type(), slot_type),
+            (own, slot_type),
             // `u64` storage: the narrower unsigned integers, the signed
             // integers read by their bits, and the `f32` and `f16` bit
             // patterns.
@@ -878,15 +955,17 @@ impl Value {
     /// - `f32`, `f16`: a `u64` that is not a bit pattern of the type,
     ///   one above `u32::MAX` or `u16::MAX`.
     ///
-    /// The text is the one the catalog's narrowing adapter fails with,
-    /// less the adapter's name: `__u64_to_u8` says "value 256 exceeds
-    /// u8::MAX (255)", and `__i64_to_i8` "value -129 out of i8 range
-    /// [-128, 127]".
-    pub fn out_of_range(&self, slot_type: PortType) -> Option<String> {
+    /// The refusal is the number as the slot's type reads it
+    /// ([`RefusedValue`](crate::kernel::RefusedValue)), whose
+    /// [`reason`](crate::kernel::RefusedValue::reason) is the text the
+    /// catalog's narrowing adapter fails with, less the adapter's name:
+    /// `__u64_to_u8` says "value 256 exceeds u8::MAX (255)", and
+    /// `__i64_to_i8` "value -129 out of i8 range [-128, 127]".
+    pub fn out_of_range(&self, slot_type: PortType) -> Option<crate::kernel::RefusedValue> {
         if self.fits_range(slot_type) {
             None
         } else {
-            Some(self.range_refusal(slot_type))
+            Some(crate::kernel::RefusedValue::of_carrier(self, slot_type))
         }
     }
 
@@ -911,15 +990,6 @@ impl Value {
             PortType::I32 => i32::try_from(signed).is_ok(),
             _ => true,
         }
-    }
-
-    /// The text of [`Self::out_of_range`] for a value that does not fit:
-    /// [`RefusedValue::reason`](crate::kernel::RefusedValue::reason) of
-    /// the number the carrier holds as the slot's type reads it.
-    #[cold]
-    #[inline(never)]
-    fn range_refusal(&self, slot_type: PortType) -> String {
-        crate::kernel::RefusedValue::of_carrier(self, slot_type).reason(slot_type)
     }
 
     /// Borrow a `VecI32` value as `&[i32]`. Panics on type mismatch.
@@ -1030,8 +1100,10 @@ impl Value {
                 RegLanes::I16x8 => format!("{:?}", b.lanes_i16()),
                 RegLanes::I32x4 => format!("{:?}", b.lanes_i32()),
                 RegLanes::I64x2 => format!("{:?}", b.lanes_i64()),
-                RegLanes::F16x8 => format!("{:?}", b.lanes_f16().map(|f| f.to_f32())),
-                RegLanes::F32x4 => format!("{:?}", b.lanes_f32()),
+                // A narrow float lane is written as the `f64` holding
+                // its number (type_system.md §3.5).
+                RegLanes::F16x8 => format!("{:?}", b.lanes_f16().map(|f| f.to_f64())),
+                RegLanes::F32x4 => format!("{:?}", b.lanes_f32().map(f64::from)),
                 RegLanes::F64x2 => format!("{:?}", b.lanes_f64()),
             },
             // `{v:?}` (Rust Debug) for f64 always includes at
@@ -1046,7 +1118,7 @@ impl Value {
             Value::F64(v) => format!("{v:?}"),
             Value::Bool(v) => v.to_string(),
             Value::Str(v) => v.to_string(),
-            Value::Bytes(v) => v.iter().map(|b| format!("{b:02x}")).collect(),
+            Value::Bytes(v) => data_encoding::HEXLOWER.encode(v),
             Value::Json(v) => v.to_string(),
             Value::Ext(v) => v.display(),
             Value::Handle(arc) => format!("<handle:{:?}>", arc.type_id()),
@@ -1054,10 +1126,12 @@ impl Value {
             Value::VecF32(arc) => {
                 // JSON-array text. Per-element format-write into a
                 // pre-sized String avoids the intermediate Vec<String>.
-                // Debug formatter (`{v:?}`) matches the F64 element
-                // rule above: whole-number floats render as `1.0`
-                // so VecF32 stays distinguishable from VecI32 at the
-                // display surface.
+                // Each element is written as the `f64` holding its
+                // number, in the F64 rule above (type_system.md §3.5):
+                // whole-number floats render as `1.0` so VecF32 stays
+                // distinguishable from VecI32 at the display surface,
+                // and an `f32` `0.1` is `0.10000000149011612`, as its
+                // JSON and a scalar `f32`'s text write it.
                 let mut s = String::with_capacity(arc.len() * 8 + 2);
                 s.push('[');
                 let mut first = true;
@@ -1067,7 +1141,7 @@ impl Value {
                     }
                     first = false;
                     use std::fmt::Write;
-                    let _ = write!(&mut s, "{v:?}");
+                    let _ = write!(&mut s, "{:?}", f64::from(*v));
                 }
                 s.push(']');
                 s
@@ -1127,12 +1201,10 @@ impl Value {
                     }
                     first = false;
                     use std::fmt::Write;
-                    // Render as the f32 widening so the JSON form
-                    // is the standard "1.0" / "1.5" surface — f16
-                    // Display has its own form but it isn't valid
-                    // JSON, so widening makes the array shape
-                    // parseable downstream.
-                    let _ = write!(&mut s, "{:?}", v.to_f32());
+                    // Written as the `f64` holding its number, as
+                    // every narrow float is (type_system.md §3.5): the
+                    // standard "1.0" / "1.5" surface, valid JSON.
+                    let _ = write!(&mut s, "{:?}", v.to_f64());
                 }
                 s.push(']');
                 s
@@ -1181,19 +1253,14 @@ impl Value {
     /// bit pattern in `Value::U64` (type_system.md §2.3), so such a
     /// value is written as the number it holds, in the form an `f64`
     /// holding that number is written: an `f32` 1.5 is `1.5`, an `f32`
-    /// 0.1 is `0.10000000149011612`, as its exact widening reads.
+    /// 0.1 is `0.10000000149011612`, as its exact widening reads. Every
+    /// text of a narrow float is this one (type_system.md §3.5): a
+    /// reader that knows only the value, such as `printf`, reads the
+    /// widening, so the text a typed reader writes is the same.
     /// Every other value is written as [`Self::to_display_string`]
     /// writes it.
     pub fn to_display_string_as(&self, declared: PortType) -> String {
-        match (declared, self) {
-            (PortType::F32, Value::U64(bits)) => {
-                Value::F64(f64::from(f32::from_bits(*bits as u32))).to_display_string()
-            }
-            (PortType::F16, Value::U64(bits)) => {
-                Value::F64(half::f16::from_bits(*bits as u16).to_f64()).to_display_string()
-            }
-            _ => self.to_display_string(),
-        }
+        ValueRef::from(self).to_display_string_as(declared)
     }
 
     /// Strict-render variant of [`Self::to_display_string`] for use
@@ -1281,9 +1348,7 @@ impl Value {
             Value::F64(v) => float_json(*v),
             Value::Bool(v) => serde_json::Value::from(*v),
             Value::Str(v) => serde_json::Value::from(&**v),
-            Value::Bytes(v) => {
-                serde_json::Value::from(v.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            }
+            Value::Bytes(v) => serde_json::Value::from(data_encoding::HEXLOWER.encode(v)),
             Value::Json(v) => (**v).clone(),
             Value::Ext(v) => v.to_json_value(),
             Value::Handle(_) => serde_json::Value::Null,
@@ -1347,7 +1412,6 @@ pub fn float_json(f: f64) -> serde_json::Value {
 /// one pass. A value that is not a float list is its display text.
 pub(crate) fn float_list_json_text(v: &Value) -> String {
     use crate::library::support::float_text;
-    use std::fmt::Write;
     fn text<T: Copy>(elems: &[T], put: impl Fn(&mut String, T)) -> String {
         let mut s = String::with_capacity(elems.len() * 8 + 2);
         s.push('[');
@@ -1360,23 +1424,16 @@ pub(crate) fn float_list_json_text(v: &Value) -> String {
         s.push(']');
         s
     }
-    // A narrow float is spelled as its own `Debug` spells it, as the
-    // display text does, and is `null` where its `f64` is.
-    fn narrow(s: &mut String, wide: f64, spelled: impl std::fmt::Debug) {
-        if wide.is_finite() {
-            let _ = write!(s, "{spelled:?}");
-        } else {
-            let _ = write!(s, "{}", float_json(wide));
-        }
-    }
+    // `write_shortest_or_null` is the display's `{f:?}`, byte for
+    // byte, and `null` where `float_json` is. A narrow float is spelled
+    // as the `f64` holding its number, as the display text spells it.
+    let wide = |s: &mut String, f: f64| {
+        let _ = float_text::write_shortest_or_null(f, || true, s);
+    };
     match v {
-        // `write_shortest_or_null` is the display's `{f:?}`, byte for
-        // byte, and `null` where `float_json` is.
-        Value::VecF64(a) => text(a, |s, f| {
-            let _ = float_text::write_shortest_or_null(f, || true, s);
-        }),
-        Value::VecF32(a) => text(a, |s, f| narrow(s, f64::from(f), f)),
-        Value::VecF16(a) => text(a, |s, f| narrow(s, f.to_f64(), f.to_f32())),
+        Value::VecF64(a) => text(a, wide),
+        Value::VecF32(a) => text(a, |s, f| wide(s, f64::from(f))),
+        Value::VecF16(a) => text(a, |s, f| wide(s, f.to_f64())),
         other => other.to_display_string(),
     }
 }
@@ -1722,9 +1779,8 @@ pub enum SlotType {
     ConstF64,
     /// A string constant literal.
     ConstStr,
-    /// A boolean constant, written as the integer literal `1` or `0`
-    /// (the grammar reads `true` and `false` in an argument as wire
-    /// names). Any other literal does not fit it.
+    /// A boolean constant, written as the literal `true` or `false`.
+    /// Any other literal does not fit it: no number is a `bool`.
     ConstBool,
     /// A `Vec<u64>` constant (from array literal).
     ConstVecU64,
@@ -1758,7 +1814,7 @@ impl SlotType {
             SlotType::ConstU64 => "u64",
             SlotType::ConstF64 => "f64",
             SlotType::ConstStr => "str",
-            SlotType::ConstBool => "bool (1 or 0)",
+            SlotType::ConstBool => "bool",
             SlotType::ConstVecU64 => "a list of u64",
             SlotType::ConstVecF64 => "a list of f64",
             SlotType::ConstVec => "a list",
@@ -2542,6 +2598,21 @@ impl SimdVariant {
 /// the closure and native engines through `compiled_u64` /
 /// `compiled_slot` where a node offers them and the node's own
 /// closure elsewhere.
+///
+/// The forms a node offers say the same thing about `None` as
+/// [`Self::may_answer_none`]: a node that may answer `None` has no
+/// [`Self::compiled_u64`], a [`Self::compiled_u64_maybe`] or a
+/// [`SlotOp::MayAnswerNone`] kit belongs to a node that may, and a
+/// debug build refuses a node whose forms disagree when it is assembled.
+///
+/// The methods the engines' fusion reads ([`Self::scratch_layout`],
+/// [`Self::eval_in`], [`Self::jit_constants`], [`Self::simd_variant`],
+/// [`Self::fusion_subgraph`]) stay on this trait, defaulted: the
+/// `#[polydat_node]` attribute emits the first four into the crate a node
+/// is written in, and the node library, a crate of its own, implements
+/// `jit_constants` by hand, so a supertrait sealed to this crate could
+/// be implemented by neither. A hand-written node implements none of
+/// them.
 pub trait PolydatNode: Send + Sync {
     /// Return this node's metadata (port names and types).
     fn meta(&self) -> &NodeMeta;
@@ -2737,6 +2808,35 @@ pub trait PolydatNode: Send + Sync {
     fn fusion_subgraph(&self) -> Option<FusionSubgraph<'_>> {
         None
     }
+}
+
+/// Whether a node's forms agree with what it says of `None`
+/// ([`PolydatNode::may_answer_none`]), which each form defaults apart:
+///
+/// - a node that may answer `None` has no [`PolydatNode::compiled_u64`],
+///   whose closure has no way to say `None` and which an engine takes
+///   before every other form;
+/// - a node with a [`PolydatNode::compiled_u64_maybe`] says it may.
+///
+/// A slot kit's form ([`SlotOp`]) is checked against the same answer
+/// where a compiled engine builds it, since a kit is built for wire
+/// types. The assembler checks every node it is given in a debug build
+/// (`PolydatAssembler::add_node`); `Err` names the forms that disagree.
+pub(crate) fn node_forms_agree(node: &dyn PolydatNode) -> Result<(), &'static str> {
+    let says_none = node.may_answer_none();
+    if says_none && node.compiled_u64().is_some() {
+        return Err(
+            "`may_answer_none` is true and it has a `compiled_u64` closure, which \
+                    cannot answer None; give it `compiled_u64_maybe` instead",
+        );
+    }
+    if !says_none && node.compiled_u64_maybe().is_some() {
+        return Err(
+            "it has a `compiled_u64_maybe` closure and `may_answer_none` is false; \
+                    declare `may_answer_none`, or give it `compiled_u64`",
+        );
+    }
+    Ok(())
 }
 
 /// Borrowed view of the subgraph a fusion node replaced. Local
@@ -2954,9 +3054,10 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
 }
 
 impl<'a> ValueRef<'a> {
-    /// The port type of the value viewed.
-    pub fn port_type(&self) -> PortType {
-        match self {
+    /// The port type of the value viewed, or `None` for no value, as
+    /// [`Value::port_type`] answers.
+    pub fn port_type(&self) -> Option<PortType> {
+        Some(match self {
             ValueRef::U64(_) => PortType::U64,
             ValueRef::I64(_) => PortType::I64,
             ValueRef::F64(_) => PortType::F64,
@@ -2964,8 +3065,38 @@ impl<'a> ValueRef<'a> {
             ValueRef::Str(_) => PortType::Str,
             ValueRef::Bytes(_) => PortType::Bytes,
             ValueRef::Json(_) => PortType::Json,
-            ValueRef::None => Value::None.port_type(),
-            ValueRef::Other(v) => v.port_type(),
+            ValueRef::None => return None,
+            ValueRef::Other(v) => return v.port_type(),
+        })
+    }
+
+    /// [`Self::to_display_string`] of the value read as a value of
+    /// `declared`, exactly as [`Value::to_display_string_as`] gives it:
+    /// an `f32` or `f16` carried as its bit pattern is written as the
+    /// number it holds.
+    pub fn to_display_string_as(&self, declared: PortType) -> String {
+        match (declared, self) {
+            (PortType::F32, ValueRef::U64(bits)) => {
+                ValueRef::F64(f64::from(f32::from_bits(*bits as u32))).to_display_string()
+            }
+            (PortType::F16, ValueRef::U64(bits)) => {
+                ValueRef::F64(half::f16::from_bits(*bits as u16).to_f64()).to_display_string()
+            }
+            _ => self.to_display_string(),
+        }
+    }
+
+    /// [`Self::is_truthy`] of the value read as a value of `declared`,
+    /// exactly as [`Value::is_truthy_as`] decides it: an `f32` or `f16`
+    /// carried as its bit pattern is true when the number it holds is
+    /// not zero.
+    pub fn is_truthy_as(&self, declared: PortType) -> bool {
+        match (declared, self) {
+            (PortType::F32, ValueRef::U64(bits)) => f32::from_bits(*bits as u32) != 0.0,
+            (PortType::F16, ValueRef::U64(bits)) => {
+                half::f16::from_bits(*bits as u16).to_f64() != 0.0
+            }
+            _ => self.is_truthy(),
         }
     }
 
@@ -2979,7 +3110,7 @@ impl<'a> ValueRef<'a> {
             ValueRef::I64(v) => Cow::Owned(v.to_string()),
             ValueRef::F64(v) => Cow::Owned(format!("{v:?}")),
             ValueRef::Bool(v) => Cow::Owned(v.to_string()),
-            ValueRef::Bytes(b) => Cow::Owned(b.iter().map(|b| format!("{b:02x}")).collect()),
+            ValueRef::Bytes(b) => Cow::Owned(data_encoding::HEXLOWER.encode(b)),
             ValueRef::Json(j) => Cow::Owned(j.to_string()),
             ValueRef::None => Cow::Owned(Value::None.to_display_string()),
             ValueRef::Other(v) => Cow::Owned(v.to_display_string()),
@@ -2999,9 +3130,7 @@ impl<'a> ValueRef<'a> {
             ValueRef::F64(v) => float_json(*v),
             ValueRef::Bool(v) => serde_json::Value::from(*v),
             ValueRef::Str(s) => serde_json::Value::from(*s),
-            ValueRef::Bytes(b) => {
-                serde_json::Value::from(b.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            }
+            ValueRef::Bytes(b) => serde_json::Value::from(data_encoding::HEXLOWER.encode(b)),
             ValueRef::Json(j) => (*j).clone(),
             ValueRef::None => Value::None.to_json_value(),
             ValueRef::Other(v) => v.to_json_value(),
@@ -3100,11 +3229,7 @@ impl Value {
     /// holds is not zero, so an `f32` `-0.0` is false. Every other value
     /// is read as [`Self::is_truthy`] reads it.
     pub fn is_truthy_as(&self, declared: PortType) -> bool {
-        match (declared, self) {
-            (PortType::F32, Value::U64(bits)) => f32::from_bits(*bits as u32) != 0.0,
-            (PortType::F16, Value::U64(bits)) => half::f16::from_bits(*bits as u16).to_f64() != 0.0,
-            _ => self.is_truthy(),
-        }
+        ValueRef::from(self).is_truthy_as(declared)
     }
 }
 
@@ -3161,11 +3286,17 @@ mod satisfies_slot_tests {
         assert!(fits(Value::None, PortType::U8));
         assert!(fits(Value::Str("x".into()), PortType::U8));
         assert_eq!(
-            Value::U64(256).out_of_range(PortType::U8).as_deref(),
+            Value::U64(256)
+                .out_of_range(PortType::U8)
+                .map(|r| r.reason(PortType::U8))
+                .as_deref(),
             Some("value 256 exceeds u8::MAX (255)")
         );
         assert_eq!(
-            Value::I64(-129).out_of_range(PortType::I8).as_deref(),
+            Value::I64(-129)
+                .out_of_range(PortType::I8)
+                .map(|r| r.reason(PortType::I8))
+                .as_deref(),
             Some("value -129 out of i8 range [-128, 127]")
         );
     }

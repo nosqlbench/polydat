@@ -517,7 +517,7 @@ fn a_vec_str_input_takes_a_list_and_a_dyn_input_converts_text() {
                 Err(WriteError::TypeMismatch {
                     slot: "v".into(),
                     expected: PortType::VecStr,
-                    got: wrong.port_type(),
+                    got: wrong.port_type().expect("a value"),
                 }),
                 "{engine}: {wrong:?}"
             );

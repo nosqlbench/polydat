@@ -48,9 +48,26 @@ fn fails_strict(source: &str, engine: Engine) {
     );
 }
 
+/// A constant that fails a port's constraint where no `strict_values`
+/// is in force fails the build as a call with no answer for any input,
+/// in words that name no pragma (graph_compiler.md §2.3): how a scope
+/// shows it is not strict.
+fn fails_lax(source: &str, engine: Engine) {
+    let err = guards(source, engine)
+        .err()
+        .unwrap_or_else(|| panic!("{engine}: expected a refused constant\n{source}"));
+    assert!(
+        !err.contains("strict_values")
+            && err.contains("'divisor'")
+            && err.contains("has no answer for any input"),
+        "{engine}: {err}\n{source}"
+    );
+}
+
 /// Under a program's `strict_values`, a constant that fails a
 /// constraint inside a tile fails the build, in a hole and in a
-/// projection body alike; without the pragma both build. The body
+/// projection body alike, naming the pragma; without it the constant
+/// fails the build as a call with no answer for any input. The body
 /// reads `cycle`, so its value is not computed at build.
 #[test]
 fn a_program_pragma_checks_the_constants_of_its_tiles() {
@@ -59,7 +76,7 @@ fn a_program_pragma_checks_the_constants_of_its_tiles() {
     for engine in engines() {
         for source in [hole, body] {
             fails_strict(&format!("pragma strict_values\n{source}"), engine);
-            guards(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
+            fails_lax(source, engine);
         }
     }
 }
@@ -89,8 +106,7 @@ fn a_tile_in_a_strict_module_is_strict_and_its_host_is_not() {
                  tile doc : text := \"{tile}\"\n\
              }}\n\
              s := checked(cycle)\n\
-             b := mod_wire(cycle, counter())\n\
-             z := mod_wire(cycle, 0)\n"
+             b := mod_wire(cycle, counter())\n"
         )
     };
     for engine in engines() {
@@ -129,8 +145,7 @@ fn a_tile_in_a_non_strict_module_is_not_strict_under_a_strict_host() {
             "${mod_wire(a, 0)}",
             "@for k in 1..3 sep \\\",\\\" {${mod_wire(k + a, 0)}}",
         ] {
-            guards(&program(tile, "b := cycle"), engine)
-                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            fails_lax(&program(tile, "b := cycle"), engine);
         }
         // No guard for the module's `counter()`, one for the host's.
         assert_eq!(

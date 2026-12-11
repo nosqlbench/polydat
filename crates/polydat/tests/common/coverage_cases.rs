@@ -120,9 +120,9 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
         // not an array, which pure native cannot carry; give them an
         // array whose element moves with the cycle.
         ("array_len",
-            "input cycle: u64\ns := printf(\"[{}, 7]\", cycle)\nout := array_len(s)".into()),
+            "input cycle: u64\ns := printf(\"[{}, 7]\", cycle)\nout := array_len(s as json)".into()),
         ("array_at",
-            "input cycle: u64\ns := printf(\"[{}, 7]\", cycle)\nout := array_at(s, cycle)".into()),
+            "input cycle: u64\ns := printf(\"[{}, 7]\", cycle)\nout := array_at(s as json, cycle)".into()),
         // A field the object has, for the same reason.
         ("json_field",
             "input cycle: u64\nj := json_with(\"k\", cycle)\nout := json_field(j, \"k\")".into()),
@@ -191,6 +191,14 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := min_i64(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)))".into()),
         ("max_i64",
             "input cycle: u64\nout := max_i64(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)))".into()),
+        ("sum_i64",
+            "input cycle: u64\nout := sum_i64(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)))".into()),
+        ("product_i64",
+            "input cycle: u64\nout := product_i64(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)))".into()),
+        ("abs_i64",
+            "input cycle: u64\nout := abs_i64(to_i64(mod(cycle, 4)) - 2)".into()),
+        ("clamp_i64",
+            "input cycle: u64\nout := clamp_i64(to_i64(mod(cycle, 7)) - 3, -2, 2)".into()),
         ("i64_shl",
             "input cycle: u64\nout := i64_shl(to_i64(mod(cycle, 4)) - 2, mod(cycle, 3))".into()),
         ("i64_shr",
@@ -199,6 +207,28 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := select_i64_on_u64(mod(cycle, 2), to_i64(mod(cycle, 4)) - 2, to_i64(cycle))".into()),
         ("select_i64_on_bool",
             "input cycle: u64\nout := select_i64_on_bool(cycle > 1, to_i64(mod(cycle, 4)) - 2, to_i64(cycle))".into()),
+        // A `bool` port takes a `bool`: no number converts to one
+        // implicitly (polydat_grammar.md §7.2), so these nodes read
+        // comparisons.
+        ("bool_and", "input cycle: u64\nout := bool_and(cycle > 1, mod(cycle, 2) == 0)".into()),
+        ("bool_or", "input cycle: u64\nout := bool_or(cycle > 1, mod(cycle, 2) == 0)".into()),
+        ("bool_xor", "input cycle: u64\nout := bool_xor(cycle > 1, mod(cycle, 2) == 0)".into()),
+        ("bool_eq", "input cycle: u64\nout := bool_eq(cycle > 1, mod(cycle, 2) == 0)".into()),
+        ("bool_not", "input cycle: u64\nout := bool_not(cycle > 1)".into()),
+        ("select_u64_on_bool",
+            "input cycle: u64\nout := select_u64_on_bool(cycle > 1, cycle, cycle + 7)".into()),
+        ("select_f64_on_bool",
+            "input cycle: u64\nout := select_f64_on_bool(cycle > 1, to_f64(cycle), 0.5)".into()),
+        ("select_str_on_bool",
+            "input cycle: u64\nout := select_str_on_bool(cycle > 1, format_u64(cycle, 10), \"b\")".into()),
+        ("select_bool_on_bool",
+            "input cycle: u64\nout := select_bool_on_bool(cycle > 1, mod(cycle, 2) == 0, cycle > 3)".into()),
+        ("select_bool_on_u64",
+            "input cycle: u64\nout := select_bool_on_u64(mod(cycle, 2), mod(cycle, 3) == 0, cycle > 3)".into()),
+        ("select_on_bool",
+            "input cycle: u64\nout := select_on_bool(cycle > 1, cycle, cycle + 7)".into()),
+        ("select_value",
+            "input cycle: u64\nout := select_value(cycle > 1, to_json(cycle), to_json(cycle + 7))".into()),
         // Integer-list nodes need vec_i32/vec_i64 operands —
         // `str_to_vec_*` is the workload-callable constructor.
         ("str_to_vec_i32",
@@ -357,16 +387,16 @@ out := str_to_vec_str(printf("[\"a{}\", \"b\"]", cycle))"#.into()),
     // digit string, a `test` weight spec) fail it for every cycle, so
     // each gets a program the interpreter can actually run.
     overrides.insert(
-        "in_range",
-        "input cycle: u64\nout := in_range(cycle, 0, 1000)".into(),
+        "assert_in_range",
+        "input cycle: u64\nout := assert_in_range(cycle, 0, 1000)".into(),
     );
     overrides.insert(
-        "is_one_of",
-        "input cycle: u64\nout := is_one_of(cycle, 0, 1, 2, 3)".into(),
+        "assert_one_of",
+        "input cycle: u64\nout := assert_one_of(cycle, 0, 1, 2, 3)".into(),
     );
     overrides.insert(
-        "matches",
-        "input cycle: u64\ns := format_u64(cycle, 10)\nout := matches(s, \"[0-9]+\")".into(),
+        "assert_matches",
+        "input cycle: u64\ns := format_u64(cycle, 10)\nout := assert_matches(s, \"[0-9]+\")".into(),
     );
     overrides.insert(
         "dynamic_weighted_select",
@@ -528,7 +558,7 @@ pub fn synthesized_call(sig: &polydat::dsl::registry::FuncSig, wire: &str) -> Op
                 args.push(pick(p, ConstArg::Float(v), format!("{v:.1}")));
             }
             SlotType::ConstStr => args.push("\"test\"".into()),
-            SlotType::ConstBool => args.push(pick(p, ConstArg::Int(1), "1".into())),
+            SlotType::ConstBool => args.push(pick(p, ConstArg::Bool(true), "true".into())),
         }
     }
     if args.is_empty() && sig.is_variadic() {

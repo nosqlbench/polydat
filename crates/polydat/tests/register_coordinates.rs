@@ -450,7 +450,7 @@ fn a_reference_of_the_wrong_kind_is_an_error() {
         assert!(
             matches!(
                 k.register_coordinate("nope"),
-                Err(WriteError::UnknownWire { ref key, .. }) if key == "nope"
+                Err(WriteError::UnknownWire { name: ref key, .. }) if key == "nope"
             ),
             "{engine}"
         );
@@ -533,10 +533,15 @@ fn a_short_flat_list_writes_the_leading_slots() {
                     "{about}: after {len} values"
                 );
             }
-            // A list longer than the form writes no extern.
-            let mut long = full.clone();
+            // A list longer than the form is refused before anything is
+            // written: no extern, and no coordinate.
+            k.set_inputs(&full);
+            let mut long = next.clone();
             long.push(99);
-            k.set_inputs(&long);
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                k.set_inputs(&long);
+            }));
+            assert!(refused.is_err(), "{about}: a list longer than the form");
             assert_eq!(k.input_value("e"), Some(Value::U64(7)), "{about}");
             assert_eq!(
                 outputs(k.as_mut()),

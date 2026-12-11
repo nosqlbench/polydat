@@ -151,6 +151,19 @@ pub(crate) struct LifecycleClasses {
     pub nondeterministic: Vec<bool>,
 }
 
+/// One finding of the build audit (`PolydatProgram::audit`), each by
+/// the node's own name: strict mode refuses it, and a build without
+/// strict warns about it, alike on every engine.
+enum AuditFinding {
+    /// A config wire fed from a cycle-time source.
+    ConfigWire { node: String, port: String },
+    /// A nondeterministic node no `volatile` or `const` output
+    /// acknowledges.
+    Nondeterministic { node: String },
+    /// A binding nothing reads.
+    Unreferenced { node: String },
+}
+
 /// The compile accounting of one program tree: how many programs have
 /// been built for it, on any engine, over its lifetime. A root compile
 /// mints a ledger, and every program built on the tree's behalf
@@ -540,6 +553,10 @@ pub struct PolydatProgram {
     /// Per node, why the cone extractor left it out of a native cone;
     /// `None` for a cone. Empty when no extractor ran.
     not_native: Vec<Option<crate::NotNative>>,
+    /// Per node, its place in the canonical order
+    /// (`ResolvedDag::ranks`); empty when each node's index is its
+    /// place.
+    node_ranks: Vec<Box<[usize]>>,
     /// Compiled `for` traversals declared at this program's top level,
     /// in document order (for_traversal.md). Each carries its child program.
     traversals: Vec<crate::dsl::traversal::Traversal>,
@@ -669,6 +686,7 @@ impl PolydatProgram {
             const_inits: Vec::new(),
             cone_mode: crate::compile::cone::JitMode::Off,
             not_native: Vec::new(),
+            node_ranks: Vec::new(),
             traversals: Vec::new(),
             producers: Vec::new(),
             const_outputs: std::collections::HashSet::new(),
@@ -1014,6 +1032,27 @@ impl PolydatProgram {
         self.not_native = not_native;
     }
 
+    /// Record each node's place in the canonical order: the positions
+    /// of the nodes it stands for, its own or a native cone's members'
+    /// in member order. Empty when each node's index is its place.
+    pub(crate) fn set_node_ranks(&mut self, ranks: Vec<Box<[usize]>>) {
+        self.node_ranks = ranks;
+    }
+
+    /// The place in the canonical order of node `node`'s `member`: the
+    /// member of a native cone, or the node itself (`member` 0). What a
+    /// read with two failures compares (engines.md §3.4).
+    pub(crate) fn node_rank(&self, node: usize, member: usize) -> usize {
+        match self.node_ranks.get(node) {
+            Some(ranks) => ranks
+                .get(member)
+                .or_else(|| ranks.first())
+                .copied()
+                .unwrap_or(node),
+            None => node,
+        }
+    }
+
     /// The `for` traversals declared at this program's top level, each
     /// with its compiled child program (for_traversal.md §5.1: one program per
     /// lexical position).
@@ -1343,6 +1382,8 @@ impl PolydatProgram {
             next_cell_bit: 0,
             last_seen: vec![0; input_count],
             cell_cones: Vec::new(),
+            failure_id: crate::kernel::engines::next_failure_id(),
+            failed: false,
         }
     }
 
@@ -2382,7 +2423,7 @@ impl PolydatProgram {
     pub fn fold_init_constants(
         &mut self,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(None, false, None)
+        self.fold_init_constants_impl(None, false, None, true)
     }
 
     /// Fold init-time constants, emitting diagnostic events to the log.
@@ -2392,7 +2433,7 @@ impl PolydatProgram {
         &mut self,
         log: Option<&mut crate::dsl::events::CompileEventLog>,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(log, false, None)
+        self.fold_init_constants_impl(log, false, None, true)
     }
 
     /// Every config wire fed by a cycle-time source, as `(node, port)`
@@ -2447,34 +2488,30 @@ impl PolydatProgram {
         found
     }
 
-    /// What strict mode refuses in a resolved graph, on every engine: a
-    /// config wire fed from a cycle-time source, a nondeterministic
-    /// node no `volatile` output acknowledges, and a binding nothing
-    /// reads. `is_init` marks the compile-constant nodes, from
-    /// [`Self::classify_lifecycle`]. The first violation, as the error
-    /// message; the interpreter's fold warns about the same findings
-    /// when strict is off.
-    pub(crate) fn strict_violation(
+    /// What the build audit finds in a resolved graph, the same on every
+    /// engine: a config wire fed from a cycle-time source, a
+    /// nondeterministic node no `volatile` or `const` output
+    /// acknowledges, and a binding nothing reads, in that order.
+    /// `is_init` marks the compile-constant nodes, from
+    /// [`Self::classify_lifecycle`]. Strict mode refuses the first
+    /// ([`Self::strict_violation`]); otherwise each is a warning
+    /// ([`Self::audit`]).
+    fn audit_findings(
         nodes: &[Box<dyn PolydatNode>],
         wiring: &[Vec<WireSource>],
         is_init: &[bool],
         output_map: &HashMap<String, (usize, usize)>,
         output_modifiers: &HashMap<String, crate::dsl::ast::BindingModifier>,
-    ) -> Option<String> {
+    ) -> Vec<AuditFinding> {
         let n = nodes.len();
-        if let Some((node_name, port_name)) =
-            Self::config_wires_fed_by_cycle(nodes, wiring, is_init)
-                .into_iter()
-                .next()
-        {
-            return Some(format!(
-                "strict mode: config wire '{port_name}' on node '{node_name}' is connected \
-                 to a cycle-time source."
-            ));
-        }
-        // A nondeterministic read is acknowledged by what consumes it: a
-        // `volatile` output (read again on every read) or a `const`
-        // output (read once, at initialization).
+        let mut found: Vec<AuditFinding> = Self::config_wires_fed_by_cycle(nodes, wiring, is_init)
+            .into_iter()
+            .map(|(node, port)| AuditFinding::ConfigWire { node, port })
+            .collect();
+        // A nondeterministic read is acknowledged by what consumes it,
+        // through any chain of nodes: a `volatile` output (read again on
+        // every read) or a `const` output (read once, at
+        // initialization).
         let mut feeds_volatile = vec![false; n];
         for (out_name, (node_idx, _)) in output_map.iter() {
             if output_modifiers
@@ -2506,10 +2543,7 @@ impl PolydatProgram {
             let name = &node.meta().name;
             if wiring[i].is_empty() && !is_init[i] && !name.starts_with("__") && !feeds_volatile[i]
             {
-                return Some(format!(
-                    "strict mode: non-deterministic node '{name}' used without explicit \
-                     acknowledgment. Use a deterministic alternative."
-                ));
+                found.push(AuditFinding::Nondeterministic { node: name.clone() });
             }
         }
         let output_nodes: std::collections::HashSet<usize> =
@@ -2524,13 +2558,100 @@ impl PolydatProgram {
                     .any(|s| matches!(s, WireSource::NodeOutput(src, _) if *src == i))
             });
             if !consumed {
-                return Some(format!(
-                    "strict mode: binding '{name}' is never referenced. Remove it or mark as \
-                     output."
-                ));
+                found.push(AuditFinding::Unreferenced { node: name.clone() });
             }
         }
-        None
+        found
+    }
+
+    /// What strict mode refuses in a resolved graph, on every engine: the
+    /// first finding of [`Self::audit_findings`], as the error message.
+    pub(crate) fn strict_violation(
+        nodes: &[Box<dyn PolydatNode>],
+        wiring: &[Vec<WireSource>],
+        is_init: &[bool],
+        output_map: &HashMap<String, (usize, usize)>,
+        output_modifiers: &HashMap<String, crate::dsl::ast::BindingModifier>,
+    ) -> Option<String> {
+        Self::audit_findings(nodes, wiring, is_init, output_map, output_modifiers)
+            .into_iter()
+            .next()
+            .map(|finding| match finding {
+                AuditFinding::ConfigWire { node, port } => format!(
+                    "strict mode: config wire '{port}' on node '{node}' is connected \
+                     to a cycle-time source."
+                ),
+                AuditFinding::Nondeterministic { node } => format!(
+                    "strict mode: non-deterministic node '{node}' used without explicit \
+                     acknowledgment. Use a deterministic alternative."
+                ),
+                AuditFinding::Unreferenced { node } => format!(
+                    "strict mode: binding '{node}' is never referenced. Remove it or mark as \
+                     output."
+                ),
+            })
+    }
+
+    /// The build audit, run once per build by the front end every engine
+    /// shares (`PolydatAssembler`), on the resolved graph before any
+    /// engine plans it: in strict mode the first finding of
+    /// [`Self::audit_findings`] fails the build; otherwise each finding
+    /// is a warning on the audit channel and in the compile event log.
+    /// So every engine warns, and refuses, alike (engines.md §3.5).
+    pub(crate) fn audit(
+        nodes: &[Box<dyn PolydatNode>],
+        wiring: &[Vec<WireSource>],
+        is_init: &[bool],
+        output_map: &HashMap<String, (usize, usize)>,
+        output_modifiers: &HashMap<String, crate::dsl::ast::BindingModifier>,
+        strict: bool,
+        mut log: Option<&mut crate::dsl::events::CompileEventLog>,
+    ) -> Result<(), crate::compile::assembly::AssemblyError> {
+        if strict {
+            return match Self::strict_violation(
+                nodes,
+                wiring,
+                is_init,
+                output_map,
+                output_modifiers,
+            ) {
+                Some(violation) => Err(crate::compile::assembly::AssemblyError::Other(violation)),
+                None => Ok(()),
+            };
+        }
+        use crate::dsl::events::CompileEvent;
+        for finding in Self::audit_findings(nodes, wiring, is_init, output_map, output_modifiers) {
+            let event = match finding {
+                AuditFinding::ConfigWire { node, port } => {
+                    crate::library::support::audit::warn(&format!(
+                        "config wire '{port}' on node '{node}' is connected to a \
+                         cycle-time source."
+                    ));
+                    CompileEvent::ConfigWireCycleWarning { node, port }
+                }
+                AuditFinding::Nondeterministic { node } => {
+                    let message = format!(
+                        "non-deterministic node '{node}' used without explicit acknowledgment"
+                    );
+                    crate::library::support::audit::warn(&message);
+                    CompileEvent::Warning { message }
+                }
+                AuditFinding::Unreferenced { node } => {
+                    // A name the compiler made is not the author's
+                    // binding, and is not reported.
+                    if node.contains("__") {
+                        continue;
+                    }
+                    let message = format!("binding '{node}' is never referenced");
+                    crate::library::support::audit::warn(&message);
+                    CompileEvent::Warning { message }
+                }
+            };
+            if let Some(log) = log.as_deref_mut() {
+                log.push(event);
+            }
+        }
+        Ok(())
     }
 
     /// Fold init-time constants with strict mode.
@@ -2539,7 +2660,7 @@ impl PolydatProgram {
         log: Option<&mut crate::dsl::events::CompileEventLog>,
         strict: bool,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(log, strict, None)
+        self.fold_init_constants_impl(log, strict, None, true)
     }
 
     /// Fold init-time constants as one program of a source that keeps a
@@ -2547,14 +2668,15 @@ impl PolydatProgram {
     /// record holds a value for takes that value and is not evaluated;
     /// every other one is evaluated and its value recorded, so the
     /// source is folded once whichever engine's program is built first
-    /// (engines.md §3.1).
+    /// (engines.md §3.1). The build audit is not run: the assembler ran
+    /// it on the resolved graph, as it does for every engine
+    /// ([`Self::audit`]).
     pub(crate) fn fold_init_constants_recorded(
         &mut self,
         log: Option<&mut crate::dsl::events::CompileEventLog>,
-        strict: bool,
         folds: Option<&super::FoldRecord>,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
-        self.fold_init_constants_impl(log, strict, folds)
+        self.fold_init_constants_impl(log, false, folds, false)
     }
 
     // The `0..n` node-index loops below each fan one index out
@@ -2569,6 +2691,7 @@ impl PolydatProgram {
         mut log: Option<&mut crate::dsl::events::CompileEventLog>,
         strict: bool,
         folds: Option<&super::FoldRecord>,
+        audit: bool,
     ) -> Result<usize, crate::compile::assembly::AssemblyError> {
         use crate::ast::Value;
         use crate::library::fixed::ConstF64;
@@ -2607,139 +2730,20 @@ impl PolydatProgram {
             .map(|lc| *lc == EvalLifecycle::CompileConst)
             .collect();
 
-        // Strict refuses what the checks below warn about, through the
-        // one function every engine's build applies.
-        if strict
-            && let Some(violation) = Self::strict_violation(
+        // The build audit, where this fold is the build: a kernel the
+        // assembler builds was audited by the front end every engine
+        // shares, before the graph was planned, and is not audited
+        // again here.
+        if audit {
+            Self::audit(
                 &self.nodes,
                 &self.wiring,
                 &is_init,
                 &self.output_map,
                 &self.output_modifiers,
-            )
-        {
-            return Err(crate::compile::assembly::AssemblyError::Other(violation));
-        }
-
-        // Wire cost check: a config wire fed by a cycle-time source
-        // warns, by the node's own name and port, through the cone's
-        // members where the node was fused.
-        for (node_name, port_name) in
-            Self::config_wires_fed_by_cycle(&self.nodes, &self.wiring, &is_init)
-        {
-            crate::library::support::audit::warn(&format!(
-                "config wire '{port_name}' on node '{node_name}' is connected to a \
-                 cycle-time source."
-            ));
-            if let Some(ref mut log) = log {
-                log.push(crate::dsl::events::CompileEvent::ConfigWireCycleWarning {
-                    node: node_name,
-                    port: port_name,
-                });
-            }
-        }
-
-        // Non-deterministic node check (evaluation_model.md,
-        // "Non-Deterministic Nodes"). Empty-wiring + not-init +
-        // not-internal nodes are structurally-detected as
-        // non-deterministic. The `volatile` keyword on a binding
-        // wire is the author's explicit acknowledgment — when a
-        // node's output feeds into a volatile output, suppress
-        // both the strict-mode error and the audit warning.
-        //
-        // Direct-consumer check: walks `output_list` looking for
-        // outputs that map to this node and checks whether the
-        // output's modifier carries `is_volatile`. Transitive
-        // volatility (R1.v contagion) is delivered separately by
-        // the lifecycle classifier's fixed-point propagation: a
-        // node marked Dynamic (via intrinsic Nondeterministic
-        // purity or a downstream volatile modifier) propagates
-        // Dynamic to every consumer through the existing pass at
-        // `compute_lifecycles`. This loop handles only the
-        // strict-mode / audit-warning side: was the
-        // non-deterministic node consumed directly by an
-        // author-declared `volatile` output? If yes, suppress the
-        // warning.
-        // Volatility acknowledgment is TRANSITIVE for suppression,
-        // matching the lifecycle classifier's contagion: a
-        // nondeterministic node feeding a volatile-marked output
-        // through any expression chain (a stop-condition predicate's
-        // `metric(...) > 3.0` puts a comparison between the reader
-        // and the volatile output) is acknowledged. Reverse-reach:
-        // seed the producing node of every volatile output, walk
-        // producer edges to fixpoint.
-        // A `const` output acknowledges a nondeterministic read as a
-        // `volatile` one does: it takes one reading, at initialization.
-        let mut feeds_volatile = vec![false; n];
-        for (out_name, node_idx, _port) in self.output_list.iter() {
-            if self
-                .output_modifiers
-                .get(out_name)
-                .map(|m| m.is_volatile() || m.is_const())
-                .unwrap_or(false)
-            {
-                feeds_volatile[*node_idx] = true;
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for i in 0..n {
-                if !feeds_volatile[i] {
-                    continue;
-                }
-                for source in &self.wiring[i] {
-                    if let WireSource::NodeOutput(upstream, _) = source
-                        && !feeds_volatile[*upstream]
-                    {
-                        feeds_volatile[*upstream] = true;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        for i in 0..n {
-            let name = &self.nodes[i].meta().name;
-            let is_nondeterministic =
-                self.wiring[i].is_empty() && !is_init[i] && !name.starts_with("__");
-            if !is_nondeterministic {
-                continue;
-            }
-            let consumed_by_volatile = feeds_volatile[i];
-            if consumed_by_volatile {
-                continue;
-            }
-            let msg =
-                format!("non-deterministic node '{name}' used without explicit acknowledgment");
-            crate::library::support::audit::warn(&msg);
-            if let Some(ref mut log) = log {
-                log.push(crate::dsl::events::CompileEvent::Warning { message: msg });
-            }
-        }
-
-        // Unused binding check
-        let output_node_indices: std::collections::HashSet<usize> =
-            self.output_map.values().map(|(idx, _)| *idx).collect();
-        for i in 0..n {
-            let name = &self.nodes[i].meta().name;
-            if name.starts_with("__") {
-                continue;
-            }
-            let is_output = output_node_indices.contains(&i);
-            let is_consumed = (0..n).any(|j| {
-                self.wiring[j]
-                    .iter()
-                    .any(|w| matches!(w, WireSource::NodeOutput(src, _) if *src == i))
-            });
-            if !is_output && !is_consumed {
-                let msg = format!("binding '{name}' is never referenced");
-                if !name.contains("__") {
-                    crate::library::support::audit::warn(&msg);
-                    if let Some(ref mut log) = log {
-                        log.push(crate::dsl::events::CompileEvent::Warning { message: msg });
-                    }
-                }
-            }
+                strict,
+                log.as_deref_mut(),
+            )?;
         }
 
         let init_count = is_init.iter().filter(|&&b| b).count();
@@ -2802,16 +2806,8 @@ impl PolydatProgram {
                     // was called with, the way any evaluation failure
                     // is enriched. Taking its text keeps one copy of
                     // that attribution rather than wrapping a second.
-                    //
-                    // Less the panic location: at build this is a
-                    // diagnosis of the program, and the compiled
-                    // engines report it without one, so dropping it is
-                    // what makes the fold error read the same on every
-                    // engine (`without_panic_location`).
                     return Err(crate::compile::assembly::AssemblyError::ConstantFold(
-                        crate::kernel::engines::without_panic_location(
-                            crate::kernel::engines::panic_payload_text(payload.as_ref()),
-                        ),
+                        crate::kernel::engines::panic_payload_text(payload.as_ref()),
                     ));
                 }
                 // A value its output port does not declare fails the
@@ -3261,6 +3257,7 @@ mod ast_metadata_tests {
 mod r1v_contagion_tests {
     use crate::ast::Value;
     use crate::dsl::compile_polydat_interpreter;
+    use crate::kernel::Kernel as _;
 
     #[test]
     fn every_read_re_evaluates_a_volatile_node() {

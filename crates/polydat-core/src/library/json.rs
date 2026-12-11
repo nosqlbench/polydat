@@ -21,7 +21,6 @@
 
 use crate::ast::{Value, ValueRef};
 use half::f16;
-use serde_json::json;
 
 // =================================================================
 // Construction: build JSON values from inputs
@@ -217,20 +216,11 @@ pub(crate) fn value_to_json(v: &Value) -> serde_json::Value {
 }
 
 /// The JSON coercion over a borrowed view (compiled_handles.md §6), so a caller
-/// need not own a `Value`.
+/// need not own a `Value`: the canonical typed-to-JSON projection
+/// (`Value::to_json_value`), bytes as their lowercase hex string as
+/// everywhere else (type_system.md §3.5).
 pub(crate) fn json_of_ref(v: ValueRef<'_>) -> serde_json::Value {
-    match v {
-        // Bytes uses base64 here (JSON-payload convention) instead of
-        // the hex form `Value::to_json_value` returns, so the Bytes
-        // arm stays local. Everything else delegates to the
-        // canonical typed-to-JSON projection — adding a new Value
-        // variant doesn't require a parallel arm here.
-        ValueRef::Bytes(b) => {
-            use base64::Engine;
-            json!(base64::engine::general_purpose::STANDARD.encode(b))
-        }
-        other => other.to_json_value(),
-    }
+    v.to_json_value()
 }
 
 /// Flatten a JSON tree into a single newline-separated text by
@@ -582,35 +572,38 @@ fn bracketed(input: &str) -> Option<(&str, usize)> {
     Some((inner, count))
 }
 
-/// Return the number of elements in a bracket-encoded array string.
+/// `array_len(array)` — how many elements a JSON array holds: `0` for
+/// `[]`, and `None` for a value that is not an array, which has no
+/// count (none_semantics.md, "Nodes that answer None").
 ///
-/// Parses `[a,b,c,...]` and counts elements: `0` for `[]`, and `None`
-/// for text that is not an array, which has no count
-/// (none_semantics.md, "Nodes that answer None").
+/// Text reaches it as JSON through `as json` (`array_len(s as json)`),
+/// which reads the text once.
 #[crate::polydat_node(category = Json)]
-fn array_len(input: &str) -> Option<u64> {
-    bracketed(input).map(|(_, count)| count as u64)
+fn array_len(array: &serde_json::Value) -> Option<u64> {
+    array.as_array().map(|elems| elems.len() as u64)
 }
 
-/// Return the element at a given index from a bracket-encoded array.
+/// `array_at(array, index)` — the element of a JSON array at `index`,
+/// as JSON, the type of the element, as `for k in {array}` yields each
+/// element. The index wraps modulo the array's length. `None` for an
+/// empty array, which has no element at any index, and for a value that
+/// is not an array.
 ///
-/// `array_at(array_str, index)` → string element at position, trimmed.
-/// Index wraps modulo array length. `None` for an empty array, which
-/// has no element at any index, and for text that is not an array.
+/// An element is shared with nothing: the node answers a copy of it,
+/// as `json_field` answers a field. Text reaches it as JSON through
+/// `as json` (`array_at(s as json, i)`).
 #[crate::polydat_node(category = Json)]
-fn array_at(array: &str, index: u64) -> Option<String> {
-    let (inner, count) = bracketed(array)?;
-    if count == 0 {
-        return None;
-    }
-    let at = (index % count as u64) as usize;
-    inner.split(',').nth(at).map(|e| e.trim().to_string())
+fn array_at(array: &serde_json::Value, index: u64) -> Option<std::sync::Arc<serde_json::Value>> {
+    let elems = array.as_array()?;
+    let len = elems.len() as u64;
+    (len != 0).then(|| std::sync::Arc::new(elems[(index % len) as usize].clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ast::{PolydatNode, PortType, Value};
+    use serde_json::json;
 
     #[test]
     fn body_column_i32_extracts_array_of_rows() {
@@ -967,23 +960,25 @@ mod tests {
         assert_eq!(out[0], Value::None);
         StrToJson::default().eval(&[Value::Str("null".into())], &mut out);
         assert!(out[0].as_json().is_null());
-        let len = |s: &str| {
+        let j = |v: serde_json::Value| Value::Json(std::sync::Arc::new(v));
+        let len = |v: serde_json::Value| {
             let mut out = [Value::U64(7)];
-            ArrayLen::default().eval(&[Value::Str(s.into())], &mut out);
+            ArrayLen::default().eval(&[j(v)], &mut out);
             out[0].clone()
         };
-        assert_eq!(len("[]"), Value::U64(0));
-        assert_eq!(len(" [1, 2] "), Value::U64(2));
-        assert_eq!(len(""), Value::None);
-        assert_eq!(len("1, 2"), Value::None);
-        let at = |s: &str, i: u64| {
+        assert_eq!(len(json!([])), Value::U64(0));
+        assert_eq!(len(json!([1, [2, 3]])), Value::U64(2));
+        assert_eq!(len(json!("[1, 2]")), Value::None);
+        assert_eq!(len(json!({"a": 1})), Value::None);
+        let at = |v: serde_json::Value, i: u64| {
             let mut out = [Value::U64(7)];
-            ArrayAt::default().eval(&[Value::Str(s.into()), Value::U64(i)], &mut out);
+            ArrayAt::default().eval(&[j(v), Value::U64(i)], &mut out);
             out[0].clone()
         };
-        assert_eq!(at("[a, b]", 3), Value::Str("b".into()));
-        assert_eq!(at("[]", 0), Value::None);
-        assert_eq!(at("a, b", 0), Value::None);
+        assert_eq!(at(json!(["a", {"b": [1, 2]}]), 3), j(json!({"b": [1, 2]})));
+        assert_eq!(at(json!([1, 2]), 0), j(json!(1)));
+        assert_eq!(at(json!([]), 0), Value::None);
+        assert_eq!(at(json!("a, b"), 0), Value::None);
     }
 
     #[test]

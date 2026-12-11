@@ -24,6 +24,8 @@ mod absent_values;
 mod adapter_catalog_invariants;
 #[path = "adversarial_polydat.rs"]
 mod adversarial_polydat;
+#[path = "api_consistency.rs"]
+mod api_consistency;
 #[path = "argv_assignment.rs"]
 mod argv_assignment;
 #[path = "bench_graphs.rs"]
@@ -129,6 +131,10 @@ mod input_carriers;
 mod input_variance;
 #[path = "ir_end_to_end.rs"]
 mod ir_end_to_end;
+#[path = "language_types.rs"]
+mod language_types;
+#[path = "library_uniformity.rs"]
+mod library_uniformity;
 #[path = "lint_pragmas.rs"]
 mod lint_pragmas;
 #[path = "literal_defaults.rs"]
@@ -183,6 +189,8 @@ mod side_channel_parity;
 mod slot_state_axioms;
 #[path = "source_tests.rs"]
 mod source_tests;
+#[path = "source_values.rs"]
+mod source_values;
 #[path = "spec_section_11_worked_examples.rs"]
 mod spec_section_11_worked_examples;
 #[path = "spec_surface_parity.rs"]

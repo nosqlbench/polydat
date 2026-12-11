@@ -11,6 +11,8 @@
 //! for predicate violations inside native code. The cone mode is a
 //! property of each compile, so the tests need no serialization.
 
+use crate::kernel::Kernel as _;
+
 /// Reduced from the workspace fuzz (`fuzz_type_adapters`, seed
 /// 0xDEADBEEF, iteration 261): eligible nodes whose only path
 /// between them runs through ineligible nodes form a non-convex

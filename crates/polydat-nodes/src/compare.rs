@@ -266,6 +266,93 @@ fn str_ne(a: &str, b: &str) -> bool {
     a != b
 }
 
+// Strings are ordered by their bytes, as `vec_min_str` orders them and
+// a comprehension predicate does (polydat_grammar.md §7).
+
+/// `a < b` over two strings, by their bytes.
+///
+/// Signature: `str_lt(a: str, b: str) -> (bool)`
+#[polydat::polydat_node(category = Comparison)]
+fn str_lt(a: &str, b: &str) -> bool {
+    a.as_bytes() < b.as_bytes()
+}
+
+/// `a <= b` over two strings, by their bytes.
+///
+/// Signature: `str_le(a: str, b: str) -> (bool)`
+#[polydat::polydat_node(category = Comparison)]
+fn str_le(a: &str, b: &str) -> bool {
+    a.as_bytes() <= b.as_bytes()
+}
+
+/// `a > b` over two strings, by their bytes.
+///
+/// Signature: `str_gt(a: str, b: str) -> (bool)`
+#[polydat::polydat_node(category = Comparison)]
+fn str_gt(a: &str, b: &str) -> bool {
+    a.as_bytes() > b.as_bytes()
+}
+
+/// `a >= b` over two strings, by their bytes.
+///
+/// Signature: `str_ge(a: str, b: str) -> (bool)`
+#[polydat::polydat_node(category = Comparison)]
+fn str_ge(a: &str, b: &str) -> bool {
+    a.as_bytes() >= b.as_bytes()
+}
+
+/// Whether two JSON values are equal by value: numbers as numbers
+/// (`1` equals `1.0`), strings, booleans and `null` as themselves,
+/// arrays element by element in order, objects key by key in any order.
+fn json_value_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    match (a, b) {
+        (J::Number(x), J::Number(y)) => match (x.as_i64(), y.as_i64(), x.as_u64(), y.as_u64()) {
+            (Some(p), Some(q), _, _) => p == q,
+            (_, _, Some(p), Some(q)) => p == q,
+            _ => x.as_f64() == y.as_f64(),
+        },
+        (J::Array(x), J::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_value_eq(p, q))
+        }
+        (J::Object(x), J::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, p)| y.get(k).is_some_and(|q| json_value_eq(p, q)))
+        }
+        _ => a == b,
+    }
+}
+
+/// `a == b` over two JSON values, by value: numbers compare as numbers,
+/// so `1` equals `1.0`, arrays element by element and objects key by
+/// key whatever their order. `!=` is its negation.
+///
+/// Signature: `json_eq(a: json, b: json) -> (bool)`
+#[polydat::polydat_node(category = Comparison)]
+fn json_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    json_value_eq(a, b)
+}
+
+/// `a == b` over two byte strings, by their bytes. `!=` is its
+/// negation.
+///
+/// Signature: `bytes_eq(a: bytes, b: bytes) -> (bool)`
+#[polydat::polydat_node(category = Comparison)]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+/// `select_value(cond, a, b)`: `a` when `cond` is true, else `b`, for
+/// branches of one type with no number: JSON, bytes, a list of any
+/// type. `if(c, a, b)` over two such branches builds it, its condition
+/// read for its truth (polydat_grammar.md §7). Its ports are of the
+/// branches' type, and a `None` input makes it `None` (Rule 1).
+#[polydat::polydat_node(category = Comparison, same_type(a, b), propagates_none)]
+fn select_value(cond: bool, a: polydat::ast::Value, b: polydat::ast::Value) -> polydat::ast::Value {
+    if cond { a } else { b }
+}
+
 /// `select_i64(cond, a, b)` over an unsigned integer condition: `a`
 /// when `cond` is not zero, else `b`. The first form of `select_i64`,
 /// the select `if` builds when its branches are signed integers.

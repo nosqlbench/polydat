@@ -67,7 +67,7 @@ pub mod text;
 pub use algebra_text::parse_comprehension_algebra;
 pub use from_clauses::ConvertError;
 pub use serde_form::{ComprehensionSpec, ForSpec, SpecConvertError, parse_inline};
-pub use source_parser::{SourceParseError, parse_source};
+pub use source_parser::{SourceParseError, parse_source, read_number};
 pub use text::{TextParseError, parse_text};
 
 /// An `order` specification on its own — `halton/5`, `lex`,

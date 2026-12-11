@@ -16,30 +16,6 @@ impl Metadata for PolydatKernel {
     }
 
     #[inline]
-    fn input_names(&self) -> Vec<String> {
-        self.program().input_names()
-    }
-
-    #[inline]
-    fn output_names(&self) -> Vec<String> {
-        self.program()
-            .output_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    }
-
-    #[inline]
-    fn coord_count(&self) -> usize {
-        self.program().coord_count()
-    }
-
-    #[inline]
-    fn input_port_type(&self, name: &str) -> Option<PortType> {
-        self.program().input_port_type(name)
-    }
-
-    #[inline]
     fn input_port_type_by_idx(&self, idx: usize) -> Option<PortType> {
         self.program().input_port_type_by_idx(idx)
     }
@@ -89,7 +65,7 @@ impl Construction for PolydatKernel {
                 crate::dsl::compile::compile_polydat_interpreter_with_options(
                     &s.body, &options, log,
                 )
-                .map_err(|e| crate::kernel::subcontext::ContractViolation::Compile(e.to_string()))
+                .map_err(crate::kernel::subcontext::ContractViolation::compile)
             }
             PolydatMatterInner::Statements(s) => {
                 // Pre-parsed AST — go through the compile-from-AST
@@ -120,14 +96,12 @@ impl Construction for PolydatKernel {
                     engine: crate::Engine::default(),
                 };
                 crate::dsl::compile::compile_ast_interpreter_with_options(&file, "", &options, log)
-                    .map_err(|e| {
-                        crate::kernel::subcontext::ContractViolation::Compile(e.to_string())
-                    })
+                    .map_err(crate::kernel::subcontext::ContractViolation::compile)
             }
             PolydatMatterInner::Program(p) => {
                 let engine = p.program.engine();
                 let program = p.program.as_interpreter().ok_or_else(|| {
-                    crate::kernel::subcontext::ContractViolation::Compile(format!(
+                    crate::kernel::subcontext::ContractViolation::source(format!(
                         "a root interpreter kernel needs an interpreter program; this one is \
                          on the {engine} engine, whose `create_kernel` makes its root"
                     ))
@@ -164,20 +138,20 @@ impl crate::kernel::Kernel for PolydatKernel {
         crate::compile::select::Engine::Interpreter(self.program().cone_mode())
     }
     fn set_inputs(&mut self, coords: &[u64]) {
-        PolydatKernel::set_inputs(self, coords);
+        PolydatKernel::put_coordinates(self, coords);
     }
     fn coord_slots(&self) -> usize {
         self.program().coord_slots()
     }
     fn set_input(&mut self, name: &str, value: Value) -> Result<(), crate::kernel::WriteError> {
-        PolydatKernel::set_input(self, name, value)
+        PolydatKernel::write_input(self, name, value)
     }
     fn set_cursor(
         &mut self,
         name: &str,
         partition: &crate::iteration::cursor_partition::Partition,
     ) -> Result<(), crate::kernel::WriteError> {
-        PolydatKernel::set_cursor(self, name, partition)
+        PolydatKernel::narrow_cursor(self, name, partition)
     }
     /// Every output is pulled, so what a side channel observes is what
     /// it observes on a compiled kernel's run.
@@ -188,10 +162,14 @@ impl crate::kernel::Kernel for PolydatKernel {
         PolydatKernel::pull_ref(self, name).clone()
     }
     fn input_names(&self) -> Vec<String> {
-        Metadata::input_names(self)
+        self.program().input_names()
     }
     fn output_names(&self) -> Vec<String> {
-        Metadata::output_names(self)
+        self.program()
+            .output_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     }
     fn output_type(&self, name: &str) -> Option<PortType> {
         Metadata::output_port_type(self, name)
@@ -201,7 +179,8 @@ impl crate::kernel::Kernel for PolydatKernel {
     }
     fn externs(&self) -> Vec<(String, PortType)> {
         let program = self.program();
-        Metadata::input_names(self)
+        program
+            .input_names()
             .into_iter()
             .enumerate()
             .filter(|(i, _)| program.input_kind(*i) != Some(crate::kernel::InputKind::Coordinate))
@@ -233,7 +212,7 @@ impl crate::kernel::Kernel for PolydatKernel {
         &mut self,
         index: usize,
     ) -> Result<crate::kernel::TraversalStream, crate::kernel::TraverseError> {
-        PolydatKernel::traverse(self, index)
+        PolydatKernel::open_traversal_at(self, index)
     }
     fn invalidate_all(&mut self) {
         self.state().invalidate_all();
@@ -260,8 +239,11 @@ impl crate::kernel::Kernel for PolydatKernel {
         // Seeded for every output at construction, so this is a read.
         self.state_ref().core.output_cell(self.program(), name)
     }
-    fn output_modifier(&self, name: &str) -> crate::dsl::ast::BindingModifier {
-        self.program().output_modifier(name)
+    fn output_modifier(&self, name: &str) -> Option<crate::dsl::ast::BindingModifier> {
+        let program = self.program();
+        program
+            .resolve_output(name)
+            .map(|_| program.output_modifier(name))
     }
     fn cells_in_scope(&self) -> Vec<crate::kernel::SharedCellEntry> {
         // The interpreter's own enumeration already walks its slots and
@@ -272,10 +254,10 @@ impl crate::kernel::Kernel for PolydatKernel {
         self.replace_transit_cells(cells);
     }
     fn scope_coordinates(&self) -> &[crate::kernel::ScopeCoord] {
-        PolydatKernel::scope_coordinates(self)
+        PolydatKernel::scope_path(self)
     }
     fn extend_scope_coordinates(&mut self, outer: &[crate::kernel::ScopeCoord]) {
-        PolydatKernel::extend_scope_coordinates(self, outer);
+        PolydatKernel::extend_scope_path(self, outer);
     }
     fn input_port_type(&self, name: &str) -> Option<crate::ast::PortType> {
         self.program().input_port_type(name)
@@ -284,7 +266,7 @@ impl crate::kernel::Kernel for PolydatKernel {
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-    ) -> Result<bool, crate::kernel::WriteError> {
+    ) -> Result<bool, crate::kernel::SharedCellError> {
         // The state's own attach does not require the slot to be
         // `shared`: the filter is on the host-facing
         // `attach_shared_cell` below, and the binder binds through
@@ -321,7 +303,7 @@ impl crate::kernel::Kernel for PolydatKernel {
             } else {
                 crate::kernel::SharedCellError::NotShared {
                     name: name.to_string(),
-                    shared: shared.iter().map(|s| s.to_string()).collect(),
+                    known: shared.iter().map(|s| s.to_string()).collect(),
                 }
             });
         };
@@ -346,7 +328,7 @@ impl crate::kernel::Kernel for PolydatKernel {
         Ok(())
     }
     fn into_program(self: Box<Self>) -> std::sync::Arc<dyn crate::kernel::KernelProgram> {
-        PolydatKernel::into_program(*self)
+        self.program().clone()
     }
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
         self.program().ledger()
@@ -378,7 +360,7 @@ impl crate::kernel::Kernel for PolydatKernel {
         self.advance_broadcasts();
     }
     fn commit_write_throughs(&mut self) -> Result<(), crate::kernel::WriteThroughError> {
-        PolydatKernel::commit_write_throughs(self)
+        PolydatKernel::commit_own_write_throughs(self)
     }
     fn program_id(&self) -> crate::kernel::ProgramId {
         crate::kernel::ProgramId(std::sync::Arc::as_ptr(self.program()) as *const () as usize)
@@ -561,6 +543,7 @@ impl crate::kernel::KernelProgram for crate::kernel::PolydatProgram {
 mod tests {
     use super::*;
     use crate::dsl::compile::compile_polydat_interpreter;
+    use crate::kernel::Kernel as _;
 
     /// A coordinate's wire reads what the coordinates were set to.
     #[test]
@@ -760,7 +743,7 @@ mod tests {
             .build()
         {
             Err(msg) => assert!(
-                msg.contains("multiple"),
+                msg.to_string().contains("multiple"),
                 "expected multiple-forms error, got: {msg}"
             ),
             Ok(_) => panic!("multiple forms must error"),
@@ -772,7 +755,7 @@ mod tests {
     fn builder_rejects_empty() {
         match crate::kernel::subcontext::PolydatMatter::builder().build() {
             Err(msg) => assert!(
-                msg.contains("no input form"),
+                msg.to_string().contains("no input form"),
                 "expected no-form error, got: {msg}"
             ),
             Ok(_) => panic!("empty matter must error"),

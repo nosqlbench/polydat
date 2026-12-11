@@ -59,33 +59,36 @@ fn r#mod(input: u64, #[constraint(NonZeroU64)] modulus: Const<u64>) -> u64 {
 /// Signature: `mod_wire(input: u64, divisor: u64) -> (u64)`
 ///
 /// The divisor is computed at cycle time from another node — for
-/// example, a control read or a runtime-derived shard count. The
-/// divisor port declares a `NonZeroU64` constraint, so under
-/// `pragma strict_values` the compiler rejects a constant zero
-/// divisor at build and inserts an `assert_u64_nonzero` between any
-/// other source and the divisor input (graph_compiler.md §2).
-/// Without strict mode, the node
-/// trusts the divisor and a zero value will panic at cycle time —
-/// the canonical "panic at hour 14" hazard, opt-out by design.
+/// example, a control read or a runtime-derived shard count. A zero
+/// divisor has no remainder, so the answer is `None` for it, as
+/// `u64_mod`'s is (none_semantics.md, "Nodes that answer None"). A
+/// divisor known to be zero when the program is built, a literal `0`
+/// or a constant whose value is, has no answer for any input, and the
+/// program is refused in every scope (graph_compiler.md §2). The
+/// divisor port declares a `NonZeroU64` constraint, so under `pragma
+/// strict_values` the compiler also inserts an `assert_u64_nonzero`
+/// between any other source and the divisor input, which fails a zero
+/// at cycle time where the node would answer `None`.
 ///
 /// Use this when the modulus genuinely varies across cycles. For
 /// the const case, prefer [`Mod`] which is faster (the divisor
 /// is baked into the JIT closure as a constant).
 ///
-/// JIT level: P3 (`urem` on two wire slots; `JitOp::U64ModWire`).
-/// Modulo of a u64 by a wire-fed divisor. The
-/// `#[constraint(NonZeroU64)]` attribute carries the
-/// strict-wire-mode assertion contract.
+/// JIT level: P3 (`JitOp::U64Mod2`, `u64_mod`'s native operation: one
+/// compare and branch for the zero, then `urem`).
 #[polydat::polydat_node(category = Arithmetic)]
-fn mod_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> u64 {
-    input % divisor
+fn mod_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> Option<u64> {
+    input.checked_rem(divisor)
 }
 
-/// Division of a u64 by a wire-fed divisor, with the same
-/// NonZeroU64 contract as mod_wire.
+/// Division of a u64 by a wire-fed divisor: `None` for a zero divisor,
+/// and a divisor known to be zero when the program is built refused, as
+/// for `mod_wire`.
+///
+/// JIT level: P3 (`JitOp::U64Div2`, `u64_div`'s native operation).
 #[polydat::polydat_node(category = Arithmetic)]
-fn div_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> u64 {
-    input / divisor
+fn div_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> Option<u64> {
+    input.checked_div(divisor)
 }
 
 /// Smallest multiple of `multiple` that is ≥ `value`.
@@ -97,7 +100,11 @@ fn div_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> u64 {
 /// `(v + m - 1) / m * m` / `div_ceil` idiom from bindings.
 /// `None` when no such multiple exists: for `multiple == 0`, whose
 /// only multiple is 0, and when the multiple is past `u64::MAX`
-/// (none_semantics.md, "Nodes that answer None").
+/// (none_semantics.md, "Nodes that answer None"). A `multiple` known
+/// to be zero when the program is built has no answer for any value,
+/// and the program is refused: the port declares `NonZeroU64`, which a
+/// constant source is checked against in every scope
+/// (graph_compiler.md §2).
 ///
 /// Use cases:
 ///   - cycle counts: `ceil_to_multiple(min_cycles, base)` gives
@@ -107,7 +114,7 @@ fn div_wire(input: u64, #[constraint(NonZeroU64)] divisor: u64) -> u64 {
 ///
 /// JIT level: P3 (`JitOp::CeilToMultiple`, inline).
 #[polydat::polydat_node(category = Arithmetic)]
-fn ceil_to_multiple(value: u64, multiple: u64) -> Option<u64> {
+fn ceil_to_multiple(value: u64, #[constraint(NonZeroU64)] multiple: u64) -> Option<u64> {
     (multiple != 0)
         .then(|| value.div_ceil(multiple))?
         .checked_mul(multiple)
@@ -179,9 +186,14 @@ fn set_or_get(current: u64, fallback: u64) -> u64 {
     if current == 0 { fallback } else { current }
 }
 
-/// Clamp an unsigned integer to [min, max].
+/// `clamp(input, min, max)` over an unsigned integer: `input` saturated
+/// to `[min, max]`. The `u64` form of `clamp`.
 ///
-/// Signature: `clamp(input: u64, min: u64, max: u64) -> (u64)`
+/// `clamp` is a name overloaded on its input's operator family
+/// (polydat_grammar.md §6.2, [`Overload::by_family`]): `clamp_u64` over
+/// unsigned integers and `bool`s, `clamp_i64` over integers `i64` holds
+/// with one signed, `clamp_f64` over a float. Each form's bounds are
+/// constants of its own type.
 ///
 /// Unlike mod (which wraps), clamp saturates at the boundary. Use when
 /// you want values to pile up at the edges rather than wrap around.
@@ -192,21 +204,107 @@ fn set_or_get(current: u64, fallback: u64) -> u64 {
 /// evaluation, as `Ord::clamp` does, also on every engine.
 ///
 /// JIT level: P3 (`umax` + `umin`).
-#[polydat::polydat_node(category = Arithmetic, validate = clamp_validate)]
-fn clamp(input: u64, min: Const<u64>, max: Const<u64>) -> u64 {
+///
+/// [`Overload::by_family`]: polydat::dsl::registry::Overload::by_family
+#[polydat::polydat_node(category = Arithmetic, validate = clamp_u64_validate)]
+fn clamp_u64(
+    input: u64,
+    #[poly_default(0u64)] min: Const<u64>,
+    #[poly_default(u64::MAX)] max: Const<u64>,
+) -> u64 {
     input.clamp(*min, *max)
 }
 
-/// `clamp`'s relation between its two constants, `min <= max`.
+/// `clamp_u64`'s relation between its two constants, `min <= max`.
 /// Node-level because no per-parameter constraint can compare two
 /// parameters.
-fn clamp_validate(_name: &str, consts: &[polydat::dsl::factory::ConstArg]) -> Result<(), String> {
+fn clamp_u64_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
     let min = polydat::dsl::factory::const_or(consts, 0, "min", 0u64)?;
     let max = polydat::dsl::factory::const_or(consts, 1, "max", u64::MAX)?;
     if min > max {
         return Err(format!("min ({min}) must be <= max ({max})"));
     }
     Ok(())
+}
+
+/// `clamp(input, min, max)` over a signed integer: `input` saturated to
+/// `[min, max]`, the form of `clamp` over integers `i64` holds with one
+/// signed.
+///
+/// A program writes a negative bound as a negated literal, `-5`, which
+/// is a float constant, so the bounds are read as constants of either
+/// kind and must each be a whole number `f64` holds exactly, at most
+/// 2^53 from zero, or an infinity, which leaves that side unbounded
+/// (the default), with `min <= max`; anything else is refused when the
+/// program is built, as `clamp_u64`'s inverted pair is. The node holds
+/// them as `i64`s, which its body and its native form compare against.
+///
+/// JIT level: P3 (`smax` + `smin`, `JitOp::ClampI64Const`).
+#[polydat::polydat_node(
+    category = Arithmetic,
+    validate = clamp_i64_validate,
+    jit_constants = clamp_i64_jit_constants
+)]
+fn clamp_i64(
+    input: i64,
+    #[poly_default(f64::NEG_INFINITY)] min: Const<f64>,
+    #[poly_default(f64::INFINITY)] max: Const<f64>,
+    #[poly_const(whole_bound, from = min)] lo: &i64,
+    #[poly_const(whole_bound, from = max)] hi: &i64,
+) -> i64 {
+    let _ = (min, max); // read into `lo` and `hi` at construction
+    input.clamp(*lo, *hi)
+}
+
+/// The largest magnitude a bound of `clamp_i64` may have: every whole
+/// number up to it is an `f64` exactly.
+const WHOLE_BOUND: f64 = 9_007_199_254_740_992.0;
+
+/// A `clamp_i64` bound as the `i64` it names: an infinity is the end of
+/// `i64` on its side, as the cast saturates. The validator has refused
+/// any other bound that is not a whole number within [`WHOLE_BOUND`].
+fn whole_bound(bound: f64) -> i64 {
+    bound as i64
+}
+
+/// The bounds `clamp_i64`'s native form bakes, as their words.
+fn clamp_i64_jit_constants(node: &ClampI64) -> Vec<u64> {
+    vec![node.lo as u64, node.hi as u64]
+}
+
+/// `clamp_i64`'s rules over its two constants: each is a whole number
+/// within [`WHOLE_BOUND`] or an infinity, and `min <= max`.
+fn clamp_i64_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    let min = polydat::dsl::factory::const_or(consts, 0, "min", f64::NEG_INFINITY)?;
+    let max = polydat::dsl::factory::const_or(consts, 1, "max", f64::INFINITY)?;
+    for (name, v) in [("min", min), ("max", max)] {
+        if !v.is_infinite() && (v.fract() != 0.0 || v.abs() > WHOLE_BOUND) {
+            return Err(format!(
+                "{name} ({v}) must be a whole number at most 2^53 from zero, or an infinity"
+            ));
+        }
+    }
+    if min > max {
+        return Err(format!("min ({min}) must be <= max ({max})"));
+    }
+    Ok(())
+}
+
+polydat::inventory::submit! {
+    polydat::dsl::registry::Overload::by_family(
+        "clamp",
+        &[
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::U64], "clamp_u64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::I64], "clamp_i64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::F64], "clamp_f64"),
+        ],
+    )
 }
 
 /// Decompose a u64 into mixed-radix digits.
@@ -302,30 +400,61 @@ fn mixed_radix_validate(
     Ok(())
 }
 
-/// Sum N u64 inputs (wrapping). Variadic: accepts 0..N wire inputs.
+/// The wrapping sum of one or more `u64` inputs: the form of `sum`
+/// over unsigned integers and `bool`s.
 ///
-/// Signature: `sum(in_0: u64, ..., in_N: u64) -> (u64)`
-///
-/// Group theory: identity element is 0 (additive identity).
-/// `sum()` = 0, `sum(a)` = a, `sum(a, b, c)` = a + b + c.
-///
-/// Use for combining multiple values into a single aggregate.
+/// `sum` and `product` are names overloaded on their arguments' operator
+/// family (polydat_grammar.md §6.2), as `min` and `max` are: the `u64`
+/// form over unsigned integers and `bool`s, the `i64` form over integers
+/// `i64` holds with one signed, the `f64` form beside a float. A
+/// program's call takes at least one argument; a node a host builds
+/// with none answers the identity, `0` for a sum and `1` for a product.
 ///
 /// JIT level: P3 (unrolled chain, `JitOp::VariadicSum`; likewise
-/// product/min/max).
-// Variadic N-ary u64 reductions. The macro generates
-// Sum/Product/Min/Max structs with `new(n_wires)` ctors and auto-emits P2
-// closures that pass the JIT `&[u64]` buffer directly to the
-// body. AllCommutative declared via attribute.
-
+/// product).
 #[polydat::polydat_node(category = Variadic, identity = 0u64, commutativity = AllCommutative)]
-fn sum(values: &[u64]) -> u64 {
+fn sum_u64(values: &[u64]) -> u64 {
     values.iter().fold(0u64, |a, b| a.wrapping_add(*b))
 }
 
+/// The wrapping product of one or more `u64` inputs: the form of
+/// `product` over unsigned integers and `bool`s.
 #[polydat::polydat_node(category = Variadic, identity = 1u64, commutativity = AllCommutative)]
-fn product(values: &[u64]) -> u64 {
+fn product_u64(values: &[u64]) -> u64 {
     values.iter().fold(1u64, |a, b| a.wrapping_mul(*b))
+}
+
+/// The wrapping sum of one or more `i64` inputs: the form of `sum` over
+/// signed integers, beside unsigned ones `i64` holds. Two's complement
+/// makes it the `u64` sum of the same words, which native code adds.
+#[polydat::polydat_node(category = Variadic, identity = 0u64, commutativity = AllCommutative)]
+fn sum_i64(values: polydat::derive_support::Variadic<'_, i64>) -> i64 {
+    values.iter().fold(0i64, |a, b| a.wrapping_add(*b))
+}
+
+/// The wrapping product of one or more `i64` inputs: the form of
+/// `product` over signed integers.
+#[polydat::polydat_node(category = Variadic, identity = 1u64, commutativity = AllCommutative)]
+fn product_i64(values: polydat::derive_support::Variadic<'_, i64>) -> i64 {
+    values.iter().fold(1i64, |a, b| a.wrapping_mul(*b))
+}
+
+/// The sum of one or more `f64` inputs, added left to right from the
+/// first: the form of `sum` beside a float. Float addition does not
+/// reassociate, so the inputs keep their written order, and the sum of
+/// one input is that input, `-0.0` included. No inputs (a host's node
+/// only) is `0.0`.
+#[polydat::polydat_node(category = Variadic, identity = 0u64)]
+fn sum_f64(values: polydat::derive_support::Variadic<'_, f64>) -> f64 {
+    values.iter().copied().reduce(|a, b| a + b).unwrap_or(0.0)
+}
+
+/// The product of one or more `f64` inputs, multiplied left to right
+/// from the first: the form of `product` beside a float. No inputs (a
+/// host's node only) is `1.0`.
+#[polydat::polydat_node(category = Variadic, identity = 0x3FF0_0000_0000_0000u64)]
+fn product_f64(values: polydat::derive_support::Variadic<'_, f64>) -> f64 {
+    values.iter().copied().reduce(|a, b| a * b).unwrap_or(1.0)
 }
 
 /// The least of one or more `u64` inputs: the form of `min` over
@@ -401,11 +530,32 @@ fn max_f64(values: polydat::derive_support::Variadic<'_, f64>) -> f64 {
     values.iter().copied().fold(f64::NEG_INFINITY, f64_maximum)
 }
 
-// `min` and `max` are names overloaded on their arguments' family, each
+// `sum`, `product`, `min` and `max` are names overloaded on their
+// arguments' family, each
 // form taking every argument as its one wire type
 // (`Overload::variadic`). A program's call builds the form of its
 // arguments' family (polydat_grammar.md §6.2); a host's call by name
 // resolves among the forms by the wires' types.
+polydat::inventory::submit! {
+    polydat::dsl::registry::Overload::variadic(
+        "sum",
+        &[
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::U64], "sum_u64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::I64], "sum_i64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::F64], "sum_f64"),
+        ],
+    )
+}
+polydat::inventory::submit! {
+    polydat::dsl::registry::Overload::variadic(
+        "product",
+        &[
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::U64], "product_u64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::I64], "product_i64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::F64], "product_f64"),
+        ],
+    )
+}
 polydat::inventory::submit! {
     polydat::dsl::registry::Overload::variadic(
         "min",
@@ -528,18 +678,18 @@ mod tests {
     #[test]
     fn sum_variadic() {
         // 0 inputs → identity = 0
-        let node = Sum::new(0);
+        let node = SumU64::new(0);
         let mut out = [Value::None];
         node.eval(&[], &mut out);
         assert_eq!(out[0].as_u64(), 0);
 
         // 1 input → passthrough
-        let node = Sum::new(1);
+        let node = SumU64::new(1);
         node.eval(&[Value::U64(42)], &mut out);
         assert_eq!(out[0].as_u64(), 42);
 
         // 3 inputs → fold
-        let node = Sum::new(3);
+        let node = SumU64::new(3);
         node.eval(&[Value::U64(10), Value::U64(20), Value::U64(30)], &mut out);
         assert_eq!(out[0].as_u64(), 60);
     }
@@ -547,18 +697,18 @@ mod tests {
     #[test]
     fn product_variadic() {
         // 0 inputs → identity = 1
-        let node = Product::new(0);
+        let node = ProductU64::new(0);
         let mut out = [Value::None];
         node.eval(&[], &mut out);
         assert_eq!(out[0].as_u64(), 1);
 
         // 1 input → passthrough
-        let node = Product::new(1);
+        let node = ProductU64::new(1);
         node.eval(&[Value::U64(7)], &mut out);
         assert_eq!(out[0].as_u64(), 7);
 
         // 3 inputs → fold
-        let node = Product::new(3);
+        let node = ProductU64::new(3);
         node.eval(&[Value::U64(2), Value::U64(3), Value::U64(7)], &mut out);
         assert_eq!(out[0].as_u64(), 42);
     }
@@ -624,7 +774,7 @@ mod tests {
             Box::new(Mul::new(7)),
             Box::new(Div::new(100)),
             Box::new(Mod::new(256)),
-            Box::new(Clamp::new(10, 90)),
+            Box::new(ClampU64::new(10, 90)),
             Box::new(MixedRadix::new(vec![100, 1000, 0])),
         ];
 
@@ -790,8 +940,8 @@ mod tests {
         let nodes: Vec<Box<dyn PolydatNode>> = vec![
             Box::new(Add::new(0)),
             Box::new(Mod::new(1)),
-            Box::new(Sum::new(3)),
-            Box::new(Product::new(2)),
+            Box::new(SumU64::new(3)),
+            Box::new(ProductU64::new(2)),
             Box::new(Interleave::new()),
             Box::new(MixedRadix::new(vec![10, 20])),
             Box::new(CeilToMultiple::default()),

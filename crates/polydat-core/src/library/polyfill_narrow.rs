@@ -418,9 +418,11 @@ fn __i16_to_bool(n: i16) -> bool {
     n != 0
 }
 
+/// A float's truth (polydat_grammar.md §7.2): false at `0.0` and
+/// `-0.0`, true for every other value, `NaN` among them.
 #[crate::polydat_node(category = Conversions)]
 fn __f16_to_bool(f: half::f16) -> bool {
-    f != half::f16::ZERO && f != half::f16::NEG_ZERO && !f.is_nan()
+    f != half::f16::ZERO && f != half::f16::NEG_ZERO
 }
 
 // =================================================================
@@ -447,11 +449,12 @@ fn __i16_to_string(n: i16) -> String {
     n.to_string()
 }
 
-// Render via the exact f32 widening with the Debug form, matching
-// the `Value::VecF16` display rule (whole numbers keep a `.0`).
+/// The text of an `f16`: the text of the `f64` holding its number, its
+/// exact widening, as every text of a narrow float is (type_system.md
+/// §3.5); whole numbers keep a `.0`.
 #[crate::polydat_node(category = Conversions)]
 fn __f16_to_string(f: half::f16) -> String {
-    format!("{:?}", f.to_f32())
+    crate::library::support::float_text::shortest_string(f.to_f64())
 }
 
 // =================================================================

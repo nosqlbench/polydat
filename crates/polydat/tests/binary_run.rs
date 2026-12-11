@@ -1277,8 +1277,11 @@ fn emitted_narrow_floats_are_their_numbers_on_every_engine() {
         );
         // An unset narrow float is emitted as an unset `f64` is. Pure
         // native carries no `None`, and refuses the read of one.
+        // Each is a row that writes its absence: `null` in `jsonl`, and
+        // its pair left out in `map`.
         if !run.contains(&"pure-native") {
-            assert_eq!(emitted("jsonl", "n"), emitted("jsonl", "m"), "{run:?}");
+            assert_eq!(emitted("jsonl", "n"), [r#"{"n":null}"#], "{run:?}");
+            assert_eq!(emitted("jsonl", "m"), [r#"{"m":null}"#], "{run:?}");
             assert_eq!(emitted("map", "s,n"), emitted("map", "s,m"), "{run:?}");
         }
     }
@@ -1302,4 +1305,76 @@ fn emitted_narrow_floats_are_their_numbers_on_every_engine() {
         assert!(ok, "{engine}: {stderr}");
         assert_eq!(rows(&stdout), [format!("0/0/0 y={a:?}")], "{engine}");
     }
+}
+
+/// A row whose value is `None` is written, never dropped, on every
+/// engine that keeps a `None`: `jsonl` writes `null`, `csv` an empty
+/// field (the empty string is `""`), and `map` leaves the pair out. The
+/// run emits one row per cycle and succeeds. Pure native refuses the
+/// read of an unset extern, and the run fails rather than emitting
+/// nothing.
+#[test]
+fn a_row_with_a_none_value_is_written_on_every_engine() {
+    let path = write_temp(
+        "none_rows",
+        "input cycle: u64\nextern e: u64\nextern s: str = \"\"\ny := e + 1\nz := cycle\nw := s\n",
+    );
+    for engine in run_engines() {
+        let run = |format: &str| {
+            let (ok, stdout, stderr) = run_binary(&[
+                "run",
+                path.to_str().unwrap(),
+                "--cycles",
+                "2",
+                "-q",
+                "--engine",
+                engine,
+                "--emit",
+                format,
+            ]);
+            (ok, rows(&stdout), stderr)
+        };
+        if engine == "pure-native" {
+            let (ok, rows, _) = run("jsonl");
+            assert!(!ok && rows.is_empty(), "{engine}: {rows:?}");
+            continue;
+        }
+        let (ok, jsonl, stderr) = run("jsonl");
+        assert!(ok, "{engine}: {stderr}");
+        assert_eq!(
+            jsonl,
+            [r#"{"y":null,"z":0,"w":""}"#, r#"{"y":null,"z":1,"w":""}"#],
+            "{engine}"
+        );
+        let (ok, csv, stderr) = run("csv");
+        assert!(ok, "{engine}: {stderr}");
+        assert_eq!(csv, ["y,z,w", r#",0,"""#, r#",1,"""#], "{engine}");
+        let (ok, map, stderr) = run("map");
+        assert!(ok, "{engine}: {stderr}");
+        assert_eq!(map, ["z=0 w=", "z=1 w="], "{engine}");
+    }
+}
+
+/// `--emit` names every format it takes when it refuses one, `json`
+/// among them, and takes `json` as `jsonl`.
+#[test]
+fn an_unknown_emit_format_names_json_among_the_formats() {
+    let path = write_temp("emit_formats", "input cycle: u64\nz := cycle\n");
+    let (ok, _, stderr) = run_binary(&["run", path.to_str().unwrap(), "--emit", "yaml"]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("use map, csv, jsonl (or json), or tile:<name>"),
+        "{stderr}"
+    );
+    let (ok, stdout, stderr) = run_binary(&[
+        "run",
+        path.to_str().unwrap(),
+        "--cycles",
+        "1",
+        "-q",
+        "--emit",
+        "json",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(rows(&stdout), [r#"{"z":0}"#]);
 }

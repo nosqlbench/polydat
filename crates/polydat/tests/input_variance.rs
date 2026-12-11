@@ -135,7 +135,7 @@ fn warn_and_info_convert_an_open_input_and_report_it() {
                 log.format()
             );
 
-            k.set_inputs(&[0]);
+            k.set_inputs(&[0][..k.coord_slots().min(1)]);
             k.set_input("n", Value::Str("41".into()))
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert_eq!(k.pull("out"), Value::U64(42), "{engine}: text converted");
@@ -151,7 +151,7 @@ fn warn_and_info_convert_an_open_input_and_report_it() {
 fn an_unconvertible_value_fails_the_converter_naming_the_input() {
     for engine in engines() {
         let mut k = compile(OPEN, engine, InputVariance::Warn, None).expect("builds");
-        k.set_inputs(&[0]);
+        k.set_inputs(&[0][..k.coord_slots().min(1)]);
         k.set_input("n", Value::Str("not a number".into()))
             .expect("an open input takes any value");
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("out")))
@@ -182,7 +182,7 @@ fn convert_to_port_agrees_with_the_converter() {
 
     for engine in engines() {
         let mut k = compile(OPEN, engine, InputVariance::Info, None).expect("builds");
-        k.set_inputs(&[0]);
+        k.set_inputs(&[0][..k.coord_slots().min(1)]);
         for text in ["0", "41", "18446744073709551614"] {
             k.set_input("n", Value::Str(text.into())).expect("takes it");
             let want = to_port(Value::Str(text.into()), PortType::U64).expect("converts");
@@ -229,7 +229,7 @@ fn convert_input_opens_one_extern() {
             "{engine}:\n{}",
             log.format()
         );
-        k.set_inputs(&[0]);
+        k.set_inputs(&[0][..k.coord_slots().min(1)]);
         k.set_input("n", Value::Str("40".into()))
             .expect("n takes text");
         assert_eq!(k.pull("out"), Value::U64(42), "{engine}");
@@ -561,7 +561,7 @@ fn a_converted_input_reports_one_type_by_name_and_by_index() {
                     "{engine} {variance:?}: Metadata by index"
                 );
                 assert_eq!(
-                    Metadata::input_port_type(interpreter, "n"),
+                    polydat::Kernel::input_port_type(interpreter, "n"),
                     by_name,
                     "{engine} {variance:?}: Metadata by name"
                 );

@@ -582,6 +582,7 @@ fn expr_form(e: &Expr) -> &'static str {
         Expr::IntLit(..) => "integer literal",
         Expr::FloatLit(..) => "float literal",
         Expr::StringLit(..) => "string literal",
+        Expr::BoolLit(..) => "boolean literal",
         Expr::ArrayLit(..) => "list literal",
         Expr::Call(_) => "call",
         Expr::BinOp(..) => "binary operator",
@@ -640,6 +641,7 @@ fn every_form() -> Vec<&'static str> {
         "integer literal",
         "float literal",
         "string literal",
+        "boolean literal",
         "list literal",
         "call",
         "binary operator",
@@ -688,6 +690,7 @@ fn walk_expr(e: &Expr, seen: &mut std::collections::BTreeSet<&'static str>) {
         | Expr::IntLit(..)
         | Expr::FloatLit(..)
         | Expr::StringLit(..)
+        | Expr::BoolLit(..)
         | Expr::FieldAccess { .. } => {}
     }
 }

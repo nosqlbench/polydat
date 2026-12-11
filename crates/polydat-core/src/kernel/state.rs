@@ -65,7 +65,7 @@ fn seed_shared_cells(state: &mut PolydatState, program: &PolydatProgram) {
 /// `extern` reads it; a `const` whose expression yields `None` falls
 /// back to its same-named input, which takes the outer value as a copy.
 fn declares_own_value(kernel: &dyn crate::kernel::Kernel, name: &str) -> bool {
-    kernel.output_modifier(name).is_const()
+    kernel.output_modifier(name).is_some_and(|m| m.is_const())
         || kernel.input_index(crate::kernel::SEAL, name).is_none()
 }
 
@@ -91,14 +91,13 @@ pub(crate) fn adapt_boundary_value(
     slot_type: crate::ast::PortType,
     value: Value,
 ) -> Result<Value, String> {
-    let value_type = value.port_type();
-    if value_type == slot_type {
-        return Ok(value);
-    }
     // `Value::None` is the "absent" sentinel — pass through
     // without trying to adapt; downstream None-propagation
     // (none_semantics.md Rule 1) handles it.
-    if matches!(value, Value::None) {
+    let Some(value_type) = value.port_type() else {
+        return Ok(value);
+    };
+    if value_type == slot_type {
         return Ok(value);
     }
     match crate::compile::assembly::boundary_adapter(value_type, slot_type) {
@@ -170,7 +169,8 @@ pub(crate) fn adapt_boundary_value(
 ///   `Self::materialize_wiring_from_outer` re-computes the path so post-bind it
 ///   includes the outer's chain. Consumers (presentation layer,
 ///   inspector, scope-aware diagnostics) call
-///   [`Self::scope_coordinates`] without needing to walk the scope
+///   [`Kernel::scope_coordinates`](crate::kernel::Kernel::scope_coordinates)
+///   without needing to walk the scope
 ///   tree themselves. See the scope model design document (`docs/design/scope_model.md`).
 pub struct PolydatKernel {
     program: Arc<PolydatProgram>,
@@ -269,7 +269,10 @@ pub(crate) fn check_write_through_type(
             error,
         });
     }
-    let got = value.port_type();
+    // `None` is a stored form of every type, taken above.
+    let got = value
+        .port_type()
+        .expect("None is a stored form of every type");
     // Only LOSSLESS conversions may heal automatically at the CELL
     // boundary: numeric widenings, plus the Bool↔U64 0/1 convention
     // (GK comparisons and predicates produce U64 0/1, so a predicate
@@ -312,17 +315,17 @@ impl std::fmt::Debug for PolydatKernel {
 }
 
 impl PolydatKernel {
-    /// Create with explicit input definitions. `strict` selects
-    /// strict-mode const folding (config-wire violations become
-    /// errors).
+    /// Create with explicit input definitions.
     ///
-    /// Returns `Err` when a compile-constant step cannot be computed,
-    /// or for a strict-mode violation.
+    /// Returns `Err` when a compile-constant step cannot be computed.
+    /// The build audit, strict mode's refusals among it, is the
+    /// assembler's, run on the resolved graph for every engine before
+    /// this is called (`PolydatProgram::audit`).
     ///
     /// `folds` is the fold record of the source this program is built
     /// from, where the source keeps one: a compile-constant step the
     /// record holds is not evaluated again (engines.md §3.1).
-    // Fourteen parameters describe one thing — a compiled program
+    // Thirteen parameters describe one thing — a compiled program
     // definition. A params struct would reshape the construction
     // protocol rather than clean up a lint — this fn is the
     // walled-off construction chokepoint (subcontext/mod.rs).
@@ -339,7 +342,6 @@ impl PolydatKernel {
         source: &str,
         context: &str,
         log: Option<&mut crate::dsl::events::CompileEventLog>,
-        strict: bool,
         ledger: Arc<crate::kernel::CompileLedger>,
         folds: Option<&crate::kernel::FoldRecord>,
     ) -> Result<Self, crate::compile::assembly::AssemblyError> {
@@ -368,31 +370,17 @@ impl PolydatKernel {
         for (name, modifier) in &output_modifiers {
             program.set_output_modifier(name, *modifier);
         }
-        let constants_folded = program.fold_init_constants_recorded(log, strict, folds)?;
+        let constants_folded = program.fold_init_constants_recorded(log, folds)?;
         let program = Arc::new(program);
         let mut state = program.create_state();
-        // Populate buffers for folded constants so get_constant() works.
         // Seeded, not set: construction writes no input, so nothing
-        // is invalidated by it.
+        // is invalidated by it. The folded constants are current in
+        // the state from its creation (`create_state`), so
+        // construction evaluates nothing: a nondeterministic node or a
+        // side channel runs first at the first read, as on the
+        // compiled engines (engines.md §3.1).
         let dummy = vec![0u64; program.coord_slots()];
         state.seed_inputs(&dummy);
-        // Seed buffers for folded *constant* nullary nodes so
-        // `get_constant()` works. Skip `Nondeterministic` nullary nodes
-        // (live-metric readers, entropy, clocks): they have no
-        // compile-time value, and pulling one here would evaluate it
-        // against an empty/absent runtime source — mirrors the same
-        // skip the fold pass makes (`fold_init_constants`).
-        for name in program.output_names() {
-            if let Some(&(node_idx, _)) = program.output_map.get(name)
-                && program.wiring[node_idx].is_empty()
-                && !matches!(
-                    program.nodes[node_idx].purity(),
-                    crate::ast::Purity::Nondeterministic { .. }
-                )
-            {
-                state.pull(&program, name);
-            }
-        }
         seed_shared_cells(&mut state, &program);
         state.core.seed_output_cells(&program);
         let mut k = Self {
@@ -411,7 +399,7 @@ impl PolydatKernel {
     /// on the program. Must be called immediately after
     /// construction, before the `Arc<PolydatProgram>` is shared.
     /// Panics if the Arc has other references.
-    pub fn mark_inherited_outputs<I>(&mut self, names: I)
+    pub(crate) fn mark_inherited_outputs<I>(&mut self, names: I)
     where
         I: IntoIterator<Item = String>,
     {
@@ -461,18 +449,11 @@ impl PolydatKernel {
     /// against the cached program.
     pub(crate) fn from_program(program: Arc<PolydatProgram>) -> Self {
         let mut state = program.create_state();
-        // Populate buffers for folded constants so get_constant()
-        // works on the new kernel, as `new_with_inputs` seeds them
-        // after the fold.
+        // The folded constants are current from the state's creation,
+        // so construction evaluates nothing, as `new_with_inputs`
+        // evaluates nothing (engines.md §3.1).
         let dummy = vec![0u64; program.coord_slots()];
         state.seed_inputs(&dummy);
-        for name in program.output_names() {
-            if let Some(&(node_idx, _)) = program.output_map.get(name)
-                && program.wiring[node_idx].is_empty()
-            {
-                state.pull(&program, name);
-            }
-        }
         seed_shared_cells(&mut state, &program);
         state.core.seed_output_cells(&program);
         // Auto-seed the kernel's Rule 2 write-through bindings
@@ -546,7 +527,9 @@ impl PolydatKernel {
     /// `trunc_u64(...)` / `round_u64(...)`.
     ///
     /// No-op when the kernel carries no write-throughs.
-    pub fn commit_write_throughs(&mut self) -> Result<(), crate::kernel::WriteThroughError> {
+    pub(crate) fn commit_own_write_throughs(
+        &mut self,
+    ) -> Result<(), crate::kernel::WriteThroughError> {
         let debug = crate::library::debug_nodes_enabled();
         if self.write_throughs.is_empty() {
             if debug {
@@ -623,7 +606,10 @@ impl PolydatKernel {
     }
 
     /// Set source schemas on the program (called by the compiler).
-    pub fn set_cursor_schemas(&mut self, schemas: Vec<crate::iteration::source::SourceSchema>) {
+    pub(crate) fn set_cursor_schemas(
+        &mut self,
+        schemas: Vec<crate::iteration::source::SourceSchema>,
+    ) {
         Arc::get_mut(&mut self.program)
             .expect("set_cursor_schemas must be called before program is shared")
             .set_cursor_schemas(schemas);
@@ -662,6 +648,15 @@ impl PolydatKernel {
 
     /// Record why the cone extractor left each node out of a native
     /// cone, before the program is shared.
+    /// Record each node's place in the canonical order
+    /// (`ResolvedDag::ranks`). Must be called before the program is
+    /// shared.
+    pub(crate) fn set_node_ranks(&mut self, ranks: Vec<Box<[usize]>>) {
+        Arc::get_mut(&mut self.program)
+            .expect("set_node_ranks must be called before program is shared")
+            .set_node_ranks(ranks);
+    }
+
     pub(crate) fn set_not_native(&mut self, not_native: Vec<Option<crate::NotNative>>) {
         Arc::get_mut(&mut self.program)
             .expect("set_not_native must be called before program is shared")
@@ -673,7 +668,7 @@ impl PolydatKernel {
     /// assembler produces the kernel, while the program Arc is
     /// still uniquely owned. The subscope synthesizer queries this
     /// to integrate parent bindings' matter into child scopes.
-    pub fn set_ast(&mut self, ast: Arc<crate::dsl::ast::PolydatFile>) {
+    pub(crate) fn set_ast(&mut self, ast: Arc<crate::dsl::ast::PolydatFile>) {
         Arc::get_mut(&mut self.program)
             .expect("set_ast must be called before program is shared")
             .set_ast(ast);
@@ -681,7 +676,7 @@ impl PolydatKernel {
 
     /// Attach compiled traversals and producers (for_traversal.md). Called by
     /// the DSL compiler while the program Arc is still uniquely owned.
-    pub fn set_traversals(
+    pub(crate) fn set_traversals(
         &mut self,
         traversals: Vec<crate::dsl::traversal::Traversal>,
         producers: Vec<crate::dsl::traversal::Producer>,
@@ -708,7 +703,7 @@ impl PolydatKernel {
 
     /// Put the leading coordinates on the owned state, from their flat
     /// form ([`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)).
-    pub fn set_inputs(&mut self, coords: &[u64]) {
+    pub(crate) fn put_coordinates(&mut self, coords: &[u64]) {
         // A list no longer than the coordinates of a program with no
         // register coordinate is one value per input, by index. Every
         // other list takes the path that clips it and reads the
@@ -727,9 +722,13 @@ impl PolydatKernel {
     #[inline(never)]
     fn set_inputs_by_layout(&mut self, coords: &[u64]) {
         // Only the coordinates: a value past them would land in an
-        // extern's slot, which only a named write sets.
-        let n = coords.len().min(self.program.coord_slots());
-        self.state.set_inputs(&coords[..n]);
+        // extern's slot, which only a named write sets, so a longer
+        // list is refused before anything is written.
+        let slots = self.program.coord_slots();
+        if coords.len() > slots {
+            crate::kernel::too_many_coordinates(coords.len(), slots);
+        }
+        self.state.set_inputs(coords);
     }
 
     /// Put one `u64` coordinate and leave the others unwritten: the
@@ -765,10 +764,14 @@ impl PolydatKernel {
 
     /// Set an extern by name on the owned state. The compiled kernels
     /// offer the same call, so a host drives every engine alike.
-    pub fn set_input(&mut self, name: &str, value: Value) -> Result<(), crate::kernel::WriteError> {
+    pub(crate) fn write_input(
+        &mut self,
+        name: &str,
+        value: Value,
+    ) -> Result<(), crate::kernel::WriteError> {
         let idx = self.program.find_input(name).ok_or_else(|| {
             crate::kernel::WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known: self.program.input_names(),
             }
         })?;
@@ -817,7 +820,7 @@ impl PolydatKernel {
         use crate::kernel::WriteError;
         let Some(name) = self.program.input_name_by_idx(idx) else {
             return Err(WriteError::UnknownWire {
-                key: format!("wire[{idx}]"),
+                name: format!("wire[{idx}]"),
                 known: self.program.input_names(),
             });
         };
@@ -847,7 +850,7 @@ impl PolydatKernel {
     /// listing the declared cursors, with nothing written. A slot that
     /// refuses its value returns the write's error, and the slots
     /// before it are written.
-    pub fn set_cursor(
+    pub(crate) fn narrow_cursor(
         &mut self,
         name: &str,
         partition: &crate::iteration::cursor_partition::Partition,
@@ -855,7 +858,7 @@ impl PolydatKernel {
         let schemas = self.program.cursor_schemas();
         if !schemas.iter().any(|s| s.name == name) {
             return Err(crate::kernel::WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known: schemas.iter().map(|s| s.name.clone()).collect(),
             });
         }
@@ -895,6 +898,7 @@ impl PolydatKernel {
     /// skipping the name resolution: what the interpreter's
     /// `KernelInternals::pull_at` reads, for an index resolved on this
     /// kernel. Crate-private, as every read by a bare index is.
+    #[inline]
     pub(crate) fn pull_ref_at(&mut self, output_idx: usize) -> &Value {
         self.state.pull_by_index(&self.program, output_idx)
     }
@@ -907,6 +911,9 @@ impl PolydatKernel {
         for name in self.program.output_names() {
             let _ = self.state.pull_in_read(&self.program, name);
         }
+        // One read of every output: a failure is reported once all of
+        // their cones have been evaluated (engines.md §3.4).
+        self.state.core.end_read();
     }
 
     /// A plan's outputs, as one read: `PolydatState::read_planned` over
@@ -915,19 +922,10 @@ impl PolydatKernel {
         self.state.read_planned(&self.program, plan, into);
     }
 
-    /// Return the names of the inputs.
-    pub fn input_names(&self) -> Vec<String> {
-        self.program.input_names()
-    }
-
-    /// Return the names of all available output variates.
-    pub fn output_names(&self) -> Vec<&str> {
-        self.program.output_names()
-    }
-
     /// Read the value of a named output that was folded to a constant.
     ///
-    /// Underlying primitive — prefer [`Self::lookup`] for
+    /// Underlying primitive — prefer
+    /// [`Lookup::lookup`](crate::kernel::interp::Lookup::lookup) for
     /// scope-aware name resolution. This method only succeeds for
     /// constant-folded outputs whose buffer is populated; it
     /// returns `None` for auto-passthrough outputs (where the
@@ -1000,48 +998,13 @@ impl PolydatKernel {
             .collect()
     }
 
-    /// Look up a name in this kernel's scope.
-    ///
-    /// The canonical scope-aware read (scope_model.md §5): own-scope folded outputs
-    /// shadow inherited extern values, with auto-passthrough
-    /// outputs falling through to the input slot transparently.
-    ///
-    /// Resolution order:
-    /// 1. Folded output buffer (compile-time constants).
-    /// 2. Cell-aware input read (covers extern values bound via
-    ///    `materialize_wiring_from_outer`, auto-passthrough outputs from
-    ///    `input ...: u64` / `extern`, and `shared`-cell-backed
-    ///    slots — the cell is queried on every read so reads
-    ///    pick up writes from sibling kernels intrinsically).
-    ///
-    /// Returns `None` when the name doesn't resolve in either
-    /// tier or when the resolved value is `Value::None` (unset).
-    ///
-    /// Returns `Value` (owned, not borrowed) because shared-cell
-    /// reads acquire a Mutex and clone out — there's no
-    /// long-lived borrow into the cell. For non-shared slots
-    /// the clone is cheap (Value's Clone is Arc-based for
-    /// vectors, primitive copy otherwise).
-    ///
-    /// This is the single read API for scope-aware name lookup
-    /// and is cell-aware by default — callers don't need to
-    /// know whether a name is shared or not.
-    ///
-    /// The value is read as its declared type reads it, as a
-    /// comprehension's source or predicate reads the name
-    /// ([`DeclaredValue::into_untyped`](crate::derive_support::DeclaredValue::into_untyped)):
-    /// an `f32` or `f16` is the `f64` holding its number, every other
-    /// value itself. [`Self::lookup_declared`] gives the value as the
-    /// wire carries it, with its type.
-    pub fn lookup(&self, name: &str) -> Option<Value> {
-        self.lookup_declared(name)
-            .map(crate::derive_support::DeclaredValue::into_untyped)
-    }
-
-    /// [`Self::lookup`]'s value as the wire carries it (an `f32` as its
-    /// bit pattern), with the type the wire declares: a constant's
-    /// output type, or an input's type as its readers see it.
-    pub fn lookup_declared(&self, name: &str) -> Option<crate::derive_support::DeclaredValue> {
+    /// The interpreter's answer to
+    /// [`Lookup::lookup_declared`](crate::kernel::interp::Lookup::lookup_declared),
+    /// which documents it.
+    pub(crate) fn scope_lookup_declared(
+        &self,
+        name: &str,
+    ) -> Option<crate::derive_support::DeclaredValue> {
         if let Some(v) = self.get_constant(name)
             && !matches!(v, Value::None)
         {
@@ -1069,7 +1032,7 @@ impl PolydatKernel {
         // through the same flattening the DSL compiler applies.
         if name.contains('.') {
             let flattened = name.replace('.', "__");
-            return self.lookup_declared(&flattened);
+            return self.scope_lookup_declared(&flattened);
         }
         None
     }
@@ -1131,7 +1094,7 @@ impl PolydatKernel {
         let mut child = PolydatKernel::from_program(program);
         for (var, value) in iter_bindings {
             child
-                .set_input(var, value.clone())
+                .write_input(var, value.clone())
                 .map_err(crate::KernelError::Write)?;
         }
         child.materialize_wiring_from_outer(outer)?;
@@ -1293,7 +1256,7 @@ impl PolydatKernel {
                 Some(_) => {
                     child
                         .bind_input_cell(&entry.name, entry.cell.clone())
-                        .map_err(crate::KernelError::Write)?;
+                        .map_err(crate::KernelError::Cell)?;
                     attached_names.insert(entry.name);
                 }
                 None => transit_forward.push(entry),
@@ -1349,7 +1312,7 @@ impl PolydatKernel {
             // equivalent to cell-attach and avoids the dynamic-cell
             // overhead.
             let outer_is_const =
-                outer.output_modifier(&name) == crate::dsl::ast::BindingModifier::CONST;
+                outer.output_modifier(&name) == Some(crate::dsl::ast::BindingModifier::CONST);
             // A coordinate is positioned with `set_inputs`, never copied.
             if inner_idx < child.coord_count() {
                 continue;
@@ -1376,7 +1339,7 @@ impl PolydatKernel {
                 // refuses.
                 child
                     .bind_input_cell(&name, cell)
-                    .map_err(crate::KernelError::Write)?;
+                    .map_err(crate::KernelError::Cell)?;
                 attached_names.insert(name.to_string());
             } else if let Some(value) = outer_scope
                 .lookup_declared(&name)
@@ -1437,7 +1400,7 @@ impl PolydatKernel {
     /// surface: callers ask the kernel to advance its
     /// broadcasts; the kernel does the pulls; cells receive
     /// the values.
-    pub fn advance_broadcasts(&mut self) {
+    pub(crate) fn advance_broadcasts(&mut self) {
         let program = self.program.clone();
         let n_outputs = program.output_names().len();
         for i in 0..n_outputs {
@@ -1472,7 +1435,7 @@ impl PolydatKernel {
     /// what it carried. The binder writes what the parent had and this
     /// kernel holds no slot for; the compiled engines keep the same
     /// list in their extern table.
-    pub fn replace_transit_cells(&mut self, cells: Vec<SharedCellEntry>) {
+    pub(crate) fn replace_transit_cells(&mut self, cells: Vec<SharedCellEntry>) {
         self.transit_cells = cells;
     }
 
@@ -1485,7 +1448,7 @@ impl PolydatKernel {
     /// full visible cell set and propagate it to the child.
     /// Public for the typed surface; semantics are the same
     /// as the typed accessor.
-    pub fn shared_cells_in_scope(&self) -> Vec<SharedCellEntry> {
+    pub(crate) fn shared_cells_in_scope(&self) -> Vec<SharedCellEntry> {
         let mut by_name: std::collections::HashMap<String, SharedCellEntry> =
             std::collections::HashMap::new();
         for entry in &self.transit_cells {
@@ -1642,7 +1605,10 @@ impl PolydatKernel {
             // `ScopeCoord::vars`) has the value alone, so an `f32` or
             // `f16` is decoded here to the `f64` holding its number
             // rather than kept as its bit pattern.
-            let Some(value) = self.lookup_declared(&name).map(DeclaredValue::into_untyped) else {
+            let Some(value) = self
+                .scope_lookup_declared(&name)
+                .map(DeclaredValue::into_untyped)
+            else {
                 continue;
             };
             if matches!(value, Value::None) {
@@ -1659,14 +1625,14 @@ impl PolydatKernel {
     /// after `Self::materialize_wiring_from_outer` the path includes the
     /// outer kernel's full chain; for root scopes the path is
     /// just this kernel's own coords (or empty).
-    pub fn scope_coordinates(&self) -> &[super::ScopeCoord] {
+    pub(crate) fn scope_path(&self) -> &[super::ScopeCoord] {
         &self.scope_coords
     }
 
     /// Refresh this kernel's own coordinates and append `outer`'s
     /// path, giving `[own] ++ outer`. What the binder does once the
     /// child's inputs are in, so the own-coord snapshot sees them.
-    pub fn extend_scope_coordinates(&mut self, outer: &[super::ScopeCoord]) {
+    pub(crate) fn extend_scope_path(&mut self, outer: &[super::ScopeCoord]) {
         self.refresh_scope_coordinates();
         self.scope_coords.extend_from_slice(outer);
     }
@@ -1703,11 +1669,6 @@ impl PolydatKernel {
             }
         }
         values
-    }
-
-    /// Extract the program for concurrent use.
-    pub fn into_program(self) -> Arc<PolydatProgram> {
-        self.program
     }
 }
 
@@ -1811,7 +1772,7 @@ mod type_stability_tests {
                 matches!(
                     &err,
                     crate::kernel::WriteThroughError::CellType { declared: d, got, .. }
-                        if *d == declared && *got == value.port_type()
+                        if *d == declared && Some(*got) == value.port_type()
                 ),
                 "{declared}: {err:?}"
             );
@@ -1908,11 +1869,12 @@ mod raw_state_tests {
             msg.contains("\"oops\""),
             "missing input snapshot in enriched message: {msg}"
         );
-        // The suppression hook captured the original panic site
-        // (Value::as_u64 in ast.rs), not the re-raise in engines.rs.
+        // No source location of polydat's own: native code that fails
+        // in an inline check has none to name, so no engine names one
+        // (engines.md §3.4).
         assert!(
-            msg.contains("panicked at") && msg.contains("ast.rs"),
-            "missing original panic location in enriched message: {msg}"
+            !msg.contains("panicked at") && !msg.contains(".rs:"),
+            "a source location in the enriched message: {msg}"
         );
     }
 
@@ -1936,7 +1898,13 @@ mod raw_state_tests {
         let before = cell.snapshot();
         let idx = k.program().find_input("t").expect("t");
         k.state().set_input(idx, Value::U64(200));
-        assert_eq!(cell.snapshot(), (Value::U64(200), before.1 + 1));
+        assert_eq!(
+            cell.snapshot(),
+            crate::kernel::CellSnapshot {
+                value: Value::U64(200),
+                revision: before.revision + 1
+            }
+        );
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             k.state().set_input(idx, Value::U64(256));
         }));
@@ -1946,6 +1914,12 @@ mod raw_state_tests {
             .cloned()
             .unwrap_or_default();
         assert!(text.contains("256 exceeds u8::MAX"), "{text}");
-        assert_eq!(cell.snapshot(), (Value::U64(200), before.1 + 1));
+        assert_eq!(
+            cell.snapshot(),
+            crate::kernel::CellSnapshot {
+                value: Value::U64(200),
+                revision: before.revision + 1
+            }
+        );
     }
 }

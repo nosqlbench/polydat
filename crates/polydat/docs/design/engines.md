@@ -375,6 +375,14 @@ R1):
   under the first rule (runtime_model.md, R1.v).
 - A `const` binding is evaluated once, when the kernel is initialized, and
   its value is fixed until `Kernel::init` runs again.
+- Making a kernel evaluates nothing but its `const` bindings: not a build,
+  `create_kernel`, a binder, a fork, or a `for` activation. A
+  nondeterministic node or a side channel runs first at the first read
+  whose cone holds it, so a fresh build's `counter(100)` reads 100 at its
+  first read on every engine, and making another kernel of the program
+  takes no value from it. (`counter` keeps its count in its node, which
+  every kernel of a program shares, so a created kernel and each
+  activation go on from the last value read.)
 - A compile-constant step is folded once at build on all four engines,
   through its node's `eval`, and the fold is logged the same way. Every
   engine evaluates every compile-constant node by `eval`, over the values
@@ -581,7 +589,7 @@ A node lowered to a dedicated native operation rather than a kit says
 it in the operation (`JitOp::leaves_on_none`): a division or remainder
 by zero (`u64_div`, `u64_mod`, `f64_div`, `f64_mod`), a `checked_*`
 operation out of range, NaN to an integer (`trunc_u64` and the
-`f64_to_u64` family), a multiple of zero (`ceil_to_multiple`,
+`trunc_u64` family), a multiple of zero (`ceil_to_multiple`,
 `multiples_at_least`), and a round-number selector of a value that is
 not positive and finite, whose helper answers NaN for it. The code tests
 for the `None` with one compare and branch, where the operation already
@@ -672,6 +680,14 @@ all four engines. Pulling an output that reads `mode` returns `None` on the
 interpreter, the closure tier, and native, and is refused on pure native
 with a message naming `mode`.
 
+The refusal is a failure of the read, as a node's failure is: `pull`, a
+binding's `read_at` and a read of a set return a `Value`, not a `Result`,
+on every engine, and every engine fails a read by raising the attributed
+message (§3.4), which a host catches as it catches any failed read. A
+`Result` for this one refusal would put a branch, and a wider return, on
+every read of every engine to carry a failure only pure native has; and a
+host that wants no refusal sets the extern, or runs on `native`.
+
 The check costs one comparison on an ordinary run. Pure native keeps a
 count of the unset externs its native code reads (`Externs::unset_read`),
 maintained by writes, cell refreshes, resets, and const-initialization
@@ -696,9 +712,53 @@ and is reported as `KernelError::ConstInit`.
 A node that fails at evaluation fails with the same message on all four
 engines. One function, `kernel::engines::enrich_panic`, builds that message,
 and the interpreter's `eval_node` and every compiled kernel call it. The
-message holds the original panic payload, the location the capture guard
-recorded, the node's name, the outputs it feeds, the program's context, and
-the node's input values decoded as the typed readers decode them.
+message holds the original panic payload, the node's name, the outputs it
+feeds, the program's context, and the node's input values decoded as the
+typed readers decode them.
+
+**When several nodes fail in one read, every engine reports the same one:**
+the failing node first in the program's canonical order. That order is the
+assembler's topological order, which takes the node the assembler added
+first among the ready ones: declaration order wherever the wiring allows,
+an expression's operands before the node that reads them. Every engine's
+graph is laid out in it, and the order an engine runs its nodes in (the
+interpreter's recursive pull, operands in port order; a compiled engine's
+steps and fused units) does not decide the report:
+
+- The interpreter does not stop at a failure. The failing node is recorded
+  (with the member, for a native cone), holds `None`, and waits; every node
+  reading it waits too; and the read goes on through the rest of its cone.
+  When the read's evaluation ends (a pull, a read of a set, `eval`), it
+  raises the recorded failure first in the canonical order, and the nodes
+  that failed or waited are not current again. A read that fails nothing
+  pays one test of a flag for this.
+- A compiled engine stops where native code or a closure fails, and
+  settles the read before it re-raises: the steps of the read that have
+  not run and hold a node earlier than the failure run now, each under its
+  own catch, unless one of their inputs comes from a step that failed or
+  from one downstream of it, and a failure of an earlier node takes the
+  report's place. The closure tier and native do this step by step, taking
+  a step's first member as its place; pure native unit by unit, each run
+  alone through the program's function. This runs only after a failure.
+- A fused unit (a P3 segment, a pure-native unit, an interpreter cone) is
+  the one limit. Its members run in the canonical order, but one that
+  holds a node earlier than a failure outside it and a node downstream of
+  that failure waits for its input, so its earlier node is not checked,
+  where the interpreter with cones off checks it. Native code cannot run
+  part of a unit.
+- The nodes run after the first failure are current when they succeed, so
+  a side channel among them has fired; which side channels a failing read
+  fires is not one of the things the engines agree on.
+
+`tests/failure_parity.rs` holds this on every engine and mode, for a pull,
+a pull of every output, `eval`, and a read of a set.
+
+The message holds no source location of polydat's own (a `panicked at <file>:<line>`
+line). Native code that fails in an inline check, a division by zero or an
+`is_positive`, raises no Rust panic and has no frame to name, so a location
+could not read the same on every engine; and what a program's author acts
+on is the node, its outputs and its inputs, which the message holds. A
+failure at build (§3.1) reads the same way.
 
 - Each compiled kernel holds a `compile::Attribution` built from the
   resolved graph, so a failing step is reported under its node's name.
@@ -764,7 +824,12 @@ The `Kernel` trait has the same meaning on all four engines:
   register coordinate as two, its low limb then its high. `coord_slots` is
   the length of that form, equal to `coord_count` in a program with no
   register coordinate. A shorter list writes the leading values and leaves
-  the rest as they were. On the interpreter a `u64` coordinate is stored as
+  the rest as they were; a longer one panics before anything is written,
+  on every engine, since a value past the coordinates has no register to
+  go to. A compiled engine tests the length only when it is not the last
+  put's, so the per-cycle put of a fixed-length list pays nothing for
+  it, and the interpreter only on the path a list longer than its
+  indexed coordinates already takes. On the interpreter a `u64` coordinate is stored as
   `Value::U64` and a register coordinate as one `Value::Reg128` under its
   declared lanes; on the compiled engines the flat form is the leading
   slots of the buffer, one per `u64` coordinate and two per register word
@@ -810,7 +875,13 @@ The `Kernel` trait has the same meaning on all four engines:
   program identity is compared at bind or at use. A binding holds its
   kernel borrowed (`&mut dyn Kernel`) or owned (`Box<dyn Kernel>`), through
   `HeldKernel`, which is sealed: a holder of its own could give back another
-  kernel after the bind. A kernel of the same program gets the binding by
+  kernel after the bind. A `SlotReader` holds its compiled kernel the same
+  way, through the sealed `HeldSlotKernel` (`&mut K` or `Box<K>`, for a
+  concrete compiled kernel or `dyn SlotKernel`). The three bindings have
+  one shape: `bind`, `kernel()`, `into_kernel()`, `fork()`, `outputs()`,
+  `len()` and `is_empty()` (the positions `read_at` takes), and `Debug`;
+  an `Accessor` is a closure of its reads by `into_pull`, as an
+  `Assigner` is of its puts by `into_put`. A kernel of the same program gets the binding by
   `fork()`, which forks the kernel and carries the references and plans to
   the fork, since a fork is of the same program by construction; a kernel
   the program creates is bound by name, which resolves on it.
@@ -877,6 +948,34 @@ The `Kernel` trait has the same meaning on all four engines:
   own, distinct from the two input references, and like them it reads
   nothing by itself. A name that is not an output is
   `ReadError::UnknownOutput`, which lists the kernel's outputs.
+- **A name the kernel does not have** is answered by one rule on every
+  engine. `pull` panics with the text of `ReadError::UnknownOutput`, which
+  lists the outputs, where a compiled engine panicked with a map's "no
+  entry found for key"; `try_pull` returns that error, resolving the name
+  as `output` does. A reader that answers `Option` (`input_value`,
+  `input_default`, `input_port_type`, `input_type_origin`,
+  `input_is_cell_bound`, `output_type`, `output_modifier`, `output_cell`,
+  `dataset_sources`) answers `None` for such a name and for nothing else:
+  `output_modifier` of an output declared with no modifier is
+  `Some(BindingModifier::NONE)`, and `input_is_cell_bound` of an input is
+  `Some(false)` or `Some(true)`. A write, a resolution or an attach by
+  name returns an error with the same two fields, the name asked for and
+  the names the kernel has: `WriteError::UnknownWire { name, known }`,
+  `ReadError::UnknownOutput { name, known }`,
+  `SharedCellError::NotShared { name, known }`. A compiled kernel's slot
+  surface (`SlotKernel::get`, `get_value`) panics with the
+  `UnknownOutput` text too.
+- **A cell is refused by one error per mistake**, whoever offers it: a
+  cell of a type the slot does not take is `SharedCellError::CellType`,
+  from `attach_shared_cell` (a host joining two `shared` bindings, which
+  takes the binding's own type alone) and from `bind_input_cell` (a
+  binder binding a child's input, which takes every type the input reads
+  each value of), and `bind_under` returns it as `KernelError::Cell`; a
+  broadcast cell offered to a `shared` binding is
+  `SharedCellError::Broadcast`. A *write* to a slot bound to a broadcast
+  cell, or a host's `SharedCell::publish` to one, is a write refused, and
+  is `WriteError::ReadOnly`. A value a binder copies, rather than a cell
+  it binds, is still refused as `WriteError::FromParent`.
 - An `Accessor` is bound to one kernel and to a fixed set of its outputs, as
   an `Assigner` is to its inputs: it holds the kernel and resolves the
   references on it, so it reads no other. Its `pull_into` reads the whole set
@@ -892,8 +991,9 @@ The `Kernel` trait has the same meaning on all four engines:
   once for each. An output outside the set is not evaluated. A node that
   fails in the cone of any output of the set fails the read with the
   attributed message of §3.4 and leaves the kernel and the accessor usable;
-  where nodes in two outputs' cones would both fail, which is reported is
-  the engine's order, as it is for `eval`. An unset extern answers for the
+  where nodes in two outputs' cones would both fail, the one reported is
+  the first in the canonical order (§3.4), on every engine, as it is for
+  `eval`. An unset extern answers for the
   outputs of the set that depend on it (§3.3): they read `None`, and on pure
   native the read of a set holding one is refused. Each value read is
   published through its output's broadcast cell, as a pull publishes it
@@ -954,14 +1054,24 @@ The `Kernel` trait has the same meaning on all four engines:
   bound to a cell, whose register belongs to the scope that declared it.
 - `init` initializes the kernel: it evaluates every `const` once, in
   dependency order, from the inputs as they are now, and fixes each value
-  until `init` runs again. Every kernel a build, `create_kernel`, a binder,
-  or `activation_on` returns is initialized already; only
+  until `init` runs again. Every kernel a build, `create_kernel` (or
+  `try_create_kernel`, which returns a const's failure where
+  `create_kernel` panics with it), a binder, or `activation_on` returns
+  is initialized already; only
   `create_uninitialized` returns one that is not. A host calls `init` after
   setting an extern a const reads, when it wants the const recomputed. A
   const whose expression fails makes `init` return `KernelError::ConstInit`
   naming it. A write to a const's slot is refused with
   `WriteError::ConstSlot`.
 - `output_names` lists the outputs in the order the program declares them.
+- No kernel type has an inherent method named like one of the trait's,
+  so a call reads the same on `PolydatKernel` as on `dyn Kernel`. The
+  interpreter's construction hooks (attaching traversals, its AST, its
+  cursor schemas, marking inherited outputs, its transit cells and
+  broadcasts) are crate-private.
+- `scope_coordinates` is a kernel's place in the comprehension nest. Only
+  the interpreter keeps one; a compiled kernel answers empty whether or
+  not a binder bound it under a parent.
 - `into_program` turns a kernel into a program shared across threads.
   `create_kernel` on that program returns a kernel that starts from the
   program: every coordinate at zero, every extern at its declared default
@@ -1007,12 +1117,25 @@ The `Kernel` trait has the same meaning on all four engines:
   handles `None` itself where one could reach it, or would be a segment
   alone; the native engine runs as a closure a node with no native form,
   one that handles `None` itself where one could reach it, and one that
-  reads an extern with no value. `polydat explain … engines` prints the
+  reads an extern with no value at build. A `const`'s slot and its
+  fallback input, and a `shared` register with a computed start, are not
+  externs with no value there: initialization writes them before any run
+  reads them, so a node that reads one stays in native code, as it does in
+  an interpreter cone and on pure native (`Externs::unset_slots`, the set
+  `Externs::unset_read` counts). `polydat explain … engines` prints the
   run engine's regions, and the interpreter's beside them for comparison.
 - The compile event log is the same on all four engines: assembly events,
   tile events, `ConstantFolded` for every folded node, `ExternWithoutDefault`
-  for every extern without a default, and the assertion counts strict mode
-  inserts.
+  for every extern without a default, the assertion counts strict mode
+  inserts, and the build audit's warnings. The audit is one function
+  (`PolydatProgram::audit`) run once per build by the front end every
+  engine shares, on the resolved graph before any engine plans it: a
+  config wire fed from a cycle-time source, a nondeterministic node no
+  `volatile` or `const` output acknowledges ("non-deterministic node
+  'counter' used without explicit acknowledgment"), and a binding nothing
+  reads. Without `strict` each is a warning on the audit channel and in the
+  log, on every engine; under `strict` the first fails the build, on every
+  engine.
 
 ### 3.6 Cells and traversals
 
@@ -1032,7 +1155,11 @@ parent's pulls write the cell: a child's slot bound to it refuses a write
 (`WriteError::ReadOnly`). On all four engines a `for` traversal opens through `Kernel::traverse`, and each
 activation is a kernel over the body's program for the engine the host
 chose, with one program per engine per position
-([for_traversal.md](for_traversal.md)).
+([for_traversal.md](for_traversal.md)). Opening reads a wire that is an
+input holding no value as the `None` it is, without pulling the output that
+exposes it, so `for n in names` over an unset `names` yields no tuple on
+every engine, pure native included, by the None rule
+(none_semantics.md).
 
 ## 4. Provenance modes
 
@@ -1056,6 +1183,11 @@ configuration it runs, so a configuration the factory cannot realize is an
 error and never a silent substitution. A caller that does not care which mode
 it gets asks for `Auto`, which asks the factory to choose and reports the
 choice; automatic selection returns only `Raw`, `Pull`, or `PushPull`.
+
+`Provenance` and `Engine` are `#[non_exhaustive]`, as `EnginePlan` is: a
+mode or an engine may be added, so a host's `match` over either takes a
+`_` arm, and a host reads an `EnginePlan` from `Kernel::plan` rather
+than building one.
 
 ### 4.1 Push-side invalidation
 
@@ -1267,10 +1399,14 @@ inside an engine, not refusals:
 - A node without a named native lowering runs its kit from native code,
   called in place over the state's own scratch
   ([Compiled By-Reference Slots](compiled_handles.md) §6). A
-  nondeterministic node or a side channel does too. On the P3 kernel each
-  is a segment of its own; on pure native code a nondeterministic node is
-  in a unit of volatile steps and a side channel is a unit of its own. Its
-  currency is therefore its own. A node with no kit runs only on the
+  nondeterministic node or a side channel does too. A side channel is a
+  segment of its own on the P3 kernel and a unit of its own on pure
+  native, so its currency is its own. A nondeterministic node joins a
+  segment, or a unit, of volatile steps, itself and the nodes downstream
+  of it, on both: every member of such a segment is never current and
+  runs at every read whose cone reaches it, so fusing them changes no
+  value and no count, and the node is evaluated once per read either way
+  (R1.v). A node with no kit runs only on the
   interpreter; the closure tier, P3, and pure native refuse a program
   containing one, naming the node (`KernelError::Refused`). Every node
   registered in this library has a kit, without exception, so no library
@@ -1325,11 +1461,20 @@ inside an engine, not refusals:
     node), a one-node native segment when it has a native form and a closure
     step otherwise, and on pure native a unit of its own (`side_channels` in
     `compile/assembly.rs`).
-  - A leaf that reads only kernel inputs and that nothing reads, such as the
-    copy exposing an input as an output, joins the first segment that reads
-    one of the same inputs rather than being a native call of its own for one
-    copy. It cannot sit on a path that leaves that segment, so the segment
-    stays convex.
+  - A leaf that reads only kernel inputs and compile-constant nodes, and
+    that nothing reads, such as the copy exposing an input as an output or
+    `b := !f` (`f64_eq(f, 0.0)`), joins the first segment that reads one of
+    the same inputs rather than being a native call of its own. It cannot
+    sit on a path that leaves that segment, so the segment stays convex; a
+    constant it reads is folded and never runs per cycle, so it splits
+    nothing. It joins only where it and every member of the segment answer
+    a value for every input (`JitOp::cannot_fail`: a copy, wrapping and
+    float arithmetic, a comparison, a hash, the total conversions to text,
+    and the like): a segment runs whole, so a pull of the leaf runs the
+    other members and a pull of one of them runs the leaf, though neither
+    feeds the other, and a failure or a `None` there would fail, or be
+    refused on pure native, a pull that never reads it. A kit call, which
+    may fail, stays a segment of its own.
 
   A program's segments are functions of one compiled module, so a pull that
   runs many of them does not walk a separate code region per segment. Pure

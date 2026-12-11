@@ -16,6 +16,8 @@ use polydat::dsl::ast::BindingModifier;
 use polydat::dsl::compile::{
     CompileOptions, compile_polydat_interpreter, compile_polydat_interpreter_with_options,
 };
+use polydat::kernel::Kernel as _;
+use polydat::kernel::interp::Lookup as _;
 
 /// The interpreter kernel under strict typing.
 fn compile_strict(src: &str) -> Result<polydat::kernel::PolydatKernel, polydat::KernelError> {
@@ -219,15 +221,25 @@ fn unknown_function_name() {
     );
 }
 
+/// A name read and declared nowhere is an input the host writes, a
+/// `u64` coordinate, whether or not the program declares others
+/// (polydat_grammar.md §4); under `strict` it is refused, naming it.
 #[test]
 fn unknown_wire_reference() {
-    let result = compile_polydat_interpreter(
-        r#"
+    let src = r#"
         input cycle: u64
         v := hash(undefined_wire)
-    "#,
-    );
-    assert!(result.is_err(), "unknown wire should fail");
+    "#;
+    let kernel = compile_polydat_interpreter(src).expect("an undeclared name is an input");
+    let inputs = polydat::Kernel::input_names(&kernel);
+    assert!(inputs.iter().any(|n| n == "undefined_wire"), "{inputs:?}");
+    let options = CompileOptions {
+        strict: true,
+        ..CompileOptions::default()
+    };
+    let err = compile_polydat_interpreter_with_options(src, &options, None)
+        .expect_err("strict refuses an undeclared name");
+    assert!(err.to_string().contains("`undefined_wire`"), "{err}");
 }
 
 #[test]
@@ -937,22 +949,34 @@ fn if_string_cond_picks_f64_branch() {
     assert!((kernel.pull_ref("overscan").as_f64() - 1.5).abs() < 1e-9);
 }
 
-/// Ordered comparisons (<, >, <=, >=) on Strings are not supported;
-/// they should fail with a clear error rather than miscompiling.
+/// Strings are ordered by their bytes (polydat_grammar.md §7), as a
+/// predicate and `vec_min_str` order them; a string beside a number is
+/// refused with both types named.
 #[test]
 fn string_ordered_comparison_errors() {
-    let result = compile_polydat_interpreter(
+    let mut k = compile_polydat_interpreter(
         r#"
         input cycle: u64
         s := "LATENCY"
-        bad := s < "RECALL"
+        lt := s < "RECALL"
+        ge := s >= "RECALL"
     "#,
-    );
-    assert!(result.is_err());
-    let err = result.unwrap_err();
+    )
+    .expect("strings order by their bytes");
+    k.set_inputs(&[0]);
+    assert!(k.pull_ref("lt").as_bool());
+    assert!(!k.pull_ref("ge").as_bool());
+    let err = compile_polydat_interpreter(
+        r#"
+        input cycle: u64
+        s := "LATENCY"
+        bad := s < 5
+    "#,
+    )
+    .expect_err("a string has no order beside a number");
     assert!(
-        err.to_string().contains("String") || err.to_string().contains("not supported"),
-        "expected clear String-ordered-comparison error, got: {err}",
+        err.to_string().contains("compares a str with a u64"),
+        "expected both types named, got: {err}",
     );
 }
 
@@ -970,17 +994,16 @@ fn type_mismatch_error_carries_binding_name() {
         r#"
         input cycle: u64
         s := "x"
-        my_named_binding := s < "y"
+        my_named_binding := s < 5
     "#,
     );
     assert!(result.is_err());
     let err = result.unwrap_err();
-    // The unsupported-comparison error path doesn't go through
-    // anon_name (it's raised before nodes are assembled), so this
-    // test verifies the friendlier path: a downstream type
-    // mismatch carrying an anon node attributable to the binding.
+    // A comparison of two kinds is refused before nodes are assembled,
+    // naming the comparison as written and both types.
     assert!(
-        err.to_string().contains("String") || err.to_string().contains("not supported"),
+        err.to_string()
+            .contains("`(s < 5)` compares a str with a u64"),
         "got: {err}"
     );
 }

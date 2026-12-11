@@ -11,7 +11,7 @@
 //!   value of the cell's (`Kernel::bind_input_cell`), and a write
 //!   through that input is held to the cell's type;
 //! - a host's publication is refused unless the value is a stored form
-//!   of the cell's type that fits it (`SharedCellInner::publish`), and
+//!   of the cell's type that fits it (`SharedCell::publish`), and
 //!   a refused one leaves the value and the revision as they were;
 //! - a write-through commit follows the same rule, into a narrow cell
 //!   as into any other.
@@ -26,7 +26,7 @@ use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::boundary_adapter;
 use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
 use polydat::kernel::subcontext::{BodyFragment, SourceContext, SubcontextBuilder};
-use polydat::kernel::{SharedCellError, SharedCellInner, WriteError, bind_under};
+use polydat::kernel::{SharedCell, SharedCellError, WriteError, bind_under};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 /// Every engine in every provenance mode. A mode an engine does not
@@ -273,7 +273,7 @@ fn refusal(ty: PortType, value: &Value, out_of_range: bool) -> WriteError {
         WriteError::TypeMismatch {
             slot: "t".into(),
             expected: ty,
-            got: value.port_type(),
+            got: value.port_type().expect("a value"),
         }
     }
 }
@@ -309,7 +309,7 @@ fn a_kernel_s_cells_have_their_declared_types() {
             k.set_inputs(&[0]);
             assert!(same(&k.pull("out"), &cell.first), "{engine} {}", cell.ty);
             assert!(
-                same(&broadcast.snapshot().0, &cell.first),
+                same(&broadcast.snapshot().value, &cell.first),
                 "{engine} {}: the pull published",
                 cell.ty
             );
@@ -340,7 +340,7 @@ fn a_host_made_cell_attaches_only_to_a_binding_of_its_type() {
             second.set_inputs(&[0]);
             for made in &types {
                 let what = format!("{engine}: a {} cell on a {} binding", made.ty, binding.ty);
-                let cell = SharedCellInner::standalone("t", made.ty, made.second.clone())
+                let cell = SharedCell::new("t", made.ty, made.second.clone())
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert_eq!(cell.port_type(), made.ty, "{what}");
                 let attached = k.attach_shared_cell("t", cell.clone());
@@ -356,7 +356,7 @@ fn a_host_made_cell_attaches_only_to_a_binding_of_its_type() {
                     );
                     // The binding keeps the register it had.
                     assert!(
-                        !std::sync::Arc::ptr_eq(&k.shared_cells()[0].cell, &cell),
+                        !SharedCell::ptr_eq(&k.shared_cells()[0].cell, &cell),
                         "{what}: a refused cell was attached"
                     );
                     continue;
@@ -383,16 +383,19 @@ fn a_host_made_cell_attaches_only_to_a_binding_of_its_type() {
                     );
                 }
                 let after = cell.snapshot();
-                assert!(same(&before.0, &after.0), "{what}: the value moved");
-                assert_eq!(before.1, after.1, "{what}: the revision moved");
-                assert_eq!(cell.revision(), before.1, "{what}");
+                assert!(same(&before.value, &after.value), "{what}: the value moved");
+                assert_eq!(
+                    before.revision, after.revision,
+                    "{what}: the revision moved"
+                );
+                assert_eq!(cell.revision(), before.revision, "{what}");
                 assert!(same(&k.pull("t"), &made.second), "{what}: after a refusal");
 
                 // A value of the type is published, counted once, and
                 // read by every holder.
                 assert_eq!(
                     cell.publish("t", made.first.clone()),
-                    Ok(before.1 + 1),
+                    Ok(before.revision + 1),
                     "{what}"
                 );
                 assert!(same(&k.pull("t"), &made.first), "{what}: published");
@@ -400,7 +403,10 @@ fn a_host_made_cell_attaches_only_to_a_binding_of_its_type() {
                 // And a holder's own write is what the cell holds.
                 k.set_input("t", made.second.clone())
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
-                assert!(same(&cell.snapshot().0, &made.second), "{what}: written");
+                assert!(
+                    same(&cell.snapshot().value, &made.second),
+                    "{what}: written"
+                );
                 assert!(same(&second.pull("t"), &made.second), "{what}: written");
             }
         }
@@ -412,22 +418,27 @@ fn a_host_made_cell_attaches_only_to_a_binding_of_its_type() {
 fn a_cell_is_not_made_holding_what_its_type_refuses() {
     for made in cell_types() {
         assert_eq!(
-            SharedCellInner::standalone("t", made.ty, made.other.clone()).map(|_| ()),
+            SharedCell::new("t", made.ty, made.other.clone()).map(|_| ()),
             Err(refusal(made.ty, &made.other, false)),
             "{}",
             made.ty
         );
         if let Some(outside) = &made.outside {
             assert_eq!(
-                SharedCellInner::standalone("t", made.ty, outside.clone()).map(|_| ()),
+                SharedCell::new("t", made.ty, outside.clone()).map(|_| ()),
                 Err(refusal(made.ty, outside, true)),
                 "{}",
                 made.ty
             );
         }
         // `None` is the unset register of any type.
-        let unset = SharedCellInner::standalone("t", made.ty, Value::None).expect("unset");
-        assert_eq!(unset.snapshot(), (Value::None, 0), "{}", made.ty);
+        let unset = SharedCell::new("t", made.ty, Value::None).expect("unset");
+        assert_eq!(
+            (unset.snapshot().value, unset.snapshot().revision),
+            (Value::None, 0),
+            "{}",
+            made.ty
+        );
     }
 }
 
@@ -502,9 +513,9 @@ fn reader_of(name: &str, input: PortType) -> String {
 /// every pair of engines, for the cell of a `shared` binding and for
 /// the broadcast cell of a computed output: the input's own type, or an
 /// integer type every value of which the input reads as the same
-/// number. Every other cell is refused with `FromParent`, naming the
-/// input's type and the cell's, where before only a narrow input
-/// refused anything.
+/// number. Every other cell is refused with `SharedCellError::CellType`,
+/// the error a host's attach of a cell of the wrong type gives, naming
+/// the input's type and the cell's.
 ///
 /// A bound child reads what the parent writes, in its input type's one
 /// form: a signed input reads an unsigned cell's value as an `i64`, on
@@ -534,12 +545,12 @@ fn a_binder_attaches_a_cell_by_type(parent_engines: &[Engine]) {
                         let bound = bind_under(parent.as_ref(), child.into_program(), &[]);
                         if !binds(made.ty, input.ty) {
                             match bound {
-                                Err(KernelError::Write(e)) => assert_eq!(
+                                Err(KernelError::Cell(e)) => assert_eq!(
                                     e,
-                                    WriteError::FromParent {
-                                        slot: name.into(),
-                                        expected: input.ty,
-                                        got: made.ty,
+                                    SharedCellError::CellType {
+                                        name: name.into(),
+                                        declared: input.ty,
+                                        cell: made.ty,
                                     },
                                     "{what}"
                                 ),
@@ -673,7 +684,7 @@ fn a_cell_keeps_its_type_through_a_converted_slot() {
                     "{chain}: the cell's type through a dyn slot"
                 );
                 assert!(
-                    std::sync::Arc::ptr_eq(&carried[0].cell, &root.shared_cells()[0].cell),
+                    SharedCell::ptr_eq(&carried[0].cell, &root.shared_cells()[0].cell),
                     "{chain}: the root's own cell"
                 );
 

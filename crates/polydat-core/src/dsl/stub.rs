@@ -1,16 +1,5 @@
-// Copyright (c) nosqlbench
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-// implied. See the License for the specific language governing
-// permissions and limitations under the License.
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
 
 //! Caller-native, typed polydat expression stubs.
 //!
@@ -34,6 +23,7 @@ use crate::dsl::lexer::Span;
 /// A caller-native expression stub: a named binding over a polydat
 /// expression, optionally type-coerced (via the `as` cast,
 /// polydat_grammar.md §10) and `volatile`.
+#[derive(Debug, Clone)]
 pub struct ExprStub {
     name: String,
     expr: Expr,
@@ -54,9 +44,21 @@ impl ExprStub {
     /// *boundary parse* for user-authored predicate text. Thereafter
     /// the stub is grammar-safe (it flows as AST, never re-rendered to
     /// a string).
-    pub fn parse(name: impl Into<String>, source: &str) -> Result<Self, String> {
-        let tokens = crate::dsl::lexer::lex(source)?;
-        let expr = crate::dsl::parser::parse_expression(tokens)?;
+    ///
+    /// Text the lexer or the parser refuses is
+    /// [`EmbeddingError::Parse`](crate::dsl::compile::EmbeddingError::Parse),
+    /// naming the text and the front end's message.
+    pub fn parse(
+        name: impl Into<String>,
+        source: &str,
+    ) -> Result<Self, crate::dsl::compile::EmbeddingError> {
+        let refused = |message: String| crate::dsl::compile::EmbeddingError::Parse {
+            source: source.to_string(),
+            message,
+            position: None,
+        };
+        let tokens = crate::dsl::lexer::lex(source).map_err(refused)?;
+        let expr = crate::dsl::parser::parse_expression(tokens).map_err(refused)?;
         Ok(Self::new(name, expr))
     }
 
@@ -94,7 +96,7 @@ impl ExprStub {
 /// statements the polydat kernel compiler turns into a kernel. Built
 /// programmatically (typed externs + `ExprStub` bindings), never from a
 /// source string. Feeds `PolydatMatter` / `BodyFragment::Statements`.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GraphMatter {
     statements: Vec<Statement>,
 }
@@ -129,7 +131,7 @@ impl GraphMatter {
             PortType::U64 => Some(Expr::IntLit(0, span)),
             PortType::F64 => Some(Expr::FloatLit(0.0, span)),
             PortType::Str => Some(Expr::StringLit(String::new(), span)),
-            PortType::Bool => Some(Expr::Ident("false".into(), span)),
+            PortType::Bool => Some(Expr::BoolLit(false, span)),
             _ => None,
         };
         self.statements.push(Statement::ExternPort(ExternPort {
@@ -161,9 +163,60 @@ impl GraphMatter {
 /// qualified with (`ExprStub::returning::<T>`), or its natural
 /// truthiness (`is_true`). A general-purpose, scope-bound, callable
 /// expression holder.
+///
+/// Its inputs are written as a kernel's are: [`Self::set`] is the typed
+/// write of [`Kernel::set_input`](crate::Kernel::set_input), which
+/// refuses a value of another type, and [`Self::set_converted`] converts
+/// the value first, by the one conversion rule.
 pub struct ScopedExpr {
     kernel: Box<dyn crate::kernel::Kernel>,
-    output: String,
+    /// The output evaluated, resolved on `kernel` when it was bound.
+    output: crate::kernel::OutputRef,
+    /// The output's name, for `Debug`.
+    name: String,
+}
+
+impl std::fmt::Debug for ScopedExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedExpr")
+            .field("output", &self.name)
+            .field("port_type", &self.output.port_type())
+            .field("engine", &self.kernel.engine())
+            .finish()
+    }
+}
+
+/// Why [`ScopedExpr::bind`] bound nothing.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScopedExprError {
+    /// The matter is no matter a subscope is built from.
+    Matter(crate::kernel::subcontext::MatterError),
+    /// The subscope did not compile or bind under the parent.
+    Bind(crate::kernel::subcontext::ContractViolation),
+    /// The matter defines no output of the name given; the error lists
+    /// the outputs it defines.
+    Output(crate::kernel::ReadError),
+}
+
+impl std::fmt::Display for ScopedExprError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScopedExprError::Matter(e) => write!(f, "scoped-expr matter: {e}"),
+            ScopedExprError::Bind(e) => write!(f, "scoped-expr subscope: {e}"),
+            ScopedExprError::Output(e) => write!(f, "scoped-expr output: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScopedExprError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ScopedExprError::Matter(e) => Some(e),
+            ScopedExprError::Bind(e) => Some(e),
+            ScopedExprError::Output(e) => Some(e),
+        }
+    }
 }
 
 impl ScopedExpr {
@@ -171,40 +224,61 @@ impl ScopedExpr {
     /// extern wires it reads) — into a sub-context of `parent`, on
     /// `parent`'s engine. The expression is compiled once; call it
     /// repeatedly via `eval` / `is_true` after `set`-ing its inputs.
+    ///
+    /// `output` is resolved on the bound sub-context here, so a name the
+    /// matter does not define is refused now
+    /// ([`ScopedExprError::Output`]) rather than at the first `eval`.
     pub fn bind(
         parent: &dyn crate::kernel::Kernel,
         output: impl Into<String>,
         matter: GraphMatter,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ScopedExprError> {
         let pm = crate::kernel::subcontext::PolydatMatter::builder()
             .statements(matter.into_statements())
             .build()
-            .map_err(|e| format!("scoped-expr matter: {e:?}"))?;
-        let kernel = pm
-            .build_under(parent)
-            .map_err(|e| format!("scoped-expr subscope: {e:?}"))?;
+            .map_err(ScopedExprError::Matter)?;
+        let kernel = pm.build_under(parent).map_err(ScopedExprError::Bind)?;
+        let name = output.into();
+        let output = kernel.output(&name).map_err(ScopedExprError::Output)?;
         Ok(Self {
             kernel,
-            output: output.into(),
+            output,
+            name,
         })
     }
 
-    /// Set a runtime input wire by name before evaluating, converted to
-    /// the wire's type by the one conversion rule
-    /// ([`crate::convert::to_port`]).
+    /// Set a runtime input wire by name before evaluating: the typed
+    /// write of [`Kernel::set_input`](crate::Kernel::set_input), with
+    /// its errors. A value of another type than the wire's is refused
+    /// ([`WriteError::TypeMismatch`](crate::kernel::WriteError::TypeMismatch)),
+    /// as is a carrier outside a narrow type's range
+    /// ([`WriteError::OutOfRange`](crate::kernel::WriteError::OutOfRange));
+    /// [`Self::set_converted`] converts it first.
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: Value,
+    ) -> Result<&mut Self, crate::kernel::WriteError> {
+        self.kernel.set_input(name, value)?;
+        Ok(self)
+    }
+
+    /// [`Self::set`], with `value` converted to the wire's type first by
+    /// the one conversion rule ([`crate::convert::to_port`]).
     ///
     /// Refused with the error [`Kernel::set_input`](crate::Kernel::set_input)
     /// gives: [`WriteError::UnknownWire`](crate::kernel::WriteError) for a
     /// name the expression has no input for,
     /// [`WriteError::CoordinateSlot`](crate::kernel::WriteError) for a
-    /// coordinate, [`WriteError::TypeMismatch`](crate::kernel::WriteError)
-    /// for a value that does not convert to the wire's type,
+    /// coordinate, and [`WriteError::ConstSlot`](crate::kernel::WriteError)
+    /// for a const. A value that does not convert is
     /// [`WriteError::OutOfRange`](crate::kernel::WriteError) for a number
-    /// outside its range, in the form it was given (a carrier of the
-    /// wire's type, an `f64` the wire's `f32` rounds to an infinity, a
-    /// text spelling a number past a `u8`), and
-    /// [`WriteError::ConstSlot`](crate::kernel::WriteError) for a const.
-    pub fn set(
+    /// outside the wire's range, in the form it was given (a carrier of
+    /// the wire's type, an `f64` the wire's `f32` rounds to an infinity,
+    /// a text spelling a number past a `u8`), and
+    /// [`WriteError::Conversion`](crate::kernel::WriteError::Conversion)
+    /// otherwise, carrying the converter's error with its reason.
+    pub fn set_converted(
         &mut self,
         name: &str,
         value: Value,
@@ -213,7 +287,7 @@ impl ScopedExpr {
         use crate::kernel::WriteError;
         let Some(idx) = self.kernel.input_index(crate::kernel::SEAL, name) else {
             return Err(WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known: self.kernel.input_names(),
             });
         };
@@ -229,10 +303,9 @@ impl ScopedExpr {
                     expected: ty,
                     value,
                 },
-                ConvertRefusal::Failed(_) => WriteError::TypeMismatch {
+                _ => WriteError::Conversion {
                     slot: name.to_string(),
-                    expected: ty,
-                    got: e.from,
+                    error: Box::new(e),
                 },
             })?,
             None => value,
@@ -247,9 +320,11 @@ impl ScopedExpr {
         self.kernel.as_mut()
     }
 
-    /// Evaluate (pull) the bound expression's output.
+    /// Evaluate (pull) the bound expression's output, by the index
+    /// [`Self::bind`] resolved.
     pub fn eval(&mut self) -> Value {
-        self.kernel.pull(&self.output)
+        self.kernel
+            .pull_at(crate::kernel::SEAL, self.output.index())
     }
 
     /// Evaluate as a truth value, by the language's one truth rule
@@ -259,14 +334,11 @@ impl ScopedExpr {
     /// `"0"`, `"false"`, and an empty byte string, JSON array, JSON
     /// object or vector are false; a JSON value is read as the value it
     /// holds; everything else is true. Comparisons and `&&` / `||`
-    /// yield `U64` `0` or `1`, which this reads directly. The value is
-    /// read by the output's declared type, so an `f32` `-0.0` is false.
+    /// yield a `Bool`, which this reads directly. The value is read by
+    /// the output's declared type, so an `f32` `-0.0` is false.
     pub fn is_true(&mut self) -> bool {
-        let value = self.eval();
-        match self.kernel.output_type(&self.output) {
-            Some(declared) => value.is_truthy_as(declared),
-            None => value.is_truthy(),
-        }
+        let declared = self.output.port_type();
+        self.eval().is_truthy_as(declared)
     }
 }
 

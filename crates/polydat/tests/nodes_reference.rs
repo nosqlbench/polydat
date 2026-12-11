@@ -141,6 +141,9 @@ fn program_literal(text: &str) -> Option<polydat::dsl::factory::ConstArg> {
     if let Ok(v) = text.parse::<u64>() {
         return Some(ConstArg::Int(v));
     }
+    if let Ok(b) = text.parse::<bool>() {
+        return Some(ConstArg::Bool(b));
+    }
     text.parse::<f64>().ok().map(ConstArg::Float)
 }
 
@@ -151,7 +154,8 @@ fn const_arg_for(p: &polydat::dsl::registry::ParamSpec) -> polydat::dsl::factory
     use polydat::dsl::factory::ConstArg;
     let e = p.example;
     let from_example = match p.slot_type {
-        SlotType::ConstU64 | SlotType::ConstBool => e.parse().ok().map(ConstArg::Int),
+        SlotType::ConstU64 => e.parse().ok().map(ConstArg::Int),
+        SlotType::ConstBool => e.parse().ok().map(ConstArg::Bool),
         SlotType::ConstF64 => e.parse().ok().map(ConstArg::Float),
         SlotType::ConstStr => e
             .strip_prefix('"')
@@ -161,7 +165,7 @@ fn const_arg_for(p: &polydat::dsl::registry::ParamSpec) -> polydat::dsl::factory
     };
     from_example.unwrap_or(match p.slot_type {
         SlotType::ConstF64 => ConstArg::Float(1.0),
-        SlotType::ConstBool => ConstArg::Int(1),
+        SlotType::ConstBool => ConstArg::Bool(true),
         SlotType::ConstStr => ConstArg::Str("a".into()),
         SlotType::ConstVecU64 | SlotType::ConstVec => ConstArg::List(vec![ConstArg::Int(1)]),
         SlotType::ConstVecF64 => ConstArg::List(vec![ConstArg::Float(1.0)]),

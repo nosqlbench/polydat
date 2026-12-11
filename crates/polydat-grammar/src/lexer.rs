@@ -154,6 +154,64 @@ pub enum TokenKind {
     Eof,
 }
 
+/// A token as a refusal shows it: the source text it stands for
+/// (`` `:=` ``, `` `hash` ``, `` `1.5` ``), never its Rust form.
+impl std::fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text: std::borrow::Cow<'_, str> = match self {
+            TokenKind::Ident(name) => name.as_str().into(),
+            TokenKind::Const => "const".into(),
+            TokenKind::Input => "input".into(),
+            TokenKind::Extern => "extern".into(),
+            TokenKind::Shared => "shared".into(),
+            TokenKind::Volatile => "volatile".into(),
+            TokenKind::Cursor => "cursor".into(),
+            TokenKind::Over => "over".into(),
+            TokenKind::Pragma => "pragma".into(),
+            TokenKind::For(text) => format!("for {text}").into(),
+            TokenKind::Tile => "tile".into(),
+            TokenKind::TileBody(..) => return f.write_str("a tile body"),
+            TokenKind::Dot => ".".into(),
+            TokenKind::IntLit(v) => v.to_string().into(),
+            TokenKind::FloatLit(v) => format!("{v:?}").into(),
+            TokenKind::StringLit(s) => format!("{s:?}").into(),
+            TokenKind::ColonEq => ":=".into(),
+            TokenKind::Eq => "=".into(),
+            TokenKind::LParen => "(".into(),
+            TokenKind::RParen => ")".into(),
+            TokenKind::LBracket => "[".into(),
+            TokenKind::RBracket => "]".into(),
+            TokenKind::LBrace => "{".into(),
+            TokenKind::RBrace => "}".into(),
+            TokenKind::Comma => ",".into(),
+            TokenKind::Colon => ":".into(),
+            TokenKind::Arrow => "->".into(),
+            TokenKind::Plus => "+".into(),
+            TokenKind::Minus => "-".into(),
+            TokenKind::Star => "*".into(),
+            TokenKind::Slash => "/".into(),
+            TokenKind::Percent => "%".into(),
+            TokenKind::Caret => "^".into(),
+            TokenKind::StarStar => "**".into(),
+            TokenKind::ShiftLeft => "<<".into(),
+            TokenKind::ShiftRight => ">>".into(),
+            TokenKind::Ampersand => "&".into(),
+            TokenKind::AmpAmp => "&&".into(),
+            TokenKind::Pipe => "|".into(),
+            TokenKind::PipePipe => "||".into(),
+            TokenKind::Bang => "!".into(),
+            TokenKind::Lt => "<".into(),
+            TokenKind::Gt => ">".into(),
+            TokenKind::EqEq => "==".into(),
+            TokenKind::BangEq => "!=".into(),
+            TokenKind::LtEq => "<=".into(),
+            TokenKind::GtEq => ">=".into(),
+            TokenKind::Eof => return f.write_str("the end of the input"),
+        };
+        write!(f, "`{text}`")
+    }
+}
+
 /// Lex source text into tokens.
 pub fn lex(source: &str) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();

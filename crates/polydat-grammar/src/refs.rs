@@ -61,15 +61,7 @@ pub fn try_referenced_names(text: &str) -> Result<BTreeSet<String>, String> {
 pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Ident(name, _) => {
-            // The lexer has no BoolLit variant — `true` / `false`
-            // arrive as `Expr::Ident`. They are keyword literals,
-            // not wire references (every typed evaluator special-
-            // cases them), so they must not count as references —
-            // matches the runtime's `dsl::validate::collect_references`
-            // in `polydat-core`.
-            if name != "true" && name != "false" {
-                out.insert(name.clone());
-            }
+            out.insert(name.clone());
         }
         Expr::Call(call) => {
             // The callee name is a function-registry lookup, not
@@ -105,7 +97,7 @@ pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::StringLit(s, _) => {
             collect_string_interpolation_refs(s, out);
         }
-        Expr::IntLit(..) | Expr::FloatLit(..) => {}
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) => {}
     }
 }
 
@@ -195,6 +187,7 @@ pub fn collect_projection_refs(expr: &Expr, out: &mut Vec<ProjectionRef>) {
         | Expr::For(_)
         | Expr::StringLit(..)
         | Expr::IntLit(..)
+        | Expr::BoolLit(..)
         | Expr::FloatLit(..) => {}
     }
 }
@@ -243,7 +236,7 @@ pub fn collect_string_interpolation_refs(s: &str, out: &mut BTreeSet<String>) {
         } else if is_plain_ident(&body) {
             out.insert(body);
         } else {
-            // Expression-bodied placeholder (`{is_one_of(x, "y")}`,
+            // Expression-bodied placeholder (`{assert_one_of(x, "y")}`,
             // `{mod(hash(cycle), 100)}`) — parse it with the
             // expression grammar and collect its free names.
             if let Ok(inner) = try_referenced_names(&body) {

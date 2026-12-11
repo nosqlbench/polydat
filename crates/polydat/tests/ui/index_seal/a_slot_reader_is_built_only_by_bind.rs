@@ -14,7 +14,7 @@ fn main() {
         .unwrap();
     let _ = SlotReader {
         kernel: b.as_mut(),
+        outputs: Vec::new(),
         slots: vec![0],
-        types: vec![polydat::ast::PortType::U64],
     };
 }

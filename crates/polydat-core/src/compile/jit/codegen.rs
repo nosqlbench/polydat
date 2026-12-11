@@ -504,15 +504,15 @@ pub(crate) fn invoke_with_catch<R, F: FnOnce() -> R>(f: F) -> R {
         let msg = JIT_VIOLATION_MSG
             .with(|m| m.borrow_mut().take())
             .unwrap_or_else(|| "JIT predicate violation (no message)".into());
-        // Not `panic!`: the hook already saw the original panic (under
-        // `guarded`) and recorded its location for the enrichment the
-        // kernel adds; a second hook call would overwrite it.
+        // Not `panic!`: the panic is the one `guarded` caught, or a
+        // check's own failure, and the kernel above reports it; the
+        // hook has nothing to add.
         std::panic::resume_unwind(Box::new(msg));
     }
 }
 
 /// Extern function: longjmp back to the enclosing wrapper with
-/// an `is_positive` violation message. Called from JIT code on
+/// an `assert_positive` violation message. Called from JIT code on
 /// the predicate-fail path.
 extern "C" fn jit_is_positive_fail(value: u64, name_ptr: u64, name_len: u64) -> u64 {
     // The pointer targets the `name` const in the node's NodeMeta;
@@ -530,14 +530,16 @@ extern "C" fn jit_is_positive_fail(value: u64, name_ptr: u64, name_len: u64) -> 
         "value"
     };
     jit_violation_longjmp(format!(
-        "is_positive({name}): value must be > 0, got {value}"
+        "assert_positive({name}): value must be > 0, got {value}"
     ));
 }
 
 /// Extern function: longjmp back to the enclosing wrapper with
-/// an `in_range` violation message.
+/// an `assert_in_range` violation message.
 extern "C" fn jit_in_range_fail(value: u64, lo: u64, hi: u64) -> u64 {
-    jit_violation_longjmp(format!("in_range: value {value} outside [{lo}, {hi}]"));
+    jit_violation_longjmp(format!(
+        "assert_in_range: value {value} outside [{lo}, {hi}]"
+    ));
 }
 
 /// Extern function: the failure a node whose body divides by a wire
@@ -564,7 +566,7 @@ extern "C" fn jit_f64_mod(a_bits: u64, b_bits: u64) -> u64 {
 }
 
 /// Extern function: longjmp back to the enclosing wrapper with
-/// an `is_one_of` violation message, carrying the allow-list
+/// an `assert_one_of` violation message, carrying the allow-list
 /// contents so the message matches the interpreter's byte for
 /// byte. The pointer targets the node's meta VecU64 const; the
 /// node is kept alive for the life of the compiled code by
@@ -573,9 +575,9 @@ extern "C" fn jit_f64_mod(a_bits: u64, b_bits: u64) -> u64 {
 extern "C" fn jit_is_one_of_fail(value: u64, set_ptr: u64, set_len: u64) -> u64 {
     let msg = if set_ptr != 0 {
         let set = unsafe { std::slice::from_raw_parts(set_ptr as *const u64, set_len as usize) };
-        format!("is_one_of: value {value} not in allowed set {set:?}")
+        format!("assert_one_of: value {value} not in allowed set {set:?}")
     } else {
-        format!("is_one_of: value {value} not in allowed set [..]")
+        format!("assert_one_of: value {value} not in allowed set [..]")
     };
     jit_violation_longjmp(msg);
 }
@@ -776,6 +778,74 @@ impl JitOp {
             JitOp::SlotCall { kit, .. } => kit.kit.op.may_answer_none(),
             op => op.leaves_on_none(),
         }
+    }
+
+    /// Whether the step answers a value for every input, on every
+    /// engine: a copy, wrapping integer arithmetic, float arithmetic
+    /// that cannot divide, a comparison, a select, a hash, and the
+    /// float functions that answer for every input. Such a step never
+    /// fails and never answers `None`, so a run that holds it beside
+    /// nodes it does not feed observes nothing of it but its value
+    /// (`fusion_units::plan_units`, the leaf rule). Any other step, a
+    /// kit call or a check among them, may.
+    pub fn cannot_fail(&self) -> bool {
+        matches!(
+            self,
+            JitOp::Identity
+                | JitOp::AddConst(..)
+                | JitOp::MulConst(..)
+                | JitOp::U64Add2
+                | JitOp::U64Sub2
+                | JitOp::U64Mul2
+                | JitOp::U64And
+                | JitOp::U64Or
+                | JitOp::U64Xor
+                | JitOp::U64Shl
+                | JitOp::U64Shr
+                | JitOp::U64Not
+                | JitOp::I64Neg
+                | JitOp::BoolNot
+                | JitOp::ToF64
+                | JitOp::F64Add
+                | JitOp::F64Sub
+                | JitOp::F64Neg
+                | JitOp::F64Mul
+                | JitOp::U64Cmp(..)
+                | JitOp::F64Cmp(..)
+                | JitOp::SelectU64
+                | JitOp::SelectF64
+                | JitOp::I64ToF64
+                | JitOp::ToBool
+                | JitOp::ConstU64(..)
+                | JitOp::ConstF64(..)
+                | JitOp::Hash
+                | JitOp::SplitMix64
+                | JitOp::MathBinary(..)
+                | JitOp::DivConst(..)
+                | JitOp::ModConst(..)
+                | JitOp::ClampConst(..)
+                | JitOp::ClampF64Const(..)
+                | JitOp::LerpConst(..)
+                | JitOp::ScaleRangeConst(..)
+                | JitOp::QuantizeConst(..)
+                | JitOp::InvLerpConst(..)
+                | JitOp::RemapConst(..)
+                | JitOp::UnitInterval
+                | JitOp::HashRangeConst(..)
+                | JitOp::HashIntervalConst(..)
+                | JitOp::I64Shr
+                | JitOp::VariadicSum
+                | JitOp::VariadicProduct
+                | JitOp::VariadicMin
+                | JitOp::VariadicMax
+                | JitOp::VariadicMinI64
+                | JitOp::VariadicMaxI64
+                | JitOp::VariadicMinF64
+                | JitOp::VariadicMaxF64
+                | JitOp::U64ToStr { .. }
+                | JitOp::I64ToStr { .. }
+                | JitOp::F64ToStr { .. }
+        ) || matches!(self, JitOp::MathUnary(op) if *op < 10)
     }
 
     /// Whether the step is a dedicated operation that may answer `None`
@@ -1133,8 +1203,9 @@ extern "C" fn jit_i64_to_str(
     })
 }
 
-/// `__f64_to_string` natively: `Display`, which is what `to_string`
-/// writes on the interpreter.
+/// `__f64_to_string` natively: the shortest text that reads back as
+/// the float, with `.0` on a whole number (`Debug`), which the
+/// interpreter writes too (type_system.md §3.5).
 extern "C" fn jit_f64_to_str(
     scratch: *mut crate::ast::ScratchBuf,
     base: u64,
@@ -1142,10 +1213,12 @@ extern "C" fn jit_f64_to_str(
     out_slot: u64,
     bits: u64,
 ) {
-    use std::io::Write;
     guarded(|| unsafe {
         write_str_entry(scratch, base, buffer, out_slot, |v| {
-            write!(v, "{}", f64::from_bits(bits)).expect("a vector accepts every write")
+            let _ = crate::library::support::float_text::write_shortest(
+                f64::from_bits(bits),
+                &mut crate::library::tile_render::BytesSink(v),
+            );
         })
     })
 }
@@ -1437,6 +1510,12 @@ pub enum JitOp {
     ModConst(u64),
     /// `output[0] = clamp(input[0], min, max)`  (unsigned)
     ClampConst(u64, u64),
+    /// `output[0]` = `input[0]` clamped to `[min, max]` as signed words:
+    /// (min, max) as their `u64` words.
+    ClampI64Const(u64, u64),
+    /// `output[0]` = the magnitude of `input[0]` as a signed word,
+    /// wrapping at `i64::MIN` (`iabs`).
+    AbsI64,
     /// `output[0] = interleave_bits(input[0], input[1])`  (extern call)
     Interleave,
     /// `output[i] = mixed-radix decomposition of input[0]`  (inline urem/udiv)
@@ -1546,12 +1625,6 @@ pub enum JitOp {
     F64Div,
     /// output = f64(a) % f64(b) (0 if b==0), through `jit_f64_mod`
     F64Mod,
-    /// `output[0] = input[0] / input[1]`, failing on a zero divisor as
-    /// the body's `/` does (`div_wire`)
-    U64DivWire,
-    /// `output[0] = input[0] % input[1]`, failing on a zero divisor as
-    /// the body's `%` does (`mod_wire`)
-    U64ModWire,
 
     /// A call of the node's own slot kit from native code
     /// (compiled_handles.md §6): the inputs are gathered into the
@@ -1646,7 +1719,7 @@ pub enum JitOp {
     /// if `input[0]` == 0, call `jit_is_positive_fail` (panics)
     /// with the configured predicate name — (ptr, len) into the
     /// node's meta const, (0, 0) for the default. Message parity
-    /// with the interpreter's `is_positive({name}): …` is asserted
+    /// with the interpreter's `assert_positive({name}): …` is asserted
     /// by the failure parity suite.
     IsPositiveCheck {
         /// Address of the predicate's name, or 0 for the default.
@@ -1663,7 +1736,7 @@ pub enum JitOp {
     /// `jit_is_one_of_fail` (panics) with the allow-list contents
     /// — (ptr, len) into the node's meta VecU64 const, (0, 0)
     /// when unavailable. Message parity with the interpreter's
-    /// `is_one_of: … not in allowed set […]` is asserted by the
+    /// `assert_one_of: … not in allowed set […]` is asserted by the
     /// failure parity suite. Inline comparisons use the baked vector.
     IsOneOfCheck {
         /// The allow-list, baked into the comparisons.
@@ -1748,6 +1821,12 @@ pub enum JitOp {
     VariadicSum,
     /// Variadic product across all inputs
     VariadicProduct,
+    /// Variadic f64 sum, left to right from the first input (`0.0` for
+    /// none)
+    VariadicSumF64,
+    /// Variadic f64 product, left to right from the first input (`1.0`
+    /// for none)
+    VariadicProductF64,
     /// Variadic minimum across all inputs (unsigned)
     VariadicMin,
     /// Variadic maximum across all inputs (unsigned)
@@ -1834,7 +1913,7 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
                 JitOp::Fallback
             }
         }
-        "xxhash3" | "xxh3" => JitOp::Hash,
+        "xxhash3" => JitOp::Hash,
         "hash_range" => {
             // A `max` of 0 is refused when a program is built; a node a
             // host builds with one fails in its body, as it does here.
@@ -1878,7 +1957,7 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
                 JitOp::Fallback
             }
         }
-        "clamp" => {
+        "clamp_u64" => {
             // `Ord::clamp` panics on an inverted range, and `umax`
             // followed by `umin` quietly answers `max` instead. The
             // bounds are constants, so the disagreement is decidable
@@ -1890,6 +1969,17 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
                 JitOp::Fallback
             }
         }
+        "clamp_i64" => {
+            // The node holds its bounds as `i64`s, which its build has
+            // checked are in order; the pair is guarded here as for
+            // `clamp_u64`, read as signed words.
+            if consts.len() >= 2 && (consts[0] as i64) <= (consts[1] as i64) {
+                JitOp::ClampI64Const(consts[0], consts[1])
+            } else {
+                JitOp::Fallback
+            }
+        }
+        "abs_i64" => JitOp::AbsI64,
         "interleave" => JitOp::Interleave,
         "mixed_radix" => {
             if consts.is_empty() {
@@ -1907,10 +1997,8 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         }
         // f64 ops
         "unit_interval" => JitOp::UnitInterval,
-        "f64_to_u64" => JitOp::F64ToU64,
-        "round_to_u64" => JitOp::RoundToU64,
-        "floor_to_u64" => JitOp::FloorToU64,
-        "ceil_to_u64" => JitOp::CeilToU64,
+        "floor_u64" => JitOp::FloorToU64,
+        "ceil_u64" => JitOp::CeilToU64,
         "clamp_f64" => {
             // `f64::clamp` panics when `min <= max` does not hold (an
             // inverted pair, or a NaN bound), and the two selects of
@@ -2109,8 +2197,10 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         "select_f64_on_u64" | "select_f64_on_bool" => JitOp::SelectF64,
 
         // ── Wire Arithmetic & Multiples ──────────────────────────
-        "div_wire" => JitOp::U64DivWire,
-        "mod_wire" => JitOp::U64ModWire,
+        // `u64_div` and `u64_mod` by another name: `None` for a zero
+        // divisor, tested before the division.
+        "div_wire" => JitOp::U64Div2,
+        "mod_wire" => JitOp::U64Mod2,
         "ceil_to_multiple" => JitOp::CeilToMultiple,
         "multiples_at_least" => JitOp::MultiplesAtLeast,
         "checked_add" => JitOp::CheckedAdd,
@@ -2118,8 +2208,12 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         "checked_mul" => JitOp::CheckedMul,
 
         // ── Variadics ────────────────────────────────────────────
-        "sum" => JitOp::VariadicSum,
-        "product" => JitOp::VariadicProduct,
+        // Two's complement: the wrapping `i64` sum and product are the
+        // `u64` ones over the same words.
+        "sum_u64" | "sum_i64" => JitOp::VariadicSum,
+        "product_u64" | "product_i64" => JitOp::VariadicProduct,
+        "sum_f64" => JitOp::VariadicSumF64,
+        "product_f64" => JitOp::VariadicProductF64,
         "min_u64" => JitOp::VariadicMin,
         "max_u64" => JitOp::VariadicMax,
         "min_i64" => JitOp::VariadicMinI64,
@@ -2273,7 +2367,7 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         // and lowers it by those types (engines.md §7.1).
         "trunc_u64" => JitOp::F64ToU64,
         // `round_u64` rounds half away from zero before the saturating
-        // conversion, which is what `round_to_u64` does too.
+        // conversion.
         "round_u64" => JitOp::RoundToU64,
 
         "weighted_pick" => {
@@ -2285,11 +2379,11 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         }
 
         // ── Parameter helpers (library_catalog.md) ─────────────
-        // `is_positive` / `in_range` are JIT-lowered inline: one
+        // `assert_positive` / `assert_in_range` are JIT-lowered inline: one
         // comparison on the happy path, an extern call on the
         // fail path (which panics). The pass-through is a plain
         // store, no function call overhead on the typical cycle.
-        "is_positive" => {
+        "assert_positive" => {
             let name = node.meta().ins.iter().find_map(|slot| match slot {
                 crate::ast::Slot::Const {
                     name,
@@ -2308,14 +2402,14 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
                 },
             }
         }
-        "in_range" => {
+        "assert_in_range" => {
             if consts.len() >= 2 {
                 JitOp::InRangeCheck(consts[0], consts[1])
             } else {
                 JitOp::Fallback
             }
         }
-        "is_one_of" => {
+        "assert_one_of" => {
             if consts.is_empty() {
                 JitOp::Fallback
             } else {
@@ -2337,8 +2431,8 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
                 }
             }
         }
-        // Every other node with a kit (`required`, `this_or`,
-        // `matches`, the context nodes) takes `JitOp::SlotCall` in
+        // Every other node with a kit (`assert_defined`, `this_or`,
+        // `assert_matches`, the context nodes) takes `JitOp::SlotCall` in
         // `classify_node_typed`; only a node with no kit stays
         // interpreted.
         _ => JitOp::Fallback,
@@ -2385,11 +2479,14 @@ pub fn compile_jit_raw(
 /// externs of `unset_read`, the slots of the externs a host can leave
 /// with no value, sorted: a pull is refused for an unset extern only
 /// where its output depends on it. The steps' own order is the
-/// preferred one.
+/// preferred one. `constant` marks the compile-constant steps, which
+/// a leaf may read and still join a unit over the inputs it shares
+/// (`fusion_units::plan_units`).
 fn pure_units(
     steps: &[(JitOp, Vec<usize>, Vec<usize>)],
     total_slots: usize,
     alone: &[bool],
+    constant: &[bool],
     volatile: &[usize],
     unset_read: &[usize],
 ) -> crate::compile::fusion_units::UnitPlan {
@@ -2443,9 +2540,19 @@ fn pure_units(
         .collect();
     let class = crate::compile::fusion_units::refine_by_externs(&preds, &reads, &class);
     let rank: Vec<usize> = (0..steps.len()).collect();
-    crate::compile::fusion_units::plan_units(&preds, &inputs_read, &fusible, &class, &rank, &|_| {
-        false
-    })
+    crate::compile::fusion_units::plan_units(
+        &preds,
+        &inputs_read,
+        &fusible,
+        &class,
+        &rank,
+        &|_| false,
+        constant,
+        &steps
+            .iter()
+            .map(|(op, _, _)| op.cannot_fail())
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Which steps are units of their own, and which are side channels a
@@ -2529,6 +2636,7 @@ pub(crate) fn compile_jit_raw_with(
         &steps,
         total_slots,
         &alone,
+        &constant,
         &volatile,
         &externs.unset_read_slots(),
     );
@@ -2598,6 +2706,7 @@ pub(crate) fn compile_jit_push_pull(
         &steps,
         total_slots,
         &alone,
+        &constant,
         &volatile,
         &externs.unset_read_slots(),
     );
@@ -3471,31 +3580,18 @@ fn compile_jit_module(
                                 store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                             }
                         }
-                        JitOp::U64DivWire | JitOp::U64ModWire => {
-                            // The body's `/` or `%` by the wire: a zero divisor
-                            // fails as it does there; `udiv` and `urem` trap on
-                            // one, so the failure branches first.
-                            let is_div = matches!(jit_op, JitOp::U64DivWire);
-                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let zero = builder.ins().iconst(types::I64, 0);
-                            let is_zero = builder.ins().icmp(ir::condcodes::IntCC::Equal, b, zero);
-                            let fail_block = builder.create_block();
-                            let ok_block = builder.create_block();
-                            builder.ins().brif(is_zero, fail_block, &[], ok_block, &[]);
-                            builder.switch_to_block(fail_block);
-                            builder.seal_block(fail_block);
-                            let kind = builder.ins().iconst(types::I64, if is_div { 0 } else { 1 });
-                            let _ = builder.ins().call(div_zero_fail_ref, &[kind]);
-                            builder.ins().jump(ok_block, &[]);
-                            builder.switch_to_block(ok_block);
-                            builder.seal_block(ok_block);
-                            let result = if is_div {
-                                builder.ins().udiv(a, b)
-                            } else {
-                                builder.ins().urem(a, b)
-                            };
-                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
+                        JitOp::ClampI64Const(min, max) => {
+                            let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let min_val = builder.ins().iconst(types::I64, *min as i64);
+                            let max_val = builder.ins().iconst(types::I64, *max as i64);
+                            let clamped_lo = builder.ins().smax(val, min_val);
+                            let clamped = builder.ins().smin(clamped_lo, max_val);
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], clamped);
+                        }
+                        JitOp::AbsI64 => {
+                            let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let abs = builder.ins().iabs(val);
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], abs);
                         }
                         JitOp::ClampConst(min, max) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
@@ -4531,6 +4627,25 @@ fn compile_jit_module(
                             }
                             store_slot(&mut builder, buffer_ptr, output_slots[0], acc);
                         }
+                        JitOp::VariadicSumF64 | JitOp::VariadicProductF64 => {
+                            // Left to right from the first input, as the
+                            // body's `reduce`: no reassociation, and a
+                            // lone input is itself, `-0.0` included.
+                            let sum = matches!(jit_op, JitOp::VariadicSumF64);
+                            let mut acc = match input_slots.first() {
+                                Some(&slot) => load_slot_f64(&mut builder, buffer_ptr, slot),
+                                None => builder.ins().f64const(if sum { 0.0 } else { 1.0 }),
+                            };
+                            for &slot in input_slots.iter().skip(1) {
+                                let v = load_slot_f64(&mut builder, buffer_ptr, slot);
+                                acc = if sum {
+                                    builder.ins().fadd(acc, v)
+                                } else {
+                                    builder.ins().fmul(acc, v)
+                                };
+                            }
+                            store_slot_f64(&mut builder, buffer_ptr, output_slots[0], acc);
+                        }
                         JitOp::VariadicMinF64 | JitOp::VariadicMaxF64 => {
                             // `fmin` / `fmax` are IEEE 754 `minimum` /
                             // `maximum`, as the body's fold is.
@@ -5152,20 +5267,15 @@ fn emit_conversion(
     };
 
     match (src, dst) {
-        // Anything to `bool`: non-zero, and for a float also not NaN;
-        // `-0.0` is zero.
+        // Anything to `bool`: its truth (polydat_grammar.md §7.2), not
+        // zero; for a float `-0.0` is zero and NaN, which equals
+        // nothing, is true.
         (_, Bool) => {
             let truth = match src {
                 F32 | F64 => {
-                    // Not equal to zero (which NaN is too) and ordered
-                    // (which NaN is not). `OrderedNotEqual` says both
-                    // at once, but Cranelift's aarch64 backend leaves
-                    // it unimplemented and panics lowering it.
                     let x = float_of(builder);
                     let zero = builder.ins().f64const(0.0);
-                    let nonzero = builder.ins().fcmp(FloatCC::NotEqual, x, zero);
-                    let ordered = builder.ins().fcmp(FloatCC::Ordered, x, x);
-                    builder.ins().band(nonzero, ordered)
+                    builder.ins().fcmp(FloatCC::NotEqual, x, zero)
                 }
                 _ => builder.ins().icmp_imm(IntCC::NotEqual, raw, 0),
             };

@@ -23,6 +23,13 @@
 //! it was called ([Runtime Model](../../polydat/docs/design/runtime_model.md)
 //! §9.1, "No state across pulls").
 //!
+//! Every family has one name a program calls, `vec_len`, `vec_at`,
+//! `vec_min`, `vec_max`, `vec_contains`, `vec_position`,
+//! `vec_count_below`, `vec_intersect_count`, `vec_set_eq` and `vec_eq`,
+//! resolved by the lane of its list (`Overload::by_lane`): `vec_len(v)`
+//! over a `vec_i32` builds `vec_len_i32`. The lane-suffixed forms below
+//! stay callable by name.
+//!
 //! Every family exists for every carrier, `<t>` one of `i8`, `i16`,
 //! `i32`, `i64`, `f16`, `f32` and `f64`: `vec_len_<t>`, `vec_at_<t>`,
 //! `vec_min_<t>`, `vec_max_<t>`, `vec_contains_<t>`, `vec_position_<t>`,
@@ -74,6 +81,8 @@
 //! is a real `0`: `vec_len`, `vec_count_below` and
 //! `vec_intersect_count` answer it for an empty list.
 
+use polydat::ast::PortType;
+use polydat::dsl::registry::{Overload, OverloadForm};
 use polydat::half::f16;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -453,6 +462,55 @@ fn vec_eq_str(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
     a == b
 }
 
+// ── One name per family, resolved by the list's lane ────────────────
+
+/// The overloaded name of a list family, `vec_len` over `vec_len_i8`
+/// through `vec_len_str`, resolved by the lane of its first wire, the
+/// list ([`Overload::by_lane`]): a `vec_i32` builds the `i32` form, so
+/// a list is read in its own lane and never converted to reach a form.
+/// Each form lists its wires; `$rest` gives the wires after the list,
+/// `Elem` standing for the lane's element (`i64`, `f64` or `str`) and
+/// `List` for the list's own type.
+macro_rules! list_overload {
+    ($name:literal: $($rest:ident),*) => {
+        polydat::inventory::submit! {
+            Overload::by_lane(
+                $name,
+                &[
+                    list_overload!(@form $name, i8, VecI8, I64; $($rest),*),
+                    list_overload!(@form $name, i16, VecI16, I64; $($rest),*),
+                    list_overload!(@form $name, i32, VecI32, I64; $($rest),*),
+                    list_overload!(@form $name, i64, VecI64, I64; $($rest),*),
+                    list_overload!(@form $name, f16, VecF16, F64; $($rest),*),
+                    list_overload!(@form $name, f32, VecF32, F64; $($rest),*),
+                    list_overload!(@form $name, f64, VecF64, F64; $($rest),*),
+                    list_overload!(@form $name, str, VecStr, Str; $($rest),*),
+                ],
+            )
+        }
+    };
+    (@form $name:literal, $t:ident, $list:ident, $elem:ident; $($rest:ident),*) => {
+        OverloadForm::new(
+            &[PortType::$list $(, list_overload!(@wire $list, $elem, $rest))*],
+            concat!($name, "_", stringify!($t)),
+        )
+    };
+    (@wire $list:ident, $elem:ident, Elem) => { PortType::$elem };
+    (@wire $list:ident, $elem:ident, List) => { PortType::$list };
+    (@wire $list:ident, $elem:ident, Index) => { PortType::U64 };
+}
+
+list_overload!("vec_len":);
+list_overload!("vec_at": Index);
+list_overload!("vec_min":);
+list_overload!("vec_max":);
+list_overload!("vec_contains": Elem);
+list_overload!("vec_position": Elem);
+list_overload!("vec_count_below": Elem);
+list_overload!("vec_intersect_count": List);
+list_overload!("vec_set_eq": List);
+list_overload!("vec_eq": List);
+
 // ── Reading a list from text ────────────────────────────────────────
 
 /// `str_to_vec_i32(s)` — a JSON array of integers as a `vec_i32` wire.
@@ -460,11 +518,11 @@ fn vec_eq_str(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
 /// The public name for a parse the crate already performed internally
 /// at the boundary: a host holding a list as text — a column it
 /// selected, a facet it loaded, a literal in a workload — gets it onto
-/// a wire the list operations read. The `as` cast does not do this,
-/// because text to a typed vector can fail on its input and the
-/// adapter catalog only inserts conversions that cannot ([Type
-/// System](type_system.md) §3); naming it is the caller saying it
-/// accepts that.
+/// a wire the list operations read. The assembler does not insert this
+/// between a `str` wire and a list port on its own, because text to a
+/// typed vector can fail on its input and it only inserts conversions
+/// that cannot ([Type System](type_system.md) §3); naming it, or
+/// writing `s as vec_i32`, is the caller saying it accepts that.
 ///
 /// Fails by name on anything that is not a JSON array of integers in
 /// range, rather than skipping the element: a list silently short one

@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use polydat::dsl::compile_polydat_interpreter;
+use polydat::kernel::Kernel as _;
 use polydat::kernel::{PolydatKernel, program_count};
 
 const THREE_LEVELS: &str = "input cycle: u64\n\
@@ -137,7 +138,7 @@ fn opening_a_generator_sourced_traversal_compiles_its_source_once() {
 #[test]
 fn a_second_host_shares_the_same_programs_and_builds_none() {
     let k = compile_polydat_interpreter(THREE_LEVELS).unwrap();
-    let program = k.into_program();
+    let program = k.program().clone();
     let ledger = program.ledger().clone();
     let before = ledger.programs();
     let mut a = PolydatKernel::over(program.clone());

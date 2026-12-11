@@ -390,7 +390,7 @@ fn a_computed_default_is_refused() {
         if let Some(built) = build(src, engine) {
             let e = built.err().expect("a computed default was taken");
             assert!(
-                e.contains("default expression must be a literal of type u8"),
+                e.contains("a default is a literal of type u8, and `(1 + 1)` is not a literal"),
                 "{engine}: {e}"
             );
         }

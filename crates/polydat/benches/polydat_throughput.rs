@@ -12,7 +12,8 @@
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
-use polydat::library::arithmetic::{Add, Sum};
+use polydat::kernel::Kernel as _;
+use polydat::library::arithmetic::{Add, SumU64};
 
 // =================================================================
 // Builder helpers (shared by Phase 1 and Phase 2)
@@ -46,7 +47,7 @@ fn asm_wide_sum(width: usize) -> PolydatAssembler {
     let coord_names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
     let mut asm = PolydatAssembler::new(coord_names.clone());
     let inputs: Vec<WireRef> = coord_names.iter().map(WireRef::input).collect();
-    asm.add_node("sum", Box::new(Sum::new(width)), inputs);
+    asm.add_node("sum", Box::new(SumU64::new(width)), inputs);
     asm.add_output("out", WireRef::node("sum"));
     asm
 }

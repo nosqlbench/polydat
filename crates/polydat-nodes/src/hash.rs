@@ -54,14 +54,6 @@ fn xxhash3(input: u64) -> u64 {
     xxh3_64(&input.to_le_bytes())
 }
 
-/// Canonical 64-bit xxHash3 digest (short alias).
-///
-/// Signature: `xxh3(input: u64) -> (u64)`
-#[polydat::polydat_node(category = Hashing)]
-fn xxh3(input: u64) -> u64 {
-    xxh3_64(&input.to_le_bytes())
-}
-
 /// Hash a u64 into a bounded range `[0, max)`.
 ///
 /// Signature: `hash_range(input: u64, max: u64) -> (u64)`

@@ -23,6 +23,7 @@ use polydat::iteration::comprehension::runtime::{
 use polydat::iteration::comprehension::source::{LiteralValue, Source};
 use polydat::iteration::comprehension::strategies::{Tuple, TupleValue};
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
+use polydat::kernel::Kernel as _;
 
 /// One bound value, exactly: an integer as its mathematical value, so a
 /// `u64` above `i64::MAX` read back as a negative `i64` differs.

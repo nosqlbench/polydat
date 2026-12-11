@@ -160,34 +160,35 @@ polydat::inventory::submit! {
 }
 
 // ---------------------------------------------------------------------------
-// Chance: like UnfairCoin but the output is an f64-bit-encoded 0.0/1.0.
+// Chance: unfair_coin's outcome as the float 1.0 or 0.0.
 // ---------------------------------------------------------------------------
 
-/// Probability chance returning f64-bits in u64 form: returns
-/// `1.0_f64.to_bits()` with probability `p`, else `0.0_f64.to_bits()`.
+/// The indicator of a biased event, as a float: `1.0` with probability
+/// `p`, else `0.0`.
 ///
-/// Signature: `chance(input: u64, p: f64) -> u64`
+/// Signature: `chance(input: u64, p: f64) -> f64`
 ///
-/// Like `unfair_coin` but the u64 output carries the bit-pattern of
-/// an f64 (0.0 or 1.0). Use when the result feeds directly into f64
-/// arithmetic without an explicit type conversion step:
+/// The same event `unfair_coin(input, p)` answers as a truth value,
+/// written as the number arithmetic counts it by: an expected value is
+/// `chance(...) * amount`, a rate the mean of `chance(...)`. Use
+/// `unfair_coin` to branch on the event, and `chance` to compute with
+/// it:
 ///
 /// ```polydat
-/// surcharge := f64_mul(chance(cycle, 0.3), 0.05)
+/// surcharge := chance(cycle, 0.3) * 0.05
 /// ```
 ///
 /// The `p` parameter is an init-time constant in [0.0, 1.0].
 ///
-/// JIT level: P3 (`JitOp::ChanceConst`).
+/// JIT level: P3 (`JitOp::ChanceConst`, which stores the float's bits).
 #[polydat::polydat_node(category = Probability)]
-fn chance(input: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] p: Const<f64>) -> u64 {
+fn chance(input: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] p: Const<f64>) -> f64 {
     // The range is declared, so the factory refuses a bad `p` when the
     // node is built and names the parameter, at the program that wrote
     // it rather than on some later cycle's evaluation.
     let h = crate::hash::splitmix64_u64(input);
     let unit = hash_to_unit(h);
-    let result: f64 = if unit < *p { 1.0 } else { 0.0 };
-    result.to_bits()
+    if unit < *p { 1.0 } else { 0.0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +483,7 @@ fn default_or(value: Value, fallback: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polydat::kernel::Kernel as _;
 
     /// Build a probability node through the factory — the path a
     /// program takes, and the one that enforces a declared
@@ -710,13 +712,12 @@ mod tests {
     // --- Chance ---
 
     #[test]
-    fn chance_returns_f64_bits() {
+    fn chance_returns_f64() {
         let node = Chance::new(0.5);
         let mut out = [Value::None];
         for i in 0..100u64 {
             node.eval(&[Value::U64(i)], &mut out);
-            let bits = out[0].as_u64();
-            let f = f64::from_bits(bits);
+            let f = out[0].as_f64();
             assert!(
                 f == 0.0 || f == 1.0,
                 "chance({i}) returned f64 {f}, expected 0.0 or 1.0"
@@ -730,8 +731,7 @@ mod tests {
         let mut out = [Value::None];
         for i in 0..100u64 {
             node.eval(&[Value::U64(i)], &mut out);
-            let f = f64::from_bits(out[0].as_u64());
-            assert_eq!(f, 0.0);
+            assert_eq!(out[0], Value::F64(0.0));
         }
     }
 
@@ -741,8 +741,7 @@ mod tests {
         let mut out = [Value::None];
         for i in 0..100u64 {
             node.eval(&[Value::U64(i)], &mut out);
-            let f = f64::from_bits(out[0].as_u64());
-            assert_eq!(f, 1.0);
+            assert_eq!(out[0], Value::F64(1.0));
         }
     }
 
@@ -758,7 +757,7 @@ mod tests {
 
         let mut eval_out = [Value::None];
         node.eval(&[Value::U64(42)], &mut eval_out);
-        assert_eq!(outputs[0], eval_out[0].as_u64());
+        assert_eq!(f, eval_out[0].as_f64());
     }
 
     // --- NofM (operator `n_of`, struct `NOf`) ---

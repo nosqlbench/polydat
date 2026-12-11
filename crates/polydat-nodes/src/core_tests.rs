@@ -12,6 +12,7 @@ mod fusion {
     use polydat::ast::Value;
     use polydat::compile::assembly::{PolydatAssembler, WireRef};
     use polydat::compile::fusion::{FusedNode, default_rules};
+    use polydat::kernel::Kernel as _;
 
     #[test]
     fn hash_mod_fuses_to_hash_range() {
@@ -178,13 +179,13 @@ mod fusion {
 
     #[test]
     fn variadic_pattern_matches_sum() {
-        use crate::arithmetic::Sum;
+        use crate::arithmetic::SumU64;
 
         // Build a graph: sum(a, b, c) where a, b, c are coordinates
         let mut asm = PolydatAssembler::new(vec!["a".into(), "b".into(), "c".into()]);
         asm.add_node(
             "s",
-            Box::new(Sum::new(3)),
+            Box::new(SumU64::new(3)),
             vec![
                 WireRef::input("a"),
                 WireRef::input("b"),
@@ -372,42 +373,42 @@ mod codegen {
 
     #[test]
     fn classify_routes_new_param_helpers() {
-        use crate::param_helpers::{InRange, IsPositive};
+        use crate::param_helpers::{AssertInRange, AssertPositive};
         // The classify_node entrypoint must see the new
         // predicate nodes and return the JIT-lowered op variants
         // rather than falling through to Fallback.
-        let p = IsPositive::new("rate".to_string());
+        let p = AssertPositive::new("rate".to_string());
         assert!(matches!(classify_node(&p), JitOp::IsPositiveCheck { .. }));
 
-        let r = InRange::new(1, 100);
+        let r = AssertInRange::new(1, 100);
         assert!(matches!(classify_node(&r), JitOp::InRangeCheck(1, 100)));
     }
 
     #[test]
     fn classify_leaves_other_param_helpers_on_fallback() {
-        use crate::param_helpers::{Matches, Required, ThisOr};
-        // By design: required/this_or/matches stay on Phase-2.
+        use crate::param_helpers::{AssertDefined, AssertMatches, ThisOr};
+        // By design: assert_defined/this_or/assert_matches stay on Phase-2.
         // classify_node must pick Fallback so the closure-based
         // eval runs instead of an uninitialized JIT op.
         assert!(matches!(
-            classify_node(&Required::new("x".to_string())),
+            classify_node(&AssertDefined::new("x".to_string())),
             JitOp::Fallback
         ));
         assert!(matches!(classify_node(&ThisOr::new()), JitOp::Fallback));
         assert!(matches!(
-            classify_node(&Matches::new(r"^\d+$".to_string())),
+            classify_node(&AssertMatches::new(r"^\d+$".to_string())),
             JitOp::Fallback
         ));
     }
 
     #[test]
-    fn classify_routes_is_one_of_to_fallback() {
-        // `is_one_of` has the macro's `Const<Vec<C>>` shape.
+    fn classify_routes_assert_one_of_to_fallback() {
+        // `assert_one_of` has the macro's `Const<Vec<C>>` shape.
         // classify_node returns Fallback
         // (no `jit_constants` from a `Const<Vec<_>>` node); P3
         // runs it through its slot kit.
-        use crate::param_helpers::IsOneOf;
-        let n = IsOneOf::new(vec![1, 3, 5, 7]);
+        use crate::param_helpers::AssertOneOf;
+        let n = AssertOneOf::new(vec![1, 3, 5, 7]);
         assert!(matches!(classify_node(&n), JitOp::Fallback));
     }
 }

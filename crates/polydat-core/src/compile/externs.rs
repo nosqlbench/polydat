@@ -98,7 +98,7 @@ impl ExternSlot {
     /// pull makes; another slot's is its own register.
     fn current(&self) -> Value {
         match &self.cell {
-            Some(cell) => cell.snapshot().0,
+            Some(cell) => cell.snapshot().value,
             None => self.value.clone(),
         }
     }
@@ -538,12 +538,7 @@ impl Externs {
             // same one.
             self.next_cell_bit()
         };
-        let cell = std::sync::Arc::new(crate::kernel::SharedCellInner::broadcast(
-            ty,
-            initial,
-            self.intent.clone(),
-            bit,
-        ));
+        let cell = crate::kernel::SharedCell::broadcast(ty, initial, self.intent.clone(), bit);
         let mut cells = self
             .scope
             .output_cells
@@ -606,12 +601,12 @@ impl Externs {
     /// `initial`, with the next bit of the intent word. `initial` is a
     /// slot's value and `ty` the slot's type, so it is not checked.
     fn new_cell(&self, ty: PortType, initial: Value) -> crate::kernel::SharedCell {
-        std::sync::Arc::new(crate::kernel::SharedCellInner::established(
+        crate::kernel::SharedCell::established(
             ty,
             initial,
             self.intent.clone(),
             self.next_cell_bit(),
-        ))
+        )
     }
 
     /// Give every `shared` slot a cell of its own, of the slot's type
@@ -672,7 +667,7 @@ impl Externs {
         let Some(&i) = self.by_name.get(name) else {
             return Err(crate::kernel::SharedCellError::NotShared {
                 name: name.to_string(),
-                shared: self
+                known: self
                     .slots
                     .iter()
                     .filter(|s| s.shared)
@@ -725,7 +720,7 @@ impl Externs {
         &mut self,
         name: &str,
         cell: crate::kernel::SharedCell,
-    ) -> Result<Option<usize>, WriteError> {
+    ) -> Result<Option<usize>, crate::kernel::SharedCellError> {
         let Some(&i) = self.by_name.get(name) else {
             return Ok(None);
         };
@@ -780,7 +775,7 @@ impl Externs {
             if Some(cell.revision()) == s.seen {
                 continue;
             }
-            let (value, revision) = cell.snapshot();
+            let crate::kernel::CellSnapshot { value, revision } = cell.snapshot();
             let was_counted = s.counted_unset();
             s.value = value;
             s.seen = Some(revision);
@@ -989,13 +984,18 @@ impl Externs {
         &self.output_names
     }
 
-    /// The slots of the externs that have no value at build: they are
-    /// `None` until a host sets them, and their consumers propagate it.
+    /// The slots of the externs native code reads that have no value at
+    /// build: they are `None` until a host sets them, and their
+    /// consumers propagate it. The slots only initialization writes
+    /// are not among them, as they are not among the ones
+    /// `Externs::unset_read` counts: a `const`'s slot and its fallback
+    /// input, and a `shared` register with a computed start, which
+    /// initialization seeds before any run reads it.
     #[cfg(feature = "jit")]
     pub(crate) fn unset_slots(&self) -> Vec<usize> {
         self.slots
             .iter()
-            .filter(|s| s.value == Value::None)
+            .filter(|s| s.counted_unset())
             .map(|s| s.slot)
             .collect()
     }
@@ -1044,7 +1044,7 @@ impl Externs {
     ) -> Result<Vec<(String, Value)>, WriteError> {
         if !self.cursors.iter().any(|c| c.name == name) {
             return Err(WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known: self.cursors.iter().map(|c| c.name.clone()).collect(),
             });
         }
@@ -1148,7 +1148,7 @@ impl Externs {
             // not helped by a list that omits it; the exact match is
             // the `CoordinateSlot` above.
             return Err(WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known: self.input_names.clone(),
             });
         };
@@ -1169,7 +1169,7 @@ impl Externs {
                 slot: self.input_names[index].clone(),
             }),
             None => Err(WriteError::UnknownWire {
-                key: format!("wire[{index}]"),
+                name: format!("wire[{index}]"),
                 known: self.input_names.clone(),
             }),
         }
@@ -1324,7 +1324,7 @@ fn write_through(s: &ExternSlot, buffer: &mut [u64]) {
                         "extern '{}' ({}) holds a {} value, which has no slot form",
                         s.name,
                         s.ty,
-                        v.port_type()
+                        v.type_name()
                     )
                 }),
             };

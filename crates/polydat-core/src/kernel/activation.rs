@@ -51,6 +51,66 @@ impl CursorSlice {
     }
 }
 
+/// Why a traversal dispensed no activation
+/// ([`TraversalStream::advance`], [`TraversalStream::activation`],
+/// [`TraversalStream::activation_on`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActivationError {
+    /// No tuple is at the index asked for.
+    OutOfRange {
+        /// The index asked for.
+        index: usize,
+        /// How many tuples the traversal has.
+        len: u64,
+    },
+    /// The body's program could not be built on the engine asked for,
+    /// or a const of the activation failed when it was initialized.
+    Kernel(crate::KernelError),
+    /// A tuple element or a cascaded wire the body declares refused the
+    /// value bound to it, or a cursor's slot refused its partition.
+    Write(crate::kernel::WriteError),
+    /// A cursor's `over` value did not resolve to one partition: the
+    /// count it resolved to, zero or more than one, and the evaluator's
+    /// message when it could not be evaluated at all.
+    Cursor {
+        /// The cursor.
+        cursor: String,
+        /// Why it was not narrowed.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ActivationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ActivationError::OutOfRange { index, len } => write!(
+                f,
+                "activation index {index} is out of range; traversal has {len} tuples"
+            ),
+            ActivationError::Kernel(e) => write!(f, "{e}"),
+            ActivationError::Write(e) => write!(f, "{e}"),
+            ActivationError::Cursor { cursor, reason } => write!(f, "cursor '{cursor}': {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ActivationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ActivationError::Kernel(e) => Some(e),
+            ActivationError::Write(e) => Some(e),
+            ActivationError::OutOfRange { .. } | ActivationError::Cursor { .. } => None,
+        }
+    }
+}
+
+impl From<ActivationError> for String {
+    fn from(e: ActivationError) -> Self {
+        e.to_string()
+    }
+}
+
 /// One child scope of a traversal: the tuple it was activated for, a
 /// fresh kernel over the body's program, and its cursor slice if the
 /// body declares a cursor.
@@ -58,11 +118,15 @@ impl CursorSlice {
 /// The kernel is on the stream's engine — the engine of the kernel
 /// that opened the traversal — and is driven through the [`Kernel`]
 /// trait. [`TraversalStream::activation_on`] names another engine for
-/// a caller that wants one (for_traversal.md §5.2).
-pub struct Activation<K = PolydatKernel> {
+/// a caller that wants one (for_traversal.md §5.2). The kernel type is
+/// `Box<dyn Kernel>`, what every stream dispenses; an activation over
+/// the interpreter's concrete kernel is built by a caller that holds
+/// one.
+#[non_exhaustive]
+pub struct Activation<K = Box<dyn Kernel>> {
     /// Position of this activation's tuple in the traversal's dispense
-    /// order.
-    pub index: u64,
+    /// order: what [`TraversalStream::activation`] takes.
+    pub index: usize,
     /// The tuple, in element order.
     pub coords: Vec<(String, Value)>,
     /// A fresh kernel over the body's shared program.
@@ -71,7 +135,7 @@ pub struct Activation<K = PolydatKernel> {
     pub cursor: Option<CursorSlice>,
 }
 
-impl std::fmt::Debug for Activation {
+impl std::fmt::Debug for Activation<PolydatKernel> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Activation")
             .field("index", &self.index)
@@ -155,7 +219,7 @@ impl Activation<Box<dyn Kernel>> {
     }
 }
 
-impl Activation {
+impl Activation<PolydatKernel> {
     /// Position the kernel at cycle `i` and return it ready to pull.
     /// The body's `cycle` coordinate is the local index; the cursor's
     /// ordinal slot receives the absolute ordinal, through the typed
@@ -236,14 +300,14 @@ impl TraversalStream {
     /// The body's program on this stream's engine — the one every
     /// activation is a kernel over, compiled once and shared, which is
     /// what makes activation cost no compile.
-    pub fn body_program(&self) -> Result<std::sync::Arc<dyn crate::kernel::KernelProgram>, String> {
-        self.traversal
-            .program_on(self.engine)
-            .map_err(|e| e.to_string())
+    pub fn body_program(
+        &self,
+    ) -> Result<std::sync::Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
+        self.traversal.program_on(self.engine)
     }
 
     /// The next activation, or `None` when exhausted.
-    pub fn advance(&mut self) -> Result<Option<Activation<Box<dyn Kernel>>>, String> {
+    pub fn advance(&mut self) -> Result<Option<Activation<Box<dyn Kernel>>>, ActivationError> {
         if self.next >= self.len() {
             return Ok(None);
         }
@@ -258,7 +322,7 @@ impl TraversalStream {
     ///
     /// The kernel is on the stream's engine — the one the kernel that
     /// opened the traversal runs on.
-    pub fn activation(&self, index: usize) -> Result<Activation<Box<dyn Kernel>>, String> {
+    pub fn activation(&self, index: usize) -> Result<Activation<Box<dyn Kernel>>, ActivationError> {
         self.activation_on(index, self.engine)
     }
 
@@ -271,26 +335,27 @@ impl TraversalStream {
         &self,
         index: usize,
         engine: crate::Engine,
-    ) -> Result<Activation<Box<dyn Kernel>>, String> {
-        let tuple = self.tuples.get(index as u64).ok_or_else(|| {
-            format!(
-                "activation index {index} is out of range; traversal has {} tuples",
-                self.tuples.len()
-            )
-        })?;
+    ) -> Result<Activation<Box<dyn Kernel>>, ActivationError> {
+        let tuple = self
+            .tuples
+            .get(index as u64)
+            .ok_or_else(|| ActivationError::OutOfRange {
+                index,
+                len: self.tuples.len(),
+            })?;
         let program = self
             .traversal
             .program_on(engine)
-            .map_err(|e| e.to_string())?;
+            .map_err(ActivationError::Kernel)?;
         let mut kernel = program.create_uninitialized();
         bind_by_name_on(kernel.as_mut(), &tuple)?;
         bind_by_name_on(kernel.as_mut(), &self.cascade)?;
         let cursor = narrow_cursors_on(kernel.as_mut())?;
         // The activation's consts are evaluated once its tuple, cascade,
         // and cursor slice are bound.
-        kernel.init().map_err(|e| e.to_string())?;
+        kernel.init().map_err(ActivationError::Kernel)?;
         Ok(Activation {
-            index: index as u64,
+            index,
             coords: tuple,
             kernel,
             cursor,
@@ -299,13 +364,16 @@ impl TraversalStream {
 }
 
 /// Bind the inputs the body declares among `values`, through the trait.
-fn bind_by_name_on(kernel: &mut dyn Kernel, values: &[(String, Value)]) -> Result<(), String> {
+fn bind_by_name_on(
+    kernel: &mut dyn Kernel,
+    values: &[(String, Value)],
+) -> Result<(), ActivationError> {
     let declared: std::collections::HashSet<String> = kernel.input_names().into_iter().collect();
     for (name, value) in values {
         if declared.contains(name) {
             kernel
                 .set_input(name, value.clone())
-                .map_err(|e| e.to_string())?;
+                .map_err(ActivationError::Write)?;
         }
     }
     Ok(())
@@ -315,31 +383,33 @@ fn bind_by_name_on(kernel: &mut dyn Kernel, values: &[(String, Value)]) -> Resul
 /// Returns the narrowest slice, or the full extent of the first cursor
 /// when none has an `over` clause. One routine for every engine,
 /// through the trait.
-fn narrow_cursors_on(kernel: &mut dyn Kernel) -> Result<Option<CursorSlice>, String> {
+fn narrow_cursors_on(kernel: &mut dyn Kernel) -> Result<Option<CursorSlice>, ActivationError> {
     let schemas: Vec<crate::iteration::source::SourceSchema> = kernel.cursor_schemas().to_vec();
     let mut narrowest: Option<CursorSlice> = None;
     for schema in &schemas {
         let slice = if schema.partition_output.is_some() {
-            let parts = cursor_over_partitions_on(kernel, schema)?;
+            let refused = |reason: String| ActivationError::Cursor {
+                cursor: schema.name.clone(),
+                reason,
+            };
+            let parts = cursor_over_partitions_on(kernel, schema).map_err(refused)?;
             let partition = match parts.len() {
                 1 => parts[0],
                 0 => {
-                    return Err(format!(
-                        "cursor '{}': its `over` value resolved to no partitions",
-                        schema.name
+                    return Err(refused(
+                        "its `over` value resolved to no partitions".to_string(),
                     ));
                 }
                 n => {
-                    return Err(format!(
-                        "cursor '{}': its `over` value resolved to {n} partitions; inside a traversal, bind the list \
-                     with an enclosing `for p in ...` and declare the cursor `over p`",
-                        schema.name
-                    ));
+                    return Err(refused(format!(
+                        "its `over` value resolved to {n} partitions; inside a traversal, bind \
+                         the list with an enclosing `for p in ...` and declare the cursor `over p`"
+                    )));
                 }
             };
             kernel
                 .set_cursor(&schema.name, &partition)
-                .map_err(|e| e.to_string())?;
+                .map_err(ActivationError::Write)?;
             CursorSlice {
                 cursor: schema.name.clone(),
                 start: partition.start_ord,
@@ -369,12 +439,13 @@ impl PolydatKernel {
     }
 
     /// Open the traversal at `index` among this program's top-level
-    /// `for` statements, evaluated against this kernel's current values.
+    /// `for` statements, evaluated against this kernel's current values:
+    /// the interpreter's [`Kernel::traverse`].
     ///
     /// Comprehension sources that reference this kernel's wires see the
     /// values currently set on it. Cascade externs are snapshotted from
     /// this kernel now and bound into every activation.
-    pub fn traverse(
+    pub(crate) fn open_traversal_at(
         &mut self,
         index: usize,
     ) -> Result<TraversalStream, crate::kernel::TraverseError> {
@@ -482,10 +553,15 @@ fn spells(parts: &[String], name: &str) -> bool {
     rest.ends_with(last.as_str())
 }
 
-/// Identity of the program an activation runs over, for callers that
-/// want to assert the one-program-per-position property.
-pub fn program_identity(kernel: &PolydatKernel) -> *const PolydatProgram {
-    Arc::as_ptr(kernel.program())
+/// Whether `name` is an input of `parent` that holds no value. Its
+/// output, the copy that exposes the input, reads `None` on every
+/// engine but pure native, which refuses a pull of an output that
+/// depends on an unset extern (engines.md §3.3). Opening a traversal
+/// reads such a wire as the `None` it is, without pulling it, so a
+/// source that is an unset extern yields no tuple on every engine, by
+/// the None rule (none_semantics.md), rather than failing on one.
+fn unset_input(parent: &dyn Kernel, name: &str) -> bool {
+    matches!(parent.input_value(name), Some(Value::None))
 }
 
 /// Open `traversal` against `parent`'s current values, on any engine
@@ -502,7 +578,9 @@ pub fn open_traversal(
 ) -> Result<TraversalStream, crate::kernel::TraverseError> {
     let mut cascade = Vec::with_capacity(traversal.cascade.len());
     for (name, _) in &traversal.cascade {
-        let value = if parent.output_type(name).is_some() {
+        let value = if unset_input(parent, name) {
+            Value::None
+        } else if parent.output_type(name).is_some() {
             parent.pull(name)
         } else {
             parent.input_value(name).unwrap_or(Value::None)
@@ -533,10 +611,7 @@ pub fn open_traversal(
     } else {
         &cascade
     };
-    let cascaded = Layered {
-        prefix: cascade_read,
-        inner: &base,
-    };
+    let cascaded = Layered::new(cascade_read, &base);
     // The names the sources and predicates read and the comprehension
     // does not bind are captured from the parent here, whatever their
     // provenance (a coordinate input as much as an extern) and even
@@ -570,7 +645,9 @@ pub fn open_traversal(
     outer.sort();
     outer.dedup();
     for name in outer {
-        let value = if let Some(ty) = parent.output_type(&name) {
+        let value = if unset_input(parent, &name) {
+            Value::None
+        } else if let Some(ty) = parent.output_type(&name) {
             number_held(parent.pull(&name), ty)
         } else if let Some(value) = parent.input_value(&name) {
             match parent.input_port_type(&name) {
@@ -582,10 +659,7 @@ pub fn open_traversal(
         };
         captured.push((name, value));
     }
-    let scope = Layered {
-        prefix: &captured,
-        inner: &cascaded,
-    };
+    let scope = Layered::new(&captured, &cascaded);
     let tuples = evaluate_indexed(&traversal.comprehension, &scope).map_err(|error| {
         crate::kernel::TraverseError::Comprehension {
             source: traversal.source_text.clone(),

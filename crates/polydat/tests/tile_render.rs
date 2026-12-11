@@ -7,6 +7,7 @@
 //! and splices inline earlier tiles.
 
 use polydat::dsl::compile_polydat_interpreter;
+use polydat::kernel::Kernel as _;
 
 fn render(src: &str, cycle: u64, name: &str) -> String {
     let mut k =

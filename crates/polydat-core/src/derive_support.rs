@@ -766,7 +766,7 @@ impl<R: ResolverKind, T: 'static + Send + Sync> Wire for Resolved<R, T> {
 /// |---|---|---|---|
 /// | `Const<u64>`  | `ConstU64`  | `u64`    | `as_u64()`  |
 /// | `Const<f64>`  | `ConstF64`  | `f64`    | `as_f64()` (an integer widens exactly) |
-/// | `Const<bool>` | `ConstBool` | `bool`   | `as_bool()` (`1` or `0`) |
+/// | `Const<bool>` | `ConstBool` | `bool`   | `as_bool()` (`true` or `false`) |
 /// | `Const<&str>` | `ConstStr`  | `String` | `as_str()`  |
 pub struct Const<T>(pub T);
 
@@ -892,11 +892,12 @@ impl DeclaredValue {
 
     /// The type of the value: the declared type, or for a `dyn` port,
     /// whose values are known by their variant (input_variance.md §5),
-    /// the type of the value it holds.
+    /// the type of the value it holds; `Dyn` for a `dyn` port holding
+    /// `None`, which has no type.
     #[inline]
     pub fn port_type(&self) -> PortType {
         if self.declared == PortType::Dyn {
-            self.value.port_type()
+            self.value.port_type().unwrap_or(PortType::Dyn)
         } else {
             self.declared
         }
@@ -1117,11 +1118,11 @@ pub fn write_poly(
     outputs: &mut [u64],
 ) {
     // A `Dyn` port carries any value as written (input_variance.md).
-    if ty != PortType::Dyn && v.port_type() != crate::compile::marshal::carrier_port(ty) {
+    if ty != PortType::Dyn && v.port_type() != Some(crate::compile::marshal::carrier_port(ty)) {
         panic!(
-            "a node produced a {:?} on an output the graph typed {:?}; a compiled engine \
+            "a node produced a {} on an output the graph typed {:?}; a compiled engine \
              cannot carry a value of another type than the slot's (engines.md §3.4)",
-            v.port_type(),
+            v.type_name(),
             ty
         );
     }
@@ -1145,7 +1146,7 @@ pub fn write_poly(
             // two-slot carrier this is.
             let words = match v {
                 Value::U128(b) | Value::I128(b) | Value::Reg128(b, _) => b.0,
-                other => unreachable!("a {:?} is not a two-slot carrier", other.port_type()),
+                other => unreachable!("a {} is not a two-slot carrier", other.type_name()),
             };
             outputs[0] = words[0];
             outputs[1] = words[1];
@@ -1323,7 +1324,7 @@ mod tests {
             if ty != PortType::Dyn {
                 assert_eq!(
                     v.port_type(),
-                    crate::compile::marshal::carrier_port(ty),
+                    Some(crate::compile::marshal::carrier_port(ty)),
                     "{ty:?}: the sample is not what the port carries"
                 );
             }

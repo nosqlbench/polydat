@@ -80,7 +80,8 @@ pub(crate) fn copy_from_parent(
     name: &str,
     value: Value,
 ) -> Result<(), WriteError> {
-    let got = value.port_type();
+    // `None` is taken by every input, so a refused value has a type.
+    let got = value.port_type().unwrap_or(crate::ast::PortType::Dyn);
     let from_parent = |e: WriteError| match e {
         WriteError::TypeMismatch { slot, expected, .. } => WriteError::FromParent {
             slot,

@@ -1,5 +1,5 @@
-error[E0599]: no method named `read` found for struct `Box<dyn Kernel>` in the current scope
+error[E0599]: no method named `read` found for struct `Box<dyn polydat::Kernel>` in the current scope
  --> tests/ui/reference_seal/an_output_reference_reads_no_kernel.rs:9:15
   |
 9 |     let _ = b.read(y);
-  |               ^^^^ method not found in `Box<dyn Kernel>`
+  |               ^^^^ method not found in `Box<dyn polydat::Kernel>`

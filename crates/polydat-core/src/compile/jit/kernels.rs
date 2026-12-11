@@ -387,6 +387,21 @@ impl ConePlan {
         Some(self.unit_of[step] as usize)
     }
 
+    /// The steps of unit `u`, for the failure path.
+    fn members_of(&self, u: usize) -> &[usize] {
+        &self.members[u]
+    }
+
+    /// The units whose steps write a slot a step of unit `u` reads, for
+    /// the failure path.
+    fn producers_of(&self, u: usize) -> impl Iterator<Item = usize> + '_ {
+        self.members[u].iter().flat_map(move |&step| {
+            self.inputs[step]
+                .iter()
+                .filter_map(|&slot| self.unit_of_slot(slot))
+        })
+    }
+
     /// Every unit, in order.
     pub(super) fn all(&self) -> &[u32] {
         &self.all
@@ -989,8 +1004,9 @@ impl JitCore {
         let clean = self.unit_clean.as_mut_ptr();
         match self.run {
             NativeRun::Bare => unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) },
-            NativeRun::Caught => self
-                .run_caught(move || unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) }),
+            NativeRun::Caught => self.run_caught(list, len, move || unsafe {
+                (entry)(buf_const, buf_mut, sc, list, len, clean)
+            }),
             NativeRun::BareLeaves => {
                 // SAFETY: code that may leave was compiled with a return
                 // value, the one way the two entry types differ.
@@ -1025,16 +1041,17 @@ impl JitCore {
         let buf_mut = self.buffer.as_mut_ptr();
         let sc = self.scratch.as_mut_ptr();
         let clean = self.unit_clean.as_mut_ptr();
-        let left =
-            self.run_caught(move || unsafe { (entry)(buf_const, buf_mut, sc, list, len, clean) });
+        let left = self.run_caught(list, len, move || unsafe {
+            (entry)(buf_const, buf_mut, sc, list, len, clean)
+        });
         if left != 0 {
             self.answered_none(left as usize - 1);
         }
     }
 
-    /// [`Self::enter`] under the catch.
+    /// [`Self::enter`] under the catch, over the units `list` names.
     #[inline(always)]
-    fn run_caught<R>(&mut self, native: impl FnOnce() -> R) -> R {
+    fn run_caught<R>(&mut self, list: *const u32, len: u64, native: impl FnOnce() -> R) -> R {
         self.buffer[self.tracker] = u64::MAX;
         let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1043,12 +1060,113 @@ impl JitCore {
         drop(capture);
         match outcome {
             Ok(left) => left,
-            Err(payload) => {
-                let step = self.buffer[self.tracker] as usize;
-                let sites = std::sync::Arc::clone(&self.sites);
-                sites.reraise(payload, step, &self.buffer, None)
+            // SAFETY: `list` names `len` units and is valid for the call,
+            // as for `enter`.
+            Err(payload) => unsafe { self.settle_failure(list, len, payload) },
+        }
+    }
+
+    /// A unit of the run over `list` failed with `payload`: report the
+    /// read's first failure, the failing node first in the program's
+    /// canonical order (engines.md §3.4), as every engine does. A step
+    /// is its node here, so the canonical order is the step order. The
+    /// listed units that did not finish and hold a step earlier than
+    /// the failure are run now, one at a time under the catch, unless a
+    /// unit that failed, or one kept from running by a failure, writes
+    /// a slot one of their steps reads; a failure of an earlier step
+    /// takes the report's place. A unit that failed or did not run
+    /// stays stale. Cold: a run that fails nothing never comes here.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::enter`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn settle_failure(
+        &mut self,
+        list: *const u32,
+        len: u64,
+        payload: Box<dyn std::any::Any + Send>,
+    ) -> ! {
+        let sites = std::sync::Arc::clone(&self.sites);
+        let mut step = self.buffer[self.tracker] as usize;
+        let mut message = sites.describe_slots(payload, step, &self.buffer, None);
+        // A failure before any step was named belongs to no unit, and
+        // there is nothing to settle it against.
+        if self.buffer[self.tracker] == u64::MAX {
+            crate::kernel::engines::reraise_enriched(message)
+        }
+        // SAFETY: the caller's contract.
+        // Copied out unit by unit: the settlement runs units through
+        // `&mut self`, which the list may borrow from.
+        let units: Vec<u32> = (0..len as usize)
+            // SAFETY: `list` names `len` units, valid for the call.
+            .map(|i| unsafe { *list.add(i) })
+            .collect();
+        let mut blocked = vec![false; self.cones.unit_total()];
+        if let Some(b) = blocked.get_mut(self.cones.unit_of(step)) {
+            *b = true;
+        }
+        let entry = self.entry;
+        for &u in &units {
+            let u = u as usize;
+            if self.unit_clean[u] != 0 || blocked[u] {
+                continue;
+            }
+            if self.cones.producers_of(u).any(|p| blocked[p]) {
+                blocked[u] = true;
+                continue;
+            }
+            if self
+                .cones
+                .members_of(u)
+                .iter()
+                .min()
+                .is_none_or(|&first| first > step)
+            {
+                continue;
+            }
+            let one = [u as u32];
+            let one = one.as_ptr();
+            let buf_const = self.buffer.as_ptr();
+            let buf_mut = self.buffer.as_mut_ptr();
+            let sc = self.scratch.as_mut_ptr();
+            let clean = self.unit_clean.as_mut_ptr();
+            let leaves = matches!(self.run, NativeRun::BareLeaves | NativeRun::CaughtLeaves);
+            self.buffer[self.tracker] = u64::MAX;
+            let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::codegen::invoke_with_catch(move || {
+                    if leaves {
+                        // SAFETY: code that may leave was compiled with
+                        // a return value, as in `enter`.
+                        let entry: super::codegen::NativeDispatchLeavingFn =
+                            unsafe { std::mem::transmute(entry) };
+                        unsafe { (entry)(buf_const, buf_mut, sc, one, 1, clean) }
+                    } else {
+                        unsafe { (entry)(buf_const, buf_mut, sc, one, 1, clean) };
+                        0
+                    }
+                })
+            }));
+            drop(capture);
+            match outcome {
+                // The unit left at a `None` its dedicated operation
+                // answered, which this tier refuses by name where a run
+                // meets it; it did not finish, so what reads it waits.
+                Ok(left) if left != 0 => blocked[u] = true,
+                Ok(_) => {}
+                Err(payload) => {
+                    let at = self.buffer[self.tracker] as usize;
+                    if at < step {
+                        step = at;
+                        message = sites.describe_slots(payload, at, &self.buffer, None);
+                    }
+                    blocked[u] = true;
+                }
             }
         }
+        crate::kernel::engines::reraise_enriched(message)
     }
 
     /// The dedicated operation of `step` answered `None` and the code
@@ -1212,7 +1330,12 @@ macro_rules! jit_accessors {
         /// Returns the raw u64 value stored in the named output slot.
         #[inline]
         pub fn get(&self, name: &str) -> u64 {
-            self.get_slot(self.core.output_map[name])
+            match self.core.output_map.get(name) {
+                Some(&slot) => self.get_slot(slot),
+                None => {
+                    crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+                }
+            }
         }
 
         /// Returns the raw u64 value stored at the given buffer slot
@@ -1233,7 +1356,9 @@ macro_rules! jit_accessors {
         /// a reference pair is copied out, so the caller never holds a
         /// reference into the buffer.
         pub fn get_value(&self, name: &str) -> crate::ast::Value {
-            let slot = self.core.output_map[name];
+            let Some(&slot) = self.core.output_map.get(name) else {
+                crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+            };
             let ty = self
                 .core
                 .output_types
@@ -1382,7 +1507,9 @@ macro_rules! jit_accessors {
             if let Some(&index) = self.core.output_positions.get(name) {
                 return self.pull_value_at(index);
             }
-            let slot = self.core.output_map[name];
+            let Some(&slot) = self.core.output_map.get(name) else {
+                crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+            };
             let ty = self
                 .core
                 .output_types
@@ -1646,8 +1773,8 @@ impl JitKernelRaw {
     /// each coordinate they reach: a new round, which every pure unit
     /// runs in.
     ///
-    /// Predicate violations (`is_positive`, `in_range`,
-    /// `is_one_of`) from JIT-lowered code surface as normal
+    /// Predicate violations (`assert_positive`, `assert_in_range`,
+    /// `assert_one_of`) from JIT-lowered code surface as normal
     /// Rust panics carrying the violation message. The
     /// longjmp wrapper in `super::codegen::invoke_with_catch`
     /// handles the transition back to Rust land when the code

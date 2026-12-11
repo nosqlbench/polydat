@@ -67,10 +67,11 @@
 use std::sync::Arc;
 
 use crate::ast::Value;
+use crate::dsl::compile::BoundKernels;
 use crate::iteration::comprehension::cardinality::ProductMeasure;
 use crate::iteration::comprehension::eval::{SpecError, spec_error};
 use crate::iteration::comprehension::metadata::IndexFn;
-use crate::iteration::comprehension::source::{LiteralValue, Source};
+use crate::iteration::comprehension::source::{LiteralKind, LiteralValue, Source, int_range_len};
 use crate::kernel::interp::{Layered, Lookup};
 
 /// Result of evaluating one clause's source.
@@ -242,7 +243,7 @@ impl SourceEval for Source {
     }
 
     fn evaluate(&self, ctx: Option<&EvalContext<'_>>) -> Result<EvaluatedSource, EvalError> {
-        evaluate_reading(self, ctx).map(|(evaluated, _)| evaluated)
+        evaluate_reading(self, ctx, &BoundKernels::new()).map(|(evaluated, _)| evaluated)
     }
 }
 
@@ -250,14 +251,17 @@ impl SourceEval for Source {
 /// yield nothing: a source that reads, after composition, a name nothing
 /// binds or a name bound to None yields nothing (none_semantics.md
 /// Rule 1, comprehension_forms.md §5 V3), and those names are the second
-/// part, empty whenever the source yields.
+/// part, empty whenever the source yields. `kernels` are the source's
+/// own, kept across its evaluations, so an expression over its bound
+/// operands is built once (comprehension_forms.md §3.1.5).
 pub(crate) fn evaluate_reading(
     source: &Source,
     ctx: Option<&EvalContext<'_>>,
+    kernels: &BoundKernels,
 ) -> Result<(EvaluatedSource, Vec<NoneRead>), EvalError> {
     let evaluated = match source {
         Source::Generator { .. } | Source::WorkloadParamList { .. } => {
-            return evaluate_spec_source(source, ctx);
+            return evaluate_spec_source(source, ctx, kernels);
         }
         other => evaluate_static(other),
     };
@@ -269,6 +273,7 @@ pub(crate) fn evaluate_reading(
 fn evaluate_spec_source(
     source: &Source,
     ctx: Option<&EvalContext<'_>>,
+    kernels: &BoundKernels,
 ) -> Result<(EvaluatedSource, Vec<NoneRead>), EvalError> {
     let spec_text = match source {
         Source::Generator { expr, .. } => expr.clone(),
@@ -280,23 +285,13 @@ fn evaluate_spec_source(
     // caller's.
     let empty = crate::kernel::interp::NoScope::new();
     let (var_name, scope): (&str, Layered<'_>) = match ctx {
-        Some(ctx) => (
-            ctx.var_name,
-            Layered {
-                prefix: ctx.prefix,
-                inner: ctx.scope,
-            },
-        ),
-        None if source.eval_class() == EvalClass::Static => (
-            "<context-free>",
-            Layered {
-                prefix: &[],
-                inner: &empty,
-            },
-        ),
+        Some(ctx) => (ctx.var_name, Layered::new(ctx.prefix, ctx.scope)),
+        None if source.eval_class() == EvalClass::Static => {
+            ("<context-free>", Layered::new(&[], &empty))
+        }
         None => return Err(EvalError::NeedsContext),
     };
-    match crate::iteration::comprehension::eval::evaluate_spec_internal(&spec_text, &scope) {
+    match crate::iteration::comprehension::eval::evaluate_spec_bound(&spec_text, &scope, kernels) {
         Ok(vals) => {
             let n = vals.len() as u64;
             let index_fn = classify_observed_values(&vals);
@@ -334,25 +329,9 @@ fn evaluate_spec_source(
 fn evaluate_static(source: &Source) -> EvaluatedSource {
     match source {
         Source::Literal { values } => {
-            // An element has one type, so an integer among floats is a
-            // float (for_traversal.md §3.3): the `for` lowering types
-            // the element `f64`, and the value bound must be one.
-            let numeric = |v: &LiteralValue| {
-                matches!(
-                    v,
-                    LiteralValue::Int(_) | LiteralValue::UInt(_) | LiteralValue::Float(_)
-                )
-            };
-            let widen = values.iter().all(numeric)
-                && values.iter().any(|v| matches!(v, LiteralValue::Float(_)));
-            let vals: Vec<Value> = values
-                .iter()
-                .map(|v| match v {
-                    LiteralValue::Int(n) if widen => Value::F64(*n as f64),
-                    LiteralValue::UInt(n) if widen => Value::F64(*n as f64),
-                    other => literal_to_value(other),
-                })
-                .collect();
+            // An element has one type (for_traversal.md §3.3), the
+            // list's kind, and every value is bound as one.
+            let vals = literal_values(values);
             let n = vals.len() as u64;
             EvaluatedSource {
                 values: vals,
@@ -370,13 +349,11 @@ fn evaluate_static(source: &Source) -> EvaluatedSource {
             }
         }
         Source::IntRange { lo, hi, step } => {
-            let step = (*step).max(1);
-            let mut vals = Vec::new();
-            let mut cur = *lo;
-            while cur < *hi {
-                vals.push(Value::U64(cur as u64));
-                cur += step;
-            }
+            let kind = source.int_range_kind();
+            let len = int_range_len(*lo, *hi, *step);
+            let vals: Vec<Value> = (0..len)
+                .map(|i| int_range_value(kind, *lo, *step, i))
+                .collect();
             let n = vals.len() as u64;
             EvaluatedSource {
                 values: vals,
@@ -430,14 +407,58 @@ fn classify_observed_values(vals: &[Value]) -> IndexFn {
     }
 }
 
-fn literal_to_value(lv: &LiteralValue) -> Value {
-    match lv {
-        LiteralValue::Int(n) => Value::U64(*n as u64),
-        LiteralValue::UInt(n) => Value::U64(*n),
-        LiteralValue::Float(f) => Value::F64(*f),
-        LiteralValue::String(s) => Value::Str(Arc::from(s.as_str())),
-        LiteralValue::Bool(b) => Value::Bool(*b),
-        LiteralValue::Json(j) => Value::Json(Arc::new(j.clone())),
+/// The values a literal list binds, each of the list's one kind
+/// ([`LiteralValue::list_kind`]): an integer among floats is the float
+/// of its value, a nonnegative integer beside a negative one is that
+/// `i64`, and a `bool` among numbers is `0` or `1`. A list whose kind
+/// is refused (the `for` lowering refuses it before any traversal
+/// opens) binds each value as itself.
+pub(crate) fn literal_values(values: &[LiteralValue]) -> Vec<Value> {
+    let kind = LiteralValue::list_kind(values).ok().flatten();
+    values.iter().map(|v| literal_value_as(v, kind)).collect()
+}
+
+/// `lv` as a value of `kind`, or as itself when `kind` is `None` or is
+/// not a kind it converts to.
+fn literal_value_as(lv: &LiteralValue, kind: Option<LiteralKind>) -> Value {
+    let int = |v: &LiteralValue| -> Option<i128> {
+        match v {
+            LiteralValue::Int(n) => Some(i128::from(*n)),
+            LiteralValue::UInt(n) => Some(i128::from(*n)),
+            LiteralValue::Bool(b) => Some(i128::from(*b)),
+            _ => None,
+        }
+    };
+    match (kind, lv) {
+        (Some(LiteralKind::F64), LiteralValue::Float(f)) => Value::F64(*f),
+        (Some(LiteralKind::F64), v) if int(v).is_some() => {
+            Value::F64(int(v).unwrap_or_default() as f64)
+        }
+        (Some(LiteralKind::I64), v) if int(v).is_some() => {
+            Value::I64(int(v).unwrap_or_default() as i64)
+        }
+        (Some(LiteralKind::U64), v) if int(v).is_some() => {
+            Value::U64(int(v).unwrap_or_default() as u64)
+        }
+        (_, LiteralValue::Int(n)) if *n < 0 => Value::I64(*n),
+        (_, LiteralValue::Int(n)) => Value::U64(*n as u64),
+        (_, LiteralValue::UInt(n)) => Value::U64(*n),
+        (_, LiteralValue::Float(f)) => Value::F64(*f),
+        (_, LiteralValue::String(s)) => Value::Str(Arc::from(s.as_str())),
+        (_, LiteralValue::Bool(b)) => Value::Bool(*b),
+        (_, LiteralValue::Json(j)) => Value::Json(Arc::new(j.clone())),
+    }
+}
+
+/// Value `i` of the integer range from `lo` by `step`, of the range's
+/// kind ([`Source::int_range_kind`]): an `i64` for a range with a
+/// negative bound, a `u64` otherwise. `i` is below the range's length
+/// ([`int_range_len`]), so the value is between its bounds.
+pub(crate) fn int_range_value(kind: Option<LiteralKind>, lo: i64, step: i64, i: u64) -> Value {
+    let v = (i128::from(lo) + i128::from(i) * i128::from(step)) as i64;
+    match kind {
+        Some(LiteralKind::I64) => Value::I64(v),
+        _ => Value::U64(v as u64),
     }
 }
 

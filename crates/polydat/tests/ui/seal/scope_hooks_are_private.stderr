@@ -1,0 +1,10 @@
+error[E0624]: method `replace_transit_cells` is private
+  --> tests/ui/seal/scope_hooks_are_private.rs:12:12
+   |
+12 |     kernel.replace_transit_cells(Vec::new());
+   |            ^^^^^^^^^^^^^^^^^^^^^ private method
+   |
+  ::: $WORKSPACE/crates/polydat-core/src/kernel/state.rs
+   |
+   |     pub(crate) fn replace_transit_cells(&mut self, cells: Vec<SharedCellEntry>) {
+   |     --------------------------------------------------------------------------- private method defined here

@@ -11,6 +11,7 @@
 use polydat::ast::{ReflectedValue, Value};
 use polydat::derive_support::Ext;
 use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::kernel::Kernel as _;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Span {
@@ -332,7 +333,7 @@ fn fallible_and_tuple_nodes_agree_between_interpreter_closures_and_hybrid() {
     ];
     for cycle in 0..64u64 {
         p1.set_inputs(&[cycle]);
-        let want: Vec<(polydat::ast::PortType, String)> = outputs
+        let want: Vec<(Option<polydat::ast::PortType>, String)> = outputs
             .iter()
             .map(|o| {
                 let v = p1.pull_ref(o);
@@ -469,7 +470,7 @@ fn externs_agree_between_interpreter_closures_hybrid_and_native() {
         }
         for cycle in [0u64, 1, 1, 2, 2, 0] {
             p1.set_inputs(&[cycle]);
-            let want: Vec<(polydat::ast::PortType, String)> = read
+            let want: Vec<(Option<polydat::ast::PortType>, String)> = read
                 .iter()
                 .map(|o| {
                     let v = p1.pull(o);
@@ -531,7 +532,7 @@ fn an_extern_set_to_the_wrong_type_is_refused_by_name() {
         .set_input("nope", Value::U64(1))
         .expect_err("no such extern");
     match &err {
-        polydat::kernel::WriteError::UnknownWire { key, known } => {
+        polydat::kernel::WriteError::UnknownWire { name: key, known } => {
             assert_eq!(key, "nope");
             // The error carries what the caller could have meant.
             assert!(known.iter().any(|n| n == "scale"), "{known:?}");
@@ -574,7 +575,7 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
         }
         for cycle in [0u64, 1, 1, 2, 2, 0] {
             p1.set_inputs(&[cycle]);
-            let want: Vec<(polydat::ast::PortType, String)> = all
+            let want: Vec<(Option<polydat::ast::PortType>, String)> = all
                 .iter()
                 .map(|o| {
                     let v = p1.pull(o);
@@ -607,7 +608,7 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
         }
         for cycle in [0u64, 1, 1, 2, 2, 0] {
             p1.set_inputs(&[cycle]);
-            let want: Vec<(polydat::ast::PortType, String)> = read
+            let want: Vec<(Option<polydat::ast::PortType>, String)> = read
                 .iter()
                 .map(|o| {
                     let v = p1.pull(o);

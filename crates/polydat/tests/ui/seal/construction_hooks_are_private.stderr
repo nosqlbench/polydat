@@ -1,0 +1,12 @@
+error[E0624]: method `mark_inherited_outputs` is private
+  --> tests/ui/seal/construction_hooks_are_private.rs:12:12
+   |
+12 |       kernel.mark_inherited_outputs(vec!["cycle".to_string()]);
+   |              ^^^^^^^^^^^^^^^^^^^^^^ private method
+   |
+  ::: $WORKSPACE/crates/polydat-core/src/kernel/state.rs
+   |
+   | /     pub(crate) fn mark_inherited_outputs<I>(&mut self, names: I)
+   | |     where
+   | |         I: IntoIterator<Item = String>,
+   | |_______________________________________- private method defined here

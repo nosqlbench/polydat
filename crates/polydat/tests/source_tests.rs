@@ -19,6 +19,7 @@
 use polydat::ast::Value;
 use polydat::dsl::compile::compile_polydat_interpreter;
 use polydat::iteration::source::{DataSourceFactory, RangeSourceFactory, SourceItem};
+use polydat::kernel::Kernel as _;
 use std::sync::Arc;
 use std::thread;
 

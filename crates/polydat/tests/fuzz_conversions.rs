@@ -876,7 +876,7 @@ fn a_converter_agrees_with_to_port(shard: usize) {
     // The narrow types are held in their carriers, so the values have
     // fewer variants than the paths have types.
     let variants: std::collections::HashSet<PortType> =
-        samples.iter().map(Value::port_type).collect();
+        samples.iter().filter_map(Value::port_type).collect();
     assert!(
         samples.len() > 300 && variants.len() >= 15,
         "{} sample values of {} variants: is the table reachable?",

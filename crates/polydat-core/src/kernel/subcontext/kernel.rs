@@ -28,8 +28,8 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use crate::ast::{PortType, Value};
-use crate::kernel::{Kernel, PolydatKernel, SharedCell};
+use crate::ast::Value;
+use crate::kernel::{Kernel, PolydatKernel};
 
 use super::builder::{ParentView, SubcontextBuilder};
 use super::error::{ContractViolation, SourceContext};
@@ -86,76 +86,12 @@ impl<M> std::fmt::Debug for ScopeKernel<M> {
     }
 }
 
-/// One shared cell visible at a parent scope, reified for
-/// transitive cross-binding. Returned by
-/// [`ScopeKernel::shared_cells_in_scope`].
-///
-/// Carries the name a child must use to bind to the cell,
-/// the port type (so Rule 2 / `extern` synthesis at finalize
-/// can declare a typed input slot), and the cell handle (so
-/// spawn can attach it to the child's matching input).
-///
-/// "In scope" semantics: a cell visible at the parent is one
-/// the parent itself can read or write at this scope —
-/// covering both:
-///
-/// 1. Cells the parent declared via its own program
-///    (`shared X := <init>` produces a cell-bound input slot).
-/// 2. Cells inherited from the parent's own ancestors
-///    (attached during the parent's spawn). Without this
-///    case, a `shared` cell at the workload root would not
-///    propagate to grand-children whose immediate parent's
-///    body never references the name.
-///
-/// Both cases are answered by walking the parent's input
-/// slots and reading `PolydatState::shared_cell` for each (see
-/// `PolydatKernel::shared_cells_in_scope`).
-#[derive(Clone)]
-pub struct SharedCellInScope {
-    /// The binding's name.
-    pub name: String,
-    /// The cell.
-    pub cell: SharedCell,
-}
-
-impl SharedCellInScope {
-    /// The type of the cell, which it was made with and keeps for life
-    /// (scope_model.md §6.1).
-    pub fn port_type(&self) -> PortType {
-        self.cell.port_type()
-    }
-
-    /// Publish `value` to the cell as a host's write, held to the cell's
-    /// type and naming this binding in a refusal
-    /// ([`SharedCellInner::publish`](crate::kernel::SharedCellInner::publish)).
-    pub fn publish(&self, value: crate::ast::Value) -> Result<u64, crate::kernel::WriteError> {
-        self.cell.publish(&self.name, value)
-    }
-}
-
-impl std::fmt::Debug for SharedCellInScope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedCellInScope")
-            .field("name", &self.name)
-            .field("port_type", &self.port_type())
-            .finish()
-    }
-}
-
 impl<M> ScopeKernel<M> {
     /// Enumerate every shared cell visible at this scope: the
     /// kernel's [`Kernel::cells_in_scope`], its own and those it
     /// carries for its descendants.
-    pub fn shared_cells_in_scope(&self) -> Vec<SharedCellInScope> {
-        let inner = self.lock_inner();
-        inner
-            .cells_in_scope()
-            .into_iter()
-            .map(|e| SharedCellInScope {
-                name: e.name,
-                cell: e.cell,
-            })
-            .collect()
+    pub fn shared_cells_in_scope(&self) -> Vec<crate::kernel::SharedCellEntry> {
+        self.lock_inner().cells_in_scope()
     }
 
     /// Internal constructor — only the spawn path and
@@ -537,23 +473,19 @@ impl<'a> PolydatMatterBuilder<'a> {
 
     /// Validate and produce typed matter. Errors when zero or
     /// more than one input form is configured.
-    pub fn build(self) -> Result<PolydatMatter<'a>, String> {
-        let forms = [
-            self.body.is_some(),
-            self.statements.is_some(),
-            self.program.is_some(),
-        ];
-        let count = forms.iter().filter(|x| **x).count();
-        if count == 0 {
-            return Err(
-                "PolydatMatter::builder: no input form set (use .source / .statements / .program)"
-                    .into(),
-            );
-        }
-        if count > 1 {
-            return Err(
-                "PolydatMatter::builder: multiple input forms set; choose exactly one".into(),
-            );
+    pub fn build(self) -> Result<PolydatMatter<'a>, super::MatterError> {
+        let forms: Vec<&'static str> = [
+            (self.body.is_some(), "source"),
+            (self.statements.is_some(), "statements"),
+            (self.program.is_some(), "program"),
+        ]
+        .into_iter()
+        .filter_map(|(set, form)| set.then_some(form))
+        .collect();
+        match forms.len() {
+            0 => return Err(super::MatterError::NoForm),
+            1 => {}
+            _ => return Err(super::MatterError::MultipleForms { forms }),
         }
         let label = self.label.unwrap_or_else(|| "(matter)".to_string());
         let inner = if let Some(body) = self.body {
@@ -694,7 +626,9 @@ fn enforce_l2f_strict(
     let consts: Vec<String> = child
         .output_names()
         .into_iter()
-        .filter(|n| child.output_modifier(n).is_const() && !n.starts_with("__init_"))
+        .filter(|n| {
+            child.output_modifier(n).is_some_and(|m| m.is_const()) && !n.starts_with("__init_")
+        })
         .collect();
     let bindings: Vec<String> = consts
         .into_iter()

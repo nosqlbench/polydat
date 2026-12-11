@@ -28,6 +28,7 @@ use super::common;
 
 use polydat::ast::{Purity, Slot, Value};
 use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::kernel::Kernel as _;
 
 /// The corners of a `u64` coordinate: zero, the small integers a
 /// node treats specially, each power of two and its neighbours, the
@@ -145,7 +146,7 @@ fn canonical(v: &Value) -> String {
         Value::VecI64(v) => format!("vec_i64:{:?}", v.as_slice()),
         Value::VecStr(v) => format!("vec_str:{:?}", v.as_slice()),
         Value::Ext(_) | Value::Handle(_) | Value::Dataset(_) => {
-            format!("{}:{}", v.port_type(), v.to_display_string())
+            format!("{}:{}", v.type_name(), v.to_display_string())
         }
         Value::None => "none".into(),
     }
@@ -156,15 +157,6 @@ fn payload_text(p: Box<dyn std::any::Any + Send>) -> String {
         .cloned()
         .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_default()
-}
-
-/// A failure message without its `panicked at` line, which names the
-/// code that raised the panic and so differs by engine.
-fn without_location(msg: &str) -> String {
-    msg.lines()
-        .filter(|l| !l.trim_start().starts_with("↳ panicked at"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// One evaluation's outputs, or the failure it raised.
@@ -294,7 +286,7 @@ fn compare_at(
                 }
             }
             (Err(want), Err(got)) => {
-                if without_location(&got) != without_location(want) {
+                if got != *want {
                     disagreements.push(format!(
                         "  {name} on {}: at {label} fails differently:\n    interpreter: {}\n    {}: {}",
                         engine.name(),

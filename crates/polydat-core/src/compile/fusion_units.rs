@@ -207,6 +207,12 @@ pub(crate) fn convex_pieces(
 /// convex is walked in to split it, and it decides which ready unit goes
 /// first, so a graph already in a good order keeps it. `inputs[i]` are
 /// the kernel inputs node `i` reads, by any consistent id.
+/// `settled[i]` says node `i` is compile-constant: folded at build, so
+/// it never runs per cycle and its value is always there, as a kernel
+/// input's is (an empty slice says no node is). `quiet[i]` says node
+/// `i` answers a value for every input, never failing and never
+/// answering `None` (an empty slice says none does).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_units(
     preds: &[Vec<usize>],
     inputs: &[Vec<usize>],
@@ -214,6 +220,8 @@ pub(crate) fn plan_units(
     class: &[u64],
     rank: &[usize],
     lump: &dyn Fn(u64) -> bool,
+    settled: &[bool],
+    quiet: &[bool],
 ) -> UnitPlan {
     let n = preds.len();
     let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -256,11 +264,24 @@ pub(crate) fn plan_units(
     // own for one copy. It joins the first unit of its class that reads
     // one of the same inputs: no path can leave that unit through it
     // and return, so the unit stays convex, and a pull of the unit's
-    // outputs pays one copy more.
+    // outputs pays one copy more. A compile-constant producer counts
+    // as an input here (`settled`): it never runs per cycle, so a leaf
+    // such as `f == 0.0`, which reads the folded `0.0`, is as alone as
+    // one that reads only `f`, and joins the unit over `f` the same way.
+    //
+    // A unit runs whole, so a pull of the leaf runs the unit's other
+    // members, and a pull of one of them runs the leaf, though neither
+    // feeds the other. The leaf joins only where every node of the
+    // joined unit is `quiet`: one that could fail or answer `None`
+    // would fail, or be refused on pure native, a pull that does not
+    // read it, where the interpreter evaluates the pull's cone alone.
+    let is_settled = |p: usize| settled.get(p).copied().unwrap_or(false);
+    let is_quiet = |p: usize| quiet.get(p).copied().unwrap_or(false);
     let mut moved = false;
     for m in 0..n {
         if !fusible[m]
-            || !preds[m].is_empty()
+            || !is_quiet(m)
+            || !preds[m].iter().all(|&p| is_settled(p))
             || !consumers[m].is_empty()
             || inputs[m].is_empty()
             || units[unit_of[m]].len() != 1
@@ -275,6 +296,7 @@ pub(crate) fn plan_units(
                 t != home
                     && !members.is_empty()
                     && fusible[members[0]]
+                    && members.iter().all(|&x| is_quiet(x))
                     && class[members[0]] == class[m]
                     && members
                         .iter()
@@ -355,6 +377,9 @@ pub(crate) fn plan_units(
 mod tests {
     use super::*;
 
+    /// Every node answers for every input, as the tests below assume.
+    const ALL_QUIET: [bool; 8] = [true; 8];
+
     fn plan(preds: Vec<Vec<usize>>, fusible: Vec<bool>) -> UnitPlan {
         let n = preds.len();
         plan_units(
@@ -364,6 +389,8 @@ mod tests {
             &vec![0; n],
             &(0..n).collect::<Vec<_>>(),
             &|_| false,
+            &[],
+            &ALL_QUIET,
         )
     }
 
@@ -420,6 +447,8 @@ mod tests {
             &[0; 6],
             &[0, 1, 2, 3, 4, 5],
             &|_| false,
+            &[],
+            &ALL_QUIET,
         );
         assert_eq!(p.unit_of[0], p.unit_of[4], "0 and 4 fuse across the chain");
         assert_ne!(p.unit_of[0], p.unit_of[5], "5 is where the path returns");
@@ -446,11 +475,51 @@ mod tests {
             &[0; 5],
             &[0, 1, 2, 3, 4],
             &|_| false,
+            &[],
+            &ALL_QUIET,
         );
         assert_eq!(p.units.len(), 2, "{:?}", p.units);
         assert_eq!(p.unit_of[2], p.unit_of[0]);
         assert_eq!(p.unit_of[3], p.unit_of[0]);
         assert_ne!(p.unit_of[4], p.unit_of[0]);
+    }
+
+    /// A leaf that reads a compile-constant node beside an input, such as
+    /// `b := !f` (`f64_eq(f, 0.0)`), joins the unit over that input as a
+    /// leaf reading the input alone does: the constant never runs per
+    /// cycle, so nothing requires it to be a unit of its own.
+    #[test]
+    fn a_leaf_reading_a_constant_joins_a_unit_over_its_input() {
+        // 0: constant; 1: reads input 0; 2: reads node 1; 3: leaf
+        // reading input 0 and the constant 0.
+        let preds = vec![vec![], vec![], vec![1], vec![0]];
+        let inputs = vec![vec![], vec![0], vec![], vec![0]];
+        let class = [1, 0, 0, 0];
+        let p = plan_units(
+            &preds,
+            &inputs,
+            &[true; 4],
+            &class,
+            &[0, 1, 2, 3],
+            &|c| c == 1,
+            &[true, false, false, false],
+            &[true; 4],
+        );
+        assert_eq!(p.unit_of[3], p.unit_of[1], "{:?}", p.units);
+        assert_ne!(p.unit_of[0], p.unit_of[1]);
+        assert_eq!(p.units.len(), 2, "{:?}", p.units);
+        // Without the constant settled, the leaf stays alone.
+        let alone = plan_units(
+            &preds,
+            &inputs,
+            &[true; 4],
+            &class,
+            &[0, 1, 2, 3],
+            &|c| c == 1,
+            &[],
+            &[true; 4],
+        );
+        assert_eq!(alone.units.len(), 3, "{:?}", alone.units);
     }
 
     /// Nodes of different classes never share a unit.
@@ -464,6 +533,8 @@ mod tests {
             &[0, 1],
             &[0, 1],
             &|_| false,
+            &[],
+            &ALL_QUIET,
         );
         assert_eq!(p.units.len(), 2);
     }
@@ -489,6 +560,8 @@ mod tests {
             &class,
             &[0, 1, 2, 3, 4, 5],
             &|_| false,
+            &[],
+            &ALL_QUIET,
         );
         assert_eq!(p.units.len(), 3, "{:?}", p.units);
         assert_eq!(p.unit_of[0], p.unit_of[2]);

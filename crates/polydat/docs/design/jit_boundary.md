@@ -72,7 +72,7 @@ bare when it cannot.
 
 ## Why predicate violations are a problem at this boundary
 
-The library's predicates (`is_positive`, `in_range`, `is_one_of`;
+The library's assertions (`assert_positive`, `assert_in_range`, `assert_one_of`;
 [Library Catalog](library_catalog.md)) lower natively and can fail
 during evaluation. When one fails, the native code calls an extern
 helper (`jit_is_positive_fail`, `jit_in_range_fail`,
@@ -358,7 +358,7 @@ the return is unreachable.
 A named lowering computes the bits the node's body computes, not a
 value near them. Where Cranelift's instruction differs from the Rust
 operation the body uses, the lowering spells the body's operation out
-or calls it: `f64::round` rounds half away from zero, so `round_to_u64`,
+or calls it: `f64::round` rounds half away from zero, so `round_u64`,
 `round_u64`, and `quantize` truncate and step by a signed one where the
 fraction reaches a half rather than using `nearest`, which rounds to
 even; `f64::clamp` keeps a negative zero and a NaN, so `clamp_f64`,
@@ -413,7 +413,7 @@ helper:
 ```rust
 extern "C" fn jit_in_range_fail(value: u64, lo: u64, hi: u64) -> u64 {
     jit_violation_longjmp(
-        format!("in_range: value {value} outside [{lo}, {hi}]"),
+        format!("assert_in_range: value {value} outside [{lo}, {hi}]"),
     );
 }
 ```
@@ -429,15 +429,15 @@ like a predicate violation on the interpreter or the closure tier:
   works.
 - `std::panic::catch_unwind` catches the panic and returns `Err`.
 - The panic message contains the violating value (and, for
-  `in_range`, the configured bounds), enriched with the node and its
+  `assert_in_range`, the configured bounds), enriched with the node and its
   inputs as above.
 - The kernel remains usable after the panic is caught. The failing
   step leaves the slot buffer partially written, and later
   evaluations overwrite it.
 
-The helper ABI passes the `is_positive` control name and the
-`is_one_of` allowed set as stable pointers into node metadata, and
-passes `in_range`'s numeric bounds as arguments. These values remain
+The helper ABI passes the `assert_positive` control name and the
+`assert_one_of` allowed set as stable pointers into node metadata, and
+passes `assert_in_range`'s numeric bounds as arguments. These values remain
 valid for the compiled kernel lifetime because the native core and the
 cone node retain the originating nodes.
 

@@ -71,6 +71,12 @@ pub fn header(format: EmitFormat, names: &[&str]) -> Option<String> {
 /// `inf`, `-inf`) is `null`, alone or in a list (`ast::float_json`). A
 /// `map`, `csv` or `text` row writes each value's text, where such a
 /// float is `NaN`, `inf` or `-inf`.
+///
+/// A value that is not there (`None`) is written as each format writes
+/// absence, so the row is written and never told apart from a present
+/// value by guessing: `jsonl` writes `null`; `csv` an empty field, where
+/// an empty string is the quoted `""`; `map` leaves the `name=` pair
+/// out; and `text` writes an empty line.
 pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> String {
     match format {
         EmitFormat::Text => values
@@ -81,12 +87,16 @@ pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> Strin
         EmitFormat::Map => names
             .iter()
             .zip(values)
+            .filter(|(_, v)| !matches!(v, Value::None))
             .map(|(n, v)| format!("{n}={}", v.to_display_string()))
             .collect::<Vec<_>>()
             .join(" "),
         EmitFormat::Csv => values
             .iter()
-            .map(|v| csv_cell(&v.to_display_string()))
+            .map(|v| match v {
+                Value::None => String::new(),
+                v => csv_cell(&v.to_display_string()),
+            })
             .collect::<Vec<_>>()
             .join(","),
         EmitFormat::Jsonl => {
@@ -99,8 +109,11 @@ pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> Strin
     }
 }
 
+/// A present value's CSV field: quoted when it holds a comma, a quote
+/// or a newline, and when it is empty, so the empty string is `""` and
+/// an empty field is a value that is not there.
 fn csv_cell(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+    if s.is_empty() || s.contains([',', '"', '\n']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -118,10 +131,15 @@ pub fn take_rows() -> Vec<String> {
 /// is built rather than read as `map`;
 /// `names` is the comma-separated list of wire names in the same order
 /// as the variadic values.
+///
+/// The node accepts `None` (none_semantics.md, "Side channels"): a
+/// value that is not there is written as the format writes absence
+/// ([`render_row`]), so a cycle whose row holds one still emits its row.
 #[polydat::polydat_node(
     category = Diagnostic,
     purity = SideChannel(Other),
     variadic_min = 0,
+    accepts_none,
     validate = emit_row_validate
 )]
 fn emit_row(format: Const<&str>, names: Const<&str>, values: &[Value]) -> u64 {
@@ -202,6 +220,28 @@ mod tests {
             render_row(EmitFormat::Csv, &names[..4], &vals[..4]),
             "NaN,inf,-inf,-0.0"
         );
+    }
+
+    /// A value that is not there is written as each format writes
+    /// absence, and the row is written: `null` in `jsonl`, an empty
+    /// field in `csv` (the empty string being `""`), the pair left out
+    /// in `map`, and an empty line in `text`.
+    #[test]
+    fn a_none_value_is_written_as_absence_and_the_row_is_kept() {
+        let vals = [Value::U64(1), Value::None, Value::Str("".into())];
+        let names = ["a", "b", "c"];
+        assert_eq!(
+            render_row(EmitFormat::Jsonl, &names, &vals),
+            r#"{"a":1,"b":null,"c":""}"#
+        );
+        assert_eq!(render_row(EmitFormat::Csv, &names, &vals), r#"1,,"""#);
+        assert_eq!(render_row(EmitFormat::Map, &names, &vals), "a=1 c=");
+        assert_eq!(render_row(EmitFormat::Text, &names[1..2], &vals[1..2]), "");
+        let node = EmitRow::new("jsonl".to_string(), "x".to_string(), 1);
+        assert!(node.accepts_none_inputs());
+        let mut out = [Value::None];
+        node.eval(&[Value::None], &mut out);
+        assert_eq!(take_rows(), vec![r#"{"x":null}"#.to_string()]);
     }
 
     #[test]

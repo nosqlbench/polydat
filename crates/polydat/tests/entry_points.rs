@@ -321,7 +321,7 @@ fn the_pure_tier_names_itself_and_refuses_the_modes_it_lacks() {
 /// run over the same buffer to reach the same rule.
 #[test]
 fn every_engine_folds_its_constants_at_build() {
-    let src = "input cycle: u64\nn := mod_wire(10, 0)\nv := n + cycle\n";
+    let src = "input cycle: u64\nn := to_i64(18446744073709551615)\nv := n + 1\n";
     for engine in engines() {
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             compile_polydat_with(src, engine).map(|k| k.engine())
@@ -329,7 +329,7 @@ fn every_engine_folds_its_constants_at_build() {
         .unwrap_or_else(|_| panic!("{engine}: a build failure is an error, never a panic"));
         match built {
             Err(KernelError::ConstantFold { reason }) => assert!(
-                reason.contains("zero") && reason.contains("mod_wire"),
+                reason.contains("i64::MAX") && reason.contains("to_i64"),
                 "{engine}: the message carries the node's own failure: {reason}",
             ),
             other => panic!(
@@ -341,7 +341,7 @@ fn every_engine_folds_its_constants_at_build() {
     // The same node with the divisor on a wire is not a constant, so
     // nothing runs it at build and every engine accepts the program.
     // The rule is about what is knowable at build, not about the node.
-    let dynamic = "input cycle: u64\nn := mod_wire(10, cycle)\n";
+    let dynamic = "input cycle: u64\nn := to_i64(cycle)\n";
     for engine in engines() {
         assert!(
             compile_polydat_with(dynamic, engine).is_ok(),

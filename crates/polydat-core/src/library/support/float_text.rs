@@ -80,6 +80,12 @@ pub fn write_shortest_or_null<W: fmt::Write>(
     if !f.is_finite() {
         return write_non_finite(f, json(), out);
     }
+    // A whole number below 1e16 is its integer digits and `.0`, as
+    // `Debug` lays it out, `-0.0` included: no shortest-digit search
+    // is needed for it.
+    if f.fract() == 0.0 && f.abs() < 1e16 {
+        return write_whole(f, out);
+    }
     let mut buf = ryu::Buffer::new();
     let text = buf.format_finite(f);
     if shortest_is_tie(f, text) {
@@ -101,6 +107,30 @@ pub fn write_shortest_or_null<W: fmt::Write>(
         out.write_str(&digits[1..])?;
     }
     out.write_str("e-5")
+}
+
+/// A whole `f` below 1e16 in magnitude as `Debug` writes it: its sign,
+/// its integer digits and `.0`. Kept out of line, so the writer it is
+/// called from stays the size its callers inline.
+#[inline(never)]
+fn write_whole<W: fmt::Write>(f: f64, out: &mut W) -> fmt::Result {
+    if f.is_sign_negative() {
+        out.write_char('-')?;
+    }
+    // Below 1e16 the magnitude is an exact `u64`.
+    let mut n = f.abs() as u64;
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.write_str(std::str::from_utf8(&buf[i..]).expect("ascii digits"))?;
+    out.write_str(".0")
 }
 
 /// Whether the shortest digits of finite, non-zero `f` are a tie: the

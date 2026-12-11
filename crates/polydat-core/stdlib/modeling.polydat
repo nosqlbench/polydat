@@ -20,7 +20,7 @@ bimodal_latency(input: u64, fast_ms: f64, fast_std: f64, slow_ms: f64, slow_std:
     is_slow := unfair_coin(input, slow_pct)
     fast := clamp_f64(icd_normal(unit_interval(hash(input)), fast_ms, fast_std), 0.1, 999999.0)
     slow := clamp_f64(icd_normal(unit_interval(hash(hash(input))), slow_ms, slow_std), 0.1, 999999.0)
-    latency_ms := select(is_slow, slow, fast)
+    latency_ms := if(is_slow, slow, fast)
 }
 
 // Full service model: bimodal latency + path-dependent errors.
@@ -28,7 +28,7 @@ service_model(input: u64, fast_ms: f64, slow_ms: f64, slow_pct: f64, error_pct: 
     is_slow := unfair_coin(input, slow_pct)
     fast := clamp_f64(icd_normal(unit_interval(hash(input)), fast_ms, 0.5), 0.1, 999999.0)
     slow := clamp_f64(icd_normal(unit_interval(hash(hash(input))), slow_ms, 5.0), 0.1, 999999.0)
-    latency_ms := select(is_slow, slow, fast)
+    latency_ms := if(is_slow, slow, fast)
     fast_err := unfair_coin(hash(input), error_pct)
     slow_err := unfair_coin(hash(hash(input)), error_pct)
     is_error := select(is_slow, slow_err, fast_err)

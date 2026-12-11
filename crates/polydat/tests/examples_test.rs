@@ -9,6 +9,7 @@
 //! by direct parsing of the .polydat files.
 
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
+use polydat::kernel::Kernel as _;
 use polydat::library::arithmetic::{Add, Div, Interleave, MixedRadix, Mod};
 use polydat::library::hash::{Hash, HashRange};
 

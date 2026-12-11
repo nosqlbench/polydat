@@ -447,6 +447,28 @@ impl HybridCore {
         self.steps[self.cur_step].failing_node(&self.buffer, self.tracker)
     }
 
+    /// The slots step `i` reads, for the failure path
+    /// (`settle_failure`).
+    fn step_input_slots(&self, i: usize) -> &[usize] {
+        self.steps[i].input_slots()
+    }
+
+    /// The slots step `i` writes, for the failure path.
+    fn step_output_slots(&self, i: usize) -> &[usize] {
+        self.steps[i].output_slots()
+    }
+
+    /// The first program node of step `i` in the canonical order, for
+    /// the failure path: a closure's own node, or a segment's first
+    /// member.
+    fn step_first_node(&self, i: usize) -> usize {
+        match &self.steps[i] {
+            #[cfg(feature = "jit")]
+            HybridStep::Jit(seg) => seg.nodes.iter().copied().min().unwrap_or(usize::MAX),
+            HybridStep::Closure(cs) => cs.node,
+        }
+    }
+
     /// The steps of `order` that have not run in the round, in order:
     /// under the mask while a slot may hold `None` ([`Self::masked`]),
     /// and on the none-free path otherwise, chosen once for the order
@@ -1230,6 +1252,11 @@ pub(crate) fn build_hybrid(
         &class,
         &rank,
         &|c| c & 1 == 1,
+        &constant,
+        &classifications
+            .iter()
+            .map(|(op, _, _)| op.cannot_fail())
+            .collect::<Vec<_>>(),
     );
     // The regions, in step order.
     let mut groups: Vec<(crate::RegionKind, Vec<usize>)> = Vec::new();

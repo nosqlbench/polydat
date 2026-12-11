@@ -7,6 +7,8 @@
 //! here, in the same words, and a change to one is a change to both.
 
 /// `src/lib.rs`, "From DSL source".
+use polydat::kernel::Kernel as _;
+
 #[test]
 fn from_dsl_source() {
     use polydat::dsl::compile_polydat_kernel;

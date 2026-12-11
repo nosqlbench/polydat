@@ -7,7 +7,10 @@
 //! Each takes one wire input, emits a single diag line at the named
 //! level containing the value's display form read by the type its wire
 //! declares (an `f32` 1.5 is `1.5`, not the integer its bit pattern
-//! is), and returns the input unchanged. The pass-through return value lets workloads insert
+//! is), and returns the input unchanged. Each accepts `None`: a value
+//! that is not there, an unset extern or an interpolation over one, is
+//! logged as `None` and passed on as `None` (none_semantics.md, "Side
+//! channels"). The pass-through return value lets workloads insert
 //! logging into a binding chain without restructuring:
 //!
 //! ```yaml
@@ -28,9 +31,18 @@ use crate::ast::Value;
 use crate::derive_support::DeclaredValue;
 
 /// Log `<fn_name>: <value>` at `level`, the value written as
-/// [`DeclaredValue::to_display_string`] writes it.
+/// [`DeclaredValue::to_display_string`] writes it, and a value that is
+/// not there written `None`.
+///
+/// A log node accepts `None` (none_semantics.md, "Side channels"): it
+/// is how a program shows that a value is absent, so it runs over one,
+/// writes `None`, never the empty text a present empty string writes,
+/// and passes the `None` on.
 fn log_at(level: crate::library::support::audit::LogLevel, fn_name: &str, value: &DeclaredValue) {
-    let msg = format!("{fn_name}: {}", value.to_display_string());
+    let msg = match value.value() {
+        Value::None => format!("{fn_name}: None"),
+        _ => format!("{fn_name}: {}", value.to_display_string()),
+    };
     crate::library::support::audit::log(level, &msg);
 }
 

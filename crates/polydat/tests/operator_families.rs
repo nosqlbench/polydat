@@ -132,8 +132,45 @@ const INTEGER_OUTPUTS: [(&str, &str); 12] = [
     ("o_if", "if"),
 ];
 
+/// Whether one of `x` and `y` is a `bool` and the other a number: a
+/// comparison of the two is of two kinds, which polydat_grammar.md §7
+/// refuses, so the comparisons are left out of their program and
+/// checked refused ([`comparisons_refused`]).
+fn mixes_bool(x: Kind, y: Kind) -> bool {
+    (x.ty == "bool") != (y.ty == "bool")
+}
+
+/// Whether `line`, a binding of a body, is one of its comparisons.
+fn is_comparison(line: &str) -> bool {
+    ["o_lt", "o_ge", "o_eq"]
+        .iter()
+        .any(|c| line.starts_with(&format!("{c} :=")))
+}
+
+/// `body` over `x` and `y`: without its comparisons where they mix a
+/// `bool` and a number.
+fn body_over(x: Kind, y: Kind, body: &str) -> String {
+    body.lines()
+        .filter(|l| !(mixes_bool(x, y) && is_comparison(l)))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// A comparison of a `bool` with a number is refused when the program
+/// is built, naming both types, on every engine: values of two kinds are
+/// never equal, and have no order (polydat_grammar.md §7).
+fn comparisons_refused(x: Kind, y: Kind) {
+    for op in ["<", ">=", "=="] {
+        let text = refusal(&program(x, y, &format!("o := a {op} b\n")));
+        assert!(
+            text.contains(&format!("compares a {} with a {}", x.ty, y.ty)),
+            "{op}: {text}"
+        );
+    }
+}
+
 /// Run `src` on every engine at cycles `0..4`, holding each output of
-/// [`INTEGER_OUTPUTS`] to `want`.
+/// [`INTEGER_OUTPUTS`] that `src` binds to `want`.
 fn check(src: &str, want: impl Fn(&str, u64) -> Value) {
     for engine in engines() {
         let mut k: Box<dyn Kernel> =
@@ -141,6 +178,9 @@ fn check(src: &str, want: impl Fn(&str, u64) -> Value) {
         for cycle in 0..4u64 {
             k.set_inputs(&[cycle]);
             for (name, _) in INTEGER_OUTPUTS {
+                if !src.contains(&format!("\n{name} :=")) {
+                    continue;
+                }
                 assert_eq!(
                     k.pull(name),
                     want(name, cycle),
@@ -166,6 +206,9 @@ fn check_native(src: &str, prefix: &str) {
         let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         for (name, op) in INTEGER_OUTPUTS {
+            if !src.contains(&format!("\n{name} :=")) {
+                continue;
+            }
             let (_, region) = regions
                 .region_of_output(name)
                 .unwrap_or_else(|| panic!("{engine}: no region for `{name}`"));
@@ -204,7 +247,10 @@ fn unsigned_integers_and_bools_compute_in_u64_on_every_engine() {
                 continue;
             }
             let (a, b) = (x.value as u64, y.value as u64);
-            let src = program(x, y, INTEGER_BODY);
+            let src = program(x, y, &body_over(x, y, INTEGER_BODY));
+            if mixes_bool(x, y) {
+                comparisons_refused(x, y);
+            }
             check(&src, |name, cycle| match name {
                 "o_add" => Value::U64(a.wrapping_add(b)),
                 "o_sub" => Value::U64(a.wrapping_sub(b)),
@@ -251,7 +297,10 @@ fn signed_integers_compute_in_i64_on_every_engine() {
     }
     for (x, y) in pairs {
         let (a, b) = (x.value as i64, y.value as i64);
-        let src = program(x, y, INTEGER_BODY);
+        let src = program(x, y, &body_over(x, y, INTEGER_BODY));
+        if mixes_bool(x, y) {
+            comparisons_refused(x, y);
+        }
         check(&src, |name, cycle| match name {
             "o_add" => Value::I64(a.wrapping_add(b)),
             "o_sub" => Value::I64(a.wrapping_sub(b)),
@@ -326,8 +375,15 @@ fn a_float_makes_it_f64_on_every_engine() {
         let src = program(
             x,
             y,
-            "o_add := a + b\no_mul := a * b\no_lt := a < b\no_if := if(cycle > 1, a, b)\n",
+            &body_over(
+                x,
+                y,
+                "o_add := a + b\no_mul := a * b\no_lt := a < b\no_if := if(cycle > 1, a, b)\n",
+            ),
         );
+        if mixes_bool(x, y) {
+            comparisons_refused(x, y);
+        }
         for engine in engines() {
             let mut k = compile_polydat_with(&src, engine)
                 .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
@@ -335,7 +391,9 @@ fn a_float_makes_it_f64_on_every_engine() {
                 k.set_inputs(&[cycle]);
                 assert_eq!(k.pull("o_add"), Value::F64(a + b), "{engine}\n{src}");
                 assert_eq!(k.pull("o_mul"), Value::F64(a * b), "{engine}\n{src}");
-                assert_eq!(k.pull("o_lt"), Value::Bool(a < b), "{engine}\n{src}");
+                if !mixes_bool(x, y) {
+                    assert_eq!(k.pull("o_lt"), Value::Bool(a < b), "{engine}\n{src}");
+                }
                 let chosen = if cycle > 1 { a } else { b };
                 assert_eq!(k.pull("o_if"), Value::F64(chosen), "{engine}\n{src}");
             }
@@ -783,7 +841,7 @@ fn min_and_max_refuse_what_the_operators_refuse() {
     for name in ["min", "max"] {
         let text = refusal(&format!("input cycle: u64\no := {name}()\n"));
         assert!(
-            text.contains(&format!("'{name}' takes at least 1 argument, and got 0")),
+            text.contains(&format!("`{name}` takes at least 1 argument, and got 0")),
             "{text}"
         );
     }

@@ -118,9 +118,11 @@ fn mixed_width_operands_compute_in_f64_on_every_engine() {
 }
 
 /// Every form of every overload declares the wire types its node
-/// takes, and every form takes the name's parameters, which is what
-/// lets the compiler read them from the first form before the
-/// operands' types are known.
+/// takes, and every form takes the name's parameters, each a wire or a
+/// constant as the first form's is, which is what lets the compiler
+/// read them from the first form before the operands' types are known.
+/// A constant is of its form's own type, as a wire is (`clamp_u64`'s
+/// bounds are `u64`s, `clamp_f64`'s `f64`s).
 #[test]
 fn every_overload_form_is_the_node_it_declares() {
     let mut seen = 0;
@@ -137,7 +139,7 @@ fn every_overload_form_is_the_node_it_declares() {
             let params = |s: &registry::FuncSig| {
                 s.params
                     .iter()
-                    .map(|p| (p.name, p.slot_type))
+                    .map(|p| (p.name, p.slot_type.is_wire()))
                     .collect::<Vec<_>>()
             };
             assert_eq!(

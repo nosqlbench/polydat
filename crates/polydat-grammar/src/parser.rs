@@ -82,7 +82,7 @@ impl Parser {
             Ok(self.advance())
         } else {
             Err(format!(
-                "expected {:?}, got {:?} at line {}, col {}",
+                "expected {}, got {} at line {}, col {}",
                 expected,
                 self.peek(),
                 self.span().line,
@@ -93,6 +93,13 @@ impl Parser {
 
     fn expect_ident(&mut self) -> Result<String, String> {
         match self.peek().clone() {
+            // The boolean literals are no names (polydat_grammar.md
+            // §2.6): nothing is declared, bound or passed by them.
+            TokenKind::Ident(name) if name == "true" || name == "false" => Err(format!(
+                "`{name}` is a boolean literal, not a name, at line {}, col {}",
+                self.span().line,
+                self.span().col
+            )),
             TokenKind::Ident(name) => {
                 self.advance();
                 Ok(name)
@@ -125,7 +132,7 @@ impl Parser {
                 Ok("over".to_string())
             }
             _ => Err(format!(
-                "expected identifier, got {:?} at line {}, col {}",
+                "expected identifier, got {} at line {}, col {}",
                 self.peek(),
                 self.span().line,
                 self.span().col
@@ -209,7 +216,7 @@ pub fn parse_expression(tokens: Vec<Token>) -> Result<Expr, String> {
     if !parser.at_eof() {
         let span = parser.span();
         return Err(format!(
-            "expected end of expression at line {}, col {}, got {:?}",
+            "expected end of expression at line {}, col {}, got {}",
             span.line,
             span.col,
             parser.peek()
@@ -249,7 +256,7 @@ fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), 
         }
         _ => {
             return Err(format!(
-                "unexpected token {:?} at line {}, col {}",
+                "unexpected token {} at line {}, col {}",
                 p.peek(),
                 p.span().line,
                 p.span().col
@@ -270,7 +277,7 @@ fn parse_for_statement(p: &mut Parser) -> Result<Statement, String> {
         TokenKind::For(text) => text,
         other => {
             return Err(format!(
-                "expected `for`, got {other:?} at line {}, col {}",
+                "expected `for`, got {other} at line {}, col {}",
                 span.line, span.col
             ));
         }
@@ -352,7 +359,7 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
     if !matches!(p.peek(), TokenKind::ColonEq) {
         return Err(format!(
             "tile '{name}' at line {}, col {}: expected `:=` before the body; a tile binds a wire, \
-             as in `tile {name} : json := {{ ... }}` or `tile {name} := \"...\"`, got {:?}",
+             as in `tile {name} : json := {{ ... }}` or `tile {name} := \"...\"`, got {}",
             span.line,
             span.col,
             p.peek()
@@ -370,7 +377,7 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
         }
         other => {
             return Err(format!(
-                "tile '{name}' at line {}, col {}: expected a body (a `{{ }}` or `[ ]` block, `<<< >>>` heredoc, or string), got {other:?}",
+                "tile '{name}' at line {}, col {}: expected a body (a `{{ }}` or `[ ]` block, `<<< >>>` heredoc, or string), got {other}",
                 span.line, span.col
             ));
         }
@@ -482,7 +489,7 @@ fn expect_string(p: &mut Parser, what: &str) -> Result<String, String> {
             Ok(s)
         }
         other => Err(format!(
-            "expected a string for {what}, got {other:?} at line {}, col {}",
+            "expected a string for {what}, got {other} at line {}, col {}",
             p.span().line,
             p.span().col
         )),
@@ -759,7 +766,8 @@ fn parse_modified_binding(p: &mut Parser) -> Result<Statement, String> {
         };
         if collected.contains(&m) {
             return Err(format!(
-                "duplicate `{m:?}` modifier at line {}, col {}",
+                "duplicate `{}` modifier at line {}, col {}",
+                format!("{m:?}").to_lowercase(),
                 p.span().line,
                 p.span().col,
             ));
@@ -967,7 +975,7 @@ fn parse_postfix_as(p: &mut Parser, mut expr: Expr) -> Result<Expr, String> {
         p.advance(); // consume `as`
         let ty_name = match p.peek() {
             TokenKind::Ident(name) => name.clone(),
-            other => return Err(format!("expected a type name after `as`, found {other:?}")),
+            other => return Err(format!("expected a type name after `as`, found {other}")),
         };
         p.advance(); // consume the type name
         let port_type = crate::PortType::from_keyword(&ty_name).ok_or_else(|| {
@@ -1007,7 +1015,7 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
 
     if !matches!(p.peek(), TokenKind::LBrace) {
         return Err(format!(
-            "expected `{{` to open the then-branch of an `if` expression, got {:?} at line {}, col {}. \
+            "expected `{{` to open the then-branch of an `if` expression, got {} at line {}, col {}. \
              Block form is `if <cond> {{ <then> }} else {{ <else> }}`; the call form `if(cond, a, b)` \
              is also accepted.",
             p.peek(),
@@ -1025,7 +1033,7 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
         }
         other => {
             return Err(format!(
-                "expected `else` after the then-branch of an `if` expression, got {:?} at line {}, col {}. \
+                "expected `else` after the then-branch of an `if` expression, got {} at line {}, col {}. \
                  `else` is required: a Polydat expression always produces a value, so there is no \
                  result for the false path without it.",
                 other,
@@ -1050,7 +1058,7 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
         }
         other => {
             return Err(format!(
-                "expected `{{` or `if` after `else`, got {:?} at line {}, col {}",
+                "expected `{{` or `if` after `else`, got {} at line {}, col {}",
                 other,
                 p.span().line,
                 p.span().col
@@ -1126,6 +1134,10 @@ fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
                 parse_call(p, name, span)
             } else if matches!(p.peek(), TokenKind::Dot) {
                 parse_field_chain(p, name, span)
+            } else if name == "true" || name == "false" {
+                // The boolean literals (polydat_grammar.md §2.6): a
+                // `bool` wherever they are written, never a name.
+                Ok(Expr::BoolLit(name == "true", span))
             } else {
                 Ok(Expr::Ident(name, span))
             }
@@ -1169,7 +1181,7 @@ fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
             }
         }
         _ => Err(format!(
-            "expected expression, got {:?} at line {}, col {}",
+            "expected expression, got {} at line {}, col {}",
             p.peek(),
             span.line,
             span.col

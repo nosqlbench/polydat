@@ -30,9 +30,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use clap::Args;
-use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
+use clap::{Args, ValueEnum};
+use polydat::{Engine as KernelEngine, Kernel, KernelError};
 use serde::{Deserialize, Serialize};
+
+use super::{Cones, Engine, ProvenanceArg, kernel_engine};
 
 /// `polydat perf` arguments.
 #[derive(Args)]
@@ -50,15 +52,21 @@ pub struct PerfArgs {
     /// Measurement per rung per round, in milliseconds.
     #[arg(long, value_name = "MS")]
     measure_ms: Option<u64>,
-    /// Provenance mode of the compiled engines, overriding the suite's.
-    #[arg(long, value_name = "MODE")]
-    provenance: Option<String>,
+    /// Provenance mode of the compiled engines, overriding the suite's
+    /// `settings.provenance`; the values `run --provenance` takes.
+    #[arg(long, value_enum)]
+    provenance: Option<ProvenanceArg>,
+    /// Native cones in the interpreter's programs, overriding the
+    /// suite's `settings.cones`; the values `run --cones` takes.
+    #[arg(long, value_enum)]
+    cones: Option<Cones>,
     /// Run only this group. Repeatable.
     #[arg(long = "group", value_name = "NAME")]
     groups: Vec<String>,
-    /// Run only this engine. Repeatable.
-    #[arg(long = "engine", value_name = "ENGINE")]
-    engines: Vec<String>,
+    /// Run only this engine; the engines `run --engine` names, each
+    /// meaning what it means there. Repeatable.
+    #[arg(long = "engine", value_enum)]
+    engines: Vec<Engine>,
     /// Write the results to this file as JSON.
     #[arg(long, value_name = "FILE")]
     save: Option<PathBuf>,
@@ -111,6 +119,11 @@ struct Settings {
     /// at most once until the next write (engines.md §1).
     #[serde(default = "default_provenance")]
     provenance: String,
+    /// Native cones in the interpreter's programs: `auto`, `off`, or
+    /// `force`, as `run --cones` takes them. `auto` is what a host gets
+    /// by default; `off` measures the interpreter with no native code.
+    #[serde(default = "default_cones")]
+    cones: String,
 }
 
 fn default_rounds() -> u32 {
@@ -128,6 +141,9 @@ fn default_batch_ms() -> u64 {
 fn default_provenance() -> String {
     "auto".into()
 }
+fn default_cones() -> String {
+    "auto".into()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -137,6 +153,7 @@ impl Default for Settings {
             measure_ms: default_measure_ms(),
             batch_ms: default_batch_ms(),
             provenance: default_provenance(),
+            cones: default_cones(),
         }
     }
 }
@@ -154,8 +171,9 @@ struct Group {
     /// A graph to build rather than read: see [`Generate`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generate: Option<Generate>,
-    /// `interpreter`, `interpreter-cones`, `closures`, `native`, or
-    /// `pure-native`, measured in this order.
+    /// `auto`, `interpreter`, `closures`, `native`, or `pure-native`,
+    /// the engines `run --engine` names, measured in this order. The
+    /// interpreter's cones are `settings.cones`.
     #[serde(default = "default_engines")]
     engines: Vec<String>,
     /// The outputs pulled each cycle; empty is every output.
@@ -430,35 +448,44 @@ fn mean_and_sd(values: &[f64]) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-fn parse_engine(name: &str, provenance: Provenance) -> Result<Engine, String> {
-    Ok(match name {
-        "interpreter" => Engine::Interpreter(JitMode::Off),
-        "interpreter-cones" => Engine::Interpreter(JitMode::Auto),
-        "closures" => Engine::Closures(provenance),
-        "native" => Engine::Native(provenance),
-        "pure-native" => Engine::PureNative(provenance),
-        other => {
-            return Err(format!(
-                "unknown engine `{other}`; use interpreter, interpreter-cones, closures, \
-                 native, or pure-native"
-            ));
-        }
+/// The value of a `ValueEnum` named `name` in a suite, as the command
+/// line reads it: `what` names the setting, and an unknown name is
+/// refused naming every value it takes.
+fn parse_value<T: ValueEnum>(what: &str, name: &str) -> Result<T, String> {
+    T::from_str(name, false).map_err(|_| {
+        let names: Vec<String> = T::value_variants()
+            .iter()
+            .filter_map(|v| v.to_possible_value())
+            .map(|v| v.get_name().to_string())
+            .collect();
+        format!("unknown {what} `{name}`; use {}", names.join(", "))
     })
 }
 
-fn parse_provenance(name: &str) -> Result<Provenance, String> {
-    Ok(match name {
-        "raw" => Provenance::Raw,
-        "push" => Provenance::Push,
-        "pull" => Provenance::Pull,
-        "push-pull" => Provenance::PushPull,
-        "auto" => Provenance::Auto,
-        other => {
-            return Err(format!(
-                "unknown provenance `{other}`; use raw, push, pull, push-pull, or auto"
-            ));
+/// The name a `ValueEnum` value is written with.
+fn value_name<T: ValueEnum>(value: &T) -> String {
+    value
+        .to_possible_value()
+        .map(|v| v.get_name().to_string())
+        .unwrap_or_default()
+}
+
+/// The kernel engine a suite's engine `name` is, with the suite's
+/// provenance and cones: what `run --engine <name>` builds with the
+/// same `--provenance` and `--cones` ([`kernel_engine`]).
+fn parse_engine(
+    name: &str,
+    provenance: ProvenanceArg,
+    cones: Cones,
+) -> Result<KernelEngine, String> {
+    let engine: Engine = parse_value("engine", name).map_err(|e| {
+        if name == "interpreter-cones" {
+            format!("{e}; the interpreter's cones are `settings.cones` or `--cones`")
+        } else {
+            e
         }
-    })
+    })?;
+    Ok(kernel_engine(engine, provenance, cones))
 }
 
 /// The suite to run: the file or the built-in one, with the command
@@ -493,15 +520,26 @@ fn load_suite(args: &PerfArgs) -> Result<Suite, String> {
         suite.settings.measure_ms = m;
     }
     if let Some(p) = &args.provenance {
-        parse_provenance(p)?;
-        suite.settings.provenance = p.clone();
+        suite.settings.provenance = value_name(p);
+    }
+    if let Some(c) = &args.cones {
+        suite.settings.cones = value_name(c);
+    }
+    parse_value::<ProvenanceArg>("provenance", &suite.settings.provenance)?;
+    parse_value::<Cones>("cones", &suite.settings.cones)?;
+    for g in &suite.groups {
+        for e in &g.engines {
+            parse_value::<Engine>("engine", e)
+                .map_err(|err| format!("group `{}`: {err}", g.name))?;
+        }
     }
     if !args.groups.is_empty() {
         suite.groups.retain(|g| args.groups.contains(&g.name));
     }
     if !args.engines.is_empty() {
+        let wanted: Vec<String> = args.engines.iter().map(value_name).collect();
         for g in &mut suite.groups {
-            g.engines.retain(|e| args.engines.contains(e));
+            g.engines.retain(|e| wanted.contains(e));
         }
     }
     suite.groups.retain(|g| !g.engines.is_empty());
@@ -538,13 +576,14 @@ fn group_source(g: &Group) -> Result<(String, Option<Vec<String>>), String> {
 /// Compile every rung. An engine that declines a program is noted and
 /// skipped; any other failure is the suite's error.
 fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
-    let provenance = parse_provenance(&suite.settings.provenance)?;
+    let provenance = parse_value("provenance", &suite.settings.provenance)?;
+    let cones = parse_value("cones", &suite.settings.cones)?;
     let mut rungs = Vec::new();
     let mut notes = Vec::new();
     for g in &suite.groups {
         let (source, generated_outputs) = group_source(g)?;
         for e in &g.engines {
-            let engine = parse_engine(e, provenance)?;
+            let engine = parse_engine(e, provenance, cones)?;
             let kernel = match polydat::dsl::compile::compile_polydat_with(&source, engine) {
                 Ok(k) => k,
                 Err(KernelError::Refused { .. }) => {
@@ -678,8 +717,8 @@ fn print_header(suite: &Suite, rounds: u32, what: &str) {
     let s = &suite.settings;
     println!(
         "polydat perf {what}: {rounds} round(s); per rung per round {} ms warmup, {} ms measured \
-         in {} ms batches; provenance {}",
-        s.warmup_ms, s.measure_ms, s.batch_ms, s.provenance
+         in {} ms batches; provenance {}; interpreter cones {}",
+        s.warmup_ms, s.measure_ms, s.batch_ms, s.provenance, s.cones
     );
 }
 
@@ -868,11 +907,15 @@ fn paired(args: &PerfArgs, suite: &Suite, other: &Path) -> Result<(), String> {
     leg_args.extend(["--warmup-ms".into(), suite.settings.warmup_ms.to_string()]);
     leg_args.extend(["--measure-ms".into(), suite.settings.measure_ms.to_string()]);
     leg_args.extend(["--provenance".into(), suite.settings.provenance.clone()]);
+    // Only when it was given, so a binary from before the flag runs.
+    if let Some(c) = &args.cones {
+        leg_args.extend(["--cones".into(), value_name(c)]);
+    }
     for g in &args.groups {
         leg_args.extend(["--group".into(), g.clone()]);
     }
     for e in &args.engines {
-        leg_args.extend(["--engine".into(), e.clone()]);
+        leg_args.extend(["--engine".into(), value_name(e)]);
     }
     let legs = [("this", me.as_path()), ("other", other)];
     let rounds = suite.settings.rounds;
@@ -1092,7 +1135,7 @@ mod tests {
             let count = src.lines().filter(|l| l.contains(":=")).count();
             assert_eq!(count, bindings as usize, "{shape}:\n{src}");
             for e in default_engines() {
-                let engine = parse_engine(&e, Provenance::Auto).unwrap();
+                let engine = parse_engine(&e, ProvenanceArg::Auto, Cones::Auto).unwrap();
                 let mut k = polydat::dsl::compile::compile_polydat_with(&src, engine)
                     .unwrap_or_else(|err| panic!("{shape} on {e}: {err}\n{src}"));
                 k.set_inputs(&[1]);
@@ -1112,10 +1155,42 @@ mod tests {
 
     #[test]
     fn an_unknown_engine_is_named() {
-        let err = parse_engine("turbo", Provenance::Raw).unwrap_err();
+        let err = parse_engine("turbo", ProvenanceArg::Raw, Cones::Auto).unwrap_err();
         assert!(
-            err.contains("turbo") && err.contains("pure-native"),
+            err.contains("turbo") && err.contains("pure-native") && err.contains("auto"),
             "{err}"
         );
+        // The interpreter's cones are a setting of their own, as on
+        // `run`, not an engine.
+        let err = parse_engine("interpreter-cones", ProvenanceArg::Raw, Cones::Auto).unwrap_err();
+        assert!(err.contains("--cones"), "{err}");
+    }
+
+    /// A suite's engine is what `run --engine` builds with the same
+    /// provenance and cones: `interpreter` takes its cones from
+    /// `cones`, `auto` is the build's default, and an unknown
+    /// provenance or cones names the values it takes.
+    #[test]
+    fn a_suite_engine_means_what_run_engine_means() {
+        use polydat::{JitMode, Provenance};
+        for (cones, mode) in [
+            (Cones::Auto, JitMode::Auto),
+            (Cones::Off, JitMode::Off),
+            (Cones::Force, JitMode::Force),
+        ] {
+            assert_eq!(
+                parse_engine("interpreter", ProvenanceArg::Raw, cones).unwrap(),
+                KernelEngine::Interpreter(mode)
+            );
+        }
+        assert_eq!(
+            parse_engine("native", ProvenanceArg::PushPull, Cones::Off).unwrap(),
+            KernelEngine::Native(Provenance::PushPull)
+        );
+        assert!(parse_engine("auto", ProvenanceArg::Auto, Cones::Auto).is_ok());
+        let err = parse_value::<ProvenanceArg>("provenance", "eager").unwrap_err();
+        assert!(err.contains("push-pull") && err.contains("auto"), "{err}");
+        let err = parse_value::<Cones>("cones", "some").unwrap_err();
+        assert!(err.contains("force"), "{err}");
     }
 }

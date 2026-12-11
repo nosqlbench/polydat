@@ -42,6 +42,7 @@ use polydat::iteration::comprehension::validate::{
     Mode, Surface, Validated, ValidationError, ValidationWarning, check_names, unresolved_names,
     validate,
 };
+use polydat::kernel::Kernel as _;
 
 /// `ast` as a traversal is handed it: its context-free sources
 /// flattened and the tree validated, which is what the `for` lowering

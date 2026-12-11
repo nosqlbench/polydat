@@ -23,6 +23,7 @@
 
 use polydat::ast::Value;
 use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+use polydat::kernel::interp::Lookup as _;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 /// Every engine in every provenance mode. A mode an engine does not

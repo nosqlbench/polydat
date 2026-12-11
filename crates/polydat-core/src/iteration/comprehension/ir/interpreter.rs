@@ -154,6 +154,19 @@ type BoxedStream = Box<dyn TupleStream>;
 /// §9.1, §9.6).
 pub fn interpret(program: &Program) -> BoxedStream {
     let mut stack: Vec<BoxedStream> = Vec::new();
+    // The clauses whose element is `i64` (for_traversal.md §3.3): a
+    // stream carries their integers as it carries every other, and a
+    // filter reads them as the signed values the traversal binds.
+    let mut signed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for op in program.ops() {
+        match op {
+            Op::PushClause { name, source } if clause_is_signed(source) => {
+                signed.insert(name.clone());
+            }
+            Op::OrderMaterialize { input, .. } => signed_clauses(input, &mut signed),
+            _ => {}
+        }
+    }
     for (op_index, op) in program.ops().iter().enumerate() {
         match op {
             Op::PushClause { name, source } => {
@@ -178,7 +191,11 @@ pub fn interpret(program: &Program) -> BoxedStream {
             }
             Op::Filter { predicate } => {
                 let inner = stack.pop().expect("Filter on empty stack");
-                stack.push(Box::new(FilterStream::new(inner, predicate)));
+                stack.push(Box::new(FilterStream::new(
+                    inner,
+                    predicate,
+                    signed.clone(),
+                )));
             }
             Op::OrderStreaming { kind, truncation } => {
                 let inner = stack.pop().expect("OrderStreaming on empty stack");
@@ -251,12 +268,7 @@ pub(super) fn clause_stream_len(source: &Source) -> u64 {
     match source {
         Source::Literal { values } => values.len() as u64,
         Source::IntRange { lo, hi, step } => {
-            if hi <= lo {
-                0
-            } else {
-                ((i128::from(*hi) - i128::from(*lo)) as u128).div_ceil((*step).max(1) as u128)
-                    as u64
-            }
+            crate::iteration::comprehension::source::int_range_len(*lo, *hi, *step)
         }
         _ => 0,
     }
@@ -267,11 +279,7 @@ impl ClauseStream {
         let len = clause_stream_len(&source);
         let values = match source {
             Source::Literal { values } => ClauseValues::LiteralList(values),
-            Source::IntRange { lo, step, .. } => ClauseValues::IntRange {
-                lo,
-                step: step.max(1),
-                len,
-            },
+            Source::IntRange { lo, step, .. } => ClauseValues::IntRange { lo, step, len },
             // Generator / WorkloadParamList: a context-free one is a
             // literal by the time the stream surface compiles the IR,
             // and a context-required one is refused by `from_ast`
@@ -1058,14 +1066,53 @@ struct FilterStream {
     inner: BoxedStream,
     predicate: CompiledPredicate,
     scope: NoScope,
+    /// The elements whose integers are `i64`, read as signed.
+    signed: std::collections::HashSet<String>,
 }
 
 impl FilterStream {
-    fn new(inner: BoxedStream, predicate: &str) -> Self {
+    fn new(inner: BoxedStream, predicate: &str, signed: std::collections::HashSet<String>) -> Self {
         Self {
             inner,
             predicate: CompiledPredicate::new(predicate),
             scope: NoScope::new(),
+            signed,
+        }
+    }
+}
+
+/// Whether a clause's element is `i64`: a literal list or an integer
+/// range with a negative value (`LiteralValue::list_kind`,
+/// `Source::int_range_kind`).
+fn clause_is_signed(source: &Source) -> bool {
+    use crate::iteration::comprehension::source::LiteralKind;
+    match source {
+        Source::Literal { values } => {
+            matches!(LiteralValue::list_kind(values), Ok(Some(LiteralKind::I64)))
+        }
+        Source::IntRange { .. } => source.int_range_kind() == Some(LiteralKind::I64),
+        _ => false,
+    }
+}
+
+/// Every clause of `c` whose element is `i64` ([`clause_is_signed`]),
+/// by name, into `out`.
+fn signed_clauses(c: &Comprehension, out: &mut std::collections::HashSet<String>) {
+    match c {
+        Comprehension::Clause { name, source } => {
+            if clause_is_signed(source) {
+                out.insert(name.clone());
+            }
+        }
+        Comprehension::Cartesian { children }
+        | Comprehension::Zip { children, .. }
+        | Comprehension::Union { children } => {
+            for child in children {
+                signed_clauses(child, out);
+            }
+        }
+        Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
+            signed_clauses(child, out)
         }
     }
 }
@@ -1073,10 +1120,18 @@ impl FilterStream {
 impl TupleStream for FilterStream {
     fn advance(&mut self) -> Result<Option<Tuple>, RuntimeError> {
         while let Some(candidate) = self.inner.advance()? {
+            // An element the traversal binds as an `i64` is read as one,
+            // so the predicate answers as it does there.
             let bindings: RuntimeTuple = candidate
                 .bindings
                 .iter()
-                .map(|(name, value)| (name.clone(), tuple_value_to_polydat_value(value)))
+                .map(|(name, value)| {
+                    let value = match value {
+                        TupleValue::I64(n) if self.signed.contains(name) => Value::I64(*n),
+                        other => tuple_value_to_polydat_value(other),
+                    };
+                    (name.clone(), value)
+                })
                 .collect();
             if self.predicate.keeps(&bindings, &self.scope)? {
                 return Ok(Some(candidate));

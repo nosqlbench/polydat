@@ -99,7 +99,7 @@ fn src(prefix: &str) -> String {
 }
 
 fn read(k: &mut dyn Kernel, cycle: u64) -> Vec<polydat::ast::Value> {
-    k.set_inputs(&[cycle]);
+    k.set_inputs(&[cycle][..k.coord_slots().min(1)]);
     ["a", "b"].iter().map(|n| k.pull(n)).collect()
 }
 
@@ -204,7 +204,7 @@ fn every_read_re_reads_a_volatile_step() {
     for (name, k) in kernels("midcycle").iter_mut() {
         set("midcycle.a", 3.0);
         set("midcycle.b", 3.0);
-        k.set_inputs(&[1]);
+        k.set_inputs(&[]);
         let a = k.pull("a");
         set("midcycle.b", 9.0);
         let b = k.pull("b");
@@ -234,7 +234,7 @@ fn connected_volatile_reads_agree_on_every_engine() {
     for (name, k) in kernels_of(source).iter_mut() {
         set("joined.a", 3.0);
         set("joined.b", 3.0);
-        k.set_inputs(&[1]);
+        k.set_inputs(&[]);
         let a = k.pull("a");
         set("joined.b", 9.0);
         let b = k.pull("b");

@@ -30,6 +30,9 @@ pub enum ConstArg {
     Float(f64),
     /// A string literal.
     Str(String),
+    /// A boolean literal, `true` or `false`: the one constant a `bool`
+    /// parameter takes.
+    Bool(bool),
     /// Workload-list const carrier for the
     /// `Const<Vec<C>>` shape. Each inner [`ConstArg`] is one
     /// element; the macro emits the walk over the list and the
@@ -56,6 +59,7 @@ impl std::fmt::Debug for ConstArg {
             ConstArg::Int(v) => f.debug_tuple("Int").field(v).finish(),
             ConstArg::Float(v) => f.debug_tuple("Float").field(v).finish(),
             ConstArg::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            ConstArg::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
             ConstArg::List(l) => f.debug_tuple("List").field(l).finish(),
             // A compiler-built value has no text form, and the point
             // of carrying it opaquely is that this layer does not know
@@ -103,12 +107,12 @@ impl ConstArg {
         }
     }
 
-    /// The value as a `bool`: the integer literal `1` or `0`, which is
-    /// how a program writes one. `None` for any other literal.
+    /// The value as a `bool`: the literal `true` or `false`, which is
+    /// how a program writes one. `None` for any other literal: no
+    /// number is a `bool` (polydat_grammar.md §2.6).
     pub fn as_bool(&self) -> Option<bool> {
         match self {
-            ConstArg::Int(0) => Some(false),
-            ConstArg::Int(1) => Some(true),
+            ConstArg::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -160,6 +164,7 @@ impl ConstArg {
             ConstArg::Int(v) => format!("integer {v}"),
             ConstArg::Float(v) => format!("float {v:?}"),
             ConstArg::Str(s) => format!("string {s:?}"),
+            ConstArg::Bool(b) => format!("bool {b}"),
             ConstArg::List(items) => format!(
                 "list [{}]",
                 items

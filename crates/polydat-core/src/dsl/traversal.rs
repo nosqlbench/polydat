@@ -585,32 +585,19 @@ fn source_type(
     reference: &dyn Fn(&str) -> Option<PortType>,
 ) -> Result<PortType, String> {
     match source {
-        Source::Literal { values } => {
-            let mut ty: Option<PortType> = None;
-            for v in values {
-                let t = match v {
-                    LiteralValue::Int(_) | LiteralValue::UInt(_) => PortType::U64,
-                    LiteralValue::Float(_) => PortType::F64,
-                    LiteralValue::String(_) => PortType::Str,
-                    LiteralValue::Bool(_) => PortType::Bool,
-                    LiteralValue::Json(_) => PortType::Json,
-                };
-                match ty {
-                    None => ty = Some(t),
-                    // An int among floats widens; anything else is mixed.
-                    Some(PortType::F64) if t == PortType::U64 => {}
-                    Some(PortType::U64) if t == PortType::F64 => ty = Some(PortType::F64),
-                    Some(prev) if prev != t => {
-                        return Err(format!(
-                            "element '{name}': literal list mixes {prev:?} and {t:?} values; a comprehension element has one type"
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-            ty.ok_or_else(|| format!("element '{name}': literal list is empty"))
-        }
-        Source::IntRange { .. } => Ok(PortType::U64),
+        // A literal list's element is the one kind its values take by
+        // the operator families (`LiteralValue::list_kind`): `-1, 2` is
+        // `i64`, `1, 2.5` is `f64`, and a string beside a number is
+        // refused.
+        Source::Literal { values } => match LiteralValue::list_kind(values) {
+            Ok(Some(kind)) => Ok(literal_kind_type(kind)),
+            Ok(None) => Err(format!("element '{name}': literal list is empty")),
+            Err(e) => Err(format!("element '{name}': {e}")),
+        },
+        Source::IntRange { .. } => Ok(source
+            .int_range_kind()
+            .map(literal_kind_type)
+            .unwrap_or(PortType::U64)),
         Source::ContinuousInterval { .. } | Source::Distribution { .. } => Ok(PortType::F64),
         // A placeholder that is the whole source reads what the bare
         // name reads (comprehension_forms.md §3.1.5), so it has the
@@ -651,26 +638,148 @@ fn source_type(
             {
                 return Ok(ty);
             }
-            // A range with computed bounds is evaluated at run time,
-            // where any float bound or step makes every value a float
-            // and the values are integers otherwise.
-            if let Some(parts) = range_parts(head) {
+            // A bracketed list binds each element whole, and a set
+            // operator yields its lists' elements: typed from what each
+            // element or list is.
+            if let Some(ty) = list_form_type(name, head, probe, reference)? {
+                return Ok(ty);
+            }
+            // A placeholder that is a whole operand reads the value of
+            // the name it holds, which is typed as the bare name is.
+            let typed = crate::kernel::interp::unbrace_operands(head);
+            // A range with computed bounds is evaluated at run time, by
+            // the operator families of its bounds and step: any float
+            // makes every value a float, a signed integer makes the
+            // values `i64`, and they are `u64` otherwise.
+            if let Some(parts) = range_parts(&typed) {
+                let mut signed = false;
                 for part in parts {
-                    // A placeholder that is a whole bound reads the
-                    // name, which the probe types as a reference.
-                    let bound = part.replace(['{', '}'], "");
-                    let ty = probe(bound.trim()).map_err(|e| {
+                    // A bound that is one name reads that name's wire.
+                    let ty = match Some(part.trim()).filter(|p| is_plain_name(p)) {
+                        Some(n) => reference(n).map_or_else(|| probe(n), Ok),
+                        None => probe(part),
+                    }
+                    .map_err(|e| {
                         format!("element '{name}': cannot type the range bound `{part}`: {e}")
                     })?;
-                    if matches!(ty, PortType::F64 | PortType::F32 | PortType::F16) {
-                        return Ok(PortType::F64);
+                    match ty {
+                        PortType::F64 | PortType::F32 | PortType::F16 => {
+                            return Ok(PortType::F64);
+                        }
+                        PortType::I64 | PortType::I32 | PortType::I16 | PortType::I8 => {
+                            signed = true;
+                        }
+                        _ => {}
                     }
                 }
-                return Ok(PortType::U64);
+                return Ok(if signed { PortType::I64 } else { PortType::U64 });
             }
-            probe(head)
+            probe(&typed)
                 .map_err(|e| format!("element '{name}': cannot type generator `{head}`: {e}"))
         }
+    }
+}
+
+/// The element type of a list form of source (for_traversal.md §3.3),
+/// `None` for any other text:
+///
+/// - a bracketed list, `[{f}, 1.0]` or `[xs…, 3]`: each element is
+///   bound whole, typed as the expression it is (a name, bare or a whole
+///   placeholder, as the wire it reads), and a spread element `xs…`
+///   yields its source's elements;
+/// - a set operator over lists (`concat`, `interleave`, `unique`,
+///   `intersect`, `subtract` over every argument; `reverse`, `take`,
+///   `skip` and `cycle` over the first): each list typed as the source
+///   it is.
+///
+/// The element is the one type every part has, and `dyn` when they
+/// differ, since the values are known only when the traversal opens
+/// and a `dyn` slot takes each as it is.
+fn list_form_type(
+    name: &str,
+    text: &str,
+    probe: &mut dyn FnMut(&str) -> Result<PortType, String>,
+    reference: &dyn Fn(&str) -> Option<PortType>,
+) -> Result<Option<PortType>, String> {
+    use polydat_grammar::comprehension::scan::scan;
+    use polydat_grammar::comprehension::spec::parse_source;
+    let text = text.trim();
+    let source_of = |part: &str,
+                     probe: &mut dyn FnMut(&str) -> Result<PortType, String>|
+     -> Result<PortType, String> {
+        let source =
+            parse_source(part).map_err(|e| format!("element '{name}': source `{part}`: {e}"))?;
+        source_type(name, &source, probe, reference)
+    };
+    let mut types = Vec::new();
+    if text.ends_with(']') && scan(text).is_one_group('[') {
+        for element in scan(&text[1..text.len() - 1]).split_top_level(',') {
+            let element = element.trim();
+            if element.is_empty() {
+                continue;
+            }
+            let spread = element
+                .strip_suffix('…')
+                .or_else(|| element.strip_suffix("..."));
+            types.push(match spread {
+                Some(list) => source_of(list.trim(), probe)?,
+                None => match parse_source(element) {
+                    // A literal element is its literal's type.
+                    Ok(Source::Literal { values }) if values.len() == 1 => {
+                        match LiteralValue::list_kind(&values) {
+                            Ok(Some(kind)) => literal_kind_type(kind),
+                            _ => PortType::Dyn,
+                        }
+                    }
+                    _ => {
+                        let expr = crate::kernel::interp::unbrace_operands(element);
+                        probe(expr.trim()).map_err(|e| {
+                            format!(
+                                "element '{name}': cannot type the list element `{element}`: {e}"
+                            )
+                        })?
+                    }
+                },
+            });
+        }
+    } else {
+        let Some(open) = text.find('(') else {
+            return Ok(None);
+        };
+        let all = match text[..open].trim() {
+            "concat" | "interleave" | "unique" | "intersect" | "subtract" => true,
+            "reverse" | "take" | "skip" | "cycle" => false,
+            _ => return Ok(None),
+        };
+        if !text.ends_with(')') || !scan(&text[open..]).is_one_group('(') {
+            return Ok(None);
+        }
+        let args = scan(&text[open + 1..text.len() - 1]).split_top_level(',');
+        let lists = if all {
+            &args[..]
+        } else {
+            &args[..args.len().min(1)]
+        };
+        for list in lists {
+            types.push(source_of(list.trim(), probe)?);
+        }
+    }
+    Ok(Some(match types.split_first() {
+        Some((first, rest)) if rest.iter().all(|t| t == first) => *first,
+        _ => PortType::Dyn,
+    }))
+}
+
+/// The port type of a literal source's kind.
+fn literal_kind_type(kind: polydat_grammar::comprehension::source::LiteralKind) -> PortType {
+    use polydat_grammar::comprehension::source::LiteralKind;
+    match kind {
+        LiteralKind::U64 => PortType::U64,
+        LiteralKind::I64 => PortType::I64,
+        LiteralKind::F64 => PortType::F64,
+        LiteralKind::Str => PortType::Str,
+        LiteralKind::Bool => PortType::Bool,
+        LiteralKind::Json => PortType::Json,
     }
 }
 
@@ -678,11 +787,13 @@ fn source_type(
 /// when `text` is one: the parts between its `..` operators that stand
 /// outside every bracket and string literal, read by the comprehension
 /// text's one rule for strings (`polydat_grammar::comprehension::scan`).
-/// `None` for text with no such operator.
+/// `None` for text with no such operator. A step written ` step s`
+/// after the end is a part of its own, as `..s` is.
 fn range_parts(text: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut start = 0;
-    for at in polydat_grammar::comprehension::scan::scan(text).top_level_matches("..") {
+    let scan = polydat_grammar::comprehension::scan::scan(text);
+    for at in scan.top_level_matches("..") {
         parts.push(text[start..at].trim());
         start = at + 2;
         if text[start..].starts_with('=') {
@@ -692,7 +803,14 @@ fn range_parts(text: &str) -> Option<Vec<&str>> {
     if parts.is_empty() {
         return None;
     }
-    parts.push(text[start..].trim());
+    let rest = &text[start..];
+    match polydat_grammar::comprehension::scan::scan(rest).find_top_level(" step ") {
+        Some(at) => {
+            parts.push(rest[..at].trim());
+            parts.push(rest[at + 6..].trim());
+        }
+        None => parts.push(rest.trim()),
+    }
     Some(parts)
 }
 

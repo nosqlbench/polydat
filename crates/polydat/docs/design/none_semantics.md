@@ -179,6 +179,11 @@ const whose value is None (`KernelError::Refused`). A const whose
 expression reads an unset extern does not get that far there: the
 pull of its expression is itself refused, and initialization reports
 that as `KernelError::ConstInit`, naming the const and the extern.
+Opening a traversal is not a pull of such an input: a source or a
+predicate that reads an input holding no value reads it as `None`,
+without pulling the output that exposes it, so `for n in names` over an
+unset `names` yields no tuple on pure native as on the other three
+engines ([engines.md](engines.md) §3.6).
 
 ### Rule 2 — Defaults are explicit expressions
 
@@ -193,13 +198,19 @@ authored value, never an implicit rendering rule.
 
 The fallback is of `X`'s type, since `default_or` answers one or the
 other on an output of `X`'s type. Its port is declared with that type,
-so the assembler treats a fallback of another type as it treats any
-wire into a typed port ([type_system.md](type_system.md) §6.1): it
-inserts the catalog's adapter, and refuses the program with
-`AssemblyError::TypeMismatch` when the catalog has none, on every
-engine. Over an `f64` extern `rate` with no value, `default_or(rate, 1)`
-is `1.0`; over a `bool`, `default_or(b, 1)` is `true`; over a `str`,
-`default_or(s, 5)` is `"5"`; and `default_or(rate, "x")` does not build.
+so a literal fallback is a value of `X`'s type where it is one
+([polydat_grammar.md](polydat_grammar.md) §8): over an `f64` extern
+`rate` with no value, `default_or(rate, 1)` is `1.0`; over an `i64`,
+`default_or(i, 0)` and `default_or(i, -1)` are the `i64` `0` and `-1`;
+over a `u8`, `default_or(n, 7)` is the `u8` `7`; over a `bool`,
+`default_or(b, true)` is `true`. A fallback of another kind reaches the
+port as any wire reaches a typed port ([type_system.md](type_system.md)
+§6.1): the assembler inserts the catalog's adapter, and refuses the
+program with `AssemblyError::TypeMismatch` when the catalog has none,
+on every engine. Over a `str`, `default_or(s, 5)` is `"5"`;
+`default_or(rate, "x")` does not build, and neither does
+`default_or(b, 1)` over a `bool`, since no number is a `bool`
+(polydat_grammar.md §2.6).
 
 A node's typed evaluation on a compiled engine (Rule 1, `NonePath`)
 writes each answer by its output port's declared type, as the build
@@ -264,9 +275,9 @@ have a value, and declare it
 | `dataset_facets`, `dataset_profile_name_at`, `profile_facets`, `profile_base_count` | the group has no profile; for `profile_base_count`, also a profile that declares no base count |
 | `matching_profile_name_at` | no profile matches |
 | `predicate_band_at` | no band is read from the predicate's selectivity |
-| `u64_div`, `u64_mod`, `f64_div`, `f64_mod` (the `/` and `%` operators) | the divisor is zero |
+| `u64_div`, `u64_mod`, `f64_div`, `f64_mod` (the `/` and `%` operators), `div_wire`, `mod_wire` | the divisor is zero |
 | `checked_add`, `checked_sub`, `checked_mul` | the exact result is outside `u64`: past `u64::MAX`, or below zero |
-| `trunc_u64`, `round_u64`, `f64_to_u64`, `round_to_u64`, `floor_to_u64`, `ceil_to_u64` | the input is NaN; a number out of range saturates at `0` or `u64::MAX` |
+| `trunc_u64`, `round_u64`, `floor_u64`, `ceil_u64` | the input is NaN; a number out of range saturates at `0` or `u64::MAX` |
 | `ceil_to_multiple` | the multiple is zero, or the least multiple at or above the value is past `u64::MAX` |
 | `multiples_at_least` | the multiple is zero |
 | the `floor_`, `ceiling_` and `closest_` selectors of `base10`, `decade`, `binomial` and `fibonacci` | the input is not a positive finite number; for `floor_fibonacci`, also below 1 |
@@ -329,13 +340,43 @@ operators, by a divisor known at compile time to be zero: the literal
 `0` or `0.0` (`u64_div by the constant 0 has no answer for any input`),
 or a `const` or expression of consts whose value is
 (`u64_div by the constant `z`, which is 0, has no answer for any
-input`).
+input`). So are `div_wire` and `mod_wire` by a divisor, and
+`ceil_to_multiple` by a multiple, known at compile time to be zero, a
+literal or an expression of literals and such consts: their ports
+declare `NonZeroU64`, and a constant source that fails a port's
+constraint is refused in every scope (graph_compiler.md §2.3, `port
+'divisor' of 'o' (mod_wire) must be non-zero, but its source is the
+constant 0: the call has no answer for any input`). A zero that arrives
+at cycle time is their `None`, never a panic.
 
 A constant argument is not stood in for either. One whose literal is
 of another kind than its parameter's type is refused when the program
 is built, naming the function, the parameter, the type and the literal
 ([library_catalog.md](library_catalog.md), "Parameter resolution and
 validation"); it was read as `0`, `0.0` or `""`.
+
+## Side channels
+
+A side channel is a node whose purpose is what it writes outside the
+graph: a log line, a line on standard error, an emitted row. Where an
+ordinary node over `None` does not run (Rule 1), a side channel accepts
+`None` and writes it as absence, because a value that is not there is
+what the channel is there to show; skipping would hide it.
+
+- `log_debug`, `log_info`, `log_warn` and `log_error` write
+  `log_<level>: None` for a `None` input, the text `None` and never the
+  empty text an empty string writes, and pass the `None` on. So
+  `log_warn("w {e}")` over an unset `e` logs `log_warn: None`, since the
+  interpolation is `None` by Rule 1, where it wrote an empty line.
+- `inspect` prints `[inspect:<label>] None`, the value's `Debug` form,
+  and passes the `None` on.
+- `emit_row`, which `polydat run --emit` appends, writes a row on every
+  cycle whatever its values: a `None` is `null` in `jsonl`, an empty
+  field in `csv` (where an empty string is the quoted `""`), and its
+  `name=value` pair is left out in `map`. A row is never dropped.
+
+A side channel reads its value like any node: on pure native an unset
+extern it reads is refused, as every read of one is.
 
 ## Interaction with `set:` and the grammar invariant
 

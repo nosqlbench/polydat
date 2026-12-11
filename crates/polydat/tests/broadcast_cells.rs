@@ -19,7 +19,7 @@ use polydat::dsl::compile::compile_polydat_with;
 use polydat::kernel::subcontext::{
     BodyFragment, Child, ParentView, RootMarker, ScopeModule, SourceContext, SubcontextBuilder,
 };
-use polydat::kernel::{CellRole, SharedCellError, SharedCellInner, WriteError};
+use polydat::kernel::{CellRole, SharedCell, SharedCellError, WriteError};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 fn engines() -> Vec<Engine> {
@@ -120,7 +120,7 @@ fn concurrent_first_asks_hand_out_the_current_value() {
                     std::thread::spawn(move || {
                         barrier.wait();
                         let cell = root.output_cell("total").expect("a cell");
-                        cell.snapshot().0
+                        cell.snapshot().value
                     })
                 })
                 .collect();
@@ -182,9 +182,9 @@ fn a_cell_first_asked_after_a_write_holds_none() {
         k.set_inputs(&[2]);
         let cell = k.output_cell("total").expect("a computed output's cell");
         assert_eq!(cell.role(), CellRole::Broadcast, "{engine}");
-        assert_eq!(cell.snapshot().0, Value::None, "{engine}: not current");
+        assert_eq!(cell.snapshot().value, Value::None, "{engine}: not current");
         assert_eq!(k.pull("total"), Value::U64(22), "{engine}");
-        assert_eq!(cell.snapshot().0, Value::U64(22), "{engine}: the pull");
+        assert_eq!(cell.snapshot().value, Value::U64(22), "{engine}: the pull");
 
         // Put alone, rather than all the coordinates together.
         let mut k = compile(PARENT, engine);
@@ -194,13 +194,13 @@ fn a_cell_first_asked_after_a_write_holds_none() {
             .expect("a coordinate")
             .put_at(0, 5);
         let cell = k.output_cell("total").expect("a computed output's cell");
-        assert_eq!(cell.snapshot().0, Value::None, "{engine}: after a put");
+        assert_eq!(cell.snapshot().value, Value::None, "{engine}: after a put");
 
         let mut k = compile(PARENT, engine);
         k.set_inputs(&[1]);
         assert_eq!(k.pull("total"), Value::U64(21), "{engine}");
         let cell = k.output_cell("total").expect("a computed output's cell");
-        assert_eq!(cell.snapshot().0, Value::U64(21), "{engine}: current");
+        assert_eq!(cell.snapshot().value, Value::U64(21), "{engine}: current");
     }
 }
 
@@ -218,9 +218,9 @@ fn a_cell_first_asked_after_a_register_moved_holds_none() {
             .publish(Value::U64(2))
             .expect("a u64 register");
         let cell = k.output_cell("total").expect("a computed output's cell");
-        assert_eq!(cell.snapshot().0, Value::None, "{engine}");
+        assert_eq!(cell.snapshot().value, Value::None, "{engine}");
         assert_eq!(k.pull("total"), Value::U64(22), "{engine}");
-        assert_eq!(cell.snapshot().0, Value::U64(22), "{engine}");
+        assert_eq!(cell.snapshot().value, Value::U64(22), "{engine}");
     }
 }
 
@@ -268,7 +268,7 @@ fn a_child_cannot_write_its_parent_s_output() {
                 }),
                 "{pair}: a host"
             );
-            assert_eq!(cell.snapshot().0, Value::U64(24), "{pair}");
+            assert_eq!(cell.snapshot().value, Value::U64(24), "{pair}");
         }
     }
 }
@@ -363,7 +363,7 @@ fn a_child_s_init_does_not_seed_its_parent_s_output() {
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             let cell = root.output_cell("total").expect("the cell");
-            assert_eq!(cell.snapshot().0, Value::None, "{pair}: not seeded");
+            assert_eq!(cell.snapshot().value, Value::None, "{pair}: not seeded");
         }
     }
 }
@@ -405,12 +405,15 @@ fn a_host_cell_keeps_its_value_through_init() {
     for engine in engines() {
         let program = compile(src, engine).into_program();
         let mut k = program.create_uninitialized();
-        let host = SharedCellInner::standalone("counter", PortType::U64, Value::U64(7))
-            .expect("a u64 cell");
+        let host = SharedCell::new("counter", PortType::U64, Value::U64(7)).expect("a u64 cell");
         k.attach_shared_cell("counter", host.clone())
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         k.init().unwrap_or_else(|e| panic!("{engine}: {e}"));
-        assert_eq!(host.snapshot(), (Value::U64(7), 0), "{engine}: untouched");
+        assert_eq!(
+            (host.snapshot().value, host.snapshot().revision),
+            (Value::U64(7), 0),
+            "{engine}: untouched"
+        );
         assert_eq!(k.pull("counter"), Value::U64(7), "{engine}");
     }
 }
@@ -445,7 +448,7 @@ fn kernels_initializing_over_one_register_seed_it_once() {
                     })
                 })
                 .collect();
-            let seeded = cell.snapshot().0;
+            let seeded = cell.snapshot().value;
             for h in handles {
                 let value = h.join().expect("no panic");
                 assert_ne!(value, Value::None, "{engine}");
@@ -496,7 +499,7 @@ fn a_host_attaches_only_to_a_shared_binding() {
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert!(kid.shared_cells().is_empty(), "{pair}: no `shared` binding");
-            let host = SharedCellInner::standalone("total", PortType::U64, Value::U64(7)).unwrap();
+            let host = SharedCell::new("total", PortType::U64, Value::U64(7)).unwrap();
             assert_eq!(
                 kid.attach_shared_cell("total", host),
                 Err(SharedCellError::NotACell {
@@ -514,7 +517,7 @@ fn a_host_attaches_only_to_a_shared_binding() {
             fresh.set_inputs(&[0]);
             assert_eq!(fresh.pull("next"), Value::U64(6), "{pair}");
             assert_eq!(
-                root.shared_cells()[0].cell.snapshot().0,
+                root.shared_cells()[0].cell.snapshot().value,
                 Value::U64(0),
                 "{pair}: the parent's register is untouched"
             );

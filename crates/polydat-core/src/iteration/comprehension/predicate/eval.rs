@@ -153,10 +153,7 @@ impl CompiledPredicate {
             return Ok(None);
         }
         let text = node.text(&self.text);
-        let layered = Layered {
-            prefix: tuple,
-            inner: scope,
-        };
+        let layered = Layered::new(tuple, scope);
         let layered: &dyn Lookup = &layered;
         // Interpolating None yields None (Rule 1).
         let none = std::cell::Cell::new(false);
@@ -241,7 +238,7 @@ impl CompiledPredicate {
                 let Some(value) = element(name, tuple, scope) else {
                     return Ok(None);
                 };
-                scalar(&value).ok_or_else(|| format!("`{{{name}}}` is {value:?}, not a scalar"))?
+                scalar(&value).ok_or_else(|| not_scalar(&format!("{{{name}}}"), &value))?
             }
             PredicateKind::Literal(literal) => match literal {
                 PredicateLiteral::Int(n) => Scalar::Int(*n),
@@ -254,7 +251,7 @@ impl CompiledPredicate {
                     return Ok(None);
                 };
                 let text = node.text(&self.text);
-                scalar(&value).ok_or_else(|| format!("`{text}` is {value:?}, not a scalar"))?
+                scalar(&value).ok_or_else(|| not_scalar(text, &value))?
             }
         }))
     }
@@ -457,6 +454,16 @@ fn source_kind(source: &Source) -> Option<ValueKind> {
     }
 }
 
+/// Why `shown`, of value `value`, is no operand a predicate compares:
+/// its type, and its text, never a Rust form of the value.
+fn not_scalar(shown: &str, value: &Value) -> String {
+    format!(
+        "`{shown}` is a {}, `{}`, and a predicate compares numbers, strings and bools",
+        value.type_name(),
+        value.to_display_string()
+    )
+}
+
 /// The scalar a value carries; a JSON list's item compares as its own
 /// scalar.
 fn scalar(value: &Value) -> Option<Scalar> {
@@ -500,8 +507,32 @@ fn scalar_eq(a: &Scalar, b: &Scalar) -> bool {
     }
 }
 
+/// The kind a comparison reads a scalar as, in the one table of
+/// statements and predicates ([`crate::dsl::family::comparison`]).
+fn kind(value: &Scalar) -> crate::dsl::family::CompareKind {
+    use crate::dsl::family::CompareKind;
+    match value {
+        Scalar::Int(_) | Scalar::Float(_) => CompareKind::Number,
+        Scalar::Str(_) => CompareKind::Str,
+        Scalar::Bool(_) => CompareKind::Bool,
+    }
+}
+
+/// `a op b` by the one table of comparisons (polydat_grammar.md §7),
+/// the statement language's: values of one kind compare by value, a
+/// string by its bytes; values of two kinds are never equal, which a
+/// tuple's comparison answers (a statement's, whose kinds are known when
+/// the program is built, is refused then); and an ordering of two kinds
+/// is an error.
 fn compare(op: Comparison, a: &Scalar, b: &Scalar) -> Result<bool, String> {
+    use crate::dsl::family::{Comparison as Read, comparison};
     use std::cmp::Ordering;
+    let ordered = !matches!(op, Comparison::Eq | Comparison::Ne);
+    match comparison(kind(a), kind(b), ordered) {
+        Err(why) => return Err(format!("cannot order {a} and {b}: {why}")),
+        Ok(Read::Unequal) => return Ok(op == Comparison::Ne),
+        Ok(Read::ByValue) => {}
+    }
     let ordering = match op {
         Comparison::Eq => return Ok(scalar_eq(a, b)),
         Comparison::Ne => return Ok(!scalar_eq(a, b)),

@@ -371,15 +371,6 @@ fn payload_text(p: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "<non-string payload>".into())
 }
 
-/// The message without its `panicked at` line, which names the
-/// engine's own code.
-fn without_location(msg: &str) -> String {
-    msg.lines()
-        .filter(|l| !l.trim_start().starts_with("↳ panicked at"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A node that fails in the cone of one output of a set fails the read
 /// of the set with the message a pull of that output raises, and the
 /// kernel and the accessor are usable afterwards: after the next write
@@ -388,7 +379,7 @@ fn without_location(msg: &str) -> String {
 fn a_failing_node_is_attributed_and_the_accessor_stays_usable() {
     const SOURCE: &str = "input cycle: u64\n\
                           doubled := cycle * 2\n\
-                          checked := in_range(doubled, 0, 5)\n\
+                          checked := assert_in_range(doubled, 0, 5)\n\
                           plain := hash(cycle)\n";
     for engine in engines() {
         let mut k = build(SOURCE, engine);
@@ -412,12 +403,11 @@ fn a_failing_node_is_attributed_and_the_accessor_stays_usable() {
         .map_err(payload_text)
         .expect_err("the read of the set fails");
         assert_eq!(
-            without_location(&by_set),
-            without_location(&by_pull),
+            by_set, by_pull,
             "{engine}: the set's failure against the pull's"
         );
         assert!(
-            by_set.contains("↳ in node `in_range` (output checked)"),
+            by_set.contains("↳ in node `assert_in_range` (output checked)"),
             "{engine}: {by_set}"
         );
 
@@ -602,7 +592,7 @@ fn a_set_read_publishes_as_a_pull_does() {
         for coords in [[1u64, 2], [3, 4]] {
             accessor.kernel().set_inputs(&coords);
             accessor.pull_into(&mut row);
-            assert_eq!(cell.snapshot().0, row[1], "{engine}: at {coords:?}");
+            assert_eq!(cell.snapshot().value, row[1], "{engine}: at {coords:?}");
         }
     }
 }

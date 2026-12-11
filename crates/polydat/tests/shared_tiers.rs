@@ -50,7 +50,7 @@ fn a_shared_binding_runs_on_every_engine_and_writes_through() {
         assert_eq!(cells.len(), 1, "{engine}");
         assert_eq!(cells[0].name, "counter");
         assert_eq!(
-            cells[0].cell.snapshot().0,
+            cells[0].cell.snapshot().value,
             Value::U64(4),
             "{engine}: the cell holds the write"
         );
@@ -80,7 +80,7 @@ fn kernels_attached_to_one_cell_read_and_write_one_register() {
         a.set_input("counter", Value::U64(30)).unwrap();
         assert_eq!(b.pull("out"), Value::U64(130), "{engine}: a's write on b");
         // The cell itself holds the last write.
-        assert_eq!(a.shared_cells()[0].cell.snapshot().0, Value::U64(30));
+        assert_eq!(a.shared_cells()[0].cell.snapshot().value, Value::U64(30));
         // A write outside both kernels, through the cell, reaches both.
         a.shared_cells()[0].publish(Value::U64(40)).unwrap();
         assert_eq!(a.pull("out"), Value::U64(43), "{engine}: published to a");
@@ -119,7 +119,7 @@ fn a_shared_write_is_type_stable_and_a_non_shared_name_takes_no_cell() {
         // it and lists the bindings that do take a cell.
         let err = k.attach_shared_cell("out", cell).unwrap_err();
         assert!(
-            matches!(&err, polydat::kernel::SharedCellError::NotShared { name, shared }
+            matches!(&err, polydat::kernel::SharedCellError::NotShared { name, known: shared }
                 if name == "out" && shared.iter().any(|s| s == "counter")),
             "{engine}: {err:?}"
         );

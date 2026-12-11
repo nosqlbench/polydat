@@ -96,6 +96,7 @@
 
 use polydat::dsl::ast::{Expr, ForSourceKind, PolydatFile, Statement};
 use polydat::dsl::pprint::pp_file;
+use polydat::kernel::Kernel as _;
 
 // ---------------------------------------------------------------------------
 // PRNG (splitmix64, same as fuzz_type_adapters)

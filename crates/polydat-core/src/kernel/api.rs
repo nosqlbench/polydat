@@ -45,14 +45,20 @@ use crate::kernel::{SharedCell, SharedCellEntry};
 /// API rejects a write whose value is not a stored form of the
 /// declared slot port type, or is one and does not fit the type's
 /// range. This error names the rejection reason.
+///
+/// Non-exhaustive, as every public error of polydat is: a write gains a
+/// refusal when the language gains a kind of input, and a host matches
+/// the variants it handles and reports the rest by their text.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteError {
-    /// The wire key did not resolve to a known input slot.
-    /// Carries the name that was looked up; for indexed writes
-    /// the index is reported instead.
+    /// The name did not resolve to an input of the kernel. The same
+    /// mistake as [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput)
+    /// and [`SharedCellError::NotShared`], with the same fields: the
+    /// name asked for, and the names the kernel has.
     UnknownWire {
-        /// The name or index looked up.
-        key: String,
+        /// The name looked up.
+        name: String,
         /// The kernel's input slots, as
         /// [`Kernel::input_names`] reports them and in the same order,
         /// coordinates included. Empty only where the writer does not
@@ -106,6 +112,21 @@ pub enum WriteError {
         value: RefusedValue,
     },
 
+    /// A writer that converts before it writes
+    /// ([`ScopedExpr::set_converted`](crate::dsl::stub::ScopedExpr::set_converted))
+    /// could not convert the value to the slot's type for a reason
+    /// other than its range, which is [`Self::OutOfRange`]: the catalog
+    /// has no conversion, or its adapter refused the value. The
+    /// converter's error is kept whole, with the adapter's reason.
+    Conversion {
+        /// The slot written.
+        slot: String,
+        /// Why the value did not convert. Boxed, so the error, and the
+        /// `Result` of every write that can return it, is no larger for
+        /// it on the per-cycle path.
+        error: Box<crate::convert::ConvertError>,
+    },
+
     /// The slot is a coordinate, which is put with
     /// [`Kernel::set_inputs`], or alone through an
     /// [`Assigner`](crate::kernel::Assigner)'s
@@ -154,7 +175,10 @@ pub enum WriteError {
 
     /// A value a binder copied from the parent scope does not satisfy
     /// the type the child declares for the input of the same name. The
-    /// parent's output and the child's input share the name.
+    /// parent's output and the child's input share the name. A parent's
+    /// *cell* of a type the input does not read is refused when the
+    /// cell is offered, with [`SharedCellError::CellType`], the error
+    /// of every cell refused for its type.
     FromParent {
         /// The child's input, and the parent's output it was copied from.
         slot: String,
@@ -167,7 +191,9 @@ pub enum WriteError {
     /// The slot is bound to a parent's broadcast cell, or the cell
     /// written is one ([`CellRole::Broadcast`]): it carries the value of
     /// the parent's computed output, and only the parent's pulls write it
-    /// (wire_materialization.md §3).
+    /// (wire_materialization.md §3). This is a *write* refused; a
+    /// broadcast cell offered to a `shared` binding is
+    /// [`SharedCellError::Broadcast`], the attach refused.
     ///
     /// [`CellRole::Broadcast`]: crate::kernel::CellRole::Broadcast
     ReadOnly {
@@ -234,14 +260,18 @@ impl WriteError {
             WriteError::TypeMismatch {
                 slot: slot.to_string(),
                 expected: declared,
-                got: value.port_type(),
+                // `None` is taken by every slot, so a refused value has
+                // a type.
+                got: value
+                    .port_type()
+                    .expect("None is a stored form of every type"),
             }
         }
     }
 
     /// The same rule for a cell a binder attaches to the input `slot`,
     /// declared `declared`, where the cell has the type `holds`
-    /// ([`SharedCellInner::port_type`](crate::kernel::SharedCellInner::port_type)):
+    /// ([`SharedCell::port_type`](crate::kernel::SharedCell::port_type)):
     /// the parent's `shared` binding's or computed output's.
     ///
     /// A cell's values arrive at each of the parent's writes, long after
@@ -261,9 +291,11 @@ impl WriteError {
     /// - for a register-word input under any lane view, a cell of a
     ///   register word under any other, the same sixteen bytes.
     ///
-    /// Every other cell is [`Self::FromParent`], naming both types: a
-    /// wider integer, a `u64` cell on an `i64` input, a float of another
-    /// width, a `dyn` cell on a typed input, or a cell of another kind.
+    /// Every other cell is [`SharedCellError::CellType`], naming both
+    /// types: a wider integer, a `u64` cell on an `i64` input, a float of
+    /// another width, a `dyn` cell on a typed input, or a cell of another
+    /// kind. It is the error [`Kernel::attach_shared_cell`] gives for a
+    /// cell of another type than its binding's: one mistake, one error.
     ///
     /// A slot bound to a cell writes by the cell's type, so a write
     /// through an input wider than its cell is held to the cell.
@@ -271,7 +303,7 @@ impl WriteError {
         slot: &str,
         declared: PortType,
         holds: PortType,
-    ) -> Result<(), WriteError> {
+    ) -> Result<(), SharedCellError> {
         use PortType as P;
         // The bits of an unsigned type and of a signed one.
         let unsigned = |t: P| match t {
@@ -319,10 +351,10 @@ impl WriteError {
         if admitted {
             Ok(())
         } else {
-            Err(WriteError::FromParent {
-                slot: slot.to_string(),
-                expected: declared,
-                got: holds,
+            Err(SharedCellError::CellType {
+                name: slot.to_string(),
+                declared,
+                cell: holds,
             })
         }
     }
@@ -342,12 +374,15 @@ impl std::fmt::Display for WriteError {
                     "out of range writing to slot '{slot}', declared {expected}: {reason}"
                 )
             }
-            WriteError::UnknownWire { key, known } => {
-                write!(f, "unknown wire '{key}': no input slot by this name")?;
+            WriteError::UnknownWire { name, known } => {
+                write!(f, "unknown wire '{name}': no input slot by this name")?;
                 if !known.is_empty() {
                     write!(f, "; this kernel's are {known:?}")?;
                 }
                 Ok(())
+            }
+            WriteError::Conversion { slot, error } => {
+                write!(f, "writing to slot '{slot}': {error}")
             }
             WriteError::CoordinateSlot { slot } => {
                 write!(
@@ -446,7 +481,14 @@ impl std::fmt::Display for WriteError {
     }
 }
 
-impl std::error::Error for WriteError {}
+impl std::error::Error for WriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WriteError::Conversion { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// A number refused because it is outside the range of the type it was
 /// given for ([`WriteError::OutOfRange`],
@@ -457,6 +499,7 @@ impl std::error::Error for WriteError {}
 /// a value enters a slot through reports in: a host write, a binder's
 /// copy, a cell's publication, a starting value written as a literal or
 /// as text, and a converter.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefusedValue {
     /// An integer: an integer literal, an integer carrier as the slot's
@@ -684,7 +727,7 @@ fn spelled_number(text: &str) -> Option<Number> {
 
 /// Why a traversal did not open ([`Kernel::traverse`]).
 #[non_exhaustive]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TraverseError {
     /// The program declares no traversal at the index asked for.
     NoTraversal {
@@ -724,7 +767,14 @@ impl std::fmt::Display for TraverseError {
     }
 }
 
-impl std::error::Error for TraverseError {}
+impl std::error::Error for TraverseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            TraverseError::Comprehension { error, .. } => Some(error),
+            TraverseError::NoTraversal { .. } => None,
+        }
+    }
+}
 
 impl From<TraverseError> for String {
     fn from(e: TraverseError) -> Self {
@@ -732,16 +782,20 @@ impl From<TraverseError> for String {
     }
 }
 
-/// Why a cell was not attached ([`Kernel::attach_shared_cell`]).
+/// Why a cell was not attached to a slot: by a host
+/// ([`Kernel::attach_shared_cell`]) or by a binder
+/// ([`Kernel::bind_input_cell`]). Each mistake has one variant, whichever
+/// of the two made it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedCellError {
-    /// The kernel has no `shared` binding of that name.
+    /// The kernel has no `shared` binding of that name. The same mistake
+    /// as [`WriteError::UnknownWire`], with the same fields.
     NotShared {
         /// The name asked for.
         name: String,
         /// The kernel's `shared` bindings.
-        shared: Vec<String>,
+        known: Vec<String>,
     },
     /// The name is an extern that is not a `shared` binding; only a
     /// `shared` binding takes a cell.
@@ -749,18 +803,20 @@ pub enum SharedCellError {
         /// The name asked for.
         name: String,
     },
-    /// The cell's type is not the `shared` binding's. A register has
-    /// one type for life (scope_model.md §6.1), every kernel joined to
-    /// it writes it, and a `shared` binding writes its own declared
-    /// type, so two bindings are joined only where they declare the
-    /// same type.
+    /// The slot does not take a cell of the cell's type. A register has
+    /// one type for life (scope_model.md §6.1), and a cell's values
+    /// reach the slot with no check, so the attach decides by type: a
+    /// `shared` binding a host joins takes a cell of its own declared
+    /// type alone, since every kernel joined to the register writes it;
+    /// an input a binder binds takes a cell whose every value it reads
+    /// (`WriteError::check_cell`).
     CellType {
-        /// The `shared` binding named.
+        /// The binding or input named.
         name: String,
-        /// The type the binding declares.
+        /// The type it declares.
         declared: PortType,
         /// The type of the cell offered
-        /// ([`SharedCellInner::port_type`](crate::kernel::SharedCellInner::port_type)).
+        /// ([`SharedCell::port_type`](crate::kernel::SharedCell::port_type)).
         cell: PortType,
     },
     /// The cell is a kernel's broadcast cell
@@ -787,12 +843,12 @@ impl std::fmt::Display for SharedCellError {
                 cell,
             } => write!(
                 f,
-                "the `shared` binding '{name}' is declared {declared} and the cell is {cell}: \
-                 a register has one type, so declare both bindings with the same type"
+                "'{name}' is declared {declared} and the cell offered is {cell}, which it does \
+                 not take: a register has one type, so declare both bindings with the same type"
             ),
-            SharedCellError::NotShared { name, shared } => write!(
+            SharedCellError::NotShared { name, known } => write!(
                 f,
-                "no `shared` binding named '{name}'; this kernel's shared bindings are {shared:?}"
+                "no `shared` binding named '{name}'; this kernel's shared bindings are {known:?}"
             ),
             SharedCellError::NotACell { name } => write!(
                 f,
@@ -865,7 +921,14 @@ impl std::fmt::Display for WriteThroughError {
     }
 }
 
-impl std::error::Error for WriteThroughError {}
+impl std::error::Error for WriteThroughError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WriteThroughError::Write { error, .. } => Some(error),
+            WriteThroughError::CellType { .. } => None,
+        }
+    }
+}
 
 impl From<WriteThroughError> for String {
     fn from(e: WriteThroughError) -> Self {
@@ -916,38 +979,24 @@ impl WireKey for &String {
     }
 }
 
-/// Read-only metadata about the interpreter's kernel: structural
-/// shape, types, names, scope layering. Everything that's a property
-/// of the compiled program (or fiber-state instance) but isn't itself
-/// a runtime value. Interpreter-only: [`Kernel`] carries the names and
-/// types every engine reports.
+/// Read-only metadata about the interpreter's kernel that the
+/// [`Kernel`] surface does not carry: an input's position and its type
+/// by position, and an output's type by name as the program resolves
+/// it. Interpreter-only. The names, the coordinate count and an input's
+/// type by name are [`Kernel`]'s, which every engine answers, and are
+/// not repeated here, so a caller with both traits in scope calls one
+/// method by each name.
 pub trait Metadata {
     /// Resolve an input name to its wire index, if present.
     fn find_input(&self, name: &str) -> Option<usize>;
 
-    /// All declared input wire names, in declaration order.
-    fn input_names(&self) -> Vec<String>;
-
-    /// All declared output wire names, in declaration order.
-    fn output_names(&self) -> Vec<String>;
-
-    /// Number of coordinate inputs (the leading prefix of the
-    /// input slot vector — written via the cycle dispatcher).
-    fn coord_count(&self) -> usize;
-
-    /// Declared port type of an input wire, if known: for a converted
-    /// input the type its readers see, not the `Dyn` slot it is
-    /// written through (input_variance.md §11).
-    fn input_port_type(&self, name: &str) -> Option<PortType>;
-
     /// Declared port type of an input wire by index. The indexed
-    /// counterpart of [`input_port_type`](Self::input_port_type): the
-    /// same type for the same input, without first reverse-resolving
-    /// an index to a name.
+    /// counterpart of [`Kernel::input_port_type`]: the same type for the
+    /// same input, without first reverse-resolving an index to a name.
     fn input_port_type_by_idx(&self, idx: usize) -> Option<PortType>;
 
     /// Declared port type of an output wire, if present.
-    /// Symmetric counterpart to [`input_port_type`](Self::input_port_type). Used by
+    /// Symmetric counterpart to [`Kernel::input_port_type`]. Used by
     /// the binder verification path
     /// (`crate::binder::verify_against_kernel`) to look up wire
     /// types for type-checking adapter binding shapes.
@@ -1008,11 +1057,32 @@ pub trait Construction: Sized {
 /// else. This trait is the surface a host drives an engine through
 /// without knowing which one it has.
 ///
-/// The interpreter kernel and the compiled kernels also keep their
-/// inherent methods (`eval(&[u64])`, `engine_counts`)
-/// as engine-specific extras; where a name is shared, the inherent
-/// method is the one a call on the concrete type reaches, and the
-/// trait's is reached through `dyn Kernel` or `Kernel::pull(&mut k, …)`.
+/// No kernel type has an inherent method of the same name as one of
+/// this trait's with another meaning or signature, so a call reads the
+/// same on a concrete kernel as on `dyn Kernel`. The interpreter's
+/// [`PolydatKernel`](crate::kernel::PolydatKernel) keeps its extras
+/// under names of their own (`pull_ref`, `program`); a compiled kernel's
+/// slot surface is [`SlotKernel`](crate::compile::SlotKernel).
+///
+/// # Names a kernel does not have
+///
+/// Every method that takes a name answers a name the kernel does not
+/// have by one rule:
+///
+/// - a reader that answers [`Option`] answers `None` for it, and for
+///   nothing else: [`Self::input_value`], [`Self::input_default`],
+///   [`Self::input_port_type`], [`Self::input_type_origin`],
+///   [`Self::input_is_cell_bound`], [`Self::output_type`],
+///   [`Self::output_modifier`], [`Self::output_cell`] and
+///   [`Self::dataset_sources`];
+/// - a method that resolves, writes or attaches by name returns an
+///   error that names the names the kernel has:
+///   [`WriteError::UnknownWire`] for an input,
+///   [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput)
+///   for an output ([`Self::output`], [`Self::try_pull`]), and
+///   [`SharedCellError::NotShared`] for a `shared` binding;
+/// - [`Self::pull`], which returns the value itself, panics with the
+///   text of `ReadError::UnknownOutput`, on every engine.
 pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// The engine this kernel runs on.
     fn engine(&self) -> crate::compile::select::Engine;
@@ -1025,7 +1095,13 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// register coordinate that is one value per coordinate. `coords`
     /// may be shorter, and the coordinates past it are not written; a
     /// list that ends between a register word's limbs writes its low
-    /// limb and leaves its high limb as it was.
+    /// limb and leaves its high limb as it was. It may not be longer:
+    /// a value past the coordinates has no register to go to.
+    ///
+    /// # Panics
+    ///
+    /// When `coords` holds more than [`Self::coord_slots`] values, on
+    /// every engine, before anything is written.
     ///
     /// A put is a change of every register it writes, whatever the
     /// value: no engine compares a value with the one it replaces, so
@@ -1058,7 +1134,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
                 slot: name.to_string(),
             }),
             InputPlace::Unknown { known } => Err(WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known,
             }),
         }
@@ -1088,7 +1164,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
                 slot: name.to_string(),
             }),
             InputPlace::Unknown { known } => Err(WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known,
             }),
         }
@@ -1130,7 +1206,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
                 Ok(crate::kernel::ExternRef::at(index, port_type))
             }
             InputPlace::Unknown { known } => Err(WriteError::UnknownWire {
-                key: name.to_string(),
+                name: name.to_string(),
                 known,
             }),
         }
@@ -1175,7 +1251,31 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// the node's name, the outputs it feeds, the program's context,
     /// and its inputs. The value is owned; a handle is never returned to
     /// the host, and a slot that holds `None` reads as `None`.
+    ///
+    /// # Panics
+    ///
+    /// When the kernel has no output `name`, with the text of
+    /// [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput),
+    /// which lists the outputs it has, on every engine; and when a node
+    /// the output depends on fails, as above. [`Self::try_pull`] returns
+    /// the first as an error.
     fn pull(&mut self, name: &str) -> Value;
+
+    /// [`Self::pull`], with a name the kernel has no output for returned
+    /// as [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput)
+    /// rather than raised. A node that fails still fails as it does under
+    /// `pull`. The name is resolved as [`Self::output`] resolves it,
+    /// among [`Self::output_names`], and the output is read by its
+    /// index, so the value is the one `pull` returns.
+    fn try_pull(&mut self, name: &str) -> Result<Value, crate::kernel::ReadError> {
+        match self.output_index(internals::SEAL, name) {
+            Some(index) => Ok(self.pull_at(internals::SEAL, index)),
+            None => Err(crate::kernel::ReadError::UnknownOutput {
+                name: name.to_string(),
+                known: self.output_names(),
+            }),
+        }
+    }
 
     /// Every input by name, the coordinates first.
     fn input_names(&self) -> Vec<String>;
@@ -1281,7 +1381,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     ///
     /// A `shared` register with a computed starting value is seeded here
     /// too, in the same order, while its cell is not seeded
-    /// ([`SharedCellInner::is_seeded`](crate::kernel::SharedCellInner::is_seeded)):
+    /// ([`SharedCell::is_seeded`](crate::kernel::SharedCell::is_seeded)):
     /// a kernel attached to a register another scope declared or seeded,
     /// one attached to a cell a host made, and one initialized again,
     /// leave it as it is. The test and the seed are one step under the
@@ -1309,6 +1409,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
             }))
             .map_err(|payload| crate::KernelError::ConstInit {
                 name: self.const_inits()[i].name.clone(),
+                binding: self.const_inits()[i].binding(),
                 reason: crate::kernel::panic_message(&payload),
             })?;
             let value = match (own, fallback) {
@@ -1318,13 +1419,16 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
             // Pure native code carries no `None`: a const with no value
             // is refused there, as an unset extern is (engines.md §8),
             // rather than read as a zero.
+            // A `shared` register's computed start is named as what it
+            // is, not as a const.
             if let (Value::None, engine @ crate::Engine::PureNative(_)) = (&value, self.engine()) {
+                let init = &self.const_inits()[i];
+                let what = format!("{} has no value", init.binding().describe(&init.name));
                 return Err(crate::KernelError::Refused {
                     engine,
                     reason: format!(
-                        "the const '{}' has no value, and pure native code cannot carry a \
-                         `None`; give it a value or run this program on `native`",
-                        self.const_inits()[i].name
+                        "{what}, and pure native code cannot carry a `None`; give it a \
+                         value or run this program on `native`"
                     ),
                 });
             }
@@ -1404,10 +1508,10 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// the scope's life and is value-copied, where a computed output is
     /// bound to its broadcast cell (scope_model.md §4).
     ///
-    /// `NONE` for a name this kernel does not declare.
-    fn output_modifier(&self, _name: &str) -> crate::dsl::ast::BindingModifier {
-        crate::dsl::ast::BindingModifier::NONE
-    }
+    /// `None` for a name this kernel has no output for, and
+    /// `Some(BindingModifier::NONE)` for an output declared with no
+    /// modifier.
+    fn output_modifier(&self, name: &str) -> Option<crate::dsl::ast::BindingModifier>;
 
     /// Every cell a descendant of this kernel could bind to: the ones
     /// its own `shared` slots hold, plus the ones it carries forward
@@ -1426,16 +1530,21 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     /// This kernel's place in the comprehension nest its scope was
     /// built under, outermost last: a child's path is its own followed
-    /// by its parent's. Empty for a root, which is every kernel a host
-    /// compiles rather than binds, so the compiled engines answer
-    /// empty until one is bound under a parent.
+    /// by its parent's.
+    ///
+    /// Only the interpreter keeps a path: an interpreter kernel's is its
+    /// own iteration bindings followed by the path of the parent it was
+    /// bound under. A compiled kernel (the closure tier, native and pure
+    /// native) keeps none and answers empty, whether or not it was bound
+    /// under a parent; a host that labels a compiled scope by its place
+    /// in the nest reads the place from the kernel that bound it.
     fn scope_coordinates(&self) -> &[super::ScopeCoord] {
         &[]
     }
 
     /// Append `outer` to this kernel's own scope-coordinate path, which
-    /// the binder does once the child's inputs are in. A no-op on an
-    /// engine that keeps no path.
+    /// the binder does once the child's inputs are in. A no-op on the
+    /// compiled engines, which keep no path ([`Self::scope_coordinates`]).
     fn extend_scope_coordinates(&mut self, _outer: &[super::ScopeCoord]) {}
 
     /// The declared type of a named input slot, coordinates included.
@@ -1459,8 +1568,10 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// signed type no wider or an unsigned one strictly narrower for a
     /// signed slot); and a register-word slot takes a register word
     /// under any lane view. Any other cell is
-    /// [`WriteError::FromParent`], naming the slot's type and the
-    /// cell's.
+    /// [`SharedCellError::CellType`], naming the slot's type and the
+    /// cell's: the error [`Self::attach_shared_cell`] gives for a cell
+    /// of the wrong type, and the binder returns it as
+    /// [`KernelError::Cell`](crate::KernelError::Cell).
     ///
     /// From then on the cell is the slot's register, and a write to the
     /// slot is held to the cell's type: [`Self::set_input`] on a `u16`
@@ -1473,9 +1584,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// host's operation and refuses a slot that is not already a
     /// register on both sides, which is the right answer for joining
     /// two kernels and the wrong one for building a child.
-    fn bind_input_cell(&mut self, _name: &str, _cell: SharedCell) -> Result<bool, WriteError> {
-        Ok(false)
-    }
+    fn bind_input_cell(&mut self, name: &str, cell: SharedCell) -> Result<bool, SharedCellError>;
 
     /// Bind the `shared` binding `name` to `cell`, so this kernel and
     /// every other holder of the cell read and write one register:
@@ -1489,8 +1598,9 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// type, so two `shared` bindings of different types are not
     /// joined, a `u8` one and a `u16` one included. A cell comes from
     /// another kernel ([`Self::shared_cells`]) or is made by the host
-    /// with its type stated
-    /// ([`SharedCellInner::standalone`](crate::kernel::SharedCellInner::standalone)).
+    /// with its type stated ([`SharedCell::new`]). A broadcast cell is
+    /// no register a binding can write, and is
+    /// [`SharedCellError::Broadcast`].
     fn attach_shared_cell(&mut self, name: &str, cell: SharedCell) -> Result<(), SharedCellError>;
 
     /// The program this kernel runs, shareable across threads: each
@@ -1597,10 +1707,10 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     /// Whether the named input is bound to a shared cell, so that its
     /// value is the cell's and [`Self::reset_inputs`] leaves it alone.
-    /// `false` for a name that is not an input.
-    fn input_is_cell_bound(&self, name: &str) -> bool {
+    /// `None` for a name that is not an input.
+    fn input_is_cell_bound(&self, name: &str) -> Option<bool> {
         self.input_index(internals::SEAL, name)
-            .is_some_and(|index| self.input_is_cell_bound_at(internals::SEAL, index))
+            .map(|index| self.input_is_cell_bound_at(internals::SEAL, index))
     }
 
     /// Every extern not bound to a cell back at its default: a put of
@@ -1638,10 +1748,10 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// from here rather than from every compile's log.
     fn input_type_origin(&self, name: &str) -> Option<crate::kernel::TypeOrigin>;
 
-    /// The identity of this kernel's program: equal for kernels created
-    /// from one program and for forks, different for any two programs,
-    /// the same program compiled twice included. What a host seals a
-    /// plan of pre-resolved indices against.
+    /// The identity of this kernel's program ([`ProgramId`]): equal for
+    /// kernels created from one program and for forks, and different for
+    /// any two programs alive at once, the same program compiled twice
+    /// included.
     fn program_id(&self) -> ProgramId;
 
     /// The interpreter's kernel, when this is one: what a caller that
@@ -1696,6 +1806,7 @@ fn const_fallback<K: Kernel + ?Sized>(
         Some(read_as) if read_as != PortType::Dyn => crate::convert::to_port(held, read_as)
             .map_err(|e| crate::KernelError::ConstInit {
                 name: kernel.const_inits()[index].name.clone(),
+                binding: kernel.const_inits()[index].binding(),
                 reason: format!("input '{name}': {e}"),
             }),
         _ => Ok(held),
@@ -1755,7 +1866,15 @@ impl InputPlace {
     }
 }
 
-/// The identity of a compiled program; see [`Kernel::program_id`].
+/// The identity of a program, as [`Kernel::program_id`] and
+/// [`KernelProgram::program_id`] report it: equal for every kernel
+/// created from one program and every fork of one, whatever the engine,
+/// and different for two programs alive at the same time, even two
+/// compiles of one source. It is the program's own identity, not its
+/// content's: [`Kernel::canonical_hash`] is equal for two compiles of one
+/// program. A program dropped may have its identity reused by one made
+/// after it, so an identity is compared between programs that are both
+/// alive, as a host compares the kernels it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProgramId(pub(crate) usize);
 
@@ -1991,17 +2110,28 @@ pub trait KernelProgram: Send + Sync {
     ///
     /// # Panics
     ///
-    /// When a const's expression fails. A const is evaluated when a
+    /// When a const's expression fails, with the error
+    /// [`Self::try_create_kernel`] returns. A const is evaluated when a
     /// kernel is initialized, so a const that fails makes creation fail;
     /// the build of the program evaluated the same consts from the same
     /// defaults, so this happens only for a const that reads something
     /// outside the program, such as a clock or the environment.
     fn create_kernel(self: std::sync::Arc<Self>) -> Box<dyn Kernel> {
-        let mut kernel = self.create_uninitialized();
-        if let Err(e) = kernel.init() {
-            panic!("{e}");
+        match self.try_create_kernel() {
+            Ok(kernel) => kernel,
+            Err(e) => panic!("{e}"),
         }
-        kernel
+    }
+
+    /// [`Self::create_kernel`], with a const that fails returned as the
+    /// error [`Kernel::init`] gives
+    /// ([`KernelError::ConstInit`](crate::KernelError::ConstInit)).
+    fn try_create_kernel(
+        self: std::sync::Arc<Self>,
+    ) -> Result<Box<dyn Kernel>, crate::KernelError> {
+        let mut kernel = self.create_uninitialized();
+        kernel.init()?;
+        Ok(kernel)
     }
 
     /// A kernel of this program whose consts are not yet evaluated: what

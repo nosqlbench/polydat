@@ -51,7 +51,7 @@ fn traces(src: &str, coords: &[u64], outputs: &[&str], engine: Engine) -> (Trace
         let mut act = stream
             .activation_on(index, engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        assert_eq!(act.index, index as u64);
+        assert_eq!(act.index, index);
         assert_eq!(act.coords, p1.coords, "{engine}: coordinates");
         assert_eq!(act.cursor, p1.cursor, "{engine}: cursor slice");
         act.for_each_cycle(|i, kernel| {

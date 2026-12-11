@@ -1173,6 +1173,7 @@ mod jit_impl {
             // those, in the program the cone stands in.
             folds: None,
             not_native: Vec::new(),
+            ranks: Vec::new(),
         };
 
         let restore = |sub_nodes: Vec<Box<dyn PolydatNode>>,
@@ -1433,6 +1434,19 @@ mod jit_impl {
             placed[new] = why[old].take();
         }
         dag.not_native = order.iter().map(|&i| placed[i].take()).collect();
+        // Each node's place in the canonical order, which the graph's
+        // indices held until now: a kept node's own, a cone's members'.
+        let mut ranks: Vec<Box<[usize]>> = vec![Box::from([]); m];
+        for (&old, &new) in &kept_map {
+            ranks[new] = Box::from([old]);
+        }
+        for (ci, plan) in cone_plans.iter().enumerate() {
+            ranks[cone_base + ci] = plan.members.clone().into_boxed_slice();
+        }
+        dag.ranks = order
+            .iter()
+            .map(|&i| std::mem::take(&mut ranks[i]))
+            .collect();
 
         let mut sorted_nodes: Vec<Option<Box<dyn PolydatNode>>> =
             new_nodes.into_iter().map(Some).collect();

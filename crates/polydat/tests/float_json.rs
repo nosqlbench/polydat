@@ -155,7 +155,7 @@ fn every_json_producer_writes_a_non_finite_float_as_null_on_every_engine() {
             // An `f32` is carried as its bit pattern (type_system.md §2.3).
             k.set_input("n", Value::U64(u64::from((x as f32).to_bits())))
                 .unwrap();
-            k.set_inputs(&[cycle as u64]);
+            k.set_inputs(&[cycle as u64][..k.coord_slots().min(1)]);
             let at = |name: &str| format!("{engine} x={x:?}: {name}");
             let pull =
                 |k: &mut Box<dyn polydat::Kernel>, name: &str| json_of(&k.pull(name), &at(name));
@@ -246,7 +246,7 @@ fn an_emitted_jsonl_row_writes_a_non_finite_float_as_null_on_every_engine() {
         for (cycle, &x) in VALUES.iter().enumerate() {
             let _ = polydat::library::emit::take_rows();
             k.set_input("x", Value::F64(x)).unwrap();
-            k.set_inputs(&[cycle as u64]);
+            k.set_inputs(&[cycle as u64][..k.coord_slots().min(1)]);
             let _ = k.pull("r");
             let _ = k.pull("c");
             let rows = polydat::library::emit::take_rows();

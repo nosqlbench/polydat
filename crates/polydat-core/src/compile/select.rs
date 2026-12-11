@@ -161,6 +161,7 @@ pub fn select_prov_mode(analysis: &GraphAnalysis) -> ProvMode {
 /// How much of a kernel's work is skipped when inputs repeat: the
 /// provenance mode a compiled engine is built with. Every mode computes
 /// the same values; the modes differ in what they recompute.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Provenance {
     /// Every evaluation runs every step.
@@ -180,6 +181,7 @@ pub enum Provenance {
 /// interpreter accepts, or refuses it with a reason
 /// ([`KernelError::Refused`]); the choice changes how fast the program
 /// runs and nothing else (docs/design/engines.md §7).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Engine {
     /// The interpreter, with as much of its graph fused into native
@@ -248,6 +250,7 @@ impl std::fmt::Display for Engine {
 /// as native segments, as closure steps, and on the interpreter, on
 /// every engine ([`Kernel::plan`](crate::Kernel::plan)). These are the
 /// counts of [`EngineRegions`], which says which node is where.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnginePlan {
     /// Runs of nodes compiled to one native function each; on the
@@ -528,7 +531,8 @@ impl std::fmt::Display for NotNative {
 
 /// Why a kernel was not built: the one error type of every constructor
 /// that takes an [`Engine`].
-#[derive(Debug)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KernelError {
     /// The source did not parse or compile; the message is the DSL
     /// front end's.
@@ -559,12 +563,20 @@ pub enum KernelError {
     /// iteration binding or a value a binder copied from a parent that
     /// does not satisfy the child's declared input.
     Write(crate::kernel::WriteError),
-    /// A `const` binding could not be computed when the kernel was
-    /// initialized. A const is evaluated once, at initialization, so a
-    /// failing const makes initialization fail.
+    /// A cell a binder offered a child's input while binding it under a
+    /// parent was refused: the parent's `shared` register or computed
+    /// output is of a type the input does not read
+    /// ([`SharedCellError::CellType`](crate::kernel::SharedCellError::CellType)).
+    Cell(crate::kernel::SharedCellError),
+    /// A `const` binding, or a `shared` register's computed start,
+    /// could not be computed when the kernel was initialized. Each is
+    /// evaluated once, at initialization, so one that fails makes
+    /// initialization fail.
     ConstInit {
-        /// The const.
+        /// The const, or the register.
         name: String,
+        /// Which of the two it is, which the message names.
+        binding: crate::kernel::InitBinding,
         /// Why its expression failed, as the node reported it.
         reason: String,
     },
@@ -589,16 +601,35 @@ impl std::fmt::Display for KernelError {
                 )
             }
             KernelError::Write(e) => write!(f, "a value written while binding was refused: {e}"),
-            KernelError::ConstInit { name, reason } => write!(
+            KernelError::Cell(e) => write!(f, "a cell offered while binding was refused: {e}"),
+            KernelError::ConstInit {
+                name,
+                binding,
+                reason,
+            } => write!(
                 f,
-                "the const '{name}' could not be computed when the kernel was initialized: {reason}"
+                "{} could not be computed when the kernel was initialized: {reason}",
+                binding.describe(name)
             ),
             KernelError::Resources(e) => write!(f, "binding under the parent was refused: {e}"),
         }
     }
 }
 
-impl std::error::Error for KernelError {}
+impl std::error::Error for KernelError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            KernelError::Assembly(e) => Some(e),
+            KernelError::Write(e) => Some(e),
+            KernelError::Cell(e) => Some(e),
+            KernelError::Resources(e) => Some(e),
+            KernelError::Source(_)
+            | KernelError::Refused { .. }
+            | KernelError::ConstantFold { .. }
+            | KernelError::ConstInit { .. } => None,
+        }
+    }
+}
 
 impl From<crate::compile::assembly::AssemblyError> for KernelError {
     fn from(e: crate::compile::assembly::AssemblyError) -> Self {
@@ -610,9 +641,15 @@ impl From<crate::compile::assembly::AssemblyError> for KernelError {
             crate::compile::assembly::AssemblyError::ConstantFold(reason) => {
                 KernelError::ConstantFold { reason }
             }
-            crate::compile::assembly::AssemblyError::ConstInit { name, reason } => {
-                KernelError::ConstInit { name, reason }
-            }
+            crate::compile::assembly::AssemblyError::ConstInit {
+                name,
+                binding,
+                reason,
+            } => KernelError::ConstInit {
+                name,
+                binding,
+                reason,
+            },
             other => KernelError::Assembly(other),
         }
     }

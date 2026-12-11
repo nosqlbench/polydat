@@ -396,7 +396,7 @@ fn macro_mixed_const_types_evaluate_correctly() {
             "macro_pilot_scale_or_zero",
             &[],
             &[] as &[PortType],
-            &[ConstArg::Float(2.5), ConstArg::Int(1)], // factor=2.5, enable=true
+            &[ConstArg::Float(2.5), ConstArg::Bool(true)], // factor=2.5, enable=true
         ) {
             let node = result.expect("build succeeds");
             let mut out = [Value::None];
@@ -918,7 +918,7 @@ fn macro_pilot_polywire_passthrough(value: Value) -> Value {
 // output is fixed Str.
 #[polydat::polydat_node(category = Diagnostic)]
 fn macro_pilot_polywire_to_type(input: Value) -> String {
-    input.port_type().to_string()
+    input.type_name()
 }
 
 // A `DeclaredValue` passthrough: the body hands the value on and
@@ -1414,7 +1414,7 @@ fn macro_const_bool_false_takes_disable_branch() {
             "macro_pilot_scale_or_zero",
             &[],
             &[] as &[PortType],
-            &[ConstArg::Float(2.5), ConstArg::Int(0)], // enable=false
+            &[ConstArg::Float(2.5), ConstArg::Bool(false)], // enable=false
         ) {
             let node = result.expect("build succeeds");
             let mut out = [Value::None];
@@ -1505,6 +1505,7 @@ fn engine_probe_compiled(
         polydat::Engine::Closures(_) => 2,
         polydat::Engine::Native(_) => 3,
         polydat::Engine::PureNative(_) => 4,
+        other => panic!("no tier for {other}"),
     };
     polydat::ast::CompiledSlotKit::new(
         Vec::new(),
@@ -1662,8 +1663,8 @@ fn a_resolved_port_without_vectordata_names_the_missing_feature() {
     };
     assert!(
         err.contains(
-            "input 'group' of 'macro_pilot_group_probe' needs the Group source-string \
-             resolver, but polydat was built without the 'vectordata' feature"
+            "input 'group' of 'macro_pilot_group_probe' needs the source-string resolver \
+             `dataset_group_open`, but polydat was built without the 'vectordata' feature"
         ),
         "{err}"
     );

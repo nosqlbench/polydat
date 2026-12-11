@@ -890,7 +890,12 @@ impl TileLowering {
             None => None,
         };
         let mut adapter = None;
-        if let Some(to) = declared_ty
+        // A hole declared `bool` reads its value's truth, a conversion
+        // the declaration writes out, for a value of any type
+        // (polydat_grammar.md §7.2).
+        if declared_ty == Some(PortType::Bool) && wire != PortType::Bool {
+            adapter = Some((wire, PortType::Bool));
+        } else if let Some(to) = declared_ty
             && to != wire
         {
             if crate::compile::assembly::auto_adapter(wire, to).is_none() {
@@ -986,6 +991,19 @@ impl TileLowering {
         let name = self.next_name("h");
         let err = |e: String| format!("tile '{}': hole `{text}`: {e}", self.tile_name);
         let value = match typing.adapter {
+            // A truth is the `as bool` reading, which the lowering
+            // builds as `if` reads a condition.
+            Some((_, PortType::Bool)) => {
+                let aname = format!("{name}_a");
+                compiler
+                    .compile_binding(
+                        asm,
+                        std::slice::from_ref(&aname),
+                        &Expr::Cast(Box::new(expr.clone()), PortType::Bool, self.span),
+                    )
+                    .map_err(err)?;
+                Expr::Ident(aname, self.span)
+            }
             Some((from, to)) => {
                 let vname = format!("{name}_v");
                 compiler
@@ -1103,7 +1121,7 @@ impl TileLowering {
             )
         {
             return Err(format!(
-                "tile '{}': projection `for {text}` orders a continuous source with `{strategy:?}`; \
+                "tile '{}': projection `for {text}` orders a continuous source with `{strategy}`; \
                  a continuous source needs a sampling strategy: halton, sobol, lhs, shuffle, or extrema",
                 self.tile_name
             ));

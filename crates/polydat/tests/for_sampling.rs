@@ -13,6 +13,7 @@ use polydat::iteration::comprehension::runtime::evaluate_for_iteration;
 use polydat::iteration::comprehension::source::Source;
 use polydat::iteration::comprehension::strategy::StrategyName;
 use polydat::iteration::comprehension::validate::{Mode, ValidationError, validate};
+use polydat::kernel::Kernel as _;
 
 /// Collect the `(px, py)` pairs a traversal body computes, as floats.
 fn float_pairs(src: &str) -> Vec<(f64, f64)> {

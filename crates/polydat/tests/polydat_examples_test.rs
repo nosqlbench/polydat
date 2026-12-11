@@ -9,6 +9,7 @@
 
 use polydat::dsl::compile::compile_polydat_to_assembler;
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
+use polydat::kernel::Kernel as _;
 
 /// Compile a .polydat source with event logging, returning (kernel, events).
 fn compile_with_events(source: &str) -> (polydat::kernel::PolydatKernel, CompileEventLog) {

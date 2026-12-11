@@ -7,6 +7,7 @@
 
 use polydat::dsl::transform::{assign_values, parse_assignment};
 use polydat::dsl::{CompileOptions, compile_ast_interpreter_with_options};
+use polydat::kernel::Kernel as _;
 
 fn compile(
     src: &str,

@@ -15,6 +15,7 @@
 use polydat::ast::Value;
 use polydat::dsl::compile::compile_polydat_to_assembler;
 use polydat::iteration::cursor_partition::Partition;
+use polydat::kernel::Kernel as _;
 
 /// The partition family and the scalar projections over one cursor.
 const CONSUMERS: &str = "\
@@ -177,7 +178,7 @@ fn the_compiled_kernels_report_the_cursors_the_interpreter_does() {
         }),
     ] {
         match err {
-            polydat::kernel::WriteError::UnknownWire { key, .. } => {
+            polydat::kernel::WriteError::UnknownWire { name: key, .. } => {
                 assert!(key.contains("zz"), "{engine}: {key}")
             }
             other => panic!("{engine}: expected an unknown-wire error, got {other:?}"),

@@ -320,14 +320,18 @@ fn __i32_to_bool(n: i32) -> bool {
     n != 0
 }
 
+/// A float's truth (polydat_grammar.md §7.2): false at `0.0` and
+/// `-0.0`, true for every other value, `NaN` among them.
 #[crate::polydat_node(category = Conversions)]
 fn __f64_to_bool(f: f64) -> bool {
-    f != 0.0 && !f.is_nan()
+    f != 0.0
 }
 
+/// A float's truth (polydat_grammar.md §7.2): false at `0.0` and
+/// `-0.0`, true for every other value, `NaN` among them.
 #[crate::polydat_node(category = Conversions)]
 fn __f32_to_bool(f: f32) -> bool {
-    f != 0.0 && !f.is_nan()
+    f != 0.0
 }
 
 // =================================================================
@@ -1009,7 +1013,9 @@ mod tests {
         check(&I32ToBool::new(), Value::I64(0), Value::Bool(false));
         check(&F64ToBool::new(), Value::F64(0.1), Value::Bool(true));
         check(&F64ToBool::new(), Value::F64(0.0), Value::Bool(false));
-        check(&F64ToBool::new(), Value::F64(f64::NAN), Value::Bool(false));
+        // A NaN is true, as its truth is everywhere (polydat_grammar.md §7.2).
+        check(&F64ToBool::new(), Value::F64(f64::NAN), Value::Bool(true));
+        check(&F64ToBool::new(), Value::F64(-0.0), Value::Bool(false));
         check(&F32ToBool::new(), f32_value(2.5), Value::Bool(true));
     }
 

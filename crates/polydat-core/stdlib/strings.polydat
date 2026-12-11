@@ -20,7 +20,7 @@
 // Use for: session IDs, API keys, random-looking tokens, test data
 // that needs to look like real alphanumeric identifiers.
 alpha_numeric(input: u64, length: u64) -> (value: str) := {
-    value := combinations(hash(input), '0-9A-Za-z', length)
+    value := char_buf(hash(input), '0-9A-Za-z', length)
 }
 
 // Zero-padded numeric ID string.

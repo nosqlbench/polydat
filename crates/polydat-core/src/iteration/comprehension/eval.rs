@@ -19,21 +19,23 @@
 //! the value the name is bound to, with its type, and that value is
 //! peeled or wrapped. So does each element of a bracketed list that is
 //! such a reference (comprehension_forms.md §3.1.5). Any other text
-//! goes through the pipeline below, in which a placeholder substitutes
-//! text:
+//! goes through the pipeline below, in which a placeholder that is a
+//! whole operand is bound to its value and any other substitutes text:
 //!
 //! ```text
 //!   spec_text
 //!       │
 //!       ▼
-//!   interpolate_via_kernel  ← {name} → kernel.lookup(name)
+//!   bind_operands           ← {name} as a whole operand → __operand_<i>,
+//!                              bound to kernel.lookup(name); any other
+//!                              {name} → its text
 //!       │
 //!       ▼
-//!   eval_const_expr_for     ← optional: Polydat expression eval,
-//!                              charged to scope.ledger()
-//!       │
-//!       ▼
-//!   parse_list_with_types   ← comma-split, per-element type
+//!   source forms            ← range, named generator, set operator,
+//!                              sequencer, partition call; each bound,
+//!                              argument and element an expression over
+//!                              the operands (eval_bound_expr_for,
+//!                              through the source's BoundKernels)
 //!       │
 //!       ▼
 //!   Vec<Value>              ← what the executor enumerates
@@ -49,29 +51,32 @@ use std::collections::HashMap;
 
 use crate::ast::{PortType, Value};
 use crate::derive_support::DeclaredValue;
+use crate::dsl::compile::{BoundKernels, eval_bound_expr_for};
 use crate::iteration::comprehension::eval_source::NoneRead;
-use crate::kernel::interp::Lookup;
 use crate::kernel::interp::interpolate_with_lookup;
+use crate::kernel::interp::{BoundOperands, Layered, Lookup, bind_operands};
 use crate::kernel::interp::{is_name_path, whole_placeholder};
+use polydat_grammar::comprehension::source::split_string_comprehension;
 
 /// Evaluate a comprehension clause's spec text against a `Lookup` scope.
 ///
 /// A source that is a reference, bare or a whole placeholder, and a
 /// bracketed list's elements that are, read their values first
 /// (comprehension_forms.md §3.1.5). For any other text:
-///  1. [`interpolate_via_kernel`](crate::kernel::interp::interpolate_via_kernel) resolves `{name}` placeholders
-///     against the kernel's in-scope name space (own outputs +
-///     inherited extern values).
-///  2. Try `dsl::compile::eval_const_expr_for(…, kernel.ledger())`
-///     on the result. On
-///     success with a `Str` value, re-parse as a comma-separated
-///     list with per-element type detection. Other typed
-///     variants become a single-element typed list.
-///  3. On eval failure (most common case for literal lists like
-///     `"1, 10"` which aren't valid Polydat const expressions), fall
-///     back to [`parse_list_with_types`] on the interpolated
-///     text — `1` → `U64`, `1.5` → `F64`, `true` → `Bool`,
-///     anything else → `Str`.
+///  1. [`bind_operands`] binds each placeholder that is a whole
+///     operand (`{n}` in `fib({n})`, `0..{n}`, `{i} + 1`) to the value
+///     its name reads in the kernel's in-scope name space (own outputs +
+///     inherited extern values), and substitutes every other
+///     placeholder as text.
+///  2. The source forms read the bound text: a range, a named
+///     generator, a set operator, a sequencer, a partition call, each
+///     bound, argument and element an expression over the operands
+///     (`dsl::compile::eval_bound_expr_for`, charged to
+///     `kernel.ledger()`); any other text is one such expression, whose
+///     value is peeled or wrapped.
+///  3. On eval failure of text that is a bare comma list of literals
+///     (`1, 10`), its tokens are typed as a string comprehension's are,
+///     a bound operand among them its value whole.
 ///
 /// Errors propagate from interpolation (unresolved placeholder,
 /// runaway round count, etc.) — those are the user-facing
@@ -188,7 +193,8 @@ fn interpolate_reading(text: &str, kernel: &dyn Lookup) -> Result<String, SpecEr
             None
         }
     });
-    interpolated.map_err(|message| {
+    interpolated.map_err(|error| {
+        let message = error.to_string();
         let mut reads = reads.into_inner();
         if reads.is_empty() {
             return SpecError::Failed(message);
@@ -279,9 +285,50 @@ fn failure_reading(text: &str, kernel: &dyn Lookup, message: String) -> SpecErro
     }
 }
 
+/// What an evaluation of a source's bound text reads
+/// ([`evaluate_bound`]): the scope, with the source's bound operands in
+/// front of it, so `__operand_0` reads the value its placeholder read;
+/// the operands themselves, for the expressions that take them; and the
+/// kernels the source's expressions are evaluated in, kept across
+/// evaluations ([`BoundKernels`]).
+struct Env<'a> {
+    /// The operands in front of the scope.
+    scope: &'a dyn Lookup,
+    /// The bound operands, each `__operand_<i>` with its value.
+    operands: &'a [(String, Value)],
+    /// The source's kernels.
+    kernels: &'a BoundKernels,
+}
+
+/// [`evaluate_spec_bound`] with kernels of its own, kept for this
+/// evaluation alone.
 pub(crate) fn evaluate_spec_internal(
     spec_text: &str,
     kernel: &dyn Lookup,
+) -> Result<Vec<Value>, SpecError> {
+    evaluate_spec_bound(spec_text, kernel, &BoundKernels::new())
+}
+
+/// The values of a source's spec text, read in `kernel`
+/// (comprehension_forms.md §3.1.5).
+///
+/// A source that is one reference, a projection, the cursor form, a
+/// quoted string or a bracketed list is read as such. Any other text
+/// binds its operands: each placeholder that is a whole operand
+/// (`{n}` in `fib({n})`, `0..{n}`, `{i} + 1`) is bound to the value its
+/// name reads, which reaches the generator, the range or the expression
+/// as it is and never as text, so a `bool`, a negative `i64`, an
+/// infinity, a NaN, a string holding a comma and JSON each arrive as
+/// themselves ([`bind_operands`]). A placeholder inside a quoted string
+/// or beside a larger token substitutes text. An expression is
+/// evaluated through `kernels`, which hold the program of each
+/// expression with a value operand that is not a literal, so a later
+/// evaluation of the same source writes its operands and pulls, and one
+/// whose operands are literals is folded once.
+pub(crate) fn evaluate_spec_bound(
+    spec_text: &str,
+    kernel: &dyn Lookup,
+    kernels: &BoundKernels,
 ) -> Result<Vec<Value>, SpecError> {
     if let Some(values) = try_eval_all_cursor(spec_text, kernel)? {
         return Ok(values);
@@ -324,99 +371,191 @@ pub(crate) fn evaluate_spec_internal(
     if let Some(values) = try_eval_quoted(spec_text, kernel)? {
         return Ok(values);
     }
-    // A bracketed list is read element by element before any text is
-    // substituted, so an element that is a whole placeholder reads its
-    // value and an element holding one substitutes text.
-    if let Some(values) = try_eval_bracket_list(spec_text, kernel, true)? {
+    // A bracketed list is read element by element, so an element that
+    // is a whole placeholder reads its value and an element holding one
+    // binds it as an operand of the element's expression.
+    if let Some(values) = try_eval_bracket_list(spec_text, kernel, kernels, true)? {
         return Ok(values);
     }
-    let interpolated = interpolate_reading(spec_text, kernel)?;
-    // What the interpolated text evaluates to. A failure that reads a
-    // free name the scope does not bind, or binds to None, is that read
-    // of None.
-    evaluate_interpolated(&interpolated, kernel).map_err(|e| match e {
-        SpecError::Failed(message) => failure_reading(&interpolated, kernel, message),
+    let bound = bind_reading(spec_text, kernel)?;
+    let scope = Layered::new(&bound.operands, kernel);
+    let env = Env {
+        scope: &scope,
+        operands: &bound.operands,
+        kernels,
+    };
+    // What the bound text evaluates to. A failure that reads a free
+    // name the scope does not bind, or binds to None, is that read of
+    // None.
+    evaluate_bound_at(&bound.text, &env, true).map_err(|e| match e {
+        SpecError::Failed(message) => {
+            failure_reading(&bound.text, env.scope, with_values(message, &env))
+        }
         reads_none => reads_none,
     })
 }
 
-/// [`evaluate_spec_internal`] past interpolation: the source forms over
-/// the interpolated text.
-fn evaluate_interpolated(interpolated: &str, kernel: &dyn Lookup) -> Result<Vec<Value>, SpecError> {
-    // List comprehension sugar `[e1, e2…, e3]`
-    // (comprehension_forms.md §3.1.3). Resolved after interpolation so `{name}` placeholders inside
-    // elements expand first; before the const-eval fallthrough so
-    // bracket structure isn't misparsed as an array-literal expr.
-    if let Some(values) = try_eval_bracket_list(interpolated, kernel, false)? {
+/// `text`'s operands bound ([`bind_operands`]) against `kernel`: a
+/// placeholder that names what nothing binds, or what is bound to None,
+/// is a read of None ([`SpecError::ReadsNone`]); any other failure is
+/// [`SpecError::Failed`].
+fn bind_reading(text: &str, kernel: &dyn Lookup) -> Result<BoundOperands, SpecError> {
+    let reads = std::cell::RefCell::new(Vec::new());
+    let bound = bind_operands(text, |name| match kernel.lookup(name) {
+        Some(Value::None) => {
+            reads
+                .borrow_mut()
+                .push(NoneRead::BoundNone(name.to_string()));
+            None
+        }
+        Some(value) => Some(value),
+        None => {
+            if is_name_path(name) {
+                reads.borrow_mut().push(NoneRead::Unbound(name.to_string()));
+            }
+            None
+        }
+    });
+    bound.map_err(|error| {
+        let message = error.to_string();
+        let mut reads = reads.into_inner();
+        if reads.is_empty() {
+            return SpecError::Failed(message);
+        }
+        reads.sort();
+        reads.dedup();
+        SpecError::ReadsNone { reads, message }
+    })
+}
+
+/// `message` with each bound operand's name in it written as the value
+/// it holds, so a failure names what the author wrote a placeholder
+/// for, not the name it was bound to.
+fn with_values(message: String, env: &Env<'_>) -> String {
+    // The last operand first, so `__operand_1` is not read inside
+    // `__operand_10`.
+    env.operands.iter().rev().fold(message, |m, (name, value)| {
+        m.replace(name, &value.to_display_string())
+    })
+}
+
+/// [`evaluate_spec_bound`] past binding: the source forms over `text`,
+/// whose operands `env` holds. Every argument of a set operator or a
+/// sequencer is a source of its own, read here by the same rules, with
+/// the same operands and kernels, and never interpolated again.
+fn evaluate_bound(text: &str, env: &Env<'_>) -> Result<Vec<Value>, SpecError> {
+    evaluate_bound_at(text, env, false)
+}
+
+/// [`evaluate_bound`], `top` when `text` is the whole source. A whole
+/// source that is one name was read as a reference before its operands
+/// were bound, so one that is a name now is a word a placeholder's text
+/// composed (`pre_{size}` reads `pre_1m`), which is the token it spells,
+/// as a bare label is (§3.1.4).
+fn evaluate_bound_at(text: &str, env: &Env<'_>, top: bool) -> Result<Vec<Value>, SpecError> {
+    let text = text.trim();
+    if top && is_single_bare_ident(text) {
+        return Ok(crate::iteration::comprehension::source_values::strip_string_tokens(text));
+    }
+    // A bare name, a bound operand among them, is a reference
+    // (comprehension_forms.md §3.1.4): its value, peeled or wrapped.
+    if is_single_bare_ident(text) {
+        let v = read_name(env.scope, text, || {
+            format!(
+                "comprehension source `{text}` did not resolve to a value — no \
+                 wire, const, param, or outer iter-var by that name is in scope \
+                 here. If you meant the literal string \"{text}\", quote it: \
+                 `\"{text}\"`."
+            )
+        })?;
+        return Ok(peel_or_wrap(v));
+    }
+    if let Some(values) = try_eval_all_cursor(text, env.scope)? {
         return Ok(values);
     }
-    // Range operator (`a..b`, `a..=b`, `a..b..s`, `a..=b..s`;
+    if let Some(values) = try_eval_projection(text, env.scope, false)? {
+        return Ok(values);
+    }
+    // A wholly quoted string, its placeholders already substituted:
+    // stripped or whole by its quote kind (comprehension_forms.md
+    // §3.1.3).
+    if let Some((quote, body)) = polydat_grammar::comprehension::scan::whole_string(text) {
+        let inner = polydat_grammar::comprehension::scan::unescape(body, quote);
+        return Ok(if quote == '"' {
+            crate::iteration::comprehension::source_values::strip_string_tokens(&inner)
+        } else {
+            vec![Value::Str(inner.into())]
+        });
+    }
+    // List comprehension sugar `[e1, e2…, e3]`
+    // (comprehension_forms.md §3.1.3), before the expression
+    // fallthrough so bracket structure isn't misparsed as an
+    // array-literal expr.
+    if let Some(values) = try_eval_bracket_list(text, env.scope, env.kernels, false)? {
+        return Ok(values);
+    }
+    // Range operator (`a..b`, `a..=b`, `a..b..s`, `a..b step s`;
     // comprehension_forms.md §3.1, polydat_grammar.md §16.2). Bounds
-    // and step are Polydat const expressions evaluated at this
-    // (post-interpolation) point.
-    if let Some(values) = try_eval_range(interpolated, kernel.ledger())? {
+    // and step are Polydat expressions over the operands.
+    if let Some(values) = try_eval_range(text, env)? {
         return Ok(values);
     }
     // Named generators (comprehension_forms.md §3.1).
-    if let Some(values) = try_eval_generator(interpolated)? {
+    if let Some(values) = try_eval_generator(text, env)? {
         return Ok(values);
     }
     // Set operators on lists (comprehension_forms.md §3.1).
-    if let Some(values) = try_eval_setop(interpolated, kernel)? {
+    if let Some(values) = try_eval_setop(text, env)? {
         return Ok(values);
     }
     // Sequencer expansions (bucket / concat_seq / interval_seq;
     // comprehension_forms.md §3.1).
-    if let Some(values) = try_eval_sequencer(interpolated, kernel)? {
+    if let Some(values) = try_eval_sequencer(text, env)? {
         return Ok(values);
     }
     // Kernel-aware partition sources — `subdivide(outer, n)` where
     // `outer` is a partition iter-var bound by an enclosing clause
     // (cursor_partitions.md §7.1).
-    if let Some(values) = try_eval_partition_call(interpolated, kernel, false)? {
+    if let Some(values) = try_eval_partition_call(text, env, false)? {
         return Ok(values);
     }
-    match crate::dsl::compile::eval_const_expr_for(interpolated, kernel.ledger()) {
+    match eval_expr(text, env) {
         // Relaxed source resolution (comprehension_forms.md §3.1.2):
         // a resolved value is peeled one level if it has an iteration
         // interior (native vector, JSON array, PartitionList, or a
         // string → its comprehension tokens), else wrapped as a
         // singleton. `iteration_interior` is the single place that
         // decision is made.
-        Ok(v) => Ok(
-            match crate::iteration::comprehension::source_values::iteration_interior(&v) {
-                Some(interior) => interior,
-                None => vec![v],
-            },
-        ),
-        // Fall back to the literal-list parse only when the text
-        // is unambiguously a comma-separated list of literals
-        // (e.g. `1, 10, 100` — `eval_const_expr` doesn't accept
-        // that shape because it isn't a single Polydat expression).
-        // Anything that looks like an expression (parens, GK
-        // operators, identifiers other than `true`/`false`) was
-        // *meant* to evaluate; if it failed, we MUST surface the
-        // failure rather than silently splitting and
-        // handing the workload an iter-var like
-        // `matching_profiles('x'` (truncated), which would produce
-        // malformed downstream output far removed from the fault.
-        Err(eval_err) => {
-            // A single bare identifier never reaches here: it is a
-            // reference, resolved or refused above. An unbracketed
+        Ok(v) => Ok(peel_or_wrap(v)),
+        Err(SpecError::Failed(eval_err)) => {
+            // Fall back to the literal-list parse only when the text
+            // is unambiguously a comma-separated list of literals
+            // (e.g. `1, 10, 100` — an expression doesn't accept that
+            // shape). Anything that looks like an expression (parens,
+            // operators) was *meant* to evaluate; if it failed, the
+            // failure is surfaced rather than splitting the text and
+            // handing the workload a truncated token. An unbracketed
             // bare label list (`a, b, c`) keeps string-token striping
-            // (comprehension_forms.md §3.1.4).
-            if looks_like_literal_list(interpolated) {
-                // A bare unquoted token list strips on the same
-                // separator rule as a string comprehension.
-                Ok(
-                    crate::iteration::comprehension::source_values::strip_string_tokens(
-                        interpolated,
-                    ),
-                )
+            // (comprehension_forms.md §3.1.4), and a token that is a
+            // bound operand is its value, whole.
+            if looks_like_literal_list(text) {
+                Ok(split_string_comprehension(text)
+                    .into_iter()
+                    .flat_map(
+                        |token| match env.operands.iter().find(|(name, _)| name == token) {
+                            Some((_, value)) => vec![value.clone()],
+                            None => {
+                                crate::iteration::comprehension::source_values::strip_string_tokens(
+                                    token,
+                                )
+                            }
+                        },
+                    )
+                    .collect())
             } else {
                 Err(format!(
                     "for_each clause expression failed to evaluate: {eval_err}\n\
-                     spec: {interpolated}\n\
+                     spec: {text}\n\
                      If this was meant as a literal list (e.g. `1, 10, 100`), \
                      it should contain only literal values separated by commas. \
                      If it was meant as an expression, fix the underlying \
@@ -425,7 +564,96 @@ fn evaluate_interpolated(interpolated: &str, kernel: &dyn Lookup) -> Result<Vec<
                 .into())
             }
         }
+        Err(reads_none) => Err(reads_none),
     }
+}
+
+/// The value of the expression `text`, whose operands `env` holds
+/// (comprehension_forms.md §3.1.5). A bare name, a bound operand among
+/// them, is the value it reads, with no program built; any other
+/// expression is evaluated through the source's kernels
+/// ([`eval_bound_expr_for`]) with the operands it names, so a literal
+/// operand is folded into the program once and a value operand is
+/// written into the program's kernel.
+fn eval_expr(text: &str, env: &Env<'_>) -> Result<Value, SpecError> {
+    let t = text.trim();
+    // The keyword literals a source writes, as a list element or an
+    // argument, are the booleans.
+    match t {
+        "true" => return Ok(Value::Bool(true)),
+        "false" => return Ok(Value::Bool(false)),
+        _ => {}
+    }
+    // A number literal, read as the expression lexer reads it (`-2` the
+    // `i64`, `1K` the `u64` 1000, `5m` the `f64`), is its value, with no
+    // program built.
+    if let Some(number) = polydat_grammar::comprehension::spec::read_number(t) {
+        let literal = number.map_err(SpecError::Failed)?;
+        let values = crate::iteration::comprehension::eval_source::literal_values(
+            std::slice::from_ref(&literal),
+        );
+        return Ok(values.into_iter().next().unwrap_or(Value::None));
+    }
+    // The non-finite floats an argument writes by name (`inf`, `-inf`,
+    // `nan`), when no wire of that name is in scope.
+    let word = t.trim_start_matches(['-', '+']);
+    if ["inf", "infinity", "nan"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
+        && (word.len() != t.len() || env.scope.lookup(t).is_none())
+        && let Ok(x) = t.parse::<f64>()
+    {
+        return Ok(Value::F64(x));
+    }
+    if is_single_bare_ident(t) {
+        return read_name(env.scope, t, || {
+            format!(
+                "`{t}` did not resolve to a value — no wire, const, param, or outer \
+                 iter-var by that name is in scope here"
+            )
+        });
+    }
+    let operands: Vec<(String, Value)> = env
+        .operands
+        .iter()
+        .filter(|(name, _)| names_token(t, name))
+        .cloned()
+        .collect();
+    let bound = BoundOperands {
+        text: t.to_string(),
+        operands,
+    };
+    eval_bound_expr_for(&bound, env.scope.ledger(), env.kernels)
+        .map_err(|e| failure_reading(t, env.scope, e.to_string()))
+}
+
+/// The names of the bound operands ([`bind_operands`]) `text` holds,
+/// each once, in order: `__operand_0` and `__operand_3` in
+/// `f(__operand_0, __operand_3)`.
+fn operand_names_in(text: &str) -> Vec<String> {
+    use crate::kernel::interp::OPERAND_PREFIX;
+    let mut out: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices(OPERAND_PREFIX) {
+        let digits: String = text[at + OPERAND_PREFIX.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let name = format!("{OPERAND_PREFIX}{digits}");
+        if !digits.is_empty() && names_token(text, &name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Whether `name` stands in `text` as a whole token, not inside a longer
+/// name: `__operand_1` in `f(__operand_1)`, and not in `__operand_10`.
+fn names_token(text: &str, name: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(ident)
+            && !text[at + name.len()..].chars().next().is_some_and(ident)
+    })
 }
 
 /// List comprehension sugar (comprehension_forms.md §3.1.3). Evaluate a
@@ -444,12 +672,14 @@ fn evaluate_interpolated(interpolated: &str, kernel: &dyn Lookup) -> Result<Vec<
 ///
 /// With `placeholders`, `text` is the source as written: an element
 /// that is a whole placeholder reads the value its name is bound to
-/// (comprehension_forms.md §3.1.5), and any other element substitutes
-/// its placeholders as text before it is read. Without it, `text` has
-/// been interpolated already.
+/// (comprehension_forms.md §3.1.5), and any other element binds its
+/// operands ([`bind_operands`]) and is evaluated over them. Without it,
+/// `text` is a source's bound text, and `kernel` reads its operands.
+/// `kernels` hold each element expression's program.
 fn try_eval_bracket_list(
     text: &str,
     kernel: &dyn Lookup,
+    kernels: &BoundKernels,
     placeholders: bool,
 ) -> Result<Option<Vec<Value>>, SpecError> {
     let t = text.trim();
@@ -477,11 +707,13 @@ fn try_eval_bracket_list(
                 .into());
         }
         let value = if !placeholders {
-            eval_element_value(expr, kernel)?
+            eval_element_value(expr, kernel, kernels)?
         } else if let Some(value) = read_whole_placeholder(expr, kernel)? {
             value
         } else {
-            eval_element_value(&interpolate_reading(expr, kernel)?, kernel)?
+            let bound = bind_reading(expr, kernel)?;
+            let scope = Layered::new(&bound.operands, kernel);
+            eval_element_value(&bound.text, &scope, kernels)?
         };
         if spread {
             match crate::iteration::comprehension::source_values::iteration_interior(&value) {
@@ -505,13 +737,19 @@ fn try_eval_bracket_list(
 }
 
 /// Resolve one list-comprehension element to a single value (no
-/// peeling). A bare identifier is a wire/param/const reference
-/// resolved against the kernel; anything else (quoted string,
-/// number, bool, expression) goes through the const evaluator.
+/// peeling). A bare identifier, a bound operand among them, is a
+/// wire/param/const reference resolved against the kernel; anything
+/// else (quoted string, number, bool, expression) is evaluated as an
+/// expression over the operands `kernel` holds in front of its scope
+/// ([`Layered`] from [`bind_reading`]), through `kernels`.
 /// An unresolved bare reference reads None, never a silent literal-name
 /// binding, and the diagnostic an API that refuses it reports carries a
 /// quoting hint (comprehension_forms.md §3.1.4).
-fn eval_element_value(expr: &str, kernel: &dyn Lookup) -> Result<Value, SpecError> {
+fn eval_element_value(
+    expr: &str,
+    kernel: &dyn Lookup,
+    kernels: &BoundKernels,
+) -> Result<Value, SpecError> {
     let e = expr.trim();
     if is_single_bare_ident(e) {
         return read_name(kernel, e, || {
@@ -522,12 +760,22 @@ fn eval_element_value(expr: &str, kernel: &dyn Lookup) -> Result<Value, SpecErro
             )
         });
     }
-    crate::dsl::compile::eval_const_expr_for(e, kernel.ledger()).map_err(|err| {
-        failure_reading(
-            e,
-            kernel,
-            format!("list element `{e}` failed to evaluate: {err}"),
-        )
+    let operands: Vec<(String, Value)> = operand_names_in(e)
+        .into_iter()
+        .filter_map(|name| kernel.lookup(&name).map(|v| (name, v)))
+        .collect();
+    let env = Env {
+        scope: kernel,
+        operands: &operands,
+        kernels,
+    };
+    eval_expr(e, &env).map_err(|err| match err {
+        SpecError::Failed(message) => SpecError::Failed(format!(
+            "list element `{}` failed to evaluate: {}",
+            with_values(e.to_string(), &env),
+            with_values(message, &env)
+        )),
+        reads_none => reads_none,
     })
 }
 
@@ -661,7 +909,8 @@ pub fn pre_evaluate_clause(
     // element's inferred type is the type the traversal binds. A list
     // that cannot be read that way here, because a name it reads is not
     // installed yet, falls through to the text path below.
-    if let Ok(Some(values)) = try_eval_bracket_list(spec_text, &scope, true) {
+    let kernels = BoundKernels::new();
+    if let Ok(Some(values)) = try_eval_bracket_list(spec_text, &scope, &kernels, true) {
         return Ok(values);
     }
     let mut text = spec_text.to_string();
@@ -676,19 +925,26 @@ pub fn pre_evaluate_clause(
             .or_else(|| workload_params.get(name).cloned())
     })?;
 
+    // The probes and the workload parameters are text, substituted
+    // above, so the forms below read no operand.
+    let env = Env {
+        scope: parent_kernel,
+        operands: &[],
+        kernels: &kernels,
+    };
     // The range operator, on the pre-evaluation path too.
-    if let Some(values) = try_eval_range(&interpolated, parent_kernel.ledger())? {
+    if let Some(values) = try_eval_range(&interpolated, &env)? {
         return Ok(values);
     }
     // The same generator, set-operator, and sequencer forms the
     // runtime path recognizes.
-    if let Some(values) = try_eval_generator(&interpolated)? {
+    if let Some(values) = try_eval_generator(&interpolated, &env)? {
         return Ok(values);
     }
-    if let Some(values) = try_eval_setop(&interpolated, parent_kernel)? {
+    if let Some(values) = try_eval_setop(&interpolated, &env)? {
         return Ok(values);
     }
-    if let Some(values) = try_eval_sequencer(&interpolated, parent_kernel)? {
+    if let Some(values) = try_eval_sequencer(&interpolated, &env)? {
         return Ok(values);
     }
     // Kernel-aware partition sources, as on the runtime path
@@ -696,7 +952,7 @@ pub fn pre_evaluate_clause(
     // iter-var may not be installed yet; `try_eval_partition_call`
     // then returns a single placeholder partition so iter-var type
     // detection yields `ext`.
-    if let Some(values) = try_eval_partition_call(&interpolated, parent_kernel, true)? {
+    if let Some(values) = try_eval_partition_call(&interpolated, &env, true)? {
         return Ok(values);
     }
     let value_str =
@@ -879,16 +1135,16 @@ fn is_valid_ident(s: &str) -> bool {
 /// Recognise the range operator (comprehension_forms.md §3.1,
 /// polydat_grammar.md §16.2) and expand it into a `Vec<Value>`.
 ///
-/// Four shapes:
+/// Six shapes:
 /// - `a..b`         half-open with step 1
 /// - `a..=b`        closed with step 1
-/// - `a..b..s`      half-open with step `s`
-/// - `a..=b..s`     closed with step `s`
+/// - `a..b..s`, `a..b step s`    half-open with step `s`
+/// - `a..=b..s`, `a..=b step s`  closed with step `s`
 ///
-/// Bounds and step are Polydat const expressions; this function
-/// evaluates each segment via `eval_const_expr_for(segment, ledger)`. Numeric
-/// type follows the bounds: if both are integers, the
-/// emitted list is `Value::U64`; otherwise `Value::F64`.
+/// Bounds and step are Polydat expressions over the source's bound
+/// operands ([`eval_expr`]). Numeric type follows the operator families
+/// of the bounds and the step: any float makes the list `Value::F64`,
+/// a signed integer `Value::I64`, and it is `Value::U64` otherwise.
 ///
 /// Returns:
 /// - `Ok(Some(values))` on a successful range expansion.
@@ -896,13 +1152,18 @@ fn is_valid_ident(s: &str) -> bool {
 ///   `..` at all — caller falls through to the standard
 ///   const-eval / list-parse path.
 /// - `Err(...)` when the form matches but evaluation fails
-///   (bound non-numeric, step is zero, bounds diverge from
-///   step direction, etc.).
-fn try_eval_range(
-    text: &str,
-    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
-) -> Result<Option<Vec<Value>>, String> {
+///   (bound non-numeric, step is zero, etc.); a step that runs away
+///   from the end yields nothing.
+fn try_eval_range(text: &str, env: &Env<'_>) -> Result<Option<Vec<Value>>, SpecError> {
     let trimmed = text.trim();
+    // ` step s` after the end is the step, as `..s` is.
+    let (trimmed, keyword_step) =
+        match polydat_grammar::comprehension::scan::scan(trimmed).find_top_level(" step ") {
+            Some(at) if trimmed[..at].contains("..") => {
+                (trimmed[..at].trim(), Some(trimmed[at + 6..].trim()))
+            }
+            _ => (trimmed, None),
+        };
     let chars: Vec<char> = trimmed.chars().collect();
 
     // Find every top-paren-depth `..` (with optional `=`).
@@ -938,18 +1199,20 @@ fn try_eval_range(
     if splits.is_empty() {
         return Ok(None);
     }
-    if splits.len() > 2 {
+    if splits.len() > 2 || (splits.len() == 2 && keyword_step.is_some()) {
         return Err(format!(
             "range expression '{trimmed}': more than two `..` operators \
              at top level — expected one of `a..b`, `a..=b`, `a..b..s`, \
              or `a..=b..s`"
-        ));
+        )
+        .into());
     }
     if splits.len() == 2 && splits[1].1 {
         return Err(format!(
             "range expression '{trimmed}': step delimiter cannot be \
              `..=` — only the bound separator may be inclusive"
-        ));
+        )
+        .into());
     }
 
     // Slice out the segments.
@@ -960,7 +1223,7 @@ fn try_eval_range(
         1 => {
             let start_s: String = chars[..first_end].iter().collect();
             let end_s: String = chars[after_first..].iter().collect();
-            (start_s, end_s, None)
+            (start_s, end_s, keyword_step.map(str::to_string))
         }
         2 => {
             let mid_end = splits[1].0;
@@ -973,34 +1236,44 @@ fn try_eval_range(
         _ => unreachable!(),
     };
 
-    let start_val = eval_range_segment(&start_text, "range start", ledger)?;
-    let end_val = eval_range_segment(&mid_text, "range end", ledger)?;
+    let start_val = eval_range_segment(&start_text, "range start", env)?;
+    let end_val = eval_range_segment(&mid_text, "range end", env)?;
     let step_val = match step_text {
-        Some(s) => Some(eval_range_segment(&s, "range step", ledger)?),
+        Some(s) => Some(eval_range_segment(&s, "range step", env)?),
         None => None,
     };
 
+    let src = with_values(trimmed.to_string(), env);
     Ok(Some(expand_range(
-        start_val, end_val, step_val, inclusive, trimmed,
+        start_val, end_val, step_val, inclusive, &src,
     )?))
 }
 
-fn eval_range_segment(
-    text: &str,
-    what: &str,
-    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
-) -> Result<Value, String> {
+/// One bound or the step of a range, an expression over the source's
+/// operands ([`eval_expr`]).
+fn eval_range_segment(text: &str, what: &str, env: &Env<'_>) -> Result<Value, SpecError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err(format!("range expression: {what} is empty"));
+        return Err(format!("range expression: {what} is empty").into());
     }
-    crate::dsl::compile::eval_const_expr_for(trimmed, ledger)
-        .map_err(|e| format!("range expression: {what} '{trimmed}' did not const-fold — {e}"))
+    eval_expr(trimmed, env).map_err(|e| match e {
+        SpecError::Failed(message) => SpecError::Failed(with_values(
+            format!("range expression: {what} '{trimmed}' did not evaluate — {message}"),
+            env,
+        )),
+        reads_none => reads_none,
+    })
 }
 
-/// Materialise the value list once start/end/step have been
-/// const-folded. If any of the three is `F64`, the whole list
-/// is `F64`; otherwise everything is `U64`.
+/// Materialise the value list once start/end/step are evaluated, by the
+/// operator families of their types (polydat_grammar.md §6.2): any
+/// `F64` makes the list `F64`, an `I64` makes it `I64` (a `u64` beside
+/// it must be one `i64` holds), and it is `U64` otherwise. The values
+/// run from the start by the step while they are short of the end, or
+/// at it for an inclusive range, in the step's direction; a step that
+/// runs away from the end yields nothing. A step of zero, a bound or
+/// step that is not a number, and a float that is not finite are
+/// refused, and so is a list too long to hold.
 fn expand_range(
     start: Value,
     end: Value,
@@ -1008,47 +1281,38 @@ fn expand_range(
     inclusive: bool,
     src: &str,
 ) -> Result<Vec<Value>, String> {
-    let any_float = matches!(start, Value::F64(_))
-        || matches!(end, Value::F64(_))
-        || matches!(step, Some(Value::F64(_)));
-
-    let to_f64 = |v: &Value| -> Result<f64, String> {
-        match v {
-            Value::U64(n) => Ok(*n as f64),
-            Value::F64(f) => Ok(*f),
-            other => Err(format!(
-                "range expression '{src}': bound has non-numeric value {other:?}"
-            )),
+    let parts: Vec<&Value> = [Some(&start), Some(&end), step.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    for v in &parts {
+        if !matches!(v, Value::U64(_) | Value::I64(_) | Value::F64(_)) {
+            return Err(format!(
+                "range expression '{src}': bound has non-numeric value {}, {}",
+                v.to_display_string(),
+                v.type_name()
+            ));
         }
-    };
-    let to_i64 = |v: &Value| -> Result<i64, String> {
-        match v {
-            Value::U64(n) => i64::try_from(*n).map_err(|_| {
-                format!("range expression '{src}': bound {n} exceeds signed 64-bit range")
-            }),
-            Value::F64(f) => {
-                if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
-                    Ok(*f as i64)
-                } else {
-                    Err(format!(
-                        "range expression '{src}': float bound {f} is not integral; \
-                         mix with an explicit float step (e.g. `1.0..10..0.5`) for a float range"
-                    ))
-                }
-            }
-            other => Err(format!(
-                "range expression '{src}': bound has non-numeric value {other:?}"
-            )),
-        }
-    };
+    }
+    let any_float = parts.iter().any(|v| matches!(v, Value::F64(_)));
 
     if any_float {
-        let s = to_f64(&start)?;
-        let e = to_f64(&end)?;
-        let st = match step.as_ref() {
-            Some(v) => to_f64(v)?,
-            None => 1.0,
+        let to_f64 = |v: &Value| match v {
+            Value::U64(n) => *n as f64,
+            Value::I64(n) => *n as f64,
+            Value::F64(f) => *f,
+            _ => unreachable!("checked numeric"),
         };
+        let s = to_f64(&start);
+        let e = to_f64(&end);
+        let st = step.as_ref().map_or(1.0, to_f64);
+        for (what, x) in [("start", s), ("end", e), ("step", st)] {
+            if !x.is_finite() {
+                return Err(format!(
+                    "range expression '{src}': the {what} {x} is not a finite number"
+                ));
+            }
+        }
         if st == 0.0 {
             return Err(format!("range expression '{src}': step is zero"));
         }
@@ -1059,8 +1323,6 @@ fn expand_range(
         if (e - s).is_sign_negative() && st > 0.0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        let mut cur = s;
         let cmp = |x: f64| -> bool {
             if st > 0.0 {
                 if inclusive {
@@ -1074,6 +1336,9 @@ fn expand_range(
                 x > e + 1e-12
             }
         };
+        let count = ((e - s) / st).abs().ceil() + 1.0;
+        let mut out = crate::derive_support::try_buffer_for(count as u64, "a float range")?;
+        let mut cur = s;
         while cmp(cur) {
             out.push(Value::F64(cur));
             cur += st;
@@ -1081,48 +1346,46 @@ fn expand_range(
         return Ok(out);
     }
 
-    // Integer range.
-    let s = to_i64(&start)?;
-    let e = to_i64(&end)?;
+    // Integer range, in `i128` so no step overflows.
+    let signed = parts.iter().any(|v| matches!(v, Value::I64(_)));
+    let to_int = |v: &Value| -> Result<i128, String> {
+        match v {
+            Value::U64(n) if signed && *n > i64::MAX as u64 => Err(format!(
+                "range expression '{src}': the bound {n} is past i64::MAX, beside a signed \
+                 integer, and no integer type holds every value of both"
+            )),
+            Value::U64(n) => Ok(i128::from(*n)),
+            Value::I64(n) => Ok(i128::from(*n)),
+            _ => unreachable!("checked integer"),
+        }
+    };
+    let s = to_int(&start)?;
+    let e = to_int(&end)?;
     let st = match step.as_ref() {
-        Some(v) => to_i64(v)?,
+        Some(v) => to_int(v)?,
         None => 1,
     };
     if st == 0 {
         return Err(format!("range expression '{src}': step is zero"));
     }
-    if st > 0 && s > e {
+    // The span to walk, one past the end in the step's direction for an
+    // inclusive range.
+    let span = (e - s) + if inclusive { st.signum() } else { 0 };
+    if span == 0 || (span > 0) != (st > 0) {
         return Ok(Vec::new());
     }
-    if st < 0 && s < e {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut cur = s;
-    let cmp = |x: i64| -> bool {
-        if st > 0 {
-            if inclusive { x <= e } else { x < e }
-        } else if inclusive {
-            x >= e
+    let count = span.unsigned_abs().div_ceil(st.unsigned_abs());
+    let count = u64::try_from(count)
+        .map_err(|_| format!("range expression '{src}': too many values to hold"))?;
+    let mut out = crate::derive_support::try_buffer_for(count, "an integer range")?;
+    out.extend((0..i128::from(count)).map(|i| {
+        let v = s + i * st;
+        if signed {
+            Value::I64(v as i64)
         } else {
-            x > e
+            Value::U64(v as u64)
         }
-    };
-    while cmp(cur) {
-        if cur < 0 {
-            return Err(format!(
-                "range expression '{src}': negative value {cur} can't be \
-                 represented as Value::U64; use a float range \
-                 (mix any bound or step with `.0`) for signed walks"
-            ));
-        }
-        out.push(Value::U64(cur as u64));
-        cur = cur.saturating_add(st);
-        if (st > 0 && cur < s) || (st < 0 && cur > s) {
-            // saturated; would loop forever on overflow.
-            break;
-        }
-    }
+    }));
     Ok(out)
 }
 
@@ -1195,23 +1458,48 @@ fn split_args_top_level(args: &str) -> Vec<&str> {
     out
 }
 
-/// Parse a single argument text as a `u64`. Errors carry the
-/// expected-form context for the user.
-fn parse_u64_arg(text: &str, what: &str) -> Result<u64, String> {
-    let trimmed = text.trim();
-    trimmed
-        .parse::<u64>()
-        .map_err(|_| format!("{what}: expected non-negative integer, got '{trimmed}'"))
+/// A count argument's value as a `u64`: an unsigned integer, or a
+/// signed one at least 0. Any other value, a negative integer, a float,
+/// a `bool` or a string, is refused naming the value and its type.
+fn count_arg(value: &Value, what: &str) -> Result<u64, String> {
+    match value {
+        Value::U64(n) => Ok(*n),
+        Value::I64(n) if *n >= 0 => Ok(*n as u64),
+        other => Err(format!(
+            "{what}: expected non-negative integer, got '{}' {}",
+            other.to_display_string(),
+            type_note(other)
+        )),
+    }
 }
 
-/// Parse a single argument as either u64 or f64. Returns the
-/// f64 representation regardless (callers that need an int
-/// check `.fract() == 0.0`).
-fn parse_num_arg(text: &str, what: &str) -> Result<f64, String> {
-    let trimmed = text.trim();
-    trimmed
-        .parse::<f64>()
-        .map_err(|_| format!("{what}: expected numeric, got '{trimmed}'"))
+/// A numeric argument's value as an `f64`: an integer or a float. A
+/// `bool`, a string and any other value are refused naming the value and
+/// its type.
+fn num_arg(value: &Value, what: &str) -> Result<f64, String> {
+    match value {
+        Value::U64(n) => Ok(*n as f64),
+        Value::I64(n) => Ok(*n as f64),
+        Value::F64(f) => Ok(*f),
+        other => Err(format!(
+            "{what}: expected numeric, got '{}' {}",
+            other.to_display_string(),
+            type_note(other)
+        )),
+    }
+}
+
+/// `(u64)`, `(bool)`: a value's type, as a message names it beside the
+/// value.
+fn type_note(value: &Value) -> String {
+    format!("({})", value.type_name())
+}
+
+/// A count argument of a source form (`take(a, n)`, `cycle(a, n)`,
+/// `subdivide(p, n)`), evaluated over the source's operands.
+fn eval_count(text: &str, what: &str, env: &Env<'_>) -> Result<u64, SpecError> {
+    let value = eval_expr(text, env)?;
+    count_arg(&value, what).map_err(SpecError::from)
 }
 
 // ============================================================
@@ -1323,23 +1611,42 @@ impl NamedGenerator {
         }
     }
 
-    /// Expand the call's argument texts into the generator's values.
-    fn expand(self, args: &[&str]) -> Result<Vec<Value>, String> {
-        use NamedGenerator as G;
+    /// The refusal of a call with `count` arguments, when the generator
+    /// takes another number of them.
+    fn arity_error(self, count: usize) -> Option<String> {
         let params = self.params();
-        if args.len() != params.len() {
-            return Err(format!(
+        (count != params.len()).then(|| {
+            format!(
                 "{}: expected {} argument{}, got {}",
                 self.signature(),
                 params.len(),
                 if params.len() == 1 { "" } else { "s" },
-                args.len()
-            ));
+                count
+            )
+        })
+    }
+
+    /// Expand the call's argument values into the generator's values.
+    /// Each argument is the value it evaluated to, with its type: a
+    /// count is an integer at least 0 and a bound or factor a number, and
+    /// any other value is refused naming it and its type.
+    fn expand(self, args: &[Value]) -> Result<Vec<Value>, String> {
+        use NamedGenerator as G;
+        if let Some(e) = self.arity_error(args.len()) {
+            return Err(e);
         }
+        let params = self.params();
         let what = |i: usize| format!("{}.{}", self.name(), params[i]);
-        let int = |i: usize| parse_u64_arg(args[i], &what(i));
-        let num = |i: usize| parse_num_arg(args[i], &what(i));
-        let call = format!("{}({})", self.name(), args.join(", "));
+        let int = |i: usize| count_arg(&args[i], &what(i));
+        let num = |i: usize| num_arg(&args[i], &what(i));
+        let call = format!(
+            "{}({})",
+            self.name(),
+            args.iter()
+                .map(Value::to_display_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         match self {
             G::Fib => generate_fib_n(int(0)?, &call),
             G::FibUntil => Ok(generate_fib_until(int(0)?)),
@@ -1412,38 +1719,59 @@ const BINOMIAL_MAX_N: u64 = 67;
 /// into its values. Returns `Ok(None)` when the text is not a call of
 /// a [`NamedGenerator`] (the caller falls through to the set-op,
 /// sequencer, and const-eval paths).
-fn try_eval_generator(text: &str) -> Result<Option<Vec<Value>>, String> {
+fn try_eval_generator(text: &str, env: &Env<'_>) -> Result<Option<Vec<Value>>, SpecError> {
     let Some((name, args)) = parse_func_call(text) else {
         return Ok(None);
     };
     let Some(generator) = NamedGenerator::from_name(name) else {
         return Ok(None);
     };
-    generator.expand(&split_args_top_level(args)).map(Some)
+    let args = split_args_top_level(args);
+    if let Some(e) = generator.arity_error(args.len()) {
+        return Err(e.into());
+    }
+    let values = args
+        .iter()
+        .map(|a| eval_expr(a, env))
+        .collect::<Result<Vec<_>, _>>()?;
+    generator.expand(&values).map(Some).map_err(SpecError::from)
 }
 
 /// The refusal of the first named generator call in `text` that fails,
 /// looking through the arguments of the calls that enclose it
-/// (`concat(fib(94), 1..3)`), after `{name}` interpolation against
-/// `kernel`. A named generator's values depend on nothing but its
-/// arguments, so once they are resolved its failure is the call's
-/// error wherever it is evaluated (comprehension_forms.md §3.1.3).
-/// `None` when every named generator call in `text` expands, when an
-/// interpolation does not resolve, or when `text` calls none.
+/// (`concat(fib(94), 1..3)`), its operands bound against `kernel`
+/// ([`bind_operands`]). A named generator's values depend on nothing
+/// but its arguments, so once they are resolved its failure is the
+/// call's error wherever it is evaluated (comprehension_forms.md
+/// §3.1.3). `None` when every named generator call in `text` expands,
+/// when an argument does not resolve, or when `text` calls none.
 pub fn refused_generator_call(text: &str, kernel: &dyn Lookup) -> Option<String> {
-    let interpolated = crate::kernel::interp::interpolate_with_lookup(text, |name| {
-        kernel.lookup(name).map(|v| v.to_display_string())
-    })
-    .ok()?;
-    first_refused_call(&interpolated)
+    let bound = bind_reading(text, kernel).ok()?;
+    let scope = Layered::new(&bound.operands, kernel);
+    let kernels = BoundKernels::new();
+    let env = Env {
+        scope: &scope,
+        operands: &bound.operands,
+        kernels: &kernels,
+    };
+    first_refused_call(&bound.text, &env)
 }
 
-fn first_refused_call(text: &str) -> Option<String> {
+fn first_refused_call(text: &str, env: &Env<'_>) -> Option<String> {
     let (name, args) = parse_func_call(text)?;
     let args = split_args_top_level(args);
     match NamedGenerator::from_name(name) {
-        Some(generator) => generator.expand(&args).err(),
-        None => args.iter().find_map(|a| first_refused_call(a)),
+        Some(generator) => {
+            if let Some(e) = generator.arity_error(args.len()) {
+                return Some(e);
+            }
+            let values = args
+                .iter()
+                .map(|a| eval_expr(a, env).ok())
+                .collect::<Option<Vec<_>>>()?;
+            generator.expand(&values).err()
+        }
+        None => args.iter().find_map(|a| first_refused_call(a, env)),
     }
 }
 
@@ -1588,12 +1916,16 @@ fn generate_binomial(n: u64, call: &str) -> Result<Vec<Value>, String> {
 /// reads None ([`SpecError::ReadsNone`]).
 fn try_eval_partition_call(
     text: &str,
-    kernel: &dyn Lookup,
+    env: &Env<'_>,
     probe: bool,
 ) -> Result<Option<Vec<Value>>, SpecError> {
     let Some((name, args)) = parse_func_call(text) else {
         return Ok(None);
     };
+    if !matches!(name, "subdivide" | "partitions" | "profile_partitions") {
+        return Ok(None);
+    }
+    let kernel = env.scope;
     let arg_list = split_args_top_level(args);
     match name {
         "subdivide" => {
@@ -1605,7 +1937,7 @@ fn try_eval_partition_call(
                 .into());
             }
             let src = arg_list[0].trim();
-            let n = parse_u64_arg(arg_list[1], "subdivide.n")?;
+            let n = eval_count(arg_list[1], "subdivide.n", env)?;
             if probe && kernel.lookup(src).is_none() {
                 // Pre-evaluation probe: the outer iter-var isn't
                 // installed yet. Return one placeholder so the clause's
@@ -1648,7 +1980,7 @@ fn try_eval_partition_call(
             }
             let spec = resolve_partition_spec_arg(arg_list[0], kernel)?;
             let extent = match arg_list.get(1) {
-                Some(a) => parse_u64_arg(a, "partitions.extent")?,
+                Some(a) => eval_count(a, "partitions.extent", env)?,
                 None => 100,
             };
             Ok(Some(desugar_partition_spec(
@@ -1684,10 +2016,13 @@ fn try_eval_partition_call(
                     )
                     .into());
                 }
-                // Both args are literal strings after `{...}` interpolation;
-                // strip matching outer quotes.
+                // Each arg is a quoted string, its outer quotes stripped,
+                // or a bound operand, whose value is the text.
                 let strip = |s: &str| -> String {
                     let s = s.trim();
+                    if let Some((_, value)) = env.operands.iter().find(|(n, _)| n == s) {
+                        return value.to_display_string();
+                    }
                     let b = s.as_bytes();
                     if b.len() >= 2 && (b[0] == b'\'' || b[0] == b'"') && b[b.len() - 1] == b[0] {
                         s[1..s.len() - 1].to_string()
@@ -1875,13 +2210,15 @@ fn generate_log_steps(start: f64, end: f64, n: u64) -> Result<Vec<Value>, String
 /// recursively evaluates its arguments as sources
 /// (so `concat(1..10, fib(8))` works), then combines the
 /// resulting lists. An argument that reads None makes the whole
-/// source read None.
-fn try_eval_setop(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>, SpecError> {
+/// source read None. Each argument is a source over the same bound
+/// operands ([`evaluate_bound`]), and a count is an expression over
+/// them.
+fn try_eval_setop(text: &str, env: &Env<'_>) -> Result<Option<Vec<Value>>, SpecError> {
     let Some((name, args)) = parse_func_call(text) else {
         return Ok(None);
     };
     let arg_texts = split_args_top_level(args);
-    let recursively_evaluate = |t: &str| evaluate_spec_internal(t, kernel);
+    let recursively_evaluate = |t: &str| evaluate_bound(t, env);
     match name {
         "concat" => {
             let mut out = Vec::new();
@@ -1954,7 +2291,7 @@ fn try_eval_setop(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>,
                 );
             }
             let a = recursively_evaluate(arg_texts[0])?;
-            let n = parse_u64_arg(arg_texts[1], "cycle.n")?;
+            let n = eval_count(arg_texts[1], "cycle.n", env)?;
             let total = (a.len() as u64).checked_mul(n).ok_or_else(|| {
                 format!(
                     "cycle(a, n): {} values repeated {n} times is more than can be counted",
@@ -1980,7 +2317,7 @@ fn try_eval_setop(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>,
                 return Err(format!("take(a, n): expected 2 args, got {}", arg_texts.len()).into());
             }
             let a = recursively_evaluate(arg_texts[0])?;
-            let n = parse_u64_arg(arg_texts[1], "take.n")?;
+            let n = eval_count(arg_texts[1], "take.n", env)?;
             Ok(Some(a.into_iter().take(n as usize).collect()))
         }
         "skip" => {
@@ -1988,7 +2325,7 @@ fn try_eval_setop(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>,
                 return Err(format!("skip(a, n): expected 2 args, got {}", arg_texts.len()).into());
             }
             let a = recursively_evaluate(arg_texts[0])?;
-            let n = parse_u64_arg(arg_texts[1], "skip.n")?;
+            let n = eval_count(arg_texts[1], "skip.n", env)?;
             Ok(Some(a.into_iter().skip(n as usize).collect()))
         }
         _ => Ok(None),
@@ -2010,7 +2347,11 @@ fn try_eval_setop(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>,
 /// outputs match `build_bucket_lut` / `build_concat_lut` /
 /// `build_interval_lut` byte-for-byte (covered by the
 /// the host's op-sequencing tests).
-fn try_eval_sequencer(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>, SpecError> {
+///
+/// The shorthand's one argument is a quoted string or a bound operand
+/// whose value is the string; the lists of the two-argument form are
+/// sources over the same operands ([`evaluate_bound`]).
+fn try_eval_sequencer(text: &str, env: &Env<'_>) -> Result<Option<Vec<Value>>, SpecError> {
     let Some((name, args)) = parse_func_call(text) else {
         return Ok(None);
     };
@@ -2024,10 +2365,21 @@ fn try_eval_sequencer(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Valu
     //      `"3:ann, 1:scan, 2:fetch"`.
     //   2. Two list args: items + ratios in lockstep.
     let (items, ratios): (Vec<Value>, Vec<usize>) = match arg_texts.len() {
-        1 => parse_ratio_prefix_shorthand(arg_texts[0])?,
+        1 => match env.operands.iter().find(|(n, _)| n == arg_texts[0].trim()) {
+            Some((_, Value::Str(s))) => parse_ratio_prefix_shorthand(s)?,
+            Some((_, other)) => {
+                return Err(format!(
+                    "{name}: the ratio shorthand is a string, got '{}' {}",
+                    other.to_display_string(),
+                    type_note(other)
+                )
+                .into());
+            }
+            None => parse_ratio_prefix_shorthand(arg_texts[0])?,
+        },
         2 => {
-            let items = evaluate_spec_internal(arg_texts[0], kernel)?;
-            let raw_ratios = evaluate_spec_internal(arg_texts[1], kernel)?;
+            let items = evaluate_bound(arg_texts[0], env)?;
+            let raw_ratios = evaluate_bound(arg_texts[1], env)?;
             let ratios: Result<Vec<usize>, String> = raw_ratios
                 .iter()
                 .map(|v| match v {
@@ -2194,7 +2546,9 @@ fn seq_interval(
 /// `Handle`) becomes a precisely-typed input on the synthesized
 /// inner kernel.
 pub fn value_to_polydat_type_name(v: &Value) -> &'static str {
-    v.port_type().to_keyword()
+    v.port_type()
+        .unwrap_or(crate::ast::PortType::Dyn)
+        .to_keyword()
 }
 
 // Expand `{name}` placeholders in `text`, resolving each leaf
@@ -2231,6 +2585,7 @@ mod tests {
                 .or_else(|| workload_params.get(name))
                 .cloned()
         })
+        .map_err(String::from)
     }
 
     #[test]
@@ -2732,10 +3087,7 @@ mod tests {
         .unwrap();
         let at = |k: u64| vec![("k".to_string(), Value::U64(k))];
         let reads = |spec: &str, prefix: &[(String, Value)]| {
-            let scope = crate::kernel::interp::Layered {
-                prefix,
-                inner: &kernel,
-            };
+            let scope = crate::kernel::interp::Layered::new(prefix, &kernel);
             match evaluate_spec_internal(spec, &scope) {
                 Ok(values) => Ok(values.len()),
                 Err(SpecError::ReadsNone { reads, .. }) => Err(Some(reads)),
@@ -2762,10 +3114,7 @@ mod tests {
         assert_eq!(reads("pow2(99999)", &[]), Err(None));
         // The public evaluator reads a name bound to None as None and
         // still refuses one nothing binds.
-        let scope = crate::kernel::interp::Layered {
-            prefix: &none,
-            inner: &kernel,
-        };
+        let scope = crate::kernel::interp::Layered::new(&none, &kernel);
         assert_eq!(evaluate_spec("{z}", &scope).unwrap(), Vec::<Value>::new());
         assert!(matches!(
             evaluate_spec("{zz}", &scope),

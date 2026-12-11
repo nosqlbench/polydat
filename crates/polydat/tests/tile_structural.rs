@@ -10,6 +10,7 @@ use polydat::dsl::compile::{
     CompileOptions, compile_ast_interpreter_with_options, compile_polydat_interpreter,
     parse_polydat,
 };
+use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 use polydat::tile::{
     Span, TileDef, TileOptions, add_tiles, tile_from_json_text, tile_from_json_value,
@@ -24,7 +25,7 @@ use polydat::tile::{
 /// own (engines.md §1).
 fn with_tiles(source: &str, tiles: Vec<TileDef>) -> Result<PolydatKernel, polydat::KernelError> {
     let mut program = parse_polydat(source)?;
-    add_tiles(&mut program, tiles).map_err(polydat::KernelError::Source)?;
+    add_tiles(&mut program, tiles).map_err(|e| polydat::KernelError::Source(e.to_string()))?;
     compile_ast_interpreter_with_options(&program, source, &CompileOptions::default(), None)
 }
 

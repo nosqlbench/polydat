@@ -27,6 +27,7 @@ pub struct ConvertError {
 }
 
 /// Why [`to_port`] refused a value.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConvertRefusal {
     /// The value is a number outside the range of the type asked for,
@@ -107,10 +108,10 @@ impl std::error::Error for ConvertError {}
 ///   number, is [`ConvertRefusal::Failed`] with what the adapter said,
 ///   as is a pair of types the catalog has no adapter for.
 pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
-    if to == PortType::Dyn || matches!(value, Value::None) {
+    let Some(from) = value.port_type().filter(|_| to != PortType::Dyn) else {
+        // `None`, and any value for a `dyn` port, unchanged.
         return Ok(value);
-    }
-    let from = value.port_type();
+    };
     let refused = |refusal| ConvertError { from, to, refusal };
     let value = match recarried(value, to) {
         Ok(carried) if carried.fits_range(to) => return Ok(carried),
@@ -175,7 +176,7 @@ fn narrow_float_is_infinite(converted: &Value, to: PortType) -> bool {
 fn recarried(value: Value, to: PortType) -> Result<Value, Value> {
     use crate::compile::marshal::{carrier_port, decode_slot};
     let carrier = carrier_port(to);
-    if value.port_type() == carrier {
+    if value.port_type() == Some(carrier) {
         return Ok(value);
     }
     match (&value, carrier) {

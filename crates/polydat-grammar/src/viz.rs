@@ -496,6 +496,7 @@ fn format_expr_short(expr: &Expr) -> String {
         Expr::Ident(id, _) => id.clone(),
         Expr::IntLit(v, _) => v.to_string(),
         Expr::FloatLit(v, _) => format!("{v}"),
+        Expr::BoolLit(b, _) => b.to_string(),
         Expr::StringLit(s, _) => format!("\"{s}\""),
         Expr::Call(call) => format!("{}(..)", call.func),
         _ => "..".into(),

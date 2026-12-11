@@ -84,7 +84,7 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
             let values = super::super::source::split_string_comprehension(&inner)
                 .into_iter()
                 .map(|token| parse_literal_value(token, false))
-                .collect();
+                .collect::<Result<_, _>>()?;
             return Ok(Source::Literal { values });
         }
         return Ok(Source::Literal {
@@ -152,7 +152,7 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     // tuple.
     if let Some(value) = try_parse_bare_scalar(trimmed) {
         return Ok(Source::Literal {
-            values: vec![value],
+            values: vec![value?],
         });
     }
 
@@ -362,14 +362,16 @@ fn strip_dynamic_curly(s: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
-/// Parse a comma-separated literal list. Determines element
-/// type from the first element; mixed-type lists currently
-/// fall back to string.
+/// Parse a comma-separated literal list, each element read by
+/// [`parse_literal_value`]: a number by the expression lexer's rules, a
+/// quoted string, a bool, and any other word as the string it is. The
+/// element type the values share is the typing's to decide
+/// ([`LiteralValue::list_kind`]).
 fn parse_literal_list(inner: &str) -> Result<Source, SourceParseError> {
     let values: Vec<LiteralValue> = list_elements(inner)
         .into_iter()
         .map(|s| parse_literal_value(s, true))
-        .collect();
+        .collect::<Result<_, _>>()?;
     Ok(Source::Literal { values })
 }
 
@@ -385,11 +387,11 @@ fn list_elements(inner: &str) -> Vec<&str> {
 }
 
 /// True when every element of a bracket list is a pure literal
-/// (integer, float, bool, or one string literal) and there is no
-/// spread (`…`/`...`). Such lists bake to `Source::Literal` at
-/// parse time. A bare-identifier element (a reference) or a
-/// spread makes the list eval-time (`Source::Generator`)
-/// (comprehension_forms.md §3.1.4).
+/// (a number as the expression lexer reads one, a bool, or one string
+/// literal) and there is no spread (`…`/`...`). Such lists bake to
+/// `Source::Literal` at parse time. A bare-identifier element (a
+/// reference) or a spread makes the list eval-time
+/// (`Source::Generator`) (comprehension_forms.md §3.1.4).
 fn bracket_is_pure_literal(inner: &str) -> bool {
     let elems = list_elements(inner);
     if elems.is_empty() {
@@ -402,40 +404,88 @@ fn bracket_is_pure_literal(inner: &str) -> bool {
         e.eq_ignore_ascii_case("true")
             || e.eq_ignore_ascii_case("false")
             || whole_string(e).is_some()
-            || e.parse::<i64>().is_ok()
-            || e.parse::<f64>().is_ok()
+            || read_number(e).is_some()
+    })
+}
+
+/// The number `text` is, read by the expression lexer's rules
+/// (polydat_grammar.md §2.3), when it is one number literal and
+/// nothing else, a leading `-` allowed: `1`, `0x10`, `1K`, `2Mi`,
+/// `1.5`, `1e3`, `5m` (`0.005`), `-1`. So a source list reads `0x10`
+/// and `1K` as the numbers an expression reads, not as words.
+///
+/// An integer is [`LiteralValue::unsigned`] of its value, and a
+/// negated one the signed integer an expression's `-1` is,
+/// `LiteralValue::Int(-1)`; a negated integer `i64` does not hold
+/// (`-9223372036854775809`) and a literal the lexer refuses (`0x`
+/// past `u64`, an SI product past `u64`) are `Some(Err)`, which the
+/// source refuses rather than reading the text as a word. `None` for
+/// text that is not one number, which a bare list reads as a word.
+pub fn read_number(text: &str) -> Option<Result<LiteralValue, String>> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, text),
+    };
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let tokens = match crate::lexer::lex(digits) {
+        Ok(tokens) => tokens,
+        Err(e) => return Some(Err(format!("`{text}`: {e}"))),
+    };
+    let kind = match tokens.as_slice() {
+        [one] => &one.kind,
+        [one, eof] if eof.kind == crate::lexer::TokenKind::Eof => &one.kind,
+        _ => return None,
+    };
+    Some(match (kind, negative) {
+        (crate::lexer::TokenKind::IntLit(n), false) => Ok(LiteralValue::unsigned(*n)),
+        (crate::lexer::TokenKind::IntLit(n), true) => 0i64
+            .checked_sub_unsigned(*n)
+            .map(LiteralValue::Int)
+            .ok_or_else(|| format!("`{text}` is below the least i64, {}", i64::MIN)),
+        (crate::lexer::TokenKind::FloatLit(f), false) => Ok(LiteralValue::Float(*f)),
+        (crate::lexer::TokenKind::FloatLit(f), true) => Ok(LiteralValue::Float(-*f)),
+        _ => return None,
     })
 }
 
 /// The literal value of one element's text. With `read_quotes`, an
 /// element that is one string literal is the string it denotes, its
-/// escapes read ([`unescape`]); without it, as for a token of a
-/// string comprehension, a quote is a character like any other.
-fn parse_literal_value(s: &str, read_quotes: bool) -> LiteralValue {
+/// escapes read ([`unescape`]), and a number is read by the expression
+/// lexer's rules ([`read_number`]); without it, as for a token of a
+/// string comprehension, a quote is a character like any other and a
+/// token is a number only in decimal, as the run time strips a string
+/// into its tokens.
+fn parse_literal_value(s: &str, read_quotes: bool) -> Result<LiteralValue, SourceParseError> {
     let s = s.trim();
     if s.eq_ignore_ascii_case("true") {
-        return LiteralValue::Bool(true);
+        return Ok(LiteralValue::Bool(true));
     }
     if s.eq_ignore_ascii_case("false") {
-        return LiteralValue::Bool(false);
+        return Ok(LiteralValue::Bool(false));
     }
-    // Quoted string
-    if read_quotes && let Some((quote, body)) = whole_string(s) {
-        return LiteralValue::String(unescape(body, quote));
+    if read_quotes {
+        if let Some((quote, body)) = whole_string(s) {
+            return Ok(LiteralValue::String(unescape(body, quote)));
+        }
+        if let Some(number) = read_number(s) {
+            return number.map_err(SourceParseError::InvalidLiteral);
+        }
+        return Ok(LiteralValue::String(s.to_string()));
     }
-    // Integer
+    // A token of a string comprehension.
     if let Ok(n) = s.parse::<i64>() {
-        return LiteralValue::Int(n);
+        return Ok(LiteralValue::Int(n));
     }
     if let Ok(n) = s.parse::<u64>() {
-        return LiteralValue::UInt(n);
+        return Ok(LiteralValue::UInt(n));
     }
-    // Float
     if let Ok(f) = s.parse::<f64>() {
-        return LiteralValue::Float(f);
+        return Ok(LiteralValue::Float(f));
     }
-    // Bare identifier → string literal
-    LiteralValue::String(s.to_string())
+    Ok(LiteralValue::String(s.to_string()))
 }
 
 /// Parse a range expression starting at `dotdot_idx` (the
@@ -471,46 +521,83 @@ fn parse_range(text: &str, dotdot_idx: usize) -> Result<Source, SourceParseError
     // `..N` (e.g. `1..10..2`, `1..=10..2`). Both are step
     // suffixes. Check ` step ` first since it's the documented
     // form.
-    let (rhs, step) = if let Some(step_pos) = after.find(" step ") {
-        let rhs = after[..step_pos].trim();
-        let step_str = after[step_pos + 6..].trim();
-        let step: i64 = step_str
-            .parse()
-            .map_err(|_| SourceParseError::InvalidRange(text.to_string()))?;
-        (rhs, step)
+    let (rhs, step_text) = if let Some(step_pos) = after.find(" step ") {
+        (after[..step_pos].trim(), Some(after[step_pos + 6..].trim()))
     } else if let Some(step_pos) = after.find("..") {
         // The `lo..hi..step` shape: the second `..` is
         // the step separator.
-        let rhs = after[..step_pos].trim();
-        let step_str = after[step_pos + 2..].trim();
-        let step: i64 = step_str
-            .parse()
-            .map_err(|_| SourceParseError::InvalidRange(text.to_string()))?;
-        (rhs, step)
+        (after[..step_pos].trim(), Some(after[step_pos + 2..].trim()))
     } else {
-        (after.trim(), 1)
+        (after.trim(), None)
     };
-
-    // Try parsing both endpoints as integers first.
-    if let (Ok(lo_i), Ok(hi_i)) = (lo_str.parse::<i64>(), rhs.parse::<i64>()) {
-        let hi = if inclusive_end { hi_i + 1 } else { hi_i };
-        return Ok(Source::IntRange { lo: lo_i, hi, step });
+    let invalid = || SourceParseError::InvalidRange(text.to_string());
+    // Each bound and the step is a number as an expression reads it
+    // (`0xA`, `1K`, `-2`), or the range is not one of literals.
+    let number = |t: &str| match read_number(t) {
+        Some(Ok(n)) => Ok(n),
+        Some(Err(e)) => Err(SourceParseError::InvalidLiteral(e)),
+        None => Err(invalid()),
+    };
+    // A step of zero never reaches the end: refused, as a division by
+    // a zero constant is, whether the bounds are literals or are
+    // computed when the traversal opens.
+    if let Some(Some(Ok(LiteralValue::Int(0)))) = step_text.map(read_number) {
+        return Err(SourceParseError::ZeroStep(text.to_string()));
     }
-    // Otherwise try as floats → continuous interval.
-    if let (Ok(lo_f), Ok(hi_f)) = (lo_str.parse::<f64>(), rhs.parse::<f64>()) {
-        let interval = Interval {
-            lo: lo_f,
-            hi: hi_f,
-            lo_open: false,
-            hi_open: !inclusive_end,
-        };
-        return Ok(Source::ContinuousInterval {
-            interval,
-            measure: ProductMeasure::Uniform,
-        });
+    if let Some(Some(Ok(LiteralValue::Float(f)))) = step_text.map(read_number)
+        && f == 0.0
+    {
+        return Err(SourceParseError::ZeroStep(text.to_string()));
     }
+    let lo = number(lo_str)?;
+    let hi = number(rhs)?;
+    let step = step_text.map(number).transpose()?;
 
-    Err(SourceParseError::InvalidRange(text.to_string()))
+    match (lo, hi, step) {
+        // Integer bounds and step: an integer range. A step that runs
+        // away from the end yields nothing, and a negative step walks
+        // down; an inclusive end is one step's direction past it.
+        (
+            LiteralValue::Int(lo),
+            LiteralValue::Int(hi),
+            step @ (None | Some(LiteralValue::Int(_))),
+        ) => {
+            let step = match step {
+                Some(LiteralValue::Int(s)) => s,
+                _ => 1,
+            };
+            let hi = if inclusive_end {
+                hi.checked_add(step.signum()).ok_or_else(invalid)?
+            } else {
+                hi
+            };
+            Ok(Source::IntRange { lo, hi, step })
+        }
+        // Float bounds and no step: a continuous interval.
+        (lo @ (LiteralValue::Int(_) | LiteralValue::Float(_)), hi, None)
+            if matches!(hi, LiteralValue::Int(_) | LiteralValue::Float(_))
+                && (matches!(lo, LiteralValue::Float(_))
+                    || matches!(hi, LiteralValue::Float(_))) =>
+        {
+            let as_f64 = |v: &LiteralValue| match v {
+                LiteralValue::Int(n) => *n as f64,
+                LiteralValue::Float(f) => *f,
+                _ => unreachable!("matched as a number"),
+            };
+            Ok(Source::ContinuousInterval {
+                interval: Interval {
+                    lo: as_f64(&lo),
+                    hi: as_f64(&hi),
+                    lo_open: false,
+                    hi_open: !inclusive_end,
+                },
+                measure: ProductMeasure::Uniform,
+            })
+        }
+        // Anything else (a bound past `i64`, a float step) is the
+        // range the run time evaluates.
+        _ => Err(invalid()),
+    }
 }
 
 fn strip_curly(s: &str) -> Option<String> {
@@ -530,26 +617,17 @@ fn strip_curly(s: &str) -> Option<String> {
 /// well-formed scalar (e.g., a bare identifier without
 /// quotes); bare identifiers ambiguously could be names rather
 /// than string literals, so we don't accept them here.
-fn try_parse_bare_scalar(s: &str) -> Option<LiteralValue> {
+fn try_parse_bare_scalar(s: &str) -> Option<Result<LiteralValue, SourceParseError>> {
     if s.eq_ignore_ascii_case("true") {
-        return Some(LiteralValue::Bool(true));
+        return Some(Ok(LiteralValue::Bool(true)));
     }
     if s.eq_ignore_ascii_case("false") {
-        return Some(LiteralValue::Bool(false));
+        return Some(Ok(LiteralValue::Bool(false)));
     }
     if let Some((quote, body)) = whole_string(s) {
-        return Some(LiteralValue::String(unescape(body, quote)));
+        return Some(Ok(LiteralValue::String(unescape(body, quote))));
     }
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(LiteralValue::Int(n));
-    }
-    if let Ok(n) = s.parse::<u64>() {
-        return Some(LiteralValue::UInt(n));
-    }
-    if let Ok(f) = s.parse::<f64>() {
-        return Some(LiteralValue::Float(f));
-    }
-    None
+    read_number(s).map(|n| n.map_err(SourceParseError::InvalidLiteral))
 }
 
 fn looks_like_function_call(s: &str) -> bool {
@@ -577,6 +655,12 @@ pub enum SourceParseError {
     /// A range expression couldn't be parsed (bad endpoint
     /// types, malformed step suffix, etc.).
     InvalidRange(String),
+    /// A range written with a step of zero (`1..4 step 0`, `1..4..0`),
+    /// which never reaches its end. The range's text.
+    ZeroStep(String),
+    /// A number the expression lexer refuses, or a negated integer
+    /// below the least `i64`: what was written, and why.
+    InvalidLiteral(String),
     /// A measure's name written without its call, where only the
     /// measure can have been meant: before `on`, or under an order
     /// that samples, which a bare name's wire cannot feed.
@@ -652,6 +736,12 @@ impl std::fmt::Display for SourceParseError {
             SourceParseError::InvalidRange(s) => {
                 write!(f, "invalid range expression: {s:?}")
             }
+            SourceParseError::ZeroStep(s) => write!(
+                f,
+                "the range `{s}` has a step of 0, which never reaches its end; \
+                 a step is a nonzero number"
+            ),
+            SourceParseError::InvalidLiteral(s) => write!(f, "invalid number literal {s}"),
             SourceParseError::MeasureParameterDomain(out) => write!(f, "{out}"),
         }
     }

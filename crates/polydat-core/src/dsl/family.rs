@@ -132,21 +132,18 @@ impl Family {
     /// when it has one: a 128-bit operand, which no operator takes, and
     /// a `u64` beside a signed integer, which no integer type holds
     /// both of. A program's refusal puts the line and column in front.
-    pub(crate) fn refusal(self, shown: &str) -> Option<String> {
+    pub(crate) fn refusal(self, shown: &str) -> Option<crate::dsl::registry::OverloadError> {
+        use crate::dsl::registry::OverloadError;
         match self {
-            Family::Wide(ty) => Some(format!(
-                "`{shown}` has no node: {} is a 128-bit integer, which no operator takes. \
-                 Convert it where it fits a narrower integer, or compute it with a node \
-                 that takes it.",
-                ty.to_keyword()
-            )),
-            Family::Unmixable { unsigned, signed } => Some(format!(
-                "`{shown}` is over a {} and an {}, and no integer type holds every value \
-                 of both. Convert one: `to_i64(x)` reads a `u64` as an `i64` and fails \
-                 above `i64::MAX`; `x as f64` computes in `f64`.",
-                unsigned.to_keyword(),
-                signed.to_keyword()
-            )),
+            Family::Wide(ty) => Some(OverloadError::Wide {
+                call: shown.to_string(),
+                ty,
+            }),
+            Family::Unmixable { unsigned, signed } => Some(OverloadError::Unmixable {
+                call: shown.to_string(),
+                unsigned,
+                signed,
+            }),
             _ => None,
         }
     }
@@ -157,6 +154,156 @@ impl Family {
 /// in a program, when its `u64` is a constant.
 pub(crate) fn family(a: PortType, b: PortType) -> Family {
     Family::of(&[a, b])
+}
+
+/// Whether a value of `from` reaches a slot of `to` by the language's
+/// one widening relation (type_system.md §3, "The widening relation"):
+/// the same type, or a number (a `bool` among them) to a number type
+/// the catalog converts it to for every value (class A), or a list of
+/// numbers to a list type the catalog widens it to element by element.
+///
+/// That is: an unsigned integer to a wider integer of either sign, a
+/// signed one to a wider signed one, a float to a wider float, every
+/// integer to `f64` (the canonical float, which rounds an integer above
+/// 2^53 to the nearest it holds), an integer of at most 16 bits to `f32`
+/// and of at most 8 to `f16`, an `i32` to `f32`, and a `bool` to every
+/// number. Nothing converts to a `bool` by it: a value's truth is a
+/// reading written out (`as bool`, `truth(x)`), never implied. A
+/// rendering to text, JSON or bytes is no widening either.
+///
+/// It is the relation every typed boundary of a program applies: a
+/// wire into a node's port (where the assembler also renders a value to
+/// `str`, `json` or `bytes` where the port takes one), a module's
+/// parameter and its declared output, and a typed `shared` cell's
+/// starting value.
+pub(crate) fn widens(from: PortType, to: PortType) -> bool {
+    if from == to {
+        return true;
+    }
+    let number = |t: PortType| t.numeric_domain().is_some();
+    let lane = |t: PortType| {
+        matches!(
+            t,
+            PortType::VecI8
+                | PortType::VecI16
+                | PortType::VecI32
+                | PortType::VecI64
+                | PortType::VecF16
+                | PortType::VecF32
+                | PortType::VecF64
+        )
+    };
+    let shapes = (number(from) && number(to) && to != PortType::Bool) || (lane(from) && lane(to));
+    shapes && crate::compile::assembly::auto_adapter(from, to).is_some()
+}
+
+/// What a comparison reads a value as (polydat_grammar.md §7, "One
+/// table for comparisons"): the kinds a value compares within. Values of
+/// one kind compare by value; values of two kinds are never equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompareKind {
+    /// A number of any width, signed or not, or a float.
+    Number,
+    /// A `bool`.
+    Bool,
+    /// A string, ordered by its bytes.
+    Str,
+    /// A JSON value, equal by value.
+    Json,
+    /// A byte string, equal by its bytes.
+    Bytes,
+    /// A list of the given type, equal element by element.
+    List(PortType),
+    /// A value no comparison reads (a register word, an extension, a
+    /// handle).
+    Opaque,
+    /// A `dyn` value, whose kind is its value's.
+    Dynamic,
+}
+
+impl CompareKind {
+    /// The kind of every value of `ty`.
+    pub(crate) fn of_port(ty: PortType) -> Self {
+        match ty {
+            PortType::Bool => Self::Bool,
+            PortType::Str => Self::Str,
+            PortType::Json => Self::Json,
+            PortType::Bytes => Self::Bytes,
+            PortType::Dyn => Self::Dynamic,
+            t if super::literal::element_type(t).is_some() => Self::List(t),
+            t if t.numeric_domain().is_some() => Self::Number,
+            _ => Self::Opaque,
+        }
+    }
+
+    /// The kind as a message names it.
+    pub(crate) fn name(self) -> String {
+        match self {
+            Self::Number => "a number".to_string(),
+            Self::Bool => "a bool".to_string(),
+            Self::Str => "a string".to_string(),
+            Self::Json => "a JSON value".to_string(),
+            Self::Bytes => "a byte string".to_string(),
+            Self::List(t) => format!("a {}", t.to_keyword()),
+            Self::Opaque => "a value with no comparison".to_string(),
+            Self::Dynamic => "a dyn value".to_string(),
+        }
+    }
+}
+
+/// How a comparison of a value of kind `a` with one of kind `b` reads
+/// (polydat_grammar.md §7, "One table for comparisons"), `ordered` for
+/// `< <= > >=`: the one rule of a statement's comparison and a
+/// predicate's.
+///
+/// - Values of one kind compare by value: numbers as numbers, `bool`s
+///   as `false < true`, strings by their bytes, and JSON values, byte
+///   strings and lists of one type by value for `==` and `!=`.
+/// - Values of two kinds are never equal: [`Comparison::Unequal`]. A
+///   statement, whose kinds are known when the program is built,
+///   refuses such a comparison then, as one with a known answer; a
+///   predicate, whose element's kind is known per tuple, answers it.
+/// - `< <= > >=` over two kinds, over JSON values, byte strings or
+///   lists, and any comparison of a value no comparison reads, is
+///   refused: the `Err` says why.
+pub(crate) fn comparison(
+    a: CompareKind,
+    b: CompareKind,
+    ordered: bool,
+) -> Result<Comparison, String> {
+    use CompareKind as K;
+    if a == K::Opaque || b == K::Opaque {
+        return Err("it has no comparison".to_string());
+    }
+    if a == K::Dynamic || b == K::Dynamic {
+        return Ok(Comparison::ByValue);
+    }
+    if a != b {
+        if ordered {
+            return Err(format!(
+                "{} and {} have no order between them",
+                a.name(),
+                b.name()
+            ));
+        }
+        return Ok(Comparison::Unequal);
+    }
+    if ordered && matches!(a, K::Json | K::Bytes | K::List(_)) {
+        return Err(format!(
+            "{} has no order: only `==` and `!=` compare one",
+            a.name()
+        ));
+    }
+    Ok(Comparison::ByValue)
+}
+
+/// How [`comparison`] reads a pair of kinds it does not refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    /// The two compare by value.
+    ByValue,
+    /// The two are of different kinds, and never equal.
+    Unequal,
 }
 
 #[cfg(test)]
@@ -187,6 +334,7 @@ mod tests {
             Family::of(&[U64, I64])
                 .refusal("min(u64, i64)")
                 .unwrap()
+                .to_string()
                 .starts_with("`min(u64, i64)` is over a u64 and an i64")
         );
     }

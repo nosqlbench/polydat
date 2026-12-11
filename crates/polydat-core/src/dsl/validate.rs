@@ -16,11 +16,9 @@ use crate::dsl::registry;
 /// Validate the AST: check function names, argument counts, wire
 /// references, unused bindings, forward references.
 ///
-/// Input inference: if no `input` declaration is present, any
-/// referenced name that is not defined as a node output is
-/// automatically promoted to a kernel input. If at least one
-/// `input` declaration IS present, any unbound reference not in
-/// that set is an error.
+/// Input inference: any referenced name that nothing declares is a
+/// kernel input the host writes (polydat_grammar.md §4). Beside
+/// declared inputs, each is reported as a warning that names it.
 pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
     let mut defined: HashSet<String> = HashSet::new();
     let mut referenced: HashSet<String> = HashSet::new();
@@ -83,47 +81,38 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
         validate_expr(expr, &modules, &mut referenced, report);
     }
 
-    // Coordinate inference or validation
+    // A name read and declared nowhere is an input the host writes,
+    // whether or not the program declares others (polydat_grammar.md
+    // §4). Beside declared inputs it may be a misspelling, so the
+    // report says so, as a warning; `strict` refuses it at compile.
+    let mut inferred: Vec<String> = referenced
+        .iter()
+        .filter(|name| !defined.contains(*name))
+        .cloned()
+        .collect();
+    inferred.sort(); // deterministic order
     if has_explicit_coords {
-        // Explicit mode: unbound references are errors
-        for name in &referenced {
-            if !defined.contains(name) {
-                report.error_with_hint(
-                    crate::dsl::lexer::Span { line: 1, col: 1 },
-                    format!("undefined wire reference: '{name}'"),
-                    if input_names.contains(name) {
-                        // shouldn't happen — input_names are in defined
-                        "internal error".into()
-                    } else if let Some(suggestion) = find_close_name(name, &defined) {
-                        format!("did you mean '{suggestion}'?")
-                    } else {
-                        format!("'{name}' is not declared — add `input {name}: <type>`, or define it as a binding")
-                    },
-                );
-            }
-        }
-    } else {
-        // Infer mode: unbound references become coordinates
-        let mut inferred: Vec<String> = referenced
-            .iter()
-            .filter(|name| !defined.contains(*name))
-            .cloned()
-            .collect();
-        inferred.sort(); // deterministic order
-
-        if inferred.is_empty() && !file.statements.is_empty() {
-            report.error_with_hint(
+        for name in &inferred {
+            report.warning_with_hint(
                 crate::dsl::lexer::Span { line: 1, col: 1 },
-                "no kernel inputs found",
-                "reference at least one unbound name (e.g., 'cycle') or declare one with `input <name>: <type>`",
+                format!("`{name}` is read and not declared, so it is an input the host writes"),
+                if let Some(suggestion) = find_close_name(name, &defined) {
+                    format!("did you mean '{suggestion}'?")
+                } else {
+                    format!("declare it, `input {name}: u64`, or bind it")
+                },
             );
-        } else {
-            // Promote inferred names to kernel inputs
-            for name in &inferred {
-                input_names.insert(name.clone());
-                defined.insert(name.clone());
-            }
         }
+    } else if inferred.is_empty() && !file.statements.is_empty() {
+        report.error_with_hint(
+            crate::dsl::lexer::Span { line: 1, col: 1 },
+            "no kernel inputs found",
+            "reference at least one unbound name (e.g., 'cycle') or declare one with `input <name>: <type>`",
+        );
+    }
+    for name in &inferred {
+        input_names.insert(name.clone());
+        defined.insert(name.clone());
     }
 
     // Check for unused bindings (warning, not error)
@@ -198,7 +187,7 @@ pub(crate) fn validate_expr(
             validate_expr(lhs, modules, referenced, report);
             validate_expr(rhs, modules, referenced, report);
         }
-        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) => {
+        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
             validate_expr(inner, modules, referenced, report);
         }
         Expr::ArrayLit(elems, _) => {
@@ -238,49 +227,11 @@ pub(crate) fn validate_expr(
     }
 }
 
-/// Return the type name of a literal expression, if it is one.
-pub(crate) fn literal_type(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::IntLit(_, _) => Some("u64".into()),
-        Expr::FloatLit(_, _) => Some("f64".into()),
-        Expr::StringLit(_, _) => Some("str".into()),
-        _ => None, // wire references, calls — type not known from the literal
-    }
-}
-
-/// Check if a literal type is compatible with a declared parameter type.
-///
-/// Both sides are type keywords and compare as the port types they
-/// name. A `u64` literal may feed an `f64` parameter (widening).
-pub(crate) fn types_compatible(lit_type: &str, declared: &str) -> bool {
-    use crate::ast::PortType;
-    match (
-        PortType::from_keyword(lit_type),
-        PortType::from_keyword(declared),
-    ) {
-        (Some(l), Some(d)) => l == d || (l == PortType::U64 && d == PortType::F64),
-        _ => lit_type == declared,
-    }
-}
-
 /// Collect all identifier references from an expression tree (no validation).
 pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) {
     match expr {
         Expr::Ident(name, _) => {
-            // The lexer/parser has no `BoolLit` variant — `true`
-            // and `false` arrive as `Expr::Ident`, and every
-            // typed evaluator (try_fold_shared_init,
-            // evaluate_default_expr, the BinOp folders) checks
-            // for the literal name before treating an Ident as
-            // a wire reference. The inferred-inputs pass must
-            // match: without this filter, `shared X := false`
-            // adds a stray input slot named `false` (init 0)
-            // because the unfiltered RHS reference looked like
-            // a wire name. Symptoms surfaced as a bogus
-            // `false=0` line in the kernel-input dump.
-            if name != "true" && name != "false" {
-                referenced.insert(name.clone());
-            }
+            referenced.insert(name.clone());
         }
         Expr::Call(call) => {
             for arg in &call.args {
@@ -295,7 +246,7 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
             collect_references(lhs, referenced);
             collect_references(rhs, referenced);
         }
-        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) => {
+        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
             collect_references(inner, referenced);
         }
         Expr::ArrayLit(elems, _) => {
@@ -365,7 +316,7 @@ pub(crate) fn check_forward_refs(
             check_forward_refs(lhs, seen, report);
             check_forward_refs(rhs, seen, report);
         }
-        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) => {
+        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
             check_forward_refs(inner, seen, report);
         }
         Expr::ArrayLit(elems, _) => {

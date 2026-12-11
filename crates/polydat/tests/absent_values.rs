@@ -102,7 +102,7 @@ fn refused_everywhere(source: &str, want: &str) {
 /// The value of `output` after one cycle at `cycle`, on `engine`.
 fn pull_at(source: &str, engine: Engine, cycle: u64, output: &str) -> Value {
     let mut k = compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-    k.set_inputs(&[cycle]);
+    k.set_inputs(&[cycle][..k.coord_slots().min(1)]);
     k.pull(output)
 }
 
@@ -141,8 +141,8 @@ fn the_reported_wrong_kinds_are_refused() {
         "clamp_f64: min expects f64, got string \"a\"",
     );
     refused_everywhere(
-        "s := printf(\"{}\", cycle)\nm := matches(s, 5)\n",
-        "matches: pattern expects str, got integer 5",
+        "s := printf(\"{}\", cycle)\nm := assert_matches(s, 5)\n",
+        "assert_matches: pattern expects str, got integer 5",
     );
 }
 
@@ -194,37 +194,49 @@ fn every_constant_type_against_every_literal_kind() {
         ),
         // str
         (
-            "s := printf(\"{}\", cycle)\no := matches(s, X)\n",
+            "s := printf(\"{}\", cycle)\no := assert_matches(s, X)\n",
             "\"[0-9]+\"",
             Ok(Value::Str("0".into())),
         ),
         (
-            "s := printf(\"{}\", cycle)\no := matches(s, X)\n",
+            "s := printf(\"{}\", cycle)\no := assert_matches(s, X)\n",
             "5",
-            Err("matches: pattern expects str, got integer 5"),
+            Err("assert_matches: pattern expects str, got integer 5"),
         ),
         (
-            "s := printf(\"{}\", cycle)\no := matches(s, X)\n",
+            "s := printf(\"{}\", cycle)\no := assert_matches(s, X)\n",
             "5.5",
-            Err("matches: pattern expects str, got float 5.5"),
+            Err("assert_matches: pattern expects str, got float 5.5"),
         ),
-        // bool, written 1 or 0.
-        ("o := const_bool(X)\n", "1", Ok(Value::Bool(true))),
-        ("o := const_bool(X)\n", "0", Ok(Value::Bool(false))),
+        // bool, written `true` or `false`; no number is a `bool`
+        // (polydat_grammar.md §2.6).
+        ("o := const_bool(X)\n", "true", Ok(Value::Bool(true))),
+        ("o := const_bool(X)\n", "false", Ok(Value::Bool(false))),
+        (
+            "o := const_bool(X)\n",
+            "1",
+            Err("const_bool: value expects bool, got integer 1"),
+        ),
         (
             "o := const_bool(X)\n",
             "2",
-            Err("const_bool: value expects bool (1 or 0), got integer 2"),
+            Err("const_bool: value expects bool, got integer 2"),
         ),
         (
             "o := const_bool(X)\n",
             "1.0",
-            Err("const_bool: value expects bool (1 or 0), got float 1.0"),
+            Err("const_bool: value expects bool, got float 1.0"),
         ),
         (
             "o := const_bool(X)\n",
             "\"1\"",
-            Err("const_bool: value expects bool (1 or 0), got string \"1\""),
+            Err("const_bool: value expects bool, got string \"1\""),
+        ),
+        // A `bool` fills no other kind.
+        (
+            "o := n_of(cycle, X, 4)\n",
+            "true",
+            Err("n_of: n expects u64, got bool true"),
         ),
     ];
     for (template, literal, want) in cases {
@@ -291,7 +303,7 @@ fn a_module_parameter_of_the_wrong_kind_is_refused() {
     let typed = "coin(input: u64, p: f64) -> (c: u64) := {\n    c := unfair_coin(input, p)\n}\n";
     refused_everywhere(
         &format!("{typed}o := coin(cycle, \"0.9\")\n"),
-        "module 'coin' parameter 'p' expects f64, got str literal",
+        "module `coin`: its parameter `p` is f64, and a string literal is not a value of type f64",
     );
     let as_str = "coin(input: u64, p: str) -> (c: u64) := {\n    c := unfair_coin(input, p)\n}\n";
     refused_everywhere(
@@ -366,8 +378,8 @@ fn a_known_const_in_a_constant_parameter_is_its_literal() {
             "o := n_of(cycle, 2, 3)\n",
         ),
         (
-            "const pat := \"[0-9]+\"\ns := printf(\"{}\", cycle)\no := matches(s, pat)\n",
-            "s := printf(\"{}\", cycle)\no := matches(s, \"[0-9]+\")\n",
+            "const pat := \"[0-9]+\"\ns := printf(\"{}\", cycle)\no := assert_matches(s, pat)\n",
+            "s := printf(\"{}\", cycle)\no := assert_matches(s, \"[0-9]+\")\n",
         ),
         (
             "const lo := -5.0\nf := to_f64(cycle)\no := clamp_f64(f, lo, 9.0)\n",
@@ -493,9 +505,11 @@ fn a_module_passes_a_known_const_to_a_constant_parameter() {
     let own = "coin(input: u64) -> (c: bool) := {\n    const p := 0.9\n    \
                c := unfair_coin(input, p)\n}\n";
     same_as_literal(&format!("{own}o := coin(cycle)\n"), literal);
+    // A module's parameter is a typed slot: a `str` const does not
+    // reach an `f64` parameter (module_system.md §4).
     refused_everywhere(
         &format!("{coin}const k := \"0.9\"\no := coin(cycle, k)\n"),
-        "unfair_coin: p expects f64, got string \"0.9\"",
+        "module `coin`: its f64 parameter `p` takes `k`, a str, which does not widen to f64",
     );
     refused_everywhere(
         &format!("{coin}extern e: f64 = 0.5\nconst k := e\no := coin(cycle, k)\n"),
@@ -544,8 +558,11 @@ fn const_arg_accessors_never_make_up_a_value() {
     assert_eq!(ConstArg::Str("7".into()).as_u64(), None);
     assert_eq!(ConstArg::Int(5).as_str(), None);
     assert_eq!(ConstArg::Float(2.0).as_u64(), None);
+    // A `bool` is written `true` or `false`; no number is one.
     assert_eq!(ConstArg::Int(2).as_bool(), None);
-    assert_eq!(ConstArg::Int(1).as_bool(), Some(true));
+    assert_eq!(ConstArg::Int(1).as_bool(), None);
+    assert_eq!(ConstArg::Bool(true).as_bool(), Some(true));
+    assert_eq!(ConstArg::Bool(false).as_u64(), None);
     assert_eq!(ConstArg::Int(3).as_f64(), Some(3.0));
     assert_eq!(
         ConstArg::Int(1 << 53).as_f64(),
@@ -949,8 +966,8 @@ const ANSWERS: &str = "extern fb: i64 = 99\n\
     hi := vec_max_i64(w)\n\
     j := str_to_json(s)\n\
     r := body_column_i32(j, \"id\")\n\
-    n := array_len(s)\n\
-    e := array_at(s, cycle)\n\
+    n := array_len(j)\n\
+    e := array_at(j, cycle)\n\
     o := str_to_json(str_concat(\"{\\\"k\\\": \", cycle, \"}\"))\n\
     f := json_field(o, \"k\")\n\
     m := json_field(o, \"missing\")\n\
@@ -1482,7 +1499,7 @@ fn a_host_value_out_of_a_narrow_float_range_is_refused_by_to_port() {
             err.to_string(),
             format!(
                 "out of range converting {} to {to}: {}",
-                value.port_type(),
+                value.type_name(),
                 given.reason(to)
             )
         );
@@ -1532,10 +1549,10 @@ const ARITH: &str = "m := u64_mod(cycle, 3)\n\
     n := sqrt(h)\n\
     t1 := trunc_u64(n)\n\
     t2 := round_u64(n)\n\
-    t3 := f64_to_u64(n)\n\
-    t4 := round_to_u64(n)\n\
-    t5 := floor_to_u64(n)\n\
-    t6 := ceil_to_u64(n)\n\
+    t3 := trunc_u64(n)\n\
+    t4 := round_u64(n)\n\
+    t5 := floor_u64(n)\n\
+    t6 := ceil_u64(n)\n\
     b1 := floor_base10(h)\n\
     b2 := ceiling_decade(h)\n\
     b3 := closest_binomial(h)\n\
@@ -1738,26 +1755,26 @@ fn pure_native_refuses_arithmetic_with_no_answer() {
             0,
         ),
         (
-            "f64_to_u64",
-            "f64_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            "trunc_u64",
+            "trunc_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
             6,
             0,
         ),
         (
-            "round_to_u64",
-            "round_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            "round_u64",
+            "round_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
             6,
             1,
         ),
         (
-            "floor_to_u64",
-            "floor_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            "floor_u64",
+            "floor_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
             6,
             1,
         ),
         (
-            "ceil_to_u64",
-            "ceil_to_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
+            "ceil_u64",
+            "ceil_u64(sqrt(f64_sub(to_f64(cycle), 2.0)))",
             6,
             0,
         ),
@@ -1813,11 +1830,14 @@ fn pure_native_refuses_arithmetic_with_no_answer() {
 /// constant divisor, which answers what `u64_div` does.
 #[test]
 fn a_call_with_no_answer_for_any_input_is_refused() {
-    refused_everywhere("o := min()\n", "'min' takes at least 1 argument, and got 0");
-    refused_everywhere("o := max()\n", "'max' takes at least 1 argument, and got 0");
+    refused_everywhere("o := min()\n", "`min` takes at least 1 argument, and got 0");
+    refused_everywhere("o := max()\n", "`max` takes at least 1 argument, and got 0");
+    // `size` has no default: a call that leaves it out is refused as
+    // one that leaves out any required parameter (polydat_grammar.md §8).
     refused_everywhere(
         "o := shuffle(cycle)\n",
-        "bad constant shuffle: size must be at least 1",
+        "`shuffle` takes 4 arguments (`input`, `feedback`, `size`, `min`), and `size` is not \
+         given",
     );
     refused_everywhere(
         "o := shuffle(cycle, 7, 0, 5)\n",
@@ -1873,6 +1893,73 @@ fn a_call_with_no_answer_for_any_input_is_refused() {
             Value::U64(1),
             "{engine}"
         );
+    }
+}
+
+/// `div_wire` and `mod_wire` by a divisor, and `ceil_to_multiple` by a
+/// multiple, known at compile time to be zero (a literal, a `const`, or
+/// an expression of them) have no answer for any input and are refused
+/// on every engine, in every scope, naming the port, the node and the
+/// value (graph_compiler.md §2.3). A zero that arrives at cycle time is
+/// their `None` on every engine that keeps one, never a panic, and pure
+/// native refuses the read of it by name; a nonzero one is the quotient.
+#[test]
+fn a_wire_divisor_known_to_be_zero_is_refused_and_one_at_cycle_time_is_none() {
+    for (call, port) in [
+        ("div_wire", "divisor"),
+        ("mod_wire", "divisor"),
+        ("ceil_to_multiple", "multiple"),
+    ] {
+        for source in [
+            format!("o := {call}(cycle, 0)\n"),
+            format!("const z := 0\no := {call}(cycle, z)\n"),
+            format!("const a := 3\nconst z := a - 3\no := {call}(cycle, z)\n"),
+            format!("o := {call}(cycle, 2 - 2)\n"),
+        ] {
+            refused_everywhere(
+                &source,
+                &format!(
+                    "port '{port}' of 'o' ({call}) must be non-zero, but its source is the \
+                     constant 0: the call has no answer for any input"
+                ),
+            );
+        }
+        // A divisor read per cycle: `None` at zero, the answer elsewhere.
+        let source = format!("d := mod(cycle, 3)\no := {call}(10, d)\n");
+        let want = |d: u64| match call {
+            "div_wire" => Value::U64(10 / d),
+            "mod_wire" => Value::U64(10 % d),
+            _ => Value::U64(10u64.div_ceil(d) * d),
+        };
+        for engine in every_engine() {
+            assert_eq!(
+                pull_at(&source, engine, 0, "o"),
+                Value::None,
+                "{call} {engine}"
+            );
+            assert_eq!(pull_at(&source, engine, 1, "o"), want(1), "{call} {engine}");
+            assert_eq!(pull_at(&source, engine, 2, "o"), want(2), "{call} {engine}");
+        }
+        if let Some(engine) = pure_native() {
+            assert_eq!(pull_at(&source, engine, 2, "o"), want(2), "{call} {engine}");
+            let failure = std::panic::catch_unwind(|| pull_at(&source, engine, 0, "o"))
+                .expect_err("pure native cannot answer None");
+            let text = failure
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(text.contains(&format!("{call} answered None")), "{text}");
+        }
+        // An extern with a default is not known when the program is
+        // built: a host may set it, so it is read at cycle time.
+        let source = format!("extern e: u64 = 0\no := {call}(cycle, e)\n");
+        for engine in every_engine() {
+            assert_eq!(
+                pull_at(&source, engine, 5, "o"),
+                Value::None,
+                "{call} {engine}"
+            );
+        }
     }
 }
 

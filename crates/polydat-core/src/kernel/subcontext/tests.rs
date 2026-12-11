@@ -20,6 +20,7 @@ use super::pull::{NamedPullConsumer, PullConsumer};
 use super::spec::{ExportSpec, ImportSpec};
 use crate::ast::Value;
 use crate::kernel::Kernel;
+use crate::kernel::interp::Lookup as _;
 
 /// A name as a scope resolves it in `kernel`, whatever its engine.
 fn lookup(kernel: &dyn Kernel, name: &str) -> Option<Value> {
@@ -148,6 +149,7 @@ fn finalize_rejects_unbound_import() {
     let err = b.finalize().expect_err("should fail to compile");
     match err {
         ContractViolation::Compile(msg) => {
+            let msg = msg.to_string();
             // The exact error wording is not load-bearing; the
             // load-bearing property is that an undeclared free
             // identifier surfaces as a `Compile` violation
@@ -559,7 +561,7 @@ fn describe_keyspace_body_is_multirow_not_unary() {
     // emits `new(input_type)` taking the runtime port type of the
     // upstream wire. We pass the body's own port type so the node's
     // declared output type matches the test fixture.
-    let node = ExactlyOneValue::new(multi_row_body.port_type());
+    let node = ExactlyOneValue::new(multi_row_body.port_type().expect("a value"));
     let mut out = [Value::None];
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         node.eval(&[multi_row_body], &mut out);
@@ -1365,6 +1367,7 @@ fn add_result_bindings_rejects_reassignment_of_magic_wire() {
     };
     match err {
         ContractViolation::Compile(msg) => {
+            let msg = msg.to_string();
             assert!(
                 msg.contains("body") && msg.contains("runtime-injected"),
                 "diagnostic should name the wire and the cause: {msg}"
@@ -1610,7 +1613,7 @@ fn a_computed_output_broadcasts_on_every_engine_a_host_composes_under() {
         k.set_inputs(&[1]);
         let first = k.pull("seed");
         assert_eq!(
-            cell.value.lock().unwrap().clone(),
+            cell.0.value.lock().unwrap().clone(),
             first,
             "{engine:?}: the cell holds the pull"
         );
@@ -1618,7 +1621,7 @@ fn a_computed_output_broadcasts_on_every_engine_a_host_composes_under() {
         let second = k.pull("seed");
         assert_ne!(first, second, "{engine:?}: the seed moved with the cycle");
         assert_eq!(
-            cell.value.lock().unwrap().clone(),
+            cell.0.value.lock().unwrap().clone(),
             second,
             "{engine:?}: every pull publishes, so a child reads the new value"
         );
@@ -1661,7 +1664,7 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
         let first = k.pull("seed");
         let cell = k.output_cell("seed").expect("a computed output has a cell");
         assert_eq!(
-            cell.snapshot().0,
+            cell.snapshot().value,
             first,
             "{engine:?}: current at the first ask"
         );
@@ -1671,22 +1674,25 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
         k.set_inputs(&[2]);
         let second = k.pull("seed");
         let again = k.output_cell("seed").expect("the same cell");
-        assert!(Arc::ptr_eq(&again, &cell), "{engine:?}: one cell");
-        assert_eq!(again.snapshot().0, second, "{engine:?}: the last pull");
+        assert!(
+            crate::kernel::SharedCell::ptr_eq(&again, &cell),
+            "{engine:?}: one cell"
+        );
+        assert_eq!(again.snapshot().value, second, "{engine:?}: the last pull");
 
         // Every holder gone: a pull still publishes.
         drop(again);
         let held_at = cell.revision();
-        let weak = Arc::downgrade(&cell);
+        let weak = Arc::downgrade(&cell.0);
         drop(cell);
         k.set_inputs(&[3]);
         let third = k.pull("seed");
         let late = k.output_cell("seed").expect("the same cell");
         assert!(
-            std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&late)),
+            std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&late.0)),
             "{engine:?}: one cell for the kernel's life"
         );
-        assert_eq!(late.snapshot().0, third, "{engine:?}: the last pull");
+        assert_eq!(late.snapshot().value, third, "{engine:?}: the last pull");
         assert!(late.revision() > held_at, "{engine:?}: published unheld");
 
         // Written and not pulled: a later ask hands the cell out as it
@@ -1695,7 +1701,7 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
         k.set_inputs(&[4]);
         let beside = k.output_cell("seed").expect("the same cell");
         assert_eq!(beside.revision(), at, "{engine:?}: an ask is not a write");
-        assert_eq!(beside.snapshot().0, third, "{engine:?}: the last pull");
+        assert_eq!(beside.snapshot().value, third, "{engine:?}: the last pull");
     }
 }
 
@@ -1724,18 +1730,18 @@ fn a_parent_answers_the_binder_the_same_on_every_engine() {
         let mut k = crate::dsl::compile::compile_polydat_with(src, engine)
             .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
         assert!(
-            k.output_modifier("fixed").is_const(),
+            k.output_modifier("fixed").is_some_and(|m| m.is_const()),
             "{engine:?}: `const fixed` reads as const"
         );
         assert_eq!(
             k.output_modifier("seed"),
-            BindingModifier::NONE,
+            Some(BindingModifier::NONE),
             "{engine:?}: a computed output carries no modifier"
         );
         assert_eq!(
             k.output_modifier("nothing_declared"),
-            BindingModifier::NONE,
-            "{engine:?}: an undeclared name carries none either"
+            None,
+            "{engine:?}: an undeclared name is no output"
         );
 
         // Its own `shared` slot is in scope on every engine.
@@ -1795,14 +1801,14 @@ fn a_second_state_over_one_program_publishes_to_nobody() {
             .expect("the descendant binds to this state's register");
         first.set_inputs(&[1]);
         let seen = first.pull("seed");
-        assert_eq!(bound.value.lock().unwrap().clone(), seen);
+        assert_eq!(bound.0.value.lock().unwrap().clone(), seen);
 
         let mut second = program.create_kernel();
         second.set_inputs(&[2]);
         let other = second.pull("seed");
         assert_ne!(seen, other, "{engine:?}: the two states differ");
         assert_eq!(
-            bound.value.lock().unwrap().clone(),
+            bound.0.value.lock().unwrap().clone(),
             seen,
             "{engine:?}: the second state published into the first's register"
         );
@@ -1838,7 +1844,8 @@ fn a_child_follows_a_compiled_parents_computed_output() {
 
         let child_program = crate::dsl::compile::compile_polydat_interpreter(child_src)
             .expect("child compiles")
-            .into_program();
+            .program()
+            .clone();
         let mut child = PolydatKernel::materialize_subscope(parent.as_ref(), child_program, &[])
             .expect("the child binds");
         child.set_inputs(&[1]);
@@ -1878,7 +1885,8 @@ fn the_interpreter_binder_returns_what_bind_under_returns() {
     let program = |src: &str| {
         crate::dsl::compile::compile_polydat_interpreter(src)
             .expect("child compiles")
-            .into_program()
+            .program()
+            .clone()
     };
     let both = |src: &str, bindings: &[(String, Value)]| {
         let interpreter = PolydatKernel::materialize_subscope(&parent, program(src), bindings)
@@ -1901,7 +1909,7 @@ fn the_interpreter_binder_returns_what_bind_under_returns() {
     )
     .expect_err("no input named nope");
     let expected = crate::KernelError::Write(WriteError::UnknownWire {
-        key: "nope".into(),
+        name: "nope".into(),
         known: vec!["cycle".into(), "k".into()],
     })
     .to_string();

@@ -16,6 +16,7 @@
 use polydat::ast::Value;
 use polydat::dsl::compile::compile_polydat_with;
 use polydat::kernel::interp::KernelLookup;
+use polydat::kernel::interp::Lookup as _;
 use polydat::kernel::subcontext::{
     BodyFragment, Child, RootMarker, ScopeModule, SourceContext, SubcontextBuilder,
 };
@@ -422,7 +423,7 @@ fn a_child_bound_after_the_parent_computes_reads_the_value() {
 fn many_threads_bind_and_fork_under_one_shared_parent() {
     for engine in engines() {
         let mut root = compile(ROOT, engine);
-        root.set_inputs(&[0]);
+        root.set_inputs(&[0][..root.coord_slots().min(1)]);
         let root: std::sync::Arc<dyn Kernel> = root.into();
         let iter = std::sync::Arc::new(module(
             root.as_ref(),

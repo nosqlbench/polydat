@@ -64,7 +64,8 @@ struct PendingNode {
 }
 
 /// Errors that can occur during assembly.
-#[derive(Debug)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AssemblyError {
     /// A wire reference names no node output or input.
     UnknownWire(String),
@@ -106,8 +107,10 @@ pub enum AssemblyError {
     /// initialized; see [`KernelError::ConstInit`], which this becomes at
     /// the kernel boundary.
     ConstInit {
-        /// The const.
+        /// The const, or the register.
         name: String,
+        /// Which of the two it is.
+        binding: crate::kernel::InitBinding,
         /// Why its expression failed, as the node reported it.
         reason: String,
     },
@@ -236,9 +239,14 @@ impl std::fmt::Display for AssemblyError {
                 f,
                 "a value this program computes at build could not be computed: {msg}"
             ),
-            AssemblyError::ConstInit { name, reason } => write!(
+            AssemblyError::ConstInit {
+                name,
+                binding,
+                reason,
+            } => write!(
                 f,
-                "the const '{name}' could not be computed when the kernel was initialized: {reason}"
+                "{} could not be computed when the kernel was initialized: {reason}",
+                binding.describe(name)
             ),
             AssemblyError::OpenInputs(inputs) => {
                 writeln!(
@@ -284,7 +292,14 @@ impl std::fmt::Display for AssemblyError {
     }
 }
 
-impl std::error::Error for AssemblyError {}
+impl std::error::Error for AssemblyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AssemblyError::InputDefault(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// The dataset forms every named output of `resolved` can depend on
 /// ([`crate::kernel::PolydatProgram::dataset_sources`]), for a compiled
@@ -357,6 +372,13 @@ pub(crate) struct ResolvedDag {
     /// Per node, why the cone extractor left it out of a native cone;
     /// `None` for a cone. Empty until the extractor has run.
     pub(crate) not_native: Vec<Option<crate::NotNative>>,
+    /// Per node, the positions in the program's canonical order (the
+    /// assembler's topological order) of the nodes it stands for: its
+    /// own, or a native cone's members', in member order. Empty when
+    /// every node is its own position, as it is until the cone
+    /// extractor reorders the graph. What a read with two failures
+    /// reports the first of (engines.md §3.4).
+    pub(crate) ranks: Vec<Box<[usize]>>,
     /// The fold record of the source this graph was assembled from,
     /// where the source keeps one (engines.md §3.1).
     pub(crate) folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
@@ -664,6 +686,14 @@ fn node_step_op(
         crate::compile::select::Engine::Closures(crate::compile::select::Provenance::Auto),
     )
     .map(|kit| {
+        // A kit that may answer `None` is one form of a node that says
+        // it may (`node_forms_agree`, which `add_node` checks for the
+        // forms that need no wire types).
+        debug_assert!(
+            !kit.op.may_answer_none() || node.may_answer_none(),
+            "node '{}': its slot kit may answer None and `may_answer_none` says it never does",
+            node.meta().name
+        );
         (
             crate::compile::closures::StepOp::of_kit(kit.op),
             kit.scratch,
@@ -1092,8 +1122,13 @@ impl PolydatAssembler {
         node: Box<dyn PolydatNode>,
         inputs: Vec<WireRef>,
     ) -> &mut Self {
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        if let Err(why) = crate::ast::node_forms_agree(node.as_ref()) {
+            panic!("node '{name}' ({}): {why}", node.meta().name);
+        }
         self.nodes.push(PendingNode {
-            name: name.into(),
+            name,
             node,
             inputs,
             strict_values: self.scope_strict_values,
@@ -1567,6 +1602,7 @@ impl PolydatAssembler {
         let strict = self.strict;
         let template = self.template;
         let mut resolved = self.resolve_with_log(log.as_deref_mut())?;
+        Self::audit(&resolved, strict, log.as_deref_mut())?;
         let (node_total, output_total) = (resolved.nodes.len(), resolved.output_order.len());
         let identity = resolved.graph_identity();
         crate::compile::cone::extract_jit_cones(&mut resolved, jit_mode)?;
@@ -1574,6 +1610,7 @@ impl PolydatAssembler {
         let modifiers = resolved.output_modifiers.clone();
         let cursors = std::mem::take(&mut resolved.cursor_schemas);
         let not_native = std::mem::take(&mut resolved.not_native);
+        let ranks = std::mem::take(&mut resolved.ranks);
         let mut kernel = PolydatKernel::new_with_inputs(
             resolved.nodes,
             resolved.wiring,
@@ -1586,7 +1623,6 @@ impl PolydatAssembler {
             &resolved.source,
             &resolved.context,
             log.as_deref_mut(),
-            strict,
             resolved.ledger.clone(),
             resolved.folds.as_deref(),
         )?;
@@ -1597,25 +1633,41 @@ impl PolydatAssembler {
         }
         kernel.set_cone_mode(jit_mode);
         kernel.set_not_native(not_native);
+        kernel.set_node_ranks(ranks);
         kernel.set_const_inits(resolved.const_inits);
         Self::log_summary(log, node_total, output_total);
         if template {
             return Ok(kernel);
         }
         crate::kernel::Kernel::init(&mut kernel).map_err(|e| match e {
-            KernelError::ConstInit { name, reason } => AssemblyError::ConstInit { name, reason },
+            KernelError::ConstInit {
+                name,
+                binding,
+                reason,
+            } => AssemblyError::ConstInit {
+                name,
+                binding,
+                reason,
+            },
             other => AssemblyError::ConstInit {
                 name: String::new(),
+                binding: crate::kernel::InitBinding::Const,
                 reason: other.to_string(),
             },
         })?;
         Ok(kernel)
     }
 
-    /// Strict mode's build-time refusals on a resolved graph, the ones
-    /// the interpreter's fold makes: what a compiled engine checks
-    /// before it builds, so strict means the same thing on every engine.
-    fn refuse_strict(resolved: &ResolvedDag) -> Result<(), AssemblyError> {
+    /// The build audit on a resolved graph, before any engine plans it:
+    /// strict mode's refusals, or the warnings they are without it
+    /// (`PolydatProgram::audit`). Every engine's build runs it once, here
+    /// in the front end they share, so every engine warns and refuses
+    /// alike.
+    fn audit(
+        resolved: &ResolvedDag,
+        strict: bool,
+        log: Option<&mut crate::dsl::events::CompileEventLog>,
+    ) -> Result<(), AssemblyError> {
         let classes = PolydatProgram::classify_lifecycle(
             &resolved.nodes,
             &resolved.wiring,
@@ -1628,16 +1680,15 @@ impl PolydatAssembler {
             .iter()
             .map(|lc| *lc == crate::kernel::EvalLifecycle::CompileConst)
             .collect();
-        match PolydatProgram::strict_violation(
+        PolydatProgram::audit(
             &resolved.nodes,
             &resolved.wiring,
             &is_init,
             &resolved.output_map,
             &resolved.output_modifiers,
-        ) {
-            Some(violation) => Err(AssemblyError::Other(violation)),
-            None => Ok(()),
-        }
+            strict,
+            log,
+        )
     }
 
     /// A node with no closure form, as a refusal naming the closure
@@ -2654,7 +2705,7 @@ impl PolydatAssembler {
                         return Err(AssemblyError::Other(format!(
                             "strict mode: implicit type coercion {source_type} → {expected_type} \
                              into '{}'. Use an explicit conversion function (e.g., to_f64, \
-                             to_i64, f64_to_u64).",
+                             to_i64, trunc_u64).",
                             all_nodes[node_idx].name
                         )));
                     }
@@ -2734,28 +2785,31 @@ impl PolydatAssembler {
                 //
                 // After a wire is resolved (and any type adapter
                 // inserted), the sink port's declared `constraint`
-                // is checked under strict_values as the scope the
-                // sink was written in sets it: a module body's own
-                // pragmas, or the program's. A compile-time
-                // constant source is checked now, and a violation
-                // stops the build; the guard this pass inserted for
-                // the same constraint needs no second guard; any
-                // other source gets an `AssertValue` spliced in
-                // front of the sink.
+                // is checked. A compile-time constant source is
+                // checked now in every scope, and a violation stops
+                // the build: the call has no answer for any input
+                // (`mod_wire(x, 0)`). Under strict_values, as the
+                // scope the sink was written in sets it (a module
+                // body's own pragmas, or the program's), the guard
+                // this pass inserted for the same constraint needs no
+                // second guard, and any other source gets an
+                // `AssertValue` spliced in front of the sink.
                 let sink_port = &all_nodes[node_idx].node.meta().wire_inputs()[port_idx];
                 if let Some(constraint) = sink_port.constraint {
                     let last_source = node_wiring.last().expect("wire just pushed").clone();
-                    let proof = if all_nodes[node_idx].strict_values.unwrap_or(strict_values) {
-                        constraint_proof(
-                            &all_nodes,
-                            &inserted_guards,
-                            &volatile_nodes,
-                            &last_source,
-                            aliased_to,
-                            &constraint,
-                        )
-                    } else {
-                        ConstraintProof::NotChecked
+                    let strict = all_nodes[node_idx].strict_values.unwrap_or(strict_values);
+                    let proof = match constraint_proof(
+                        &all_nodes,
+                        &resolved_wiring,
+                        &inserted_guards,
+                        &volatile_nodes,
+                        &last_source,
+                        aliased_to,
+                        &constraint,
+                    ) {
+                        proof @ ConstraintProof::Violated { .. } => proof,
+                        proof if strict => proof,
+                        _ => ConstraintProof::NotChecked,
                     };
                     if let ConstraintProof::Violated { value, message } = &proof {
                         let sink = &all_nodes[node_idx];
@@ -2766,9 +2820,17 @@ impl PolydatAssembler {
                             }
                             _ => String::new(),
                         };
+                        // Under strict_values the message names the
+                        // pragma; elsewhere it says why a constant is
+                        // refused where a value at cycle time is not.
+                        let (head, tail) = if strict {
+                            ("strict_values: ", "")
+                        } else {
+                            ("", ": the call has no answer for any input")
+                        };
                         return Err(AssemblyError::Other(format!(
-                            "strict_values: port '{}' of '{}' ({}) must be {}, but its \
-                             source is the constant {value}{detail}",
+                            "{head}port '{}' of '{}' ({}) must be {}, but its \
+                             source is the constant {value}{detail}{tail}",
                             sink_port.name,
                             sink.name,
                             sink.node.meta().name,
@@ -3000,7 +3062,13 @@ impl PolydatAssembler {
             }
         }
 
-        // Topological sort (Kahn's algorithm) over reachable nodes only
+        // Topological sort (Kahn's algorithm) over reachable nodes only,
+        // taking the ready node the assembler added first each time: the
+        // program's canonical order, declaration order wherever the
+        // wiring allows, an expression's operands before the node that
+        // reads them. Every engine's graph is in this order, and a read
+        // in which two nodes fail reports the first of them in it, on
+        // every engine (engines.md §3.4).
         let mut in_degree = vec![0usize; node_count];
         let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); node_count];
 
@@ -3016,17 +3084,18 @@ impl PolydatAssembler {
             }
         }
 
-        let mut queue: Vec<usize> = (0..node_count)
+        let mut queue: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = (0..node_count)
             .filter(|i| reachable[*i] && in_degree[*i] == 0)
+            .map(std::cmp::Reverse)
             .collect();
         let mut sorted_order: Vec<usize> = Vec::with_capacity(live_count);
 
-        while let Some(idx) = queue.pop() {
+        while let Some(std::cmp::Reverse(idx)) = queue.pop() {
             sorted_order.push(idx);
             for &dep in &dependents[idx] {
                 in_degree[dep] -= 1;
                 if in_degree[dep] == 0 {
-                    queue.push(dep);
+                    queue.push(std::cmp::Reverse(dep));
                 }
             }
         }
@@ -3128,6 +3197,7 @@ impl PolydatAssembler {
                 ledger: self.ledger,
                 resources: self.resources,
                 not_native: Vec::new(),
+                ranks: Vec::new(),
                 folds: self.folds,
             };
             Self::log_forms(&resolved_view, log);
@@ -3149,6 +3219,7 @@ impl PolydatAssembler {
             ledger: self.ledger,
             resources: self.resources,
             not_native: Vec::new(),
+            ranks: Vec::new(),
             folds: self.folds,
         })
     }
@@ -3198,12 +3269,11 @@ impl ConstraintProof {
 /// Decide what the build knows about `src` against the sink's value
 /// `constraint`.
 ///
-/// - A **compile-time constant** is a node with no wire inputs that is
-///   not nondeterministic: its purity is not
-///   [`Purity::Nondeterministic`](crate::ast::Purity::Nondeterministic)
-///   and no `volatile` output names it. It is evaluated here and its
-///   value checked, so a violation is a build error rather than a
-///   runtime panic.
+/// - A **compile-time constant** is the output of [`constant_output`]:
+///   a node with no wire inputs that is not nondeterministic, or a pure
+///   node over such constants (`const z := 3 - 3`). It is evaluated
+///   here and its value checked, so a violation is a build error rather
+///   than a runtime failure.
 /// - An **inserted guard** is an `AssertValue` this pass spliced in for
 ///   an equal constraint, known by its index in `inserted_guards`.
 /// - Everything else, including an input slot and a nondeterministic
@@ -3214,6 +3284,7 @@ impl ConstraintProof {
 /// as that type's value.
 fn constraint_proof(
     all_nodes: &[PendingNode],
+    resolved_wiring: &[Vec<WireSource>],
     inserted_guards: &HashMap<usize, crate::dsl::const_constraints::ConstConstraint>,
     volatile_nodes: &std::collections::HashSet<String>,
     src: &WireSource,
@@ -3230,23 +3301,15 @@ fn constraint_proof(
             ConstraintProof::Unproven
         };
     }
-    let pending = &all_nodes[*idx];
-    let node = pending.node.as_ref();
-    let nondeterministic = matches!(node.purity(), crate::ast::Purity::Nondeterministic { .. })
-        || volatile_nodes.contains(&pending.name);
-    if !node.meta().wire_inputs().is_empty() || nondeterministic {
-        return ConstraintProof::Unproven;
-    }
-    // A panic here is the same failure the constant fold reports
-    // with its own diagnostic; the wire keeps its runtime guard.
-    let mut outputs = vec![crate::ast::Value::None; node.meta().outs.len()];
-    let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        node.eval(&[], &mut outputs);
-    }));
-    if evaluated.is_err() {
-        return ConstraintProof::Unproven;
-    }
-    let Some(value) = outputs.get(*port).cloned() else {
+    let Some(value) = constant_output(
+        all_nodes,
+        resolved_wiring,
+        inserted_guards,
+        volatile_nodes,
+        *idx,
+        *port,
+        CONSTANT_DEPTH,
+    ) else {
         return ConstraintProof::Unproven;
     };
     let value = &match widened_to {
@@ -3264,6 +3327,70 @@ fn constraint_proof(
         },
         None => ConstraintProof::Unproven,
     }
+}
+
+/// How many nodes deep [`constant_output`] follows a constant's inputs.
+const CONSTANT_DEPTH: usize = 32;
+
+/// The value output `port` of node `idx` has whatever the inputs, when
+/// the build knows it: the node has no wire inputs and is not
+/// nondeterministic (its purity is not
+/// [`Purity::Nondeterministic`](crate::ast::Purity::Nondeterministic)
+/// and no `volatile` output names it), or it is
+/// [`Purity::Pure`](crate::ast::Purity::Pure), resolved already, and
+/// every input is such a constant, `depth` nodes deep at most. An
+/// assertion this pass inserted is not a constant, nor is a node whose
+/// evaluation panics: the constant fold reports that with its own
+/// diagnostic. `None` when the value is not known.
+fn constant_output(
+    all_nodes: &[PendingNode],
+    resolved_wiring: &[Vec<WireSource>],
+    inserted_guards: &HashMap<usize, crate::dsl::const_constraints::ConstConstraint>,
+    volatile_nodes: &std::collections::HashSet<String>,
+    idx: usize,
+    port: usize,
+    depth: usize,
+) -> Option<crate::ast::Value> {
+    if inserted_guards.contains_key(&idx) || volatile_nodes.contains(&all_nodes[idx].name) {
+        return None;
+    }
+    let node = all_nodes[idx].node.as_ref();
+    let purity = node.purity();
+    if matches!(purity, crate::ast::Purity::Nondeterministic { .. }) {
+        return None;
+    }
+    let inputs: Vec<crate::ast::Value> = if node.meta().wire_inputs().is_empty() {
+        Vec::new()
+    } else {
+        if !matches!(purity, crate::ast::Purity::Pure) || depth == 0 {
+            return None;
+        }
+        let wiring = resolved_wiring.get(idx)?;
+        if wiring.len() != node.meta().wire_inputs().len() {
+            return None;
+        }
+        wiring
+            .iter()
+            .map(|source| match source {
+                WireSource::NodeOutput(i, p) => constant_output(
+                    all_nodes,
+                    resolved_wiring,
+                    inserted_guards,
+                    volatile_nodes,
+                    *i,
+                    *p,
+                    depth - 1,
+                ),
+                WireSource::Input(_) => None,
+            })
+            .collect::<Option<_>>()?
+    };
+    let mut outputs = vec![crate::ast::Value::None; node.meta().outs.len()];
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        node.eval(&inputs, &mut outputs);
+    }))
+    .ok()?;
+    outputs.get(port).cloned()
 }
 
 /// The `shared` bindings of a resolved graph, by name: each is an
@@ -3362,22 +3489,21 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
         (PortType::I32, PortType::Str) => Some(Box::new(I32ToString::new())),
         (PortType::I64, PortType::Str) => Some(Box::new(I64ToString::new())),
         (PortType::F32, PortType::Str) => Some(Box::new(F32ToString::new())),
+        // Bytes' text is their lowercase hex, as every text of them is
+        // (type_system.md §3.5).
+        (PortType::Bytes, PortType::Str) => Some(Box::new(P::BytesToStr::new())),
 
-        // ── Bool ↔ numeric (always-defined; 1/0 mapping) ────────
+        // ── Bool → numeric (always-defined; 1/0 mapping) ────────
+        // A number's truth is no widening: `X → bool` is in the
+        // boundary catalog alone, where a host writes a number to a
+        // `bool` slot, and a program reads a value's truth by writing
+        // it (`as bool`, `truth(x)`), polydat_grammar.md §7.2.
         (PortType::Bool, PortType::U64) => Some(Box::new(BoolToU64::new())),
         (PortType::Bool, PortType::U32) => Some(Box::new(P::BoolToU32::new())),
         (PortType::Bool, PortType::I64) => Some(Box::new(P::BoolToI64::new())),
         (PortType::Bool, PortType::I32) => Some(Box::new(P::BoolToI32::new())),
         (PortType::Bool, PortType::F64) => Some(Box::new(P::BoolToF64::new())),
         (PortType::Bool, PortType::F32) => Some(Box::new(P::BoolToF32::new())),
-        (PortType::U64, PortType::Bool) => {
-            Some(Box::new(crate::library::convert::U64ToBool::new()))
-        }
-        (PortType::U32, PortType::Bool) => Some(Box::new(P::U32ToBool::new())),
-        (PortType::I64, PortType::Bool) => Some(Box::new(P::I64ToBool::new())),
-        (PortType::I32, PortType::Bool) => Some(Box::new(P::I32ToBool::new())),
-        (PortType::F64, PortType::Bool) => Some(Box::new(P::F64ToBool::new())),
-        (PortType::F32, PortType::Bool) => Some(Box::new(P::F32ToBool::new())),
 
         // ── X → Bytes (little-endian serialize, always-defined) ─
         (PortType::U64, PortType::Bytes) => Some(Box::new(P::U64ToBytes::new())),
@@ -3446,11 +3572,6 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
         (PortType::Bool, PortType::I8) => Some(Box::new(N::BoolToI8::new())),
         (PortType::Bool, PortType::I16) => Some(Box::new(N::BoolToI16::new())),
         (PortType::Bool, PortType::F16) => Some(Box::new(N::BoolToF16::new())),
-        (PortType::U8, PortType::Bool) => Some(Box::new(N::U8ToBool::new())),
-        (PortType::U16, PortType::Bool) => Some(Box::new(N::U16ToBool::new())),
-        (PortType::I8, PortType::Bool) => Some(Box::new(N::I8ToBool::new())),
-        (PortType::I16, PortType::Bool) => Some(Box::new(N::I16ToBool::new())),
-        (PortType::F16, PortType::Bool) => Some(Box::new(N::F16ToBool::new())),
         (PortType::U8, PortType::Bytes) => Some(Box::new(N::U8ToBytes::new())),
         (PortType::U16, PortType::Bytes) => Some(Box::new(N::U16ToBytes::new())),
         (PortType::I8, PortType::Bytes) => Some(Box::new(N::I8ToBytes::new())),
@@ -3483,8 +3604,6 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
         (PortType::I32, PortType::I128) => Some(Box::new(W::I32ToI128::new())),
         (PortType::Bool, PortType::U128) => Some(Box::new(W::BoolToU128::new())),
         (PortType::Bool, PortType::I128) => Some(Box::new(W::BoolToI128::new())),
-        (PortType::U128, PortType::Bool) => Some(Box::new(W::U128ToBool::new())),
-        (PortType::I128, PortType::Bool) => Some(Box::new(W::I128ToBool::new())),
         (PortType::U128, PortType::F64) => Some(Box::new(W::U128ToF64::new())),
         (PortType::I128, PortType::F64) => Some(Box::new(W::I128ToF64::new())),
         (PortType::U128, PortType::Str) => Some(Box::new(W::U128ToString::new())),
@@ -3541,6 +3660,46 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
     }
 }
 
+/// The conversion `<expr> as <type>` inserts from `from` to `to`
+/// (polydat_grammar.md §10, type_system.md §3): what the program asked
+/// for by name, so a superset of [`auto_adapter`].
+///
+/// Beyond every lossless adapter, it holds:
+///
+/// - **Every parse of text** the catalog has, `str → T` for each `T`
+///   [`boundary_adapter`] parses text into (`"5" as u8`, `"-5" as i64`,
+///   `"2.5" as f64`, `"[1]" as json`, `"ff" as bytes`): the same reading
+///   an extern's or a shared cell's text default takes, which fails on
+///   text that is not a `T` rather than guessing.
+/// - **A float's JSON** (`f as json`), which writes a NaN or an
+///   infinity as `null`, beside the integers' and `bool`'s; and a float
+///   list's JSON and text.
+///
+/// A lossy numeric narrowing is not here: `as` does not choose a
+/// rounding, so `f as u64` is refused and names `trunc_u64`,
+/// `round_u64`, `floor_u64` and `ceil_u64`.
+pub fn cast_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>> {
+    if let Some(adapter) = auto_adapter(from, to) {
+        return Some(adapter);
+    }
+    match (from, to) {
+        (PortType::Str, _)
+        | (
+            PortType::F64
+            | PortType::F32
+            | PortType::F16
+            | PortType::VecF64
+            | PortType::VecF32
+            | PortType::VecF16,
+            PortType::Json,
+        )
+        | (PortType::VecF64 | PortType::VecF32 | PortType::VecF16, PortType::Str) => {
+            boundary_adapter(from, to)
+        }
+        _ => None,
+    }
+}
+
 /// Boundary adapter catalog. Consulted by
 /// `adapt_boundary_value` when a host-injected scope value
 /// crosses into a typed slot. Strictly a superset of
@@ -3581,6 +3740,25 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
     use crate::library::polyfill_complete as C;
     use crate::library::polyfill_narrow as N;
     match (from, to) {
+        // ── X → Bool: a number's truth (polydat_grammar.md §7.2) ─
+        // Each is the truth rule: nonzero, `-0.0` false, `NaN` true.
+        // Total, and kept to the boundary: a number's truth is a
+        // reading a program writes (`as bool`), never a widening.
+        (PortType::U64, PortType::Bool) => {
+            Some(Box::new(crate::library::convert::U64ToBool::new()))
+        }
+        (PortType::U32, PortType::Bool) => Some(Box::new(P::U32ToBool::new())),
+        (PortType::I64, PortType::Bool) => Some(Box::new(P::I64ToBool::new())),
+        (PortType::I32, PortType::Bool) => Some(Box::new(P::I32ToBool::new())),
+        (PortType::F64, PortType::Bool) => Some(Box::new(P::F64ToBool::new())),
+        (PortType::F32, PortType::Bool) => Some(Box::new(P::F32ToBool::new())),
+        (PortType::U8, PortType::Bool) => Some(Box::new(N::U8ToBool::new())),
+        (PortType::U16, PortType::Bool) => Some(Box::new(N::U16ToBool::new())),
+        (PortType::I8, PortType::Bool) => Some(Box::new(N::I8ToBool::new())),
+        (PortType::I16, PortType::Bool) => Some(Box::new(N::I16ToBool::new())),
+        (PortType::F16, PortType::Bool) => Some(Box::new(N::F16ToBool::new())),
+        (PortType::U128, PortType::Bool) => Some(Box::new(W::U128ToBool::new())),
+        (PortType::I128, PortType::Bool) => Some(Box::new(W::I128ToBool::new())),
         // ── Numeric narrowings + non-widening casts ─────────────
         (PortType::U64, PortType::U32) => Some(Box::new(P::U64ToU32::new())),
         (PortType::U64, PortType::I64) => Some(Box::new(P::U64ToI64::new())),
@@ -3626,7 +3804,6 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
         (PortType::Bytes, PortType::F64) => Some(Box::new(P::BytesToF64::new())),
         (PortType::Bytes, PortType::F32) => Some(Box::new(P::BytesToF32::new())),
         (PortType::Bytes, PortType::Bool) => Some(Box::new(P::BytesToBool::new())),
-        (PortType::Bytes, PortType::Str) => Some(Box::new(P::BytesToStr::new())),
         (PortType::Bytes, PortType::Json) => Some(Box::new(P::BytesToJson::new())),
         (PortType::Bytes, PortType::VecF32) => Some(Box::new(P::BytesToVecF32::new())),
         (PortType::Bytes, PortType::VecI32) => Some(Box::new(P::BytesToVecI32::new())),
@@ -3956,9 +4133,7 @@ impl PolydatAssembler {
             )),
             Engine::Closures(prov) => {
                 let resolved = self.resolve_with_log(log.as_deref_mut())?;
-                if strict {
-                    Self::refuse_strict(&resolved)?;
-                }
+                Self::audit(&resolved, strict, log.as_deref_mut())?;
                 let folded = log.is_some().then(|| Self::constant_sites(&resolved));
                 let (node_total, output_total) =
                     (resolved.nodes.len(), resolved.output_order.len());
@@ -3978,9 +4153,7 @@ impl PolydatAssembler {
             Engine::Native(prov) => {
                 {
                     let resolved = self.resolve_with_log(log.as_deref_mut())?;
-                    if strict {
-                        Self::refuse_strict(&resolved)?;
-                    }
+                    Self::audit(&resolved, strict, log.as_deref_mut())?;
                     let folded = log.is_some().then(|| Self::constant_sites(&resolved));
                     let (node_total, output_total) =
                         (resolved.nodes.len(), resolved.output_order.len());
@@ -4022,9 +4195,7 @@ impl PolydatAssembler {
                 #[cfg(feature = "jit")]
                 {
                     let resolved = self.resolve_with_log(log.as_deref_mut())?;
-                    if strict {
-                        Self::refuse_strict(&resolved)?;
-                    }
+                    Self::audit(&resolved, strict, log.as_deref_mut())?;
                     let folded = log.is_some().then(|| Self::constant_sites(&resolved));
                     let (node_total, output_total) =
                         (resolved.nodes.len(), resolved.output_order.len());

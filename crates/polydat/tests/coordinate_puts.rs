@@ -259,7 +259,7 @@ fn a_reference_is_of_its_input_s_kind() {
             "{engine}"
         );
         assert!(
-            matches!(k.coordinate("nope"), Err(WriteError::UnknownWire { ref key, .. }) if key == "nope"),
+            matches!(k.coordinate("nope"), Err(WriteError::UnknownWire { name: ref key, .. }) if key == "nope"),
             "{engine}"
         );
         assert!(

@@ -49,9 +49,11 @@ const TYPES: [(&str, &str); 13] = [
     ("str", "\"hi\""),
 ];
 
-/// The body types each declared type holds every value of, besides
-/// itself: the catalog's exact widenings (type_system.md §1.1, §1.3,
-/// §1.4). Every other pair is refused.
+/// The body types that reach each declared type by the language's one
+/// widening relation, besides itself (type_system.md §3, "The widening
+/// relation"): the catalog's class-A conversions between numbers, every
+/// integer to `f64` among them, which rounds above 2^53. Every other
+/// pair is refused.
 fn widens_to(declared: &str) -> &'static [&'static str] {
     match declared {
         "u8" => &["bool"],
@@ -63,8 +65,10 @@ fn widens_to(declared: &str) -> &'static [&'static str] {
         "i32" => &["bool", "u8", "u16", "i8", "i16"],
         "i64" => &["bool", "u8", "u16", "u32", "i8", "i16", "i32"],
         "f16" => &["bool", "u8", "i8"],
-        "f32" => &["bool", "u8", "u16", "i8", "i16", "f16"],
-        "f64" => &["bool", "u8", "u16", "u32", "i8", "i16", "i32", "f16", "f32"],
+        "f32" => &["bool", "u8", "u16", "i8", "i16", "i32", "f16"],
+        "f64" => &[
+            "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32",
+        ],
         _ => &[],
     }
 }
@@ -169,7 +173,7 @@ fn a_body_answer_the_declared_type_does_not_hold_is_refused() {
             let src = through_module(body, literal, declared);
             let want = format!(
                 "module 'm' (line 2): output 'c' is declared {declared} but its body answers \
-                 {body}, which {declared} does not hold every value of"
+                 {body}, which does not widen to {declared}"
             );
             for engine in engines() {
                 let error = match compile_polydat_with(&src, engine) {

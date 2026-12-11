@@ -33,15 +33,6 @@ fn payload_text(p: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
-/// A failure message without its `panicked at` line, which names the
-/// code that raised the panic and so differs by engine.
-fn without_location(msg: &str) -> String {
-    msg.lines()
-        .filter(|l| !l.trim_start().starts_with("↳ panicked at"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// One engine's outcome for one program.
 fn outcome<T>(r: std::thread::Result<Result<T, String>>) -> (&'static str, String) {
     match r {
@@ -264,7 +255,7 @@ fn the_engines_agree_on_every_node() {
                         }
                     }
                     (Err(want), Err(msg)) => {
-                        if without_location(&msg) != without_location(want) {
+                        if msg != *want {
                             disagreements.push(format!(
                                 "  {name} on {engine} at cycle {c}: the failure reads \
                                  differently\n    interpreter: {}\n    {engine}: {}",
@@ -696,10 +687,23 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
     use polydat::dsl::registry;
     use polydat::{Engine, JitMode, KernelError, Provenance};
 
-    let variadics: Vec<(&str, u64)> = registry::registry()
+    // The identity is the word of the answer: a float form's is the
+    // float's bits (`sum_f64`'s `0.0`, `product_f64`'s `1.0`).
+    let variadics: Vec<(&str, polydat::ast::Value)> = registry::registry()
         .into_iter()
         .filter(|s| !s.name.starts_with("__"))
-        .filter_map(|s| s.identity.map(|id| (s.name, id)))
+        .filter_map(|s| {
+            s.identity.map(|id| {
+                let value = match s.output_port {
+                    Some(polydat::ast::PortType::F64) => {
+                        polydat::ast::Value::F64(f64::from_bits(id))
+                    }
+                    Some(polydat::ast::PortType::I64) => polydat::ast::Value::I64(id as i64),
+                    _ => polydat::ast::Value::U64(id),
+                };
+                (s.name, value)
+            })
+        })
         .collect();
     assert!(
         variadics.len() >= 2,
@@ -724,7 +728,7 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
         );
     }
     let mut at_least_one = at_least_one;
-    at_least_one.extend(["min", "max"]);
+    at_least_one.extend(["min", "max", "sum", "product"]);
 
     let mut engines = vec![
         Engine::Interpreter(JitMode::Off),
@@ -749,7 +753,7 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
             k.set_inputs(&[1]);
             assert_eq!(
                 k.pull("out"),
-                polydat::ast::Value::U64(identity),
+                identity,
                 "{name}() on {engine} is not the declared identity"
             );
         }
@@ -760,7 +764,7 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
             match compile_polydat_with(&src, *engine) {
                 Ok(_) => panic!("{name}() built on {engine}, below its declared minimum"),
                 Err(e) => assert!(
-                    e.to_string().contains(&format!("'{name}' takes at least")),
+                    e.to_string().contains(&format!("`{name}` takes at least")),
                     "{name}() on {engine}: {e}"
                 ),
             }
@@ -826,9 +830,13 @@ fn every_carrier_passes_through_a_polymorphic_node_on_every_engine() {
 /// interpreter with no cones, which runs the node's own body. Both
 /// failing is agreement (the message is `failure_parity`'s concern);
 /// one failing and one answering is the finding, and so is two answers
-/// that differ. Nondeterministic nodes are skipped, since differing is
-/// what they are for; so is pure native's unset-extern trap, the one
-/// runtime exception engines.md §8 names.
+/// that differ. A nondeterministic node's values may differ, since
+/// differing is what they are for, so its program is compared by kind:
+/// each read answers on every engine or fails on every engine, with a
+/// value of the same type; and `counter`, whose values are fixed by its
+/// start and the reads made, is compared value for value from a fresh
+/// kernel. Pure native's unset-extern trap is skipped, the one runtime
+/// exception engines.md §8 names.
 ///
 /// The whole sweep runs in about a second, so a node that makes it slow
 /// is a finding too, such as a node that walks its input year by year
@@ -869,14 +877,105 @@ fn every_node_reads_the_same_on_every_engine_at_the_edges() {
     );
 }
 
+/// Whether `src` is a coverage program of `counter`, whose values are a
+/// fixed sequence from its `start` and so compare exactly on every
+/// engine though the node is nondeterministic.
+fn is_counter_program(src: &str) -> bool {
+    src.lines()
+        .any(|l| l.trim_start().starts_with("out := counter("))
+}
+
+/// The engines every parity check here drives: every engine, in each of
+/// its modes, that the build offers.
+fn every_engine_and_mode() -> Vec<Engine> {
+    let mut engines = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+        Engine::Closures(Provenance::Raw),
+        Engine::Closures(Provenance::Push),
+        Engine::Closures(Provenance::Pull),
+        Engine::Closures(Provenance::PushPull),
+        Engine::Native(Provenance::Raw),
+        Engine::Native(Provenance::Pull),
+        Engine::Native(Provenance::PushPull),
+    ];
+    if cfg!(feature = "jit") {
+        engines.push(Engine::PureNative(Provenance::Raw));
+        engines.push(Engine::PureNative(Provenance::PushPull));
+    }
+    engines
+}
+
+/// A kernel's construction evaluates no nondeterministic node, on any
+/// engine or mode: a fresh build's `counter(start)` reads `start` at its
+/// first read, and making a kernel of the program, or a `for`
+/// activation, takes no value from the count. The count is the
+/// program's, shared by its kernels (the node holds it), so a created
+/// kernel and each activation go on from the last value read, one value
+/// per read, alike on every engine. The interpreter used to pull every
+/// nullary output when it made a kernel, which took one value per
+/// kernel made: `polydat run` read `counter()` from 4, and every
+/// activation skipped one.
+#[test]
+fn a_fresh_kernel_reads_a_counter_from_its_start_on_every_engine() {
+    let src = "input cycle: u64\n\
+        k := counter(100)\n\
+        q := k + cycle\n\
+        for a in 0..3 {\n\
+            n := counter(7)\n\
+        }\n";
+    for engine in every_engine_and_mode() {
+        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut seen = Vec::new();
+        for c in 0..3u64 {
+            k.set_inputs(&[c]);
+            seen.push(k.pull("k").as_u64());
+        }
+        assert_eq!(seen, [100, 101, 102], "the build's kernel on {engine}");
+        let program = k.into_program();
+        let mut fresh = std::sync::Arc::clone(&program).create_kernel();
+        let mut other = program.create_kernel();
+        fresh.set_inputs(&[0]);
+        // The count is the program's (`counter` keeps it in its node,
+        // which every kernel of the program shares), so a created kernel
+        // goes on from the last value read, and making it took none.
+        assert_eq!(
+            fresh.pull("k").as_u64(),
+            103,
+            "a created kernel on {engine}"
+        );
+        other.set_inputs(&[0]);
+        assert_eq!(
+            other.pull("k").as_u64(),
+            104,
+            "a second created kernel on {engine}"
+        );
+        let mut traversal = fresh
+            .traverse(0)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut firsts = Vec::new();
+        while let Some(mut activation) = traversal
+            .advance()
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+        {
+            firsts.push(activation.cycle(0).pull("n").as_u64());
+        }
+        assert_eq!(firsts, [7, 8, 9], "the activations on {engine}");
+    }
+}
+
 /// Every disagreement between an engine and the node bodies over `src`
 /// at each input in `inputs`, and how many reads were compared. The
 /// oracle is the interpreter with no cones, which runs every node's own
 /// body. Both failing is agreement (the message is `failure_parity`'s
 /// concern); one failing and one answering is a finding, and so is two
-/// answers that differ. A program the interpreter does not compile, or
-/// one that is nondeterministic, compares nothing. Pure native's
-/// unset-extern trap is the one runtime exception engines.md §8 names.
+/// answers that differ. A program the interpreter does not compile
+/// compares nothing. A nondeterministic program is compared by kind,
+/// each value by its type, unless every nondeterministic node in it is
+/// `counter`, whose sequence a fresh kernel starts at its `start` on
+/// every engine (engines.md §3.1). Pure native's unset-extern trap is
+/// the one runtime exception engines.md §8 names.
 fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
     use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_with};
     use polydat::{Engine, JitMode, KernelError, Provenance};
@@ -891,7 +990,11 @@ fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
         }))
         .map_err(payload_text)
     }
-    fn agree(a: &[polydat::ast::Value], b: &[polydat::ast::Value]) -> bool {
+    fn agree(a: &[polydat::ast::Value], b: &[polydat::ast::Value], exact: bool) -> bool {
+        if !exact {
+            return a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| x.type_name() == y.type_name());
+        }
         // `NaN != NaN`: equally undefined on both sides is agreement.
         a == b || format!("{a:?}") == format!("{b:?}")
     }
@@ -906,9 +1009,10 @@ fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
     let Ok(probe) = compile_polydat_interpreter(src) else {
         return (findings, compared);
     };
-    if !probe.program().is_deterministic() {
-        return (findings, compared);
-    }
+    // Values are compared exactly when the program is deterministic, or
+    // when its only nondeterministic node is `counter`, whose sequence
+    // is the same on every engine from a fresh kernel.
+    let exact = probe.program().is_deterministic() || is_counter_program(src);
     let names: Vec<String> = polydat::Kernel::output_names(&probe);
 
     let build = |e: Engine| compile_polydat_with(src, e);
@@ -942,7 +1046,7 @@ fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
             let got = read(k.as_mut(), &names, c);
             compared += 1;
             match (&want[i], &got) {
-                (Ok(a), Ok(b)) if agree(a, b) => {}
+                (Ok(a), Ok(b)) if agree(a, b, exact) => {}
                 (Err(_), Err(_)) => {}
                 (_, Err(e)) if e.contains("cannot carry a `None`") => {}
                 (a, b) => findings.push(format!(
@@ -1036,7 +1140,7 @@ fn every_constant_reads_the_same_on_every_engine() {
             let edges = match p.slot_type {
                 SlotType::ConstU64 => U64_EDGES,
                 SlotType::ConstF64 => F64_EDGES,
-                SlotType::ConstBool => &["0", "1"],
+                SlotType::ConstBool => &["false", "true"],
                 _ => continue,
             };
             for v in edges {
@@ -1222,7 +1326,21 @@ fn set_inputs_never_reaches_past_the_coordinates() {
     }
     for engine in engines {
         let mut k = compile_polydat_with(src, engine).unwrap();
-        k.set_inputs(&[99, 98, 97]);
+        // More values than the program has coordinates is refused, with
+        // nothing written: no value reaches an extern, and none is
+        // dropped silently.
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            k.set_inputs(&[99, 98, 97]);
+        }))
+        .expect_err("a list longer than the coordinates");
+        let text = refused
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            text.contains("set_inputs: 3 values for 0 coordinate slot(s)"),
+            "{engine}: {text}"
+        );
         assert_eq!(k.pull("out"), polydat::ast::Value::U64(7), "{engine}");
         assert_eq!(
             k.pull("label"),

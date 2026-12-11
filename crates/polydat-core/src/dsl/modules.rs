@@ -139,9 +139,17 @@ impl Compiler {
                     #[cfg(not(feature = "vectordata"))]
                     {
                         let _ = &resolver_name;
+                        let resolver = match resolver {
+                            crate::dsl::registry::DefaultResolver::Facet(facet) => {
+                                format!("`dataset_open(…, \"{facet}\")`")
+                            }
+                            crate::dsl::registry::DefaultResolver::Group => {
+                                "`dataset_group_open`".to_string()
+                            }
+                        };
                         return Err(format!(
-                            "input '{}' of '{func_name}' needs the {resolver:?} source-string \
-                             resolver, but polydat was built without the 'vectordata' feature",
+                            "input '{}' of '{func_name}' needs the source-string resolver \
+                             {resolver}, but polydat was built without the 'vectordata' feature",
                             port.name
                         ));
                     }
@@ -190,9 +198,8 @@ impl Compiler {
         func_name: &str,
         caller_args: &[Arg],
         targets: &[String],
+        span: crate::dsl::lexer::Span,
     ) -> Result<bool, String> {
-        use crate::dsl::validate::{literal_type, types_compatible};
-
         // Resolve the module (load + parse + cache)
         let module = match self.resolve_module(func_name)? {
             Some(m) => m,
@@ -230,29 +237,31 @@ impl Compiler {
             for arg in caller_args {
                 if matches!(arg, Arg::Positional(_)) {
                     return Err(format!(
-                        "strict mode: module '{}' called with positional args — use named args (e.g., param_name: value)",
-                        func_name
+                        "line {}, col {}: strict mode: module `{func_name}` is called with \
+                         positional arguments; name each (`param_name: value`)",
+                        span.line, span.col
                     ));
                 }
             }
         }
 
-        // Build argument mapping: module input name → caller's wire/const
-        // Named args map by name, positional args map by order of module_inputs
+        // The arguments matched to the parameters, by the rule every
+        // callee's are (`call_args::match_args`): a formal module's
+        // parameters are each required, and a compatibility module's
+        // may fall through to a name of the caller's.
+        let params: Vec<super::call_args::Param<'_>> = module_inputs
+            .iter()
+            .map(|name| super::call_args::Param {
+                name,
+                required: module_is_formal,
+            })
+            .collect();
+        let matched =
+            super::call_args::match_args(func_name, span, &params, false, true, caller_args)?;
         let mut arg_map: std::collections::HashMap<String, Arg> = std::collections::HashMap::new();
-        let mut positional_idx = 0;
-
-        for arg in caller_args {
-            match arg {
-                Arg::Named(name, _) => {
-                    arg_map.insert(name.clone(), arg.clone());
-                }
-                Arg::Positional(_) => {
-                    if positional_idx < module_inputs.len() {
-                        arg_map.insert(module_inputs[positional_idx].clone(), arg.clone());
-                        positional_idx += 1;
-                    }
-                }
+        for (name, arg) in module_inputs.iter().zip(&matched) {
+            if let Some(e) = arg {
+                arg_map.insert(name.clone(), Arg::Positional((*e).clone()));
             }
         }
 
@@ -261,81 +270,48 @@ impl Compiler {
             for input_name in &module_inputs {
                 if !arg_map.contains_key(input_name) {
                     return Err(format!(
-                        "strict mode: module '{}' input '{}' not provided — add '{}: <value>'",
-                        func_name, input_name, input_name
+                        "line {}, col {}: strict mode: module `{func_name}`'s parameter \
+                         `{input_name}` is not given; add `{input_name}: <value>`",
+                        span.line, span.col
                     ));
                 }
             }
         }
 
-        // --- Type validation for formal modules ---
-        if module_is_formal {
-            // Arity check
-            let provided = arg_map.len();
-            let expected = module_inputs.len();
-            if provided != expected {
-                return Err(format!(
-                    "module '{}' expects {} arguments, got {}",
-                    func_name, expected, provided
-                ));
-            }
-
-            // Named argument validation: all names must match declared params
-            for arg_name in arg_map.keys() {
-                if !module_inputs.contains(arg_name) {
-                    return Err(format!(
-                        "module '{}' has no parameter named '{}' — available: {}",
-                        func_name,
-                        arg_name,
-                        module_inputs.join(", ")
-                    ));
-                }
-            }
-
-            // Missing parameter check
-            for input_name in &module_inputs {
-                if !arg_map.contains_key(input_name) {
-                    return Err(format!(
-                        "module '{}' parameter '{}' not provided",
-                        func_name, input_name
-                    ));
-                }
-            }
-
-            // Literal type checking against declared param types
-            for (i, input_name) in module_inputs.iter().enumerate() {
-                if let Some(Some(declared_type)) = module_input_types.get(i)
-                    && let Some(arg) = arg_map.get(input_name)
-                {
-                    let expr = match arg {
-                        Arg::Positional(e) | Arg::Named(_, e) => e,
-                    };
-                    if let Some(lit_type) = literal_type(expr)
-                        && !types_compatible(&lit_type, declared_type)
-                    {
-                        return Err(format!(
-                            "module '{}' parameter '{}' expects {}, got {} literal",
-                            func_name, input_name, declared_type, lit_type
-                        ));
-                    }
-                    // Wire arguments: type checked when the assembler validates wiring
-                }
-            }
-
-            // Output arity check
-            if targets.len() > module_outputs.len() {
-                return Err(format!(
-                    "module '{}' produces {} outputs: outputs, but {} targets requested",
-                    func_name,
-                    module_outputs.len(),
-                    targets.len()
-                ));
-            }
+        // Output arity check
+        if module_is_formal && targets.len() > module_outputs.len() {
+            return Err(format!(
+                "line {}, col {}: module `{func_name}` has {} output{}, and {} targets bind it",
+                span.line,
+                span.col,
+                module_outputs.len(),
+                if module_outputs.len() == 1 { "" } else { "s" },
+                targets.len()
+            ));
         }
 
         // Generate a unique prefix for this module inlining
         let prefix = format!("__{func_name}_{}_", self.anon_counter);
         self.anon_counter += 1;
+
+        // A formal module's parameter is a typed slot
+        // (module_system.md §4): each argument reaches it as a value of
+        // the declared type, or is refused.
+        if module_is_formal {
+            for (i, input_name) in module_inputs.iter().enumerate() {
+                let Some(Some(keyword)) = module_input_types.get(i) else {
+                    continue;
+                };
+                let Some(Arg::Positional(expr)) = arg_map.get(input_name).cloned() else {
+                    continue;
+                };
+                if let Some(bound) =
+                    self.typed_parameter(asm, func_name, span, &prefix, input_name, keyword, &expr)?
+                {
+                    arg_map.insert(input_name.clone(), Arg::Positional(bound));
+                }
+            }
+        }
 
         // The module's own `const` bindings, under the names the
         // inlining gives them and reading the caller's arguments, so a
@@ -580,17 +556,17 @@ impl Compiler {
 /// module declares it `declared` (its type keyword) and its body answers
 /// `body` (module_system.md §4):
 ///
-/// - the declared type, when the body answers it, or a type the
-///   declared one holds every value of, through the catalog's exact
-///   widening (`bool` or `u8` to `u64`, `u32` to `i64`, `f32` to `f64`,
-///   …), which the assembler inserts between the body's wire and the
-///   output;
+/// - the declared type, when the body answers it, or a type that
+///   reaches it by the language's one widening relation
+///   ([`super::family::widens`]: `bool` or `u8` to `u64`, `u32` to
+///   `i64`, `f32` to `f64`, `u64` to `f64`, …), which the assembler
+///   inserts between the body's wire and the output;
 /// - the body's type, for an output declared with no type;
 /// - refused, naming the module, its line, the output and both types,
-///   for any other answer: one the declared type does not hold every
-///   value of (an `f64` for a `u64`, a `u64` for an `f64` above `2^53`,
-///   an `i64` for a `u64`), or one no number widens to (a `str` for a
-///   `u64`, a `u64` for a `str`).
+///   for any other answer: a narrowing (an `f64` for a `u64`, an `i64`
+///   for a `u64`), a reading of truth (a `u64` for a `bool`), or a
+///   conversion that is no widening (a `str` for a `u64`, a `u64` for a
+///   `str`).
 fn declared_output_type(
     module: &str,
     line: Option<usize>,
@@ -608,19 +584,13 @@ fn declared_output_type(
              a type"
         ));
     };
-    let widens = declared == body
-        || (body
-            .numeric_domain()
-            .zip(declared.numeric_domain())
-            .is_some_and(|(b, d)| b.fits_in(d))
-            && crate::compile::assembly::auto_adapter(body, declared).is_some());
-    if widens {
+    if super::family::widens(body, declared) {
         return Ok(declared);
     }
     Err(format!(
         "module '{module}'{at}: output '{output}' is declared {} but its body answers {}, \
-         which {} does not hold every value of. Declare the output {}, or convert the \
-         answer in the body",
+         which does not widen to {}. Declare the output {}, or convert the answer in the \
+         body with the node that says how",
         declared.to_keyword(),
         body.to_keyword(),
         declared.to_keyword(),
@@ -699,6 +669,146 @@ fn placeholder_names(text: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+impl Compiler {
+    /// The argument `expr` of the formal module `module`'s parameter
+    /// `param`, declared `keyword`, called at `span`, as the typed slot
+    /// the parameter is (module_system.md §4): `None` where the
+    /// argument reaches the parameter as written, being of its type,
+    /// and otherwise the name of a node of the declared type the
+    /// argument reaches it through, under the inlining's `prefix`.
+    ///
+    /// - A literal is a value of the declared type by the rule of an
+    ///   argument's literal ([`SlotLiteral::value_as`]): `5` for a `u8`
+    ///   is the `u8` 5, `2` for an `i64` the `i64` 2; one outside the
+    ///   type's range, or of another kind (`1.5` for a `u64`, `"[1]"`
+    ///   for a `json`), is refused.
+    /// - A list literal is a constant list of the declared list type.
+    /// - Any other argument reaches the parameter by the language's
+    ///   widening relation ([`super::family::widens`]), a `u8` for a
+    ///   `u64`, a `u64` for an `f64`, or is refused naming both types.
+    ///
+    /// A `dyn` parameter takes any argument as it is. An argument whose
+    /// value is known when the program is built stays known through the
+    /// node, so a constant parameter in the body takes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn typed_parameter(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        module: &str,
+        span: crate::dsl::lexer::Span,
+        prefix: &str,
+        param: &str,
+        keyword: &str,
+        expr: &Expr,
+    ) -> Result<Option<Expr>, String> {
+        use super::literal::{ListLiteral, SlotLiteral, StartRefusal};
+        use crate::ast::PortType;
+        let Some(declared) = PortType::from_keyword(keyword) else {
+            return Ok(None);
+        };
+        if declared == PortType::Dyn {
+            return Ok(None);
+        }
+        let at = match super::binding::expr_span(expr) {
+            crate::dsl::lexer::Span { line: 0, .. } => span,
+            s => s,
+        };
+        let slot = format!("{prefix}{param}");
+        let typed = |compiler: &mut Self, asm: &mut PolydatAssembler, wire: WireRef| {
+            asm.add_node(
+                &slot,
+                Box::new(crate::library::identity::PortPassthrough::new(
+                    &slot, declared,
+                )),
+                vec![wire],
+            );
+            if compiler.constant_value(expr).is_some() {
+                compiler.const_exprs.insert(slot.clone(), expr.clone());
+            }
+            Some(Expr::Ident(slot.clone(), at))
+        };
+        if let Some(literal) = SlotLiteral::of(expr) {
+            let natural = literal.natural_type(matches!(expr, Expr::UnaryNeg(..)));
+            return match literal.value_as(declared) {
+                Ok(_) if natural == declared => Ok(None),
+                Ok(_) => {
+                    let wire = self.literal_wire(asm, literal, declared, at)?;
+                    Ok(typed(self, asm, wire))
+                }
+                Err(StartRefusal::OutOfRange(given)) => Err(format!(
+                    "line {}, col {}: module `{module}`: the literal {} is no value of its {} \
+                     parameter `{param}`: {}",
+                    at.line,
+                    at.col,
+                    literal.shown(),
+                    declared.to_keyword(),
+                    given.reason(declared)
+                )),
+                Err(StartRefusal::Other(why)) => Err(format!(
+                    "line {}, col {}: module `{module}`: its parameter `{param}` is {}, and {why}",
+                    at.line,
+                    at.col,
+                    declared.to_keyword(),
+                )),
+            };
+        }
+        if let Expr::ArrayLit(elements, list_span) = expr {
+            let list = ListLiteral::of(elements, *list_span)?;
+            let wire = self
+                .list_wire(asm, &list, declared, *list_span)
+                .map_err(|e| {
+                    format!("module `{module}`: its parameter `{param}` is {keyword}: {e}")
+                })?;
+            return Ok(typed(self, asm, wire));
+        }
+        let given = super::binding::infer_expr_type(expr, asm, self);
+        if given == declared {
+            return Ok(None);
+        }
+        if !super::family::widens(given, declared) {
+            return Err(format!(
+                "line {}, col {}: module `{module}`: its {} parameter `{param}` takes `{}`, a \
+                 {}, which does not widen to {}; convert it with the node that says how",
+                at.line,
+                at.col,
+                declared.to_keyword(),
+                super::pprint::pp_expr(expr),
+                given.to_keyword(),
+                declared.to_keyword()
+            ));
+        }
+        // The slot is the catalog's widening itself, one node, as an
+        // operator's own widening is: no copy of the wire beside it.
+        let wire = self.compile_binop_operand(asm, expr)?;
+        let carried = asm.wire_type(&wire).unwrap_or(given);
+        if carried == declared {
+            if let WireRef::Input(name) | WireRef::Node(name, 0) = &wire {
+                return Ok(Some(Expr::Ident(name.clone(), at)));
+            }
+            return Ok(typed(self, asm, wire));
+        }
+        let Some(widening) = crate::compile::assembly::auto_adapter(carried, declared)
+            .filter(|_| super::family::widens(carried, declared))
+        else {
+            return Err(format!(
+                "line {}, col {}: module `{module}`: its {} parameter `{param}` takes `{}`, a \
+                 {}, which does not widen to {}; convert it with the node that says how",
+                at.line,
+                at.col,
+                declared.to_keyword(),
+                super::pprint::pp_expr(expr),
+                carried.to_keyword(),
+                declared.to_keyword()
+            ));
+        };
+        asm.add_node(&slot, widening, vec![wire]);
+        if self.constant_value(expr).is_some() {
+            self.const_exprs.insert(slot.clone(), expr.clone());
+        }
+        Ok(Some(Expr::Ident(slot, at)))
+    }
 }
 
 impl Compiler {

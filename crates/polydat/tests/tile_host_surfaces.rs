@@ -13,6 +13,7 @@ use polydat::dsl::compile::{
     CompileOptions, compile_ast_interpreter_with_options, compile_polydat_interpreter_with_log,
 };
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
+use polydat::kernel::Kernel as _;
 
 /// The interpreter kernel of a parsed program under the default options.
 fn compile_ast(

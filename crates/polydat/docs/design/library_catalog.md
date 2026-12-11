@@ -174,10 +174,38 @@ A count or a position is an integer, not a truth value, even where it
 is often `0` or `1`: `vec_len_<t>`, `vec_position_<t>`,
 `vec_count_below_<t>`, `vec_intersect_count_<t>`, `array_len`,
 `emit_row`'s count. A node that asserts a condition and passes its
-input through (`is_positive`, `in_range`, `is_one_of`, `matches`,
-`required`) answers its input, not the outcome of the check, and
-`chance` answers an `f64` `0.0` or `1.0` by design. A new node whose
-answer is yes or no returns `bool` from its `#[polydat_node]` body.
+input through is named `assert_*` (`assert_positive`,
+`assert_in_range`, `assert_one_of`, `assert_matches`,
+`assert_defined`) and answers its input, not the outcome of the check;
+the predicate over each condition is a comparison, `vec_contains` or
+`regex_match`. `chance` answers the `f64` `1.0` or `0.0`, the
+indicator of the event `unfair_coin` answers as a `bool`, for
+arithmetic that counts it. A new node whose answer is yes or no
+returns `bool` from its `#[polydat_node]` body.
+
+### One name per operation
+
+Each operation has one name. Where a family has a form per type, the
+forms keep their typed names (`vec_len_i32`, `sum_f64`) and the family
+has one more, overloaded on its arguments (polydat_grammar.md §18.1):
+
+- **By operator family** (`Overload::variadic`, `Overload::by_family`):
+  `sum`, `product`, `min`, `max`, `clamp` and `abs` build the form of
+  their arguments' family, as an operator does (§6.2): `u64` over
+  unsigned integers and `bool`s, `i64` over integers `i64` holds with
+  one signed, `f64` beside a float. `abs` has no `u64` form.
+- **By lane** (`Overload::by_lane`): every list family, `vec_len`,
+  `vec_at`, `vec_min`, `vec_max`, `vec_contains`, `vec_position`,
+  `vec_count_below`, `vec_intersect_count`, `vec_set_eq` and `vec_eq`,
+  builds the form of its list's lane, `str` included, so a list is
+  never converted to reach a form.
+- **By agreement** (`Overload::new`): `vec_add`, `vec_dot` and the other
+  float vector families, and `select`.
+
+The conversions from a float to a `u64` are one per rounding:
+`trunc_u64`, `round_u64`, `floor_u64`, `ceil_u64`. A hash has one name
+(`xxhash3`). There is no alias mechanism: a second name for an
+operation is a second thing to read, and is not added.
 
 ### Branched dispatch and structured-body assertions
 
@@ -573,12 +601,21 @@ accessor.
 
 ### Parameter resolution and validation
 
-The predicates (`is_positive`, `in_range`, `matches`, `is_one_of`)
-and the resolvers (`this_or`, `required`) are ordinary pass-through
-nodes: each returns its input unchanged when the condition holds and
-panics with a diagnostic otherwise. They operate on the same wires
-everything else does, so a `required(...)` on a workload parameter is
-the same mechanism as `required(...)` on an externally written wire
+The assertions (`assert_positive`, `assert_in_range`,
+`assert_matches`, `assert_one_of`, `assert_defined`) and the resolver
+`this_or` are ordinary pass-through nodes: each returns its input
+unchanged when the condition holds, and an assertion panics with a
+diagnostic otherwise. An assertion is named for what it does, stop the
+run, so it is not read as a predicate: the predicate over the same
+condition (a comparison, `vec_contains`, `regex_match`) answers a
+`bool` a program branches on. A guard is kept as its own node, rather
+than a predicate and a generic `assert`, because it carries the value
+it checks: `rate := assert_positive(r)` names one value that is known
+to hold, where a separate assertion would check one wire and leave the
+program reading another. They operate on the same wires
+everything else does, so an `assert_defined(...)` on a workload
+parameter is the same mechanism as `assert_defined(...)` on an
+externally written wire
 or a runtime control. They stack: several can be applied to the same
 value. A predicate is evaluated at the earliest time its input is
 known — at compile time for a const-folded value, at scope init for
@@ -586,7 +623,8 @@ a parameter, at cycle time for a live read — and a violation is
 reported the same way on all four engines. The interpreter and the closure
 tier panic in the node's body; native code raises the same failure
 through the longjmp path of [JIT Boundary](jit_boundary.md), where the
-scalar predicates (`is_positive`, `in_range`, `is_one_of`) have native
+scalar assertions (`assert_positive`, `assert_in_range`,
+`assert_one_of`) have native
 lowerings and dedicated fail helpers. Every engine adds the node, its
 outputs, and its inputs to the message through the shared failure
 contract ([Engines](engines.md)).
@@ -595,8 +633,8 @@ A node's constant arguments are validated before the node exists. When
 the factory builds a node (`build_node`), it first checks that every
 constant argument is of its parameter's type: an integer literal for a
 `u64`, a float literal or an integer an `f64` holds exactly for an
-`f64` (the one widening), a string literal for a `str`, and `1` or `0`
-for a `bool`; a constant list takes elements of its element type. A
+`f64` (the one widening), a string literal for a `str`, and `true` or
+`false` for a `bool` (no number is a `bool`, polydat_grammar.md §2.6); a constant list takes elements of its element type. A
 constant of another kind fails the build with
 `bad constant <function>: <param> expects <type>, got <literal>`, as
 `bad constant unfair_coin: p expects f64, got string "0.9"`, on every
@@ -778,8 +816,8 @@ argument, and each refusal has a case under `tests/ui/fail/`.
    constant arguments. A node has at most one, no scalar `Const<T>`
    follows it, and it cannot appear with a `&[T]` wire variadic,
    because a node's arity is one variadic kind.
-   `fn is_one_of(input: u64, allowed: Const<&[u64]>) -> u64` takes
-   `is_one_of(cycle, 3, 5, 8)`.
+   `fn assert_one_of(input: u64, allowed: Const<&[u64]>) -> u64` takes
+   `assert_one_of(cycle, 3, 5, 8)`.
 4. **Multi-source setup.** `#[poly_const(path, from = (a, b, c))]`
    computes the setup once at construction as `path(a, b, c)`, and
    every name in the tuple is a `Const` argument of the same function.
@@ -879,7 +917,7 @@ Engines: `compiled_u64 = <path>`,
 `fn(&str, &[ConstArg]) -> Result<(), String>` the factory calls with
 the node's constant arguments after every per-parameter constraint has
 passed, for a rule that relates two of them — `n_of`'s `n <= m`, or
-`in_range`'s `lo <= hi`. Per argument: `#[constraint(...)]` on a wire
+`assert_in_range`'s `lo <= hi`. Per argument: `#[constraint(...)]` on a wire
 argument, `#[poly_default(...)]` on a const argument, and
 `#[poly_const(...)]` as above.
 

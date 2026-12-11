@@ -227,24 +227,32 @@ Element types are determined at compile time from the source:
 
 | Source form | Element type |
 | --- | --- |
-| Integer literal list or `lo..hi` range | `u64` |
+| Integer literal list or `lo..hi` range | `u64`; `i64` when a value is negative (`-1, 2`, `-2..1`) |
 | Float literal list or continuous interval | `f64` |
 | String literal list or string comprehension | `str` |
 | Boolean literal list | `bool` |
+| A bracketed list that is not all literals, `[{f}, 1.0]` or `[xs…, 3]` | The one type its elements have, each element typed as the expression it is (a name, bare or a whole placeholder, as its wire) and a spread element as the source it is; `dyn` when they differ |
+| A set operator over lists, `concat(...)`, `take(xs, {n})` and the rest | The one type its lists' elements have, each list typed as the source it is (`concat`, `interleave`, `unique`, `intersect`, `subtract` over every argument; `reverse`, `take`, `skip`, `cycle` over the first); `dyn` when they differ |
 | `partitions(...)`, `subdivide(...)` | `ext` carrying `Partition` |
 | A cursor's partition list, `<cursor>.partitions` | `ext` carrying `Partition` |
 | Any other projection as the whole source, `<cursor>.cursor.idx` | As a reference to the projection's wire: its own type for `u64`, `i64`, `f64` and `bool`, else `dyn` |
 | A named generator call ([comprehension_forms.md](comprehension_forms.md) §3.1.3) | `u64` for `fib`, `fib_until`, `pow2`, `pow2_until`, and `binomial`; `f64` for the others |
-| A range with computed bounds, `0..{n}` or `1..(2 * {k})` | `f64` when a bound or the step is a float, else `u64`; a bound that is an earlier clause's element has that element's type |
+| A range with computed bounds, `0..{n}`, `1..(2 * {k})` or `0.0..{f} step 0.5` | `f64` when a bound or the step is a float, else `i64` when one is a signed integer, else `u64`; a bound that is one name, bare or a whole placeholder, has its wire's type, and one that is an earlier clause's element has that element's type |
 | One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `u128`, `i128`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `str` for a list of strings (`vec_str`), each string shared with the list; `json` for a `json` wire, each element of an array or the value whole; `dyn` for a string wire and a `dyn` wire |
 | An element an earlier clause of the same comprehension binds, bare (`q in p`) or as a whole placeholder (`{p}`) | What a wire of the earlier element's type yields, by the row above: an `i64` element yields itself, a `json` element `json`, a string element's tokens `dyn`; an element of another type yields its own type |
 | A composed name (`{a_{b}}`) and a name the scope does not have | `dyn` |
 | A generator node call | The node's declared return type |
 | A generator expression naming a `Streamer` wire | `ext` (the probe's type) |
 
-An integer among floats widens the element to `f64`, and the integer is
-bound as a float; a list that mixes numbers and strings is a compile
-error. A string wire yields its tokens, each typed as it is read, a
+A literal list's numbers are read by the expression lexer's rules
+(`0x10`, `1K`, `5m`, `-1`; comprehension_forms.md §3.1.3), and the
+element is the type the values take by the operator families
+(polydat_grammar.md §6.2): an integer among floats widens the element
+to `f64`, and the integer is bound as a float; a negative integer makes
+the element `i64`, and each other integer is bound as that `i64`; a
+`bool` among numbers is `0` or `1`; a negative integer beside one past
+`i64::MAX`, and a list that mixes numbers and strings, are compile
+errors. A string wire yields its tokens, each typed as it is read, a
 number as a number and a word as a string (comprehension_forms.md
 §3.1.3), so no one type holds them when the program is built. Its
 element is `dyn` ([input_variance.md](input_variance.md)): the slot
@@ -263,7 +271,11 @@ by its generator, whatever its arguments reference, so a call over a
 wire (`fib({n})`) types as a call over constants does. Any other
 generator call is typed by compiling a one-binding probe program, `__probe := <expr>`, with the
 parent's library paths and module cache, and reading the binding's port
-type; the same probe types projection sources in tiles. The body is
+type; the same probe types projection sources in tiles. A placeholder
+that is a whole operand is probed as the bare name it holds (`{i} + 1`
+as `i + 1`), and each name the expression reads that the enclosing
+scope has is an extern of the probe of that wire's type, so the source
+is typed by the values it reads. The body is
 type-checked against these types before any activation exists, so a
 mismatch is reported once, at compile time, with the source span of the
 offending clause.

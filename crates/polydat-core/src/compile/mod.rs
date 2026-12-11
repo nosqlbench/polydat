@@ -184,7 +184,9 @@ macro_rules! kernel_accessors {
         /// Ref2-colored outputs (axiom S2) — use `read_vec_*`.
         #[inline]
         pub fn get(&self, name: &str) -> u64 {
-            let slot = self.core.output_map[name];
+            let Some(&slot) = self.core.output_map.get(name) else {
+                crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+            };
             self.core.guard_ref_slot(slot);
             self.core.buffer[slot]
         }
@@ -746,9 +748,13 @@ pub(crate) struct Drive {
 
 impl Drive {
     /// The host put the leading coordinates: they are pending until the
-    /// next read applies them.
+    /// next read applies them. `slots` is how many the kernel has; a
+    /// longer list is refused before anything is written
+    /// ([`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)). The
+    /// test is made only when the list's length is not the last one's,
+    /// which a list that passed it once is not.
     #[inline]
-    pub(crate) fn put_all(&mut self, coords: &[u64]) {
+    pub(crate) fn put_all(&mut self, coords: &[u64], slots: usize) {
         if self.coords.len() == coords.len() {
             // The per-cycle case, a list as long as the last: written
             // one by one, since a slice copy of a runtime length is a
@@ -758,11 +764,30 @@ impl Drive {
                 *pending = c;
             }
         } else {
-            self.coords.clear();
-            self.coords.extend_from_slice(coords);
+            self.put_resized(coords, slots);
         }
         self.stale = true;
         self.put = true;
+    }
+
+    /// [`Self::put_all`] of a list of another length than the last:
+    /// refused when longer than the coordinates. A shorter list while
+    /// the last put is pending writes its leading values over the
+    /// pending ones and keeps the rest, which that put still owes its
+    /// registers, so the coordinates past it are left as the host put
+    /// them, as on the interpreter. Once the last put is applied, the
+    /// record is the list alone, so no coordinate the host did not put
+    /// is written again.
+    fn put_resized(&mut self, coords: &[u64], slots: usize) {
+        if coords.len() > slots {
+            crate::kernel::too_many_coordinates(coords.len(), slots);
+        }
+        if self.put && coords.len() < self.coords.len() {
+            self.coords[..coords.len()].copy_from_slice(coords);
+        } else {
+            self.coords.clear();
+            self.coords.extend_from_slice(coords);
+        }
     }
 
     /// The host put the coordinate word at buffer slot `slot` alone,
@@ -872,18 +897,85 @@ pub trait SlotKernel: crate::kernel::Kernel {
     fn read_vec_i64(&self, _: crate::kernel::Seal, slot: usize) -> &[i64];
     /// Borrow the `vec_str` scratch of `slot`. Sealed.
     fn read_vec_str(&self, _: crate::kernel::Seal, slot: usize) -> &[std::sync::Arc<str>];
+
+    /// [`Kernel::fork`](crate::kernel::Kernel::fork), as a kernel with
+    /// this surface: what [`SlotReader::fork`] binds its outputs on.
+    fn fork_slots(&self) -> Box<dyn SlotKernel>;
+}
+
+/// How a [`SlotReader`] holds its kernel, as
+/// [`HeldKernel`](crate::kernel::HeldKernel) is how an
+/// [`Assigner`](crate::kernel::Assigner) and an
+/// [`Accessor`](crate::kernel::Accessor) hold theirs: borrowed (`&mut K`,
+/// for a concrete compiled kernel or `dyn SlotKernel`), or owned
+/// (`Box<K>`).
+///
+/// Sealed: a reader resolves its slots on the kernel it holds and reads
+/// them every cycle unchecked, so what holds the kernel must give back
+/// the same kernel each time. The forms polydat implements do, and
+/// nothing outside polydat implements it.
+pub trait HeldSlotKernel: held_slots::Form {
+    /// The kernel held: a concrete compiled kernel, read without a
+    /// virtual call, or `dyn SlotKernel`.
+    type Kernel: SlotKernel + ?Sized;
+
+    /// The kernel held.
+    fn slot_kernel_ref(&self) -> &Self::Kernel;
+
+    /// The kernel held, mutably.
+    fn slot_kernel_mut(&mut self) -> &mut Self::Kernel;
+}
+
+mod held_slots {
+    /// What keeps [`HeldSlotKernel`](super::HeldSlotKernel) to
+    /// polydat's own forms.
+    pub trait Form {}
+}
+
+impl<K: SlotKernel + ?Sized> held_slots::Form for &mut K {}
+
+impl<K: SlotKernel + ?Sized> HeldSlotKernel for &mut K {
+    type Kernel = K;
+
+    #[inline]
+    fn slot_kernel_ref(&self) -> &K {
+        self
+    }
+
+    #[inline]
+    fn slot_kernel_mut(&mut self) -> &mut K {
+        self
+    }
+}
+
+impl<K: SlotKernel + ?Sized> held_slots::Form for Box<K> {}
+
+impl<K: SlotKernel + ?Sized> HeldSlotKernel for Box<K> {
+    type Kernel = K;
+
+    #[inline]
+    fn slot_kernel_ref(&self) -> &K {
+        self
+    }
+
+    #[inline]
+    fn slot_kernel_mut(&mut self) -> &mut K {
+        self
+    }
 }
 
 /// A fixed set of one compiled kernel's outputs, bound to that kernel
 /// by their buffer slots: the slot surface ([`SlotKernel`]) a test or a
 /// benchmark reads raw words and scratch borrows through.
 ///
-/// It holds the kernel (`&mut K`, where `K` is a concrete compiled
-/// kernel or `dyn SlotKernel`), resolves each output named on it when
-/// it is bound, and reads that kernel alone, so a slot of another
-/// program's kernel has no way in. Positions are the order the outputs
-/// were named in. While it lives the kernel is reached through it
-/// ([`Self::kernel`]).
+/// It holds the kernel as an [`Assigner`](crate::kernel::Assigner) and
+/// an [`Accessor`](crate::kernel::Accessor) do (`K`, borrowed or owned:
+/// [`HeldSlotKernel`]), resolves each output named on it when it is
+/// bound, and reads that kernel alone, so a slot of another program's
+/// kernel has no way in. Positions are the order the outputs were named
+/// in. While it lives the kernel is reached through it
+/// ([`Self::kernel`]), it is given back by [`Self::into_kernel`], and the
+/// binding carries to a fork of the kernel whole ([`Self::fork`]).
 ///
 /// The example names the crate it is in; through the `polydat` facade
 /// the path is `polydat::compile::SlotReader`.
@@ -909,46 +1001,59 @@ pub trait SlotKernel: crate::kernel::Kernel {
 /// assert!(SlotReader::bind(kernel.as_mut(), &["nope"]).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct SlotReader<'k, K: SlotKernel + ?Sized> {
-    kernel: &'k mut K,
+pub struct SlotReader<K: HeldSlotKernel> {
+    kernel: K,
+    outputs: Vec<crate::kernel::OutputRef>,
     slots: Vec<usize>,
-    types: Vec<crate::ast::PortType>,
 }
 
-impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
+impl<K: HeldSlotKernel> std::fmt::Debug for SlotReader<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotReader")
+            .field(
+                "engine",
+                &crate::kernel::Kernel::engine(self.kernel.slot_kernel_ref()),
+            )
+            .field("outputs", &self.outputs)
+            .field("slots", &self.slots)
+            .finish()
+    }
+}
+
+impl<K: HeldSlotKernel> SlotReader<K> {
     /// Bind `kernel`'s outputs named, in the order given, which is the
-    /// order the readers' positions take. A name that is not an output
-    /// of the kernel is refused with
+    /// order the readers' positions take. `kernel` is borrowed
+    /// (`kernel.as_mut()`, or `&mut` a concrete compiled kernel) or owned
+    /// (a `Box`, given back by [`Self::into_kernel`]). A name that is not
+    /// an output of the kernel is refused with
     /// [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput),
     /// which lists the kernel's outputs.
-    pub fn bind(kernel: &'k mut K, outputs: &[&str]) -> Result<Self, crate::kernel::ReadError> {
+    pub fn bind(kernel: K, outputs: &[&str]) -> Result<Self, crate::kernel::ReadError> {
+        let held = kernel.slot_kernel_ref();
+        let mut refs = Vec::with_capacity(outputs.len());
         let mut slots = Vec::with_capacity(outputs.len());
-        let mut types = Vec::with_capacity(outputs.len());
         for name in outputs {
-            let slot = kernel
+            let output = crate::kernel::Kernel::output(held, name)?;
+            let slot = held
                 .resolve_output(crate::kernel::SEAL, name)
                 .ok_or_else(|| crate::kernel::ReadError::UnknownOutput {
                     name: (*name).to_string(),
-                    known: kernel.output_names(),
+                    known: crate::kernel::Kernel::output_names(held),
                 })?;
+            refs.push(output);
             slots.push(slot);
-            types.push(
-                kernel
-                    .output_type(name)
-                    .unwrap_or(crate::ast::PortType::Dyn),
-            );
         }
         Ok(SlotReader {
             kernel,
+            outputs: refs,
             slots,
-            types,
         })
     }
 
     /// [`SlotKernel::eval_at`]: put `coords` and run every step.
     #[inline]
     pub fn eval(&mut self, coords: &[u64]) {
-        self.kernel.eval_at(coords);
+        self.kernel.slot_kernel_mut().eval_at(coords);
     }
 
     /// Put `coords`, evaluate what the output at `position` needs, and
@@ -965,7 +1070,9 @@ impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
     #[inline]
     pub fn eval_for(&mut self, coords: &[u64], position: usize) -> u64 {
         let slot = self.slots[position];
-        self.kernel.eval_for_slot(crate::kernel::SEAL, coords, slot)
+        self.kernel
+            .slot_kernel_mut()
+            .eval_for_slot(crate::kernel::SEAL, coords, slot)
     }
 
     /// The raw word the output at `position` holds, as it stands: no
@@ -978,6 +1085,7 @@ impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
     #[inline]
     pub fn word_at(&self, position: usize) -> u64 {
         self.kernel
+            .slot_kernel_ref()
             .get_slot(crate::kernel::SEAL, self.slots[position])
     }
 
@@ -989,15 +1097,16 @@ impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
     /// If `position` is past the bound outputs, or the output is not of
     /// a register type (`reg128` or a `reg_*` lane view).
     pub fn register_at(&self, position: usize) -> crate::ast::Bits128 {
+        let ty = self.outputs[position].port_type();
         assert!(
-            crate::ast::RegLanes::of(self.types[position]).is_some(),
-            "output {position} is {:?}, not a register word",
-            self.types[position]
+            crate::ast::RegLanes::of(ty).is_some(),
+            "output {position} is {ty:?}, not a register word"
         );
         let slot = self.slots[position];
+        let kernel = self.kernel.slot_kernel_ref();
         crate::ast::Bits128([
-            self.kernel.get_slot(crate::kernel::SEAL, slot),
-            self.kernel.get_slot(crate::kernel::SEAL, slot + 1),
+            kernel.get_slot(crate::kernel::SEAL, slot),
+            kernel.get_slot(crate::kernel::SEAL, slot + 1),
         ])
     }
 
@@ -1011,46 +1120,59 @@ impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
     /// If the output is not a `vec_f32` output this kernel writes.
     pub fn vec_f32_at(&self, position: usize) -> &[f32] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_f32(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_f64` output at `position`'s current contents.
     pub fn vec_f64_at(&self, position: usize) -> &[f64] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_f64(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_f16` output at `position`'s current contents.
     pub fn vec_f16_at(&self, position: usize) -> &[half::f16] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_f16(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_i8` output at `position`'s current contents.
     pub fn vec_i8_at(&self, position: usize) -> &[i8] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_i8(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_i16` output at `position`'s current contents.
     pub fn vec_i16_at(&self, position: usize) -> &[i16] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_i16(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_i32` output at `position`'s current contents.
     pub fn vec_i32_at(&self, position: usize) -> &[i32] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_i32(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_i64` output at `position`'s current contents.
     pub fn vec_i64_at(&self, position: usize) -> &[i64] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_i64(crate::kernel::SEAL, self.slots[position])
     }
     /// Borrow the `vec_str` output at `position`'s current contents:
     /// its strings, each shared with the step's scratch.
     pub fn vec_str_at(&self, position: usize) -> &[std::sync::Arc<str>] {
         self.kernel
+            .slot_kernel_ref()
             .read_vec_str(crate::kernel::SEAL, self.slots[position])
     }
 
-    /// How many outputs are bound.
+    /// The bound outputs, in order.
+    pub fn outputs(&self) -> &[crate::kernel::OutputRef] {
+        &self.outputs
+    }
+
+    /// How many outputs are bound: the positions the readers take.
     pub fn len(&self) -> usize {
         self.slots.len()
     }
@@ -1062,8 +1184,26 @@ impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
 
     /// The kernel this reader is bound to, to drive between reads.
     #[inline]
-    pub fn kernel(&mut self) -> &mut K {
+    pub fn kernel(&mut self) -> &mut K::Kernel {
+        self.kernel.slot_kernel_mut()
+    }
+
+    /// The kernel, given back: the binding ends.
+    pub fn into_kernel(self) -> K {
         self.kernel
+    }
+
+    /// This binding on a fork of its kernel
+    /// ([`Kernel::fork`](crate::kernel::Kernel::fork)): the same outputs,
+    /// with the slots this one resolved, on a new kernel it owns. A fork
+    /// is a kernel of the same program, so its slots are this one's, and
+    /// nothing is resolved again.
+    pub fn fork(&self) -> SlotReader<Box<dyn SlotKernel>> {
+        SlotReader {
+            kernel: self.kernel.slot_kernel_ref().fork_slots(),
+            outputs: self.outputs.clone(),
+            slots: self.slots.clone(),
+        }
     }
 }
 
@@ -1122,6 +1262,10 @@ macro_rules! impl_slot_kernel {
             fn read_vec_str(&self, _: crate::kernel::Seal, slot: usize) -> &[std::sync::Arc<str>] {
                 $ty::read_vec_str(self, slot)
             }
+            fn fork_slots(&self) -> Box<dyn crate::compile::SlotKernel> {
+                // The fork `Kernel::fork` makes: a clone of this state.
+                Box::new(self.clone())
+            }
         }
     };
 }
@@ -1142,7 +1286,8 @@ macro_rules! impl_kernel_trait {
                 self.core.engine
             }
             fn set_inputs(&mut self, coords: &[u64]) {
-                self.core.drive.put_all(coords);
+                let slots = self.core.externs.coordinate_slots();
+                self.core.drive.put_all(coords, slots);
             }
             fn coord_slots(&self) -> usize {
                 self.core.externs.coordinate_slots()
@@ -1240,8 +1385,11 @@ macro_rules! impl_kernel_trait {
             fn output_cell(&self, name: &str) -> Option<crate::kernel::SharedCell> {
                 self.core.output_cell_for(name)
             }
-            fn output_modifier(&self, name: &str) -> crate::dsl::ast::BindingModifier {
-                self.core.externs.output_modifier(name)
+            fn output_modifier(&self, name: &str) -> Option<crate::dsl::ast::BindingModifier> {
+                self.core
+                    .output_map
+                    .contains_key(name)
+                    .then(|| self.core.externs.output_modifier(name))
             }
             fn cells_in_scope(&self) -> Vec<crate::kernel::SharedCellEntry> {
                 self.core.externs.cells_in_scope()
@@ -1256,7 +1404,7 @@ macro_rules! impl_kernel_trait {
                 &mut self,
                 name: &str,
                 cell: crate::kernel::SharedCell,
-            ) -> Result<bool, crate::kernel::WriteError> {
+            ) -> Result<bool, crate::kernel::SharedCellError> {
                 let Some(slot) = self.core.externs.bind_cell(name, cell)? else {
                     return Ok(false);
                 };
@@ -1648,26 +1796,93 @@ macro_rules! shared_core_methods {
             }
         }
 
-        /// Run `body` with the failure path armed: a panic inside a
-        /// step is recorded quietly and re-raised enriched, as the
-        /// interpreter re-raises a node's (engines.md §3.4), and every
-        /// reference pair is checked afterwards in a debug build.
+        /// Run `body`, which runs steps of `order` in order, with the
+        /// failure path armed: a panic inside a step is caught quietly,
+        /// settled to the read's first failure ([`Self::settle_failure`])
+        /// and re-raised enriched, as the interpreter re-raises a node's
+        /// (engines.md §3.4), and every reference pair is checked
+        /// afterwards in a debug build.
         ///
         /// `#[inline]` is load-bearing: this wraps every `eval`, and
         /// without it the native rung of the ladder pays a call and
         /// about seven percent.
         #[inline]
-        fn run_guarded(&mut self, body: impl FnOnce(&mut Self)) {
+        fn run_guarded(&mut self, order: &[usize], body: impl FnOnce(&mut Self)) {
             let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self)));
             drop(capture);
             if let Err(payload) = outcome {
-                let sites = std::sync::Arc::clone(&self.sites);
-                let node = self.failing_node();
-                sites.reraise(payload, node, &self.buffer, Some(&self.none));
+                self.settle_failure(order, payload);
             }
             #[cfg(debug_assertions)]
             self.validate_refs();
+        }
+
+        /// A step of `order` failed with `payload`: report the read's
+        /// first failure, the failing node first in the program's
+        /// canonical order (engines.md §3.4), whatever order this
+        /// engine ran its steps in. The steps of `order` that have not
+        /// run in the round and hold a node earlier than the failure
+        /// are run now, each under its own catch, unless one of their
+        /// inputs comes from a step that failed or from one downstream
+        /// of it; a failure of an earlier node takes the report's place.
+        /// The failed steps, and the ones they kept from running, stay
+        /// not current. Cold: a read that fails nothing never comes
+        /// here, so the order costs a read that succeeds nothing.
+        #[cold]
+        #[inline(never)]
+        fn settle_failure(&mut self, order: &[usize], payload: Box<dyn std::any::Any + Send>) -> ! {
+            let sites = std::sync::Arc::clone(&self.sites);
+            let failed = self.cur_step;
+            // `run_fresh` keeps no per-step record: the steps before the
+            // failed one ran, in step order, and that is the record.
+            if self.all.len() == order.len() && !self.all_ran {
+                for &j in order.iter().take_while(|&&j| j != failed) {
+                    self.ran[j] = self.epoch;
+                }
+            }
+            let mut node = self.failing_node();
+            let mut message = sites.describe_slots(payload, node, &self.buffer, Some(&self.none));
+            let mut blocked = vec![false; self.buffer.len()];
+            let block = |blocked: &mut Vec<bool>, slots: &[usize]| {
+                for &s in slots {
+                    if let Some(b) = blocked.get_mut(s) {
+                        *b = true;
+                    }
+                }
+            };
+            block(&mut blocked, self.step_output_slots(failed));
+            for &t in order {
+                if t == failed || self.all_ran || self.ran[t] == self.epoch {
+                    continue;
+                }
+                if self
+                    .step_input_slots(t)
+                    .iter()
+                    .any(|&s| blocked.get(s).copied().unwrap_or(false))
+                {
+                    let outs = self.step_output_slots(t).to_vec();
+                    block(&mut blocked, &outs);
+                    continue;
+                }
+                if self.step_first_node(t) > node {
+                    continue;
+                }
+                let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_order(&[t])));
+                drop(capture);
+                if let Err(payload) = outcome {
+                    let at = self.failing_node();
+                    if at < node {
+                        node = at;
+                        message = sites.describe_slots(payload, at, &self.buffer, Some(&self.none));
+                    }
+                    let outs = self.step_output_slots(t).to_vec();
+                    block(&mut blocked, &outs);
+                }
+            }
+            crate::kernel::engines::reraise_enriched(message)
         }
 
         /// Axiom S9(a): every scratch-backed reference pair in the
@@ -1844,7 +2059,8 @@ macro_rules! shared_core_methods {
                 self.rearm_volatile();
             }
             if fresh && !self.use_clean && !self.masked() {
-                self.run_guarded(|core| core.run_fresh());
+                let all = std::sync::Arc::clone(&self.all);
+                self.run_guarded(&all, |core| core.run_fresh());
             } else {
                 let all = std::sync::Arc::clone(&self.all);
                 self.run_steps(&all);
@@ -2079,10 +2295,14 @@ macro_rules! shared_core_methods {
         }
 
         /// A pull of `name` by its cone, for a name that is not a
-        /// declared output.
+        /// declared output. A name no output of the program has is the
+        /// panic every engine raises for it.
         #[cold]
         #[inline(never)]
         fn pull_named_by_cone(&mut self, name: &str) -> crate::ast::Value {
+            if !self.output_map.contains_key(name) {
+                crate::kernel::unknown_output(name, self.externs.output_names().to_vec());
+            }
             if self.drive.stale {
                 self.begin_epoch();
             } else {
@@ -2201,7 +2421,7 @@ macro_rules! shared_core_methods {
 
         #[inline]
         fn run_steps(&mut self, order: &[usize]) {
-            self.run_guarded(|core| core.run_order(order));
+            self.run_guarded(order, |core| core.run_order(order));
         }
 
         fn set_extern(
@@ -2232,7 +2452,9 @@ macro_rules! shared_core_methods {
         }
 
         fn value_of(&self, name: &str) -> crate::ast::Value {
-            let slot = self.output_map[name];
+            let Some(&slot) = self.output_map.get(name) else {
+                crate::kernel::unknown_output(name, self.externs.output_names().to_vec())
+            };
             let ty = self
                 .output_types
                 .get(name)
@@ -2374,6 +2596,7 @@ impl Attribution {
     /// node's (`kernel::engines::enrich_panic`). `step` beyond the
     /// sites (native code that failed before naming a step) reports an
     /// unknown node, as the interpreter does for an index it lacks.
+    #[cfg(feature = "jit")]
     pub(crate) fn reraise(
         &self,
         payload: Box<dyn std::any::Any + Send>,
@@ -2381,8 +2604,21 @@ impl Attribution {
         buffer: &[u64],
         none: Option<&[bool]>,
     ) -> ! {
+        crate::kernel::engines::reraise_enriched(self.describe_slots(payload, step, buffer, none))
+    }
+
+    /// The message [`Self::reraise`] raises, returned instead: a kernel
+    /// that settles which of several failures a read reports builds
+    /// each one's message when it fails, from the buffer as it is then.
+    pub(crate) fn describe_slots(
+        &self,
+        payload: Box<dyn std::any::Any + Send>,
+        step: usize,
+        buffer: &[u64],
+        none: Option<&[bool]>,
+    ) -> String {
         let inputs = self.inputs_of(step, buffer, none);
-        crate::kernel::engines::reraise_enriched(self.enriched(payload, step, &inputs))
+        self.enriched(payload, step, &inputs)
     }
 
     /// [`Self::reraise`] for a node that was evaluated over typed
@@ -2425,6 +2661,7 @@ impl Attribution {
         step: usize,
         inputs: &[String],
     ) -> String {
+        crate::kernel::engines::note_failed_member(step);
         let site = self.sites.get(step);
         let name = site
             .map(|s| s.name.clone())

@@ -175,8 +175,11 @@ pub fn factories() -> impl Iterator<Item = &'static dyn NodeFactory> {
 /// }
 /// ```
 ///
-/// Every form takes the same parameters in the same order, so the name's
-/// parameters are those of any form; only the wires' types differ.
+/// Every form takes the same parameters in the same order, each a wire
+/// or a constant as in every other form, so the name's parameters are
+/// those of any form; only the types differ, a wire's and a constant's
+/// being the form's own (`clamp_u64`'s bounds are `u64`s, `clamp_f64`'s
+/// `f64`s).
 ///
 /// Built with [`Overload::new`], a `const fn`, so a field added later
 /// does not break the hosts that submit one.
@@ -190,6 +193,27 @@ pub struct Overload {
     /// type of every wire a call passes, however many
     /// ([`Overload::variadic`]).
     pub variadic: bool,
+    /// How a call's wire types choose a form ([`OverloadRule`]).
+    pub rule: OverloadRule,
+}
+
+/// How an [`Overload`] chooses the form a call builds from its wires'
+/// types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OverloadRule {
+    /// The form agreeing with the most wire types among those every
+    /// wire reaches ([`Overload::new`]).
+    Agreement,
+    /// The form of the wires' operator family (polydat_grammar.md
+    /// §6.2), the rule an operator follows ([`Overload::variadic`],
+    /// [`Overload::by_family`]).
+    Family,
+    /// The form whose first wire type is the first wire's own, as a
+    /// list's lane chooses `vec_len_i32` for a `vec_i32`
+    /// ([`Overload::by_lane`]); the [`Self::Agreement`] form when no
+    /// form's first wire has that type.
+    Lane,
 }
 
 /// One form of an [`Overload`]: the registered function a call builds
@@ -219,6 +243,38 @@ impl Overload {
             name,
             forms,
             variadic: false,
+            rule: OverloadRule::Agreement,
+        }
+    }
+
+    /// The overloaded name `name` of `forms`, the default first, each
+    /// form listing its wires in order, chosen by its wires' operator
+    /// family as [`Self::variadic`] chooses: the form whose first wire
+    /// type is the family's (`u64`, `i64` or `f64`), and a `u64` beside
+    /// a signed integer or a 128-bit integer refused. `clamp` is one:
+    /// `clamp(i, 0, 5)` over an `i64` builds `clamp_i64`, and its
+    /// constants are the form's.
+    pub const fn by_family(name: &'static str, forms: &'static [OverloadForm]) -> Self {
+        Self {
+            name,
+            forms,
+            variadic: false,
+            rule: OverloadRule::Family,
+        }
+    }
+
+    /// The overloaded name `name` of `forms`, the default first, chosen
+    /// by the type of a call's first wire: the form whose first wire
+    /// type is that type, as `vec_len` over a `vec_i8` builds
+    /// `vec_len_i8`, so a list is read in its own lane and never
+    /// converted to another to reach a form. A first wire no form
+    /// lists resolves as [`Self::new`] resolves it.
+    pub const fn by_lane(name: &'static str, forms: &'static [OverloadForm]) -> Self {
+        Self {
+            name,
+            forms,
+            variadic: false,
+            rule: OverloadRule::Lane,
         }
     }
 
@@ -241,6 +297,7 @@ impl Overload {
             name,
             forms,
             variadic: true,
+            rule: OverloadRule::Family,
         }
     }
 
@@ -262,11 +319,15 @@ impl Overload {
     /// The function a call whose wires have `wire_types` builds, or
     /// why the call has none.
     ///
-    /// A variadic name ([`Self::variadic`]) builds the form of its
-    /// wires' family (polydat_grammar.md §6.2), and refuses a `u64`
+    /// A variadic name ([`Self::variadic`]) and one built with
+    /// [`Self::by_family`] build the form of their wires' family
+    /// (polydat_grammar.md §6.2), and refuse a `u64`
     /// beside a signed integer and a 128-bit integer with the words a
     /// program's call is refused with: `min(u64, i64)` is refused, as
     /// `min(a, b)` over a `u64` and an `i64` is.
+    ///
+    /// A name built with [`Self::by_lane`] builds the form whose first
+    /// wire type is its first wire's.
     ///
     /// Any other name builds, among the forms every wire reaches, by
     /// its own type or through a lossless adapter ([`auto_adapter`]),
@@ -278,13 +339,27 @@ impl Overload {
     /// connect.
     ///
     /// [`auto_adapter`]: crate::compile::assembly::auto_adapter
-    pub fn resolve(&self, wire_types: &[crate::ast::PortType]) -> Result<&'static str, String> {
-        if self.variadic {
-            let family = crate::dsl::family::Family::of(wire_types);
-            if let Some(why) = family.refusal(&self.shown(wire_types)) {
-                return Err(why);
+    pub fn resolve(
+        &self,
+        wire_types: &[crate::ast::PortType],
+    ) -> Result<&'static str, OverloadError> {
+        match self.rule {
+            OverloadRule::Family => {
+                let family = crate::dsl::family::Family::of(wire_types);
+                if let Some(why) = family.refusal(&self.shown(wire_types)) {
+                    return Err(why);
+                }
+                return Ok(self.family_form(family));
             }
-            return Ok(self.family_form(family));
+            OverloadRule::Lane => {
+                if let Some(form) = wire_types
+                    .first()
+                    .and_then(|lane| self.forms.iter().find(|f| f.wires.first() == Some(lane)))
+                {
+                    return Ok(form.func);
+                }
+            }
+            OverloadRule::Agreement => {}
         }
         let count = wire_types.len();
         let agreement = |form: &OverloadForm| {
@@ -313,6 +388,21 @@ impl Overload {
         Ok(best_of(&mut self.forms.iter().filter(|f| reachable(f)))
             .or_else(|| best_of(&mut self.forms.iter()))
             .map_or(self.forms[0].func, |form| form.func))
+    }
+
+    /// Whether the overload's forms differ by their first wire alone, an
+    /// unsigned integer in one and a `bool` in the other: a selection
+    /// whose first argument is a condition (`select`, `select_u64`, …).
+    /// A program's call reads a condition of any other type for its
+    /// truth (polydat_grammar.md §7.2), an explicit conversion, so the
+    /// condition reaches the `bool` form as written: no implicit
+    /// conversion to `bool` exists (type_system.md §3).
+    pub(crate) fn conditioned(&self) -> bool {
+        let first = |f: &OverloadForm| f.wires.first().copied();
+        self.forms.len() == 2
+            && first(&self.forms[0]) == Some(crate::ast::PortType::U64)
+            && first(&self.forms[1]) == Some(crate::ast::PortType::Bool)
+            && self.forms[0].wires.get(1..) == self.forms[1].wires.get(1..)
     }
 
     /// The form of a variadic name for `family`: the one whose wire type
@@ -371,10 +461,69 @@ pub fn overload(name: &str) -> Option<&'static Overload> {
 pub fn resolve_call<'a>(
     name: &'a str,
     wire_types: &[crate::ast::PortType],
-) -> Result<&'a str, String> {
+) -> Result<&'a str, OverloadError> {
     match overload(name) {
         Some(o) => o.resolve(wire_types),
         None => Ok(name),
+    }
+}
+
+/// Why an overloaded name has no form for a call's wire types
+/// ([`Overload::resolve`], [`resolve_call`]). A program's refusal puts
+/// the line and column in front of the text.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverloadError {
+    /// An operand is a 128-bit integer, which no operator takes.
+    Wide {
+        /// The call, as `name(type, ...)`.
+        call: String,
+        /// The 128-bit operand's type.
+        ty: crate::ast::PortType,
+    },
+    /// The operands are a `u64` and a signed integer, and no integer
+    /// type holds every value of both.
+    Unmixable {
+        /// The call, as `name(type, ...)`.
+        call: String,
+        /// The unsigned operand's type.
+        unsigned: crate::ast::PortType,
+        /// The signed operand's type.
+        signed: crate::ast::PortType,
+    },
+}
+
+impl std::fmt::Display for OverloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverloadError::Wide { call, ty } => write!(
+                f,
+                "`{call}` has no node: {} is a 128-bit integer, which no operator takes. \
+                 Convert it where it fits a narrower integer, or compute it with a node \
+                 that takes it.",
+                ty.to_keyword()
+            ),
+            OverloadError::Unmixable {
+                call,
+                unsigned,
+                signed,
+            } => write!(
+                f,
+                "`{call}` is over a {} and an {}, and no integer type holds every value \
+                 of both. Convert one: `to_i64(x)` reads a `u64` as an `i64` and fails \
+                 above `i64::MAX`; `x as f64` computes in `f64`.",
+                unsigned.to_keyword(),
+                signed.to_keyword()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OverloadError {}
+
+impl From<OverloadError> for String {
+    fn from(e: OverloadError) -> Self {
+        e.to_string()
     }
 }
 
@@ -436,7 +585,7 @@ pub fn unlisted_overloads() -> Vec<&'static Overload> {
 #[macro_export]
 macro_rules! register_nodes {
     ($sigs:expr, $builder:expr) => {
-        inventory::submit! {
+        $crate::inventory::submit! {
             $crate::dsl::registry::NodeRegistration {
                 signatures: $sigs,
                 build: $builder,
@@ -445,7 +594,7 @@ macro_rules! register_nodes {
         }
     };
     ($sigs:expr, $builder:expr, $validator:expr) => {
-        inventory::submit! {
+        $crate::inventory::submit! {
             $crate::dsl::registry::NodeRegistration {
                 signatures: $sigs,
                 build: $builder,

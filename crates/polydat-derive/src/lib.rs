@@ -1143,10 +1143,9 @@ fn program_literal(e: &syn::Expr) -> Option<String> {
                 })
             }
             syn::Lit::Str(s) => Some(format!("{:?}", s.value())),
-            // A `Const<bool>` rides the integer slot, and the grammar
-            // reads `true` and `false` in an argument as wire names, so
-            // the value a program passes is `1` or `0`.
-            syn::Lit::Bool(b) => Some(if b.value { "1" } else { "0" }.to_string()),
+            // A `Const<bool>` takes the literal `true` or `false`, as a
+            // program writes it (polydat_grammar.md §2.6).
+            syn::Lit::Bool(b) => Some(b.value.to_string()),
             _ => None,
         },
         syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
@@ -3453,7 +3452,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 quote! {
                     if n_wires < (#min) as usize {
                         return Some(Err(format!(
-                            "'{}' takes at least {} {}, and got {}",
+                            "`{}` takes at least {} {}, and got {}",
                             #func_name_str,
                             #min,
                             #unit,

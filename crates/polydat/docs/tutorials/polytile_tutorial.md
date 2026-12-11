@@ -148,7 +148,7 @@ type comes from three places, in priority order:
    outside that set, such as `str` to `u64` or `f64` to `u64`, is a
    compile error naming the tile, the hole, and both types. Write it in
    the expression instead: `${s as u64}` can use any conversion in the
-   adapter catalog, including parsing text, and `${floor_to_u64(f)}` states the
+   adapter catalog, including parsing text, and `${floor_u64(f)}` states the
    rounding.
 2. **The wire type** otherwise: the same inference every binding gets,
    covering literals, inputs and externs, node return types, and

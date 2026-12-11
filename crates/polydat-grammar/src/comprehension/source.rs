@@ -39,11 +39,17 @@ pub enum Source {
     },
 
     /// Integer half-open range `lo..hi` with optional step.
-    /// Default step is 1.
+    /// Default step is 1. Its values are `lo, lo + step, …` while they
+    /// are short of `hi` in the step's direction, so a negative step
+    /// walks down (`10..0..-3` is 10, 7, 4, 1), and a step that runs
+    /// away from `hi` yields nothing ([`int_range_len`]). The text
+    /// refuses a step of 0, and one built with it yields nothing.
+    /// Its element is `i64` when a value is negative and `u64`
+    /// otherwise ([`Source::int_range_kind`]).
     IntRange {
         /// The first value.
         lo: i64,
-        /// One past the last.
+        /// One past the last, in the step's direction.
         hi: i64,
         /// The step between values, 1 by default.
         step: i64,
@@ -179,6 +185,142 @@ impl LiteralValue {
             Err(_) => LiteralValue::UInt(n),
         }
     }
+
+    /// The one type a list of literals binds its element as
+    /// (for_traversal.md §3.3), by the operator families of
+    /// polydat_grammar.md §6.2, each literal a constant: integers that
+    /// are all at least 0, with or without `bool`s, are `u64`; integers
+    /// with a negative one, `i64` (each nonnegative one is a constant
+    /// `i64` holds), unless one is above `i64::MAX`, which no integer
+    /// type holds beside a negative; a float beside numbers and `bool`s
+    /// is `f64`; `bool`s alone are `bool`, strings alone `str`, and JSON
+    /// items alone `json`. A string beside a value of another kind is
+    /// refused. `Ok(None)` for an empty list.
+    pub fn list_kind(values: &[LiteralValue]) -> Result<Option<LiteralKind>, String> {
+        let any = |f: fn(&LiteralValue) -> bool| values.iter().any(f);
+        let all = |f: fn(&LiteralValue) -> bool| values.iter().all(f);
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let numeric = |v: &LiteralValue| {
+            matches!(
+                v,
+                LiteralValue::Int(_)
+                    | LiteralValue::UInt(_)
+                    | LiteralValue::Float(_)
+                    | LiteralValue::Bool(_)
+            )
+        };
+        if all(numeric) {
+            if any(|v| matches!(v, LiteralValue::Float(_))) {
+                return Ok(Some(LiteralKind::F64));
+            }
+            if all(|v| matches!(v, LiteralValue::Bool(_))) {
+                return Ok(Some(LiteralKind::Bool));
+            }
+            let negative = values
+                .iter()
+                .find(|v| matches!(v, LiteralValue::Int(n) if *n < 0));
+            let past_i64 = values.iter().find_map(|v| match v {
+                LiteralValue::UInt(n) => Some(*n),
+                _ => None,
+            });
+            return match (negative, past_i64) {
+                (Some(LiteralValue::Int(neg)), Some(big)) => Err(format!(
+                    "the list holds {neg} and {big}, and no integer type holds every value \
+                     of both: {big} is past i64::MAX"
+                )),
+                (Some(_), _) => Ok(Some(LiteralKind::I64)),
+                (None, _) => Ok(Some(LiteralKind::U64)),
+            };
+        }
+        if all(|v| matches!(v, LiteralValue::String(_))) {
+            return Ok(Some(LiteralKind::Str));
+        }
+        if all(|v| matches!(v, LiteralValue::Json(_))) {
+            return Ok(Some(LiteralKind::Json));
+        }
+        let kinds: Vec<&str> = values
+            .iter()
+            .map(|v| match v {
+                LiteralValue::Int(n) if *n < 0 => "i64",
+                LiteralValue::Int(_) | LiteralValue::UInt(_) => "u64",
+                LiteralValue::Float(_) => "f64",
+                LiteralValue::String(_) => "str",
+                LiteralValue::Bool(_) => "bool",
+                LiteralValue::Json(_) => "json",
+            })
+            .fold(Vec::new(), |mut seen, k| {
+                if !seen.contains(&k) {
+                    seen.push(k);
+                }
+                seen
+            });
+        Err(format!(
+            "the list mixes {} values; a comprehension element has one type",
+            kinds.join(" and ")
+        ))
+    }
+}
+
+/// The type the values of a literal source take, one for every value
+/// of the source ([`LiteralValue::list_kind`],
+/// [`Source::int_range_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteralKind {
+    /// Unsigned integers.
+    U64,
+    /// Signed integers.
+    I64,
+    /// Floats; an integer among them is the float of its value.
+    F64,
+    /// Strings.
+    Str,
+    /// Booleans.
+    Bool,
+    /// JSON items.
+    Json,
+}
+
+/// How many values the integer range `lo..hi` by `step` holds
+/// ([`Source::IntRange`]): `lo, lo + step, …` while short of `hi` in the
+/// step's direction. A step that runs away from `hi` holds none, and so
+/// does a step of 0.
+pub fn int_range_len(lo: i64, hi: i64, step: i64) -> u64 {
+    let span = i128::from(hi) - i128::from(lo);
+    let step = i128::from(step);
+    if step == 0 || span == 0 || (span > 0) != (step > 0) {
+        return 0;
+    }
+    // At most 2^64 - 1 for a step of 1 over the whole `i64` span.
+    (span.unsigned_abs().div_ceil(step.unsigned_abs())) as u64
+}
+
+impl Source {
+    /// The type an integer range's values take: `i64` when a value is
+    /// negative, by the operator families (polydat_grammar.md §6.2: a
+    /// negative literal is an `i64`, and a nonnegative bound beside it a
+    /// constant `i64` holds), `u64` otherwise. A range that holds no
+    /// value is `i64` when a bound is negative. `None` for a source
+    /// that is not an [`Source::IntRange`].
+    pub fn int_range_kind(&self) -> Option<LiteralKind> {
+        let Source::IntRange { lo, hi, step } = self else {
+            return None;
+        };
+        let len = int_range_len(*lo, *hi, *step);
+        let least = match len {
+            0 => (*lo).min(*hi),
+            n => {
+                let last = i128::from(*lo) + i128::from(n - 1) * i128::from(*step);
+                i128::from(*lo).min(last) as i64
+            }
+        };
+        Some(if least < 0 {
+            LiteralKind::I64
+        } else {
+            LiteralKind::U64
+        })
+    }
 }
 
 impl Source {
@@ -274,14 +416,7 @@ impl Source {
         match self {
             Source::Literal { values } => CardinalityClass::Bounded(values.len() as u64),
             Source::IntRange { lo, hi, step } => {
-                let step = (*step).max(1).unsigned_abs();
-                if hi <= lo {
-                    CardinalityClass::Bounded(0)
-                } else {
-                    let span = (hi - lo) as u64;
-                    let n = span.div_ceil(step);
-                    CardinalityClass::Bounded(n)
-                }
+                CardinalityClass::Bounded(int_range_len(*lo, *hi, *step))
             }
             Source::Generator {
                 cardinality_hint, ..

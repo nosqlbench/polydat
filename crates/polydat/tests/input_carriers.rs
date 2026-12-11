@@ -263,9 +263,11 @@ fn a_dyn_coordinate_is_refused_at_the_build() {
                 Err(e) => panic!("{engine} {variance:?}: {e}"),
             };
             k.set_input("d", Value::U64(3)).unwrap();
+            // A float's text has `.0` on a whole number (type_system.md
+            // §3.5).
             assert_eq!(
                 k.pull("out"),
-                Value::Str("3".into()),
+                Value::Str("3.0".into()),
                 "{engine} {variance:?}"
             );
             match compile_polydat_kernel_with_options(coordinate, &options, None) {

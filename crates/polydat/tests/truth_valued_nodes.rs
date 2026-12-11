@@ -214,7 +214,7 @@ fn is_stable_answers_a_bool_on_every_engine() {
         let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
         for (samples, stable) in [(&[5.0, 5.0][..], true), (&[1.0, 9.0][..], false)] {
             k.set_input("w", window(samples)).unwrap();
-            k.set_inputs(&[0]);
+            k.set_inputs(&[0][..k.coord_slots().min(1)]);
             assert_eq!(
                 k.pull("stable"),
                 Value::Bool(stable),

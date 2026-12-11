@@ -280,7 +280,6 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
         (")", None),
     ];
     let mut tokens = Vec::new();
-    let bytes = text.as_bytes();
     let mut i = 0;
     'scan: while i < text.len() {
         let c = text[i..].chars().next().expect("in bounds");
@@ -321,47 +320,15 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if c.is_ascii_digit() {
-            let mut j = i;
-            while j < text.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let mut float = false;
-            if j + 1 < text.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
-                float = true;
-                j += 1;
-                while j < text.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-            }
-            if j < text.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
-                let mut k = j + 1;
-                if k < text.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
-                    k += 1;
-                }
-                if k < text.len() && bytes[k].is_ascii_digit() {
-                    float = true;
-                    j = k;
-                    while j < text.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                }
-            }
-            let digits = &text[i..j];
-            let tok = if float {
-                Tok::Float(
-                    digits
-                        .parse()
-                        .map_err(|e| format!("bad number `{digits}`: {e}"))?,
-                )
-            } else {
-                Tok::Int(
-                    digits
-                        .parse()
-                        .map_err(|e| format!("bad number `{digits}`: {e}"))?,
-                )
-            };
-            tokens.push(Token { tok, span: i..j });
-            i = j;
+            // A number is read by the expression lexer's rules
+            // (polydat_grammar.md §2.3), so a predicate reads `0x10`,
+            // `1K` and `5m` as the numbers an expression reads.
+            let (tok, len) = number_token(&text[i..])?;
+            tokens.push(Token {
+                tok,
+                span: i..i + len,
+            });
+            i += len;
             continue;
         }
         if is_ident_start(c) {
@@ -405,6 +372,46 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
         i += c.len_utf8();
     }
     Ok(tokens)
+}
+
+/// The number literal at the start of `text`, which starts with a
+/// digit, as the expression lexer reads it, and its length in bytes: an
+/// integer (`12`, `0x1F`, `1K`, `2Mi`) or a float (`1.5`, `1e-3`, `5m`).
+/// The candidate is the run of characters a number can hold; the lexer
+/// says where in it the number ends, so `1abc` is the number `1` before
+/// the word `abc`, as an expression reads it.
+fn number_token(text: &str) -> Result<(Tok, usize), String> {
+    let bytes = text.as_bytes();
+    let hex = text.starts_with("0x") || text.starts_with("0X");
+    let mut j = 0;
+    while j < bytes.len() {
+        let b = bytes[j];
+        let digit_after = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
+        let exponent_sign = !hex
+            && matches!(b, b'+' | b'-')
+            && j > 0
+            && matches!(bytes[j - 1], b'e' | b'E')
+            && digit_after;
+        if b.is_ascii_alphanumeric() || b == b'_' || (b == b'.' && digit_after) || exponent_sign {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    let candidate = &text[..j];
+    let tokens =
+        crate::lexer::lex(candidate).map_err(|e| format!("bad number `{candidate}`: {e}"))?;
+    let tok = match tokens.first().map(|t| &t.kind) {
+        Some(crate::lexer::TokenKind::IntLit(n)) => Tok::Int(i128::from(*n)),
+        Some(crate::lexer::TokenKind::FloatLit(f)) => Tok::Float(*f),
+        _ => return Err(format!("bad number `{candidate}`")),
+    };
+    // The candidate is ASCII, so a column is a byte offset plus one.
+    let len = match tokens.get(1) {
+        Some(next) if next.kind != crate::lexer::TokenKind::Eof => next.span.col - 1,
+        _ => candidate.len(),
+    };
+    Ok((tok, len))
 }
 
 struct Parser {

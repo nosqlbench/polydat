@@ -6,6 +6,6 @@
 //   BindingResolved for each string node
 
 input cycle: u64
-code := combinations(hash(cycle), "A-Z0-9", 8)
+code := char_buf(hash(cycle), "A-Z0-9", 8)
 decimal := format_u64(cycle, 10)
 hex := format_u64(hash(cycle), 16)

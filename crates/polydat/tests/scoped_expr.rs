@@ -4,7 +4,9 @@
 //! Expression stubs and scoped expressions on every engine
 //! (polydat_grammar_programmatic.md §11): a stub parsed once and bound
 //! under a parent runs on the parent's engine, `set` refuses what
-//! `set_input` refuses, and a typed extern starts at its own type's zero.
+//! `set_input` refuses, `set_converted` converts first and keeps the
+//! converter's reason, `bind` resolves its output, and a typed extern
+//! starts at its own type's zero.
 
 use polydat::ast::{PortType, Value};
 use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
@@ -59,9 +61,18 @@ fn a_scoped_expression_runs_on_its_parents_engine() {
             !pred.set("threshold", Value::U64(10)).unwrap().is_true(),
             "{engine}"
         );
-        // A value of another type converts by the one conversion rule.
+        // A value of another type is refused by `set`, as `set_input`
+        // refuses it, and converted by `set_converted`, by the one
+        // conversion rule.
         assert!(
-            pred.set("threshold", Value::Str("70".into()))
+            matches!(
+                pred.set("threshold", Value::Str("70".into())),
+                Err(WriteError::TypeMismatch { .. })
+            ),
+            "{engine}"
+        );
+        assert!(
+            pred.set_converted("threshold", Value::Str("70".into()))
                 .unwrap()
                 .is_true(),
             "{engine}"
@@ -105,6 +116,40 @@ fn set_refuses_what_set_input_refuses() {
     }
 }
 
+/// `set_converted` keeps the converter's reason for a value the catalog
+/// cannot convert, where `set` refuses the value for its type; and a
+/// scoped expression is bound to an output its matter defines, or not
+/// at all: the name is resolved when it is bound, on every engine.
+#[test]
+fn set_converted_keeps_the_reason_and_bind_resolves_the_output() {
+    use polydat::dsl::stub::ScopedExprError;
+    use polydat::kernel::ReadError;
+    for engine in every_engine() {
+        let parent = parent(engine);
+        let mut pred = predicate(parent.as_ref());
+        match pred.set_converted("threshold", Value::Str("not a number".into())) {
+            Err(WriteError::Conversion { slot, error }) => {
+                assert_eq!(slot, "threshold", "{engine}");
+                assert_eq!(error.from, PortType::Str, "{engine}");
+                assert_eq!(error.to, PortType::U64, "{engine}");
+                assert!(!error.reason().is_empty(), "{engine}: the adapter's reason");
+            }
+            other => panic!("{engine}: expected Conversion, got {other:?}"),
+        }
+        let mut matter = GraphMatter::new();
+        matter
+            .extern_wire::<u64>("x")
+            .bind(ExprStub::parse("o", "u64_add(x, 1)").expect("parse"));
+        match ScopedExpr::bind(parent.as_ref(), "nope", matter) {
+            Err(ScopedExprError::Output(ReadError::UnknownOutput { name, known })) => {
+                assert_eq!(name, "nope", "{engine}");
+                assert!(known.iter().any(|n| n == "o"), "{engine}: {known:?}");
+            }
+            other => panic!("{engine}: expected an unknown output, got {other:?}"),
+        }
+    }
+}
+
 /// `set` on a narrow wire takes a carrier that fits the wire's type and
 /// refuses a number that does not with the write's own error, which
 /// holds the value in the form it was given, as `set_input` does
@@ -126,7 +171,9 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
         scoped.set("small", Value::U64(255)).unwrap();
         assert_eq!(scoped.eval(), Value::U64(255), "{engine}");
         // Text converts by the one conversion rule, into the range.
-        scoped.set("small", Value::Str("7".into())).unwrap();
+        scoped
+            .set_converted("small", Value::Str("7".into()))
+            .unwrap();
         assert_eq!(scoped.eval(), Value::U64(7), "{engine}");
         assert_eq!(
             scoped.set("small", Value::U64(256)).err(),
@@ -138,7 +185,9 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
             "{engine}"
         );
         assert_eq!(
-            scoped.set("small", Value::Str("256".into())).err(),
+            scoped
+                .set_converted("small", Value::Str("256".into()))
+                .err(),
             Some(WriteError::OutOfRange {
                 slot: "small".into(),
                 expected: PortType::U8,
@@ -147,7 +196,7 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
             "{engine}: text past the range"
         );
         assert_eq!(
-            scoped.set("small", Value::F64(300.0)).err(),
+            scoped.set_converted("small", Value::F64(300.0)).err(),
             Some(WriteError::OutOfRange {
                 slot: "small".into(),
                 expected: PortType::U8,
@@ -175,7 +224,7 @@ fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
         );
         let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        scoped.set("small", Value::F64(1.5)).unwrap();
+        scoped.set_converted("small", Value::F64(1.5)).unwrap();
         assert_eq!(scoped.eval(), Value::F64(1.5), "{engine}");
         for (given, refused) in [
             (Value::F64(1e300), RefusedValue::Float(1e300)),
@@ -184,7 +233,7 @@ fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
                 RefusedValue::Text("-1e39".into()),
             ),
         ] {
-            let err = scoped.set("small", given.clone()).err();
+            let err = scoped.set_converted("small", given.clone()).err();
             assert_eq!(
                 err,
                 Some(WriteError::OutOfRange {

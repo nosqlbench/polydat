@@ -392,9 +392,12 @@ fn file_line_at(
 
 /// Concatenate N wire inputs into a single Str output.
 ///
-/// Each input is rendered to its display form: Str passes through,
-/// numerics format as decimal, Bool as `true`/`false`, Json via
-/// `to_string`. Mixed-type inputs are accepted — the assembler skips
+/// Each input is written in its text form (type_system.md §3.5), the
+/// one interpolation, `printf`, `as str` and every emitted row write:
+/// a string as it is, an integer in decimal, a float as the shortest
+/// text that reads back as it with `.0` on a whole number (`1.0`), a
+/// `bool` as `true`/`false`, bytes as lowercase hex, JSON as its
+/// compact text. Mixed-type inputs are accepted — the assembler skips
 /// type checking for str_concat (like printf), so any upstream wire
 /// type composes.
 ///
@@ -402,25 +405,21 @@ fn file_line_at(
 /// callable directly as `str_concat(a, b, c, ...)`.
 ///
 /// Signature: `str_concat(in_0, in_1, ...) -> (str)`
-/// Concatenate N values, rendering each as its display form.
-/// Variadic over `&[Value]`: the body stringifies
-/// per element so mixed-type inputs (Str + U64 + Bool, etc.)
-/// produce a single concatenated string; this matches the
-/// DSL's lowering of `+` between Str-typed operands.
 #[polydat::polydat_node(category = String)]
 fn str_concat(parts: &[polydat::ast::Value]) -> String {
     use polydat::ast::Value;
     let mut out = String::new();
     for v in parts {
+        // The scalars are written straight into the text, each in its
+        // one form; every other value through its display form.
         match v {
             Value::Str(s) => out.push_str(s),
             Value::U64(n) => out.push_str(&n.to_string()),
-            Value::F64(n) => out.push_str(&n.to_string()),
-            Value::Bool(b) => out.push_str(&b.to_string()),
-            Value::Json(j) => out.push_str(&j.to_string()),
-            Value::Bytes(b) => out.push_str(&String::from_utf8_lossy(b)),
-            // Everything else, extension values included, renders as it
-            // does in interpolation and `printf`: its display form.
+            Value::I64(n) => out.push_str(&n.to_string()),
+            Value::F64(f) => {
+                let _ = polydat::library::support::float_text::write_shortest(*f, &mut out);
+            }
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             other => out.push_str(&other.to_display_string()),
         }
     }

@@ -9,6 +9,7 @@ use polydat::ast::PortType;
 use polydat::dsl::compile_polydat_interpreter;
 use polydat::iteration::comprehension::cardinality::CardinalityClass;
 use polydat::iteration::comprehension::strategies::TupleValue;
+use polydat::kernel::Kernel as _;
 
 fn compile(src: &str) -> polydat::kernel::PolydatKernel {
     compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))

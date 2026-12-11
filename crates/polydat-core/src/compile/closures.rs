@@ -370,6 +370,24 @@ impl KernelCore {
         self.cur_step
     }
 
+    /// The slots step `i` reads, for the failure path
+    /// (`settle_failure`).
+    fn step_input_slots(&self, i: usize) -> &[usize] {
+        &self.steps[i].input_slots
+    }
+
+    /// The slots step `i` writes, for the failure path.
+    fn step_output_slots(&self, i: usize) -> &[usize] {
+        &self.steps[i].output_slots
+    }
+
+    /// The first program node of step `i` in the canonical order, for
+    /// the failure path: on this tier a step is one node, and its
+    /// index is the node's.
+    fn step_first_node(&self, i: usize) -> usize {
+        i
+    }
+
     /// The steps of `order` that have not run in the round, in order:
     /// under the mask while a slot may hold `None` ([`Self::masked`]),
     /// and on the none-free path otherwise, chosen once for the order

@@ -27,6 +27,7 @@
 use polydat::JitMode;
 use polydat::ast::{PortType, Value};
 use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 
 // Two shapes the library has no instance of with a handle element: a
@@ -644,7 +645,7 @@ impl Gen {
                     ),
                     _ => self.bind(
                         PortType::U64,
-                        format!("is_one_of(u64_mod({}, 3), 0, 1, 2)", u.name),
+                        format!("assert_one_of(u64_mod({}, 3), 0, 1, 2)", u.name),
                     ),
                 };
             }

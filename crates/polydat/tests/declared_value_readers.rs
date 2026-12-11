@@ -331,8 +331,8 @@ fn a_log_node_writes_the_value_by_its_declared_type() {
 }
 
 /// A `log_*` node over an unset narrow float writes what it writes
-/// for an unset `f64`: nothing after its name. Pure native carries no
-/// `None` and is not asked.
+/// for an unset `f64`: `None` after its name (none_semantics.md, "Side
+/// channels"). Pure native carries no `None` and is not asked.
 #[test]
 fn a_log_node_of_an_unset_narrow_float_writes_none_as_for_f64() {
     let src = "input cycle: u64\n\
@@ -356,7 +356,54 @@ fn a_log_node_of_an_unset_narrow_float_writes_none_as_for_f64() {
         }
         let mut got = take_logged();
         got.dedup();
-        assert_eq!(got, vec!["log_info: ".to_string()], "{engine}");
+        assert_eq!(got, vec!["log_info: None".to_string()], "{engine}");
+    }
+}
+
+/// A side channel accepts `None` and writes it as absence, on every
+/// engine that keeps one (none_semantics.md, "Side channels"): a log
+/// node over an interpolation of an unset extern, which is `None` by
+/// Rule 1, logs `None`, never the empty text an empty string logs, and
+/// passes the `None` on; over the empty string it logs nothing after
+/// its name. Once the extern has a value the line is its text.
+#[test]
+fn a_log_node_over_none_logs_none_and_passes_it_on() {
+    let src = "input cycle: u64\n\
+               extern e: u64\n\
+               extern s: str = \"\"\n\
+               w := log_warn(\"w {e}\")\n\
+               x := log_error(format_u64(e))\n\
+               y := log_info(s)\n";
+    for engine in engines() {
+        if matches!(engine, Engine::PureNative(_)) {
+            continue;
+        }
+        let Some(mut k) = build(src, engine) else {
+            continue;
+        };
+        k.set_inputs(&[0]);
+        take_logged();
+        for name in ["w", "x"] {
+            assert_eq!(k.pull(name), Value::None, "{name} on {engine}");
+        }
+        assert_eq!(k.pull("y"), Value::Str("".into()), "{engine}");
+        let mut got = take_logged();
+        got.dedup();
+        assert_eq!(
+            got,
+            vec![
+                "log_error: None".to_string(),
+                "log_info: ".to_string(),
+                "log_warn: None".to_string()
+            ],
+            "{engine}"
+        );
+        k.set_input("e", Value::U64(7)).unwrap();
+        k.set_inputs(&[1]);
+        assert_eq!(k.pull("w"), Value::Str("w 7".into()), "{engine}");
+        let mut got = take_logged();
+        got.dedup();
+        assert_eq!(got, vec!["log_warn: w 7".to_string()], "{engine}");
     }
 }
 

@@ -72,6 +72,27 @@ struct CompileArgs {
     /// inputs, and apply `pragma strict` at the program's top scope.
     #[arg(long)]
     strict: bool,
+    #[command(flatten)]
+    engines: EngineArgs,
+    /// Keep only these outputs and what they depend on. Repeatable.
+    #[arg(long = "output", value_name = "NAME")]
+    required: Vec<String>,
+    /// Default hole delimiters for tiles that declare none of their own:
+    /// `--tile-delims '<%' '%>'`. A tile body is raw text until it is
+    /// read, and these say how to read it, so they are given to the
+    /// parse rather than applied to the program afterwards.
+    #[arg(long = "tile-delims", num_args = 2, value_names = ["OPEN", "CLOSE"])]
+    tile_delims: Vec<String>,
+    /// Default directive sigil for tiles that declare none of their own.
+    #[arg(long = "tile-sigil", value_name = "SIGIL")]
+    tile_sigil: Option<String>,
+}
+
+/// The engine flags every command that builds a program takes: `run`,
+/// `check` and `explain` one engine each, and `perf` the same values
+/// for each engine it measures ([`kernel_engine`]).
+#[derive(Args, Clone)]
+struct EngineArgs {
     /// Execution engine: `auto` is the build's default, native code
     /// where the build has it and closures otherwise; `interpreter`,
     /// `closures`, `native`, and `pure-native` name one. `pure-native`
@@ -90,18 +111,37 @@ struct CompileArgs {
     /// the same whatever the cones.
     #[arg(long, value_enum, default_value_t = Cones::Auto)]
     cones: Cones,
-    /// Keep only these outputs and what they depend on. Repeatable.
-    #[arg(long = "output", value_name = "NAME")]
-    required: Vec<String>,
-    /// Default hole delimiters for tiles that declare none of their own:
-    /// `--tile-delims '<%' '%>'`. A tile body is raw text until it is
-    /// read, and these say how to read it, so they are given to the
-    /// parse rather than applied to the program afterwards.
-    #[arg(long = "tile-delims", num_args = 2, value_names = ["OPEN", "CLOSE"])]
-    tile_delims: Vec<String>,
-    /// Default directive sigil for tiles that declare none of their own.
-    #[arg(long = "tile-sigil", value_name = "SIGIL")]
-    tile_sigil: Option<String>,
+}
+
+/// The kernel engine `engine` names with `provenance` and `cones`:
+/// `auto` the build's default engine, `interpreter` the interpreter with
+/// the cones `cones` says and nothing else, and each compiled engine
+/// with `provenance`. Every command reads its engine flags through this,
+/// so `--engine interpreter` means the same on `run` and `perf`.
+fn kernel_engine(engine: Engine, provenance: ProvenanceArg, cones: Cones) -> KernelEngine {
+    let provenance = match provenance {
+        ProvenanceArg::Auto => Provenance::Auto,
+        ProvenanceArg::Raw => Provenance::Raw,
+        ProvenanceArg::Push => Provenance::Push,
+        ProvenanceArg::Pull => Provenance::Pull,
+        ProvenanceArg::PushPull => Provenance::PushPull,
+    };
+    let cones = match cones {
+        Cones::Off => JitMode::Off,
+        Cones::Force => JitMode::Force,
+        Cones::Auto => JitMode::Auto,
+    };
+    match engine {
+        Engine::Auto => match KernelEngine::default() {
+            KernelEngine::Native(_) => KernelEngine::Native(provenance),
+            KernelEngine::Closures(_) => KernelEngine::Closures(provenance),
+            other => other,
+        },
+        Engine::Interpreter => KernelEngine::Interpreter(cones),
+        Engine::Closures => KernelEngine::Closures(provenance),
+        Engine::Native => KernelEngine::Native(provenance),
+        Engine::PureNative => KernelEngine::PureNative(provenance),
+    }
 }
 
 impl CompileArgs {
@@ -109,39 +149,24 @@ impl CompileArgs {
     /// `--cones` says, and nothing else. The engine and the cone mode
     /// are separate choices, each with its own flag.
     fn cones(&self) -> JitMode {
-        match self.cones {
-            Cones::Off => JitMode::Off,
-            Cones::Force => JitMode::Force,
-            Cones::Auto => JitMode::Auto,
-        }
-    }
-
-    /// The provenance mode a compiled engine is built with.
-    fn provenance(&self) -> Provenance {
-        match self.provenance {
-            ProvenanceArg::Auto => Provenance::Auto,
-            ProvenanceArg::Raw => Provenance::Raw,
-            ProvenanceArg::Push => Provenance::Push,
-            ProvenanceArg::Pull => Provenance::Pull,
-            ProvenanceArg::PushPull => Provenance::PushPull,
+        match kernel_engine(
+            Engine::Interpreter,
+            self.engines.provenance,
+            self.engines.cones,
+        ) {
+            KernelEngine::Interpreter(mode) => mode,
+            _ => unreachable!("the interpreter is the interpreter"),
         }
     }
 
     /// The engine the run drives, from `--engine`, `--provenance`, and
-    /// `--cones`.
+    /// `--cones` ([`kernel_engine`]).
     fn run_engine(&self) -> KernelEngine {
-        let provenance = self.provenance();
-        match self.engine {
-            Engine::Auto => match KernelEngine::default() {
-                KernelEngine::Native(_) => KernelEngine::Native(provenance),
-                KernelEngine::Closures(_) => KernelEngine::Closures(provenance),
-                other => other,
-            },
-            Engine::Interpreter => KernelEngine::Interpreter(self.cones()),
-            Engine::Closures => KernelEngine::Closures(provenance),
-            Engine::Native => KernelEngine::Native(provenance),
-            Engine::PureNative => KernelEngine::PureNative(provenance),
-        }
+        kernel_engine(
+            self.engines.engine,
+            self.engines.provenance,
+            self.engines.cones,
+        )
     }
 
     /// The host's tile defaults, when any were given.
@@ -178,7 +203,9 @@ fn parse_emit_spec(s: &str) -> Result<EmitSpec, String> {
     EmitFormat::parse(s)
         .filter(|f| *f != EmitFormat::Text)
         .map(EmitSpec::Format)
-        .ok_or_else(|| format!("unknown emit format '{s}'; use map, csv, jsonl, or tile:<name>"))
+        .ok_or_else(|| {
+            format!("unknown emit format '{s}'; use map, csv, jsonl (or json), or tile:<name>")
+        })
 }
 
 #[derive(Args)]
@@ -203,10 +230,13 @@ struct RunArgs {
     /// Emit rows as they complete rather than in cycle order.
     #[arg(long)]
     unordered: bool,
-    /// Emit the selected outputs each cycle: `map`, `csv`, `jsonl`, or
-    /// `tile:<name>` to emit one tile's rendered text per cycle. Every
-    /// cycle emits one row, also when no selected value changed since
-    /// the cycle before, as when every output is a constant.
+    /// Emit the selected outputs each cycle: `map`, `csv`, `jsonl` (or
+    /// `json`), or `tile:<name>` to emit one tile's rendered text per
+    /// cycle. Every cycle emits one row, also when no selected value
+    /// changed since the cycle before, as when every output is a
+    /// constant, and when a value is not there: `jsonl` writes `null`,
+    /// `csv` an empty field (an empty string is `""`), and `map` leaves
+    /// the pair out.
     #[arg(long, value_name = "FORMAT", value_parser = parse_emit_spec)]
     emit: Option<EmitSpec>,
     /// Comma-separated wires to emit. Defaults to every declared output.
@@ -277,7 +307,7 @@ struct VizArgs {
 }
 
 /// The engine a run drives.
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 enum Engine {
     /// The build's default engine: native code where the build has it,
     /// closures otherwise.
@@ -296,7 +326,7 @@ enum Engine {
 }
 
 /// How much of a compiled engine's work is skipped when inputs repeat.
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 enum ProvenanceArg {
     /// The selector's choice from the graph's shape.
     Auto,
@@ -311,7 +341,7 @@ enum ProvenanceArg {
 }
 
 /// How much of the interpreter's graph is fused into native cones.
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 enum Cones {
     /// Cones where the cost model says they pay.
     Auto,
@@ -1016,7 +1046,9 @@ fn run_traversals(
     // Open every traversal against a root on the run engine, positioned
     // at --start.
     let mut root = compiled.root.clone().create_kernel();
-    root.set_inputs(&[args.start]);
+    // `--start` positions the first coordinate, when the root has one.
+    let start = [args.start];
+    root.set_inputs(&start[..root.coord_slots().min(1)]);
     let streams = root.traverse_all()?;
     if !args.quiet {
         for (i, s) in streams.iter().enumerate() {
@@ -1086,7 +1118,8 @@ fn run_traversals(
                         // Every activation runs on the run engine.
                         let activation: Result<Box<dyn CycleKernel>, String> = stream
                             .activation_on(i, compiled.engine)
-                            .map(|act| Box::new(act) as Box<dyn CycleKernel>);
+                            .map(|act| Box::new(act) as Box<dyn CycleKernel>)
+                            .map_err(|e| e.to_string());
                         let rows = match activation {
                             Ok(mut act) => {
                                 let n = act.count().min(cap);

@@ -82,9 +82,12 @@ fn class_a_spec(from: PortType, to: PortType) -> bool {
     use Num::{Bool, F, S, U};
     match (f, t) {
         (Bool, Bool) => false,
-        // bool widens to any numeric (1/0); any numeric reduces to
-        // bool (nonzero test). Both directions are total.
-        (Bool, _) | (_, Bool) => true,
+        // bool widens to any numeric (1/0). A number's truth is no
+        // widening: `X → bool` is a reading a program writes
+        // (`as bool`, polydat_grammar.md §7.2), and the catalog keeps
+        // it to the boundary (class B).
+        (Bool, _) => true,
+        (_, Bool) => false,
         // int → int: lossless range widening only.
         (U(a), U(b)) => b >= a,
         (U(a), S(b)) => b > a, // unsigned needs a strictly-wider signed

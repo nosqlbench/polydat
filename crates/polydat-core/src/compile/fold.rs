@@ -237,12 +237,9 @@ fn evaluate(
     drop(capture);
     match outcome {
         Ok(()) => Ok(outputs.into()),
-        // At build this is a diagnosis of the program, so it carries no
-        // panic location, as the interpreter's fold reports it.
+        // The same report the interpreter's fold makes.
         Err(payload) => Err(crate::KernelError::ConstantFold {
-            reason: crate::kernel::engines::without_panic_location(
-                attribution.describe_values(payload, at, inputs),
-            ),
+            reason: attribution.describe_values(payload, at, inputs),
         }),
     }
 }

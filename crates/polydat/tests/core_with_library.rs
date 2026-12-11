@@ -326,9 +326,15 @@ mod dsl_compile_tests {
 
         // "a" and "c" should NOT be in the output map
         let outputs = kernel.output_names();
-        assert!(outputs.contains(&"b"), "should contain 'b'");
-        assert!(!outputs.contains(&"a"), "should not contain pruned 'a'");
-        assert!(!outputs.contains(&"c"), "should not contain pruned 'c'");
+        assert!(outputs.iter().any(|n| n == "b"), "should contain 'b'");
+        assert!(
+            !outputs.iter().any(|n| n == "a"),
+            "should not contain pruned 'a'"
+        );
+        assert!(
+            !outputs.iter().any(|n| n == "c"),
+            "should not contain pruned 'c'"
+        );
     }
 
     #[test]
@@ -350,7 +356,7 @@ mod dsl_compile_tests {
 
         let outputs = kernel.output_names();
         assert!(
-            !outputs.contains(&"unrelated"),
+            !outputs.iter().any(|n| n == "unrelated"),
             "unrelated should be pruned"
         );
     }
@@ -398,7 +404,7 @@ mod dsl_compile_tests {
 
         let outputs = kernel.output_names();
         assert!(
-            outputs.contains(&"side_effect"),
+            outputs.iter().any(|n| n == "side_effect"),
             "init binding must survive DCE even when unconsumed; got outputs {outputs:?}"
         );
         assert_eq!(kernel.pull_ref("side_effect").as_u64(), 42);
@@ -421,10 +427,13 @@ mod dsl_compile_tests {
         assert_eq!(kernel.pull_ref("z").as_u64(), 15);
 
         let outputs = kernel.output_names();
-        assert!(outputs.contains(&"y"));
-        assert!(outputs.contains(&"z"));
+        assert!(outputs.iter().any(|n| n == "y"));
+        assert!(outputs.iter().any(|n| n == "z"));
         // "x" is an upstream dep of "y" but not a requested output
-        assert!(!outputs.contains(&"x"), "x should not be in outputs");
+        assert!(
+            !outputs.iter().any(|n| n == "x"),
+            "x should not be in outputs"
+        );
     }
 
     #[test]
@@ -447,7 +456,7 @@ mod dsl_compile_tests {
         // Verify "unused" is actually pruned
         let kernel = result.unwrap();
         assert!(
-            !kernel.output_names().contains(&"unused"),
+            !kernel.output_names().iter().any(|n| n == "unused"),
             "unused should be pruned by DCE"
         );
     }
@@ -848,8 +857,8 @@ mod dsl_compile_tests {
             compile_polydat_interpreter("out := 7.9 as u64").is_err(),
             "narrowing f64 → u64 under `as` is rejected"
         );
-        assert_eq!(u64_of("out := f64_to_u64(7.9)"), 7, "explicit truncate");
-        assert_eq!(u64_of("out := round_to_u64(7.9)"), 8, "explicit round");
+        assert_eq!(u64_of("out := trunc_u64(7.9)"), 7, "explicit truncate");
+        assert_eq!(u64_of("out := round_u64(7.9)"), 8, "explicit round");
         // Aligned cast is a no-op.
         assert_eq!(u64_of("out := 42 as u64"), 42);
         // `as` binds to the atom: `5 / 2 as f64` == `5 / (2 as f64)` ==
@@ -919,7 +928,7 @@ mod compile_cone_tests {
 
     /// Panic parity (engines.md §3.4): a predicate violation reports the same
     /// actionable core — predicate name, violation text, and for
-    /// is_one_of the allow-list contents — whether it fires on the
+    /// assert_one_of the allow-list contents — whether it fires on the
     /// interpreter or inside a fused cone. The cone adds its member
     /// attribution; it never obscures the original message.
     fn capture_violation(src: &str, mode: JitMode, x: u64) -> String {
@@ -1044,10 +1053,10 @@ mod compile_cone_tests {
         // output name and context; the cone is no frame of its own, so the
         // report reads as it reads on every other engine (A7).
         let src = "input (x: u64)\n\
-                   checked := is_positive(mul(x, 0))\n";
+                   checked := assert_positive(mul(x, 0))\n";
         let msg = capture_violation(src, JitMode::Force, 5);
         assert!(
-            msg.contains("↳ in node `is_positive` (output checked) while evaluating"),
+            msg.contains("↳ in node `assert_positive` (output checked) while evaluating"),
             "violation names the predicate as the program's node: {msg}"
         );
         assert!(
@@ -1097,18 +1106,18 @@ mod compile_cone_tests {
     #[test]
     fn violation_message_parity_between_engines() {
         assert_parity(
-            "input (x: u64)\nchecked := is_positive(mul(x, 0))\n",
+            "input (x: u64)\nchecked := assert_positive(mul(x, 0))\n",
             5,
-            "is_positive(value): value must be > 0, got 0",
+            "assert_positive(value): value must be > 0, got 0",
         );
     }
 
     #[test]
     fn in_range_violation_parity() {
         assert_parity(
-            "input (x: u64)\nchecked := in_range(add(x, 100), 1, 10)\n",
+            "input (x: u64)\nchecked := assert_in_range(add(x, 100), 1, 10)\n",
             5,
-            "in_range: value 105 outside [1, 10]",
+            "assert_in_range: value 105 outside [1, 10]",
         );
     }
 
@@ -1117,9 +1126,9 @@ mod compile_cone_tests {
         // The allow-list contents must appear in BOTH messages,
         // including the one the JIT fail extern reports.
         assert_parity(
-            "input (x: u64)\nchecked := is_one_of(add(x, 100), 1, 3, 7)\n",
+            "input (x: u64)\nchecked := assert_one_of(add(x, 100), 1, 3, 7)\n",
             5,
-            "is_one_of: value 105 not in allowed set [1, 3, 7]",
+            "assert_one_of: value 105 not in allowed set [1, 3, 7]",
         );
     }
 
@@ -1269,7 +1278,7 @@ mod compile_cone_tests {
             assert_eq!(fallbacks.len(), 1, "{mode:?}: {fallbacks:?}");
             let f = &fallbacks[0];
             assert_eq!(f.kind, ConeFallbackKind::InputBound);
-            assert_eq!(f.members, ["sum"]);
+            assert_eq!(f.members, ["sum_u64"]);
             assert_eq!(f.boundary_inputs, n);
             assert!(f.reason.contains("64"), "{}", f.reason);
         }
@@ -2208,7 +2217,7 @@ mod typed_embedding_errors {
 /// takes that type. A port declared `U64` regardless would put a
 /// `U64ToString` adapter between a `Str` from `pick` and a `Str` port,
 /// and the adapter would read the string's pointer as a number, so
-/// `matches(pick(b, "yes"), "y.*")` would compare the pattern against
+/// `assert_matches(pick(b, "yes"), "y.*")` would compare the pattern against
 /// something like "2163471811744".
 #[cfg(test)]
 mod polymorphic_output_types {
@@ -2217,7 +2226,7 @@ mod polymorphic_output_types {
     #[test]
     fn pick_reports_the_type_its_wires_carry() {
         let mut k = polydat::dsl::compile::compile_polydat_interpreter(
-            "input cycle: u64\nb := cycle > 0\ns := pick(b, \"yes\")\nout := matches(s, \"y.*\")\n",
+            "input cycle: u64\nb := cycle > 0\ns := pick(b, \"yes\")\nout := assert_matches(s, \"y.*\")\n",
         )
         .expect("it builds");
         k.set_inputs(&[1]);

@@ -656,7 +656,11 @@ trait, and each call below has the same meaning on all four.
   compile-constant ones, so a side channel runs at the created
   kernel's first read of it whatever the kernel that became the
   program had run. `create_kernel` is `create_uninitialized`
-  followed by `init`, and panics when a const fails.
+  followed by `init`, and panics when a const fails. Making a
+  kernel evaluates its consts and nothing else, on every engine:
+  a nondeterministic node or a side channel runs first at the
+  kernel's first read whose cone holds it ([engines.md](engines.md)
+  §3.1).
   `create_uninitialized()` returns the kernel before `init`, for
   a binder that writes the enclosing scope's values first and
   then initializes.

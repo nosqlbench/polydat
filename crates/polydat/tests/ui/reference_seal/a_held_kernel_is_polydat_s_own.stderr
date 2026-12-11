@@ -13,10 +13,10 @@ help: the following other types implement trait `kernel::assign::held::Form`
   --> $WORKSPACE/crates/polydat-core/src/kernel/assign.rs
    |
    | impl<'k, 'o> held::Form for &'k mut (dyn Kernel + 'o) {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&'k mut (dyn Kernel + 'o)`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&'k mut (dyn polydat::Kernel + 'o)`
 ...
    | impl held::Form for Box<dyn Kernel> {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<(dyn Kernel + 'static)>`
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<(dyn polydat::Kernel + 'static)>`
 note: required by a bound in `HeldKernel`
   --> $WORKSPACE/crates/polydat-core/src/kernel/assign.rs
    |

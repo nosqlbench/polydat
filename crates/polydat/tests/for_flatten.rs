@@ -10,6 +10,7 @@
 
 use polydat::dsl::compile_polydat_interpreter;
 use polydat::iteration::comprehension::cardinality::CardinalityClass;
+use polydat::kernel::Kernel as _;
 
 fn traversed(src: &str) -> Vec<u64> {
     let mut k = compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
