@@ -49,7 +49,7 @@ fn an_assigned_input_keeps_its_value_across_cycles() {
         "3",
         "--emit",
         "map",
-        "--outputs",
+        "--emit-outputs",
         "cycle,n",
         "-q",
         "cycle=3",
@@ -64,7 +64,7 @@ fn an_assigned_input_keeps_its_value_across_cycles() {
         "3",
         "--emit",
         "map",
-        "--outputs",
+        "--emit-outputs",
         "cycle,n",
         "-q",
     ]);
@@ -89,7 +89,7 @@ fn jsonl_rows_carry_typed_values() {
         "2",
         "--emit",
         "jsonl",
-        "--outputs",
+        "--emit-outputs",
         "cycle,f,s,b",
         "-q",
     ]);
@@ -126,7 +126,7 @@ fn a_negated_zero_is_emitted_as_negative_zero_on_every_engine() {
             "1",
             "--emit",
             "jsonl",
-            "--outputs",
+            "--emit-outputs",
             "z,n,f",
             "--engine",
             engine,
@@ -176,7 +176,7 @@ fn a_jsonl_row_writes_a_non_finite_float_as_null() {
                 "1",
                 "--emit",
                 "jsonl",
-                "--outputs",
+                "--emit-outputs",
                 "x,v,j,t",
                 "--engine",
                 engine,
@@ -229,7 +229,7 @@ fn every_engine_emits_the_same_rows() {
             "1",
             "--emit",
             "map",
-            "--outputs",
+            "--emit-outputs",
             "cycle,f,s,n,t",
             "--engine",
             engine,
@@ -260,7 +260,7 @@ fn every_engine_emits_the_same_rows() {
         "1",
         "--emit",
         "map",
-        "--outputs",
+        "--emit-outputs",
         "cycle,f,s,n,t",
         "--engine",
         "interpreter",
@@ -282,7 +282,7 @@ fn every_engine_emits_the_same_rows() {
         "1",
         "--emit",
         "map",
-        "--outputs",
+        "--emit-outputs",
         "cycle,f,s,n,t",
         "--engine",
         "interpreter",
@@ -301,7 +301,7 @@ fn every_engine_emits_the_same_rows() {
         "1",
         "--emit",
         "map",
-        "--outputs",
+        "--emit-outputs",
         "cycle,f,s,n,t",
         "--engine",
         "closures",
@@ -355,6 +355,7 @@ fn stats_and_timing_name_the_run_engine() {
         "--cycles",
         "2",
         "--timing",
+        "--report",
         "json",
         "-q",
     ]);
@@ -367,7 +368,7 @@ fn stats_and_timing_name_the_run_engine() {
         "check",
         path.to_str().unwrap(),
         "--stats",
-        "--format",
+        "--report",
         "json",
     ]);
     assert!(ok);
@@ -392,7 +393,7 @@ fn stats_and_timing_name_the_run_engine() {
             "check",
             path.to_str().unwrap(),
             "--stats",
-            "--format",
+            "--report",
             "json",
         ];
         all.extend_from_slice(args);
@@ -713,7 +714,7 @@ fn a_node_that_takes_none_answers_alike_on_every_engine() {
             engine,
             "--emit",
             "jsonl",
-            "--outputs",
+            "--emit-outputs",
             "s,t,j",
         ]);
         assert!(ok, "{engine}: {stdout}{stderr}");
@@ -743,7 +744,7 @@ fn a_node_that_takes_none_answers_alike_on_every_engine() {
             engine,
             "--emit",
             "jsonl",
-            "--outputs",
+            "--emit-outputs",
             "s,t,j",
         ]);
         assert!(ok, "{engine}: {stdout}{stderr}");
@@ -876,7 +877,7 @@ fn every_engine_emits_one_row_per_cycle_whatever_changed() {
             "2",
             "--emit",
             "jsonl",
-            "--outputs",
+            "--emit-outputs",
             "z",
             "--engine",
             engine,
@@ -896,7 +897,7 @@ fn every_engine_emits_one_row_per_cycle_whatever_changed() {
 /// `input_variance.rs`.
 #[test]
 fn explain_inputs_prints_the_type_each_engine_reports() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile};
     use polydat::{Engine, JitMode, Provenance};
     let program = "input cycle: u64\nextern n: dyn = 5\nextern m: u64 = 2\nextern s: str = \"a\"\ny := mod(n, 3) + m\nt := \"{s}-{cycle}\"\n";
     let path = write_temp("explain_inputs", program);
@@ -907,12 +908,8 @@ fn explain_inputs_prints_the_type_each_engine_reports() {
             "native" => Engine::Native(Provenance::Auto),
             _ => Engine::PureNative(Provenance::Auto),
         };
-        let options = CompileOptions {
-            engine,
-            ..CompileOptions::default()
-        };
-        let kernel = compile_polydat_kernel_with_options(program, &options, None)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let options = CompileOptions::default().engine(engine);
+        let kernel = compile(program, &options).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (ok, stdout, stderr) = run_binary(&[
             "explain",
             path.to_str().unwrap(),
@@ -961,7 +958,14 @@ fn field(row: &str, key: &str) -> u64 {
 fn traverse_on(file: &str, engine: &str, outputs: &str, args: &[&str]) -> (Vec<String>, String) {
     let mut all = vec!["run", file];
     all.extend(args);
-    all.extend(["--engine", engine, "--emit", "jsonl", "--outputs", outputs]);
+    all.extend([
+        "--engine",
+        engine,
+        "--emit",
+        "jsonl",
+        "--emit-outputs",
+        outputs,
+    ]);
     let (ok, stdout, stderr) = run_binary(&all);
     assert!(ok, "{engine} {args:?}: {stdout}{stderr}");
     (rows(&stdout), stderr)
@@ -1201,11 +1205,14 @@ fn a_tile_projection_reads_its_scope_and_binds_partitions_on_every_engine() {
 }
 
 /// Emitted rows write an `f32` or `f16` output as the float it holds,
-/// in every format and in a tile, on every engine in each provenance
-/// mode it has, and so does a traversal's row when nothing is emitted
-/// (type_system.md §2.3). The values have no exact short decimal, a
-/// sign, an infinity and a `NaN`, which are written as an `f64`'s are,
-/// and an unset one is written as an unset `f64` is.
+/// as the shortest text that reads back as it at its own width, in
+/// every format and in a tile, on every engine in each provenance mode
+/// it has, and so does a traversal's row when nothing is emitted
+/// (type_system.md §2.3, §3.5). The values are the narrow floats
+/// nearest 0.1, which the `f64` holding each writes with every digit
+/// the widening keeps and which are written `0.1`; a sign, an infinity
+/// and a `NaN`, which are written as an `f64`'s are; and an unset one,
+/// written as an unset `f64` is.
 #[test]
 fn emitted_narrow_floats_are_their_numbers_on_every_engine() {
     let program = "input cycle: u64\n\
@@ -1220,8 +1227,8 @@ fn emitted_narrow_floats_are_their_numbers_on_every_engine() {
                    tile t : json := { \"a\": ${a}, \"b\": ${b: f32}, \"h\": ${h} }\n";
     let path = write_temp("narrow_floats", program);
     let file = path.to_str().unwrap();
-    let a = f64::from(0.1f32);
-    let h = half::f16::from_f64(0.1).to_f64();
+    // What the narrow floats nearest 0.1 are written as.
+    let (a, h) = (0.1f64, 0.1f64);
     let mut runs: Vec<Vec<&str>> = vec![
         vec!["--engine", "interpreter"],
         vec!["--engine", "interpreter", "--cones", "off"],
@@ -1241,7 +1248,7 @@ fn emitted_narrow_floats_are_their_numbers_on_every_engine() {
         let emitted = |format: &str, outputs: &str| -> Vec<String> {
             let mut args = vec!["run", file, "--cycles", "1", "--emit", format, "-q"];
             if !outputs.is_empty() {
-                args.extend(["--outputs", outputs]);
+                args.extend(["--emit-outputs", outputs]);
             }
             args.extend(["i=-inf", "z=NaN"]);
             args.extend(run.iter().copied());

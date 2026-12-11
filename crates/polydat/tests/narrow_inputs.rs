@@ -22,7 +22,7 @@
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::boundary_adapter;
 use polydat::convert::{ConvertRefusal, to_port};
-use polydat::dsl::compile::{CompileOptions, InputVariance, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, InputVariance, compile};
 use polydat::kernel::{RefusedValue, WriteError, bind_under, propagate_inputs};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
@@ -57,13 +57,11 @@ fn engines() -> Vec<Engine> {
 /// as an extern whose type was inferred, which the setting then opens
 /// or leaves. `None` is an engine that does not have the mode.
 fn build(src: &str, engine: Engine, variance: Option<InputVariance>) -> Option<Box<dyn Kernel>> {
-    let options = CompileOptions {
-        engine,
-        input_variance: variance.unwrap_or(InputVariance::Fixed),
-        inferred_externs: variance.iter().map(|_| "d".to_string()).collect(),
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default()
+        .engine(engine)
+        .input_variance(variance.unwrap_or(InputVariance::Fixed))
+        .inferred_externs(variance.iter().map(|_| "d"));
+    match compile(src, &options) {
         Ok(k) => Some(k),
         // The interpreter has no provenance mode to lack, and every
         // compiled engine has `Raw`.
@@ -487,17 +485,14 @@ fn to_port_refuses_a_carrier_out_of_range_in_the_adapter_s_words() {
 fn a_binder_copy_into_a_narrow_input_is_held_to_its_range() {
     let child_src = "extern limit: u8\nout := __u8_to_u64(limit)\n";
     let child = |engine: Engine, inferred: bool| {
-        let options = CompileOptions {
-            engine,
-            inferred_externs: if inferred {
+        let options = CompileOptions::default()
+            .engine(engine)
+            .inferred_externs(if inferred {
                 vec!["limit".to_string()]
             } else {
                 Vec::new()
-            },
-            ..CompileOptions::default()
-        };
-        compile_polydat_kernel_with_options(child_src, &options, None)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            });
+        compile(child_src, &options).unwrap_or_else(|e| panic!("{engine}: {e}"))
     };
     let parent = |engine: Engine, limit: u64| {
         build(&format!("extern limit: u64 = {limit}\n"), engine, None)
@@ -579,13 +574,10 @@ fn a_binder_conversion_into_an_inferred_input_is_held_to_its_range() {
         let declared = PortType::from_keyword(ty).expect("a type");
         let child_src = format!("extern d: {ty}\nout := {read}\n");
         let child = |engine: Engine| {
-            let options = CompileOptions {
-                engine,
-                inferred_externs: vec!["d".to_string()],
-                ..CompileOptions::default()
-            };
-            compile_polydat_kernel_with_options(&child_src, &options, None)
-                .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            let options = CompileOptions::default()
+                .engine(engine)
+                .inferred_externs(vec!["d".to_string()]);
+            compile(&child_src, &options).unwrap_or_else(|e| panic!("{engine}: {e}"))
         };
         let parent = |engine: Engine, value: &str| {
             build(&format!("{parent_decl}{value}\n"), engine, None)
@@ -749,9 +741,9 @@ fn a_cell_of_a_wider_type_is_not_bound_to_a_narrow_input() {
                 child_engine,
             )
             .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            wide.set_inputs(&[6]);
+            wide.put_coordinates(&[6]);
             assert_eq!(wide.pull("total"), Value::U64(256), "{pair}");
-            reads_wide.set_inputs(&[0]);
+            reads_wide.put_coordinates(&[0]);
             assert_eq!(reads_wide.pull("out"), Value::U64(256), "{pair}");
 
             // A `shared` binding of a wider type.
@@ -779,10 +771,10 @@ fn a_cell_of_a_wider_type_is_not_bound_to_a_narrow_input() {
                 child_engine,
             )
             .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            narrow.set_inputs(&[255]);
+            narrow.put_coordinates(&[255]);
             assert_eq!(narrow.pull("total"), Value::U64(255), "{pair}");
             for child in [&mut same_type, &mut wider] {
-                child.set_inputs(&[0]);
+                child.put_coordinates(&[0]);
                 assert_eq!(child.pull("out"), Value::U64(255), "{pair}");
             }
         }
@@ -808,7 +800,7 @@ fn an_input_default_is_held_to_the_declared_type_at_the_build() {
         asm
     };
     for engine in engines() {
-        let mut k = match program(Value::U64(255)).compile_with(engine) {
+        let mut k = match program(Value::U64(255)).compile(engine) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
@@ -821,7 +813,7 @@ fn an_input_default_is_held_to_the_declared_type_at_the_build() {
             ),
             (Value::F64(1.0), "type mismatch writing to slot 'd'"),
         ] {
-            match program(default.clone()).compile_with(engine) {
+            match program(default.clone()).compile(engine) {
                 Err(e) => assert!(
                     e.to_string().contains(expected),
                     "{engine}: default {default:?}: {e}"
@@ -832,7 +824,7 @@ fn an_input_default_is_held_to_the_declared_type_at_the_build() {
     }
 }
 
-/// A coordinate is a `u64`: `set_inputs` positions it with one, and it
+/// A coordinate is a `u64`: `put_coordinates` positions it with one, and it
 /// holds no value of another type. Declared `u64` or left untyped it
 /// builds; declared anything else it is refused at the build, on every
 /// engine and under every `input_variance` setting, naming it and the
@@ -864,12 +856,10 @@ fn a_coordinate_is_declared_u64_or_not_at_all() {
             InputVariance::Warn,
             InputVariance::Info,
         ] {
-            let options = CompileOptions {
-                engine,
-                input_variance: variance,
-                ..CompileOptions::default()
-            };
-            let compile = |src: &str| compile_polydat_kernel_with_options(src, &options, None);
+            let options = CompileOptions::default()
+                .engine(engine)
+                .input_variance(variance);
+            let compile = |src: &str| compile(src, &options);
             let about = format!("{engine} {variance:?}");
             // An engine without this provenance mode refuses everything.
             let mut k = match compile("input cycle: u64\ninput d: u64\nout := u64_add(d, 1)\n") {
@@ -877,11 +867,11 @@ fn a_coordinate_is_declared_u64_or_not_at_all() {
                 Err(KernelError::Refused { .. }) => continue,
                 Err(e) => panic!("{about}: {e}"),
             };
-            k.set_inputs(&[1, 256]);
+            k.put_coordinates(&[1, 256]);
             assert_eq!(k.pull("out"), Value::U64(257), "{about}");
             let mut k = compile("input cycle: u64\ninput d\nout := u64_add(d, 1)\n")
                 .unwrap_or_else(|e| panic!("{about}: {e}"));
-            k.set_inputs(&[1, u64::MAX - 1]);
+            k.put_coordinates(&[1, u64::MAX - 1]);
             assert_eq!(k.pull("out"), Value::U64(u64::MAX), "{about}");
 
             for (ty, read) in typed {

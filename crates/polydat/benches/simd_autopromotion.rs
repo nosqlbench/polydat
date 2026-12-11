@@ -69,10 +69,13 @@ fn vector_graph_source(depth: usize) -> String {
 }
 
 fn compile_raw(source: &str) -> Box<dyn polydat::SlotKernel> {
-    polydat::dsl::compile::compile_polydat_to_assembler(source)
-        .expect("assemble benchmark graph")
-        .compile_slots(polydat::Engine::PureNative(polydat::Provenance::Raw))
-        .expect("benchmark graph must lower completely to P3")
+    polydat::dsl::compile::compile_to_assembler(
+        source,
+        &polydat::dsl::compile::CompileOptions::default(),
+    )
+    .expect("assemble benchmark graph")
+    .compile_slots(polydat::Engine::PureNative(polydat::Provenance::Raw))
+    .expect("benchmark graph must lower completely to P3")
 }
 
 fn scalar_oracle(depth: usize, mut value: i32) -> i32 {
@@ -98,7 +101,7 @@ fn bench_scalar_p3(
     group.bench_with_input(BenchmarkId::new("scalar_p3", burst), &burst, |b, _| {
         b.iter(|| {
             for value in &mut output {
-                kernel.eval(&[ordinal, FACTOR, ADDEND]);
+                kernel.eval_coords(&[ordinal, FACTOR, ADDEND]);
                 *value = kernel.word_at(0) as u32 as i32;
                 ordinal = ordinal.wrapping_add(1);
             }
@@ -116,7 +119,7 @@ fn bench_offset_simd_p3(
     let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
     let vector = move |lanes: [i32; 4]| {
         let input = Bits128::from_lanes_i32(lanes);
-        kernel.eval(&[input.0[0], input.0[1], FACTOR, ADDEND]);
+        kernel.eval_coords(&[input.0[0], input.0[1], FACTOR, ADDEND]);
         kernel.register_at(0).lanes_i32()
     };
     let scalar = move |value| scalar_oracle(depth, value);

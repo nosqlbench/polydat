@@ -1,7 +1,7 @@
 error[E0624]: method `state` is private
-  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:14:7
+  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:16:7
    |
-14 |     k.state().set_input(1, Value::Str("not a u64".into()));
+16 |     k.state().set_input(1, Value::Str("not a u64".into()));
    |       ^^^^^ private method
    |
   ::: $WORKSPACE/crates/polydat-core/src/kernel/state.rs
@@ -10,9 +10,9 @@ error[E0624]: method `state` is private
    |     --------------------------------------------------- private method defined here
 
 error[E0624]: method `state_ref` is private
-  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:15:15
+  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:17:15
    |
-15 |     let _ = k.state_ref();
+17 |     let _ = k.state_ref();
    |               ^^^^^^^^^ private method
    |
   ::: $WORKSPACE/crates/polydat-core/src/kernel/state.rs
@@ -21,9 +21,9 @@ error[E0624]: method `state_ref` is private
    |     ----------------------------------------------- private method defined here
 
 error[E0624]: method `create_state` is private
-  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:16:25
+  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:18:25
    |
-16 |     let _ = k.program().create_state();
+18 |     let _ = k.program().create_state();
    |                         ^^^^^^^^^^^^ private method
    |
   ::: $WORKSPACE/crates/polydat-core/src/kernel/program.rs
@@ -31,29 +31,16 @@ error[E0624]: method `create_state` is private
    |     pub(crate) fn create_state(&self) -> PolydatState {
    |     ------------------------------------------------- private method defined here
 
-error[E0277]: the trait bound `usize: WireKey` is not satisfied
-  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:17:24
+error[E0308]: mismatched types
+  --> tests/ui/index_seal/the_raw_state_is_the_crate_s_own.rs:19:27
    |
-17 |     let _ = k.get_wire(1usize);
-   |               -------- ^^^^^^ the trait `WireKey` is not implemented for `usize`
+19 |     let _ = k.input_value(1usize);
+   |               ----------- ^^^^^^ expected `&str`, found `usize`
    |               |
-   |               required by a bound introduced by this call
+   |               arguments to this method are incorrect
    |
-help: the following other types implement trait `WireKey`
+note: method defined here
   --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
    |
-   | impl WireKey for &str {
-   | ^^^^^^^^^^^^^^^^^^^^^ `&str`
-...
-   | impl WireKey for String {
-   | ^^^^^^^^^^^^^^^^^^^^^^^ `std::string::String`
-...
-   | impl WireKey for &String {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^ `&std::string::String`
-note: required by a bound in `get_wire`
-  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
-   |
-   | pub trait Dataflow: Metadata {
-...
-   |     fn get_wire<W: WireKey>(&self, key: W) -> Option<Value>;
-   |                    ^^^^^^^ required by this bound in `Dataflow::get_wire`
+   |     fn input_value(&self, name: &str) -> Option<Value>;
+   |        ^^^^^^^^^^^

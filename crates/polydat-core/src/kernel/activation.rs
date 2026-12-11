@@ -127,8 +127,9 @@ pub struct Activation<K = Box<dyn Kernel>> {
     /// Position of this activation's tuple in the traversal's dispense
     /// order: what [`TraversalStream::activation`] takes.
     pub index: usize,
-    /// The tuple, in element order.
-    pub coords: Vec<(String, Value)>,
+    /// The tuple this activation was made for: each iteration
+    /// variable's binding, in element order.
+    pub bindings: Vec<(String, Value)>,
     /// A fresh kernel over the body's shared program.
     pub kernel: K,
     /// The narrowest cursor slice, when the body declares a cursor.
@@ -139,7 +140,7 @@ impl std::fmt::Debug for Activation<PolydatKernel> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Activation")
             .field("index", &self.index)
-            .field("coords", &self.coords)
+            .field("bindings", &self.bindings)
             .field("cursor", &self.cursor)
             .field("program_nodes", &self.kernel.program().node_count())
             .finish()
@@ -150,7 +151,7 @@ impl std::fmt::Debug for Activation<Box<dyn Kernel>> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Activation")
             .field("index", &self.index)
-            .field("coords", &self.coords)
+            .field("bindings", &self.bindings)
             .field("cursor", &self.cursor)
             .field("engine", &self.kernel.engine())
             .finish()
@@ -167,9 +168,13 @@ impl<K> Activation<K> {
         }
     }
 
-    /// The value of one coordinate.
-    pub fn coord(&self, name: &str) -> Option<&Value> {
-        self.coords.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    /// The value one iteration variable is bound to in this
+    /// activation's tuple.
+    pub fn binding(&self, name: &str) -> Option<&Value> {
+        self.bindings
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
     }
 }
 
@@ -203,7 +208,7 @@ impl Activation<Box<dyn Kernel>> {
     ///
     /// As [`Activation::cycle`].
     pub fn cycle(&mut self, i: u64) -> &mut dyn Kernel {
-        self.kernel.set_inputs(&[i]);
+        self.kernel.put_coordinates(&[i]);
         if let Some(slice) = &self.cursor {
             put_cursor_ordinal(self.kernel.as_mut(), slice, i);
         }
@@ -230,7 +235,7 @@ impl Activation<PolydatKernel> {
     /// When the body declares the cursor's `__ordinal` slot itself with
     /// a type a `u64` is not a stored form of.
     pub fn cycle(&mut self, i: u64) -> &mut PolydatKernel {
-        self.kernel.set_inputs(&[i]);
+        self.kernel.put_coordinates(&[i]);
         if let Some(slice) = &self.cursor {
             put_cursor_ordinal(&mut self.kernel, slice, i);
         }
@@ -356,7 +361,7 @@ impl TraversalStream {
         kernel.init().map_err(ActivationError::Kernel)?;
         Ok(Activation {
             index,
-            coords: tuple,
+            bindings: tuple,
             kernel,
             cursor,
         })

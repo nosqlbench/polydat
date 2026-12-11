@@ -9,7 +9,8 @@
 //! it the same way, to the byte: no engine names a source location of
 //! its own, since native code that fails in an inline check has none.
 
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile_to_assembler;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 fn engines() -> Vec<Engine> {
@@ -52,9 +53,10 @@ fn failure_with(
     mode: JitMode,
     drive: &dyn Fn(&mut dyn Kernel),
 ) -> Option<String> {
-    let mut asm = compile_polydat_to_assembler(src).expect("the program compiles");
+    let mut asm =
+        compile_to_assembler(src, &CompileOptions::default()).expect("the program compiles");
     asm.set_jit_mode(mode);
-    let mut k = match asm.compile_with(engine) {
+    let mut k = match asm.compile(engine) {
         Ok(k) => k,
         Err(KernelError::Refused { .. }) => return None,
         Err(e) => panic!("{engine}: {e}"),
@@ -102,7 +104,7 @@ fn a_predicate_violation_reads_the_same_on_every_engine() {
         "input cycle: u64\ndoubled := mul(cycle, 2)\nchecked := assert_in_range(doubled, 0, 5)\n";
     assert_same_failure(
         src,
-        &|k| k.set_inputs(&[10]),
+        &|k| k.put_coordinates(&[10]),
         &[
             "assert_in_range",
             "↳ in node `assert_in_range` (output checked)",
@@ -117,7 +119,7 @@ fn a_string_coercion_failure_reads_the_same_on_every_engine() {
     assert_same_failure(
         src,
         &|k| {
-            k.set_inputs(&[3]);
+            k.put_coordinates(&[3]);
             k.set_input("s", polydat::ast::Value::Str("twelve".into()))
                 .expect("s is an extern");
         },
@@ -133,7 +135,7 @@ fn a_string_coercion_failure_reads_the_same_on_every_engine() {
 fn the_attribution_names_the_context_and_the_original_message() {
     let src = "input cycle: u64\nchecked := assert_in_range(cycle, 0, 5)\n";
     for engine in engines() {
-        let Some(got) = failure(src, engine, &|k| k.set_inputs(&[7])) else {
+        let Some(got) = failure(src, engine, &|k| k.put_coordinates(&[7])) else {
             continue;
         };
         let first = got.lines().next().unwrap_or("");
@@ -161,7 +163,7 @@ fn a_cone_names_the_member_that_failed() {
         src,
         Engine::Interpreter(JitMode::Force),
         JitMode::Force,
-        &|k| k.set_inputs(&[10]),
+        &|k| k.put_coordinates(&[10]),
     )
     .expect("the interpreter runs everything");
     for e in [
@@ -176,7 +178,7 @@ fn a_cone_names_the_member_that_failed() {
         src,
         Engine::Native(Provenance::Auto),
         JitMode::Force,
-        &|k| k.set_inputs(&[10]),
+        &|k| k.put_coordinates(&[10]),
     )
     .expect("native code runs everything");
     assert_eq!(
@@ -200,9 +202,9 @@ fn a_fold_failure_reads_the_same_on_every_engine() {
     let mut seen: Vec<(String, String)> = Vec::new();
 
     for engine in engines() {
-        let outcome = compile_polydat_to_assembler(src)
+        let outcome = compile_to_assembler(src, &CompileOptions::default())
             .expect("it assembles")
-            .compile_with(engine);
+            .compile(engine);
         let msg = match outcome {
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => e.to_string(),
@@ -271,7 +273,10 @@ fn inverted_literal_clamp_bounds_are_refused_on_every_engine() {
         ),
     ] {
         for (engine, mode) in clamp_engines() {
-            let msg = match polydat::dsl::compile::compile_polydat_with(src, engine) {
+            let msg = match polydat::dsl::compile::compile(
+                src,
+                &polydat::dsl::compile::CompileOptions::default().engine(engine),
+            ) {
                 Ok(_) => panic!("{engine} ({mode:?}) built inverted bounds:\n{src}"),
                 Err(e) => e.to_string(),
             };
@@ -297,12 +302,13 @@ fn ordered_clamp_bounds_answer_alike_on_every_engine() {
     for cycle in [0u64, 30, 100] {
         let mut want: Option<Vec<String>> = None;
         for (engine, mode) in clamp_engines() {
-            let mut asm = compile_polydat_to_assembler(src).expect("the program compiles");
+            let mut asm = compile_to_assembler(src, &CompileOptions::default())
+                .expect("the program compiles");
             asm.set_jit_mode(mode);
             let mut k = asm
-                .compile_with(engine)
+                .compile(engine)
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let got: Vec<String> = ["a", "b", "c", "d", "e"]
                 .iter()
                 .map(|o| format!("{:?}", k.pull(o)))
@@ -370,10 +376,10 @@ fn a_directly_built_clamp_with_inverted_bounds_fails_alike_on_every_engine() {
             let mut asm = build();
             asm.set_jit_mode(mode);
             let mut k = asm
-                .compile_with(engine)
+                .compile(engine)
                 .unwrap_or_else(|e| panic!("{label} on {engine}: {e}"));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                k.set_inputs(&[3]);
+                k.put_coordinates(&[3]);
                 k.pull("out")
             }));
             let got = match r {
@@ -432,8 +438,11 @@ fn first_failure(
     drive: &dyn Fn(&mut dyn Kernel),
     read: &dyn Fn(&mut dyn Kernel),
 ) -> String {
-    let mut k = polydat::dsl::compile::compile_polydat_with(src, engine)
-        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    let mut k = polydat::dsl::compile::compile(
+        src,
+        &polydat::dsl::compile::CompileOptions::default().engine(engine),
+    )
+    .unwrap_or_else(|e| panic!("{engine}: {e}"));
     drive(&mut *k);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&mut *k)));
     match r {
@@ -472,7 +481,7 @@ fn of_two_failures_every_engine_reports_the_first_in_canonical_order() {
             Value::VecF64(polydat::ast::SliceArc::from_vec(vec![1.0, 2.0])),
         )
         .unwrap();
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
     };
     let reads: [Read; 4] = [
         ("a pull of x", &|k| {
@@ -515,7 +524,7 @@ fn of_two_failing_chains_every_engine_reports_the_first_declared() {
         a := to_i64(hash(cycle) % 2 + s + 1)\n\
         b := to_i64(cycle + s)\n\
         c := b + a\n";
-    let drive = |k: &mut dyn Kernel| k.set_inputs(&[5]);
+    let drive = |k: &mut dyn Kernel| k.put_coordinates(&[5]);
     let reads: [Read; 2] = [
         ("a pull of c", &|k| {
             let _ = k.pull("c");

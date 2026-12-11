@@ -10,7 +10,7 @@
 
 use polydat::ast::PortType;
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::dsl::factory::{BuildContext, ConstArg, build_node};
 use polydat::kernel::instance_hash_of;
 use polydat::kernel::subcontext::PolydatMatter;
@@ -33,7 +33,7 @@ fn every_engine() -> Vec<Engine> {
 }
 
 fn build(src: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
+    compile(src, &CompileOptions::default().engine(engine))
         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
 }
 
@@ -167,8 +167,12 @@ fn different_programs_hash_differently_on_every_engine() {
 fn the_instance_hash_chains_canonical_hashes_from_any_engine() {
     let child_src = "input cycle: u64\nconst y := 42\n";
     let parent_src = "input cycle: u64\nconst ds := \"v1\"\n";
-    let child = polydat::dsl::compile_polydat_interpreter(child_src).unwrap();
-    let parent = polydat::dsl::compile_polydat_interpreter(parent_src).unwrap();
+    let child =
+        polydat::dsl::compile_interpreter(child_src, &polydat::dsl::CompileOptions::default())
+            .unwrap();
+    let parent =
+        polydat::dsl::compile_interpreter(parent_src, &polydat::dsl::CompileOptions::default())
+            .unwrap();
     let from_programs = child.program().instance_hash(&[parent.program().as_ref()]);
     for engine in every_engine() {
         let own = build(child_src, engine).canonical_hash();
@@ -306,7 +310,7 @@ fn a_hand_built_graph_hashes_as_the_program_that_spells_it() {
     // and differs until then.
     for engine in every_engine() {
         let without = hand_built(1000)
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"))
             .canonical_hash();
         assert_ne!(without, from_source, "{engine}");
@@ -319,7 +323,7 @@ fn a_hand_built_graph_hashes_as_the_program_that_spells_it() {
         );
         asm.add_output("cycle", WireRef::node("__port_cycle"));
         let spelled = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"))
             .canonical_hash();
         assert_eq!(spelled, from_source, "{engine}");
@@ -337,7 +341,7 @@ fn a_hand_built_graph_hashes_as_the_program_that_spells_it() {
 #[cfg(feature = "bench-tiers")]
 mod raw {
     use super::*;
-    use polydat::dsl::compile::compile_polydat_to_assembler;
+    use polydat::dsl::compile::compile_to_assembler;
 
     fn raw_hashes(asm: impl Fn() -> PolydatAssembler) -> Vec<(&'static str, [u8; 32])> {
         let mut all = vec![(
@@ -368,8 +372,9 @@ mod raw {
     fn a_raw_built_program_hashes_as_the_same_program_through_the_dsl() {
         for src in PROGRAMS.iter().filter(|src| !src.contains("for ")) {
             let reference = build(src, Engine::Interpreter(JitMode::Off)).canonical_hash();
-            for (tier, hash) in raw_hashes(|| compile_polydat_to_assembler(src).expect("assemble"))
-            {
+            for (tier, hash) in raw_hashes(|| {
+                compile_to_assembler(src, &CompileOptions::default()).expect("assemble")
+            }) {
                 assert_eq!(hash, reference, "{tier}\n{src}");
             }
         }
@@ -385,7 +390,7 @@ mod raw {
         }
         // The same graph on every raw tier and on the normal path.
         let normal = hand_built(1000)
-            .compile_with(Engine::Closures(Provenance::Auto))
+            .compile(Engine::Closures(Provenance::Auto))
             .expect("closures")
             .canonical_hash();
         for (tier, hash) in &a {

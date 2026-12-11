@@ -9,7 +9,7 @@
 //! intermediate would just be noise.
 
 fn main() {
-    let mut kernel = polydat::dsl::compile_polydat_kernel(
+    let mut kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
 
@@ -26,13 +26,14 @@ fn main() {
         // not Bool, by convention.
         bucket := select_u64(u64_lt(user_id, 500000), 0, 1)
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
 
     println!("cycle  user_id  word     bucket");
     println!("-----  -------  -------  ------");
     for cycle in 0..5u64 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let uid = kernel.pull("user_id").as_u64();
         let word = kernel.pull("word").as_str().to_string();
         let bucket = kernel.pull("bucket").as_u64();

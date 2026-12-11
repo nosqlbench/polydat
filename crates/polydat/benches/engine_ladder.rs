@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use polydat::compile::assembly::PolydatAssembler;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::{JitMode, SlotReader};
 
 const GRAPH: &str = include_str!("../examples/engine_ladder.polydat");
@@ -20,7 +20,8 @@ const TENANT_SEED: u64 = 0x5445_4e41_4e54;
 const OPERATION_SEED: u64 = 0x4f50_4552_4154_494f;
 
 fn assembler() -> PolydatAssembler {
-    compile_polydat_to_assembler(GRAPH).expect("engine-ladder graph must assemble")
+    compile_to_assembler(GRAPH, &CompileOptions::default())
+        .expect("engine-ladder graph must assemble")
 }
 
 fn bench_engine_ladder(c: &mut Criterion) {
@@ -32,16 +33,18 @@ fn bench_engine_ladder(c: &mut Criterion) {
 
     let mut p1_asm = assembler();
     p1_asm.set_jit_mode(JitMode::Off);
-    let mut p1 = p1_asm.compile().expect("P1 compilation must succeed");
+    let mut p1 = p1_asm
+        .compile_interpreter()
+        .expect("P1 compilation must succeed");
     let mut p1 = polydat::kernel::Accessor::bind(&mut p1 as &mut dyn polydat::Kernel, &OUTPUTS)
         .expect("P1 output must resolve");
     group.bench_function("p1_interpreter", |b| {
         let mut cycle = 1u64;
         b.iter(|| {
             p1.kernel()
-                .set_inputs(&[cycle, TENANT_SEED, OPERATION_SEED]);
+                .put_coordinates(&[cycle, TENANT_SEED, OPERATION_SEED]);
             for position in 0..OUTPUTS.len() {
-                black_box(p1.read_at(position).as_u64());
+                black_box(p1.pull_at(position).as_u64());
             }
             cycle = cycle.wrapping_add(1);
         });
@@ -70,7 +73,7 @@ fn bench_engine_ladder(c: &mut Criterion) {
             group.bench_function($name, |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
-                    typed.eval(&[cycle, TENANT_SEED, OPERATION_SEED]);
+                    typed.eval_coords(&[cycle, TENANT_SEED, OPERATION_SEED]);
                     for position in 0..OUTPUTS.len() {
                         black_box(typed.word_at(position));
                     }
@@ -83,7 +86,7 @@ fn bench_engine_ladder(c: &mut Criterion) {
             group.bench_function(concat!($name, "_dyn"), |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
-                    boxed.eval(&[cycle, TENANT_SEED, OPERATION_SEED]);
+                    boxed.eval_coords(&[cycle, TENANT_SEED, OPERATION_SEED]);
                     for position in 0..OUTPUTS.len() {
                         black_box(boxed.word_at(position));
                     }
@@ -158,7 +161,10 @@ fn bench_conversions(c: &mut Criterion) {
     group.sample_size(60);
     group.warm_up_time(Duration::from_secs(2));
     group.measurement_time(Duration::from_secs(3));
-    let asm = || compile_polydat_to_assembler(CONVERSIONS).expect("conversion graph must assemble");
+    let asm = || {
+        compile_to_assembler(CONVERSIONS, &CompileOptions::default())
+            .expect("conversion graph must assemble")
+    };
 
     macro_rules! rung {
         ($name:literal, $kernel:expr) => {
@@ -167,7 +173,7 @@ fn bench_conversions(c: &mut Criterion) {
             group.bench_function($name, |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
-                    k.eval(&[cycle]);
+                    k.eval_coords(&[cycle]);
                     for position in 0..CONVERSION_OUTPUTS.len() {
                         black_box(k.word_at(position));
                     }

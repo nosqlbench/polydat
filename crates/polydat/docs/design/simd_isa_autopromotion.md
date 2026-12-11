@@ -301,8 +301,8 @@ There are two supported SIMD execution forms:
   (`input packet: reg_i32x4`), which is a coordinate kind of its own
   ([input_variance.md](input_variance.md) §3) and runs on all four engines.
   A host positions it in the flat coordinate form, two `u64` values per
-  word with the low limb first, through `Kernel::set_inputs` or the slot
-  surface's `eval_at`, which on a compiled kernel are the buffer's leading
+  word with the low limb first, through `Kernel::put_coordinates` or the slot
+  surface's `eval_coords`, which on a compiled kernel are the buffer's leading
   slots written as they are given; or it puts the word alone through an
   `Assigner` bound to it (`put_register_at`). A register-typed input is always a coordinate
   here: a register-typed `extern` has no compiled form
@@ -350,23 +350,24 @@ providing those semantics.
 
 ### 6.1 Explicit compilation
 
-Neither `compile_with(Engine)`, for any of the four engines, nor
+Neither `PolydatAssembler::compile(Engine)`, for any of the four engines, nor
 `Kernel::pull` selects scalar-flow SIMD promotion; a caller requests it
 explicitly through the entry point below.
 
-The public DSL entry point is:
+The entry point is the assembler's, after `compile_to_assembler`:
 
 ```rust,ignore
-compile_polydat_tier1_simd_ordinal(source, driving_input, output)
-    -> Result<Tier1SimdExecutor, String>
+compile_to_assembler(source, &CompileOptions::default())?
+    .try_compile_tier1_simd_ordinal(driving_input, output)
+    -> Result<Tier1SimdExecutor, KernelError>
 ```
 
 It compiles `source` for promoted execution of one output. `driving_input`
 names the `u64` input whose value is the ordinal, and `output` names the
 output to compute. On success it returns a `Tier1SimdExecutor`, which the
 caller feeds leases and drains results from (§6.3); if any condition of §5
-fails, it returns an error message and nothing else changes. The
-corresponding assembler entry point is `try_compile_tier1_simd_ordinal`.
+fails, it returns `KernelError::Refused` naming the condition, and
+nothing else changes.
 Compilation follows this fixed sequence:
 
 ```mermaid

@@ -35,12 +35,14 @@ fn main() {
     asm.add_output("reading", WireRef::node_port("decompose", 2));
     asm.add_output("region_code", WireRef::node("region_code"));
 
-    let mut kernel = asm.compile_kernel().expect("assembly failed");
+    let mut kernel = asm
+        .compile(polydat::Engine::default())
+        .expect("assembly failed");
 
     println!("cycle     region  device  reading  region_code");
     println!("--------  ------  ------  -------  -----------");
     for cycle in [0, 1, 50, 100, 10000, 100000] {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         println!(
             "{cycle:>8}  {:>6}  {:>6}  {:>7}  {:>11}",
             kernel.pull("region").as_u64(),

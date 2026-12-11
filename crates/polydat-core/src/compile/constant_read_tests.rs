@@ -51,8 +51,11 @@ const SOURCE: &str = "input cycle: u64\n\
 #[test]
 fn a_constant_output_s_read_runs_no_step_on_every_engine() {
     for engine in compiled_engines() {
-        let mut k: Box<dyn Kernel> = crate::dsl::compile::compile_polydat_with(SOURCE, engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k: Box<dyn Kernel> = crate::dsl::compile::compile(
+            SOURCE,
+            &crate::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for name in ["u", "i", "f", "s"] {
             let output = k.output(name).expect("declared");
             let plan = k.plan_read(SEAL, &[output]);
@@ -90,7 +93,7 @@ fn a_constant_output_s_read_runs_no_step_on_every_engine() {
             "{engine}: a read of `live` runs nothing"
         );
         for cycle in 0..3u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(k.pull("u"), Value::U64(1), "{engine}");
             assert_eq!(k.pull("i"), Value::I64(1), "{engine}");
             assert_eq!(k.pull("f"), Value::F64(3.0), "{engine}");

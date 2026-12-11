@@ -320,9 +320,10 @@ impl ScopedExpr {
         self.kernel.as_mut()
     }
 
-    /// Evaluate (pull) the bound expression's output, by the index
+    /// Read the bound expression's one output, evaluating what it needs:
+    /// [`Kernel::pull`](crate::Kernel::pull) of that output, by the index
     /// [`Self::bind`] resolved.
-    pub fn eval(&mut self) -> Value {
+    pub fn pull(&mut self) -> Value {
         self.kernel
             .pull_at(crate::kernel::SEAL, self.output.index())
     }
@@ -338,7 +339,7 @@ impl ScopedExpr {
     /// the output's declared type, so an `f32` `-0.0` is false.
     pub fn is_true(&mut self) -> bool {
         let declared = self.output.port_type();
-        self.eval().is_truthy_as(declared)
+        self.pull().is_truthy_as(declared)
     }
 }
 

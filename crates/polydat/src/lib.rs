@@ -20,15 +20,19 @@
 //! default engine (native code with the `jit` feature, closures without):
 //!
 //! ```rust
-//! use polydat::dsl::compile_polydat_kernel;
+//! use polydat::dsl::{CompileOptions, compile};
 //!
-//! let mut kernel = compile_polydat_kernel(r#"
+//! let mut kernel = compile(
+//!     r#"
 //!     input cycle: u64
 //!     hashed := hash(cycle)
 //!     user_id := mod(hashed, 1000000)
-//! "#).unwrap();
+//! "#,
+//!     &CompileOptions::default(),
+//! )
+//! .unwrap();
 //!
-//! kernel.set_inputs(&[42]);
+//! kernel.put_coordinates(&[42]);
 //! let user_id = kernel.pull("user_id").as_u64();
 //! assert!(user_id < 1_000_000);
 //! ```
@@ -48,8 +52,8 @@
 //! asm.add_node("user_id", Box::new(Mod::new(1_000_000)), vec![WireRef::node("hashed")]);
 //! asm.add_output("user_id", WireRef::node("user_id"));
 //!
-//! let mut kernel = asm.compile().unwrap();
-//! kernel.set_inputs(&[42]);
+//! let mut kernel = asm.compile_interpreter().unwrap();
+//! kernel.put_coordinates(&[42]);
 //! assert!(kernel.pull_ref("user_id").as_u64() < 1_000_000);
 //! ```
 //!

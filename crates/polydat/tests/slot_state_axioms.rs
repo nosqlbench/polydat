@@ -19,7 +19,8 @@
 //! - **S10** — the `from_raw_parts` tripwire: Ref-deref unsafe
 //!   stays inside the enumerated allowlist.
 
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile_to_assembler;
 
 /// Mixed scalar / register / slice flow — every slot color in one
 /// kernel, with a Ref-colored named output (`vsum`) to exercise
@@ -58,7 +59,7 @@ fn input_seq(n: usize) -> Vec<u64> {
 /// accessor), across a repeat-laden input sequence.
 #[test]
 fn s5_skip_engines_match_raw_oracle() {
-    let mk = || compile_polydat_to_assembler(MIXED_SRC).unwrap();
+    let mk = || compile_to_assembler(MIXED_SRC, &CompileOptions::default()).unwrap();
 
     let mut raw = mk()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
@@ -90,11 +91,11 @@ fn s5_skip_engines_match_raw_oracle() {
     let mut hybrid = bind(hybrid.as_mut());
 
     for (i, &cycle) in input_seq(120).iter().enumerate() {
-        raw.eval(&[cycle]);
-        push.eval(&[cycle]);
-        pull.eval(&[cycle]);
-        pushpull.eval(&[cycle]);
-        hybrid.eval(&[cycle]);
+        raw.eval_coords(&[cycle]);
+        push.eval_coords(&[cycle]);
+        pull.eval_coords(&[cycle]);
+        pushpull.eval_coords(&[cycle]);
+        hybrid.eval_coords(&[cycle]);
 
         let want_out = raw.word_at(0);
         let want_vsum: Vec<f32> = raw.vec_f32_at(1).to_vec();
@@ -116,13 +117,13 @@ fn s5_skip_engines_match_raw_oracle() {
 /// path and returns the actual contents.
 #[test]
 fn s2_raw_readers_refuse_ref_slots() {
-    let mut p2 = compile_polydat_to_assembler(MIXED_SRC)
+    let mut p2 = compile_to_assembler(MIXED_SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .expect("P2");
-    p2.eval_at(&[42]);
+    p2.eval_coords(&[42]);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = p2.get("vsum");
+        let _ = p2.output_word("vsum");
     }));
     assert!(r.is_err(), "get must refuse a Ref2-colored output");
 
@@ -147,11 +148,11 @@ fn s2_raw_readers_refuse_ref_slots() {
 /// reinterpreting scratch.
 #[test]
 fn s2_typed_accessor_rejects_wrong_lane_type() {
-    let mut p2 = compile_polydat_to_assembler(MIXED_SRC)
+    let mut p2 = compile_to_assembler(MIXED_SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .expect("P2");
-    p2.eval_at(&[42]);
+    p2.eval_coords(&[42]);
     let vsum = polydat::SlotReader::bind(p2.as_mut(), &["vsum"]).expect("vsum");
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = vsum.vec_i32_at(0);
@@ -412,29 +413,29 @@ fn ref2_is_the_color_of_by_reference_types() {
 fn native_kernels_guard_reference_slots_and_copy_them_out() {
     let src =
         "input cycle: u64\nh := hash(cycle)\nj := __u64_to_json(h)\ns := __u64_to_string(h)\n";
-    let mut k = compile_polydat_to_assembler(src)
+    let mut k = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
-    k.eval_at(&[3]);
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.get("s")));
+    k.eval_coords(&[3]);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.output_word("s")));
     assert!(r.is_err(), "a raw read of a reference slot must be refused");
     // The typed reader decodes by port type and copies out.
-    let h = k.get("h");
-    assert_eq!(k.get_value("s").as_str(), h.to_string());
-    assert_eq!(k.get_value("j").to_display_string(), h.to_string());
-    let mut pure = compile_polydat_to_assembler(src)
+    let h = k.output_word("h");
+    assert_eq!(k.output_value("s").as_str(), h.to_string());
+    assert_eq!(k.output_value("j").to_display_string(), h.to_string());
+    let mut pure = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
         .expect("pure native code carries reference pairs through slot calls");
-    pure.eval_at(&[3]);
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pure.get("s")));
+    pure.eval_coords(&[3]);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pure.output_word("s")));
     assert!(
         r.is_err(),
         "a raw read of a reference slot must be refused natively too"
     );
-    assert_eq!(pure.get_value("s").as_str(), h.to_string());
-    assert_eq!(pure.get_value("j").to_display_string(), h.to_string());
+    assert_eq!(pure.output_value("s").as_str(), h.to_string());
+    assert_eq!(pure.output_value("j").to_display_string(), h.to_string());
 }
 
 /// A program with a string extern and string and JSON outputs, for the
@@ -456,8 +457,12 @@ const OWNED_PAIRS_SRC: &str = "input cycle: u64\n\
 /// entry.
 fn created_kernels_own_their_pairs(mut source: Box<dyn polydat::Kernel>) {
     use polydat::ast::Value;
-    let mut p1 = polydat::dsl::compile::compile_polydat(OWNED_PAIRS_SRC).unwrap();
-    source.set_inputs(&[3]);
+    let mut p1 = polydat::dsl::compile::compile(
+        OWNED_PAIRS_SRC,
+        &polydat::dsl::compile::CompileOptions::default(),
+    )
+    .unwrap();
+    source.put_coordinates(&[3]);
     source.pull("line");
     source.pull("j");
     let program = source.into_program();
@@ -467,8 +472,8 @@ fn created_kernels_own_their_pairs(mut source: Box<dyn polydat::Kernel>) {
     for cycle in [3u64, 4, 3] {
         for (kernel, label) in [(&mut a, "lbl"), (&mut b, "other")] {
             p1.set_input("label", Value::Str(label.into())).unwrap();
-            p1.set_inputs(&[cycle]);
-            kernel.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
+            kernel.put_coordinates(&[cycle]);
             for name in ["s", "j", "line"] {
                 assert_eq!(
                     kernel.pull(name).to_display_string(),
@@ -482,7 +487,7 @@ fn created_kernels_own_their_pairs(mut source: Box<dyn polydat::Kernel>) {
 
 #[test]
 fn a_created_closure_kernel_owns_its_reference_pairs() {
-    let kernel = compile_polydat_to_assembler(OWNED_PAIRS_SRC)
+    let kernel = compile_to_assembler(OWNED_PAIRS_SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
         .unwrap_or_else(|_| panic!("the closure tier refused the program"));
@@ -492,7 +497,7 @@ fn a_created_closure_kernel_owns_its_reference_pairs() {
 #[cfg(feature = "jit")]
 #[test]
 fn a_created_hybrid_kernel_owns_its_reference_pairs() {
-    let kernel = compile_polydat_to_assembler(OWNED_PAIRS_SRC)
+    let kernel = compile_to_assembler(OWNED_PAIRS_SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");

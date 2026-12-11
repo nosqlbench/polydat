@@ -212,11 +212,14 @@ mod tests {
         // doesn't fuse the chain into a single cone node; the
         // engine mix is exactly what these graphs exist to
         // benchmark, not a given.
-        let mut asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("assemble failed: {e}"));
+        let mut asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("assemble failed: {e}"));
         asm.set_jit_mode(polydat::JitMode::Off);
         let k = asm
-            .compile()
+            .compile_interpreter()
             .unwrap_or_else(|e| panic!("compile failed: {e:?}"));
         let p = k.program();
         assert!(p.output_names().contains(&"out"), "missing 'out' output");
@@ -228,10 +231,14 @@ mod tests {
     }
 
     fn compile_and_eval(src: &str) {
-        let mut k = polydat::dsl::compile::compile_polydat_interpreter(src).unwrap();
+        let mut k = polydat::dsl::compile::compile_interpreter(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         // Evaluate at a few different inputs
         for cycle in [0u64, 1, 42, 999] {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let v = k.pull_ref("out");
             assert!(
                 !matches!(v, polydat::ast::Value::None),

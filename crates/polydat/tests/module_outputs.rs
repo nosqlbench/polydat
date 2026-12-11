@@ -10,7 +10,7 @@
 //! keeps the body's type.
 
 use polydat::ast::{PortType, Value};
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Provenance};
 
 /// The interpreter with and without cones, the closure tier, native
@@ -114,17 +114,17 @@ fn a_body_answer_the_declared_type_holds_reaches_the_caller_as_that_type() {
             let reference =
                 format!("input cycle: u64\nextern r: {declared} = {reference_literal}\n");
             for engine in engines() {
-                let mut k = compile_polydat_with(&src, engine)
+                let mut k = compile(&src, &CompileOptions::default().engine(engine))
                     .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-                let mut r = compile_polydat_with(&reference, engine)
+                let mut r = compile(&reference, &CompileOptions::default().engine(engine))
                     .unwrap_or_else(|e| panic!("{engine}: {e}\n{reference}"));
                 assert_eq!(
                     k.output_type("o"),
                     Some(declared_type),
                     "{engine}: {body} for {declared}"
                 );
-                k.set_inputs(&[0]);
-                r.set_inputs(&[0]);
+                k.put_coordinates(&[0]);
+                r.put_coordinates(&[0]);
                 assert_eq!(
                     k.pull("o"),
                     r.pull("r"),
@@ -146,10 +146,11 @@ fn a_comparison_for_a_u64_output_is_a_u64() {
                o := is_big(cycle)\n\
                n := is_big(cycle) + 10\n";
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(k.output_type("o"), Some(PortType::U64), "{engine}");
         for cycle in 0..6u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(k.pull("o"), Value::U64(u64::from(cycle > 3)), "{engine}");
             assert_eq!(
                 k.pull("n"),
@@ -176,7 +177,7 @@ fn a_body_answer_the_declared_type_does_not_hold_is_refused() {
                  {body}, which does not widen to {declared}"
             );
             for engine in engines() {
-                let error = match compile_polydat_with(&src, engine) {
+                let error = match compile(&src, &CompileOptions::default().engine(engine)) {
                     Ok(_) => panic!("{engine}: {body} for {declared} built\n{src}"),
                     Err(e) => e.to_string(),
                 };
@@ -196,15 +197,12 @@ fn an_untyped_output_keeps_the_body_type() {
     std::fs::write(dir.join("half.polydat"), "half := to_f64(x) * 0.5\n").expect("half.polydat");
     let src = "input cycle: u64\no := big(cycle)\nh := half(cycle)\n";
     for engine in engines() {
-        let options = CompileOptions {
-            source_dir: Some(dir.clone()),
-            ..CompileOptions::default()
-        };
-        let mut k = compile_polydat_with_engine(src, engine, &options, None)
+        let options = CompileOptions::default().source_dir(dir.clone());
+        let mut k = compile(src, &options.clone().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(k.output_type("o"), Some(PortType::Bool), "{engine}");
         assert_eq!(k.output_type("h"), Some(PortType::F64), "{engine}");
-        k.set_inputs(&[5]);
+        k.put_coordinates(&[5]);
         assert_eq!(k.pull("o"), Value::Bool(true), "{engine}");
         assert_eq!(k.pull("h"), Value::F64(2.5), "{engine}");
     }

@@ -5,14 +5,14 @@
 // never in a host's hands. The slot surface's methods that resolve or
 // take a slot are sealed, and a host reads slots through a `SlotReader`
 // bound to the kernel. Must not compile.
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{compile_to_assembler, CompileOptions};
 fn main() {
     let engine = polydat::Engine::Closures(polydat::Provenance::Raw);
-    let a = compile_polydat_to_assembler("input x\ny := x + 1\n")
+    let a = compile_to_assembler("input x\ny := x + 1\n", &CompileOptions::default())
         .unwrap()
         .compile_slots(engine)
         .unwrap();
-    let mut b = compile_polydat_to_assembler("input p\ninput q\nr := p * q\n")
+    let mut b = compile_to_assembler("input p\ninput q\nr := p * q\n", &CompileOptions::default())
         .unwrap()
         .compile_slots(engine)
         .unwrap();

@@ -31,7 +31,7 @@ use super::modules::ResolvedModule;
 /// without parsing message strings.
 ///
 /// The embedding surfaces (`eval_const_expr*`, the typed surfaces,
-/// `interpolate_via_kernel`) return this type; the `compile_polydat*`
+/// `interpolate_via_kernel`) return this type; the `compile*`
 /// entry points return [`KernelError`](crate::KernelError), and
 /// `From<EmbeddingError> for String` gives the message alone.
 #[non_exhaustive]
@@ -253,43 +253,134 @@ pub fn stdlib_sources() -> &'static [(&'static str, &'static str)] {
     STDLIB_MODULES
 }
 
-/// Compile a `.polydat` source string under the default options, on the
-/// engine those options name — which is [`Engine::default`](crate::Engine::default),
-/// the most native form the build has.
+/// Compile a `.polydat` source string under `options`, on the engine
+/// they name, or on [`Engine::default`](crate::Engine::default), the
+/// most native form the build has, when they name none.
 ///
 /// This is the way in. The kernel comes back as `dyn Kernel`, which is
 /// the surface every use of a kernel goes through, and the engine is a
-/// value the options carry rather than a branch in the code: a caller
-/// that wants a different one sets `options.engine` and calls
-/// [`compile_polydat_kernel_with_options`], rather than calling a
-/// differently-named function.
+/// value the options carry ([`CompileOptions::engine`]) rather than a
+/// branch in the code. Every compile entry point takes one
+/// [`CompileOptions`] and returns [`KernelError`](crate::KernelError):
 ///
-/// Naming an engine is for the callers whose *subject* is the engine:
+/// - [`compile`] and [`compile_ast`], for source and for a parsed,
+///   possibly transformed, program;
+/// - [`compile_interpreter`] and [`compile_interpreter_ast`], for the
+///   interpreter's concrete kernel, when a test or diagnostic needs its
+///   own internals or uses it as the semantic oracle a differential test
+///   compares a compiled engine against;
+/// - [`compile_to_assembler`], for the graph before any engine builds it;
+/// - [`compile_checked`], for a diagnostic report beside the result.
 ///
-/// - [`compile_polydat_interpreter`] for the interpreter's concrete
-///   kernel, when a test or diagnostic needs its own internals, or when
-///   it is being used as the semantic oracle a differential test
-///   compares a compiled engine against. That is a real need, and it
-///   says so by name, so a host that names no engine never gets the
-///   slowest one.
-/// - [`compile_polydat_with`] to walk the tiers with one source.
-pub fn compile_polydat(source: &str) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    compile_polydat_kernel(source)
+/// Each kernel entry point has a `_logged` form that records the
+/// compile's events in a [`CompileEventLog`](super::events::CompileEventLog).
+///
+/// ```ignore
+/// use polydat::dsl::{CompileOptions, compile};
+/// use polydat::{Engine, Provenance};
+///
+/// let mut k = compile(
+///     "input cycle: u64\nout := cycle * 2\n",
+///     &CompileOptions::default().engine(Engine::Closures(Provenance::Auto)),
+/// )?;
+/// k.put_coordinates(&[21]);
+/// assert_eq!(k.pull("out").as_u64(), 42);
+/// # Ok::<(), polydat::KernelError>(())
+/// ```
+pub fn compile(
+    source: &str,
+    options: &CompileOptions,
+) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    compile_with_log(source, options, None)
 }
 
-/// [`compile_polydat`] returning the interpreter's concrete kernel.
+/// [`compile`], recording every pragma, assembly, fold and tile event
+/// of the compile in `log`.
+pub fn compile_logged(
+    source: &str,
+    options: &CompileOptions,
+    log: &mut super::events::CompileEventLog,
+) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    compile_with_log(source, options, Some(log))
+}
+
+/// [`compile`] from a parsed, possibly transformed, program: the parent
+/// compiles on the options' engine through the assembler, and each
+/// `for` body compiles once for the interpreter as the traversal's
+/// record and on any engine at activation (engines.md §3.6). `source`
+/// is the text the program was parsed from and is used for diagnostics
+/// only.
+pub fn compile_ast(
+    ast: &PolydatFile,
+    source: &str,
+    options: &CompileOptions,
+) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    compile_ast_with_log(ast, source, options, None)
+}
+
+/// [`compile_ast`], recording the compile's events in `log`.
+pub fn compile_ast_logged(
+    ast: &PolydatFile,
+    source: &str,
+    options: &CompileOptions,
+    log: &mut super::events::CompileEventLog,
+) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    compile_ast_with_log(ast, source, options, Some(log))
+}
+
+/// [`compile`] returning the interpreter's concrete kernel.
 ///
 /// This is the carve-out from the rule that kernels are used through
 /// the [`Kernel`](crate::Kernel) trait, and it is narrow on purpose:
 /// the concrete type carries the interpreter's implementation detail
-/// (`program()`, `lookup()`, `build_subscope()`, the
-/// constant and wire readers), which a test asserting on that detail
-/// and a diagnostic reporting it both need and nothing else should
-/// reach for. Driving a kernel — coordinates, externs, cursors,
-/// evaluation, reads, traversals — is the trait's, on every engine
-/// including this one.
-pub fn compile_polydat_interpreter(source: &str) -> Result<PolydatKernel, crate::KernelError> {
-    compile_polydat_interpreter_with_options(source, &CompileOptions::default(), None)
+/// (`program()`, `scope_lookup()`, `build_subscope()`, the constant
+/// readers), which a test asserting on that detail and a diagnostic
+/// reporting it both need and nothing else should reach for. Driving a
+/// kernel — coordinates, externs, cursors, evaluation, reads,
+/// traversals — is the trait's, on every engine including this one.
+///
+/// The options' engine says how much of the graph is fused into native
+/// cones: [`Engine::Interpreter`](crate::Engine::Interpreter) with its
+/// [`JitMode`](crate::JitMode), or no engine, which is
+/// `JitMode::Auto`. Options that name another engine ask this entry
+/// point for a kernel it cannot return, and are refused
+/// ([`KernelError::Refused`](crate::KernelError::Refused)) rather than
+/// ignored.
+pub fn compile_interpreter(
+    source: &str,
+    options: &CompileOptions,
+) -> Result<PolydatKernel, crate::KernelError> {
+    compile_interpreter_with_log(source, options, None)
+}
+
+/// [`compile_interpreter`], recording the compile's events in `log`.
+pub fn compile_interpreter_logged(
+    source: &str,
+    options: &CompileOptions,
+    log: &mut super::events::CompileEventLog,
+) -> Result<PolydatKernel, crate::KernelError> {
+    compile_interpreter_with_log(source, options, Some(log))
+}
+
+/// [`compile_interpreter`] from a parsed, possibly transformed,
+/// program. `source` is the text the program was parsed from and is
+/// used for diagnostics only.
+pub fn compile_interpreter_ast(
+    ast: &PolydatFile,
+    source: &str,
+    options: &CompileOptions,
+) -> Result<PolydatKernel, crate::KernelError> {
+    compile_interpreter_ast_with_log(ast, source, options, None)
+}
+
+/// [`compile_interpreter_ast`], recording the compile's events in `log`.
+pub fn compile_interpreter_ast_logged(
+    ast: &PolydatFile,
+    source: &str,
+    options: &CompileOptions,
+    log: &mut super::events::CompileEventLog,
+) -> Result<PolydatKernel, crate::KernelError> {
+    compile_interpreter_ast_with_log(ast, source, options, Some(log))
 }
 
 /// Parse Polydat source into the program tree, the form every
@@ -297,15 +388,14 @@ pub fn compile_polydat_interpreter(source: &str) -> Result<PolydatKernel, crate:
 ///
 /// This is the first of the three steps a host takes when it shapes a
 /// program before running it: parse, transform, compile. A host with
-/// nothing to change calls a `compile_polydat*` entry point instead
-/// and never sees a tree; a host that injects a value
+/// nothing to change calls [`compile`] instead and never sees a tree; a
+/// host that injects a value
 /// ([`transform::assign_values`](super::transform::assign_values)),
 /// adds tiles it built from what it holds
 /// ([`transform::add_tiles`](super::transform::add_tiles)), or rewrites
 /// a definition in place applies as many of those as it means to the
-/// one tree and compiles it once with
-/// [`compile_ast_with_engine`] or
-/// [`compile_ast_interpreter_with_options`].
+/// one tree and compiles it once with [`compile_ast`] or
+/// [`compile_interpreter_ast`].
 ///
 /// [`parse_polydat_with_tile_defaults`] is the same parse for a host
 /// that sets the hole delimiters a tile body is read with.
@@ -328,26 +418,22 @@ pub fn parse_polydat_with_tile_defaults(
     super::parser::parse_with_tile_defaults(tokens, defaults).map_err(crate::KernelError::Source)
 }
 
-/// Compile Polydat source to an assembler (not yet compiled to a kernel).
+/// Compile Polydat source to an assembler under `options`, not yet
+/// built on any engine: a source directory for relative imports,
+/// library directories, the outputs to keep, strict typing, a
+/// diagnostic context, and a cursor limit. The options' engine is not
+/// read: an assembler has no engine until something builds it.
 ///
 /// Returns the `PolydatAssembler` with every node and wire in place,
 /// the graph a host may extend by hand before building it on any
-/// engine: [`PolydatAssembler::compile_kernel`] for the default engine,
-/// [`PolydatAssembler::compile_with`] for a named one,
-/// [`PolydatAssembler::compile`] for the interpreter's concrete kernel.
-/// An assembler carries no traversal, so a program with a `for`
-/// statement is refused here; the kernel entry points compile it.
-pub fn compile_polydat_to_assembler(source: &str) -> Result<PolydatAssembler, crate::KernelError> {
-    compile_polydat_to_assembler_with(source, &CompileOptions::default())
-}
-
-/// [`compile_polydat_to_assembler`] with the options the kernel entry
-/// points take: a source directory for relative imports, library
-/// directories, required outputs, strict typing, a diagnostic context,
-/// and a cursor limit. The assembler it returns is the graph
-/// [`compile_polydat_interpreter_with_options`] would compile from the same source
-/// and options, ready for any engine.
-pub fn compile_polydat_to_assembler_with(
+/// engine: [`PolydatAssembler::compile`] for a named engine,
+/// [`PolydatAssembler::compile_interpreter`] for the interpreter's
+/// concrete kernel, [`PolydatAssembler::compile_slots`] for the slot
+/// surface. It is the graph [`compile_interpreter`] would build from the
+/// same source and options. An assembler carries no traversal, so a
+/// program with a `for` statement is refused here; the kernel entry
+/// points compile it.
+pub fn compile_to_assembler(
     source: &str,
     options: &CompileOptions,
 ) -> Result<PolydatAssembler, crate::KernelError> {
@@ -358,25 +444,6 @@ pub fn compile_polydat_to_assembler_with(
     compiler
         .assemble_parent(&ast, filter)
         .map_err(crate::KernelError::Source)
-}
-
-/// Compile one selected scalar output into the conservative perfect-ordinal
-/// Tier-1 SIMD executor.
-///
-/// This is an explicit execution surface: ordinary [`compile_polydat`] and
-/// `PolydatKernel::pull` remain scalar-cycle APIs. `driving_input` is normally
-/// a cursor projection such as `base__ordinal`; `output` names the only result
-/// drained by the batch executor.
-#[cfg(feature = "jit")]
-pub fn compile_polydat_tier1_simd_ordinal(
-    source: &str,
-    driving_input: &str,
-    output: &str,
-) -> Result<crate::compile::simd_tier1::Tier1SimdExecutor, String> {
-    compile_polydat_to_assembler(source)
-        .map_err(|e| e.to_string())?
-        .try_compile_tier1_simd_ordinal(driving_input, output)
-        .map_err(|error| error.to_string())
 }
 
 /// `const name := expr` declares a side-effect-carrying compile-time
@@ -435,10 +502,31 @@ impl Drop for DataBaseDirGuard {
     }
 }
 
-/// The options every entry point compiles under. A host that names
-/// none gets the defaults: no source directory, no library paths,
-/// every binding an output, lax typing, the default context label,
-/// no cursor limit, and the most compiled engine this build has.
+/// The options every compile entry point takes, and the one place each
+/// compile setting is named: the free entry points ([`compile`] and its
+/// family), a scope builder
+/// ([`SubcontextBuilder::with_compile_options`](crate::kernel::subcontext::SubcontextBuilder::with_compile_options))
+/// and Polydat matter
+/// ([`PolydatMatterBuilder::options`](crate::kernel::subcontext::PolydatMatterBuilder::options)).
+///
+/// A host that names none gets the defaults: no source directory, no
+/// library paths, every binding kept, lax typing, the default context
+/// label, no cursor limit, and the most compiled engine this build has.
+/// The fields are readable; a value is made with
+/// `CompileOptions::default()` and one builder method per field, named
+/// as the field:
+///
+/// ```
+/// use polydat_core::dsl::CompileOptions;
+/// use polydat_core::{Engine, Provenance};
+///
+/// let options = CompileOptions::default()
+///     .engine(Engine::Closures(Provenance::Auto))
+///     .strict(true)
+///     .keep_outputs(["out"]);
+/// assert!(options.strict);
+/// assert_eq!(options.keep_outputs, ["out"]);
+/// ```
 ///
 /// `strict` refuses what lax compilation warns about, on every engine:
 /// an implicit type coercion, a config wire fed from a cycle-time
@@ -451,30 +539,37 @@ impl Drop for DataBaseDirGuard {
 /// pragmas alone.
 ///
 /// `engine` is a **preference**, and the only place a caller expresses
-/// one. Leaving it alone is the normative path: [`Engine::default`](crate::Engine::default) is
-/// the most native form the build offers (native code with the `jit`
-/// feature, the closure tier without), so a host that never mentions
-/// the field still gets compiled code, and gets faster code for free
-/// when a build gains a tier. Naming an engine is for testing,
-/// measurement, and demonstration — a differential test that wants the
-/// interpreter as the reference, a bench that walks the tiers. A
-/// preference the build cannot realize is refused
-/// ([`crate::KernelError::Refused`]) rather than silently replaced, and
-/// every kernel reports what it actually runs through
-/// [`crate::Kernel::engine`].
+/// one. Leaving it unset is the normative path: [`compile`] then builds
+/// on [`Engine::default`](crate::Engine::default), the most native form
+/// the build offers (native code with the `jit` feature, the closure
+/// tier without), so a host that never mentions the field still gets
+/// compiled code, and gets faster code for free when a build gains a
+/// tier. Naming an engine is for testing, measurement, and
+/// demonstration — a differential test that wants the interpreter as
+/// the reference, a bench that walks the tiers. A preference the build
+/// cannot realize is refused ([`crate::KernelError::Refused`]) rather
+/// than silently replaced, and every kernel reports what it actually
+/// runs through [`crate::Kernel::engine`].
 #[derive(Debug, Default, Clone)]
+#[non_exhaustive]
 pub struct CompileOptions {
-    /// The directory relative data-file paths resolve against.
+    /// The directory relative data-file paths and relative imports
+    /// resolve against.
     pub source_dir: Option<PathBuf>,
-    /// Library search paths, tried after the source directory and before the embedded standard library.
+    /// Library search paths, tried after the source directory and
+    /// before the embedded standard library.
     pub lib_paths: Vec<PathBuf>,
-    /// The outputs to keep; every output when empty.
-    pub required_outputs: Vec<String>,
+    /// The outputs to keep, with what they depend on and every `const`
+    /// binding; every binding when empty.
+    pub keep_outputs: Vec<String>,
     /// Whether to enforce strict validation, `pragma strict` at the
     /// program's top scope included.
     pub strict: bool,
-    /// The diagnostic context label, such as a file name.
-    pub context: String,
+    /// The diagnostic context label, such as a file name. `None` keeps
+    /// the default: the compiler's own label for a program, and a scope
+    /// builder's [`SourceContext`](crate::kernel::subcontext::SourceContext)
+    /// label for a scope module.
+    pub context: Option<String>,
     /// A limit on every cursor's extent, if any.
     pub cursor_limit: Option<u64>,
     /// The compile ledger to record this program tree in: a host that
@@ -498,10 +593,13 @@ pub struct CompileOptions {
     /// ([`ScopeModule`](crate::kernel::subcontext::ScopeModule)), as
     /// every `for` body and tile projection body does.
     pub folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
-    /// The engine to build on. Defaults to [`Engine::default`](crate::Engine::default), the
-    /// most native form this build has; see the type's documentation
-    /// for when to set it and what happens when it cannot be realized.
-    pub engine: crate::Engine,
+    /// The engine to build on. `None`, the default, is
+    /// [`Engine::default`](crate::Engine::default) for [`compile`], the
+    /// most native form this build has, and the interpreter with
+    /// `JitMode::Auto` cones for [`compile_interpreter`]; see the type's
+    /// documentation for when to set it and what happens when it cannot
+    /// be realized.
+    pub engine: Option<crate::Engine>,
     /// What the compiler does with an input whose type the author did
     /// not declare (input_variance.md §4). The default, `Fixed`, makes
     /// the inferred type the input's and refuses a write of another
@@ -511,14 +609,133 @@ pub struct CompileOptions {
     /// author wrote: the ones a program synthesizer emitted, such as a
     /// scope builder's result and write-through externs. They are open
     /// to `input_variance` as an auto-extern is (input_variance.md §3).
+    /// A scope builder adds the externs it synthesized to these.
     pub inferred_externs: Vec<String>,
     /// Externs that are the slot of a shared cell of an enclosing
     /// scope: a scope builder's write-through externs, each typed
     /// exactly as the cell it attaches to. A cell has one type for its
     /// lifetime, so `input_variance` never opens one of these, whether
     /// or not it is also named in `inferred_externs`
-    /// (input_variance.md §7).
+    /// (input_variance.md §7). A scope builder adds its write-through
+    /// externs to these.
     pub cell_externs: Vec<String>,
+    /// How a scope builder allocates the magic result externs (`body`,
+    /// `count`, `ok`) of an op template (subcontext_construction.md
+    /// §3.2): `Release`, the default, only when the result source reads
+    /// one; `Diagnostic`, all three, so step-debug and cycle replay see
+    /// every write ([`KernelOptLevel`](crate::kernel::KernelOptLevel)).
+    /// A program compiled from source has no result bindings and does
+    /// not read it.
+    pub kernel_opt: crate::kernel::KernelOptLevel,
+}
+
+impl CompileOptions {
+    /// Set [`Self::source_dir`](#structfield.source_dir).
+    pub fn source_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.source_dir = Some(dir.into());
+        self
+    }
+
+    /// Set [`Self::lib_paths`](#structfield.lib_paths).
+    pub fn lib_paths<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        self.lib_paths = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set [`Self::keep_outputs`](#structfield.keep_outputs).
+    pub fn keep_outputs<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.keep_outputs = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set [`Self::strict`](#structfield.strict).
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Set [`Self::context`](#structfield.context).
+    pub fn context(mut self, label: impl Into<String>) -> Self {
+        self.context = Some(label.into());
+        self
+    }
+
+    /// Set [`Self::cursor_limit`](#structfield.cursor_limit).
+    pub fn cursor_limit(mut self, limit: u64) -> Self {
+        self.cursor_limit = Some(limit);
+        self
+    }
+
+    /// Set [`Self::ledger`](#structfield.ledger).
+    pub fn ledger(mut self, ledger: std::sync::Arc<crate::kernel::CompileLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Set [`Self::resources`](#structfield.resources).
+    pub fn resources(mut self, resources: crate::resource::ResourceScope) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    /// Set [`Self::folds`](#structfield.folds).
+    pub fn folds(mut self, folds: std::sync::Arc<crate::kernel::FoldRecord>) -> Self {
+        self.folds = Some(folds);
+        self
+    }
+
+    /// Set [`Self::engine`](#structfield.engine).
+    pub fn engine(mut self, engine: crate::Engine) -> Self {
+        self.engine = Some(engine);
+        self
+    }
+
+    /// Set [`Self::input_variance`](#structfield.input_variance).
+    pub fn input_variance(mut self, variance: InputVariance) -> Self {
+        self.input_variance = variance;
+        self
+    }
+
+    /// Set [`Self::inferred_externs`](#structfield.inferred_externs).
+    pub fn inferred_externs<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.inferred_externs = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set [`Self::cell_externs`](#structfield.cell_externs).
+    pub fn cell_externs<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.cell_externs = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set [`Self::kernel_opt`](#structfield.kernel_opt).
+    pub fn kernel_opt(mut self, level: crate::kernel::KernelOptLevel) -> Self {
+        self.kernel_opt = level;
+        self
+    }
+
+    /// The engine [`compile`] builds on: the one named, or
+    /// [`Engine::default`](crate::Engine::default).
+    pub(crate) fn engine_or_default(&self) -> crate::Engine {
+        self.engine.unwrap_or_default()
+    }
+
+    /// The interpreter's cone mode [`compile_interpreter`] builds with:
+    /// the named interpreter's, `Auto` when no engine is named, and a
+    /// refusal when another engine is named.
+    fn interpreter_cones(&self) -> Result<crate::JitMode, crate::KernelError> {
+        match self.engine {
+            None => Ok(crate::JitMode::Auto),
+            Some(crate::Engine::Interpreter(cones)) => Ok(cones),
+            Some(engine) => Err(crate::KernelError::Refused {
+                engine,
+                reason: "an interpreter entry point builds the interpreter's kernel, and \
+                         these options name another engine; `compile` and `compile_ast` \
+                         build on any engine"
+                    .to_string(),
+            }),
+        }
+    }
 }
 
 /// What the compiler does with an *open* input, one whose type it
@@ -547,12 +764,9 @@ pub enum InputVariance {
     Info,
 }
 
-/// Compile Polydat source into the interpreter's kernel under
-/// `options`, recording pragma and assembly events in `log` when one is
-/// given: the interpreter-typed entry point every other interpreter form
-/// reduces to. [`compile_polydat_with_engine`] is the same compile on
-/// any engine.
-pub fn compile_polydat_interpreter_with_options(
+/// The source half of every interpreter entry point: parse, record the
+/// parse in `log`, and compile the tree.
+pub(crate) fn compile_interpreter_with_log(
     source: &str,
     options: &CompileOptions,
     mut log: Option<&mut super::events::CompileEventLog>,
@@ -564,43 +778,20 @@ pub fn compile_polydat_interpreter_with_options(
             statements: ast.statements.len(),
         });
     }
-    compile_ast_interpreter_with_options(&ast, source, options, log)
+    compile_interpreter_ast_with_log(&ast, source, options, log)
 }
 
-/// [`compile_polydat_interpreter_with_options`] for an already parsed, possibly
-/// transformed, program. `source` is the text the program was parsed
-/// from and is used for diagnostics only.
-pub fn compile_ast_interpreter_with_options(
+/// The interpreter entry point every other interpreter form reduces to.
+pub(crate) fn compile_interpreter_ast_with_log(
     ast: &PolydatFile,
     source: &str,
     options: &CompileOptions,
     mut log: Option<&mut super::events::CompileEventLog>,
 ) -> Result<PolydatKernel, crate::KernelError> {
+    let cones = options.interpreter_cones()?;
     let mut prepared = Prepared::new(source, ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
-    // This path returns the interpreter's concrete kernel, so the
-    // options' engine preference can only say how much of the graph is
-    // fused into native cones. A preference naming the interpreter is
-    // honoured with its mode; any other preference is a caller asking a
-    // concrete-typed entry point for an engine it cannot return, and it
-    // gets the interpreter under the default cone mode. A caller that
-    // means the preference calls `compile_polydat_kernel_with_options`,
-    // which can return whichever engine the options name.
-    let cones = match options.engine {
-        crate::Engine::Interpreter(mode) => mode,
-        _ => crate::JitMode::Auto,
-    };
     compiler.compile_interpreter(ast, filter, log, cones)
-}
-
-/// [`compile_polydat_interpreter_with_options`] under the default options, with the
-/// compile event log: the same kernel [`compile_polydat`] builds, with
-/// every pragma, assembly, fold, and tile event recorded.
-pub fn compile_polydat_interpreter_with_log(
-    source: &str,
-    log: &mut super::events::CompileEventLog,
-) -> Result<PolydatKernel, crate::KernelError> {
-    compile_polydat_interpreter_with_options(source, &CompileOptions::default(), Some(log))
 }
 
 /// Record one event per pragma in `set`: `PragmaAcknowledged`
@@ -638,30 +829,39 @@ pub(crate) fn pragma_event(entry: &super::pragmas::Pragma) -> super::events::Com
 }
 
 /// Compile with full diagnostics: errors, warnings, suggestions, on the
-/// default engine.
+/// engine `options` name.
 ///
-/// Returns `(Ok(kernel), report)` on success with possible warnings,
-/// or `(Err(()), report)` on failure with errors. The report always
-/// contains all diagnostics. The program the report describes is the
-/// program the kernel runs: the same compile every entry point makes.
-pub fn compile_polydat_checked(
+/// Returns `(Ok(kernel), report)` on success with possible warnings, or
+/// `(Err(error), report)` on failure. The report always holds every
+/// diagnostic, the failure's included. The error is the one [`compile`]
+/// returns for the same source and options, or, when the validation
+/// that runs before the compile finds an error,
+/// [`KernelError::Source`](crate::KernelError::Source) with the first
+/// one's message. The program the report describes is the program the
+/// kernel runs: the same compile every entry point makes.
+pub fn compile_checked(
     source: &str,
-) -> (Result<Box<dyn crate::Kernel>, ()>, DiagnosticReport) {
+    options: &CompileOptions,
+) -> (
+    Result<Box<dyn crate::Kernel>, crate::KernelError>,
+    DiagnosticReport,
+) {
     let mut report = DiagnosticReport::new(source);
+    let at = crate::dsl::lexer::Span { line: 1, col: 1 };
 
     let tokens = match lexer::lex(source) {
         Ok(t) => t,
         Err(e) => {
-            report.error(crate::dsl::lexer::Span { line: 1, col: 1 }, e);
-            return (Err(()), report);
+            report.error(at, e.clone());
+            return (Err(crate::KernelError::Source(e)), report);
         }
     };
 
     let ast = match parser::parse(tokens) {
         Ok(a) => a,
         Err(e) => {
-            report.error(crate::dsl::lexer::Span { line: 1, col: 1 }, e);
-            return (Err(()), report);
+            report.error(at, e.clone());
+            return (Err(crate::KernelError::Source(e)), report);
         }
     };
 
@@ -669,20 +869,19 @@ pub fn compile_polydat_checked(
     validate_ast(&ast, &mut report);
 
     if report.has_errors() {
-        return (Err(()), report);
+        let first = report
+            .errors()
+            .first()
+            .map(|d| d.message.clone())
+            .unwrap_or_default();
+        return (Err(crate::KernelError::Source(first)), report);
     }
 
-    match compile_ast_with_engine(
-        &ast,
-        source,
-        &CompileOptions::default(),
-        None,
-        crate::Engine::default(),
-    ) {
+    match compile_ast(&ast, source, options) {
         Ok(kernel) => (Ok(kernel), report),
         Err(e) => {
-            report.error(crate::dsl::lexer::Span { line: 1, col: 1 }, e.to_string());
-            (Err(()), report)
+            report.error(at, e.to_string());
+            (Err(e), report)
         }
     }
 }
@@ -755,11 +954,8 @@ fn eval_const_expr_uncached(
 ) -> Result<crate::ast::Value, EmbeddingError> {
     let wrapped = format!("\nout := {source}");
     let source_owned = source.to_string();
-    let options = CompileOptions {
-        ledger: Some(ledger.clone()),
-        ..CompileOptions::default()
-    };
-    // Constant-folding inside `compile_polydat` invokes node `eval`
+    let options = CompileOptions::default().ledger(ledger.clone());
+    // Constant-folding inside `compile` invokes node `eval`
     // for inputs-free DAGs, so any node that panics on bad data
     // (e.g. `handle_of(&Value::None)` after a failed
     // `dataset_open`) would unwind out past this function and
@@ -770,7 +966,7 @@ fn eval_const_expr_uncached(
     let source_for_panic = source_owned.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         move || -> Result<crate::ast::Value, EmbeddingError> {
-            let kernel = compile_polydat_interpreter_with_options(&wrapped, &options, None)
+            let kernel = compile_interpreter(&wrapped, &options)
                 .map_err(|e| classify_compile_error(&source_owned, e))?;
             kernel.get_constant("out").cloned().ok_or_else(|| {
                 // The expression compiled but did not fold, which
@@ -1138,11 +1334,8 @@ fn build_bound_expr(
         })
     });
     ast.statements.splice(0..0, declarations);
-    let options = CompileOptions {
-        ledger: Some(ledger.clone()),
-        ..CompileOptions::default()
-    };
-    let kernel = compile_ast_interpreter_with_options(&ast, &text, &options, None).map_err(fail)?;
+    let options = CompileOptions::default().ledger(ledger.clone());
+    let kernel = compile_interpreter_ast(&ast, &text, &options).map_err(fail)?;
     if externs.is_empty() {
         return kernel
             .get_constant("out")
@@ -2891,7 +3084,7 @@ impl Compiler {
     ) -> Result<PolydatKernel, crate::KernelError> {
         let (mut kernel, parent) = compile_file_with(self, file, filter, log, |mut asm, log| {
             asm.set_jit_mode(cones);
-            asm.compile_with_log(log).map_err(crate::KernelError::from)
+            asm.build_interpreter(log).map_err(crate::KernelError::from)
         })?;
         kernel.set_ast(std::sync::Arc::new(parent));
         Ok(kernel)
@@ -3348,7 +3541,7 @@ impl Compiler {
                     f.source.to_text(),
                     f.span.line,
                     f.span.col,
-                    "a `for` traversal compiles through `compile_polydat` and runs through `PolydatKernel::traverse`; the assembler entry point builds one program and cannot carry a traversal (docs/design/for_traversal.md §5)"
+                    "a `for` traversal compiles through `compile` and runs through `PolydatKernel::traverse`; the assembler entry point builds one program and cannot carry a traversal (docs/design/for_traversal.md §5)"
                 ));
             }
             Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
@@ -3606,59 +3799,10 @@ impl Compiler {
 
 // ── The one entry point (engines.md §3.5) ──────────────────
 
-/// Compile `source` for `engine`: the interpreter, the closure tier,
-/// the hybrid kernel, or pure native code. Every engine accepts every
-/// program the interpreter accepts, or refuses it with a reason
-/// ([`crate::KernelError::Refused`]); a host drives the result through
-/// [`crate::Kernel`] without knowing which engine it holds. The
-/// `compile_polydat_kernel*` and `compile_polydat_checked` entry
-/// points and `compile_polydat` are this on `Engine::default()`;
-/// `compile_polydat_interpreter_with_options` and the deprecated forms
-/// build the interpreter's kernel.
-pub fn compile_polydat_with(
+/// The source half of [`compile`] and [`compile_logged`]: parse, record
+/// the parse in `log`, and compile the tree.
+fn compile_with_log(
     source: &str,
-    engine: crate::Engine,
-) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    compile_polydat_with_engine(source, engine, &CompileOptions::default(), None)
-}
-
-/// [`compile_polydat_with`] on [`Engine::default`](crate::Engine::default):
-/// compiled code, with the JIT where the build has it.
-pub fn compile_polydat_kernel(source: &str) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    compile_polydat_with(source, crate::Engine::default())
-}
-
-/// [`compile_polydat_kernel`] with the kernel path's options (source
-/// directory, library paths, required outputs, strict typing, the
-/// error context label, the cursor limit, and the engine preference)
-/// and the compile event log.
-///
-/// This is the entry point the engine preference is read from: it
-/// builds on `options.engine`, which defaults to the most native form
-/// the build has, so a host that never sets the field gets compiled
-/// code without naming one.
-pub fn compile_polydat_kernel_with_options(
-    source: &str,
-    options: &CompileOptions,
-    log: Option<&mut super::events::CompileEventLog>,
-) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    compile_polydat_with_engine(source, options.engine, options, log)
-}
-
-/// [`compile_polydat_with`] with the kernel path's options (source
-/// directory, library paths, required outputs, strict typing, the
-/// error context label, the cursor limit) and the compile event log.
-/// On the interpreter this is the whole kernel path, traversals
-/// included; on a compiled engine the assembler entry point followed
-/// by [`PolydatAssembler::compile_engine_with_log`].
-///
-/// The `engine` argument is a per-call override of `options.engine`,
-/// for a caller that holds one options value and walks the tiers with
-/// it. A caller that has no such need expresses the preference once, in
-/// the options, and calls [`compile_polydat_kernel_with_options`].
-pub fn compile_polydat_with_engine(
-    source: &str,
-    engine: crate::Engine,
     options: &CompileOptions,
     mut log: Option<&mut super::events::CompileEventLog>,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
@@ -3670,35 +3814,37 @@ pub fn compile_polydat_with_engine(
             statements: ast.statements.len(),
         });
     }
-    compile_ast_with_engine(&ast, source, options, log, engine)
+    compile_ast_with_log(&ast, source, options, log)
 }
 
-/// [`compile_polydat_with_engine`] from a parsed file: the parent
-/// compiles on `engine` through the assembler, and each `for` body
-/// compiles once for the interpreter as the traversal's record and on
-/// any engine at activation (engines.md §3.6).
-pub fn compile_ast_with_engine(
+/// The one path from a parsed file to a kernel of any engine: the
+/// interpreter, the closure tier, the hybrid kernel, or pure native
+/// code, as the options name. Every engine accepts every program the
+/// interpreter accepts, or refuses it with a reason
+/// ([`crate::KernelError::Refused`]); a host drives the result through
+/// [`crate::Kernel`] without knowing which engine it holds.
+pub(crate) fn compile_ast_with_log(
     ast: &PolydatFile,
     source: &str,
     options: &CompileOptions,
     mut log: Option<&mut super::events::CompileEventLog>,
-    engine: crate::Engine,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    let engine = options.engine_or_default();
     let mut prepared = Prepared::new(source, ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
     compile_file_on_engine(compiler, ast, filter, engine, log)
 }
 
-/// [`compile_ast_with_engine`] for a template, a module image whose
-/// inputs a binder supplies: the build is not initialized, each kernel
-/// bound from it is. The compile's events are recorded in `log` when
-/// one is given.
-pub(crate) fn compile_template_with_engine(
+/// [`compile_ast`] for a template, a module image whose inputs a binder
+/// supplies, on the options' engine: the build is not initialized, each
+/// kernel bound from it is. The compile's events are recorded in `log`
+/// when one is given.
+pub(crate) fn compile_template(
     ast: &PolydatFile,
     options: &CompileOptions,
-    engine: crate::Engine,
     mut log: Option<&mut super::events::CompileEventLog>,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    let engine = options.engine_or_default();
     let mut prepared = Prepared::new("", ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
     compiler.template = true;
@@ -3738,10 +3884,10 @@ impl Prepared {
         // The required-outputs list is extended with the const bindings
         // only when the caller passed one: an empty list keeps every
         // binding, and extending it would flip its meaning.
-        let required = if options.required_outputs.is_empty() {
+        let required = if options.keep_outputs.is_empty() {
             Vec::new()
         } else {
-            extend_required_with_const_bindings(&options.required_outputs, ast)
+            extend_required_with_const_bindings(&options.keep_outputs, ast)
         };
         let mut compiler = Compiler::with_lib_paths(
             options.source_dir.clone(),
@@ -3749,10 +3895,10 @@ impl Prepared {
             options.strict,
         );
         compiler.source_text = source.to_string();
-        // An empty context keeps the compiler's default label, so a
-        // failure reads the same whichever entry point built the kernel.
-        if !options.context.is_empty() {
-            compiler.context_label = options.context.clone();
+        // No context keeps the compiler's default label, so a failure
+        // reads the same whichever entry point built the kernel.
+        if let Some(context) = &options.context {
+            compiler.context_label = context.clone();
         }
         compiler.cursor_limit = options.cursor_limit;
         compiler.input_variance = options.input_variance;
@@ -3984,7 +4130,7 @@ pub(super) fn compile_file_on_engine(
             .map(|k| Box::new(k) as Box<dyn crate::Kernel>);
     }
     let (kernel, _) = compile_file_with(compiler, file, filter, log, |asm, log| {
-        asm.compile_engine_with_log(engine, log)
+        asm.build_on(engine, log)
     })?;
     Ok(kernel)
 }
@@ -4000,16 +4146,12 @@ pub(super) fn compile_file_on_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::Kernel as _;
     use crate::kernel::interp::Lookup as _;
 
     /// The interpreter kernel under `strict` alone.
     fn strict(src: &str, strict: bool) -> Result<PolydatKernel, crate::KernelError> {
-        let options = CompileOptions {
-            strict,
-            ..CompileOptions::default()
-        };
-        compile_polydat_interpreter_with_options(src, &options, None)
+        let options = CompileOptions::default().strict(strict);
+        compile_interpreter(src, &options)
     }
 
     #[test]
@@ -4017,9 +4159,7 @@ mod tests {
         // A list literal is a constant list of its elements' type
         // (polydat_grammar.md §2.5): integers a `vec_i64`, a float among
         // them a `vec_f64`, strings a `vec_str`.
-        let kernel = compile_polydat_interpreter(
-            "input cycle: u64\nconst eh_values := [1, 2, 3]\nconst f := [1, 2.5]\nconst s := [\"a\", \"b\"]\nout := cycle",
-        )
+        let kernel = compile_interpreter("input cycle: u64\nconst eh_values := [1, 2, 3]\nconst f := [1, 2.5]\nconst s := [\"a\", \"b\"]\nout := cycle", &CompileOptions::default())
         .expect("list literals compile");
         match kernel.get_constant("eh_values") {
             Some(crate::ast::Value::VecI64(v)) => assert_eq!(v.as_slice(), &[1, 2, 3]),
@@ -4043,17 +4183,21 @@ mod tests {
         // A list literal in an argument is the same constant list, of the
         // port's list type where the port has one; an element that is
         // not a literal is refused, naming it.
-        let mut kernel =
-            compile_polydat_interpreter("input cycle: u64\nout := printf(\"{}\", [4, -5, 6])")
-                .expect("a list literal is an argument");
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(
+            "input cycle: u64\nout := printf(\"{}\", [4, -5, 6])",
+            &CompileOptions::default(),
+        )
+        .expect("a list literal is an argument");
+        kernel.put_coordinates(&[0]);
         assert_eq!(
             crate::Kernel::pull(&mut kernel, "out"),
             crate::ast::Value::Str("[4,-5,6]".into())
         );
-        let err =
-            compile_polydat_interpreter("input cycle: u64\nout := printf(\"{}\", [cycle, 2])")
-                .expect_err("a list literal is a constant");
+        let err = compile_interpreter(
+            "input cycle: u64\nout := printf(\"{}\", [cycle, 2])",
+            &CompileOptions::default(),
+        )
+        .expect_err("a list literal is a constant");
         assert!(
             err.to_string()
                 .contains("its element `cycle` is not a literal"),
@@ -4256,7 +4400,7 @@ mod tests {
             input cycle: u64
             shared rolling := hash(cycle)
         "#;
-        let err = compile_polydat_interpreter(src)
+        let err = compile_interpreter(src, &CompileOptions::default())
             .expect_err("a starting value over a coordinate must error");
         assert!(
             err.to_string().contains("shared 'rolling'")
@@ -4272,13 +4416,14 @@ mod tests {
             extern base: u64 = 20
             shared rolling := u64_add(base, base)
         "#;
-        let k = compile_polydat_interpreter(src).expect("a computed start compiles");
+        let k = compile_interpreter(src, &CompileOptions::default())
+            .expect("a computed start compiles");
         assert_eq!(k.lookup("rolling"), Some(crate::ast::Value::U64(40)));
     }
 
     #[test]
     fn shared_const_is_refused() {
-        let err = compile_polydat_interpreter("shared const x := 1\n")
+        let err = compile_interpreter("shared const x := 1\n", &CompileOptions::default())
             .expect_err("`shared const` must error");
         assert!(
             err.to_string().contains("const") && err.to_string().contains("shared"),
@@ -4292,7 +4437,7 @@ mod tests {
             input cycle: u64
             const dim := 128
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(
             kernel.program().output_modifier("dim"),
             crate::dsl::ast::BindingModifier::CONST
@@ -4305,7 +4450,7 @@ mod tests {
             input cycle: u64
             shared budget := 100
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(
             kernel.program().output_modifier("budget"),
             crate::dsl::ast::BindingModifier::SHARED
@@ -4321,7 +4466,7 @@ mod tests {
             input cycle: u64
             const max_dim := 256
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(
             kernel.program().output_modifier("max_dim"),
             crate::dsl::ast::BindingModifier::CONST
@@ -4335,8 +4480,8 @@ mod tests {
             input cycle: u64
             label := "hello world"
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0]);
         assert_eq!(kernel.pull_ref("label").as_str(), "hello world");
     }
 
@@ -4346,8 +4491,8 @@ mod tests {
             input cycle: u64
             base := 1710000000000
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0]);
         assert_eq!(kernel.pull_ref("base").as_u64(), 1_710_000_000_000);
     }
 
@@ -4356,7 +4501,7 @@ mod tests {
     #[test]
     fn error_unknown_function() {
         let src = "input cycle: u64\nresult := foobar(cycle)";
-        let (_result, report) = compile_polydat_checked(src);
+        let (_result, report) = compile_checked(src, &CompileOptions::default());
         assert!(report.has_errors());
         let errors = report.errors();
         assert!(
@@ -4372,7 +4517,7 @@ mod tests {
         // Beside declared inputs, a name read and declared nowhere is an
         // input too (polydat_grammar.md §4); the report names it.
         let src = "input cycle: u64\nh := hash(unknown)";
-        let (kernel, report) = compile_polydat_checked(src);
+        let (kernel, report) = compile_checked(src, &CompileOptions::default());
         assert!(!report.has_errors());
         assert!(kernel.is_ok());
         assert!(
@@ -4390,7 +4535,7 @@ mod tests {
             result := mod(h, 100)
             h := hash(cycle)
         "#;
-        let (_, report) = compile_polydat_checked(src);
+        let (_, report) = compile_checked(src, &CompileOptions::default());
         let warnings = report.warnings();
         assert!(
             warnings
@@ -4410,7 +4555,7 @@ mod tests {
             input cycle: u64
             result := hash(cycel)
         "#;
-        let (_, report) = compile_polydat_checked(src);
+        let (_, report) = compile_checked(src, &CompileOptions::default());
         assert!(!report.has_errors());
         assert!(report.warnings().iter().any(|e| {
             e.message.contains("`cycel` is read and not declared")
@@ -4421,7 +4566,7 @@ mod tests {
     #[test]
     fn error_report_includes_source_line() {
         let src = "input cycle: u64\nresult := unknown_func(cycle)";
-        let (_, report) = compile_polydat_checked(src);
+        let (_, report) = compile_checked(src, &CompileOptions::default());
         let s = report.to_string();
         assert!(
             s.contains("unknown_func"),
@@ -4474,7 +4619,8 @@ mod tests {
         // time; the compiled program's output_map points at a
         // ConstU64 leaf.
         let src = "const dim := 128\n";
-        let kernel = compile_polydat_interpreter(src).expect("init compile-const");
+        let kernel =
+            compile_interpreter(src, &CompileOptions::default()).expect("init compile-const");
         let prog = kernel.program();
         assert!(prog.const_outputs().contains(&"dim"));
         let &(node_idx, _) = prog.output_map_lookup("dim").expect("dim in output map");
@@ -4491,7 +4637,8 @@ mod tests {
         // kernel is initialized, from the extern's value then.
         let src = "extern profile: str = \"p1\"\n\
                    const label := \"label_{profile}\"\n";
-        let mut k = compile_polydat_interpreter(src).expect("a const may read an extern");
+        let mut k = compile_interpreter(src, &CompileOptions::default())
+            .expect("a const may read an extern");
         assert_eq!(k.pull_ref("label").as_str(), "label_p1");
     }
 
@@ -4501,7 +4648,8 @@ mod tests {
         // the kernel is initialized, and holds that value until `init`
         // runs again; every other read of the source re-reads it.
         let src = "const first := counter()\nnow := counter()\n";
-        let mut k = compile_polydat_interpreter(src).expect("a const may capture a volatile value");
+        let mut k = compile_interpreter(src, &CompileOptions::default())
+            .expect("a const may capture a volatile value");
         let captured = k.pull_ref("first").as_u64();
         let _ = k.pull_ref("now");
         let _ = k.pull_ref("now");
@@ -4526,7 +4674,7 @@ mod tests {
         let src = "const a := 1\n\
                    const b := 2\n\
                    c := 3\n";
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         let init_set = kernel.program().const_outputs();
         assert!(init_set.contains(&"a"), "const 'a' should be tracked");
         assert!(init_set.contains(&"b"), "const 'b' should be tracked");
@@ -4554,7 +4702,7 @@ mod tests {
             extern some_outer_var: str
             const x := "{some_outer_var}"
         "#;
-        let kernel = compile_polydat_interpreter(src).expect("compile");
+        let kernel = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         assert_eq!(
             kernel.program().input_port_type("x"),
             Some(crate::ast::PortType::Str),
@@ -4570,7 +4718,7 @@ mod tests {
             extern other: str
             const y := other
         "#;
-        let kernel = compile_polydat_interpreter(src).expect("compile");
+        let kernel = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         assert_eq!(
             kernel.program().input_port_type("y"),
             Some(crate::ast::PortType::Str),
@@ -4590,7 +4738,7 @@ mod tests {
             extern source_uri: str
             const prebuffered := dataset_prebuffer(source_uri)
         "#;
-        let kernel = compile_polydat_interpreter(src).expect("compile");
+        let kernel = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         assert_eq!(
             kernel.program().input_port_type("prebuffered"),
             Some(crate::ast::PortType::Handle),

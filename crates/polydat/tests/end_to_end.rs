@@ -19,18 +19,18 @@ fn simple_hash_mod_chain() {
     asm.add_node("m", Box::new(Mod::new(1000)), vec![WireRef::node("h")]);
     asm.add_output("result", WireRef::node("m"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
     let v = kernel.pull_ref("result").as_u64();
     assert!(v < 1000, "expected < 1000, got {v}");
 
     // Deterministic: same coordinate → same result
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
     assert_eq!(kernel.pull_ref("result").as_u64(), v);
 
     // Different coordinate → (likely) different result
-    kernel.set_inputs(&[43]);
+    kernel.put_coordinates(&[43]);
     let v2 = kernel.pull_ref("result").as_u64();
     assert!(v2 < 1000);
     // Not strictly guaranteed to differ, but astronomically unlikely
@@ -53,10 +53,10 @@ fn mixed_radix_decomposition() {
     asm.add_output("device", WireRef::node_port("decompose", 1));
     asm.add_output("reading", WireRef::node_port("decompose", 2));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
     // 4_201_337 → tenant=37, device=13, reading=42
-    kernel.set_inputs(&[4_201_337]);
+    kernel.put_coordinates(&[4_201_337]);
     assert_eq!(kernel.pull_ref("tenant").as_u64(), 37);
     assert_eq!(kernel.pull_ref("device").as_u64(), 13);
     assert_eq!(kernel.pull_ref("reading").as_u64(), 42);
@@ -95,9 +95,9 @@ fn shared_intermediate() {
     asm.add_output("code", WireRef::node("tenant_code"));
     asm.add_output("bucket", WireRef::node("tenant_bucket"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
     let code = kernel.pull_ref("code").as_u64();
     let bucket = kernel.pull_ref("bucket").as_u64();
 
@@ -138,9 +138,9 @@ fn auto_edge_adapter_u64_to_string() {
 
     asm.add_output("result", WireRef::node("str_val"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
-    kernel.set_inputs(&[542]);
+    kernel.put_coordinates(&[542]);
     let result = kernel.pull_ref("result");
     assert_eq!(result.as_str(), "42"); // 542 % 100 = 42
 }
@@ -168,14 +168,14 @@ fn two_input_interleave() {
 
     asm.add_output("result", WireRef::node("bounded"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
-    kernel.set_inputs(&[5, 10]);
+    kernel.put_coordinates(&[5, 10]);
     let v1 = kernel.pull_ref("result").as_u64();
     assert!(v1 < 1000);
 
     // Different coordinates → different result
-    kernel.set_inputs(&[10, 5]);
+    kernel.put_coordinates(&[10, 5]);
     let v2 = kernel.pull_ref("result").as_u64();
     assert!(v2 < 1000);
     assert_ne!(
@@ -194,9 +194,9 @@ fn memoization_within_context() {
     asm.add_node("m", Box::new(Mod::new(1000)), vec![WireRef::node("h")]);
     asm.add_output("result", WireRef::node("m"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
-    kernel.set_inputs(&[99]);
+    kernel.put_coordinates(&[99]);
     let v1 = kernel.pull_ref("result").as_u64();
     let v2 = kernel.pull_ref("result").as_u64();
     assert_eq!(v1, v2, "same context, same output");
@@ -210,12 +210,12 @@ fn context_change_invalidates() {
     asm.add_node("h", Box::new(Hash::new()), vec![WireRef::input("cycle")]);
     asm.add_output("result", WireRef::node("h"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
-    kernel.set_inputs(&[1]);
+    kernel.put_coordinates(&[1]);
     let v1 = kernel.pull_ref("result").as_u64();
 
-    kernel.set_inputs(&[2]);
+    kernel.put_coordinates(&[2]);
     let v2 = kernel.pull_ref("result").as_u64();
 
     assert_ne!(
@@ -236,7 +236,7 @@ fn error_unknown_wire() {
     );
     asm.add_output("result", WireRef::node("h"));
 
-    let result = asm.compile();
+    let result = asm.compile_interpreter();
     assert!(result.is_err());
 }
 
@@ -253,7 +253,7 @@ fn error_arity_mismatch() {
     );
     asm.add_output("result", WireRef::node("h"));
 
-    let result = asm.compile();
+    let result = asm.compile_interpreter();
     assert!(result.is_err());
 }
 
@@ -337,10 +337,10 @@ fn timeseries_workload_sketch() {
     asm.add_output("timestamp", WireRef::node("timestamp"));
     asm.add_output("reading_h", WireRef::node("reading_h"));
 
-    let mut kernel = asm.compile().unwrap();
+    let mut kernel = asm.compile_interpreter().unwrap();
 
     // cycle 4_201_337 → tenant=37, device=13, reading=42
-    kernel.set_inputs(&[4_201_337]);
+    kernel.put_coordinates(&[4_201_337]);
 
     let tenant_code = kernel.pull_ref("tenant_code").as_u64();
     let device_seq = kernel.pull_ref("device_seq").as_u64();
@@ -355,13 +355,13 @@ fn timeseries_workload_sketch() {
     assert!(reading_h < 1_000_000, "reading_h={reading_h}");
 
     // Deterministic: same cycle → same outputs
-    kernel.set_inputs(&[4_201_337]);
+    kernel.put_coordinates(&[4_201_337]);
     assert_eq!(kernel.pull_ref("tenant_code").as_u64(), tenant_code);
     assert_eq!(kernel.pull_ref("device_seq").as_u64(), device_seq);
     assert_eq!(kernel.pull_ref("reading_h").as_u64(), reading_h);
 
     // Different cycle → different outputs
-    kernel.set_inputs(&[4_201_338]);
+    kernel.put_coordinates(&[4_201_338]);
     let tc2 = kernel.pull_ref("tenant_code").as_u64();
     let ds2 = kernel.pull_ref("device_seq").as_u64();
     // tenant changes (38 vs 37), so outputs should differ

@@ -7,7 +7,8 @@
 //! way a kernel comes into existence.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_with};
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::{compile, compile_interpreter};
 use polydat::kernel::interp::Lookup as _;
 use polydat::kernel::subcontext::{BodyFragment, SubcontextBuilder};
 use polydat::{Engine, JitMode, Provenance};
@@ -31,7 +32,8 @@ fn every_engine() -> Vec<Engine> {
 fn a_const_captures_a_volatile_value_at_init() {
     let src = "const first := counter()\nnow := counter()\n";
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let captured = k.pull("first").as_u64();
         let _ = k.pull("now");
         let _ = k.pull("now");
@@ -54,8 +56,9 @@ fn a_const_captures_a_volatile_value_at_init() {
 /// origin for the whole tree, owned by the host's own binding.
 #[test]
 fn a_child_sees_its_parents_capture() {
-    let mut parent = compile_polydat_interpreter(
+    let mut parent = compile_interpreter(
         "input cycle: u64\nconst session_start := current_epoch_millis()\n",
+        &CompileOptions::default(),
     )
     .unwrap();
     let origin = parent.pull_ref("session_start").as_u64();
@@ -100,7 +103,7 @@ fn a_programmatically_marked_const_is_captured_at_init() {
         asm.add_output("y", WireRef::node("m"));
         asm.mark_const_output("x");
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(
             k.const_inits()
@@ -110,7 +113,7 @@ fn a_programmatically_marked_const_is_captured_at_init() {
             ["x"],
             "{engine}"
         );
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let captured = k.pull("x").as_u64();
         assert_eq!(k.pull("y").as_u64(), captured % 1000, "{engine}");
         k.set_input("n", Value::U64(8)).unwrap();
@@ -140,8 +143,9 @@ fn a_shared_register_takes_a_computed_start_at_init() {
     let src =
         "input cycle: u64\nextern base: u64 = 20\nshared rolling := base * 2\nout := rolling + 1\n";
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("rolling"), Value::U64(40), "{engine}");
         assert_eq!(k.pull("out"), Value::U64(41), "{engine}");
         k.set_input("rolling", Value::U64(7)).unwrap();
@@ -175,8 +179,9 @@ fn a_seeded_register_cleared_to_none_is_unset_for_its_readers() {
         engines.push(Engine::PureNative(Provenance::Raw));
     }
     for engine in engines {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[1]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("out"), Value::U64(41), "{engine}: seeded at init");
         k.set_input("rolling", Value::None)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
@@ -214,14 +219,14 @@ fn a_child_attached_to_a_register_does_not_seed_it() {
     let parent_src = "input cycle: u64\nextern base: u64 = 20\nshared rolling := base * 2\n";
     let child_src = "input cycle: u64\nextern base: u64 = 1\nshared rolling := base + 1000\nseen := rolling + 0\n";
     for engine in every_engine() {
-        let mut parent =
-            compile_polydat_with(parent_src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        let child_program = compile_polydat_with(child_src, engine)
+        let mut parent = compile(parent_src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let child_program = compile(child_src, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}"))
             .into_program();
         let mut child = polydat::kernel::bind_under(parent.as_ref(), child_program, &[])
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        child.set_inputs(&[0]);
+        child.put_coordinates(&[0]);
         assert_eq!(
             child.pull("seen"),
             Value::U64(40),
@@ -242,7 +247,7 @@ fn shared_const_is_refused() {
         "shared const x := n + 1\nextern n: u64 = 1\n",
         "const shared x := 1\n",
     ] {
-        let err = compile_polydat_with(src, Engine::default())
+        let err = compile(src, &CompileOptions::default().engine(Engine::default()))
             .err()
             .unwrap_or_else(|| panic!("`{src}` compiles"));
         let text = err.to_string();
@@ -259,12 +264,13 @@ fn shared_const_is_refused() {
 fn each_activation_initializes_its_consts() {
     let src = "input cycle: u64\nfor i in 1..4 {\n    const doubled := i * 2\n    out := doubled + 0\n}\n";
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
         let stream = k.traverse(0).unwrap();
         for index in 0..stream.len() {
             let mut act = stream.activation(index).unwrap();
-            let i = act.coord("i").expect("the tuple's element").as_u64();
+            let i = act.binding("i").expect("the tuple's element").as_u64();
             let k = act.cycle(0);
             assert_eq!(
                 k.pull("out").as_u64(),
@@ -281,7 +287,8 @@ fn each_activation_initializes_its_consts() {
 fn a_fork_keeps_the_capture_and_a_created_kernel_captures_its_own() {
     let src = "const first := counter()\n";
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let captured = k.pull("first").as_u64();
         let mut forked = k.fork();
         assert_eq!(
@@ -309,18 +316,12 @@ fn a_const_capture_acknowledges_its_nondeterministic_read() {
     let src = "input cycle: u64\nconst session_start := current_epoch_millis()\n";
     for engine in every_engine() {
         for strict in [true, false] {
-            let options = polydat::dsl::compile::CompileOptions {
-                strict,
-                engine,
-                ..Default::default()
-            };
+            let options = polydat::dsl::compile::CompileOptions::default()
+                .strict(strict)
+                .engine(engine);
             let mut log = polydat::dsl::events::CompileEventLog::new();
-            polydat::dsl::compile::compile_polydat_kernel_with_options(
-                src,
-                &options,
-                Some(&mut log),
-            )
-            .unwrap_or_else(|e| panic!("{engine}, strict {strict}: {e}"));
+            polydat::dsl::compile::compile_logged(src, &options, &mut log)
+                .unwrap_or_else(|e| panic!("{engine}, strict {strict}: {e}"));
             assert!(
                 log.warnings().is_empty(),
                 "{engine}, strict {strict}: {:?}",
@@ -335,7 +336,8 @@ fn a_const_capture_acknowledges_its_nondeterministic_read() {
 fn a_consts_slot_refuses_a_write() {
     let src = "extern n: u64 = 3\nconst c := n + 1\n";
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let err = k
             .set_input("__const_c", Value::U64(9))
             .expect_err("a const's slot is written only by init");
@@ -353,14 +355,14 @@ fn a_consts_slot_refuses_a_write() {
 fn a_const_cycle_and_a_failing_const_are_errors() {
     let cyclic = "extern n: u64 = 1\nconst a := b + n\nconst b := a + n\n";
     for engine in every_engine() {
-        let err = compile_polydat_with(cyclic, engine)
+        let err = compile(cyclic, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a const cycle compiles"));
         assert!(err.to_string().contains("cycle"), "{engine}: {err}");
     }
     let failing = "extern text: str = \"x\"\nconst n := vec_len_i32(str_to_vec_i32(text))\n";
     for engine in every_engine() {
-        let err = compile_polydat_with(failing, engine)
+        let err = compile(failing, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a failing const builds"));
         assert!(
@@ -378,8 +380,9 @@ fn lookup_answers_for_fixed_values_and_not_for_computed_outputs() {
     use polydat::kernel::interp::KernelLookup;
     let src = "input cycle: u64\nextern n: u64 = 5\nfolded := 42\nconst c := n + 1\ncyc_dep := hash(cycle)\n";
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[7]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[7]);
         for pulled in [false, true] {
             if pulled {
                 let _ = k.pull("cyc_dep");

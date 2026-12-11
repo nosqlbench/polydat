@@ -9,7 +9,7 @@
 //! starts at its own type's zero.
 
 use polydat::ast::{PortType, Value};
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::dsl::stub::{ExprStub, GraphMatter, ScopedExpr};
 use polydat::kernel::WriteError;
 use polydat::{Engine, JitMode, Kernel, Provenance};
@@ -27,11 +27,9 @@ fn every_engine() -> Vec<Engine> {
 }
 
 fn parent(engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with_engine(
+    compile(
         "input cycle: u64\nbase := 40\n",
-        engine,
-        &CompileOptions::default(),
-        None,
+        &CompileOptions::default().engine(engine),
     )
     .unwrap_or_else(|e| panic!("{engine}: {e}"))
 }
@@ -169,12 +167,12 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
         let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         scoped.set("small", Value::U64(255)).unwrap();
-        assert_eq!(scoped.eval(), Value::U64(255), "{engine}");
+        assert_eq!(scoped.pull(), Value::U64(255), "{engine}");
         // Text converts by the one conversion rule, into the range.
         scoped
             .set_converted("small", Value::Str("7".into()))
             .unwrap();
-        assert_eq!(scoped.eval(), Value::U64(7), "{engine}");
+        assert_eq!(scoped.pull(), Value::U64(7), "{engine}");
         assert_eq!(
             scoped.set("small", Value::U64(256)).err(),
             Some(WriteError::OutOfRange {
@@ -204,7 +202,7 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
             }),
             "{engine}: a float past the range"
         );
-        assert_eq!(scoped.eval(), Value::U64(7), "{engine}: after the refusals");
+        assert_eq!(scoped.pull(), Value::U64(7), "{engine}: after the refusals");
     }
 }
 
@@ -225,7 +223,7 @@ fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
         let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         scoped.set_converted("small", Value::F64(1.5)).unwrap();
-        assert_eq!(scoped.eval(), Value::F64(1.5), "{engine}");
+        assert_eq!(scoped.pull(), Value::F64(1.5), "{engine}");
         for (given, refused) in [
             (Value::F64(1e300), RefusedValue::Float(1e300)),
             (
@@ -245,7 +243,7 @@ fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
             );
         }
         assert_eq!(
-            scoped.eval(),
+            scoped.pull(),
             Value::F64(1.5),
             "{engine}: after the refusals"
         );
@@ -274,7 +272,7 @@ fn a_typed_extern_starts_at_its_own_types_zero() {
         assert_eq!(k.pull("__s"), Value::Str("".into()), "{engine}");
         assert_eq!(k.pull("__b"), Value::Bool(false), "{engine}");
         scoped.set("s", Value::Str("set".into())).unwrap();
-        assert_eq!(scoped.eval(), Value::Str("set".into()), "{engine}");
+        assert_eq!(scoped.pull(), Value::Str("set".into()), "{engine}");
     }
 }
 
@@ -289,7 +287,7 @@ fn returning_casts_and_is_true_reads_each_truth_form() {
         let mut half = ScopedExpr::bind(parent.as_ref(), "__half", matter).unwrap();
         assert!(!half.is_true(), "{engine}: F64 zero is false");
         assert_eq!(
-            half.set("n", Value::U64(3)).unwrap().eval(),
+            half.set("n", Value::U64(3)).unwrap().pull(),
             Value::F64(3.0),
             "{engine}"
         );

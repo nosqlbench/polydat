@@ -1954,7 +1954,9 @@ mod tests {
     use crate::iteration::comprehension::source::LiteralValue;
 
     fn empty_kernel() -> Arc<PolydatKernel> {
-        Arc::new(crate::dsl::compile_polydat_interpreter("\n").unwrap())
+        Arc::new(
+            crate::dsl::compile_interpreter("\n", &crate::dsl::CompileOptions::default()).unwrap(),
+        )
     }
 
     /// Canonical kernel with `extern k: u64` so the runtime
@@ -1962,7 +1964,13 @@ mod tests {
     /// materialize_subscope — the shape the traversal lowering
     /// produces.
     fn canonical_with_k() -> Arc<PolydatKernel> {
-        Arc::new(crate::dsl::compile_polydat_interpreter("extern k: u64\n").unwrap())
+        Arc::new(
+            crate::dsl::compile_interpreter(
+                "extern k: u64\n",
+                &crate::dsl::CompileOptions::default(),
+            )
+            .unwrap(),
+        )
     }
 
     fn clause(name: &str, source: Source) -> Comprehension {

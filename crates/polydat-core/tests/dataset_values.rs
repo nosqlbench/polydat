@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use polydat_core::ast::{PortType, Value};
 use polydat_core::dataset_value::DatasetValue;
-use polydat_core::dsl::compile::{compile_polydat_interpreter, compile_polydat_to_assembler};
+use polydat_core::dsl::compile::{CompileOptions, compile_interpreter, compile_to_assembler};
 use polydat_core::{Engine, JitMode, Kernel, Provenance};
 use vectordata::binding::Layout;
 use vectordata::formats::mnode::MNode;
@@ -70,14 +70,14 @@ fn engines() -> Vec<Engine> {
 }
 
 fn kernel_on(engine: Engine, src: &str) -> Box<dyn Kernel> {
-    compile_polydat_to_assembler(src)
-        .and_then(|asm| asm.compile_with(engine))
+    compile_to_assembler(src, &CompileOptions::default())
+        .and_then(|asm| asm.compile(engine))
         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
 }
 
 /// The error building `src` gives, on the interpreter.
 fn refusal(src: &str) -> String {
-    match compile_polydat_interpreter(src) {
+    match compile_interpreter(src, &CompileOptions::default()) {
         Ok(_) => panic!("built, and should have been refused:\n{src}"),
         Err(e) => e.to_string(),
     }
@@ -124,13 +124,14 @@ fn a_predicate_fragment_binds_through_its_forms_on_every_engine() {
          filter := predicate_at(forms, cycle)\n",
         dataset()
     );
-    let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let asm = compile_to_assembler(&src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     assert_eq!(asm.output_type("forms"), Some(PortType::Forms));
     assert_eq!(asm.output_type("filter"), Some(PortType::Fragment));
 
     for engine in engines() {
         let mut k = kernel_on(engine, &src);
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let Value::Dataset(DatasetValue::PredicateForms(forms)) = k.pull("forms") else {
             panic!("{engine}: forms is not the forms of a predicate facet");
         };
@@ -151,7 +152,7 @@ fn a_predicate_fragment_binds_through_its_forms_on_every_engine() {
 
         // Past the last predicate, to show the index wraps.
         for c in (0..queries).chain([queries, queries + 1]) {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let Value::Dataset(DatasetValue::Predicate(fragment)) = k.pull("filter") else {
                 panic!("{engine}: filter at cycle {c} is not a predicate fragment");
             };
@@ -205,14 +206,15 @@ fn a_record_fragment_binds_every_field_on_every_engine() {
          row := record_at(forms, cycle)\n",
         dataset()
     );
-    let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let asm = compile_to_assembler(&src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     assert_eq!(asm.output_type("forms"), Some(PortType::Forms));
     assert_eq!(asm.output_type("row"), Some(PortType::Fragment));
 
     for engine in engines() {
         let mut k = kernel_on(engine, &src);
         for c in (0..count).chain([count, count + 1]) {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let Value::Dataset(DatasetValue::Record(fragment)) = k.pull("row") else {
                 panic!("{engine}: row at cycle {c} is not a record fragment");
             };
@@ -293,7 +295,7 @@ fn a_kernel_names_the_forms_a_fragment_can_depend_on() {
                     filter := predicate_at(forms, cycle)\n";
 
     // The interpreter's program is the reference.
-    let reference = compile_polydat_interpreter(&constant).expect("builds");
+    let reference = compile_interpreter(&constant, &CompileOptions::default()).expect("builds");
     let program = reference.program();
 
     for engine in engines() {
@@ -336,7 +338,7 @@ fn a_kernel_names_the_forms_a_fragment_can_depend_on() {
         // The forms a fragment carries at run time are the ones the
         // kernel named before the first cycle.
         let mut k = k;
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let Value::Dataset(DatasetValue::Predicate(fragment)) = k.pull("filter") else {
             panic!("{engine}: filter is not a predicate fragment");
         };
@@ -432,7 +434,7 @@ fn a_child_scope_holds_its_parents_forms_at_construction() {
             "{engine}: the child holds its parent's forms"
         );
         // And the fragments it makes are of those forms.
-        child.set_inputs(&[1]);
+        child.put_coordinates(&[1]);
         let Value::Dataset(DatasetValue::Predicate(fragment)) = child.pull("filter") else {
             panic!("{engine}: the child's filter is not a predicate fragment");
         };
@@ -486,7 +488,7 @@ fn a_record_renders_as_text_in_a_packaged_vernacular() {
              columns := record_layout_text(\"{0}\", \"{vernacular}\")\n",
             dataset()
         );
-        let asm = match compile_polydat_to_assembler(&src) {
+        let asm = match compile_to_assembler(&src, &CompileOptions::default()) {
             Ok(asm) => asm,
             // A vernacular that renders only one kind of record
             // refuses the other when the constant is built.
@@ -510,7 +512,7 @@ fn a_record_renders_as_text_in_a_packaged_vernacular() {
         ] {
             let mut k = kernel_on(engine, &src);
             for c in 0..4 {
-                k.set_inputs(&[c]);
+                k.put_coordinates(&[c]);
                 let (Ok(row), Ok(filter)) = (
                     content.decode(codec()).get(c),
                     predicates.decode(codec()).get(c),
@@ -578,7 +580,7 @@ fn the_projections_and_strata_are_what_the_dataset_declares() {
     for engine in engines() {
         let mut k = kernel_on(engine, &src);
         for c in 0..queries + 1 {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let q = c % queries;
             assert_eq!(k.pull("fields"), text(layout.names().join(",")), "{engine}");
             assert_eq!(
@@ -654,13 +656,14 @@ fn a_predicates_form_key_is_the_key_of_the_form_it_takes() {
          form := predicate_form_at(forms, cycle)\n",
         dataset()
     );
-    let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let asm = compile_to_assembler(&src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     assert_eq!(asm.output_type("form"), Some(PortType::Str));
     assert_eq!(asm.output_type("keys"), Some(PortType::Str));
     for engine in engines() {
         let mut k = kernel_on(engine, &src);
         for c in 0..queries + 1 {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             assert_eq!(
                 k.pull("keys"),
                 Value::Str(all_keys.clone().into()),
@@ -713,7 +716,7 @@ fn ground_truth_and_admitted_rows_are_what_vectordata_reads() {
             for engine in engines() {
                 let mut k = kernel_on(engine, &src);
                 for q in 0..truth.queries() {
-                    k.set_inputs(&[q as u64]);
+                    k.put_coordinates(&[q as u64]);
                     let live: Vec<i64> = truth
                         .neighbors(q)
                         .expect("a row")
@@ -761,12 +764,13 @@ fn ground_truth_and_admitted_rows_are_what_vectordata_reads() {
              list_n := metadata_results_len_at(\"{source}\", cycle)\n\
              queries := metadata_results_count(\"{source}\")\n"
         );
-        let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = compile_to_assembler(&src, &CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
         assert_eq!(asm.output_type("rows"), Some(PortType::AdmittedRows));
         for engine in engines() {
             let mut k = kernel_on(engine, &src);
             for q in 0..admitted.queries() {
-                k.set_inputs(&[q as u64]);
+                k.put_coordinates(&[q as u64]);
                 let expected = admitted.get(q).expect("a set");
                 let Value::Dataset(DatasetValue::AdmittedRows(set)) = k.pull("rows") else {
                     panic!("{engine}: rows is not the admitted rows");

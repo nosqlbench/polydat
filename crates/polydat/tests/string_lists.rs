@@ -8,7 +8,7 @@
 //! interpolation, `type_of` and `debug_repr` make of one.
 
 use polydat::ast::{PortType, SliceArc, Value};
-use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::{WriteError, bind_under, propagate_inputs};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
@@ -57,11 +57,8 @@ fn engines(pure: bool) -> Vec<Engine> {
 /// `src` on `engine`, or `None` for a provenance mode the engine does
 /// not have.
 fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(engine);
+    match compile(src, &options) {
         Ok(k) => Some(k),
         Err(KernelError::Refused { .. })
             if !matches!(
@@ -272,7 +269,7 @@ fn check_cases(
                 .unwrap_or_else(|e| panic!("{engine} {}: set the lists: {e}", case.label));
             k.set_input("x", text(case.x))
                 .unwrap_or_else(|e| panic!("{engine}: set x: {e}"));
-            k.set_inputs(&[case.cycle]);
+            k.put_coordinates(&[case.cycle]);
             let want = case.want();
             // Forwards and backwards on alternate cases, so an output
             // read before or after the ones sharing its inputs answers
@@ -380,7 +377,7 @@ fn pure_native_refuses_a_string_that_is_not_there_by_name() {
         let src = format!("input cycle: u64\nextern a: vec_str\nout := {node}({args})\n");
         let mut k = build(&src, engine).expect("builds");
         k.set_input("a", list(&["only"])).unwrap();
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("out"), text("only"), "{node}");
         k.set_input("a", list(&[])).unwrap();
         let failure = try_pull(k.as_mut(), "out").expect_err("pure native cannot answer None");
@@ -401,9 +398,9 @@ fn a_string_past_the_end_is_none_and_an_empty_one_is_a_string() {
             continue;
         };
         k.set_input("v", list(&[""])).unwrap();
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("at"), text(""), "{engine}: element 0");
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("at"), Value::None, "{engine}: past the end");
     }
 }
@@ -432,7 +429,7 @@ fn a_list_of_strings_converts_to_and_from_its_text_and_json_on_every_engine() {
             continue;
         };
         k.set_input("v", list(&items)).unwrap();
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("as_text"), text(written), "{engine}");
         assert_eq!(
             k.pull("as_json"),
@@ -463,7 +460,7 @@ fn text_that_is_not_a_list_of_strings_is_refused_by_name() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input(
             "j",
             Value::Json(std::sync::Arc::new(serde_json::json!(["a", 1]))),
@@ -507,7 +504,7 @@ fn a_vec_str_input_takes_a_list_and_a_dyn_input_converts_text() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("v", list(&["a", "b"])).unwrap();
         assert_eq!(k.pull("n"), Value::U64(2), "{engine}");
         assert_eq!(k.pull("v"), list(&["a", "b"]), "{engine}: read back");
@@ -568,14 +565,14 @@ fn a_binder_copies_a_list_of_strings() {
             let child = || build(CHILD, child_engine).expect("builds");
             let mut bound = bind_under(parent.as_ref(), child().into_program(), &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            bound.set_inputs(&[0]);
+            bound.put_coordinates(&[0]);
             assert_eq!(bound.pull("n"), Value::U64(2), "{pair}");
             assert_eq!(bound.pull("first"), text("ab"), "{pair}");
 
             let mut own = child();
             propagate_inputs(parent.as_ref(), own.as_mut())
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            own.set_inputs(&[0]);
+            own.put_coordinates(&[0]);
             assert_eq!(own.pull("first"), text("ab"), "{pair}");
 
             parent.set_input("names", list(&["z"])).unwrap();
@@ -609,7 +606,7 @@ fn a_shared_cell_carries_a_list_of_strings() {
             let child = build(CHILD, child_engine).expect("builds");
             let mut kid = bind_under(root.as_ref(), child.into_program(), &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            kid.set_inputs(&[0]);
+            kid.put_coordinates(&[0]);
             assert_eq!(kid.pull("first"), text("p"), "{pair}");
             kid.set_input("names", list(&["r", "s", "t"]))
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
@@ -629,9 +626,9 @@ fn a_shared_cell_carries_a_list_of_strings() {
             let mut reads = bind_under(computed.as_ref(), child.into_program(), &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             for c in [3, 7] {
-                computed.set_inputs(&[c]);
+                computed.put_coordinates(&[c]);
                 assert_eq!(computed.pull("names"), list(&[&format!("n{c}")]), "{pair}");
-                reads.set_inputs(&[0]);
+                reads.put_coordinates(&[0]);
                 assert_eq!(reads.pull("first"), text(&format!("n{c}")), "{pair}");
             }
         }
@@ -657,7 +654,7 @@ fn a_for_over_a_list_of_strings_binds_each_string() {
         let Some(mut root) = build(src, engine) else {
             continue;
         };
-        root.set_inputs(&[0]);
+        root.put_coordinates(&[0]);
         assert_eq!(
             root.pull("t").to_display_string(),
             "[ \"alpha 7\",\"\",\"b\" ]",
@@ -709,7 +706,7 @@ fn a_tile_writes_a_list_as_a_list() {
             continue;
         };
         k.set_input("s", list(&["a", "b,\"c"])).unwrap();
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let array = r#"["a","b,\"c"]"#;
         let escaped = r#"[\"a\",\"b,\\\"c\"]"#;
         assert_eq!(
@@ -747,7 +744,7 @@ fn a_list_of_strings_reads_as_itself_everywhere() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("s", list(&["x", "y"])).unwrap();
         assert_eq!(
             k.pull("j"),

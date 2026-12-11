@@ -1329,7 +1329,7 @@ macro_rules! jit_accessors {
 
         /// Returns the raw u64 value stored in the named output slot.
         #[inline]
-        pub fn get(&self, name: &str) -> u64 {
+        pub fn output_word(&self, name: &str) -> u64 {
             match self.core.output_map.get(name) {
                 Some(&slot) => self.get_slot(slot),
                 None => {
@@ -1355,7 +1355,7 @@ macro_rules! jit_accessors {
         /// The named output as a typed `Value`, decoded by its port type:
         /// a reference pair is copied out, so the caller never holds a
         /// reference into the buffer.
-        pub fn get_value(&self, name: &str) -> crate::ast::Value {
+        pub fn output_value(&self, name: &str) -> crate::ast::Value {
             let Some(&slot) = self.core.output_map.get(name) else {
                 crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
             };
@@ -1564,7 +1564,7 @@ macro_rules! jit_accessors {
             if self.core.drive.put {
                 self.put_pending();
             }
-            self.eval(&[]);
+            self.eval_coords(&[]);
         }
 
         /// Write the coordinates the host put together, each read from
@@ -1597,7 +1597,7 @@ macro_rules! jit_accessors {
         }
 
         /// The slot surface's write of the coordinates, in their flat
-        /// form (`SlotKernel::eval_at`, `eval_for_slot`): a put of each
+        /// form (`SlotKernel::eval_coords`, `eval_for_slot`): a put of each
         /// coordinate `coords` reaches, made now, as on the other
         /// compiled engines (`compile::kernel_accessors`). The
         /// coordinates the `Kernel` trait put and no read has applied
@@ -1781,7 +1781,7 @@ impl JitKernelRaw {
     /// calls a helper; code that calls none cannot fail and
     /// runs bare.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.refresh_cells();
         self.core.dirty_all_units();
@@ -1817,7 +1817,7 @@ impl JitKernelRaw {
     /// Evaluate and return the value at the given buffer slot index.
     #[inline]
     pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
-        self.eval(coords);
+        self.eval_coords(coords);
         self.core.buffer[slot]
     }
 
@@ -1988,7 +1988,7 @@ impl JitKernelPushPull {
     /// each coordinate they reach, running every unit that is not
     /// current.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.after_write();
         self.refresh_cells();

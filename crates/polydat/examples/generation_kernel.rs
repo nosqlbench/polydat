@@ -11,11 +11,12 @@
 //! `Arc`.
 
 fn main() {
-    let kernel = polydat::dsl::compile_polydat_kernel(
+    let kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
         user_id := mod(hash(cycle), 1000000)
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
 
@@ -31,7 +32,7 @@ fn main() {
                 let program = program.clone();
                 s.spawn(move || {
                     let mut kernel = program.create_kernel();
-                    kernel.set_inputs(&[42]);
+                    kernel.put_coordinates(&[42]);
                     kernel.pull("user_id").as_u64()
                 })
             })

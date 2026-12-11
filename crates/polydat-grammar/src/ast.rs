@@ -439,7 +439,7 @@ pub struct ForStmt {
 
 /// An external input port declaration.
 ///
-/// Ports persist across `set_inputs()` calls within a stanza.
+/// Ports persist across `put_coordinates()` calls within a stanza.
 /// Written by capture extraction, read by Polydat nodes.
 ///
 /// ```text

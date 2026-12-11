@@ -614,7 +614,7 @@ impl Tier1SimdExecutor {
             };
             coords.extend_from_slice(&bits.0);
         }
-        self.vector.eval(&coords);
+        self.vector.eval_coords(&coords);
         let bits = Bits128([
             self.vector.get_slot(self.vector_output_slot),
             self.vector.get_slot(self.vector_output_slot + 1),

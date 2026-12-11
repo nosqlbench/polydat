@@ -42,20 +42,20 @@ polydat = "0.15"
 Compile a graph from DSL source and pull named results:
 
 ```rust
-use polydat::dsl::compile_polydat_kernel;
+use polydat::dsl::{CompileOptions, compile};
 
 fn main() -> Result<(), polydat::KernelError> {
-    let mut kernel = compile_polydat_kernel(r#"
+    let mut kernel = compile(r#"
         input cycle: u64
 
         hashed := hash(cycle)
         user_id := mod(hashed, 1000000)
         bucket := mod(hashed, 64)
-    "#)?;
+    "#, &CompileOptions::default())?;
 
     println!("cycle  user_id  bucket");
     for cycle in 0..5 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let user_id = kernel.pull("user_id").as_u64();
         let bucket = kernel.pull("bucket").as_u64();
         println!("{cycle:>5}  {user_id:>7}  {bucket:>6}");
@@ -277,7 +277,7 @@ hosts; it does not invent wider values that the installed backend cannot lower.
 SIMD scalar-flow promotion is an explicit, opt-in Tier-1 path. It can
 discover and compile a sealed `u64` flow into `RegI64x2`, reserve an owned
 perfect-ordinal input range, and drain results in scalar order across arbitrary
-bursts with forward-only recovery. Normal `compile_polydat_kernel`/`pull`
+bursts with forward-only recovery. Normal `compile`/`pull`
 execution does not silently enable this path. Broader lane types and automatic cost-based
 selection are outside the current [SIMD ISA and auto-promotion
 specification](crates/polydat/docs/design/simd_isa_autopromotion.md).
@@ -357,8 +357,8 @@ cargo run -p polydat -- run graph.polydat --cycles 10 --emit csv
 
 ```text
 polydat run graph.polydat --cycles 1000000 --fibers 8 --emit csv --timing
-polydat run graph.polydat tenant_seed=7 --emit jsonl --outputs user_id,score
-polydat check graph.polydat --stats --manifest
+polydat run graph.polydat tenant_seed=7 --emit jsonl --emit-outputs user_id,score
+polydat check graph.polydat --stats --manifest --report json
 polydat explain graph.polydat
 polydat explain graph.polydat wires engines provenance
 polydat viz graph.polydat --format mermaid
@@ -366,7 +366,7 @@ polydat perf --config suite.toml --rounds 20
 polydat perf --against /tmp/polydat-base --rounds 30
 ```
 
-`run --emit` writes one row per cycle, holding the outputs `--outputs` names
+`run --emit` writes one row per cycle, holding the outputs `--emit-outputs` names
 or every declared output. A cycle emits its row whether or not a value in it
 changed, so a program whose outputs are all constants, or read only an
 `extern`, emits `--cycles` identical rows, on every engine.
@@ -390,7 +390,8 @@ to the declared type.
 Fibers each own a state over the shared program and claim
 chunks of cycles; rows come out in cycle order unless `--unordered` is
 given. `--timing` reports compile time, wall time, throughput, and per-fiber
-busy time as text or JSON. `explain` narrates each compilation phase, from
+busy time, as text or as JSON with `--report json`, the format `--stats`
+takes too and `check --report` names. `explain` narrates each compilation phase, from
 tokens through wires, types, lifecycle, constants, fusion, engine
 selection, provenance, and traversals, and accepts phase names to narrate
 one at a time.

@@ -25,7 +25,7 @@
 
 use polydat::ast::{Bits128, PortType, RegLanes, Value};
 use polydat::convert::to_port;
-use polydat::dsl::compile::{CompileOptions, InputVariance, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, InputVariance, compile};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 /// The interpreter with cones off: every node runs its own body.
@@ -62,13 +62,11 @@ fn build(
     engine: Engine,
     variance: InputVariance,
 ) -> Result<Box<dyn Kernel>, KernelError> {
-    let options = CompileOptions {
-        engine,
-        input_variance: variance,
-        inferred_externs: vec!["d".to_string()],
-        ..CompileOptions::default()
-    };
-    compile_polydat_kernel_with_options(src, &options, None)
+    let options = CompileOptions::default()
+        .engine(engine)
+        .input_variance(variance)
+        .inferred_externs(vec!["d".to_string()]);
+    compile(src, &options)
 }
 
 /// One program, how `d` is opened, and what `out` reads for each value
@@ -168,7 +166,7 @@ fn a_converter_hands_its_readers_their_carrier_on_every_engine() {
                 assert_eq!(&got.pull("out"), expected, "{about}");
                 let by_position = polydat::kernel::Accessor::bind(got.as_mut(), &["out"])
                     .expect("`out` is an output")
-                    .read_at(0);
+                    .pull_at(0);
                 assert_eq!(&by_position, expected, "by index, {about}");
             }
             if !matches!(engine, Engine::PureNative(_)) {
@@ -251,13 +249,11 @@ fn a_dyn_coordinate_is_refused_at_the_build() {
             InputVariance::Warn,
             InputVariance::Info,
         ] {
-            let options = CompileOptions {
-                engine,
-                input_variance: variance,
-                ..CompileOptions::default()
-            };
+            let options = CompileOptions::default()
+                .engine(engine)
+                .input_variance(variance);
             // An engine without this provenance mode refuses both.
-            let mut k = match compile_polydat_kernel_with_options(an_extern, &options, None) {
+            let mut k = match compile(an_extern, &options) {
                 Ok(k) => k,
                 Err(KernelError::Refused { .. }) => continue,
                 Err(e) => panic!("{engine} {variance:?}: {e}"),
@@ -270,7 +266,7 @@ fn a_dyn_coordinate_is_refused_at_the_build() {
                 Value::Str("3.0".into()),
                 "{engine} {variance:?}"
             );
-            match compile_polydat_kernel_with_options(coordinate, &options, None) {
+            match compile(coordinate, &options) {
                 Err(e) => {
                     let text = e.to_string();
                     assert!(

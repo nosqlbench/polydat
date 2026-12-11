@@ -17,7 +17,8 @@
 
 use polydat::ast::{CompiledU64Op, NodeMeta, PolydatNode, Port, PortType, Value};
 use polydat::compile::assembly::WireRef;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile;
 use polydat::dsl::factory::{BuildContext, ConstArg};
 use polydat::dsl::registry::{FuncCategory, FuncSig, NodeRegistration};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
@@ -131,7 +132,7 @@ type Expected = (&'static str, fn(u64) -> Value);
 /// and by evaluation, and check each is what `eval` gives.
 fn assert_reads(k: &mut dyn Kernel, what: &str, expected: &[Expected]) {
     for cycle in 0..3u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         for (name, want) in expected {
             assert_eq!(
                 k.pull(name),
@@ -185,7 +186,8 @@ fn a_constant_folds_to_its_eval_s_value_on_every_engine() {
         ("s", |cycle| Value::U64(cycle + 7)),
     ];
     for engine in engines_with_none().into_iter().chain(pure_native()) {
-        let k = compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_every_kernel(k, &format!("{engine}"), &expected);
     }
 }
@@ -208,7 +210,8 @@ fn a_constant_folds_to_its_eval_s_none_on_every_engine_that_keeps_one() {
         ("s", |cycle| Value::U64(cycle + 7)),
     ];
     for engine in engines_with_none() {
-        let k = compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_every_kernel(k, &format!("{engine}"), &expected);
     }
 }
@@ -226,7 +229,7 @@ fn pure_native_refuses_a_none_constant_a_run_would_read() {
         "input cycle: u64\nd := default_or(host_eval_none(), 9)\ns := cycle + d\n",
     ] {
         for engine in pure_native() {
-            let refused = match compile_polydat_with(source, engine) {
+            let refused = match compile(source, &CompileOptions::default().engine(engine)) {
                 Err(e @ KernelError::Refused { .. }) => e.to_string(),
                 Err(e) => panic!("{engine}: refused, not failed: {e}\n{source}"),
                 Ok(_) => panic!("{engine}: a None constant a run reads builds\n{source}"),
@@ -246,7 +249,7 @@ fn pure_native_refuses_a_none_constant_a_run_would_read() {
 fn a_constant_of_another_type_is_refused_on_every_engine() {
     for engine in engines_with_none().into_iter().chain(pure_native()) {
         let src = "input cycle: u64\nc := host_eval_text()\nx := u64_add(c, cycle)\n";
-        let err = match compile_polydat_with(src, engine) {
+        let err = match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(_) => panic!("{engine}: built"),
             Err(e) => e.to_string(),
         };

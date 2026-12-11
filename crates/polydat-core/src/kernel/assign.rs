@@ -30,7 +30,7 @@
 //!
 //! A coordinate has two positions. Its *index* is its place among
 //! [`Kernel::input_names`], where every coordinate counts once. Its
-//! *slot* is its place in the flat form [`Kernel::set_inputs`] takes,
+//! *slot* is its place in the flat form [`Kernel::put_coordinates`] takes,
 //! where a `u64` coordinate is one value and a register coordinate is
 //! two, low limb first. The two agree in a program with no register
 //! coordinate.
@@ -73,7 +73,7 @@ impl CoordinateRef {
     }
 
     /// The coordinate's position in the flat form
-    /// [`Kernel::set_inputs`] takes: [`Self::index`], plus one for
+    /// [`Kernel::put_coordinates`] takes: [`Self::index`], plus one for
     /// every register coordinate declared before it.
     #[inline]
     pub fn slot(self) -> usize {
@@ -112,7 +112,7 @@ impl RegisterCoordinateRef {
     }
 
     /// The position of the word's low limb in the flat form
-    /// [`Kernel::set_inputs`] takes; its high limb is the next.
+    /// [`Kernel::put_coordinates`] takes; its high limb is the next.
     #[inline]
     pub fn slot(self) -> usize {
         self.slot as usize
@@ -347,7 +347,7 @@ fn wrong_count(kind: &str, given: usize, bound: usize) -> ! {
 /// use polydat_core::ast::Value;
 /// use polydat_core::kernel::Assigner;
 ///
-/// let mut kernel = polydat_core::dsl::compile_polydat_kernel(
+/// let mut kernel = polydat_core::dsl::compile(
 ///     r#"
 ///     input cycle: u64
 ///     input shard: u64
@@ -355,6 +355,7 @@ fn wrong_count(kind: &str, given: usize, bound: usize) -> ! {
 ///     label := "{region}/{shard}"
 ///     key   := "{label}/row-{cycle}"
 /// "#,
+///     &polydat_core::dsl::CompileOptions::default(),
 /// )?;
 /// // The coordinates to put together, no register coordinates, one
 /// // extern; then the outputs to read with them.
@@ -371,7 +372,7 @@ fn wrong_count(kind: &str, given: usize, bound: usize) -> ! {
 /// // One coordinate alone: `shard` is not written, and `label`, which
 /// // reads only `shard` and `region`, is not computed again.
 /// drive.put_at(0, 9);
-/// assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
+/// assert_eq!(drive.pull_at(0).as_str(), "eu-west/7/row-9");
 /// // Between writes the kernel is driven through the assigner.
 /// assert_eq!(drive.kernel().pull("label").as_str(), "eu-west/7");
 /// // A fork is a kernel of the same program, so the binding carries to
@@ -379,8 +380,8 @@ fn wrong_count(kind: &str, given: usize, bound: usize) -> ! {
 /// // and the original left as it was.
 /// let mut fork = drive.fork();
 /// fork.put_at(0, 10);
-/// assert_eq!(fork.read_at(0).as_str(), "eu-west/7/row-10");
-/// assert_eq!(drive.read_at(0).as_str(), "eu-west/7/row-9");
+/// assert_eq!(fork.pull_at(0).as_str(), "eu-west/7/row-10");
+/// assert_eq!(drive.pull_at(0).as_str(), "eu-west/7/row-9");
 /// // A name of the wrong kind binds nothing.
 /// assert!(Assigner::bind(kernel.as_mut(), &["region"], &[], &[]).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -471,7 +472,7 @@ impl<K: HeldKernel> Assigner<K> {
     }
 
     /// Put the bound `u64` coordinate at `position` alone; the others
-    /// are not written. It is the change [`Kernel::set_inputs`] makes
+    /// are not written. It is the change [`Kernel::put_coordinates`] makes
     /// to that one register: the steps that read it are not current,
     /// and the steps that read only the others keep their values and
     /// are not recomputed. Puts made before a read all take effect at
@@ -649,8 +650,8 @@ impl<K: HeldKernel> Assigner<K> {
     ///
     /// If `position` is past the outputs named.
     #[inline]
-    pub fn read_at(&mut self, position: usize) -> Value {
-        self.reads.read_at(self.kernel.kernel_mut(), position)
+    pub fn pull_at(&mut self, position: usize) -> Value {
+        self.reads.pull_at(self.kernel.kernel_mut(), position)
     }
 
     /// The outputs named to [`Self::reading`], in order.
@@ -659,7 +660,7 @@ impl<K: HeldKernel> Assigner<K> {
     }
 
     /// How many outputs are named to [`Self::reading`]: the positions
-    /// [`Self::read_at`] takes, and the length [`Self::pull_into`] leaves
+    /// [`Self::pull_at`] takes, and the length [`Self::pull_into`] leaves
     /// its vector at, as for an [`Accessor`](crate::kernel::Accessor).
     pub fn len(&self) -> usize {
         self.reads.outputs().len()

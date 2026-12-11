@@ -4,11 +4,12 @@
 //! Multi-threaded usage: one shared program, one kernel per thread.
 
 fn main() {
-    let kernel = polydat::dsl::compile_polydat_kernel(
+    let kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
         user_id := mod(hash(cycle), 1000000)
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
 
@@ -27,7 +28,7 @@ fn main() {
                 let mut kernel = program.create_kernel();
                 let base = tid as u64 * cycles_per_thread;
                 for c in base..base + cycles_per_thread {
-                    kernel.set_inputs(&[c]);
+                    kernel.put_coordinates(&[c]);
                     kernel.pull("user_id");
                 }
             });

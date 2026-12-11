@@ -7,7 +7,8 @@
 //! shape, and the one cell type.
 
 use polydat::ast::{PortType, Value, ValueRef};
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile;
 use polydat::kernel::{Accessor, Assigner, CellSnapshot, ReadError, SharedCell};
 use polydat::{Engine, JitMode, Provenance};
 
@@ -41,7 +42,8 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 #[test]
 fn an_unknown_name_has_one_answer_on_every_engine() {
     for engine in every_engine() {
-        let mut k = compile_polydat_with(SRC, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(SRC, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let want = ReadError::UnknownOutput {
             name: "nope".into(),
             known: k.output_names(),
@@ -50,7 +52,7 @@ fn an_unknown_name_has_one_answer_on_every_engine() {
             .expect_err("an unknown output");
         assert_eq!(panic_text(raised), want.to_string(), "{engine}");
         assert_eq!(k.try_pull("nope"), Err(want), "{engine}");
-        k.set_inputs(&[4]);
+        k.put_coordinates(&[4]);
         assert_eq!(k.try_pull("out"), Ok(Value::Str("a-4".into())), "{engine}");
 
         assert_eq!(k.input_value("nope"), None, "{engine}");
@@ -82,16 +84,17 @@ fn an_unknown_name_has_one_answer_on_every_engine() {
 }
 
 /// A write of several values checks their count before it writes any:
-/// `set_inputs` refuses more values than coordinate slots, and an
+/// `put_coordinates` refuses more values than coordinate slots, and an
 /// `Assigner`'s `set` any other count than its externs', on every
 /// engine.
 #[test]
 fn a_multi_value_write_checks_its_count_first() {
     for engine in every_engine() {
-        let mut k = compile_polydat_with(SRC, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[2]);
+        let mut k = compile(SRC, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[2]);
         let long = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            k.set_inputs(&[7, 8]);
+            k.put_coordinates(&[7, 8]);
         }))
         .expect_err("two values for one coordinate");
         assert!(
@@ -100,7 +103,7 @@ fn a_multi_value_write_checks_its_count_first() {
         );
         assert_eq!(k.input_value("cycle"), Some(Value::U64(2)), "{engine}");
         // A shorter list writes the leading coordinates, which is none.
-        k.set_inputs(&[]);
+        k.put_coordinates(&[]);
         assert_eq!(k.input_value("cycle"), Some(Value::U64(2)), "{engine}");
 
         let mut drive = Assigner::bind(k.as_mut(), &[], &[], &["r", "n"]).unwrap();
@@ -177,7 +180,7 @@ fn the_scalar_accessors_read_by_one_rule() {
 #[test]
 fn the_bindings_have_one_shape() {
     for engine in every_engine() {
-        let mut k = compile_polydat_with(SRC, engine).unwrap();
+        let mut k = compile(SRC, &CompileOptions::default().engine(engine)).unwrap();
         let accessor = Accessor::bind(k.as_mut(), &["out"]).unwrap();
         assert!(format!("{accessor:?}").contains("Accessor"), "{engine}");
         let mut read = accessor.into_pull();
@@ -193,18 +196,19 @@ fn the_bindings_have_one_shape() {
         assert_eq!((drive.len(), drive.is_empty()), (2, false), "{engine}");
         assert!(format!("{drive:?}").contains("Assigner"), "{engine}");
     }
-    let mut slots = polydat::dsl::compile::compile_polydat_to_assembler(
+    let mut slots = polydat::dsl::compile::compile_to_assembler(
         "input cycle: u64\ninput shard: u64\nlabel := \"{shard}/{cycle}\"\n",
+        &polydat::dsl::compile::CompileOptions::default(),
     )
     .unwrap()
     .compile_slots(Engine::Closures(Provenance::Raw))
     .unwrap();
     let mut reads = polydat::SlotReader::bind(slots.as_mut(), &["cycle", "shard"]).unwrap();
-    reads.eval(&[3, 7]);
+    reads.eval_coords(&[3, 7]);
     assert_eq!(reads.outputs().len(), 2);
     assert_eq!(reads.outputs()[1].port_type(), PortType::U64);
     let mut fork = reads.fork();
-    fork.eval(&[4, 7]);
+    fork.eval_coords(&[4, 7]);
     assert_eq!((fork.word_at(0), reads.word_at(0)), (4, 3));
     assert!(format!("{fork:?}").contains("SlotReader"));
     let owned = fork.into_kernel();
@@ -226,7 +230,11 @@ fn one_cell_type_and_one_refusal() {
     );
     assert!(SharedCell::ptr_eq(&cell, &cell.clone()));
     for engine in every_engine() {
-        let mut k = compile_polydat_with("input cycle: u64\nshared s: u8 := 1\n", engine).unwrap();
+        let mut k = compile(
+            "input cycle: u64\nshared s: u8 := 1\n",
+            &CompileOptions::default().engine(engine),
+        )
+        .unwrap();
         let refused = k.attach_shared_cell("s", cell.clone());
         assert_eq!(
             refused,
@@ -254,12 +262,12 @@ fn one_cell_type_and_one_refusal() {
 #[test]
 fn a_kernel_is_created_by_a_fallible_form() {
     for engine in every_engine() {
-        let k = compile_polydat_with(SRC, engine).unwrap();
+        let k = compile(SRC, &CompileOptions::default().engine(engine)).unwrap();
         let mut created = k
             .into_program()
             .try_create_kernel()
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        created.set_inputs(&[1]);
+        created.put_coordinates(&[1]);
         assert_eq!(created.pull("out"), Value::Str("a-1".into()), "{engine}");
     }
 }

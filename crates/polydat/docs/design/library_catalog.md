@@ -590,8 +590,8 @@ one of its programs. One `polydat::ResourceScope` serves the whole tree.
 Two trees in one process have two scopes, so each sees its own accessor:
 
 ```rust
-let a = CompileOptions { resources: Some(ResourceScope::with_accessor(pool_a)), ..Default::default() };
-let b = CompileOptions { resources: Some(ResourceScope::with_accessor(pool_b)), ..Default::default() };
+let a = CompileOptions::default().resources(ResourceScope::with_accessor(pool_a));
+let b = CompileOptions::default().resources(ResourceScope::with_accessor(pool_b));
 // A node in a kernel compiled with `a` reads pool_a; one compiled with `b` reads pool_b.
 ```
 
@@ -774,7 +774,8 @@ the kit plans):
 | `#[poly_const(path, from = arg)] name: &T` | Setup state computed once at construction by `path(arg)` from a const; `from = ()` names a session-static value that is not a function of the consts. |
 | `#[poly_const(path, from = (ctx, arg))] name: &T` | Setup state computed once at construction by `path(ctx, arg)`, where `ctx` is the node's `&BuildContext` (rule 7). |
 | `Value` | A polymorphic wire whose port type is resolved at construction; with a `Value` return the output type is `SameAsInput`. A `Value` argument a `Value` return does not hand on is an untyped reader (`Port::untyped_reader`): an `f32` or `f16` reaches it widened to `f64` ([Type System](type_system.md) §2.3). |
-| `DeclaredValue` | The same polymorphic wire, handed to the body with the port type the node was built with for it (`derive_support::DeclaredValue`: `value()`, `into_value()`, `declared_type()`, `port_type()`, `to_display_string()`, and a `Debug` form by that type). Its port is never an untyped reader, so the body reads the value as its type carries it, an `f32` as its bit pattern, and decodes it by the declared type: `type_of`, `debug_repr`, `inspect` and the `log_*` nodes. `same_type(...)` may name it, and the first one is what a `Value` return hands on. |
+| `DeclaredValue` | The same polymorphic wire, handed to the body with the port type the node was built with for it (`derive_support::DeclaredValue`: `value()`, `into_value()`, `declared_type()`, `port_type()`, `to_display_string()`, `to_json_value()`, and a `Debug` form by that type). Its port is never an untyped reader, so the body reads the value as its type carries it, an `f32` as its bit pattern, and decodes it by the declared type: `type_of`, `debug_repr`, `inspect` and the `log_*` nodes. `same_type(...)` may name it, and the first one is what a `Value` return hands on. |
+| `&[DeclaredValue]` | A variadic list of such wires, each element handed to the body with the type of the wire that feeds it (the node keeps the types it was built with, so it has no arity-only constructor). It is the node's only wire argument. `to_json_value()` and `to_display_string()` write a narrow float at its own width: `printf`, `str_concat`, `json_array`, `json_object` and `emit_row`. |
 | `&[T]` (one argument), two `&[T]` arguments | A variadic wire list (`Arity::VariadicWires`), or split halves; element types `u64`, `bool`, `&str`, `String`, `Value`. |
 | `Variadic<'_, i64>`, `Variadic<'_, f64>` | A variadic wire list of signed integers or floats, one `i64` or `f64` port per argument, which the body reads as a slice (`derive_support::Variadic`, `Deref<Target = [T]>`). The wrapper is the spelling because `&[i64]` and `&[f64]` are the `vec_i64` and `vec_f64` vector wires. A compiled step hands the body the slot words themselves, read as the element in place (`derive_support::words_as_i64`, `words_as_f64`), as a `&[u64]` run is the words: no list is built per call, on the closure tier (its `compiled_u64` closure) or in the kit. `min_i64` and `min_f64` are written so. |
 | `Option<T>` | A carrier that may be `None` on the interpreter; a compiled slot never carries `None`, so the closure reads `Some` and the kernel's `None` mask skips the step (see [Compiled By-Reference Slots](compiled_handles.md) §5). |

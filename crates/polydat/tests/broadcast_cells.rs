@@ -15,7 +15,7 @@
 use std::sync::{Arc, Barrier};
 
 use polydat::ast::{PortType, Value};
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::CompileOptions;
 use polydat::kernel::subcontext::{
     BodyFragment, Child, ParentView, RootMarker, ScopeModule, SourceContext, SubcontextBuilder,
 };
@@ -39,7 +39,8 @@ fn engines() -> Vec<Engine> {
 }
 
 fn compile(src: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"))
+    polydat::dsl::compile(src, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}"))
 }
 
 /// A module of `source` built under `parent`.
@@ -68,7 +69,7 @@ fn children_bound_at_once_read_the_parent_s_current_value() {
     for engine in engines() {
         for round in 0..48 {
             let mut root = compile(PARENT, engine);
-            root.set_inputs(&[4]);
+            root.put_coordinates(&[4]);
             assert_eq!(root.pull("total"), Value::U64(24), "{engine}");
             let root: Arc<dyn Kernel> = root.into();
             let child = Arc::new(module(root.as_ref(), "op", CHILD));
@@ -110,7 +111,7 @@ fn concurrent_first_asks_hand_out_the_current_value() {
         let program = compile(PARENT, engine).into_program();
         for round in 0..400 {
             let mut root = program.clone().create_kernel();
-            root.set_inputs(&[4]);
+            root.put_coordinates(&[4]);
             assert_eq!(root.pull("total"), Value::U64(24), "{engine}");
             let root: Arc<dyn Kernel> = root.into();
             let barrier = Arc::new(Barrier::new(8));
@@ -146,17 +147,17 @@ fn a_late_child_reads_the_parent_s_last_pull() {
             let pair = format!("{parent_engine} → {child_engine}");
             let mut root = compile(PARENT, parent_engine);
             let child = module(root.as_ref(), "op", CHILD);
-            root.set_inputs(&[1]);
+            root.put_coordinates(&[1]);
             assert_eq!(root.pull("total"), Value::U64(21), "{pair}");
             let a = child
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert_eq!(total_of(a.as_ref()), Some(Value::U64(21)), "{pair}: A");
             drop(a);
-            root.set_inputs(&[2]);
+            root.put_coordinates(&[2]);
             assert_eq!(root.pull("total"), Value::U64(22), "{pair}");
             // Written, not pulled.
-            root.set_inputs(&[3]);
+            root.put_coordinates(&[3]);
             let b = child
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
@@ -177,9 +178,9 @@ fn a_late_child_reads_the_parent_s_last_pull() {
 fn a_cell_first_asked_after_a_write_holds_none() {
     for engine in engines() {
         let mut k = compile(PARENT, engine);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("total"), Value::U64(21), "{engine}");
-        k.set_inputs(&[2]);
+        k.put_coordinates(&[2]);
         let cell = k.output_cell("total").expect("a computed output's cell");
         assert_eq!(cell.role(), CellRole::Broadcast, "{engine}");
         assert_eq!(cell.snapshot().value, Value::None, "{engine}: not current");
@@ -188,7 +189,7 @@ fn a_cell_first_asked_after_a_write_holds_none() {
 
         // Put alone, rather than all the coordinates together.
         let mut k = compile(PARENT, engine);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("total"), Value::U64(21), "{engine}");
         polydat::kernel::Assigner::bind(k.as_mut(), &["cycle"], &[], &[])
             .expect("a coordinate")
@@ -197,7 +198,7 @@ fn a_cell_first_asked_after_a_write_holds_none() {
         assert_eq!(cell.snapshot().value, Value::None, "{engine}: after a put");
 
         let mut k = compile(PARENT, engine);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("total"), Value::U64(21), "{engine}");
         let cell = k.output_cell("total").expect("a computed output's cell");
         assert_eq!(cell.snapshot().value, Value::U64(21), "{engine}: current");
@@ -212,7 +213,7 @@ fn a_cell_first_asked_after_a_register_moved_holds_none() {
     let src = "input cycle: u64\nshared s := 1\ntotal := u64_add(s, 20)\n";
     for engine in engines() {
         let mut k = compile(src, engine);
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("total"), Value::U64(21), "{engine}");
         k.shared_cells()[0]
             .publish(Value::U64(2))
@@ -234,7 +235,7 @@ fn a_child_cannot_write_its_parent_s_output() {
         for child_engine in engines() {
             let pair = format!("{parent_engine} → {child_engine}");
             let mut root = compile(PARENT, parent_engine);
-            root.set_inputs(&[4]);
+            root.put_coordinates(&[4]);
             assert_eq!(root.pull("total"), Value::U64(24), "{pair}");
             let child = module(root.as_ref(), "op", CHILD);
             let mut a = child
@@ -258,7 +259,7 @@ fn a_child_cannot_write_its_parent_s_output() {
                 ),
                 "{pair}: through a binding"
             );
-            b.set_inputs(&[0]);
+            b.put_coordinates(&[0]);
             assert_eq!(b.pull("next"), Value::U64(25), "{pair}: the sibling");
             let cell = root.output_cell("total").expect("the cell");
             assert_eq!(
@@ -289,7 +290,7 @@ fn a_fork_keeps_what_its_slots_may_write() {
             let pair = format!("{parent_engine} → {child_engine}");
             let mut root = compile(parent_src, parent_engine);
             root.init().unwrap_or_else(|e| panic!("{pair}: {e}"));
-            root.set_inputs(&[4]);
+            root.put_coordinates(&[4]);
             assert_eq!(root.pull("total"), Value::U64(24), "{pair}");
             let child = module(root.as_ref(), "op", child_src);
             let bound = child
@@ -317,7 +318,7 @@ fn a_fork_keeps_what_its_slots_may_write() {
             fork.set_input("reg", Value::U64(7))
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert_eq!(root.pull("reg"), Value::U64(7), "{pair}: written through");
-            fork.set_inputs(&[4]);
+            fork.put_coordinates(&[4]);
             assert_eq!(fork.pull("next"), Value::U64(31), "{pair}");
         }
     }
@@ -333,14 +334,14 @@ fn a_child_s_const_owns_the_name_of_its_parent_s_output() {
         for child_engine in engines() {
             let pair = format!("{parent_engine} → {child_engine}");
             let mut root = compile(PARENT, parent_engine);
-            root.set_inputs(&[1]);
+            root.put_coordinates(&[1]);
             assert_eq!(root.pull("total"), Value::U64(21), "{pair}");
             let mut kid = module(root.as_ref(), "op", child_src)
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            kid.set_inputs(&[0]);
+            kid.put_coordinates(&[0]);
             assert_eq!(kid.pull("next"), Value::U64(6), "{pair}");
-            root.set_inputs(&[2]);
+            root.put_coordinates(&[2]);
             assert_eq!(root.pull("total"), Value::U64(22), "{pair}");
             assert_eq!(kid.pull("next"), Value::U64(6), "{pair}: still its own");
         }
@@ -460,7 +461,7 @@ fn kernels_initializing_over_one_register_seed_it_once() {
 }
 
 /// A coordinate is never bound to a cell, whatever the name of a cell
-/// in its parent's scope: the child positions it with `set_inputs`, on
+/// in its parent's scope: the child positions it with `put_coordinates`, on
 /// every engine pair (C5).
 #[test]
 fn a_coordinate_is_never_bound_to_a_parent_s_cell() {
@@ -473,7 +474,7 @@ fn a_coordinate_is_never_bound_to_a_parent_s_cell() {
             let mut kid = module(root.as_ref(), "op", child_src)
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            kid.set_inputs(&[5]);
+            kid.put_coordinates(&[5]);
             assert_eq!(kid.pull("out"), Value::U64(6), "{pair}");
             assert_eq!(
                 kid.bind_input_cell("step", root.shared_cells()[0].cell.clone()),
@@ -514,7 +515,7 @@ fn a_host_attaches_only_to_a_shared_binding() {
                 "{pair}: the created kernel holds no parent's cell"
             );
             fresh.set_input("total", Value::U64(5)).expect("its own");
-            fresh.set_inputs(&[0]);
+            fresh.put_coordinates(&[0]);
             assert_eq!(fresh.pull("next"), Value::U64(6), "{pair}");
             assert_eq!(
                 root.shared_cells()[0].cell.snapshot().value,

@@ -42,7 +42,7 @@
 use polydat::Engine;
 use polydat::ast::{PortType, SlotType, Value};
 use polydat::compile::assembly::WireRef;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::dsl::factory::{BuildContext, ConstArg, build_node};
 
 /// Every engine in every provenance mode it builds, the interpreter
@@ -83,7 +83,7 @@ fn pure_native() -> Option<Engine> {
 
 /// The refusal `source` gets on `engine`, as text.
 fn refusal(source: &str, engine: Engine) -> String {
-    match compile_polydat_with(source, engine) {
+    match compile(source, &CompileOptions::default().engine(engine)) {
         Ok(_) => panic!("{engine}: built\n{source}"),
         Err(e) => e.to_string(),
     }
@@ -101,8 +101,9 @@ fn refused_everywhere(source: &str, want: &str) {
 
 /// The value of `output` after one cycle at `cycle`, on `engine`.
 fn pull_at(source: &str, engine: Engine, cycle: u64, output: &str) -> Value {
-    let mut k = compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-    k.set_inputs(&[cycle][..k.coord_slots().min(1)]);
+    let mut k = compile(source, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    k.put_coordinates(&[cycle][..k.coord_slots().min(1)]);
     k.pull(output)
 }
 
@@ -325,13 +326,13 @@ fn same_as_literal(source: &str, literal: &str) {
     let mut engines = every_engine();
     engines.extend(pure_native());
     for engine in engines {
-        let mut a = compile_polydat_with(source, engine)
+        let mut a = compile(source, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
-        let mut b = compile_polydat_with(literal, engine)
+        let mut b = compile(literal, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{literal}"));
         for cycle in 0..64 {
-            a.set_inputs(&[cycle]);
-            b.set_inputs(&[cycle]);
+            a.put_coordinates(&[cycle]);
+            b.put_coordinates(&[cycle]);
             assert_eq!(
                 a.pull("o"),
                 b.pull("o"),
@@ -591,7 +592,8 @@ const JSON_TEXT: &str = "extern doc: json\nt := json_text(doc)\ne := str_eq(t, \
 #[test]
 fn json_text_of_none_is_none() {
     for engine in engines_with_none() {
-        let mut k = compile_polydat_with(JSON_TEXT, engine).unwrap_or_else(|e| panic!("{e}"));
+        let mut k = compile(JSON_TEXT, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(k.pull("t"), Value::None, "{engine}");
         assert_eq!(k.pull("e"), Value::None, "{engine}");
         k.set_input("doc", Value::Json(serde_json::json!([]).into()))
@@ -621,7 +623,8 @@ const COLUMN: &str = "extern body: json\n\
 fn a_missing_column_is_none_on_every_engine() {
     let json = |j: serde_json::Value| Value::Json(j.into());
     for engine in engines_with_none() {
-        let mut k = compile_polydat_with(COLUMN, engine).unwrap_or_else(|e| panic!("{e}"));
+        let mut k = compile(COLUMN, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(k.pull("ids"), Value::None, "{engine}: unset body");
         assert_eq!(k.pull("same"), Value::None, "{engine}: unset body");
         for missing in [
@@ -765,8 +768,8 @@ fn every_body_column_is_none_for_a_value_not_of_its_type() {
     for (i, t) in COLUMN_TYPES.iter().enumerate() {
         let source = format!("extern body: json\nc := body_column_{t}(body, \"v\")\n");
         for &engine in &engines {
-            let mut k =
-                compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let mut k = compile(&source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert_eq!(k.pull("c"), Value::None, "{engine} {t}: unset body");
             for (body, want) in &cases {
                 k.set_input("body", Value::Json(body.clone().into()))
@@ -804,7 +807,8 @@ fn every_body_column_runs_in_native_code() {
         Engine::Native(polydat::Provenance::Raw),
         Engine::Interpreter(polydat::JitMode::Force),
     ] {
-        let k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         for t in COLUMN_TYPES {
             let name = format!("c_{t}");
@@ -838,7 +842,7 @@ fn pure_native_refuses_a_missing_column_by_name() {
         let source = format!(
             "extern s: str = \"[]\"\nj := str_to_json(s)\nc := body_column_{t}(j, \"v\")\n"
         );
-        let mut k = compile_polydat_with(&source, engine).unwrap();
+        let mut k = compile(&source, &CompileOptions::default().engine(engine)).unwrap();
         assert_eq!(k.pull("c"), column_value(t, Some(&[])), "{t}: no rows");
         k.set_input("s", Value::Str("[{\"w\": 1}]".into())).unwrap();
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("c")))
@@ -872,13 +876,14 @@ fn an_element_past_the_end_is_none_on_every_engine() {
     // extern of the value's type.
     let source = String::from("extern fb: i64 = 99\n") + &LIST.replace("99 as i64", "fb");
     for engine in engines_with_none() {
-        let mut k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{e}"));
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{e}"));
         for (cycle, a, g) in [
             (0u64, Some(5i64), Some(1.5)),
             (1, Some(-6), None),
             (3, None, None),
         ] {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let want_a = a.map_or(Value::None, Value::I64);
             assert_eq!(k.pull("a"), want_a, "{engine} at {cycle}");
             assert_eq!(k.pull("b"), want_a, "{engine} at {cycle}");
@@ -915,7 +920,8 @@ const EMPTY: &str = "e := str_to_vec_i32(\"[]\")\n\
 #[test]
 fn the_extremes_of_an_empty_list_are_none_on_every_engine() {
     for engine in engines_with_none() {
-        let k = compile_polydat_with(EMPTY, engine).unwrap_or_else(|e| panic!("{e}"));
+        let k = compile(EMPTY, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{e}"));
         let program = k.into_program();
         for mut k in [program.clone().create_kernel(), program.create_kernel()] {
             assert_eq!(k.pull("lo"), Value::None, "{engine}");
@@ -935,10 +941,10 @@ fn pure_native_refuses_a_none_a_node_answers() {
         return;
     };
     let source = "v := str_to_vec_i32(\"[5]\")\na := vec_at_i32(v, cycle)\n";
-    let mut k = compile_polydat_with(source, engine).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile(source, &CompileOptions::default().engine(engine)).unwrap();
+    k.put_coordinates(&[0]);
     assert_eq!(k.pull("a"), Value::I64(5));
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("a")))
         .expect_err("pure native cannot answer None");
     let text = failure
@@ -1004,7 +1010,8 @@ fn a_node_that_answers_none_runs_in_native_code() {
         Engine::Native(polydat::Provenance::Raw),
         Engine::Interpreter(polydat::JitMode::Force),
     ] {
-        let k = compile_polydat_with(ANSWERS, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(ANSWERS, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         for name in ANSWERING {
             let (_, region) = regions
@@ -1028,12 +1035,12 @@ fn a_node_that_answers_none_runs_in_native_code() {
 /// What every output of [`transient_answers`] is at `cycle`, as the
 /// interpreter with no cone answers it.
 fn answers_at(cycle: u64) -> Vec<Value> {
-    let mut k = compile_polydat_with(
+    let mut k = compile(
         &transient_answers(),
-        Engine::Interpreter(polydat::JitMode::Off),
+        &CompileOptions::default().engine(Engine::Interpreter(polydat::JitMode::Off)),
     )
     .unwrap();
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     ANSWER_OUTPUTS.iter().map(|name| k.pull(name)).collect()
 }
 
@@ -1057,10 +1064,10 @@ fn answers_agree_on_every_engine_as_none_comes_and_goes() {
         engines.push(Engine::Interpreter(polydat::JitMode::Force));
     }
     for engine in engines {
-        let mut k =
-            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for (step, (&cycle, want)) in cycles.iter().zip(&want).enumerate() {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             // Every third step reads only the independent output, or
             // only the one downstream of a `None`, first; every other
             // one reads the downstream outputs before the node they
@@ -1098,9 +1105,9 @@ fn an_answered_none_and_an_extern_none_come_and_go_apart() {
         z := u64_add(k, cycle)\n\
         y := u64_add(cycle, 1)\n";
     for engine in engines_with_none() {
-        let mut k =
-            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[5]);
+        let mut k = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[5]);
         assert_eq!(k.pull("x"), Value::None, "{engine}");
         assert_eq!(k.pull("z"), Value::U64(9), "{engine}");
         k.set_input("k", Value::None).unwrap();
@@ -1110,11 +1117,11 @@ fn an_answered_none_and_an_extern_none_come_and_go_apart() {
         k.set_input("k", Value::U64(1)).unwrap();
         assert_eq!(k.pull("z"), Value::U64(6), "{engine}");
         assert_eq!(k.pull("x"), Value::None, "{engine}");
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("x"), Value::I64(1), "{engine}");
         assert_eq!(k.pull("z"), Value::U64(2), "{engine}");
         k.set_input("k", Value::None).unwrap();
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("x"), Value::I64(3), "{engine}");
         assert_eq!(k.pull("z"), Value::None, "{engine}");
         k.set_input("k", Value::U64(2)).unwrap();
@@ -1136,8 +1143,11 @@ fn is_stable_refuses_fewer_than_two_samples() {
         );
     }
     for engine in every_engine() {
-        compile_polydat_with(&base.replace('X', "2"), engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        compile(
+            &base.replace('X', "2"),
+            &CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
     }
 }
 
@@ -1241,8 +1251,8 @@ fn the_audited_nodes_answer_none_for_a_missing_value_on_every_engine() {
         engines.push(Engine::Interpreter(polydat::JitMode::Force));
     }
     for engine in engines {
-        let mut k =
-            compile_polydat_with(AUDITED, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(AUDITED, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for (step, (s, spec, w)) in audited_steps().into_iter().enumerate() {
             let cycle = step as u64;
             k.set_input("s", Value::Str(s.into())).unwrap();
@@ -1250,7 +1260,7 @@ fn the_audited_nodes_answer_none_for_a_missing_value_on_every_engine() {
             let ws: Vec<String> = w.iter().map(|x| format!("{x:?}")).collect();
             k.set_input("ws", Value::Str(format!("[{}]", ws.join(", ")).into()))
                 .unwrap();
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let want = audited_answers(s, spec, &w, cycle);
             let order: Vec<usize> = if step % 2 == 0 {
                 (0..AUDITED_OUTPUTS.len()).collect()
@@ -1280,7 +1290,8 @@ fn the_audited_nodes_run_in_native_code() {
         Engine::Native(polydat::Provenance::Auto),
         Engine::Interpreter(polydat::JitMode::Force),
     ] {
-        let k = compile_polydat_with(AUDITED, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(AUDITED, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         for name in ["n", "d", "v", "r", "b", "b32", "p", "level"] {
             let (_, region) = regions
@@ -1303,7 +1314,7 @@ fn pure_native_refuses_a_none_an_audited_node_answers() {
         return;
     };
     let source = "extern s: str = \"x\"\nn := str_to_u64(s)\n";
-    let mut k = compile_polydat_with(source, engine).unwrap();
+    let mut k = compile(source, &CompileOptions::default().engine(engine)).unwrap();
     k.set_input("s", Value::Str("7".into())).unwrap();
     assert_eq!(k.pull("n"), Value::U64(7));
     k.set_input("s", Value::Str("seven".into())).unwrap();
@@ -1343,7 +1354,8 @@ fn a_data_file_field_that_is_not_there_is_none_on_every_engine() {
     );
     let str_or_none = |v: Option<&str>| v.map_or(Value::None, |t| Value::Str(t.into()));
     for engine in engines_with_none() {
-        let mut k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{e}"));
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{e}"));
         for (cycle, c, j) in [
             (0u64, Some("2"), Some("1")),
             (1, None, None),
@@ -1351,7 +1363,7 @@ fn a_data_file_field_that_is_not_there_is_none_on_every_engine() {
             (3, Some("2"), Some("t")),
             (4, None, Some("1")),
         ] {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(k.pull("c"), str_or_none(c), "{engine} at {cycle}: c");
             assert_eq!(k.pull("j"), str_or_none(j), "{engine} at {cycle}: j");
         }
@@ -1431,7 +1443,7 @@ fn a_narrow_float_literal_out_of_range_is_refused() {
         let mut engines = every_engine();
         engines.extend(pure_native());
         for engine in engines {
-            let mut k = compile_polydat_with(source, engine)
+            let mut k = compile(source, &CompileOptions::default().engine(engine))
                 .unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
             assert_eq!(k.pull("o"), Value::F64(want), "{engine}: {source}");
         }
@@ -1448,7 +1460,10 @@ fn a_narrow_float_assignment_out_of_range_is_refused() {
         let tokens = polydat::dsl::lexer::lex(src).unwrap();
         let mut ast = polydat::dsl::parser::parse(tokens).unwrap();
         assign_values(&mut ast, &[("d".to_string(), value.to_string())]).unwrap();
-        polydat::dsl::compile::compile_polydat_with(&polydat::dsl::pprint::pp_file(&ast), engine)
+        polydat::dsl::compile::compile(
+            &polydat::dsl::pprint::pp_file(&ast),
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        )
     };
     let mut engines = every_engine();
     engines.extend(pure_native());
@@ -1514,8 +1529,11 @@ fn a_host_value_out_of_a_narrow_float_range_is_refused_by_to_port() {
     let mut engines = every_engine();
     engines.extend(pure_native());
     for engine in engines {
-        let mut k = compile_polydat_with("extern d: f32 = 1.0\no := d as f64\n", engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(
+            "extern d: f32 = 1.0\no := d as f64\n",
+            &CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert!(
             k.set_input("d", Value::F64(1e300)).is_err(),
             "{engine}: an f64 written to an f32 slot"
@@ -1644,9 +1662,10 @@ fn arithmetic_with_no_answer_is_none_on_every_engine() {
         engines.push(Engine::Interpreter(polydat::JitMode::Force));
     }
     for engine in engines {
-        let mut k = compile_polydat_with(ARITH, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(ARITH, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for (step, (&cycle, want)) in ARITH_CYCLES.iter().zip(&want).enumerate() {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             // Every third step reads the independent output, or the
             // fused reader of the quotient, first.
             match step % 3 {
@@ -1684,7 +1703,8 @@ fn arithmetic_with_no_answer_runs_in_native_code() {
         Engine::Native(polydat::Provenance::Raw),
         Engine::Interpreter(polydat::JitMode::Force),
     ] {
-        let k = compile_polydat_with(ARITH, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(ARITH, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         for name in ARITH_ANSWERING {
             let (_, region) = regions
@@ -1795,10 +1815,11 @@ fn pure_native_refuses_arithmetic_with_no_answer() {
     ];
     for (node, call, value_at, none_at) in cases {
         let source = format!("o := {call}\n");
-        let mut k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{node}: {e}"));
-        k.set_inputs(&[value_at]);
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{node}: {e}"));
+        k.put_coordinates(&[value_at]);
         assert_ne!(k.pull("o"), Value::None, "{node} at {value_at}");
-        k.set_inputs(&[none_at]);
+        k.put_coordinates(&[none_at]);
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("o")))
             .expect_err("pure native cannot answer None");
         let text = failure
@@ -1813,7 +1834,7 @@ fn pure_native_refuses_arithmetic_with_no_answer() {
             text.contains(&format!("in node `{node}`")),
             "{node}: {text}"
         );
-        k.set_inputs(&[value_at]);
+        k.put_coordinates(&[value_at]);
         assert_ne!(
             k.pull("o"),
             Value::None,
@@ -2032,15 +2053,15 @@ fn a_division_by_a_known_constant_is_a_division_by_its_literal() {
             ),
             ("o := cycle / (3 + 4)\n", "o := cycle / 7\n", "div"),
         ] {
-            let mut k =
-                compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-            let mut lit =
-                compile_polydat_with(literal, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let mut k = compile(source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let mut lit = compile(literal, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert_eq!(built_as(k.as_ref(), node), node, "{engine}: {source}");
             assert_eq!(built_as(lit.as_ref(), node), node, "{engine}: {literal}");
             for cycle in [0, 6, 7, 50, u64::MAX] {
-                k.set_inputs(&[cycle]);
-                lit.set_inputs(&[cycle]);
+                k.put_coordinates(&[cycle]);
+                lit.put_coordinates(&[cycle]);
                 assert_eq!(k.pull("o"), lit.pull("o"), "{engine}: {source} at {cycle}");
             }
         }
@@ -2049,10 +2070,10 @@ fn a_division_by_a_known_constant_is_a_division_by_its_literal() {
     // reads one is not known when the program is built.
     for engine in every_engine() {
         let source = "extern n: u64 = 7\nconst k := n\no := cycle / k\n";
-        let mut k =
-            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(built_as(k.as_ref(), "u64_div"), "u64_div", "{engine}");
-        k.set_inputs(&[50]);
+        k.put_coordinates(&[50]);
         assert_eq!(k.pull("o"), Value::U64(7), "{engine}");
     }
 }

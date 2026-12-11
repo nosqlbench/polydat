@@ -99,12 +99,15 @@ fn mixed_width_operands_compute_in_f64_on_every_engine() {
         "sum := vec_add(b, a)\n",
     );
     for engine in engines() {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("a", Value::VecF64(SliceArc::from_vec(a.to_vec())))
             .unwrap_or_else(|e| panic!("{engine}: set a: {e}"));
         k.set_input("b", Value::VecF32(SliceArc::from_vec(b32.to_vec())))
@@ -199,12 +202,15 @@ fn the_distance_names_keep_f64_operands_in_f64_on_every_engine() {
         "twice := vec_dot(a, b) * 2.0\n",
     );
     for engine in engines() {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("a", Value::VecF64(SliceArc::from_vec(a.to_vec())))
             .unwrap_or_else(|e| panic!("{engine}: set a: {e}"));
         k.set_input("b", Value::VecF64(SliceArc::from_vec(b.to_vec())))
@@ -235,12 +241,15 @@ fn the_vector_producers_keep_f64_operands_in_f64_on_every_engine() {
         "chained := vec_dot(vec_add(a, b), vec_norm(b))\n",
     );
     for engine in engines() {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("a", Value::VecF64(SliceArc::from_vec(a.to_vec())))
             .unwrap_or_else(|e| panic!("{engine}: set a: {e}"));
         k.set_input("b", Value::VecF64(SliceArc::from_vec(b.to_vec())))
@@ -275,13 +284,16 @@ fn the_vector_names_read_f32_and_widened_operands_as_before() {
         "ints := vec_dot(str_to_vec_i32(\"[1, 2]\"), str_to_vec_i32(\"[3, 4]\"))\n",
     );
     for engine in engines() {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for cycle in [0u64, 7, 1234] {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             for name in [
                 "same_dot",
                 "same_l2",

@@ -13,8 +13,9 @@
 //! and extern input wiring.
 
 use polydat::ast::Value;
+use polydat::dsl::CompileOptions;
 use polydat::dsl::ast::BindingModifier;
-use polydat::dsl::compile::compile_polydat_interpreter;
+use polydat::dsl::compile::compile_interpreter;
 use polydat::kernel::Construction;
 use polydat::kernel::Kernel as _;
 use polydat::kernel::interp::Lookup as _;
@@ -26,21 +27,23 @@ use polydat::kernel::subcontext::PolydatMatter;
 
 #[test]
 fn materialize_wiring_from_outer_wires_constants() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
         count := 1000
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern dim: u64
         extern count: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -56,26 +59,28 @@ fn materialize_wiring_from_outer_wires_constants() {
     let inner = inner
         .as_interpreter_mut()
         .expect("the interpreter's kernel");
-    assert_eq!(inner.get_input("dim").unwrap().as_u64(), 128);
-    assert_eq!(inner.get_input("count").unwrap().as_u64(), 1000);
+    assert_eq!(inner.input_value("dim").unwrap().as_u64(), 128);
+    assert_eq!(inner.input_value("count").unwrap().as_u64(), 1000);
 }
 
 #[test]
 fn materialize_wiring_from_outer_only_matches_by_name() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
     // Inner has an extern named 'offset' — not in outer scope
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern offset: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -93,25 +98,27 @@ fn materialize_wiring_from_outer_only_matches_by_name() {
         .expect("the interpreter's kernel");
 
     // 'offset' should still be at its default (None for extern)
-    assert!(matches!(inner.get_input("offset").unwrap(), Value::None));
+    assert!(matches!(inner.input_value("offset").unwrap(), Value::None));
 }
 
 #[test]
 fn materialize_wiring_from_outer_does_not_affect_coordinates() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern dim: u64
         h := hash(cycle)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -126,9 +133,9 @@ fn materialize_wiring_from_outer_does_not_affect_coordinates() {
         .unwrap();
 
     // Coordinate input should still work normally
-    inner.set_inputs(&[42]);
+    inner.put_coordinates(&[42]);
     let v1 = inner.pull("h").as_u64();
-    inner.set_inputs(&[43]);
+    inner.put_coordinates(&[43]);
     let v2 = inner.pull("h").as_u64();
     assert_ne!(v1, v2, "different cycles should produce different hashes");
 }
@@ -139,21 +146,23 @@ fn materialize_wiring_from_outer_does_not_affect_coordinates() {
 
 #[test]
 fn scope_values_extracts_bound_inputs() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
         count := 500
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern dim: u64
         extern count: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -179,19 +188,21 @@ fn scope_values_extracts_bound_inputs() {
 
 #[test]
 fn scope_values_empty_when_no_externs() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         h := hash(cycle)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -226,31 +237,34 @@ fn scope_values_empty_when_no_externs() {
 
 #[test]
 fn inner_scope_shadows_outer_binding() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(outer.get_constant("dim").unwrap().as_u64(), 128);
 
     // Inner scope redefines dim — should use its own value
-    let inner = compile_polydat_interpreter(
+    let inner = compile_interpreter(
         r#"
         input cycle: u64
         dim := 256
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(inner.get_constant("dim").unwrap().as_u64(), 256);
 
     // Inner scope has no extern for dim — materialize_wiring_from_outer won't wire it
-    let inner2_program = compile_polydat_interpreter(
+    let inner2_program = compile_interpreter(
         r#"
         input cycle: u64
         dim := 256
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -276,13 +290,14 @@ fn inner_scope_shadows_outer_binding() {
 fn shared_modifier_survives_compilation_pipeline() {
     // Literal-init shared bindings — the only currently-supported
     // shape; non-literal RHS is rejected at compile time.
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         shared running_total := 0
         shared error_count := 0
         normal_val := hash(cycle)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -301,11 +316,12 @@ fn shared_modifier_survives_compilation_pipeline() {
 
 #[test]
 fn shared_literal_constant_folds() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         shared budget := 100
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -322,13 +338,14 @@ fn shared_literal_constant_folds() {
 
 #[test]
 fn final_modifier_survives_compilation_pipeline() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         const dataset := "example"
         const dim := 128
         mutable_val := hash(cycle)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -344,11 +361,12 @@ fn final_modifier_survives_compilation_pipeline() {
 
 #[test]
 fn const_literal_constant_folds() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         const max_dim := 512
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -370,14 +388,14 @@ fn extern_wired_into_hash() {
         extern seed: u64
         result := hash(seed)
     "#;
-    let mut kernel = compile_polydat_interpreter(src).unwrap();
+    let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
 
     kernel.set_input("seed", Value::U64(42)).unwrap();
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let v1 = kernel.pull_ref("result").as_u64();
 
     kernel.set_input("seed", Value::U64(99)).unwrap();
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let v2 = kernel.pull_ref("result").as_u64();
 
     assert_ne!(v1, v2, "different seeds should produce different hashes");
@@ -390,10 +408,10 @@ fn extern_in_binary_expression() {
         extern multiplier: u64
         result := cycle * multiplier
     "#;
-    let mut kernel = compile_polydat_interpreter(src).unwrap();
+    let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
 
     kernel.set_input("multiplier", Value::U64(7)).unwrap();
-    kernel.set_inputs(&[6]);
+    kernel.put_coordinates(&[6]);
     assert_eq!(kernel.pull_ref("result").as_u64(), 42);
 }
 
@@ -405,10 +423,10 @@ fn extern_in_function_chain() {
         h := hash(base)
         result := mod(h, 100)
     "#;
-    let mut kernel = compile_polydat_interpreter(src).unwrap();
+    let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
 
     kernel.set_input("base", Value::U64(42)).unwrap();
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let v = kernel.pull_ref("result").as_u64();
     assert!(v < 100);
 }
@@ -420,14 +438,14 @@ fn extern_and_coordinate_mixed() {
         extern offset: u64
         result := hash(cycle) + offset
     "#;
-    let mut kernel = compile_polydat_interpreter(src).unwrap();
+    let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
 
     kernel.set_input("offset", Value::U64(1000)).unwrap();
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
     let v1 = kernel.pull_ref("result").as_u64();
 
     kernel.set_input("offset", Value::U64(2000)).unwrap();
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
     let v2 = kernel.pull_ref("result").as_u64();
 
     assert_eq!(v2 - v1, 1000, "offset difference should be reflected");
@@ -440,23 +458,25 @@ fn extern_and_coordinate_mixed() {
 #[test]
 fn full_scope_pipeline_outer_to_inner() {
     // Simulate workload scope → phase scope composition
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         dim := 128
         base_count := 10000
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
     // Inner scope uses outer constants via extern + Polydat wire
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern dim: u64
         extern base_count: u64
         id := hash(cycle) + base_count
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -471,11 +491,11 @@ fn full_scope_pipeline_outer_to_inner() {
         .unwrap();
 
     // Verify both externs were bound correctly
-    inner.set_inputs(&[0]);
+    inner.put_coordinates(&[0]);
     let dim_val = inner.pull("dim").as_u64();
     assert_eq!(dim_val, 128);
 
-    inner.set_inputs(&[42]);
+    inner.put_coordinates(&[42]);
     let id = inner.pull("id").as_u64();
     // id = hash(42) + 10000, should be > 10000
     assert!(id >= 10000, "id should include base_count offset, got {id}");
@@ -483,13 +503,14 @@ fn full_scope_pipeline_outer_to_inner() {
 
 #[test]
 fn scope_pipeline_with_shared_and_final() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         shared error_budget := 100
         const max_dim := 256
         normal := hash(cycle)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -502,12 +523,13 @@ fn scope_pipeline_with_shared_and_final() {
     assert_eq!(prog.output_modifier("normal"), BindingModifier::NONE);
 
     // Inner scope sees the outer's constants via bind
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern error_budget: u64
         extern max_dim: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -523,8 +545,8 @@ fn scope_pipeline_with_shared_and_final() {
     let inner = inner
         .as_interpreter_mut()
         .expect("the interpreter's kernel");
-    assert_eq!(inner.get_input("error_budget").unwrap().as_u64(), 100);
-    assert_eq!(inner.get_input("max_dim").unwrap().as_u64(), 256);
+    assert_eq!(inner.input_value("error_budget").unwrap().as_u64(), 100);
+    assert_eq!(inner.input_value("max_dim").unwrap().as_u64(), 256);
 }
 
 // =========================================================================
@@ -551,21 +573,23 @@ fn scope_pipeline_with_shared_and_final() {
 
 #[test]
 fn inner_reads_uniform_across_shared_and_nonshared() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         shared shared_x := 1
         plain_y := 2
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern shared_x: u64 = 0
         extern plain_y: u64 = 0
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     let inner_program = inner_program.program().clone();
@@ -592,12 +616,12 @@ fn inner_reads_uniform_across_shared_and_nonshared() {
     // primitive transparently handles both — observable
     // behavior must be identical.
     assert_eq!(
-        inner.get_input("shared_x").unwrap().as_u64(),
+        inner.input_value("shared_x").unwrap().as_u64(),
         1,
         "inner read of `shared` wire must return outer's value uniformly"
     );
     assert_eq!(
-        inner.get_input("plain_y").unwrap().as_u64(),
+        inner.input_value("plain_y").unwrap().as_u64(),
         2,
         "inner read of non-shared wire must return outer's value uniformly"
     );
@@ -623,21 +647,23 @@ fn inner_reads_uniform_across_shared_and_nonshared() {
 
 #[test]
 fn sequential_inner_scopes_are_independent() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         seed := 42
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
     // First inner scope
-    let inner1_program = compile_polydat_interpreter(
+    let inner1_program = compile_interpreter(
         r#"
         input cycle: u64
         extern seed: u64
         h := hash(seed)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -650,16 +676,17 @@ fn sequential_inner_scopes_are_independent() {
                 .unwrap(),
         )
         .unwrap();
-    inner1.set_inputs(&[0]);
+    inner1.put_coordinates(&[0]);
     let v1 = inner1.pull("h").as_u64();
 
     // Second inner scope — should produce identical result
-    let inner2_program = compile_polydat_interpreter(
+    let inner2_program = compile_interpreter(
         r#"
         input cycle: u64
         extern seed: u64
         h := hash(seed)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -672,7 +699,7 @@ fn sequential_inner_scopes_are_independent() {
                 .unwrap(),
         )
         .unwrap();
-    inner2.set_inputs(&[0]);
+    inner2.put_coordinates(&[0]);
     let v2 = inner2.pull("h").as_u64();
 
     assert_eq!(
@@ -691,7 +718,7 @@ fn all_kernels_have_diagnostic_context() {
         input cycle: u64
         h := hash(cycle)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let source = kernel.program().source();
     assert!(source.contains("hash(cycle)"), "source should be preserved");
 }
@@ -703,7 +730,7 @@ fn extern_kernel_has_source() {
         extern dim: u64
         h := hash(dim)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     assert!(kernel.program().source().contains("extern dim"));
 }
 
@@ -730,11 +757,12 @@ fn extern_kernel_has_source() {
 
 #[test]
 fn extern_default_u64_literal() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern counter: u64 = 42
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(kernel.lookup("counter").unwrap().as_u64(), 42);
@@ -742,11 +770,12 @@ fn extern_default_u64_literal() {
 
 #[test]
 fn extern_default_u64_zero() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern counter: u64 = 0
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(kernel.lookup("counter").unwrap().as_u64(), 0);
@@ -754,11 +783,12 @@ fn extern_default_u64_zero() {
 
 #[test]
 fn extern_default_f64_float_literal() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern temperature: f64 = 3.14
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(kernel.lookup("temperature").unwrap().as_f64(), 3.14);
@@ -768,11 +798,12 @@ fn extern_default_f64_float_literal() {
 fn extern_default_f64_int_literal_widens() {
     // Integer literal in an f64 slot widens to f64 — common YAML
     // convention (`5` rather than `5.0`).
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern threshold: f64 = 5
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(kernel.lookup("threshold").unwrap().as_f64(), 5.0);
@@ -780,11 +811,12 @@ fn extern_default_f64_int_literal_widens() {
 
 #[test]
 fn extern_default_string_literal() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern name: str = "guest"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     match kernel.lookup("name").unwrap() {
@@ -798,11 +830,12 @@ fn extern_default_no_default_starts_unset() {
     // No default → input slot is `Value::None` (unset). `lookup`
     // filters None internally, so it returns `None` for unset
     // names — distinguishing them from set-but-zero values.
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern unset: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     assert!(
@@ -817,11 +850,12 @@ fn extern_default_visible_through_passthrough_output() {
     // surface the default value through `lookup` (the canonical
     // two-tier read). Any caller using `interpolate_via_kernel`
     // or `materialize_wiring_from_outer` against this kernel sees the default.
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern budget: u64 = 100
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -833,11 +867,12 @@ fn extern_default_visible_through_passthrough_output() {
 fn extern_default_function_call_rejected() {
     // Function calls aren't const literals — the compiler must
     // reject them with a clear error.
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         r#"
         input cycle: u64
         extern x: u64 = hash(0)
     "#,
+        &CompileOptions::default(),
     )
     .expect_err("function call default must error");
     assert!(
@@ -854,11 +889,12 @@ fn extern_default_function_call_rejected() {
 fn extern_default_identifier_rejected() {
     // Bare identifiers (referencing other bindings) are not
     // const literals.
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         r#"
         input cycle: u64
         extern x: u64 = somewhere
     "#,
+        &CompileOptions::default(),
     )
     .expect_err("identifier default must error");
     assert!(
@@ -869,11 +905,12 @@ fn extern_default_identifier_rejected() {
 
 #[test]
 fn extern_default_type_mismatch_string_for_u64_rejected() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         r#"
         input cycle: u64
         extern n: u64 = "not a number"
     "#,
+        &CompileOptions::default(),
     )
     .expect_err("string default for u64 port must error");
     assert!(
@@ -884,11 +921,12 @@ fn extern_default_type_mismatch_string_for_u64_rejected() {
 
 #[test]
 fn extern_default_type_mismatch_float_for_u64_rejected() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         r#"
         input cycle: u64
         extern n: u64 = 1.5
     "#,
+        &CompileOptions::default(),
     )
     .expect_err("float default for u64 port must error");
     assert!(
@@ -902,11 +940,12 @@ fn extern_default_negative_for_u64_rejected_with_clear_message() {
     // u64 can't represent negative numbers: `-5` is a number outside
     // its range, refused as every starting value out of range is,
     // naming the slot, the type and the literal.
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         r#"
         input cycle: u64
         extern n: u64 = -5
     "#,
+        &CompileOptions::default(),
     )
     .expect_err("negative literal default for u64 must error");
     assert!(
@@ -920,11 +959,12 @@ fn extern_default_negative_for_u64_rejected_with_clear_message() {
 
 #[test]
 fn extern_default_bool_true_works() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern enabled: bool = true
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     match kernel.lookup("enabled").unwrap() {
@@ -935,11 +975,12 @@ fn extern_default_bool_true_works() {
 
 #[test]
 fn extern_default_bool_false_works() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         extern enabled: bool = false
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
     match kernel.lookup("enabled").unwrap() {
@@ -960,11 +1001,12 @@ fn extern_default_bool_false_works() {
 
 #[test]
 fn shared_init_compiles_to_slot_with_initial_value() {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         shared counter := 0
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -985,19 +1027,21 @@ fn shared_init_compiles_to_slot_with_initial_value() {
 
 #[test]
 fn shared_inner_write_propagates_to_outer_via_cell() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         shared counter := 5
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern counter: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1031,28 +1075,31 @@ fn shared_inner_write_propagates_to_outer_via_cell() {
 
 #[test]
 fn shared_two_inners_see_each_others_writes_via_cell() {
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         shared budget := 100
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let a_program = compile_polydat_interpreter(
+    let a_program = compile_interpreter(
         r#"
         input cycle: u64
         extern budget: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
     .clone();
-    let b_program = compile_polydat_interpreter(
+    let b_program = compile_interpreter(
         r#"
         input cycle: u64
         extern budget: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1094,28 +1141,31 @@ fn shared_last_write_wins_under_concurrent_writers() {
     // no `: String` annotation. The compiler's
     // `try_fold_shared_init` matches `Expr::StringLit` and
     // creates a Str-typed input slot.
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         shared status := "init"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let a_program = compile_polydat_interpreter(
+    let a_program = compile_interpreter(
         r#"
         input cycle: u64
         extern status: str
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
     .clone();
-    let b_program = compile_polydat_interpreter(
+    let b_program = compile_interpreter(
         r#"
         input cycle: u64
         extern status: str
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1146,20 +1196,22 @@ fn shared_computed_start_is_taken_at_init() {
     // `shared X := <expr>` starts the register at the expression's
     // value, taken once when the declaring kernel is initialized; one
     // that reads a coordinate is refused, as a const's is.
-    let k = compile_polydat_interpreter(
+    let k = compile_interpreter(
         r#"
         input cycle: u64
         extern base: u64 = 20
         shared rolling := base * 2
     "#,
+        &CompileOptions::default(),
     )
     .expect("a computed starting value compiles");
     assert_eq!(k.lookup("rolling"), Some(Value::U64(40)));
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         r#"
         input cycle: u64
         shared rolling := hash(cycle)
     "#,
+        &CompileOptions::default(),
     )
     .expect_err("a starting value over a coordinate must error");
     assert!(err.to_string().contains("shared 'rolling'"), "error: {err}");
@@ -1207,20 +1259,22 @@ fn const_with_unbound_interpolation_falls_through_to_outer() {
     // shadow. Real value → shadow wins. None → outer's
     // "DEFAULT" passes through. The `set:` desugar works
     // without any special handling of its own.
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         const X := "DEFAULT"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern Y: str
         const X := "{Y}"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1266,20 +1320,22 @@ fn three_scope_chain_transitive_fall_through() {
     //               output_cell for const outputs, the wiring value-
     //               copies middle.lookup("X") which is
     //               "WORKLOAD_DEFAULT", NOT the None buffer.)
-    let workload = compile_polydat_interpreter(
+    let workload = compile_interpreter(
         r#"
         input cycle: u64
         const X := "WORKLOAD_DEFAULT"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let middle_program = compile_polydat_interpreter(
+    let middle_program = compile_interpreter(
         r#"
         input cycle: u64
         extern undef_in_middle: str
         const X := "{undef_in_middle}"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1302,11 +1358,12 @@ fn three_scope_chain_transitive_fall_through() {
         "middle.lookup(X) should fall through to workload default",
     );
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern X: str
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1340,11 +1397,12 @@ fn pure_literal_const_does_not_auto_extern() {
     // `const x := 1` MUST NOT get an input slot — they always
     // fold to a real value and there's nothing for the chain to
     // fall through to.
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         r#"
         input cycle: u64
         const x := 42
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -1360,21 +1418,23 @@ fn const_with_bound_interpolation_shadows_outer() {
     // The happy path: when the interpolation
     // input IS bound, the const shadows the outer binding as
     // expected. None propagation must not break the normal case.
-    let outer = compile_polydat_interpreter(
+    let outer = compile_interpreter(
         r#"
         input cycle: u64
         const X := "DEFAULT"
         const Y := "OVERRIDE"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
-    let inner_program = compile_polydat_interpreter(
+    let inner_program = compile_interpreter(
         r#"
         input cycle: u64
         extern Y: str
         const X := "{Y}"
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()
@@ -1417,7 +1477,7 @@ fn cross_kernel_cell_write_invalidates_full_memoized_chain() {
     // grandparent (cells' defining scope) → reader (same program,
     // the per-fiber main-kernel shape) → writer (extern slots only,
     // the per-op kernel shape).
-    let root = compile_polydat_interpreter(
+    let root = compile_interpreter(
         r#"
         input cycle: u64
         shared s := 0
@@ -1425,6 +1485,7 @@ fn cross_kernel_cell_write_invalidates_full_memoized_chain() {
         shared p := 0
         ready := (s == 1) & (a == 0) & (p == 0)
     "#,
+        &CompileOptions::default(),
     )
     .unwrap();
 
@@ -1440,13 +1501,14 @@ fn cross_kernel_cell_write_invalidates_full_memoized_chain() {
         .as_interpreter_mut()
         .expect("the interpreter's kernel");
 
-    let writer_program = compile_polydat_interpreter(
+    let writer_program = compile_interpreter(
         r#"
         input cycle: u64
         extern s: u64
         extern a: u64
         extern p: u64
     "#,
+        &CompileOptions::default(),
     )
     .unwrap()
     .program()

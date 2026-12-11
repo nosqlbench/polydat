@@ -6,7 +6,7 @@
 //! scratch (compiled_handles.md).
 //!
 //! Four kernel types, each produced by a distinct compiler path. They
-//! differ in what `set_inputs` marks and whether `eval_for_slot`
+//! differ in what `put_coordinates` marks and whether `eval_for_slot`
 //! consults the cone guard; the shared step loop reads the mode's
 //! `use_clean` flag per step.
 //!
@@ -908,7 +908,7 @@ impl CompiledKernelRaw {
     /// Evaluate every step for `coords`, a put of each coordinate it
     /// reaches: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
@@ -918,7 +918,7 @@ impl CompiledKernelRaw {
     #[inline]
     pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.eval(coords);
+        self.eval_coords(coords);
         self.core.buffer[slot]
     }
 
@@ -982,7 +982,7 @@ impl CompiledKernelPush {
     /// Evaluate every step that is not current for `coords`, a put of
     /// each coordinate it reaches: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
@@ -992,7 +992,7 @@ impl CompiledKernelPush {
     #[inline]
     pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.eval(coords);
+        self.eval_coords(coords);
         self.core.buffer[slot]
     }
 
@@ -1085,7 +1085,7 @@ impl CompiledKernelPull {
     /// Evaluate eagerly (no cone guard), a put of each coordinate
     /// `coords` reaches. Runs all steps: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();
@@ -1198,7 +1198,7 @@ impl CompiledKernelPushPull {
     /// Eval with push-side skip (no cone guard), a put of each
     /// coordinate `coords` reaches: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();

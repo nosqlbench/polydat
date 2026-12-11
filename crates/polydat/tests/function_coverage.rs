@@ -6,7 +6,7 @@
 //! compiler pipeline: source -> assembler -> kernel -> eval.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_to_assembler};
+use polydat::dsl::compile::{CompileOptions, compile_interpreter, compile_to_assembler};
 use polydat::kernel::PolydatKernel;
 
 use super::common;
@@ -32,14 +32,14 @@ struct DiffKernel {
 }
 impl DiffKernel {
     fn compile(src: &str) -> Self {
-        let base = compile_polydat_interpreter(src)
+        let base = compile_interpreter(src, &CompileOptions::default())
             .unwrap_or_else(|e| panic!("failed to compile: {e}\nsource:\n{src}"));
         let forced = {
-            let mut asm = compile_polydat_to_assembler(src)
+            let mut asm = compile_to_assembler(src, &CompileOptions::default())
                 .unwrap_or_else(|e| panic!("failed to re-assemble: {e}\nsource:\n{src}"));
             asm.set_jit_mode(polydat::JitMode::Force);
             let k = asm
-                .compile()
+                .compile_interpreter()
                 .unwrap_or_else(|e| panic!("jit=force compile failed: {e:?}\nsource:\n{src}"));
             k.program().is_deterministic().then_some(k)
         };
@@ -50,15 +50,15 @@ impl DiffKernel {
         }
     }
 
-    fn set_inputs(&mut self, coords: &[u64]) {
+    fn put_coordinates(&mut self, coords: &[u64]) {
         self.coords = coords.to_vec();
-        self.base.set_inputs(coords);
+        self.base.put_coordinates(coords);
     }
 
     fn pull(&mut self, name: &str) -> Value {
         let v = self.base.pull_ref(name).clone();
         if let Some(forced) = &mut self.forced {
-            forced.set_inputs(&self.coords);
+            forced.put_coordinates(&self.coords);
             let fv = forced.pull_ref(name).clone();
             assert!(
                 value_bits_eq(&v, &fv),
@@ -88,13 +88,13 @@ fn polydat2(bindings: &str) -> DiffKernel {
 }
 
 fn eval_u64(k: &mut DiffKernel, cycle: u64) -> u64 {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     k.pull("out").as_u64()
 }
 
 /// The truth value of `out` at `cycle`, which must be a `bool`.
 fn eval_bool(k: &mut DiffKernel, cycle: u64) -> bool {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     match k.pull("out") {
         Value::Bool(b) => b,
         other => panic!("expected a bool, got {other:?}"),
@@ -102,24 +102,24 @@ fn eval_bool(k: &mut DiffKernel, cycle: u64) -> bool {
 }
 
 fn eval_f64(k: &mut DiffKernel, cycle: u64) -> f64 {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     k.pull("out").as_f64()
 }
 
 /// The value of `out` at `cycle`, `None` included.
 fn eval_value(k: &mut DiffKernel, cycle: u64) -> Value {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     k.pull("out")
 }
 
 fn eval_str(k: &mut DiffKernel, cycle: u64) -> String {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     k.pull("out").as_str().to_string()
 }
 
 #[allow(dead_code)]
 fn eval_val(k: &mut DiffKernel, cycle: u64) -> String {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     k.pull("out").to_display_string()
 }
 
@@ -214,8 +214,8 @@ fn clamp_above() {
 #[test]
 fn mixed_radix_decomposition() {
     let src = "input cycle: u64\n(a, b) := mixed_radix(cycle, 10, 0)";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[42]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[42]);
     let a = k.pull_ref("a").as_u64();
     let b = k.pull_ref("b").as_u64();
     // 42 = 2 * 10 + remainder 4 reversed? mixed_radix: digit0 = 42 % 10 = 2, digit1 = 42 / 10 = 4
@@ -265,13 +265,13 @@ fn max_variadic() {
 #[test]
 fn interleave_known() {
     let src = "input (a: u64, b: u64)\nout := interleave(a, b)";
-    let mut k = compile_polydat_interpreter(src).unwrap();
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
     // interleave(1, 0) should give 1 (bit0 of a=1 -> bit0)
-    k.set_inputs(&[1, 0]);
+    k.put_coordinates(&[1, 0]);
     let v = k.pull_ref("out").as_u64();
     assert_eq!(v & 1, 1, "bit 0 should be from a");
     // interleave(0, 1) should give 2 (bit0 of b=1 -> bit1)
-    k.set_inputs(&[0, 1]);
+    k.put_coordinates(&[0, 1]);
     let v = k.pull_ref("out").as_u64();
     assert_eq!(v & 2, 2, "bit 1 should be from b");
 }
@@ -423,7 +423,7 @@ fn format_u64_hex() {
 fn format_u64_refuses_a_radix_it_does_not_format() {
     for radix in [0u64, 1, 12, 36] {
         let src = format!("input cycle: u64\nout := format_u64(cycle, {radix})\n");
-        let err = compile_polydat_interpreter(&src)
+        let err = compile_interpreter(&src, &CompileOptions::default())
             .err()
             .unwrap_or_else(|| panic!("radix {radix} must be refused"))
             .to_string();
@@ -431,7 +431,10 @@ fn format_u64_refuses_a_radix_it_does_not_format() {
             err.contains(&format!("radix must be one of [2, 8, 10, 16], got {radix}")),
             "radix {radix}: {err}"
         );
-        assert!(compile_polydat_to_assembler(&src).is_err(), "radix {radix}");
+        assert!(
+            compile_to_assembler(&src, &CompileOptions::default()).is_err(),
+            "radix {radix}"
+        );
     }
     for (radix, text) in [
         (2u64, "0b11111110"),
@@ -536,7 +539,7 @@ fn chance_returns_an_f64_indicator() {
     // `unfair_coin` answers as a bool, on the same hash.
     let mut k = polydat("out := chance(hash(cycle), 0.5)\nc := unfair_coin(hash(cycle), 0.5)");
     for cycle in 0..100 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let v = k.pull("out");
         let coin = k.pull("c").as_bool();
         assert_eq!(v, Value::F64(if coin { 1.0 } else { 0.0 }), "cycle {cycle}");
@@ -688,7 +691,7 @@ fn regex_replace_works() {
 #[test]
 fn regex_match_works() {
     let mut k = polydat("s := format_u64(cycle, 10)\nout := regex_match(s, \"^[0-9]+$\")");
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let v = k.pull("out").as_bool();
     assert!(v, "digit string should match digit pattern");
 }
@@ -728,9 +731,9 @@ fn base64_roundtrip() {
     let mut k = polydat("b := u64_to_bytes(cycle)\ne := to_base64(b)\nout := from_base64(e)");
     let mut k_orig = polydat("out := u64_to_bytes(cycle)");
     for cycle in 0..10 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let roundtrip = k.pull("out").as_bytes().to_vec();
-        k_orig.set_inputs(&[cycle]);
+        k_orig.put_coordinates(&[cycle]);
         let original = k_orig.pull("out").as_bytes().to_vec();
         assert_eq!(
             roundtrip, original,
@@ -779,8 +782,8 @@ fn date_components_decomposes() {
     let src = "input cycle: u64\n\
                e := epoch_offset(cycle, 1704067200000)\n\
                (y, mo, d, h, mi, s, ms) := date_components(e)";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     let y = k.pull_ref("y").as_u64();
     let mo = k.pull_ref("mo").as_u64();
     let d = k.pull_ref("d").as_u64();
@@ -911,9 +914,9 @@ fn perlin_1d_deterministic() {
 #[test]
 fn perlin_2d_deterministic() {
     let mut k = polydat2("out := perlin_2d(x, y, 42, 0.01)");
-    k.set_inputs(&[10, 20]);
+    k.put_coordinates(&[10, 20]);
     let a = k.pull("out").as_f64();
-    k.set_inputs(&[10, 20]);
+    k.put_coordinates(&[10, 20]);
     let b = k.pull("out").as_f64();
     assert_eq!(a, b, "perlin_2d must be deterministic");
     assert!((-1.0..=1.0).contains(&a), "perlin_2d out of range: {a}");
@@ -922,9 +925,9 @@ fn perlin_2d_deterministic() {
 #[test]
 fn simplex_2d_deterministic() {
     let mut k = polydat2("out := simplex_2d(x, y, 42, 0.01)");
-    k.set_inputs(&[10, 20]);
+    k.put_coordinates(&[10, 20]);
     let a = k.pull("out").as_f64();
-    k.set_inputs(&[10, 20]);
+    k.put_coordinates(&[10, 20]);
     let b = k.pull("out").as_f64();
     assert_eq!(a, b, "simplex_2d must be deterministic");
     assert!((-1.0..=1.0).contains(&a), "simplex_2d out of range: {a}");
@@ -937,7 +940,7 @@ fn simplex_2d_deterministic() {
 #[test]
 fn to_json_wraps() {
     let mut k = polydat("out := to_json(cycle)");
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let pulled = k.pull("out");
     let j = pulled.as_json();
     assert_eq!(j.as_u64(), Some(42));
@@ -972,7 +975,7 @@ fn json_merge_combines() {
                out := json_merge(a, b)";
     // json_merge with non-object JSON may panic or produce a defined result.
     // Just verify it compiles.
-    let result = compile_polydat_interpreter(src);
+    let result = compile_interpreter(src, &CompileOptions::default());
     assert!(
         result.is_ok(),
         "json_merge should compile: {:?}",
@@ -1046,7 +1049,7 @@ fn country_names_nonempty() {
 #[test]
 fn u64_to_bytes_length() {
     let mut k = polydat("out := u64_to_bytes(cycle)");
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let pulled = k.pull("out");
     let b = pulled.as_bytes();
     assert_eq!(b.len(), 8, "u64_to_bytes should produce 8 bytes");
@@ -1055,9 +1058,9 @@ fn u64_to_bytes_length() {
 #[test]
 fn bytes_from_hash_deterministic() {
     let mut k = polydat("out := bytes_from_hash(hash(cycle), 32)");
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let a = k.pull("out").as_bytes().to_vec();
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let b = k.pull("out").as_bytes().to_vec();
     assert_eq!(a, b, "bytes_from_hash must be deterministic");
     assert_eq!(a.len(), 32, "expected 32 bytes");
@@ -1084,9 +1087,9 @@ fn from_hex_roundtrip() {
     let mut k = polydat("b := u64_to_bytes(cycle)\nh := to_hex(b)\nout := from_hex(h)");
     let mut k_orig = polydat("out := u64_to_bytes(cycle)");
     for cycle in 0..10 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let roundtrip = k.pull("out").as_bytes().to_vec();
-        k_orig.set_inputs(&[cycle]);
+        k_orig.put_coordinates(&[cycle]);
         let original = k_orig.pull("out").as_bytes().to_vec();
         assert_eq!(roundtrip, original, "hex roundtrip failed at cycle={cycle}");
     }
@@ -1288,7 +1291,7 @@ fn sin_known_values() {
     }
     // sin(0) = 0
     let mut k2 = polydat2("f := unit_interval(x)\nout := sin(f)");
-    k2.set_inputs(&[0, 0]);
+    k2.put_coordinates(&[0, 0]);
     let v = k2.pull("out").as_f64();
     assert!(v.abs() < 1e-10, "sin(0) should be ~0, got {v}");
 }
@@ -1305,7 +1308,7 @@ fn cos_known_values() {
     }
     // cos(0) = 1
     let mut k2 = polydat2("f := unit_interval(x)\nout := cos(f)");
-    k2.set_inputs(&[0, 0]);
+    k2.put_coordinates(&[0, 0]);
     let v = k2.pull("out").as_f64();
     assert!((v - 1.0).abs() < 1e-10, "cos(0) should be ~1, got {v}");
 }
@@ -2036,13 +2039,13 @@ fn fp_lerp_midpoint() {
 #[test]
 fn sine_wave_module() {
     let src = "input cycle: u64\nout := sine_wave(input: cycle, period: 20)";
-    let mut k = compile_polydat_interpreter(src).unwrap();
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
     // At cycle 0, sin(0) = 0
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let v0 = k.pull_ref("out").as_f64();
     assert!((v0).abs() < 0.01, "sine_wave(0, 20) should be ~0, got {v0}");
     // At cycle 5 (quarter period), sin(π/2) = 1
-    k.set_inputs(&[5]);
+    k.put_coordinates(&[5]);
     let v5 = k.pull_ref("out").as_f64();
     assert!(
         (v5 - 1.0).abs() < 0.1,
@@ -2053,13 +2056,13 @@ fn sine_wave_module() {
 #[test]
 fn square_wave_module() {
     let src = "input cycle: u64\nout := square_wave(input: cycle, period: 100)";
-    let mut k = compile_polydat_interpreter(src).unwrap();
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
     // First quarter: positive
-    k.set_inputs(&[10]);
+    k.put_coordinates(&[10]);
     let v = k.pull_ref("out").as_f64();
     assert!(v > 0.0, "square_wave early should be positive, got {v}");
     // Third quarter: negative
-    k.set_inputs(&[60]);
+    k.put_coordinates(&[60]);
     let v = k.pull_ref("out").as_f64();
     assert!(v < 0.0, "square_wave late should be negative, got {v}");
 }
@@ -2067,10 +2070,10 @@ fn square_wave_module() {
 #[test]
 fn sine_unit_module() {
     let src = "input cycle: u64\nout := sine_unit(input: cycle, period: 20)";
-    let mut k = compile_polydat_interpreter(src).unwrap();
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
     // sine_unit maps to [0, 1]
     for c in 0..20u64 {
-        k.set_inputs(&[c]);
+        k.put_coordinates(&[c]);
         let v = k.pull_ref("out").as_f64();
         assert!(
             (-0.01..=1.01).contains(&v),
@@ -2149,10 +2152,10 @@ fn every_function_is_registered_once() {
 
 #[test]
 fn every_registered_function_compiles() {
-    use polydat::dsl::compile::compile_polydat_interpreter;
+    use polydat::dsl::compile::compile_interpreter;
     let mut failures: Vec<String> = Vec::new();
     for (name, src) in common::coverage_cases::programs() {
-        match std::panic::catch_unwind(|| compile_polydat_interpreter(&src)) {
+        match std::panic::catch_unwind(|| compile_interpreter(&src, &CompileOptions::default())) {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => failures.push(format!("  {name}: {e}")),
             Err(_) => failures.push(format!("  {name}: panicked")),

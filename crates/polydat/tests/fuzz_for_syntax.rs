@@ -2065,7 +2065,9 @@ fn check_wellformed(
     // Invariant 4: the compiler never panics. It either lowers every
     // for form (one child program per traversal, one producer entry
     // per binding) or returns a sentence naming the offending form.
-    match std::panic::catch_unwind(|| polydat::dsl::compile_polydat_interpreter(source)) {
+    match std::panic::catch_unwind(|| {
+        polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default())
+    }) {
         Ok(Ok(k)) => {
             let mut lowered = 0;
             count_lowered(k.program(), &mut lowered);
@@ -2089,8 +2091,10 @@ fn check_wellformed(
     // without panicking, and two hosts of the same source produce the
     // same trace (T1). Bounded so a wide comprehension stays cheap.
     let run = || -> Result<Vec<String>, String> {
-        let mut k = polydat::dsl::compile_polydat_interpreter(source).map_err(|e| e.to_string())?;
-        k.set_inputs(&[3]);
+        let mut k =
+            polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default())
+                .map_err(|e| e.to_string())?;
+        k.put_coordinates(&[3]);
         let mut trace = Vec::new();
         run_traversals_bounded(&mut k, 0, &mut trace)?;
         Ok(trace)
@@ -2176,12 +2180,15 @@ fn observe(
 ) -> Result<Result<Observed, String>, String> {
     use polydat::KernelError;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut k = match polydat::dsl::compile_polydat_with(source, engine) {
+        let mut k = match polydat::dsl::compile(
+            source,
+            &polydat::dsl::CompileOptions::default().engine(engine),
+        ) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => return Err("refused".to_string()),
             Err(e) => return Err(format!("compile: {e}")),
         };
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         let mut trace = Vec::new();
         run_traversals_bounded(k.as_mut(), 0, &mut trace)?;
         let tuples = if list {
@@ -2209,7 +2216,7 @@ fn list_tuples(k: &mut dyn polydat::Kernel) -> Result<Vec<String>, String> {
         ));
     }
     (0..stream.len())
-        .map(|i| Ok(format!("{:?}", stream.activation(i)?.coords)))
+        .map(|i| Ok(format!("{:?}", stream.activation(i)?.bindings)))
         .collect()
 }
 
@@ -2236,10 +2243,11 @@ fn engine_failures(source: &str, sweep: bool, list: bool) -> (Vec<String>, Optio
 
     // A program whose value is not a function of its inputs is not
     // comparable by value — `random`, a clock, a counter.
-    let deterministic = match polydat::dsl::compile_polydat_interpreter(source) {
-        Ok(k) => k.program().is_deterministic(),
-        Err(_) => return (out, None),
-    };
+    let deterministic =
+        match polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default()) {
+            Ok(k) => k.program().is_deterministic(),
+            Err(_) => return (out, None),
+        };
     if !deterministic {
         return (out, None);
     }
@@ -2462,7 +2470,7 @@ fn check_refusal(source: &str, needle: &str, sweep: bool, tag: &str) -> Vec<Stri
     judge(
         "the interpreter",
         std::panic::catch_unwind(|| {
-            polydat::dsl::compile_polydat_interpreter(source)
+            polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default())
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
@@ -2473,9 +2481,12 @@ fn check_refusal(source: &str, needle: &str, sweep: bool, tag: &str) -> Vec<Stri
             judge(
                 &engine.to_string(),
                 std::panic::catch_unwind(|| {
-                    polydat::dsl::compile_polydat_with(source, engine)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    polydat::dsl::compile(
+                        source,
+                        &polydat::dsl::CompileOptions::default().engine(engine),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
                 })
                 .map_err(|p| panic_text(&p)),
             );
@@ -2550,7 +2561,8 @@ fn check_mutant(source: &str, tag: &str, repro: &str) -> Vec<String> {
         parse(&printed).map_err(|e| {
             format!("printed form of a parsed mutant does not parse: {e}\n  printed:\n{printed}")
         })?;
-        polydat::dsl::compile_polydat_interpreter(source).map_err(|e| e.to_string())
+        polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default())
+            .map_err(|e| e.to_string())
     });
     match outcome {
         Err(p) => failures.push(format!(

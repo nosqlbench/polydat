@@ -41,7 +41,7 @@ fn build_normal_pipeline() -> polydat::kernel::PolydatKernel {
         vec![WireRef::node("quantile")],
     );
     asm.add_output("temperature", WireRef::node("temperature"));
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn normal_pipeline_mean_and_stddev() {
     let mut k = build_normal_pipeline();
     let mut values = Vec::new();
     for cycle in 0..10_000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         values.push(k.pull_ref("temperature").as_f64());
     }
     let mean = values.iter().sum::<f64>() / values.len() as f64;
@@ -63,9 +63,9 @@ fn normal_pipeline_mean_and_stddev() {
 #[test]
 fn normal_pipeline_deterministic() {
     let mut k = build_normal_pipeline();
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let v1 = k.pull_ref("temperature").as_f64();
-    k.set_inputs(&[42]);
+    k.put_coordinates(&[42]);
     let v2 = k.pull_ref("temperature").as_f64();
     assert_eq!(v1, v2);
 }
@@ -101,7 +101,7 @@ fn build_correlated_pipeline() -> polydat::kernel::PolydatKernel {
     );
     asm.add_output("temp", WireRef::node("temp"));
     asm.add_output("wait", WireRef::node("wait"));
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn correlated_samples_move_together() {
     let mut high_temp_high_wait = 0;
     let mut total = 0;
     for cycle in 0..5000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let temp = k.pull_ref("temp").as_f64();
         let wait = k.pull_ref("wait").as_f64();
         if temp > 72.0 {
@@ -189,7 +189,7 @@ fn build_independent_pipeline() -> polydat::kernel::PolydatKernel {
     asm.add_output("temp", WireRef::node("temp"));
     asm.add_output("wait", WireRef::node("wait"));
     asm.add_output("size", WireRef::node("size"));
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn independent_samples_not_correlated() {
     let mut high_temp_high_wait = 0;
     let mut total = 0;
     for cycle in 0..5000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let temp = k.pull_ref("temp").as_f64();
         let wait = k.pull_ref("wait").as_f64();
         if temp > 72.0 {
@@ -226,7 +226,7 @@ fn independent_samples_each_has_correct_stats() {
     let mut waits = Vec::new();
     let mut sizes = Vec::new();
     for cycle in 0..10_000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         temps.push(k.pull_ref("temp").as_f64());
         waits.push(k.pull_ref("wait").as_f64());
         sizes.push(k.pull_ref("size").as_f64());
@@ -300,7 +300,7 @@ fn build_weighted_entity_pipeline() -> polydat::kernel::PolydatKernel {
     asm.add_output("device_type", WireRef::node("device_type"));
     asm.add_output("device_code", WireRef::node("device_code"));
 
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn weighted_entity_region_distribution() {
     let mut counts = [0u64; 4];
     let n = 10_000u64;
     for cycle in 0..n {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let region = k.pull_ref("region").as_u64() as usize;
         assert!(region < 4);
         counts[region] += 1;
@@ -328,7 +328,7 @@ fn weighted_entity_device_type_uniform() {
     let mut counts = [0u64; 4];
     let n = 10_000u64;
     for cycle in 0..n {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let dtype = k.pull_ref("device_type").as_u64() as usize;
         assert!(dtype < 4);
         counts[dtype] += 1;
@@ -471,7 +471,7 @@ fn build_sensor_workload() -> polydat::kernel::PolydatKernel {
     asm.add_output("battery", WireRef::node("battery"));
     asm.add_output("timestamp", WireRef::node("timestamp"));
 
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 #[test]
@@ -479,7 +479,7 @@ fn sensor_workload_temperature_stats() {
     let mut k = build_sensor_workload();
     let mut temps = Vec::new();
     for cycle in 0..10_000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         temps.push(k.pull_ref("temperature").as_f64());
     }
     let mean = temps.iter().sum::<f64>() / temps.len() as f64;
@@ -496,7 +496,7 @@ fn sensor_workload_temperature_stats() {
 fn sensor_workload_humidity_clamped() {
     let mut k = build_sensor_workload();
     for cycle in 0..10_000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let h = k.pull_ref("humidity").as_f64();
         assert!((0.0..=100.0).contains(&h), "humidity={h} out of [0,100]");
     }
@@ -506,7 +506,7 @@ fn sensor_workload_humidity_clamped() {
 fn sensor_workload_battery_clamped() {
     let mut k = build_sensor_workload();
     for cycle in 0..10_000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let b = k.pull_ref("battery").as_f64();
         assert!((0.0..=100.0).contains(&b), "battery={b} out of [0,100]");
     }
@@ -517,9 +517,9 @@ fn sensor_workload_same_site_stable_identity() {
     let mut k = build_sensor_workload();
     // Cycles 0 and 50000 have the same site (0), different sensor/reading.
     // site_code should be the same.
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let sc1 = k.pull_ref("site_code").as_u64();
-    k.set_inputs(&[50000]);
+    k.put_coordinates(&[50000]);
     let sc2 = k.pull_ref("site_code").as_u64();
     assert_eq!(sc1, sc2, "same site should have same site_code");
 }
@@ -529,9 +529,9 @@ fn sensor_workload_different_sites_different_sensors() {
     let mut k = build_sensor_workload();
     // Cycle 0: site=0, sensor=0. Cycle 1: site=1, sensor=0.
     // Same sensor index but different site → different sensor_code.
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let s1 = k.pull_ref("sensor_code").as_u64();
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     let s2 = k.pull_ref("sensor_code").as_u64();
     assert_ne!(
         s1, s2,
@@ -547,7 +547,7 @@ fn sensor_workload_independent_fields() {
     let mut high_temp_high_humid = 0;
     let mut high_temp_total = 0;
     for cycle in 0..10_000u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let temp = k.pull_ref("temperature").as_f64();
         let humid = k.pull_ref("humidity").as_f64();
         if temp > 22.0 {
@@ -568,8 +568,8 @@ fn sensor_workload_independent_fields() {
 fn sensor_workload_timestamps_track_readings() {
     let mut k = build_sensor_workload();
     // reading = cycle / (100 * 500) = cycle / 50000
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     assert_eq!(k.pull_ref("timestamp").as_u64(), 1_710_000_000_000);
-    k.set_inputs(&[50000]);
+    k.put_coordinates(&[50000]);
     assert_eq!(k.pull_ref("timestamp").as_u64(), 1_710_000_000_001);
 }

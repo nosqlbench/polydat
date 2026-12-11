@@ -100,7 +100,11 @@ fn ints(name: &str, vs: &[i64]) -> Comprehension {
 }
 
 fn scope() -> polydat::kernel::PolydatKernel {
-    polydat::dsl::compile_polydat_interpreter("input cycle: u64\n").unwrap()
+    polydat::dsl::compile_interpreter(
+        "input cycle: u64\n",
+        &polydat::dsl::CompileOptions::default(),
+    )
+    .unwrap()
 }
 
 /// The traversal's rows for `ast`, with both evaluators and the stream
@@ -232,8 +236,9 @@ fn compositions_over_a_generator_above_i64_max_agree() {
 fn producer_rows(call: &str) -> Vec<Row> {
     let src = format!("input cycle: u64\ns := for k in {call}\n");
     let mut kernel =
-        polydat::dsl::compile_polydat_interpreter(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    kernel.set_inputs(&[0]);
+        polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    kernel.put_coordinates(&[0]);
     let value = kernel.pull_ref("s").clone();
     let producer = value.as_streamer().expect("a producer is a streamer");
     let tuples: Vec<Tuple> = producer
@@ -255,8 +260,9 @@ fn producer_rows(call: &str) -> Vec<Row> {
 fn dsl_traversal(call: &str) -> Vec<u64> {
     let src = format!("input cycle: u64\nfor k in {call} {{\n    v := u64_add(k, 0)\n}}\n");
     let mut kernel =
-        polydat::dsl::compile_polydat_interpreter(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    kernel.set_inputs(&[0]);
+        polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    kernel.put_coordinates(&[0]);
     let mut stream = kernel.traverse(0).unwrap_or_else(|e| panic!("{call}: {e}"));
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap_or_else(|e| panic!("{call}: {e}")) {
@@ -312,7 +318,10 @@ fn a_constant_call_that_fails_is_a_compile_error() {
             format!("input cycle: u64\nfor k in {call} {{\n    v := u64_add(k, 0)\n}}\n"),
             format!("input cycle: u64\ns := for k in {call}\n"),
         ] {
-            let err = match polydat::dsl::compile_polydat_interpreter(&src) {
+            let err = match polydat::dsl::compile_interpreter(
+                &src,
+                &polydat::dsl::CompileOptions::default(),
+            ) {
                 Ok(_) => panic!("the compile accepted {call}:\n{src}"),
                 Err(e) => e.to_string(),
             };
@@ -338,8 +347,9 @@ fn a_call_over_an_input_is_checked_when_it_opens() {
         "input cycle: u64\ninput n: u64\ns := for k in fib({n})\nfor s {\n    v := u64_add(k, 0)\n}\n",
     ] {
         let mut kernel =
-            polydat::dsl::compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-        kernel.set_inputs(&[0, 93]);
+            polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+                .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        kernel.put_coordinates(&[0, 93]);
         let mut stream = kernel.traverse(0).unwrap();
         let mut last = 0;
         let mut n = 0;
@@ -348,7 +358,7 @@ fn a_call_over_an_input_is_checked_when_it_opens() {
             n += 1;
         }
         assert_eq!((n, last), (93, 12_200_160_415_121_876_738), "{src}");
-        kernel.set_inputs(&[0, 94]);
+        kernel.put_coordinates(&[0, 94]);
         // The refusal is the traversal's own error, holding what the
         // evaluator reported for the comprehension.
         let err = kernel.traverse(0).err().expect("fib(94) opened");
@@ -371,8 +381,9 @@ fn a_call_over_an_extern_is_checked_when_it_opens() {
     let src =
         "input cycle: u64\nextern n: u64 = 94\nfor k in fib({n}) {\n    v := u64_add(k, 0)\n}\n";
     let mut kernel =
-        polydat::dsl::compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    kernel.set_inputs(&[0]);
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    kernel.put_coordinates(&[0]);
     let err = kernel
         .traverse(0)
         .err()

@@ -139,7 +139,7 @@ pub(crate) fn copy_from_parent(
 /// child imports as outputs.
 ///
 /// Coordinates are not copied; a host positions a child with
-/// `set_inputs`. An input with no value on the parent is skipped. Each
+/// `put_coordinates`. An input with no value on the parent is skipped. Each
 /// copy is the binder's (input_variance.md §7): a converted input takes
 /// the value as written, an inferred one takes it converted through the
 /// boundary adapter catalog, and a value the child's input refuses is
@@ -156,7 +156,7 @@ pub fn propagate_inputs(parent: &dyn Kernel, child: &mut dyn Kernel) -> Result<(
         let Some(child_index) = child.input_index(crate::kernel::SEAL, name) else {
             continue;
         };
-        // A coordinate is positioned with `set_inputs`; a cell-bound slot
+        // A coordinate is positioned with `put_coordinates`; a cell-bound slot
         // reads its cell, and writing it would publish into a register
         // the whole scope shares.
         if child_index < child_coords

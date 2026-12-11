@@ -7,10 +7,7 @@
 
 use polydat::ast::Value;
 use polydat::derive_support::Ext;
-use polydat::dsl::compile::{
-    CompileOptions, compile_polydat_interpreter_with_log, compile_polydat_kernel,
-    compile_polydat_kernel_with_options, compile_polydat_with,
-};
+use polydat::dsl::compile::{CompileOptions, compile, compile_interpreter_logged, compile_logged};
 use polydat::dsl::events::CompileEventLog;
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -105,13 +102,14 @@ fn main() {
 /// Compile from source, drive by coordinate, read typed values.
 fn section_compile_and_drive() {
     println!("== 1. Compile and drive ==");
-    let mut kernel = compile_polydat_kernel(
+    let mut kernel = compile(
         r#"
             input cycle: u64
             user_id := mod(hash(cycle), 1000000)
             score   := unit_interval(hash(user_id))
             label   := "user-{user_id}"
         "#,
+        &CompileOptions::default(),
     )
     .expect("compile");
     println!("engine: {}", kernel.engine());
@@ -123,7 +121,7 @@ fn section_compile_and_drive() {
         .collect();
     println!("outputs: {named:?}");
     for cycle in [0u64, 1, 2] {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let user_id = kernel.pull("user_id").as_u64();
         let score = kernel.pull("score").as_f64();
         let label = kernel.pull("label").as_str().to_string();
@@ -138,10 +136,10 @@ fn section_compile_and_drive() {
     let indices: Vec<usize> = at.outputs().iter().map(|o| o.index()).collect();
     println!("output indices: {indices:?}");
     for cycle in [3u64, 4] {
-        at.kernel().set_inputs(&[cycle]);
-        let user_id = at.read_at(0).as_u64();
-        let score = at.read_at(1).as_f64();
-        let label = at.read_at(2).as_str().to_string();
+        at.kernel().put_coordinates(&[cycle]);
+        let user_id = at.pull_at(0).as_u64();
+        let score = at.pull_at(1).as_f64();
+        let label = at.pull_at(2).as_str().to_string();
         println!("cycle {cycle} by index: user_id={user_id} score={score:.3} label={label}");
     }
     // The same outputs bound as a set: each cycle's values in one read,
@@ -151,7 +149,7 @@ fn section_compile_and_drive() {
             .expect("named outputs");
     let mut row: Vec<Value> = Vec::new();
     for cycle in [5u64, 6] {
-        reads.kernel().set_inputs(&[cycle]);
+        reads.kernel().put_coordinates(&[cycle]);
         reads.pull_into(&mut row);
         println!(
             "cycle {cycle} as a set: user_id={} score={:.3} label={}",
@@ -188,8 +186,8 @@ fn section_externs() {
         id := mod_wire(hash(cycle), scale)
         key := "{region}/{id}"
     "#;
-    let mut kernel = compile_polydat_kernel(src).expect("compile");
-    kernel.set_inputs(&[7]);
+    let mut kernel = compile(src, &CompileOptions::default()).expect("compile");
+    kernel.put_coordinates(&[7]);
     println!("defaults: {}", kernel.pull("key").as_str());
     kernel
         .set_input("region", Value::Str("eu-west".into()))
@@ -197,7 +195,7 @@ fn section_externs() {
     kernel
         .set_input("scale", Value::U64(1000))
         .expect("a u64 extern");
-    kernel.set_inputs(&[7]);
+    kernel.put_coordinates(&[7]);
     println!("overridden: {}", kernel.pull("key").as_str());
     // The same assignment as a program transform: rewrite the source
     // before compiling, as the binary does for `name=value` arguments,
@@ -206,16 +204,20 @@ fn section_externs() {
         "extern region: str = \"us-east\"",
         "extern region: str = \"ap-south\"",
     );
-    let mut fixed = compile_polydat_kernel(&transformed).expect("compile");
-    fixed.set_inputs(&[7]);
+    let mut fixed = compile(&transformed, &CompileOptions::default()).expect("compile");
+    fixed.put_coordinates(&[7]);
     println!("transformed: {}", fixed.pull("key").as_str());
     // The interpreter has the same slots behind the same calls.
-    let mut p1 = compile_polydat_with(src, Engine::Interpreter(JitMode::Auto)).expect("compile");
+    let mut p1 = compile(
+        src,
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Auto)),
+    )
+    .expect("compile");
     p1.set_input("region", Value::Str("eu-west".into()))
         .expect("a str extern");
     p1.set_input("scale", Value::U64(1000))
         .expect("a u64 extern");
-    p1.set_inputs(&[7]);
+    p1.put_coordinates(&[7]);
     println!("interpreter, overridden: {}", p1.pull("key").as_str());
     // An extern the host rewrites every cycle: bind it once, with the
     // output read after it, and write it by its position in the
@@ -227,11 +229,11 @@ fn section_externs() {
         .expect("a named output");
     println!("input index of region: {}", drive.externs()[0].index());
     for (cycle, name) in [(8u64, "us-east"), (9, "eu-west"), (10, "ap-south")] {
-        drive.kernel().set_inputs(&[cycle]);
+        drive.kernel().put_coordinates(&[cycle]);
         drive
             .set_at(0, Value::Str(name.into()))
             .expect("a str extern");
-        println!("cycle {cycle} by index: {}", drive.read_at(0).as_str());
+        println!("cycle {cycle} by index: {}", drive.pull_at(0).as_str());
     }
     println!();
 }
@@ -239,9 +241,12 @@ fn section_externs() {
 /// One immutable program, one kernel per thread, no locks.
 fn section_share_across_threads() {
     println!("== 3. Share a program across threads ==");
-    let program = compile_polydat_kernel("input cycle: u64\nv := mod(hash(cycle), 1000)\n")
-        .expect("compile")
-        .into_program();
+    let program = compile(
+        "input cycle: u64\nv := mod(hash(cycle), 1000)\n",
+        &CompileOptions::default(),
+    )
+    .expect("compile")
+    .into_program();
     let threads = 4;
     let per_thread = 25_000u64;
     let sums: Vec<u64> = std::thread::scope(|s| {
@@ -252,7 +257,7 @@ fn section_share_across_threads() {
                     let mut kernel = program.create_kernel();
                     let mut sum = 0u64;
                     for c in t * per_thread..(t + 1) * per_thread {
-                        kernel.set_inputs(&[c]);
+                        kernel.put_coordinates(&[c]);
                         sum += kernel.pull("v").as_u64();
                     }
                     sum
@@ -267,7 +272,7 @@ fn section_share_across_threads() {
     let mut kernel = program.create_kernel();
     let mut serial = 0u64;
     for c in 0..threads * per_thread {
-        kernel.set_inputs(&[c]);
+        kernel.put_coordinates(&[c]);
         serial += kernel.pull("v").as_u64();
     }
     println!(
@@ -280,16 +285,17 @@ fn section_share_across_threads() {
 /// Nodes the host registered are ordinary functions in the DSL.
 fn section_host_nodes() {
     println!("== 4. Host-defined nodes ==");
-    let mut kernel = compile_polydat_kernel(
+    let mut kernel = compile(
         r#"
             input cycle: u64
             c := host_checksum(cycle, hash(cycle))
             t := host_tag("job", mod(c, 10000))
         "#,
+        &CompileOptions::default(),
     )
     .expect("compile");
     for cycle in [1u64, 2] {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         println!(
             "cycle {cycle}: c={} t={}",
             kernel.pull("c").as_u64(),
@@ -302,7 +308,7 @@ fn section_host_nodes() {
 /// A host type carried through wires as an extension value.
 fn section_host_values() {
     println!("== 5. Host-defined value types ==");
-    let mut kernel = compile_polydat_kernel(
+    let mut kernel = compile(
         r#"
             input cycle: u64
             lat  := unit_interval(hash(cycle)) * 180.0 - 90.0
@@ -311,10 +317,11 @@ fn section_host_values() {
             tok  := cell_token(cell)
             line := "{tok} is {cell}"
         "#,
+        &CompileOptions::default(),
     )
     .expect("compile");
     for cycle in [0u64, 1] {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         println!("cycle {cycle}: {}", kernel.pull("line").as_str());
         // The host reads the wire as its own type again.
         let Value::Ext(boxed) = kernel.pull("cell") else {
@@ -351,8 +358,8 @@ fn section_assembler() {
         vec![WireRef::node("hashed")],
     );
     asm.add_output("user_id", WireRef::node("user_id"));
-    let mut kernel = asm.compile_kernel().expect("compile");
-    kernel.set_inputs(&[42]);
+    let mut kernel = asm.compile(polydat::Engine::default()).expect("compile");
+    kernel.put_coordinates(&[42]);
     println!("user_id at cycle 42: {}", kernel.pull("user_id").as_u64());
     println!();
 }
@@ -367,18 +374,15 @@ fn section_modules() {
         "bucketed(input: u64, buckets: u64) -> (bucket: u64, label: str) := {\n    bucket := mod(hash(input), buckets)\n    label := \"b{bucket}\"\n}\n",
     )
     .expect("write module");
-    let mut kernel = compile_polydat_kernel_with_options(
+    let mut kernel = compile(
         "input cycle: u64\n(b, l) := bucketed(input: cycle, buckets: 8)\n",
-        &CompileOptions {
-            lib_paths: vec![dir.clone()],
-            context: "embedding guide".into(),
-            ..CompileOptions::default()
-        },
-        None,
+        &CompileOptions::default()
+            .lib_paths(vec![dir.clone()])
+            .context("embedding guide"),
     )
     .expect("compile with libs");
     for cycle in [0u64, 1, 2] {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         println!(
             "cycle {cycle}: bucket={} label={}",
             kernel.pull("b").as_u64(),
@@ -393,7 +397,7 @@ fn section_modules() {
 /// and drives each activation itself.
 fn section_traversal() {
     println!("== 8. Traversal ==");
-    let mut kernel = compile_polydat_kernel(
+    let mut kernel = compile(
         r#"
             input cycle: u64
             for shard in 0..3, phase in load,verify {
@@ -401,9 +405,10 @@ fn section_traversal() {
                 stmt := "{phase} shard {shard} row {row}"
             }
         "#,
+        &CompileOptions::default(),
     )
     .expect("compile");
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let stream = kernel.traverse(0).expect("open traversal");
     println!(
         "{} activations of `{}`",
@@ -441,15 +446,13 @@ fn section_tiles() {
     let source = "input cycle: u64\n";
     let mut program = polydat::dsl::parse_polydat(source).expect("parse");
     add_tiles(&mut program, vec![tile]).expect("add tiles");
-    let mut kernel = polydat::dsl::compile_ast_with_engine(
+    let mut kernel = polydat::dsl::compile_ast(
         &program,
         source,
-        &polydat::dsl::CompileOptions::default(),
-        None,
-        polydat::Engine::default(),
+        &polydat::dsl::CompileOptions::default().engine(polydat::Engine::default()),
     )
     .expect("compile");
-    kernel.set_inputs(&[4]);
+    kernel.put_coordinates(&[4]);
     println!("doc: {}", kernel.pull("doc").as_str());
     println!();
 }
@@ -469,7 +472,7 @@ fn section_engines() {
         Engine::Closures(Provenance::Auto),
         Engine::Native(Provenance::Auto),
     ] {
-        match compile_polydat_with(src, engine) {
+        match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(k) => kernels.push(k),
             Err(e) => println!("{e}"),
         }
@@ -478,7 +481,7 @@ fn section_engines() {
     // runs the node behind an output: a kernel describes its own
     // engine's placement, so a slow output is traced on the engine the
     // run uses.
-    let p3 = compile_polydat_kernel(src).expect("default");
+    let p3 = compile(src, &CompileOptions::default()).expect("default");
     println!("Engine::default() is {}", p3.engine());
     println!("P3 plan: {}", p3.plan());
     let regions = p3.regions();
@@ -496,13 +499,17 @@ fn section_engines() {
     );
     // The interpreter is the oracle; every engine that accepted the
     // program computes the same values through the same calls.
-    let mut p1 = compile_polydat_with(src, Engine::Interpreter(JitMode::Auto)).unwrap();
+    let mut p1 = compile(
+        src,
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Auto)),
+    )
+    .unwrap();
     for cycle in [0u64, 1] {
-        p1.set_inputs(&[cycle]);
+        p1.put_coordinates(&[cycle]);
         let want = p1.pull("j").to_display_string();
         println!("cycle {cycle}: j={want}");
         for k in kernels.iter_mut() {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let got = k.pull("j").to_display_string();
             println!("  {} agrees: {}", k.engine(), got == want);
         }
@@ -517,9 +524,9 @@ fn section_transforms() {
     let src = "input cycle: u64\nid := mod(hash(cycle), 1000)\nname := \"user-{id}\"\n";
     let with_emit =
         format!("{src}__emit := emit_row(\"jsonl\", \"cycle,id,name\", cycle, id, name)\n");
-    let mut kernel = compile_polydat_kernel(&with_emit).expect("compile");
+    let mut kernel = compile(&with_emit, &CompileOptions::default()).expect("compile");
     for cycle in [0u64, 1, 2] {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         kernel.pull("__emit"); // the pull is what emits
     }
     // Drain this thread's buffer; nothing here refers to the kernel.
@@ -535,7 +542,8 @@ fn section_diagnostics() {
     println!("== 12. Diagnostics ==");
     let src = "input cycle: u64\nh := hash(cycle)\nf := to_f64(h) / 3.0\ntile t : json := {\"h\": ${h}, \"f\": ${f | .2}}\n";
     let mut log = CompileEventLog::new();
-    let kernel = compile_polydat_interpreter_with_log(src, &mut log).expect("compile");
+    let kernel =
+        compile_interpreter_logged(src, &CompileOptions::default(), &mut log).expect("compile");
     println!("compile events: {}", log.events().len());
     for event in log.events() {
         println!("  {:?}: {event:?}", event.level());
@@ -552,8 +560,7 @@ fn section_diagnostics() {
     println!("node names: {names:?}");
     // The same log from the default engine.
     let mut compiled_log = CompileEventLog::new();
-    compile_polydat_kernel_with_options(src, &CompileOptions::default(), Some(&mut compiled_log))
-        .expect("compile");
+    compile_logged(src, &CompileOptions::default(), &mut compiled_log).expect("compile");
     println!(
         "compile events on the default engine: {}",
         compiled_log.events().len()

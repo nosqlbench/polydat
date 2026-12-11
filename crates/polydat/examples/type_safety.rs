@@ -13,7 +13,7 @@
 use polydat::ast::Value;
 
 fn main() {
-    let mut kernel = polydat::dsl::compile_polydat_kernel(
+    let mut kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
         n := mod(hash(cycle), 1000)             // u64
@@ -25,10 +25,11 @@ fn main() {
         // `is_big` below is a u64, not a Bool.
         is_big := u64_gt(n, 500)                // u64 (0 or 1)
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
 
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
 
     let n = kernel.pull("n");
     let p = kernel.pull("p");

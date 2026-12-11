@@ -20,7 +20,7 @@
 //! - `array_at` answers a JSON element.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 /// Every engine in every provenance mode. A mode an engine does not
@@ -49,11 +49,8 @@ fn engines() -> Vec<Engine> {
 
 /// `src` on `engine`, or `None` for a mode the engine does not have.
 fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(engine);
+    match compile(src, &options) {
         Ok(k) => Some(k),
         Err(KernelError::Refused { .. })
             if !matches!(
@@ -72,11 +69,8 @@ fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
 
 /// The error building `src` on the interpreter gives.
 fn refusal(src: &str) -> String {
-    let options = CompileOptions {
-        engine: Engine::Interpreter(JitMode::Off),
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(Engine::Interpreter(JitMode::Off));
+    match compile(src, &options) {
         Ok(_) => panic!("built, but should be refused:\n{src}"),
         Err(e) => e.to_string(),
     }
@@ -88,7 +82,7 @@ fn agree(src: &str, cycle: u64, want: &[(&str, Value)]) {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         for (name, value) in want {
             assert_eq!(&k.pull(name), value, "`{name}` on {engine}\n{src}");
         }
@@ -152,7 +146,7 @@ fn the_arithmetic_families_take_every_operator_family() {
         let Some(mut k) = build(&src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert!(k.pull("sz").as_f64().is_sign_negative(), "{engine}");
     }
 }
@@ -258,7 +252,7 @@ fn every_list_family_has_one_name_resolved_by_its_lane() {
         let Some(mut k) = build(&src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         for (over, typed) in &pairs {
             assert_eq!(k.pull(over), k.pull(typed), "`{over}` on {engine}");
         }
@@ -318,8 +312,9 @@ fn bytes_are_hex_on_every_path() {
 }
 
 /// A float is written as the shortest text that reads back as it, with
-/// `.0` on a whole number, on every path; a narrow float as the text of
-/// the `f64` holding its number, on every path, as its JSON is.
+/// `.0` on a whole number, on every path; a narrow float as the shortest
+/// text that reads back as it at its own width (`0.1` for the `f32`
+/// nearest 0.1), on every path, as its JSON is.
 #[test]
 fn a_float_has_one_text_on_every_path() {
     let src = "input cycle: u64\nextern s: str = \"ab\"\nextern w: f64 = 1.0\n\
@@ -327,7 +322,7 @@ fn a_float_has_one_text_on_every_path() {
         a := w as str\nb := s + w\nc := str_concat(s, w)\nd := \"{w}\"\ne := printf(\"{}\", w)\n\
         ga := g as str\ngb := s + g\ngd := \"{g}\"\nge := printf(\"{}\", g)\ngj := json_array(g)\n\
         ha := h as str\nhb := s + h\n";
-    let g = "0.10000000149011612";
+    let g = "0.1";
     agree(
         src,
         0,
@@ -341,7 +336,7 @@ fn a_float_has_one_text_on_every_path() {
             ("gb", text(&format!("ab{g}"))),
             ("gd", text(g)),
             ("ge", text(g)),
-            ("gj", json(serde_json::json!([f64::from(0.1f32)]))),
+            ("gj", json(serde_json::json!([0.1]))),
             ("ha", text("1.5")),
             ("hb", text("ab1.5")),
         ],
@@ -349,12 +344,19 @@ fn a_float_has_one_text_on_every_path() {
 }
 
 /// A float list's text writes each element as its scalar is written:
-/// an `f32` element as the text of its `f64`.
+/// an `f32` element as the shortest text that reads back as it at its
+/// own width, and an `f16` element likewise.
 #[test]
-fn a_narrow_float_list_writes_its_elements_as_their_f64() {
+fn a_narrow_float_list_writes_its_elements_as_their_scalars() {
     let v = Value::VecF32(polydat::ast::SliceArc::from_vec(vec![0.1f32, 1.0]));
-    assert_eq!(v.to_display_string(), "[0.10000000149011612,1.0]");
-    assert_eq!(v.to_json_value().to_string(), "[0.10000000149011612,1.0]");
+    assert_eq!(v.to_display_string(), "[0.1,1.0]");
+    assert_eq!(v.to_json_value().to_string(), "[0.1,1.0]");
+    let h = Value::VecF16(polydat::ast::SliceArc::from_vec(vec![
+        polydat::half::f16::from_f32(0.1),
+        polydat::half::f16::from_f32(-2.5),
+    ]));
+    assert_eq!(h.to_display_string(), "[0.1,-2.5]");
+    assert_eq!(h.to_json_value().to_string(), "[0.1,-2.5]");
 }
 
 /// A 128-bit integer is the JSON string of its digits wherever it is
@@ -372,7 +374,7 @@ fn a_128_bit_integer_is_a_json_string_everywhere() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[u64::MAX]);
+        k.put_coordinates(&[u64::MAX]);
         assert_eq!(k.pull("a"), json(serde_json::json!(big)), "{engine}");
         assert_eq!(k.pull("b"), json(serde_json::json!([big])), "{engine}");
         let tile: serde_json::Value =
@@ -433,7 +435,7 @@ fn an_assertion_names_itself_when_it_fails() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("out")));
         let payload = caught.expect_err("an assertion that fails stops the run");
         let msg = payload
@@ -460,7 +462,7 @@ fn chance_is_a_float_and_the_coins_take_one_p() {
             continue;
         };
         for cycle in 0..20 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let want = if k.pull("b").as_bool() { 1.0 } else { 0.0 };
             assert_eq!(k.pull("c"), Value::F64(want), "{engine} at {cycle}");
             assert_eq!(k.pull("tc"), text("f64"), "{engine}");

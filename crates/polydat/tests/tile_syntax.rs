@@ -343,9 +343,12 @@ fn errors_name_the_tile_and_the_problem() {
 
 #[test]
 fn compiler_lowers_a_tile_to_a_wire() {
-    let mut k =
-        polydat::dsl::compile_polydat("input cycle: u64\ntile t := \"n=${cycle}\"\n").unwrap();
-    k.set_inputs(&[4]);
+    let mut k = polydat::dsl::compile(
+        "input cycle: u64\ntile t := \"n=${cycle}\"\n",
+        &polydat::dsl::CompileOptions::default(),
+    )
+    .unwrap();
+    k.put_coordinates(&[4]);
     assert_eq!(k.pull("t").as_str(), "n=4");
 }
 

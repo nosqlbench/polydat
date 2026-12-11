@@ -72,9 +72,8 @@ fn tuples(text: &str) -> Vec<Vec<(String, Value)>> {
     let mut all = Vec::new();
     for engine in engines() {
         let options = polydat::dsl::compile::CompileOptions::default();
-        let kernel =
-            polydat::dsl::compile::compile_polydat_with_engine(SCOPE, engine, &options, None)
-                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let kernel = polydat::dsl::compile::compile(SCOPE, &options.clone().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let scope = KernelLookup::new(kernel.as_ref());
         let what = format!("{engine}: {text}");
         let (reported, none_reads) = evaluate_for_iteration_with_none_reads(&ast, &scope)
@@ -284,11 +283,9 @@ fn a_placeholder_that_is_a_source_call_argument_substitutes_text() {
 fn none_reads(text: &str) -> (usize, Vec<Vec<NoneRead>>) {
     let ast = parse(text);
     let options = polydat::dsl::compile::CompileOptions::default();
-    let kernel = polydat::dsl::compile::compile_polydat_with_engine(
+    let kernel = polydat::dsl::compile::compile(
         SCOPE,
-        Engine::Interpreter(JitMode::Off),
-        &options,
-        None,
+        &options.clone().engine(Engine::Interpreter(JitMode::Off)),
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let scope = KernelLookup::new(kernel.as_ref());
@@ -452,11 +449,8 @@ fn every_engine() -> Vec<Engine> {
 
 /// `src` on `engine`, or `None` for a mode the engine does not have.
 fn build_on(src: &str, engine: Engine) -> Option<Box<dyn polydat::Kernel>> {
-    let options = polydat::dsl::compile::CompileOptions {
-        engine,
-        ..polydat::dsl::compile::CompileOptions::default()
-    };
-    match polydat::dsl::compile::compile_polydat_kernel_with_options(src, &options, None) {
+    let options = polydat::dsl::compile::CompileOptions::default().engine(engine);
+    match polydat::dsl::compile::compile(src, &options) {
         Ok(k) => Some(k),
         Err(polydat::KernelError::Refused { .. })
             if !matches!(

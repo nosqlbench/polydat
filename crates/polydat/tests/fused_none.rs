@@ -15,7 +15,8 @@
 //! code runs again once the extern has a value.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile;
 use polydat::{Engine, JitMode, Kernel, Provenance, RegionKind};
 
 /// `s`, `j`, `t` and the tile `row` each take a `None` themselves, and
@@ -103,7 +104,8 @@ fn fuses(engine: Engine) -> bool {
 }
 
 fn kernel(src: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
+    compile(src, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
 }
 
 /// On an engine that builds native code, every output of `fused` is
@@ -145,7 +147,7 @@ fn same(
         assert_eq!(got.pull(name), expected, "{engine}: `{name}` {when}");
         let by_position = polydat::kernel::Accessor::bind(&mut *got, &[name])
             .unwrap_or_else(|e| panic!("{engine}: {e}"))
-            .read_at(0);
+            .pull_at(0);
         assert_eq!(by_position, expected, "{engine}: `{name}` by index {when}");
         values.push(expected);
     }
@@ -172,8 +174,8 @@ fn a_fused_run_answers_a_cleared_extern_as_the_interpreter_does() {
         assert_fused(got.as_ref(), engine, &["s", "j", "t", "row"]);
 
         for cycle in 0..3 {
-            want.set_inputs(&[cycle]);
-            got.set_inputs(&[cycle]);
+            want.put_coordinates(&[cycle]);
+            got.put_coordinates(&[cycle]);
             same(want.as_mut(), got.as_mut(), &outputs, engine, "at build");
         }
 
@@ -181,8 +183,8 @@ fn a_fused_run_answers_a_cleared_extern_as_the_interpreter_does() {
             k.set_input("e", Value::None).unwrap();
         }
         for cycle in 3..6 {
-            want.set_inputs(&[cycle]);
-            got.set_inputs(&[cycle]);
+            want.put_coordinates(&[cycle]);
+            got.put_coordinates(&[cycle]);
             let values = same(
                 want.as_mut(),
                 got.as_mut(),
@@ -219,8 +221,8 @@ fn a_fused_run_answers_a_cleared_extern_as_the_interpreter_does() {
             k.set_input("label", Value::Str("b".into())).unwrap();
         }
         for cycle in 6..9 {
-            want.set_inputs(&[cycle]);
-            got.set_inputs(&[cycle]);
+            want.put_coordinates(&[cycle]);
+            got.put_coordinates(&[cycle]);
             let values = same(
                 want.as_mut(),
                 got.as_mut(),
@@ -261,7 +263,7 @@ fn a_run_with_no_consumer_answers_none_on_every_output() {
         assert_fused(got.as_ref(), engine, &outputs);
         for k in [&mut want, &mut got] {
             k.set_input("e", Value::None).unwrap();
-            k.set_inputs(&[4]);
+            k.put_coordinates(&[4]);
         }
         let values = same(
             want.as_mut(),
@@ -287,14 +289,14 @@ fn a_member_that_fails_in_the_typed_evaluation_is_named() {
     let failure = |engine: Engine, by_index: bool| -> String {
         let mut k = kernel(FAILING, engine);
         assert_fused(k.as_ref(), engine, &["q", "p"]);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_ne!(k.pull("p"), Value::None, "{engine}: p with e set");
         k.set_input("e", Value::None).unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if by_index {
                 polydat::kernel::Accessor::bind(k.as_mut(), &["p"])
                     .unwrap()
-                    .read_at(0)
+                    .pull_at(0)
             } else {
                 k.pull("p")
             }
@@ -331,7 +333,7 @@ fn a_by_reference_output_survives_the_typed_evaluation_and_a_fork() {
         for k in [&mut want, &mut got] {
             k.set_input("e", Value::None).unwrap();
             k.set_input("label", Value::None).unwrap();
-            k.set_inputs(&[2]);
+            k.put_coordinates(&[2]);
         }
         let cleared = same(want.as_mut(), got.as_mut(), &outputs, engine, "cleared");
         assert_eq!(cleared[0], Value::Str("dflt".into()), "{engine}");
@@ -467,7 +469,7 @@ fn a_json_value_and_a_vector_survive_the_typed_evaluation() {
         let mut got = kernel(BY_REFERENCE, engine);
         assert_fused(got.as_ref(), engine, &["j", "v", "l"]);
         for k in [&mut want, &mut got] {
-            k.set_inputs(&[2]);
+            k.put_coordinates(&[2]);
         }
         let set = same(want.as_mut(), got.as_mut(), &outputs, engine, "set");
 
@@ -633,7 +635,7 @@ fn default_or_answers_a_value_of_its_output_s_type() {
         ),
     ] {
         for engine in &every {
-            let refused = compile_polydat_with(source, *engine)
+            let refused = compile(source, &CompileOptions::default().engine(*engine))
                 .err()
                 .unwrap_or_else(|| panic!("{engine}: a {from} fallback for a {to} value builds"));
             let message = refused.to_string();

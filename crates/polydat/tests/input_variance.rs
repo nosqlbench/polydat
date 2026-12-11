@@ -10,12 +10,10 @@
 //! any value through a converter node reported in the compile log.
 
 use polydat::ast::{PortType, Value};
-use polydat::dsl::compile::{CompileOptions, InputVariance, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, InputVariance};
 use polydat::dsl::events::{CompileEvent, CompileEventLog, EventLevel};
 use polydat::kernel::TypeOrigin;
-use polydat::kernel::subcontext::{
-    BodyFragment, CompileOptions as ScopeOptions, SourceContext, SubcontextBuilder,
-};
+use polydat::kernel::subcontext::{BodyFragment, SourceContext, SubcontextBuilder};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 fn engines() -> Vec<Engine> {
@@ -43,13 +41,14 @@ fn compile(
     variance: InputVariance,
     log: Option<&mut CompileEventLog>,
 ) -> Result<Box<dyn Kernel>, KernelError> {
-    let options = CompileOptions {
-        engine,
-        input_variance: variance,
-        inferred_externs: vec!["n".to_string()],
-        ..CompileOptions::default()
-    };
-    compile_polydat_kernel_with_options(src, &options, log)
+    let options = CompileOptions::default()
+        .engine(engine)
+        .input_variance(variance)
+        .inferred_externs(["n"]);
+    match log {
+        Some(log) => polydat::dsl::compile_logged(src, &options, log),
+        None => polydat::dsl::compile(src, &options),
+    }
 }
 
 /// A declared input refuses a value of another type under every
@@ -64,12 +63,10 @@ fn a_declared_input_refuses_a_mismatch_under_every_setting() {
             InputVariance::Warn,
             InputVariance::Info,
         ] {
-            let options = CompileOptions {
-                engine,
-                input_variance: variance,
-                ..CompileOptions::default()
-            };
-            let mut k = compile_polydat_kernel_with_options(declared, &options, None)
+            let options = CompileOptions::default()
+                .engine(engine)
+                .input_variance(variance);
+            let mut k = polydat::dsl::compile(declared, &options)
                 .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
             assert!(
                 k.set_input("n", Value::Str("5".into())).is_err(),
@@ -135,7 +132,7 @@ fn warn_and_info_convert_an_open_input_and_report_it() {
                 log.format()
             );
 
-            k.set_inputs(&[0][..k.coord_slots().min(1)]);
+            k.put_coordinates(&[0][..k.coord_slots().min(1)]);
             k.set_input("n", Value::Str("41".into()))
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert_eq!(k.pull("out"), Value::U64(42), "{engine}: text converted");
@@ -151,7 +148,7 @@ fn warn_and_info_convert_an_open_input_and_report_it() {
 fn an_unconvertible_value_fails_the_converter_naming_the_input() {
     for engine in engines() {
         let mut k = compile(OPEN, engine, InputVariance::Warn, None).expect("builds");
-        k.set_inputs(&[0][..k.coord_slots().min(1)]);
+        k.put_coordinates(&[0][..k.coord_slots().min(1)]);
         k.set_input("n", Value::Str("not a number".into()))
             .expect("an open input takes any value");
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("out")))
@@ -182,7 +179,7 @@ fn convert_to_port_agrees_with_the_converter() {
 
     for engine in engines() {
         let mut k = compile(OPEN, engine, InputVariance::Info, None).expect("builds");
-        k.set_inputs(&[0][..k.coord_slots().min(1)]);
+        k.put_coordinates(&[0][..k.coord_slots().min(1)]);
         for text in ["0", "41", "18446744073709551614"] {
             k.set_input("n", Value::Str(text.into())).expect("takes it");
             let want = to_port(Value::Str(text.into()), PortType::U64).expect("converts");
@@ -207,17 +204,13 @@ fn convert_input_opens_one_extern() {
     polydat::dsl::transform::convert_input(&mut file, "n").expect("n is an extern");
     assert!(polydat::dsl::transform::convert_input(&mut file, "nope").is_err());
     for engine in engines() {
-        let options = CompileOptions {
-            engine,
-            ..CompileOptions::default()
-        };
+        let options = CompileOptions::default().engine(engine);
         let mut log = CompileEventLog::new();
-        let mut k = polydat::dsl::compile::compile_ast_with_engine(
+        let mut k = polydat::dsl::compile::compile_ast_logged(
             &file,
             "",
-            &options,
-            Some(&mut log),
-            engine,
+            &options.clone().engine(engine),
+            &mut log,
         )
         .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert!(
@@ -229,7 +222,7 @@ fn convert_input_opens_one_extern() {
             "{engine}:\n{}",
             log.format()
         );
-        k.set_inputs(&[0][..k.coord_slots().min(1)]);
+        k.put_coordinates(&[0][..k.coord_slots().min(1)]);
         k.set_input("n", Value::Str("40".into()))
             .expect("n takes text");
         assert_eq!(k.pull("out"), Value::U64(42), "{engine}");
@@ -246,14 +239,14 @@ fn convert_input_opens_one_extern() {
 #[test]
 fn a_scope_s_synthesized_result_extern_converts_under_warn() {
     for engine in engines() {
-        let root = polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let root = polydat::dsl::compile::compile(
+            "input cycle: u64\n",
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let mut b = SubcontextBuilder::under(root.as_ref());
         b.context(SourceContext::new("op"));
-        b.with_compile_options(ScopeOptions {
-            input_variance: InputVariance::Warn,
-            ..ScopeOptions::default()
-        });
+        b.with_compile_options(CompileOptions::default().input_variance(InputVariance::Warn));
         b.body(BodyFragment::PolydatSource(
             "input cycle: u64\n".to_string(),
         ));
@@ -268,7 +261,7 @@ fn a_scope_s_synthesized_result_extern_converts_under_warn() {
             Some(TypeOrigin::Inferred),
             "{engine}"
         );
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("count", Value::Str("41".into()))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(k.pull("total"), Value::U64(42), "{engine}");
@@ -282,14 +275,14 @@ fn a_scope_s_synthesized_result_extern_converts_under_warn() {
 #[test]
 fn a_binder_copy_into_a_declared_input_of_another_type_is_refused() {
     for engine in engines() {
-        let parent = polydat::dsl::compile::compile_polydat_with(
+        let parent = polydat::dsl::compile::compile(
             "input cycle: u64\nextern region: str = \"eu\"\n",
-            engine,
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
         )
         .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        let child = polydat::dsl::compile::compile_polydat_with(
+        let child = polydat::dsl::compile::compile(
             "input cycle: u64\nextern region: u64 = 1\nout := u64_add(region, 1)\n",
-            engine,
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
         )
         .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let err = match polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[]) {
@@ -325,25 +318,22 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 /// A child program whose `limit` the caller says it typed by inference
 /// as a `u64`, compiled under `variance`.
 fn inferred_limit_child(engine: Engine, variance: InputVariance) -> Box<dyn Kernel> {
-    let options = CompileOptions {
-        engine,
-        input_variance: variance,
-        inferred_externs: vec!["limit".to_string()],
-        ..CompileOptions::default()
-    };
-    compile_polydat_kernel_with_options(
+    let options = CompileOptions::default()
+        .engine(engine)
+        .input_variance(variance)
+        .inferred_externs(vec!["limit".to_string()]);
+    polydat::dsl::compile(
         "input cycle: u64\nextern limit: u64 = 1\nout := u64_add(limit, 1)\n",
         &options,
-        None,
     )
     .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"))
 }
 
 /// A parent whose const `limit` is the text `text`.
 fn parent_with_limit(engine: Engine, text: &str) -> Box<dyn Kernel> {
-    polydat::dsl::compile::compile_polydat_with(
+    polydat::dsl::compile::compile(
         &format!("input cycle: u64\nconst limit := \"{text}\"\n"),
-        engine,
+        &polydat::dsl::compile::CompileOptions::default().engine(engine),
     )
     .unwrap_or_else(|e| panic!("{engine}: {e}"))
 }
@@ -352,7 +342,7 @@ fn parent_with_limit(engine: Engine, text: &str) -> Box<dyn Kernel> {
 /// `options`.
 fn result_scope(
     root: &dyn Kernel,
-    options: ScopeOptions,
+    options: CompileOptions,
     result: &str,
 ) -> polydat::kernel::subcontext::ScopeModule<
     polydat::kernel::subcontext::Child<polydat::kernel::subcontext::RootMarker>,
@@ -374,11 +364,14 @@ fn result_scope(
 #[test]
 fn a_default_builder_names_its_result_externs_inferred_on_every_engine() {
     for engine in engines() {
-        let root = polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let root = polydat::dsl::compile::compile(
+            "input cycle: u64\n",
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let op = result_scope(
             root.as_ref(),
-            ScopeOptions::default(),
+            CompileOptions::default(),
             "total := u64_add(count, 1)\n",
         );
         assert_eq!(
@@ -415,7 +408,7 @@ fn a_binder_copy_into_a_converted_input_is_written_as_it_is() {
                 Some(Value::Str("10".into())),
                 "{engine} {variance:?}: the slot holds the parent's value as written"
             );
-            child.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
             assert_eq!(child.pull("out"), Value::U64(11), "{engine} {variance:?}");
 
             let parent = parent_with_limit(engine, "ten");
@@ -427,7 +420,7 @@ fn a_binder_copy_into_a_converted_input_is_written_as_it_is() {
                 panic!("{engine} {variance:?}: binding panicked: {}", panic_text(p))
             });
             let mut child = bound.unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
-            child.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
             let failure =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.pull("out")))
                     .expect_err("the converter fails");
@@ -449,7 +442,7 @@ fn a_binder_copy_the_catalog_cannot_convert_is_refused() {
         let mut child = polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[])
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(child.input_value("limit"), Some(Value::U64(10)), "{engine}");
-        child.set_inputs(&[0]);
+        child.put_coordinates(&[0]);
         assert_eq!(child.pull("out"), Value::U64(11), "{engine}");
 
         let parent = parent_with_limit(engine, "ten");
@@ -485,17 +478,14 @@ fn a_write_through_commits_under_warn_and_info() {
         for parent_engine in engines() {
             for child_engine in engines() {
                 let pair = format!("{parent_engine} → {child_engine} {variance:?}");
-                let mut root = polydat::dsl::compile::compile_polydat_with(
+                let mut root = polydat::dsl::compile::compile(
                     "input cycle: u64\nshared total := 0\n",
-                    parent_engine,
+                    &polydat::dsl::compile::CompileOptions::default().engine(parent_engine),
                 )
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
                 let op = result_scope(
                     root.as_ref(),
-                    ScopeOptions {
-                        input_variance: variance,
-                        ..ScopeOptions::default()
-                    },
+                    CompileOptions::default().input_variance(variance),
                     "total := u64_add(total, 5)\n",
                 );
                 let mut child = op
@@ -511,11 +501,11 @@ fn a_write_through_commits_under_warn_and_info() {
                     Some(TypeOrigin::Inferred),
                     "{pair}"
                 );
-                child.set_inputs(&[0]);
+                child.put_coordinates(&[0]);
                 child
                     .commit_write_throughs()
                     .unwrap_or_else(|e| panic!("{pair}: {e}"));
-                root.set_inputs(&[0]);
+                root.put_coordinates(&[0]);
                 assert_eq!(root.pull("total"), Value::U64(5), "{pair}");
 
                 // The slot is the parent's cell: text never reaches it.
@@ -652,15 +642,14 @@ fn a_scope_module_lists_each_converter_once_across_engines() {
         (InputVariance::Info, EventLevel::Info),
     ] {
         for parent_engine in engines() {
-            let root =
-                polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", parent_engine)
-                    .unwrap_or_else(|e| panic!("{parent_engine}: {e}"));
+            let root = polydat::dsl::compile::compile(
+                "input cycle: u64\n",
+                &polydat::dsl::compile::CompileOptions::default().engine(parent_engine),
+            )
+            .unwrap_or_else(|e| panic!("{parent_engine}: {e}"));
             let op = result_scope(
                 root.as_ref(),
-                ScopeOptions {
-                    input_variance: variance,
-                    ..ScopeOptions::default()
-                },
+                CompileOptions::default().input_variance(variance),
                 "total := u64_add(count, 1)\n",
             );
             let at_finalize = op.compile_log();
@@ -690,9 +679,10 @@ fn a_scope_module_lists_each_converter_once_across_engines() {
 #[test]
 fn a_scope_module_s_log_holds_the_builder_s_warnings() {
     use polydat::kernel::subcontext::ImportSpec;
-    let root = polydat::dsl::compile::compile_polydat_with(
+    let root = polydat::dsl::compile::compile(
         "input cycle: u64\nextern region: str = \"eu\"\n",
-        Engine::Interpreter(JitMode::Auto),
+        &polydat::dsl::compile::CompileOptions::default()
+            .engine(Engine::Interpreter(JitMode::Auto)),
     )
     .expect("builds");
     let mut b = SubcontextBuilder::under(root.as_ref());
@@ -727,10 +717,7 @@ fn a_scope_module_s_log_holds_the_builder_s_warnings() {
 fn matter_reports_its_converters_into_the_log_it_was_given() {
     use polydat::kernel::Construction;
     use polydat::kernel::subcontext::PolydatMatter;
-    let options = || ScopeOptions {
-        input_variance: InputVariance::Warn,
-        ..ScopeOptions::default()
-    };
+    let options = || CompileOptions::default().input_variance(InputVariance::Warn);
 
     // A root whose const `y` has an auto-extern, which `Warn` opens.
     let mut root_log = CompileEventLog::new();
@@ -750,8 +737,11 @@ fn matter_reports_its_converters_into_the_log_it_was_given() {
     );
 
     for engine in engines() {
-        let parent = polydat::dsl::compile::compile_polydat_with("input cycle: u64\n", engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let parent = polydat::dsl::compile::compile(
+            "input cycle: u64\n",
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let mut log = CompileEventLog::new();
         let matter = PolydatMatter::builder()
             .label("op")
@@ -770,7 +760,7 @@ fn matter_reports_its_converters_into_the_log_it_was_given() {
             "{engine}\n{}",
             log.format()
         );
-        child.set_inputs(&[0]);
+        child.put_coordinates(&[0]);
         child
             .set_input("count", Value::Str("41".into()))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
@@ -785,17 +775,14 @@ fn matter_reports_its_converters_into_the_log_it_was_given() {
 fn a_write_through_extern_is_never_open() {
     for engine in engines() {
         for variance in [InputVariance::Error, InputVariance::Warn] {
-            let root = polydat::dsl::compile::compile_polydat_with(
+            let root = polydat::dsl::compile::compile(
                 "input cycle: u64\nshared total := 0\n",
-                engine,
+                &polydat::dsl::compile::CompileOptions::default().engine(engine),
             )
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
             let op = result_scope(
                 root.as_ref(),
-                ScopeOptions {
-                    input_variance: variance,
-                    ..ScopeOptions::default()
-                },
+                CompileOptions::default().input_variance(variance),
                 "total := u64_add(total, 5)\n",
             );
             op.instantiate_under(root.as_ref(), engine, &[])

@@ -232,12 +232,13 @@ impl<M> ScopeModule<M> {
             return Ok(program.clone());
         }
         let mut log = crate::dsl::events::CompileEventLog::new();
-        let mut kernel = crate::dsl::compile::compile_template_with_engine(
+        let mut options = self.options.clone();
+        options.engine = Some(engine);
+        let mut kernel = crate::dsl::compile::compile_template(
             &crate::dsl::ast::PolydatFile {
                 statements: self.statements.clone(),
             },
-            &self.options,
-            engine,
+            &options,
             Some(&mut log),
         )?;
         // The body is the one the interpreter compiled, so most of what

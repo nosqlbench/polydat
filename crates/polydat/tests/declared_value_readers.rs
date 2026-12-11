@@ -14,7 +14,7 @@
 //! provenance mode.
 
 use polydat::ast::{Bits128, RegLanes, Value};
-use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 /// Every engine in every provenance mode. A mode an engine does not
@@ -43,11 +43,8 @@ fn engines() -> Vec<Engine> {
 
 /// `src` on `engine`, or `None` for a mode the engine does not have.
 fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(engine);
+    match compile(src, &options) {
         Ok(k) => Some(k),
         Err(KernelError::Refused { .. })
             if !matches!(
@@ -131,7 +128,7 @@ fn type_of_and_debug_repr_name_every_register_view() {
             let Some(mut k) = build(&src, engine) else {
                 continue;
             };
-            k.set_inputs(&[0, 1, 2]);
+            k.put_coordinates(&[0, 1, 2]);
             assert_eq!(k.pull("t"), Value::Str(ty.into()), "{ty} on {engine}");
             assert_eq!(
                 k.pull("d"),
@@ -349,7 +346,7 @@ fn a_log_node_of_an_unset_narrow_float_writes_none_as_for_f64() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         take_logged();
         for name in ["la", "lb", "lw"] {
             assert_eq!(k.pull(name), Value::None, "{name} on {engine}");
@@ -381,7 +378,7 @@ fn a_log_node_over_none_logs_none_and_passes_it_on() {
         let Some(mut k) = build(src, engine) else {
             continue;
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         take_logged();
         for name in ["w", "x"] {
             assert_eq!(k.pull(name), Value::None, "{name} on {engine}");
@@ -399,7 +396,7 @@ fn a_log_node_over_none_logs_none_and_passes_it_on() {
             "{engine}"
         );
         k.set_input("e", Value::U64(7)).unwrap();
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("w"), Value::Str("w 7".into()), "{engine}");
         let mut got = take_logged();
         got.dedup();

@@ -11,7 +11,7 @@
 //! This is the "best of all worlds" kernel — no node pays more
 //! overhead than it needs to.
 //!
-//! Three kernel types. They differ in what `set_inputs` marks and
+//! Three kernel types. They differ in what `put_coordinates` marks and
 //! whether `eval_for_slot` consults the cone guard; the shared step
 //! loop reads the mode's `use_clean` flag per step:
 //!
@@ -708,7 +708,7 @@ impl HybridKernelRaw {
     /// Evaluate all hybrid steps unconditionally, a put of each
     /// coordinate `coords` reaches: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         eval_all_hybrid_steps(&mut self.core);
     }
@@ -737,7 +737,7 @@ impl HybridKernelRaw {
     #[inline]
     pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
-        self.eval(coords);
+        self.eval_coords(coords);
         self.core.buffer[slot]
     }
 
@@ -801,7 +801,7 @@ impl HybridKernelPull {
     /// Evaluate all steps (no cone guard), a put of each coordinate
     /// `coords` reaches: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         eval_all_hybrid_steps(&mut self.core);
         self.evaluated();
@@ -863,7 +863,7 @@ impl HybridKernelPull {
 
 /// Hybrid kernel with both push-side per-step skip and pull-side cone guard.
 ///
-/// Push side: `set_inputs()` marks only steps that depend on changed inputs
+/// Push side: `put_coordinates()` marks only steps that depend on changed inputs
 /// as dirty; clean steps are skipped during `eval()`.
 ///
 /// Pull side: `eval_for_slot()` first checks whether the output's cone of
@@ -936,7 +936,7 @@ impl HybridKernelPushPull {
     /// Evaluate with push-side step skip (no cone guard), a put of
     /// each coordinate `coords` reaches: a new round.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
+    pub fn eval_coords(&mut self, coords: &[u64]) {
         self.put_slot_coords(coords);
         self.core.drive.stale = true;
         self.core.eval_all();

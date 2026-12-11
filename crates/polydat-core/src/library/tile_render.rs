@@ -832,7 +832,7 @@ impl TileProgram {
                                     cascade,
                                     ..
                                 } = &mut *entry;
-                                kernel.set_inputs(&[index]);
+                                kernel.put_coordinates(&[index]);
                                 let elements = elements.get_or_insert_with(|| {
                                     tuple
                                         .iter()
@@ -1270,6 +1270,19 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
             // A float JSON has no number for is `null` at a JSON value
             // position; the writer asks where the hole stands only for
             // such a float, so a finite one costs what it did.
+            // A hole declared `f32` or `f16` reads its wire through the
+            // exact widening, so the `f64` holds the narrow float's
+            // number exactly and narrowing it back recovers the value,
+            // which is written as the shortest text that reads back as
+            // it at its own width (type_system.md §3.5).
+            (None, ValueRef::F64(f)) if ty == Some("f32") && f.is_finite() => {
+                let _ = float_text::write_shortest_f32(f as f32, out);
+                return;
+            }
+            (None, ValueRef::F64(f)) if ty == Some("f16") && f.is_finite() => {
+                let _ = float_text::write_shortest_f16(half::f16::from_f64(f), out);
+                return;
+            }
             (None, ValueRef::F64(f)) => {
                 let _ = float_text::write_shortest_or_null(f, || at_json_value(enc), out);
                 return;
@@ -1701,7 +1714,8 @@ mod tests {
     fn body_kernels_are_created_once_per_state_and_reused() {
         let src =
             "input cycle: u64\ntile t : text := \"@for k in 0..3 sep \\\",\\\" {${k + cycle}}\"\n";
-        let mut k = crate::dsl::compile_polydat_interpreter(src).unwrap();
+        let mut k =
+            crate::dsl::compile_interpreter(src, &crate::dsl::CompileOptions::default()).unwrap();
         let program = k.program();
         let node = (0..program.node_count())
             .find(|&i| program.node_meta(i).name == "tile_render")
@@ -1711,11 +1725,11 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(bodies_of(&mut k).0, 0, "nothing before the first render");
-        k.set_inputs(&[10]);
+        k.put_coordinates(&[10]);
         assert_eq!(k.pull_ref("t").as_str(), "10,11,12");
         assert_eq!(bodies_of(&mut k).0, 1, "one kernel for the body");
         for c in 0..5u64 {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let _ = k.pull_ref("t");
         }
         let (created, clone) = bodies_of(&mut k);
@@ -1921,14 +1935,11 @@ mod tests {
             render(&mixed, enc("text", HolePosition::Value, None, None, false)),
             "[NaN,-0.0,inf,1.5,-inf]"
         );
-        // A narrow float element is written as the `f64` holding its
-        // number, as its JSON and a scalar `f32` are (type_system.md
-        // §3.5).
+        // A narrow float element is written as the shortest text that
+        // reads back as it at its own width, as its JSON and a scalar
+        // `f32` are (type_system.md §3.5).
         let narrow = Value::VecF32(crate::ast::SliceArc::from_vec(vec![f32::NAN, 0.1]));
-        assert_eq!(
-            render(&narrow, value(None, None, false)),
-            "[null,0.10000000149011612]"
-        );
+        assert_eq!(render(&narrow, value(None, None, false)), "[null,0.1]");
         let half = Value::VecF16(crate::ast::SliceArc::from_vec(vec![
             half::f16::INFINITY,
             half::f16::from_f64(0.5),

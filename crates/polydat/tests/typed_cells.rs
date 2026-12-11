@@ -24,7 +24,7 @@
 
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::boundary_adapter;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::subcontext::{BodyFragment, SourceContext, SubcontextBuilder};
 use polydat::kernel::{SharedCell, SharedCellError, WriteError, bind_under};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
@@ -75,11 +75,8 @@ fn pairing_engines() -> Vec<Engine> {
 /// `src` on `engine`, initialized. `None` is an engine that does not
 /// have the mode.
 fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(engine);
+    match compile(src, &options) {
         Ok(mut k) => {
             k.init().unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
             Some(k)
@@ -306,7 +303,7 @@ fn a_kernel_s_cells_have_their_declared_types() {
                 "{engine} {}: a host's publication to a broadcast cell",
                 cell.ty
             );
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             assert!(same(&k.pull("out"), &cell.first), "{engine} {}", cell.ty);
             assert!(
                 same(&broadcast.snapshot().value, &cell.first),
@@ -336,8 +333,8 @@ fn a_host_made_cell_attaches_only_to_a_binding_of_its_type() {
                 continue;
             };
             let mut second = build(&src, engine).expect("the mode exists");
-            k.set_inputs(&[0]);
-            second.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
+            second.put_coordinates(&[0]);
             for made in &types {
                 let what = format!("{engine}: a {} cell on a {} binding", made.ty, binding.ty);
                 let cell = SharedCell::new("t", made.ty, made.second.clone())
@@ -458,8 +455,8 @@ fn two_shared_bindings_of_different_types_are_not_joined() {
             for (a, b) in [(narrow, wide), (wide, narrow), (wide, text), (text, narrow)] {
                 let mut ka = build(&shared_of(a), engine_a).expect("builds");
                 let mut kb = build(&shared_of(b), engine_b).expect("builds");
-                ka.set_inputs(&[0]);
-                kb.set_inputs(&[0]);
+                ka.put_coordinates(&[0]);
+                kb.put_coordinates(&[0]);
                 let cell = ka.shared_cells()[0].cell.clone();
                 assert_eq!(
                     kb.attach_shared_cell("t", cell),
@@ -482,8 +479,8 @@ fn two_shared_bindings_of_different_types_are_not_joined() {
             // The same type joins, and both read one register.
             let mut ka = build(&shared_of(narrow), engine_a).expect("builds");
             let mut kb = build(&shared_of(narrow), engine_b).expect("builds");
-            ka.set_inputs(&[0]);
-            kb.set_inputs(&[0]);
+            ka.put_coordinates(&[0]);
+            kb.put_coordinates(&[0]);
             kb.attach_shared_cell("t", ka.shared_cells()[0].cell.clone())
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             ka.set_input("t", narrow.second.clone()).expect("a u8");
@@ -533,7 +530,7 @@ fn a_binder_attaches_a_cell_by_type(parent_engines: &[Engine]) {
                 // from it, of the same type.
                 let parent_src = format!("{}total := t\n", shared_of(made));
                 let mut parent = build(&parent_src, parent_engine).expect("builds");
-                parent.set_inputs(&[0]);
+                parent.put_coordinates(&[0]);
                 for input in &types {
                     for name in ["t", "total"] {
                         let what = format!(
@@ -560,7 +557,7 @@ fn a_binder_attaches_a_cell_by_type(parent_engines: &[Engine]) {
                             continue;
                         }
                         let mut child = bound.unwrap_or_else(|e| panic!("{what}: {e}"));
-                        child.set_inputs(&[0]);
+                        child.put_coordinates(&[0]);
                         // Live: each of the parent's values is read.
                         for value in [&made.second, &made.first] {
                             parent
@@ -664,14 +661,14 @@ fn a_cell_keeps_its_type_through_a_converted_slot() {
     let leaf_src = format!("input cycle: u64\nextern t: u8\nout := {widen}(t)\n");
     for root_engine in pairing_engines() {
         let mut root = build(&shared_of(narrow), root_engine).expect("builds");
-        root.set_inputs(&[0]);
+        root.put_coordinates(&[0]);
         for mid_engine in pairing_engines() {
             for leaf_engine in pairing_engines() {
                 let chain = format!("{root_engine} → {mid_engine} → {leaf_engine}");
                 let mid = build(&mid_src, mid_engine).expect("builds");
                 let mut mid = bind_under(root.as_ref(), mid.into_program(), &[])
                     .unwrap_or_else(|e| panic!("{chain}: {e}"));
-                mid.set_inputs(&[0]);
+                mid.put_coordinates(&[0]);
                 let carried: Vec<_> = mid
                     .cells_in_scope()
                     .into_iter()
@@ -691,7 +688,7 @@ fn a_cell_keeps_its_type_through_a_converted_slot() {
                 let leaf = build(&leaf_src, leaf_engine).expect("builds");
                 let mut leaf = bind_under(mid.as_ref(), leaf.into_program(), &[])
                     .unwrap_or_else(|e| panic!("{chain}: {e}"));
-                leaf.set_inputs(&[0]);
+                leaf.put_coordinates(&[0]);
                 for value in [200u64, 7] {
                     root.set_input("t", Value::U64(value)).expect("a u8");
                     assert_eq!(mid.pull("seen"), Value::U64(value), "{chain}: mid");
@@ -768,7 +765,7 @@ fn a_write_through_commits_into_a_narrow_cell() {
                     parent_engine,
                 )
                 .expect("builds");
-                root.set_inputs(&[0]);
+                root.put_coordinates(&[0]);
                 let mut b = SubcontextBuilder::under(root.as_ref());
                 b.context(SourceContext::new("op"));
                 b.body(BodyFragment::PolydatSource(
@@ -781,7 +778,7 @@ fn a_write_through_commits_into_a_narrow_cell() {
                     .instantiate_under(root.as_ref(), child_engine, &[])
                     .unwrap_or_else(|e| panic!("{pair}: {e}"));
                 assert_eq!(child.input_port_type("t"), Some(*ty), "{pair}");
-                child.set_inputs(&[0]);
+                child.put_coordinates(&[0]);
                 child
                     .commit_write_throughs()
                     .unwrap_or_else(|e| panic!("{pair}: {e}"));

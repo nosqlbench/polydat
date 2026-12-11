@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Barrier, Mutex, OnceLock};
 
 use polydat::ast::{SliceArc, Value};
-use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_to_assembler};
+use polydat::dsl::compile::{CompileOptions, compile_interpreter, compile_to_assembler};
 use polydat::dsl::registry::DefaultResolver;
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -478,7 +478,8 @@ fn opened(bindings: &[(&str, String)]) -> Vec<(String, Value)> {
         .iter()
         .map(|(name, call)| format!("{name} := {call}\n"))
         .collect();
-    let mut k = compile_polydat_interpreter(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut k = compile_interpreter(&src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     bindings
         .iter()
         .map(|(name, _)| {
@@ -504,7 +505,7 @@ fn check_on_every_engine(
     for engine in engines() {
         let mut k = kernel_on(engine, src, externs);
         for c in 0..cycles {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             for out in outputs {
                 assert_eq!(
                     k.pull(out).to_display_string(),
@@ -518,9 +519,10 @@ fn check_on_every_engine(
 
 /// `src` built on `engine`, with `externs` set.
 fn kernel_on(engine: Engine, src: &str, externs: &[(String, Value)]) -> Box<dyn Kernel> {
-    let asm = compile_polydat_to_assembler(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let asm = compile_to_assembler(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     let mut k = asm
-        .compile_with(engine)
+        .compile(engine)
         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
     for (name, value) in externs {
         k.set_input(name, value.clone())
@@ -624,7 +626,8 @@ fn a_source_string_compiles_to_the_resolver_call() {
     let src = "input cycle: u64\n\
                extern source: str\n\
                meta := metadata_value_at(source, cycle)\n";
-    let kernel = compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let kernel = compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     let program = kernel.program();
     let find = |name: &str| {
         (0..program.node_count())
@@ -1034,7 +1037,7 @@ fn every_accessor_agrees_on_a_prebuffered_and_an_opened_handle() {
         let mut oracle = kernel_on(Engine::Interpreter(JitMode::Off), &src, &externs);
         let expected: Vec<Vec<String>> = (0..8)
             .map(|c| {
-                oracle.set_inputs(&[c]);
+                oracle.put_coordinates(&[c]);
                 outputs
                     .iter()
                     .map(|(_, open)| oracle.pull(open).to_display_string())
@@ -1044,7 +1047,7 @@ fn every_accessor_agrees_on_a_prebuffered_and_an_opened_handle() {
         for engine in engines() {
             let mut k = kernel_on(engine, &src, &externs);
             for (c, answers) in expected.iter().enumerate() {
-                k.set_inputs(&[c as u64]);
+                k.put_coordinates(&[c as u64]);
                 for ((pre, open), answer) in outputs.iter().zip(answers) {
                     assert_eq!(
                         &k.pull(open).to_display_string(),
@@ -1104,7 +1107,7 @@ fn a_prebuffered_remote_dataset_reads_from_the_cache() {
     let src = format!("input cycle: u64\n{decls}{body}");
     let mut k = kernel_on(Engine::Interpreter(JitMode::Off), &src, &externs);
     for c in 0..8 {
-        k.set_inputs(&[c]);
+        k.put_coordinates(&[c]);
         for (remote, local) in &outputs {
             assert_eq!(
                 k.pull(remote).to_display_string(),
@@ -1157,7 +1160,7 @@ fn every_accessor_reads_a_remote_dataset_with_no_prebuffer() {
     let src = format!("input cycle: u64\n{decls}{body}");
     let mut k = kernel_on(Engine::Interpreter(JitMode::Off), &src, &[]);
     for c in 0..8 {
-        k.set_inputs(&[c]);
+        k.put_coordinates(&[c]);
         for (remote, local) in &outputs {
             assert_eq!(
                 k.pull(remote).to_display_string(),
@@ -1192,10 +1195,11 @@ fn every_accessor_of(source: &str) -> (String, Vec<String>) {
 /// read through a kernel compiled for the calling thread.
 fn read_every_accessor(source: &str) -> Vec<String> {
     let (src, outputs) = every_accessor_of(source);
-    let mut k = compile_polydat_interpreter(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut k = compile_interpreter(&src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     let mut answers = Vec::new();
     for c in 0..8 {
-        k.set_inputs(&[c]);
+        k.put_coordinates(&[c]);
         for out in &outputs {
             answers.push(k.pull_ref(out).to_display_string());
         }
@@ -1251,12 +1255,12 @@ fn threads_opening_a_cold_remote_dataset_share_its_fetches() {
 fn fibers_sharing_a_program_read_what_one_fiber_reads() {
     use_fixture_catalog();
     let (src, outputs) = every_accessor_of(SOURCE);
-    let program = compile_polydat_interpreter(&src)
+    let program = compile_interpreter(&src, &CompileOptions::default())
         .unwrap_or_else(|e| panic!("{e}\n{src}"))
         .program()
         .clone();
     let read = |kernel: &mut dyn Kernel, c: u64| -> Vec<String> {
-        kernel.set_inputs(&[c]);
+        kernel.put_coordinates(&[c]);
         outputs
             .iter()
             .map(|out| kernel.pull(out).to_display_string())
@@ -1515,7 +1519,7 @@ fn ground_truth_coverage_refuses_a_depth_the_facet_does_not_hold() {
     for k in [0, 3] {
         let src = format!("ceiling := neighbor_recall_ceiling(\"{SOURCE}\", {k})\n");
         let refusal = std::panic::catch_unwind(|| {
-            let mut kernel = compile_polydat_interpreter(&src)?;
+            let mut kernel = compile_interpreter(&src, &CompileOptions::default())?;
             Ok::<_, polydat::KernelError>(kernel.pull("ceiling").to_display_string())
         });
         let message = match refusal {
@@ -1598,7 +1602,8 @@ fn the_admitted_rows_hold_what_the_predicate_admits() {
          has := admitted_rows_contain(rows, cycle)\n"
     );
     use_fixture_catalog();
-    let asm = compile_polydat_to_assembler(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let asm = compile_to_assembler(&src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     assert_eq!(
         asm.output_type("rows"),
         Some(polydat::ast::PortType::AdmittedRows),
@@ -1608,7 +1613,7 @@ fn the_admitted_rows_hold_what_the_predicate_admits() {
         let mut k = kernel_on(engine, &src, &[]);
         let mut kept: Vec<(usize, Value)> = Vec::new();
         for c in 0..(2 * METADATA.len() as u64) {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let q = c as usize % PREDICATES.len();
             let admitted = METADATA_RESULTS[q];
             assert_eq!(
@@ -1733,7 +1738,7 @@ fn a_record_accessor_of_a_scalar_facet_is_refused() {
     use_fixture_catalog();
     for (name, rest) in RECORD_ACCESSORS {
         let src = format!("out := {name}(\"{SOURCE}\"{rest})\n");
-        let message = match compile_polydat_interpreter(&src) {
+        let message = match compile_interpreter(&src, &CompileOptions::default()) {
             Ok(_) => panic!("{name} read a scalar facet as records"),
             Err(e) => e.to_string(),
         };

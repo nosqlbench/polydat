@@ -62,7 +62,14 @@ struct VizEdge {
 
 /// Render a Polydat source string as DOT with record nodes and ports.
 pub fn polydat_to_dot(source: &str) -> Result<String, String> {
-    let (nodes, edges) = build_graph(source)?;
+    ast_to_dot(&parse_source(source)?)
+}
+
+/// [`polydat_to_dot`] for a parsed program: what a host that parsed the
+/// source itself, with its own tile defaults or after a transform,
+/// renders.
+pub fn ast_to_dot(ast: &PolydatFile) -> Result<String, String> {
+    let (nodes, edges) = build_graph(ast)?;
     let mut dot = String::new();
 
     dot.push_str("digraph Polydat {\n");
@@ -183,7 +190,12 @@ pub fn polydat_to_dot(source: &str) -> Result<String, String> {
 
 /// Render a Polydat source string as a Mermaid flowchart.
 pub fn polydat_to_mermaid(source: &str) -> Result<String, String> {
-    let (nodes, edges) = build_graph(source)?;
+    ast_to_mermaid(&parse_source(source)?)
+}
+
+/// [`polydat_to_mermaid`] for a parsed program.
+pub fn ast_to_mermaid(ast: &PolydatFile) -> Result<String, String> {
+    let (nodes, edges) = build_graph(ast)?;
     let mut lines = vec!["flowchart TD".to_string()];
 
     for node in &nodes {
@@ -235,7 +247,12 @@ pub fn polydat_to_mermaid(source: &str) -> Result<String, String> {
 /// through layout-rs (pure Rust, no external graphviz needed).
 /// Layout-rs supports record shapes and port-based edge routing.
 pub fn polydat_to_svg(source: &str) -> Result<String, String> {
-    let dot_source = polydat_to_dot(source)?;
+    ast_to_svg(&parse_source(source)?)
+}
+
+/// [`polydat_to_svg`] for a parsed program.
+pub fn ast_to_svg(ast: &PolydatFile) -> Result<String, String> {
+    let dot_source = ast_to_dot(ast)?;
 
     // Parse DOT through layout-rs
     let mut parser = layout::gv::DotParser::new(&dot_source);
@@ -260,10 +277,11 @@ pub fn polydat_to_svg(source: &str) -> Result<String, String> {
 
 // ─── Graph building ─────────────────────────────────────────
 
-fn build_graph(source: &str) -> Result<(Vec<VizNode>, Vec<VizEdge>), String> {
-    let tokens = lexer::lex(source)?;
-    let ast = parser::parse(tokens)?;
+fn parse_source(source: &str) -> Result<PolydatFile, String> {
+    parser::parse(lexer::lex(source)?)
+}
 
+fn build_graph(ast: &PolydatFile) -> Result<(Vec<VizNode>, Vec<VizEdge>), String> {
     let mut nodes: Vec<VizNode> = Vec::new();
     let mut edges: Vec<VizEdge> = Vec::new();
     let mut name_to_node_id: HashMap<String, String> = HashMap::new();

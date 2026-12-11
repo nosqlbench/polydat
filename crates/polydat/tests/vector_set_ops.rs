@@ -10,12 +10,12 @@
 //! than as a counter advancing over a visit order that polydat does not
 //! promise (docs/design/runtime_model.md §9.1).
 
-use polydat::dsl::compile_polydat_kernel;
+use polydat::dsl::{CompileOptions, compile};
 
 /// Compile on the default engine, set the coordinate, read the outputs.
 fn run(src: &str, names: &[&str]) -> Vec<String> {
-    let mut k = compile_polydat_kernel(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    k.set_inputs(&[0]);
+    let mut k = compile(src, &CompileOptions::default()).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    k.put_coordinates(&[0]);
     names
         .iter()
         .map(|n| k.pull(n).to_display_string())
@@ -25,8 +25,8 @@ fn run(src: &str, names: &[&str]) -> Vec<String> {
 /// [`run`], reading each output as its `Value`, so a `None` is told
 /// from an empty string.
 fn run_values(src: &str, names: &[&str]) -> Vec<polydat::ast::Value> {
-    let mut k = compile_polydat_kernel(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    k.set_inputs(&[0]);
+    let mut k = compile(src, &CompileOptions::default()).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    k.put_coordinates(&[0]);
     names.iter().map(|n| k.pull(n)).collect()
 }
 
@@ -232,10 +232,12 @@ fn the_recall_audit_quantities_are_functions_of_the_list() {
         Engine::Closures(Provenance::Auto),
         Engine::Native(Provenance::Auto),
     ] {
-        let Ok(mut k) = polydat::dsl::compile_polydat_with(src, engine) else {
+        let Ok(mut k) =
+            polydat::dsl::compile(src, &polydat::dsl::CompileOptions::default().engine(engine))
+        else {
             continue; // a build without the jit feature refuses native
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("rank").as_u64(), 2, "{engine}");
         assert_eq!(k.pull("cardinality").as_u64(), 5, "{engine}");
     }
@@ -267,12 +269,15 @@ fn a_float_vector_answers_its_length_and_elements() {
     // round-trip it through decimal text.
     let d = vec![1.0f32, 0.1, 84117.0, 84117.0];
     for engine in vec_eq_engines() {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input("d", Value::VecF32(SliceArc::from_vec(d.clone())))
             .unwrap_or_else(|e| panic!("{engine}: set d: {e}"));
         k.set_input("w", Value::VecF64(SliceArc::from_vec(vec![0.5, 2.25])))
@@ -312,12 +317,15 @@ fn the_narrow_carriers_and_a_parsed_f32_list_answer_their_elements() {
     );
     let half = |x: f32| polydat::half::f16::from_f32(x);
     for engine in vec_eq_engines() {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         k.set_input(
             "h",
             Value::VecF16(SliceArc::from_vec(vec![half(1.0), half(-0.375)])),
@@ -373,13 +381,16 @@ fn an_element_past_the_end_of_every_carrier_is_none() {
     for (ty, value) in carriers {
         let src = format!("input cycle: u64\nextern v: vec_{ty}\nat := vec_at_{ty}(v, cycle)\n");
         for engine in vec_eq_engines() {
-            let mut k = polydat::dsl::compile_polydat_with(&src, engine)
-                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+            let mut k = polydat::dsl::compile(
+                &src,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
             k.set_input("v", value.clone())
                 .unwrap_or_else(|e| panic!("{engine}: set v: {e}"));
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             assert_ne!(k.pull("at"), Value::None, "{engine} {ty}: element 0");
-            k.set_inputs(&[1]);
+            k.put_coordinates(&[1]);
             if matches!(engine, polydat::Engine::PureNative(_)) {
                 let failed =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("at")));
@@ -426,12 +437,15 @@ fn check_vec_eq(ty: &str, cases: &[(&str, polydat::ast::Value, polydat::ast::Val
         ]);
     }
     for engine in engines {
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(&src)
-            .unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            &src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
         let mut k = asm
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         for (label, a, b, expected) in cases {
             k.set_input("a", a.clone())
                 .unwrap_or_else(|e| panic!("{engine}: set a: {e}"));
@@ -994,14 +1008,15 @@ fn check_list_cases(
 ) {
     let t = lane.ty;
     for engine in every_engine() {
-        let mut k = polydat::dsl::compile_polydat_with(src, engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut k =
+            polydat::dsl::compile(src, &polydat::dsl::CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for (step, case) in cases.iter().enumerate() {
             set_lists(k.as_mut(), case)
                 .unwrap_or_else(|e| panic!("{engine} {t}: set the lists: {e}"));
             k.set_input("x", lane.scalar(case.x))
                 .unwrap_or_else(|e| panic!("{engine} {t}: set x: {e}"));
-            k.set_inputs(&[case.cycle]);
+            k.put_coordinates(&[case.cycle]);
             let want = case.want(lane);
             // Forwards and backwards on alternate cases, so an output
             // read before or after the ones sharing its inputs answers
@@ -1042,11 +1057,14 @@ fn a_value_outside_an_integer_carrier_is_in_no_list_of_it() {
              below := vec_count_below_{t}(a, x)\n"
         );
         for engine in every_engine() {
-            let mut k = polydat::dsl::compile_polydat_with(&src, engine)
-                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+            let mut k = polydat::dsl::compile(
+                &src,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
             k.set_input("a", (lane.list)(&[44.0, 1.0])).unwrap();
             k.set_input("x", Value::I64(x)).unwrap();
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             assert_eq!(k.pull("has"), Value::Bool(false), "{engine} {t}");
             assert_eq!(k.pull("pos"), Value::U64(2), "{engine} {t}");
             assert_eq!(k.pull("below"), Value::U64(2), "{engine} {t}");
@@ -1069,8 +1087,11 @@ fn every_list_node_runs_in_native_code() {
             Engine::Native(Provenance::Raw),
             Engine::Interpreter(JitMode::Force),
         ] {
-            let k = polydat::dsl::compile_polydat_with(&src, engine)
-                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+            let k = polydat::dsl::compile(
+                &src,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
             let regions = k.regions();
             for name in LIST_OUTPUTS {
                 let (_, region) = regions
@@ -1105,10 +1126,13 @@ fn pure_native_refuses_the_extremes_of_an_empty_list_by_name() {
         let t = lane.ty;
         for (node, args) in [("vec_min", "a"), ("vec_max", "a"), ("vec_at", "a, cycle")] {
             let src = format!("input cycle: u64\nextern a: vec_{t}\nout := {node}_{t}({args})\n");
-            let mut k = polydat::dsl::compile_polydat_with(&src, engine)
-                .unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let mut k = polydat::dsl::compile(
+                &src,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            )
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
             k.set_input("a", (lane.list)(&[2.0])).unwrap();
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             let got = k.pull("out");
             assert!(same_value(&got, &lane.scalar(2.0)), "{node}_{t}: {got:?}");
             k.set_input("a", (lane.list)(&[])).unwrap();

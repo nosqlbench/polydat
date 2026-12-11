@@ -22,6 +22,7 @@
 use std::cell::RefCell;
 
 use polydat::ast::Value;
+use polydat::derive_support::DeclaredValue;
 
 thread_local! {
     static ROWS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -64,20 +65,35 @@ pub fn header(format: EmitFormat, names: &[&str]) -> Option<String> {
     }
 }
 
-/// Render one row without touching the buffer.
+/// Render one row of values known by their variant without touching
+/// the buffer: [`render_declared_row`] with every value declared `dyn`.
+pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> String {
+    let declared: Vec<DeclaredValue> = values
+        .iter()
+        .map(|v| DeclaredValue::new(v.clone(), polydat::ast::PortType::Dyn))
+        .collect();
+    render_declared_row(format, names, &declared)
+}
+
+/// Render one row without touching the buffer, each value read by the
+/// type its wire declares.
 ///
 /// A `jsonl` row is a JSON object of each value's JSON projection
-/// (`Value::to_json_value`), where a float JSON has no number for (NaN,
+/// (`Value::to_json_value_as`), where a float JSON has no number for (NaN,
 /// `inf`, `-inf`) is `null`, alone or in a list (`ast::float_json`). A
-/// `map`, `csv` or `text` row writes each value's text, where such a
-/// float is `NaN`, `inf` or `-inf`.
+/// `map`, `csv` or `text` row writes each value's text
+/// (`Value::to_display_string_as`), where such a float is `NaN`, `inf`
+/// or `-inf`. An `f32` or `f16` is written in both as the shortest text
+/// that reads back as it at its own width: the `f32` nearest 0.1 is
+/// `0.1`.
 ///
 /// A value that is not there (`None`) is written as each format writes
 /// absence, so the row is written and never told apart from a present
 /// value by guessing: `jsonl` writes `null`; `csv` an empty field, where
 /// an empty string is the quoted `""`; `map` leaves the `name=` pair
 /// out; and `text` writes an empty line.
-pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> String {
+pub fn render_declared_row(format: EmitFormat, names: &[&str], values: &[DeclaredValue]) -> String {
+    let absent = |v: &DeclaredValue| matches!(v.value(), Value::None);
     match format {
         EmitFormat::Text => values
             .iter()
@@ -87,15 +103,18 @@ pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> Strin
         EmitFormat::Map => names
             .iter()
             .zip(values)
-            .filter(|(_, v)| !matches!(v, Value::None))
+            .filter(|(_, v)| !absent(v))
             .map(|(n, v)| format!("{n}={}", v.to_display_string()))
             .collect::<Vec<_>>()
             .join(" "),
         EmitFormat::Csv => values
             .iter()
-            .map(|v| match v {
-                Value::None => String::new(),
-                v => csv_cell(&v.to_display_string()),
+            .map(|v| {
+                if absent(v) {
+                    String::new()
+                } else {
+                    csv_cell(&v.to_display_string())
+                }
             })
             .collect::<Vec<_>>()
             .join(","),
@@ -142,7 +161,7 @@ pub fn take_rows() -> Vec<String> {
     accepts_none,
     validate = emit_row_validate
 )]
-fn emit_row(format: Const<&str>, names: Const<&str>, values: &[Value]) -> u64 {
+fn emit_row(format: Const<&str>, names: Const<&str>, values: &[DeclaredValue]) -> u64 {
     let fmt = EmitFormat::parse(&format)
         .unwrap_or_else(|| panic!("emit_row: no format is named {:?}", *format));
     let names: Vec<&str> = names
@@ -150,7 +169,7 @@ fn emit_row(format: Const<&str>, names: Const<&str>, values: &[Value]) -> u64 {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let row = render_row(fmt, &names, values);
+    let row = render_declared_row(fmt, &names, values);
     ROWS.with(|r| r.borrow_mut().push(row));
     values.len() as u64
 }
@@ -237,7 +256,12 @@ mod tests {
         assert_eq!(render_row(EmitFormat::Csv, &names, &vals), r#"1,,"""#);
         assert_eq!(render_row(EmitFormat::Map, &names, &vals), "a=1 c=");
         assert_eq!(render_row(EmitFormat::Text, &names[1..2], &vals[1..2]), "");
-        let node = EmitRow::new("jsonl".to_string(), "x".to_string(), 1);
+        let node = EmitRow::new(
+            "jsonl".to_string(),
+            "x".to_string(),
+            vec![polydat::ast::PortType::Dyn],
+            1,
+        );
         assert!(node.accepts_none_inputs());
         let mut out = [Value::None];
         node.eval(&[Value::None], &mut out);
@@ -246,7 +270,12 @@ mod tests {
 
     #[test]
     fn rows_accumulate_per_thread_and_drain() {
-        let node = EmitRow::new("csv".to_string(), "a".to_string(), 1);
+        let node = EmitRow::new(
+            "csv".to_string(),
+            "a".to_string(),
+            vec![polydat::ast::PortType::Dyn],
+            1,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::U64(3)], &mut out);
         node.eval(&[Value::U64(4)], &mut out);

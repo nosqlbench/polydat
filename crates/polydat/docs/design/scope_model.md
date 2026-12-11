@@ -59,7 +59,7 @@ evaluated; no rule in this specification depends on the engine.
 
 A scope is constructed in one of these forms:
 
-- **Root.** `compile_polydat_with(source, Engine)` compiles a program and
+- **Root.** `compile(source, &CompileOptions::default().engine(Engine))` compiles a program and
   yields a kernel on the chosen engine (`Engine::default()` when the host
   names none). `KernelProgram::create_kernel` yields another root kernel
   over a program already compiled, for another thread.
@@ -108,7 +108,7 @@ Every graph input has one `InputKind`:
 
 | Kind | Population and lifetime |
 | --- | --- |
-| `Coordinate` | Leading input prefix written by `set_inputs` for each scalar cycle |
+| `Coordinate` | Leading input prefix written by `put_coordinates` for each scalar cycle |
 | `IterationExtern` | Supplied while constructing or hydrating one structural scope activation |
 | `ExternalWrite` | Written through the typed dataflow boundary and retained until reset or state replacement |
 | `Const` | The value of one `const` binding (`__const_<name>`), written only by the kernel's initialization; a host write is refused with `WriteError::ConstSlot` |
@@ -185,7 +185,7 @@ type. The spawn binder (`kernel::bind_under`, whose wiring pass takes
 
 Coordinate advancement remains explicit. Parent materialization does not copy
 a live cycle counter into a child as a substitute for the child's own
-`set_inputs` or iteration binding.
+`put_coordinates` or iteration binding.
 
 **Traversal cascade.** An activation (the child created for one tuple of a
 `for` traversal) is bound by a different, smaller binder: the tuple's elements and the parent's cascaded wires are written into
@@ -274,7 +274,7 @@ parent and child engine, agrees.
 The specialized reads have narrower contracts:
 
 - `get_constant(name)` reads only a populated folded-output buffer;
-- `get_input(name)` reads only the named input plane and is cell-aware;
+- `input_value(name)` reads only the named input plane and is cell-aware;
 - `pull(name)` evaluates a named output's not-current dependency cone; and
 - `lookup(name)` performs non-evaluating scope lookup across the local constant
   and input planes.
@@ -306,7 +306,7 @@ A register's starting value is written in its declaration. `shared x := 0`
 makes the literal the slot's default. `shared x := <expr>` with any other
 expression is evaluated once, by the declaring scope's initialization, and
 seeds the register only while its cell is not seeded
-(`SharedCellInner::is_seeded`): a cell a host makes is seeded from the
+(`SharedCell::is_seeded`): a cell a host makes is seeded from the
 start, and a kernel's own cell is seeded by its first publication or by
 this seed. The test and the seed are one step under the cell's lock, so an
 attached child, a cell a host attaches, a second `Kernel::init`, and kernels
@@ -333,19 +333,19 @@ writes it through the cell-bound export slot.
 ### 6.1 Type stability
 
 A shared cell has one `PortType` for its lifetime, recorded in the cell when
-it is made (`SharedCellInner::port_type`). There is no untyped cell:
+it is made (`SharedCell::port_type`). There is no untyped cell:
 
 | Cell | Its type |
 | --- | --- |
 | a `shared` binding's | the type of the binding's slot, its declaration's |
 | an output's broadcast cell, read-only to its holders (`CellRole::Broadcast`) | the output's type (`Kernel::output_type`) |
-| one a host makes (`SharedCellInner::standalone`, `SharedCellInner::new`) | the type the host states |
+| one a host makes (`SharedCell::new`) | the type the host states |
 
 A cell's value is always `None` or a stored form of its type that fits it
 ([type_system.md](type_system.md) §4). Every way into a cell keeps that, by
 the one rule of a typed write (`WriteError::check`), on all four engines:
 
-- **A host's publication**, `SharedCellInner::publish(name, value)` or
+- **A host's publication**, `SharedCell::publish(name, value)` or
   `SharedCellEntry::publish(value)`, returns `WriteError::TypeMismatch` for a
   value that is no stored form of the type and `WriteError::OutOfRange` for a
   carrier outside a narrow type's range. The cell keeps its value and its
@@ -504,8 +504,8 @@ changes what the program computes, such as a changed literal, extern
 default, `for` body, or comprehension, yields a different one.
 
 ```rust
-let k = compile_polydat_with(src, Engine::Closures(Provenance::Auto))?;
-let i = compile_polydat_with(src, Engine::Interpreter(JitMode::Off))?;
+let k = compile(src, &CompileOptions::default().engine(Engine::Closures(Provenance::Auto)))?;
+let i = compile(src, &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)))?;
 assert_eq!(k.canonical_hash(), i.canonical_hash());
 ```
 

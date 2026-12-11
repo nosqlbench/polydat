@@ -347,7 +347,7 @@ either := if(cycle > 3, on, off)
 
 The fundamental statement is a **binding**: a name `:=` an expression.
 In this document a *cycle* is one write of the coordinate inputs by
-`set_inputs` (§[4](#sec-inputs)), and a *per-cycle* value is one that
+`put_coordinates` (§[4](#sec-inputs)), and a *per-cycle* value is one that
 may differ from one cycle to the next. A bare binding, one without a
 modifier (§[5](#sec-modifiers)), is **per-cycle**: it is re-evaluated
 at the first read after an input it depends on is written, so it may
@@ -397,15 +397,15 @@ radix of `0` means unbounded. Paired AST builder:
 ## 4. Inputs
 
 `input name: type` declares a per-cycle coordinate slot driven by
-`set_inputs`. A coordinate is one of two kinds
+`put_coordinates`. A coordinate is one of two kinds
 ([input_variance.md](input_variance.md) §3):
 
 - A **`u64` coordinate**, declared with no type or with `u64`. The
   annotation is **optional**; written, it documents the declaration and
-  changes nothing. `set_inputs` positions it with one `u64`.
+  changes nothing. `put_coordinates` positions it with one `u64`.
 - A **register coordinate**, declared with a register type: `reg128` or
   one of the `reg_*` lane views (§[15](#sec-types)). It holds one
-  128-bit register word under that view, and `set_inputs` positions it
+  128-bit register word under that view, and `put_coordinates` positions it
   with two `u64` values, the low limb then the high. It is the packet
   of an explicit register graph
   ([simd_isa_autopromotion.md](simd_isa_autopromotion.md) §5).
@@ -2518,7 +2518,7 @@ pragma         ::= "pragma" ident
 
 Statement order is not constrained syntactically; the compiler's
 dependency analysis orders the resulting graph. An `input` declares a
-coordinate slot advanced by the leading `set_inputs` prefix, an
+coordinate slot advanced by the leading `put_coordinates` prefix, an
 `extern` a typed non-coordinate slot; the tuple binding form is
 destructuring sugar over a tuple-producing expression
 (§[3.1](#sec-destructuring)).

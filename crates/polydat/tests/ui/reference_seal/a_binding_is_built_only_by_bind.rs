@@ -5,7 +5,7 @@
 use polydat::kernel::Accessor;
 fn main() {
     let mut b =
-        polydat::dsl::compile::compile_polydat_kernel("input p\ninput q\nr := p * q\n").unwrap();
+        polydat::dsl::compile::compile("input p\ninput q\nr := p * q\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let _ = Accessor {
         kernel: b.as_mut(),
         set: Default::default(),

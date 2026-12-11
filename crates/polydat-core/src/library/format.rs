@@ -71,10 +71,12 @@ impl PolydatSetup for ParsedFormat {}
 /// Use for constructing complex formatted strings from multiple Polydat wires:
 /// `printf("user-{:05}-score-{:.1}", id, score)` → "user-00042-score-98.6"
 ///
-/// All Value types are accepted at eval time regardless of declared port
-/// types (the variadic slots advertise `PortType::Str` but the body
-/// dispatches on `Value` variants). The format specifier determines how
-/// each value renders.
+/// Every type is accepted: each input is read by the type of the wire
+/// that feeds it (`DeclaredValue`), and the format specifier determines
+/// how it renders. A bare `{}` writes a value in its text form
+/// (type_system.md §3.5), an `f32` or `f16` as the shortest text that
+/// reads back as it at its own width (`0.1`); a `{:.N}` writes a float's
+/// exact value to `N` places, a narrow float's included.
 ///
 /// None propagation through string interpolation (none_semantics.md,
 /// Rule 1): if any REFERENCED input is `Value::None`, the whole result
@@ -99,7 +101,7 @@ impl PolydatSetup for ParsedFormat {}
 fn printf(
     format: Const<&str>,
     #[poly_const(ParsedFormat::from_format_str, from = format)] parsed: &ParsedFormat,
-    parts: &[polydat::ast::Value],
+    parts: &[crate::derive_support::DeclaredValue],
 ) -> String {
     parsed.render_with(parts.len(), |i| FmtArg::from(&parts[i]))
 }
@@ -114,6 +116,15 @@ pub enum FmtArg<'a> {
     U64(u64),
     /// A float.
     F64(f64),
+    /// An `f32` or `f16`: its exact value, which a `{:.N}` writes, and
+    /// the shortest text that reads back as it at its own width, which
+    /// a bare `{}` writes.
+    Narrow {
+        /// The `f64` holding the narrow float's number.
+        exact: f64,
+        /// Its shortest text at its own width.
+        text: String,
+    },
     /// A boolean.
     Bool(bool),
     /// A string, by reference.
@@ -130,6 +141,30 @@ impl<'a> From<&'a Value> for FmtArg<'a> {
             Value::Bool(b) => FmtArg::Bool(*b),
             Value::Str(s) => FmtArg::Str(s),
             other => FmtArg::Value(other.clone()),
+        }
+    }
+}
+
+impl<'a> From<&'a crate::derive_support::DeclaredValue> for FmtArg<'a> {
+    fn from(v: &'a crate::derive_support::DeclaredValue) -> Self {
+        use crate::ast::PortType;
+        use crate::library::support::float_text;
+        match (v.declared_type(), v.value()) {
+            (PortType::F32, Value::U64(bits)) => {
+                let f = f32::from_bits(*bits as u32);
+                FmtArg::Narrow {
+                    exact: f64::from(f),
+                    text: float_text::shortest_f32_string(f),
+                }
+            }
+            (PortType::F16, Value::U64(bits)) => {
+                let h = half::f16::from_bits(*bits as u16);
+                FmtArg::Narrow {
+                    exact: h.to_f64(),
+                    text: float_text::shortest_f16_string(h),
+                }
+            }
+            (_, value) => FmtArg::from(value),
         }
     }
 }
@@ -184,6 +219,10 @@ fn format_arg(arg: &FmtArg<'_>, spec: &FormatSpec) -> String {
     match arg {
         FmtArg::U64(v) => format_u64(*v, spec),
         FmtArg::F64(v) => format_f64(*v, spec),
+        FmtArg::Narrow { exact, text } => match spec.precision {
+            Some(_) => format_f64(*exact, spec),
+            None => apply_width(text, spec),
+        },
         FmtArg::Bool(v) => v.to_string(),
         FmtArg::Str(v) => {
             if let Some(w) = spec.width {
@@ -355,7 +394,11 @@ mod tests {
     /// display form, never the Rust debug form (`I64(-1)`).
     #[test]
     fn printf_writes_other_values_in_their_display_form() {
-        let node = Printf::new("{} {} {} {}".to_string(), 4);
+        let node = Printf::new(
+            "{} {} {} {}".to_string(),
+            vec![crate::ast::PortType::Dyn; 4],
+            4,
+        );
         let mut out = [Value::None];
         node.eval(
             &[
@@ -371,7 +414,11 @@ mod tests {
 
     #[test]
     fn printf_simple() {
-        let node = Printf::new("hello {}".to_string(), 1);
+        let node = Printf::new(
+            "hello {}".to_string(),
+            vec![crate::ast::PortType::Dyn; 1],
+            1,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::U64(42)], &mut out);
         assert_eq!(out[0].as_str(), "hello 42");
@@ -379,7 +426,11 @@ mod tests {
 
     #[test]
     fn printf_multiple() {
-        let node = Printf::new("{} + {} = {}".to_string(), 3);
+        let node = Printf::new(
+            "{} + {} = {}".to_string(),
+            vec![crate::ast::PortType::Dyn; 3],
+            3,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::U64(1), Value::U64(2), Value::U64(3)], &mut out);
         assert_eq!(out[0].as_str(), "1 + 2 = 3");
@@ -387,7 +438,7 @@ mod tests {
 
     #[test]
     fn printf_zero_pad() {
-        let node = Printf::new("{:05}".to_string(), 1);
+        let node = Printf::new("{:05}".to_string(), vec![crate::ast::PortType::Dyn; 1], 1);
         let mut out = [Value::None];
         node.eval(&[Value::U64(42)], &mut out);
         assert_eq!(out[0].as_str(), "00042");
@@ -395,7 +446,7 @@ mod tests {
 
     #[test]
     fn printf_hex() {
-        let node = Printf::new("{:x}".to_string(), 1);
+        let node = Printf::new("{:x}".to_string(), vec![crate::ast::PortType::Dyn; 1], 1);
         let mut out = [Value::None];
         node.eval(&[Value::U64(255)], &mut out);
         assert_eq!(out[0].as_str(), "ff");
@@ -403,7 +454,7 @@ mod tests {
 
     #[test]
     fn printf_hex_upper() {
-        let node = Printf::new("{:X}".to_string(), 1);
+        let node = Printf::new("{:X}".to_string(), vec![crate::ast::PortType::Dyn; 1], 1);
         let mut out = [Value::None];
         node.eval(&[Value::U64(255)], &mut out);
         assert_eq!(out[0].as_str(), "FF");
@@ -411,7 +462,7 @@ mod tests {
 
     #[test]
     fn printf_precision() {
-        let node = Printf::new("{:.2}".to_string(), 1);
+        let node = Printf::new("{:.2}".to_string(), vec![crate::ast::PortType::Dyn; 1], 1);
         let mut out = [Value::None];
         node.eval(&[Value::F64(3.14159)], &mut out);
         assert_eq!(out[0].as_str(), "3.14");
@@ -419,7 +470,11 @@ mod tests {
 
     #[test]
     fn printf_mixed() {
-        let node = Printf::new("id={:05} val={:.1}".to_string(), 2);
+        let node = Printf::new(
+            "id={:05} val={:.1}".to_string(),
+            vec![crate::ast::PortType::Dyn; 2],
+            2,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::U64(7), Value::F64(98.6)], &mut out);
         assert_eq!(out[0].as_str(), "id=00007 val=98.6");
@@ -427,7 +482,11 @@ mod tests {
 
     #[test]
     fn printf_literal_braces() {
-        let node = Printf::new("{{escaped}} {}".to_string(), 1);
+        let node = Printf::new(
+            "{{escaped}} {}".to_string(),
+            vec![crate::ast::PortType::Dyn; 1],
+            1,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::U64(1)], &mut out);
         assert_eq!(out[0].as_str(), "{escaped} 1");
@@ -435,7 +494,11 @@ mod tests {
 
     #[test]
     fn printf_no_placeholders() {
-        let node = Printf::new("just text".to_string(), 0);
+        let node = Printf::new(
+            "just text".to_string(),
+            vec![crate::ast::PortType::Dyn; 0],
+            0,
+        );
         let mut out = [Value::None];
         node.eval(&[], &mut out);
         assert_eq!(out[0].as_str(), "just text");
@@ -443,7 +506,11 @@ mod tests {
 
     #[test]
     fn printf_string_input() {
-        let node = Printf::new("hello {}".to_string(), 1);
+        let node = Printf::new(
+            "hello {}".to_string(),
+            vec![crate::ast::PortType::Dyn; 1],
+            1,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::Str("world".into())], &mut out);
         assert_eq!(out[0].as_str(), "hello world");
@@ -473,7 +540,11 @@ mod tests {
         // Sanity: a multi-arg format with no None inputs. This
         // is the regression guard for the overwhelming common
         // case the body actually handles.
-        let node = Printf::new("a={} b={}".to_string(), 2);
+        let node = Printf::new(
+            "a={} b={}".to_string(),
+            vec![crate::ast::PortType::Dyn; 2],
+            2,
+        );
         let mut out = [Value::None];
         node.eval(&[Value::U64(1), Value::U64(2)], &mut out);
         assert_eq!(out[0].as_str(), "a=1 b=2");
@@ -483,7 +554,11 @@ mod tests {
     fn printf_no_placeholders_still_renders() {
         // Edge: a format with no placeholders. The result is
         // the literal string.
-        let node = Printf::new("static text".to_string(), 0);
+        let node = Printf::new(
+            "static text".to_string(),
+            vec![crate::ast::PortType::Dyn; 0],
+            0,
+        );
         let mut out = [Value::None];
         node.eval(&[], &mut out);
         assert_eq!(out[0].as_str(), "static text");

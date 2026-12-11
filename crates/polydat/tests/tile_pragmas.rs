@@ -7,7 +7,7 @@
 //! written in, a program or a module body, as a `for` body does. Each
 //! case compiles on every engine a tile renders on.
 
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile_logged};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::{Engine, JitMode, Provenance};
 
@@ -29,7 +29,7 @@ fn engines() -> Vec<Engine> {
 /// `engine`, or the compile error.
 fn guards(source: &str, engine: Engine) -> Result<usize, String> {
     let mut log = CompileEventLog::new();
-    compile_polydat_with_engine(source, engine, &CompileOptions::default(), Some(&mut log))
+    compile_logged(source, &CompileOptions::default().engine(engine), &mut log)
         .map_err(|e| e.to_string())?;
     Ok(log
         .events()

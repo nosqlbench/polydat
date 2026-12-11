@@ -13,7 +13,7 @@
 //! that changes the word (`bool` to `f64`) keeps its node.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// The interpreter under each cone mode, the closure tier and native in
@@ -98,12 +98,12 @@ const WIDENED_OUTPUTS: [&str; 10] = [
 #[test]
 fn every_engine_reads_a_free_widening_and_follows_its_producer() {
     for engine in engines() {
-        let mut k: Box<dyn Kernel> = compile_polydat_with(WIDENED, engine)
+        let mut k: Box<dyn Kernel> = compile(WIDENED, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{WIDENED}"));
         let mut fb = true;
         let mut a = [3u64, 300, 70000];
         for cycle in 0..6u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             if cycle >= 3 {
                 // From the fourth cycle on, the externs move too.
                 fb = cycle % 2 == 0;
@@ -142,9 +142,9 @@ fn a_none_producer_reads_as_none_through_a_free_widening() {
         if matches!(engine, Engine::PureNative(_)) {
             continue;
         }
-        let mut k: Box<dyn Kernel> =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[5]);
+        let mut k: Box<dyn Kernel> = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        k.put_coordinates(&[5]);
         for name in ["u_8", "u_c", "u_b", "i_8", "i_c"] {
             assert_eq!(k.pull(name), Value::None, "{engine}: `{name}`");
         }
@@ -184,8 +184,8 @@ const FREE_ADAPTERS: [&str; 8] = [
 #[test]
 fn no_engine_runs_a_node_for_a_free_widening() {
     for engine in engines() {
-        let k: Box<dyn Kernel> =
-            compile_polydat_with(WIDENED, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k: Box<dyn Kernel> = compile(WIDENED, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         let functions: Vec<&str> = regions
             .regions
@@ -228,8 +228,8 @@ fn a_bool_read_as_f64_keeps_its_node() {
                x := mod(cycle, 4)\n\
                f := f64_add(x > 1, 0.5)\n";
     for engine in engines() {
-        let mut k: Box<dyn Kernel> =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k: Box<dyn Kernel> = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let functions: Vec<String> = k
             .regions()
             .regions
@@ -241,7 +241,7 @@ fn a_bool_read_as_f64_keeps_its_node() {
             "{engine}: no `__bool_to_f64` node: {functions:?}"
         );
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let want = if cycle % 4 > 1 { 1.5 } else { 0.5 };
             assert_eq!(k.pull("f"), Value::F64(want), "{engine}: cycle {cycle}");
         }
@@ -252,10 +252,10 @@ fn a_bool_read_as_f64_keeps_its_node() {
 /// a `TypeWidening` for each free widening, with no node behind it.
 #[test]
 fn the_compile_log_reports_each_free_widening() {
-    use polydat::dsl::compile::compile_polydat_interpreter_with_log;
+    use polydat::dsl::compile::compile_interpreter_logged;
     use polydat::dsl::events::{CompileEvent, CompileEventLog};
     let mut log = CompileEventLog::new();
-    compile_polydat_interpreter_with_log(WIDENED, &mut log).expect("compiles");
+    compile_interpreter_logged(WIDENED, &CompileOptions::default(), &mut log).expect("compiles");
     let mut widenings: Vec<(String, String, String)> = log
         .events()
         .iter()

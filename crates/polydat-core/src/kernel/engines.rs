@@ -789,9 +789,25 @@ pub(crate) fn next_failure_id() -> u64 {
 /// previously installed hook unless the current thread is inside
 /// the wrapped node eval, in which case it stays quiet: the panic is
 /// about to be caught and reported, enriched, by the engine.
+///
+/// The hook is installed on the first armed eval; every later eval
+/// pays only the inlined "already installed" test, and the install
+/// itself stays out of the read path.
+#[inline]
 fn install_eval_panic_hook() {
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| {
+    if !EVAL_PANIC_HOOK.is_completed() {
+        install_eval_panic_hook_cold();
+    }
+}
+
+/// Whether [`install_eval_panic_hook`] has installed the hook.
+static EVAL_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
+/// The one-time install behind [`install_eval_panic_hook`].
+#[cold]
+#[inline(never)]
+fn install_eval_panic_hook_cold() {
+    EVAL_PANIC_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if EVAL_PANIC_CAPTURE.with(|c| c.get()) {
@@ -824,6 +840,7 @@ pub(crate) struct EvalPanicCaptureGuard {
 }
 
 impl EvalPanicCaptureGuard {
+    #[inline]
     pub(crate) fn arm() -> Self {
         install_eval_panic_hook();
         let prev = EVAL_PANIC_CAPTURE.with(|c| c.replace(true));
@@ -832,6 +849,7 @@ impl EvalPanicCaptureGuard {
 }
 
 impl Drop for EvalPanicCaptureGuard {
+    #[inline]
     fn drop(&mut self) {
         EVAL_PANIC_CAPTURE.with(|c| c.set(self.prev));
     }
@@ -1754,12 +1772,12 @@ impl PolydatState {
     /// `Value::Reg128` under its declared lane view. Each coordinate
     /// written is a change, with no comparison of values. Values past
     /// the coordinates are not written: an extern is set by name.
-    pub(crate) fn set_inputs(&mut self, coords: &[u64]) {
+    pub(crate) fn put_coordinates(&mut self, coords: &[u64]) {
         self.write_coordinates(coords);
     }
 
     /// Write the coordinates: what construction does to seed a state's
-    /// folded constants. A host's write is [`Self::set_inputs`].
+    /// folded constants. A host's write is [`Self::put_coordinates`].
     pub(crate) fn seed_inputs(&mut self, coords: &[u64]) {
         self.write_coordinates(coords);
     }
@@ -1778,7 +1796,7 @@ impl PolydatState {
 
     /// Write `coords` one value per coordinate, by index: the flat form
     /// of a program with no register coordinate, whose caller knows it
-    /// has none (`PolydatKernel::set_inputs`, by its program). A value
+    /// has none (`PolydatKernel::put_coordinates`, by its program). A value
     /// past the coordinates is not written.
     #[inline]
     pub(crate) fn write_indexed(&mut self, coords: &[u64]) {
@@ -1907,7 +1925,7 @@ impl PolydatState {
     /// strategy carried by `PolydatState`; it's the write-side
     /// half of the engine's dirty-tracking. The test build's
     /// `ProvScanState` implements a different strategy, the one this
-    /// is measured against; see its `set_inputs`.
+    /// is measured against; see its `put_coordinates`.
     ///
     /// This is the raw write: a slot's own register takes any value,
     /// with no type check, and the typed write is
@@ -2282,7 +2300,7 @@ impl PolydatState {
 
 /// Polydat evaluation engine using provenance bitmask scanning.
 ///
-/// On `set_inputs()`, scans ALL nodes and checks each node's
+/// On `put_coordinates()`, scans ALL nodes and checks each node's
 /// provenance bitmask against the changed-inputs mask.
 /// O(all_nodes) per input change regardless of how many changed.
 ///
@@ -2329,10 +2347,10 @@ impl ProvScanState {
     }
 
     /// Put the leading coordinates from their flat form, as
-    /// the interpreter kernel's `set_inputs` does, and invalidate the nodes any
+    /// the interpreter kernel's `put_coordinates` does, and invalidate the nodes any
     /// of them reaches. Volatile nodes are re-armed by the read, not
     /// here. Values past the coordinates are not written.
-    pub(crate) fn set_inputs(&mut self, coords: &[u64]) {
+    pub(crate) fn put_coordinates(&mut self, coords: &[u64]) {
         let mut mask = crate::kernel::ProvMask::empty();
         // The write is the signal: the mask takes every coordinate
         // written, whatever its value.
@@ -2375,7 +2393,7 @@ impl ProvScanState {
 #[cfg(test)]
 mod provscan_tests {
     use super::*;
-    use crate::dsl::compile::compile_polydat_interpreter;
+    use crate::dsl::compile::{CompileOptions, compile_interpreter};
     use crate::kernel::Kernel;
 
     /// Every order of one register coordinate among two `u64` ones.
@@ -2430,13 +2448,14 @@ mod provscan_tests {
             Bits128([0x8000_0000_7fff_ffff, 0x0123_4567_89ab_cdef]),
         ];
         for order in ORDERS {
-            let mut kernel = compile_polydat_interpreter(&source(order)).expect("builds");
+            let mut kernel =
+                compile_interpreter(&source(order), &CompileOptions::default()).expect("builds");
             let program = kernel.program().clone();
             let mut scan = program.create_provscan_state();
             for (i, word) in (0u64..).zip(words) {
                 let coords = flat(order, 5 + i, 6 - i, word);
-                Kernel::set_inputs(&mut kernel, &coords);
-                scan.set_inputs(&coords);
+                Kernel::put_coordinates(&mut kernel, &coords);
+                scan.put_coordinates(&coords);
                 for name in OUTPUTS {
                     assert_eq!(
                         scan.pull(&program, name),
@@ -2464,15 +2483,15 @@ mod provscan_tests {
     #[test]
     fn the_provenance_scan_state_writes_only_coordinates() {
         let source = "input a: u64\nextern e: u64 = 7\nout := e\n";
-        let mut kernel = compile_polydat_interpreter(source).expect("builds");
+        let mut kernel = compile_interpreter(source, &CompileOptions::default()).expect("builds");
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Kernel::set_inputs(&mut kernel, &[1, 2]);
+            Kernel::put_coordinates(&mut kernel, &[1, 2]);
         }));
         assert!(refused.is_err(), "a list longer than the coordinates");
         assert_eq!(Kernel::pull(&mut kernel, "out"), Value::U64(7));
         let program = kernel.program().clone();
         let mut scan = program.create_provscan_state();
-        scan.set_inputs(&[1, 2]);
+        scan.put_coordinates(&[1, 2]);
         assert_eq!(scan.pull(&program, "out"), &Value::U64(7));
     }
 
@@ -2493,14 +2512,15 @@ mod provscan_tests {
                 source.push_str(&format!("h{i} := mul(h{}, 3)\n", i - 1));
             }
             source.push_str(&format!("out := h{}\n", depth - 1));
-            let mut kernel = compile_polydat_interpreter(&source).expect("builds");
+            let mut kernel =
+                compile_interpreter(&source, &CompileOptions::default()).expect("builds");
             let program = kernel.program().clone();
             let mut scan = program.create_provscan_state();
 
             let start = std::time::Instant::now();
             let mut dependent = 0u64;
             for cycle in 0..CYCLES {
-                Kernel::set_inputs(&mut kernel, &[cycle]);
+                Kernel::put_coordinates(&mut kernel, &[cycle]);
                 dependent = dependent.wrapping_add(kernel.pull_ref("out").as_u64());
             }
             let dependent_ns = start.elapsed().as_nanos() as f64 / CYCLES as f64;
@@ -2508,7 +2528,7 @@ mod provscan_tests {
             let start = std::time::Instant::now();
             let mut scanned = 0u64;
             for cycle in 0..CYCLES {
-                scan.set_inputs(&[cycle]);
+                scan.put_coordinates(&[cycle]);
                 scanned = scanned.wrapping_add(scan.pull(&program, "out").as_u64());
             }
             let scan_ns = start.elapsed().as_nanos() as f64 / CYCLES as f64;
@@ -2688,9 +2708,10 @@ mod cell_tests {
     /// after that finds nothing moved and evaluates nothing.
     #[test]
     fn an_interpreter_s_own_write_to_a_cell_is_seen() {
-        let mut k = crate::dsl::compile::compile_polydat_with(
+        let mut k = crate::dsl::compile::compile(
             "input cycle: u64\nshared s := 0\ny := u64_add(s, 1)\n",
-            crate::Engine::Interpreter(crate::JitMode::Off),
+            &crate::dsl::compile::CompileOptions::default()
+                .engine(crate::Engine::Interpreter(crate::JitMode::Off)),
         )
         .unwrap();
         k.set_input("s", Value::U64(5)).unwrap();

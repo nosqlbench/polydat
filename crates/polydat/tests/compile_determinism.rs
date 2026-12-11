@@ -9,7 +9,7 @@
 //! from one compile to the next, so the same output of the same cone
 //! had a different port in each (engines.md §2).
 
-use polydat::dsl::compile::compile_polydat_interpreter;
+use polydat::dsl::compile::{CompileOptions, compile_interpreter};
 
 /// A program whose one cone has several named outputs.
 const MIXED: &str = "input cycle: u64\n\
@@ -21,7 +21,8 @@ const MIXED: &str = "input cycle: u64\n\
 
 /// The nodes of the compiled program, and where each output is.
 fn layout(src: &str) -> (Vec<String>, Vec<(String, usize, usize)>) {
-    let kernel = compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let kernel = compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     let program = kernel.program();
     let nodes = (0..program.node_count())
         .map(|i| program.node_meta(i).name.clone())

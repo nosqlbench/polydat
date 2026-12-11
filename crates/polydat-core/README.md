@@ -29,22 +29,19 @@ polydat-nodes = "0.15"
 ```
 
 ```rust
-use polydat_core::dsl::compile_polydat_with;
+use polydat_core::dsl::{CompileOptions, compile};
 use polydat_core::{Engine, Provenance};
 
 fn main() -> Result<(), polydat_core::KernelError> {
     // Linking the node library is what makes `hash` callable.
     let _ = &polydat_nodes::hash::Hash::new;
 
-    let mut kernel = compile_polydat_with(
-        r#"
+    let mut kernel = compile(r#"
             input cycle: u64
             id := mod(hash(cycle), 1000)
-        "#,
-        Engine::Closures(Provenance::PushPull),
-    )?;
+        "#, &CompileOptions::default().engine(Engine::Closures(Provenance::PushPull)))?;
 
-    kernel.set_inputs(&[7]);
+    kernel.put_coordinates(&[7]);
     println!("{}", kernel.pull("id").as_u64());
     Ok(())
 }

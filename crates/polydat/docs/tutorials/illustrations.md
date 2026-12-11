@@ -36,15 +36,15 @@ does, the example is the source of truth.
 ## From the Polydat DSL
 
 ```rust
-use polydat::dsl::compile_polydat_kernel;
+use polydat::dsl::compile;
 
-let mut kernel = compile_polydat_kernel(r#"
+let mut kernel = compile(r#"
     input cycle: u64
     hashed := hash(cycle)
     user_id := mod(hashed, 1000000)
-"#).unwrap();
+"#, &CompileOptions::default()).unwrap();
 
-kernel.set_inputs(&[42]);
+kernel.put_coordinates(&[42]);
 let user_id = kernel.pull("user_id").as_u64();
 assert!(user_id < 1_000_000);
 ```
@@ -63,8 +63,8 @@ asm.add_node("hashed", Box::new(Hash::new()), vec![WireRef::input("cycle")]);
 asm.add_node("user_id", Box::new(Mod::new(1_000_000)), vec![WireRef::node("hashed")]);
 asm.add_output("user_id", WireRef::node("user_id"));
 
-let mut kernel = asm.compile_kernel().unwrap();
-kernel.set_inputs(&[42]);
+let mut kernel = asm.compile(polydat::Engine::default()).unwrap();
+kernel.put_coordinates(&[42]);
 assert!(kernel.pull("user_id").as_u64() < 1_000_000);
 ```
 
@@ -84,7 +84,7 @@ nodes by name, forming directed edges. The compiler topologically
 sorts the result and refuses cycles.
 
 ```rust
-let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
+let mut kernel = polydat::dsl::compile(r#"
     input cycle: u64
 
     // Decompose one coordinate into two dimensions (device, reading).
@@ -98,9 +98,9 @@ let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
     // Convert each independent stream into a unit-interval quantile.
     q_temp := unit_interval(h_temp)
     q_humid := unit_interval(h_humid)
-"#).expect("compile failed");
+"#, &polydat::dsl::CompileOptions::default()).expect("compile failed");
 
-kernel.set_inputs(&[12_345]);
+kernel.put_coordinates(&[12_345]);
 // device=45, reading=123, q_temp=0.019101, q_humid=0.155169
 ```
 
@@ -124,10 +124,10 @@ distinct, reproducible variates in parallel. Each thread gets its own
 kernel, and the program is shared through an `Arc`.
 
 ```rust
-let kernel = polydat::dsl::compile_polydat_kernel(r#"
+let kernel = polydat::dsl::compile(r#"
     input cycle: u64
     user_id := mod(hash(cycle), 1000000)
-"#).unwrap();
+"#, &polydat::dsl::CompileOptions::default()).unwrap();
 
 let program = kernel.into_program();
 
@@ -137,7 +137,7 @@ let results: Vec<u64> = std::thread::scope(|s| {
         let program = program.clone();
         s.spawn(move || {
             let mut kernel = program.create_kernel();
-            kernel.set_inputs(&[42]);
+            kernel.put_coordinates(&[42]);
             kernel.pull("user_id").as_u64()
         })
     }).collect();
@@ -161,19 +161,15 @@ calls them by name as if they were built in.
 let stdlib = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     .join("..").join("polydat-core").join("stdlib");
 
-let mut kernel = polydat::dsl::compile_polydat_kernel_with_options(
-    r#"
+let mut kernel = polydat::dsl::compile(r#"
         input cycle: u64
         // `hashed_id` comes from the embedded standard library.
         uid := hashed_id(cycle, 1000000)
-    "#,
-    &CompileOptions {
+    "#, &CompileOptions {
         lib_paths: vec![stdlib],   // a directory of modules, searched first
         context: "library example".into(),
         ..CompileOptions::default() // no source directory, every output, not strict
-    },
-    None,
-).expect("compile failed");
+    }).expect("compile failed");
 ```
 
 `hashed_id` comes from the embedded standard library and needs no path;
@@ -196,15 +192,15 @@ keeps its type until the host reads it through a typed accessor or a
 ```rust
 use polydat::ast::Value;
 
-let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
+let mut kernel = polydat::dsl::compile(r#"
     input cycle: u64
     n := mod(hash(cycle), 1000)             // u64
     p := unit_interval(hash(cycle))         // f64 in [0.0, 1.0)
     label := number_to_words(n)             // Str
     is_big := u64_gt(n, 500)                // bool
-"#).unwrap();
+"#, &polydat::dsl::CompileOptions::default()).unwrap();
 
-kernel.set_inputs(&[42]);
+kernel.put_coordinates(&[42]);
 match kernel.pull("n")      { Value::U64(_) => {}, _ => unreachable!() }
 match kernel.pull("p")      { Value::F64(_) => {}, _ => unreachable!() }
 match kernel.pull("label")  { Value::Str(_) => {}, _ => unreachable!() }
@@ -233,13 +229,13 @@ is useful when you want "100 devices × N readings" but have only one
 cycle counter to drive everything.
 
 ```rust
-let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
+let mut kernel = polydat::dsl::compile(r#"
     input cycle: u64
     (device, reading) := mixed_radix(cycle, 100, 0)
-"#).unwrap();
+"#, &polydat::dsl::CompileOptions::default()).unwrap();
 
 for cycle in [0u64, 1, 99, 100, 49_999, 50_000] {
-    kernel.set_inputs(&[cycle]);
+    kernel.put_coordinates(&[cycle]);
     let d = kernel.pull("device").as_u64();
     let r = kernel.pull("reading").as_u64();
     println!("cycle={cycle} → device={d} reading={r}");
@@ -281,11 +277,11 @@ spec and the size of the domain, resolves the spec, and returns the
 list of intervals as a value:
 
 ```rust
-let mut k = compile_polydat_kernel(r#"
+let mut k = compile(r#"
     input cycle: u64
     parts := partitions("20%,30%,*", 1000000)
-"#).expect("compile");
-k.set_inputs(&[0]);
+"#, &CompileOptions::default()).expect("compile");
+k.put_coordinates(&[0]);
 let list = k.pull("parts").as_partition_list().expect("list").clone();
 for p in list.0.iter() {
     println!("p{}  [{:>7}, {:>7})  {:>6} ordinals", p.idx, p.start_ord, p.end_ord, p.end_ord - p.start_ord);
@@ -308,7 +304,7 @@ Both work the same way on all four engines. This example performs the
 step for fiber 1:
 
 ```rust
-let mut k = compile_polydat_kernel(r#"
+let mut k = compile(r#"
     input cycle: u64
     cursor q = range(0, 1000000) over "20%,30%,*"
     start := q.cursor.start_ordinal
@@ -317,7 +313,7 @@ let mut k = compile_polydat_kernel(r#"
     slot  := mod_in(cycle, q.cursor)
     row   := mod(hash(slot), 1000000)
     sub   := subdivide(q.cursor, 4)
-"#).expect("compile2");
+"#, &CompileOptions::default()).expect("compile2");
 
 // The host resolves the `over` spec and hands fiber 1 its partition.
 let schema = k.cursor_schemas()[0].clone();
@@ -325,7 +321,7 @@ let parts = cursor_over_partitions_on(k.as_mut(), &schema).expect("resolve");
 k.set_cursor("q", &parts[1]).expect("narrow");
 
 for cycle in [0u64, 1, 299_999, 300_000] {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     // ... pull start, end, size, slot, row
 }
 ```
@@ -420,16 +416,16 @@ with the same `for` keyword applied to a bound producer, as `corners`
 and `sampled` are below.
 
 ```rust
-let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
+let mut kernel = polydat::dsl::compile(r#"
     input cycle: u64
 
     base    := for k in 1..4, limit in 10,20,30
     corners := for base where {k} == 1 || {k} == 3
     sampled := for base order halton/4
     label   := "plan: {base}"
-"#).expect("compile failed");
+"#, &polydat::dsl::CompileOptions::default()).expect("compile failed");
 
-kernel.set_inputs(&[0]);
+kernel.put_coordinates(&[0]);
 println!("{}", kernel.pull("label").as_str());
 for name in ["base", "corners", "sampled"] {
     let value = kernel.pull(name);
@@ -471,14 +467,14 @@ cardinality the producer reports and the values it yields:
 ```rust
 for call in ["fib(8)", "fib_until(50)", /* ... */ "log_steps(0, 10, 3)", "fib(94)"] {
     let src = format!("input cycle: u64\ns := for x in {call}\n");
-    let mut kernel = match polydat::dsl::compile_polydat_kernel(&src) {
+    let mut kernel = match polydat::dsl::compile(&src, &polydat::dsl::CompileOptions::default()) {
         Ok(kernel) => kernel,
         Err(e) => {
             println!("{call:<30} error: {e}");
             continue;
         }
     };
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let value = kernel.pull("s");
     let producer = value.as_streamer().expect("a producer");
     // ... print producer.cardinality() and the values of its stream
@@ -520,7 +516,7 @@ passed in. A cursor declared `over` an element is narrowed for each
 activation, and its slice sets how many cycles the activation runs.
 
 ```rust
-let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
+let mut kernel = polydat::dsl::compile(r#"
     input cycle: u64
     extern total: u64 = 1000
     base := hash(cycle)
@@ -530,8 +526,8 @@ let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
         row  := mod_in(cycle, rows.cursor)
         v    := u64_add(u64_mul(row, scale), base)
     }
-"#).expect("compile failed");
-kernel.set_inputs(&[7]);
+"#, &polydat::dsl::CompileOptions::default()).expect("compile failed");
+kernel.put_coordinates(&[7]);
 
 let stream = kernel.traverse(0).expect("open traversal");
 // The body compiles for the engine on the first activation; every
@@ -542,7 +538,7 @@ let built_before = ledger.programs();
 for index in 0..stream.len() {
     let mut act = stream.activation(index).expect("activation");
     let slice = act.cursor.clone().expect("cursor slice");
-    let scale = act.coord("scale").unwrap().as_u64();
+    let scale = act.binding("scale").unwrap().as_u64();
     let kernel = act.cycle(0);
     // ... print index, slice, scale, cycle count, row, v
 }
@@ -580,15 +576,15 @@ the graph and renders per cycle as a string wire, with the encoding
 deciding how each hole is written.
 
 ```rust
-let mut kernel = compile_polydat_kernel(r#"
+let mut kernel = compile(r#"
     input cycle: u64
     base := cycle * 100
     tile samples : json := {
         "base": ${base},
         "points": [ @for i in 0..3 { {"i": ${i}, "v": ${base + i}} } ]
     }
-"#).unwrap();
-kernel.set_inputs(&[2]);
+"#, &CompileOptions::default()).unwrap();
+kernel.put_coordinates(&[2]);
 println!("{}", kernel.pull("samples").as_str());
 ```
 
@@ -615,17 +611,13 @@ same compiled function, applied in a different context at each call.
 let stdlib = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     .join("..").join("polydat-core").join("stdlib");
 
-let mut kernel = polydat::dsl::compile_polydat_kernel_with_options(
-    r#"
+let mut kernel = polydat::dsl::compile(r#"
         input cycle: u64
         (tenant, device) := mixed_radix(cycle, 100, 0)
         // Same compiled function, two layered call sites.
         tenant_id := hashed_id(tenant, 10000)
         device_id := hashed_id(device, 10000)
-    "#,
-    &CompileOptions { lib_paths: vec![stdlib], context: "context layering".into(), ..CompileOptions::default() },
-    None,
-).expect("compile failed");
+    "#, &CompileOptions::default().lib_paths(vec![stdlib]).context("context layering")).expect("compile failed");
 ```
 
 Within one polydat program, composition happens in a single file, as
@@ -645,7 +637,7 @@ wire — useful for one-line derivations where naming the intermediate
 would just be noise.
 
 ```rust
-let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
+let mut kernel = polydat::dsl::compile(r#"
     input cycle: u64
 
     // Nested expressions — no named intermediates needed.
@@ -657,7 +649,7 @@ let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
     // Inline conditional via select_u64(cond, then, else): a `bool`
     // condition builds its `select_u64_on_bool` form.
     bucket := select_u64(u64_lt(user_id, 500000), 0, 1)
-"#).unwrap();
+"#, &polydat::dsl::CompileOptions::default()).unwrap();
 ```
 
 Sample output (from the runnable example):

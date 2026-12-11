@@ -17,7 +17,8 @@
 //! - Edge cases and error handling
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_interpreter;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile_interpreter;
 use polydat::iteration::source::{DataSourceFactory, RangeSourceFactory, SourceItem};
 use polydat::kernel::Kernel as _;
 use std::sync::Arc;
@@ -111,7 +112,7 @@ fn vectordata_source_rejects_unknown_facet() {
     // error before compilation hits any vectordata I/O.
     let src = r#"cursor row = vectordata_source("example", "label_00", "bogus")
 id := row.ordinal"#;
-    let err = compile_polydat_interpreter(src).unwrap_err();
+    let err = compile_interpreter(src, &CompileOptions::default()).unwrap_err();
     assert!(
         err.to_string().contains("facet must be") && err.to_string().contains("bogus"),
         "expected facet validation error, got: {err}",
@@ -123,7 +124,7 @@ id := row.ordinal"#;
 fn vectordata_source_rejects_non_string_args() {
     let src = r#"cursor row = vectordata_source(42, "label_00", "base")
 id := row.ordinal"#;
-    let err = compile_polydat_interpreter(src).unwrap_err();
+    let err = compile_interpreter(src, &CompileOptions::default()).unwrap_err();
     assert!(
         err.to_string().contains("string literal"),
         "expected string-literal error, got: {err}",
@@ -137,7 +138,7 @@ fn vectordata_source_requires_three_args() {
     // string-literal error rather than panic on out-of-bounds args.
     let src = r#"cursor row = vectordata_source("example", "label_00")
 id := row.ordinal"#;
-    let err = compile_polydat_interpreter(src).unwrap_err();
+    let err = compile_interpreter(src, &CompileOptions::default()).unwrap_err();
     assert!(
         err.to_string().contains("string literal") || err.to_string().contains("facet"),
         "expected validation error, got: {err}",
@@ -150,7 +151,7 @@ fn vectordata_base_rejects_non_string_args() {
     // Facet-baked shortcut: only dataset + profile required.
     let src = r#"cursor row = vectordata_base("example", 7)
 id := row.ordinal"#;
-    let err = compile_polydat_interpreter(src).unwrap_err();
+    let err = compile_interpreter(src, &CompileOptions::default()).unwrap_err();
     assert!(
         err.to_string().contains("string literal"),
         "expected string-literal error, got: {err}",
@@ -162,7 +163,7 @@ id := row.ordinal"#;
 fn vectordata_query_requires_two_args() {
     let src = r#"cursor q = vectordata_query("example")
 id := q.ordinal"#;
-    let err = compile_polydat_interpreter(src).unwrap_err();
+    let err = compile_interpreter(src, &CompileOptions::default()).unwrap_err();
     assert!(
         err.to_string().contains("string literal"),
         "expected string-literal error, got: {err}",
@@ -477,7 +478,7 @@ fn cursor_compiles_and_produces_schema() {
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, "r");
@@ -494,7 +495,7 @@ fn cursor_extent_folds_const_function_call() {
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(
@@ -512,7 +513,7 @@ fn cursor_extent_folds_arithmetic_expression() {
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(
         schemas[0].extent,
@@ -528,12 +529,12 @@ fn cursor_projection_wires_into_downstream_nodes() {
         input cycle: u64
         doubled := r.ordinal + r.ordinal
     "#;
-    let mut kernel = compile_polydat_interpreter(src).unwrap();
+    let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     // Set the source projection input (r__ordinal) to 21
     kernel
         .set_input("r__ordinal", Value::U64(21))
         .expect("the cursor's ordinal is a u64 extern");
-    kernel.set_inputs(&[0]); // cycle = 0
+    kernel.put_coordinates(&[0]); // cycle = 0
     let doubled = kernel.pull_ref("doubled").as_u64();
     assert_eq!(doubled, 42); // 21 + 21
 }
@@ -546,7 +547,7 @@ fn multiple_cursors_produce_independent_schemas() {
         input cycle: u64
         sum := a.ordinal + b.ordinal
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 2);
     assert_eq!(schemas[0].name, "a");
@@ -562,7 +563,7 @@ fn cursor_with_non_literal_extent() {
         input cycle: u64
         cursor r = range(0, cycle)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas[0].extent, None);
 }
@@ -574,11 +575,11 @@ fn cursor_projection_feeds_function_call() {
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let mut kernel = compile_polydat_interpreter(src).unwrap();
+    let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     kernel
         .set_input("r__ordinal", Value::U64(42))
         .expect("the cursor's ordinal is a u64 extern");
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let id = kernel.pull_ref("id").as_u64();
     // hash(42) should produce a deterministic non-zero value
     assert!(id != 0);
@@ -599,7 +600,7 @@ fn advancer_targets_correct_cursors() {
         id := hash(base.ordinal)
         unused := hash(cycle)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let program = kernel.program();
 
     let mut factories: HashMap<String, Arc<dyn polydat::iteration::source::DataSourceFactory>> =
@@ -623,7 +624,7 @@ fn advancer_does_not_target_unused_sources() {
         input cycle: u64
         id := hash(base.ordinal)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let program = kernel.program();
 
     let mut factories: HashMap<String, Arc<dyn polydat::iteration::source::DataSourceFactory>> =
@@ -647,7 +648,7 @@ fn advancer_advance_and_exhaust() {
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let program = kernel.program();
 
     let mut factories: HashMap<String, Arc<dyn polydat::iteration::source::DataSourceFactory>> =
@@ -674,7 +675,7 @@ fn advancer_last_items_reflect_position() {
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let program = kernel.program();
 
     let mut factories: HashMap<String, Arc<dyn polydat::iteration::source::DataSourceFactory>> =
@@ -700,7 +701,7 @@ fn advancer_empty_when_no_sources_referenced() {
         input cycle: u64
         id := hash(cycle)
     "#;
-    let kernel = compile_polydat_interpreter(src).unwrap();
+    let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let program = kernel.program();
 
     let factories: HashMap<String, Arc<dyn polydat::iteration::source::DataSourceFactory>> =
@@ -715,20 +716,17 @@ fn advancer_empty_when_no_sources_referenced() {
 
 #[test]
 fn limit_node_compiles_and_clamps_extent() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter};
 
     let src = r#"
         cursor r = range(0, 1000)
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let options = CompileOptions {
-        context: "(test)".into(),
-        cursor_limit: Some(100),
-        ledger: None,
-        ..CompileOptions::default()
-    };
-    let kernel = compile_polydat_interpreter_with_options(src, &options, None).unwrap();
+    let options = CompileOptions::default()
+        .context("(test)")
+        .cursor_limit(100);
+    let kernel = compile_interpreter(src, &options).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 1);
     // Extent should be clamped to 100 (min of 1000 and limit 100)
@@ -737,40 +735,32 @@ fn limit_node_compiles_and_clamps_extent() {
 
 #[test]
 fn limit_node_not_inserted_when_no_limit() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter};
 
     let src = r#"
         cursor r = range(0, 500)
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let options = CompileOptions {
-        context: "(test)".into(),
-        cursor_limit: None,
-        ledger: None,
-        ..CompileOptions::default()
-    };
-    let kernel = compile_polydat_interpreter_with_options(src, &options, None).unwrap();
+    let options = CompileOptions::default().context("(test)");
+    let kernel = compile_interpreter(src, &options).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas[0].extent, Some(500)); // unclamped
 }
 
 #[test]
 fn limit_larger_than_extent_preserves_extent() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter};
 
     let src = r#"
         cursor r = range(0, 50)
         input cycle: u64
         id := hash(r.ordinal)
     "#;
-    let options = CompileOptions {
-        context: "(test)".into(),
-        cursor_limit: Some(1000),
-        ledger: None,
-        ..CompileOptions::default()
-    };
-    let kernel = compile_polydat_interpreter_with_options(src, &options, None).unwrap();
+    let options = CompileOptions::default()
+        .context("(test)")
+        .cursor_limit(1000);
+    let kernel = compile_interpreter(src, &options).unwrap();
     let schemas = kernel.program().cursor_schemas();
     // Limit 1000 > extent 50 → extent stays 50
     assert_eq!(schemas[0].extent, Some(50));

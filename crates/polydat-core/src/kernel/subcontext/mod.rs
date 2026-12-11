@@ -78,7 +78,7 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{CompileOptions, ParentView, SubcontextBuilder};
+pub use builder::{ParentView, SubcontextBuilder};
 pub use error::{ContractViolation, MatterError, SourceContext};
 pub(crate) use kernel::PolydatMatterInner;
 pub use kernel::{Child, PolydatMatter, PolydatMatterBuilder, RootMarker};

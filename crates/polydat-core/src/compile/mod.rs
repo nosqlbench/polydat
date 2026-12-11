@@ -8,7 +8,7 @@
 //! pipeline:
 //!
 //! ```text
-//! PolydatAssembler ──resolve──▶ ResolvedDag ──compile_with(Engine)──┐
+//! PolydatAssembler ──resolve──▶ ResolvedDag ──compile(Engine)──┐
 //!   (fusion, adapters,                                              │
 //!    round-trip lint,          ┌────────────────────────────────────┤
 //!    topo sort)                ▼                  ▼                 ▼
@@ -183,7 +183,7 @@ macro_rules! kernel_accessors {
         /// Read a named output variate after `eval()`. Panics on
         /// Ref2-colored outputs (axiom S2) — use `read_vec_*`.
         #[inline]
-        pub fn get(&self, name: &str) -> u64 {
+        pub fn output_word(&self, name: &str) -> u64 {
             let Some(&slot) = self.core.output_map.get(name) else {
                 crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
             };
@@ -195,7 +195,7 @@ macro_rules! kernel_accessors {
         /// type: a `Ref2` output is copied out through its pair
         /// (compiled_handles.md §4), so the caller never holds a
         /// pointer; a slot that holds `None` reads as `None`.
-        pub fn get_value(&self, name: &str) -> crate::ast::Value {
+        pub fn output_value(&self, name: &str) -> crate::ast::Value {
             self.core.value_of(name)
         }
 
@@ -310,7 +310,7 @@ macro_rules! kernel_accessors {
         }
 
         /// The slot surface's write of the coordinates, in their flat
-        /// form (`SlotKernel::eval_at`, `eval_for_slot`): a put of each
+        /// form (`SlotKernel::eval_coords`, `eval_for_slot`): a put of each
         /// coordinate `coords` reaches, made now. The coordinates the
         /// `Kernel` trait put and no read has applied are applied first,
         /// since this write begins a read; each coordinate written here
@@ -405,7 +405,7 @@ macro_rules! kernel_accessors {
             if self.core.drive.put {
                 self.put_pending();
             }
-            self.eval(&[]);
+            self.eval_coords(&[]);
         }
 
         /// The kernel's externs by name and declared type.
@@ -728,7 +728,7 @@ pub(crate) fn slot_provenance(
 
 /// The coordinates a host set last on a compiled kernel and whether
 /// they have been evaluated: what the [`Kernel`](crate::kernel::Kernel)
-/// trait's `set_inputs` and `pull` keep between calls.
+/// trait's `put_coordinates` and `pull` keep between calls.
 #[derive(Clone, Default)]
 pub(crate) struct Drive {
     /// The coordinates last put together, in their flat form: a word
@@ -750,7 +750,7 @@ impl Drive {
     /// The host put the leading coordinates: they are pending until the
     /// next read applies them. `slots` is how many the kernel has; a
     /// longer list is refused before anything is written
-    /// ([`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)). The
+    /// ([`Kernel::put_coordinates`](crate::kernel::Kernel::put_coordinates)). The
     /// test is made only when the list's length is not the last one's,
     /// which a list that passed it once is not.
     #[inline]
@@ -840,23 +840,26 @@ impl Drive {
 /// `Box<dyn Kernel>` wherever the ordinary surface will do.
 pub trait SlotKernel: crate::kernel::Kernel {
     /// The raw `u64` a named output's slot holds, as it stands: no
-    /// evaluation, no decoding. Panics on a `Ref2` output (axiom S2),
-    /// which has no scalar to read — use a [`SlotReader`]'s
-    /// `vec_*_at` borrows.
-    fn get(&self, name: &str) -> u64;
+    /// evaluation, no decoding. [`SlotReader::word_at`] is the same read
+    /// by a bound position. Panics on a `Ref2` output (axiom S2), which
+    /// has no scalar to read — use a [`SlotReader`]'s `vec_*_at`
+    /// borrows.
+    fn output_word(&self, name: &str) -> u64;
 
-    /// A named output decoded by its port type, a `Ref2` output copied
-    /// out through its pair so the caller never holds a pointer. Reads
-    /// what is there; [`Kernel::pull`](crate::kernel::Kernel::pull)
-    /// evaluates first.
-    fn get_value(&self, name: &str) -> crate::ast::Value;
+    /// A named output as it stands, decoded by its port type, a `Ref2`
+    /// output copied out through its pair so the caller never holds a
+    /// pointer: the output's counterpart of
+    /// [`Kernel::input_value`](crate::kernel::Kernel::input_value).
+    /// Nothing is evaluated; [`Kernel::pull`](crate::kernel::Kernel::pull)
+    /// evaluates the output's cone first.
+    fn output_value(&self, name: &str) -> crate::ast::Value;
 
     /// Set the coordinates and run every step, the whole program in
     /// one call. [`Kernel::eval`](crate::kernel::Kernel::eval) is the
     /// same evaluation over coordinates already written with
-    /// `set_inputs`; this is the form that takes them, which is what a
+    /// `put_coordinates`; this is the form that takes them, which is what a
     /// loop over a coordinate range wants. `coords` is the flat form
-    /// `set_inputs` takes, written into the buffer's leading slots: a
+    /// `put_coordinates` takes, written into the buffer's leading slots: a
     /// `u64` coordinate is one value and a register coordinate two,
     /// its low limb then its high.
     ///
@@ -865,7 +868,7 @@ pub trait SlotKernel: crate::kernel::Kernel {
     /// read applied are applied first, and the trait's record of the
     /// coordinates last put takes each value written, so a later pull
     /// neither applies the value replaced nor reports it.
-    fn eval_at(&mut self, coords: &[u64]);
+    fn eval_coords(&mut self, coords: &[u64]);
 
     /// The buffer slot a named output writes. Sealed: what a
     /// [`SlotReader`] resolves its outputs with.
@@ -874,7 +877,7 @@ pub trait SlotKernel: crate::kernel::Kernel {
     /// The raw `u64` in `slot`. Sealed; panics on a `Ref2` slot.
     fn get_slot(&self, _: crate::kernel::Seal, slot: usize) -> u64;
 
-    /// [`Self::eval_at`], then the raw `u64` in `slot`, evaluating what
+    /// [`Self::eval_coords`], then the raw `u64` in `slot`, evaluating what
     /// `slot` needs. In a mode with the pull-side guard (engines.md
     /// §4.2) the slot is returned as it stands when no input in its
     /// provenance changed since every step last ran, a put through the
@@ -983,15 +986,16 @@ impl<K: SlotKernel + ?Sized> HeldSlotKernel for Box<K> {
 /// ```
 /// use polydat_core::compile::SlotReader;
 ///
-/// let asm = polydat_core::dsl::compile::compile_polydat_to_assembler(
+/// let asm = polydat_core::dsl::compile::compile_to_assembler(
 ///     "input cycle: u64\ninput shard: u64\nlabel := \"{shard}/{cycle}\"\n",
+///     &polydat_core::dsl::compile::CompileOptions::default(),
 /// )?;
 /// let mut kernel = asm.compile_slots(polydat_core::Engine::Closures(
 ///     polydat_core::Provenance::Raw,
 /// ))?;
 /// let mut reads = SlotReader::bind(kernel.as_mut(), &["cycle", "shard"])?;
 /// for cycle in 0..3u64 {
-///     reads.eval(&[cycle, 7]);
+///     reads.eval_coords(&[cycle, 7]);
 ///     assert_eq!(reads.word_at(0), cycle);
 ///     assert_eq!(reads.word_at(1), 7);
 /// }
@@ -1050,16 +1054,16 @@ impl<K: HeldSlotKernel> SlotReader<K> {
         })
     }
 
-    /// [`SlotKernel::eval_at`]: put `coords` and run every step.
+    /// [`SlotKernel::eval_coords`]: put `coords` and run every step.
     #[inline]
-    pub fn eval(&mut self, coords: &[u64]) {
-        self.kernel.slot_kernel_mut().eval_at(coords);
+    pub fn eval_coords(&mut self, coords: &[u64]) {
+        self.kernel.slot_kernel_mut().eval_coords(coords);
     }
 
     /// Put `coords`, evaluate what the output at `position` needs, and
     /// return its raw word: the whole read in one call and one `u64`,
     /// which is what a tier benchmark wants. The put is
-    /// [`SlotKernel::eval_at`]'s. In a mode with the pull-side guard
+    /// [`SlotKernel::eval_coords`]'s. In a mode with the pull-side guard
     /// (engines.md §4.2) the word is returned as it stands when no
     /// input in its provenance changed since every step last ran.
     ///
@@ -1213,14 +1217,14 @@ impl<K: HeldSlotKernel> SlotReader<K> {
 macro_rules! impl_slot_kernel {
     ($ty:ident) => {
         impl crate::compile::SlotKernel for $ty {
-            fn get(&self, name: &str) -> u64 {
-                $ty::get(self, name)
+            fn output_word(&self, name: &str) -> u64 {
+                $ty::output_word(self, name)
             }
-            fn get_value(&self, name: &str) -> crate::ast::Value {
-                $ty::get_value(self, name)
+            fn output_value(&self, name: &str) -> crate::ast::Value {
+                $ty::output_value(self, name)
             }
-            fn eval_at(&mut self, coords: &[u64]) {
-                $ty::eval(self, coords)
+            fn eval_coords(&mut self, coords: &[u64]) {
+                $ty::eval_coords(self, coords)
             }
             fn resolve_output(&self, _: crate::kernel::Seal, name: &str) -> Option<usize> {
                 $ty::resolve_output(self, name)
@@ -1285,7 +1289,7 @@ macro_rules! impl_kernel_trait {
             fn engine(&self) -> crate::compile::select::Engine {
                 self.core.engine
             }
-            fn set_inputs(&mut self, coords: &[u64]) {
+            fn put_coordinates(&mut self, coords: &[u64]) {
                 let slots = self.core.externs.coordinate_slots();
                 self.core.drive.put_all(coords, slots);
             }

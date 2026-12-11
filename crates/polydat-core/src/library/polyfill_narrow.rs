@@ -449,12 +449,12 @@ fn __i16_to_string(n: i16) -> String {
     n.to_string()
 }
 
-/// The text of an `f16`: the text of the `f64` holding its number, its
-/// exact widening, as every text of a narrow float is (type_system.md
-/// §3.5); whole numbers keep a `.0`.
+/// The text of an `f16`: the shortest text that reads back as the same
+/// `f16`, as every text of a narrow float is (type_system.md §3.5);
+/// whole numbers keep a `.0`, and the `f16` nearest 0.1 is `0.1`.
 #[crate::polydat_node(category = Conversions)]
 fn __f16_to_string(f: half::f16) -> String {
-    crate::library::support::float_text::shortest_string(f.to_f64())
+    crate::library::support::float_text::shortest_f16_string(f)
 }
 
 // =================================================================
@@ -609,7 +609,7 @@ fn __i16_to_json(n: i16) -> Arc<serde_json::Value> {
 
 #[crate::polydat_node(category = Conversions)]
 fn __f16_to_json(f: half::f16) -> Arc<serde_json::Value> {
-    Arc::new(crate::ast::float_json(f.to_f64()))
+    Arc::new(crate::ast::f16_json(f))
 }
 
 #[crate::polydat_node(category = Conversions)]

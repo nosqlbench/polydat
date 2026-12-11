@@ -15,7 +15,7 @@
 //! row per run onto a thread-local buffer.
 
 use polydat::ast::{PortType, SliceArc, Value};
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::{Accessor, Assigner, ReadError};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -69,7 +69,7 @@ fn rows() -> Vec<String> {
 
 fn build(source: &str, engine: Engine) -> Box<dyn Kernel> {
     let _ = rows();
-    compile_polydat_with(source, engine)
+    compile(source, &CompileOptions::default().engine(engine))
         .unwrap_or_else(|e| panic!("{engine} builds: {e}\n{source}"))
 }
 
@@ -100,12 +100,12 @@ fn vector(seed: f32) -> Value {
 fn script(k: &mut dyn Kernel, step: usize, vectors: bool) {
     match step {
         0 => {
-            k.set_inputs(&[1, 2]);
+            k.put_coordinates(&[1, 2]);
             if vectors {
                 k.set_input("v", vector(1.0)).expect("v takes a vec_f32");
             }
         }
-        1 => k.set_inputs(&[7, 9]),
+        1 => k.put_coordinates(&[7, 9]),
         2 => {
             Assigner::bind(&mut *k, &["other"], &[], &[])
                 .expect("a coordinate")
@@ -120,7 +120,7 @@ fn script(k: &mut dyn Kernel, step: usize, vectors: bool) {
             }
         }
         5 => {}
-        _ => k.set_inputs(&[8, 9]),
+        _ => k.put_coordinates(&[8, 9]),
     }
 }
 
@@ -160,7 +160,7 @@ fn an_accessor_reads_what_pull_returns_by_name() {
                         "{engine}: step {step}: {name} against the interpreter"
                     );
                     assert_eq!(
-                        accessor.read_at(position),
+                        accessor.pull_at(position),
                         row[position],
                         "{engine}: step {step}: {name} read alone"
                     );
@@ -179,7 +179,7 @@ fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
     for engine in engines() {
         let mut k = build(NUMBERS, engine);
         let k = k.as_mut();
-        k.set_inputs(&[3, 4]);
+        k.put_coordinates(&[3, 4]);
         for name in ["n", "f", "m", "t"] {
             let output = k.output(name).expect("an output");
             assert_eq!(
@@ -190,7 +190,7 @@ fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
             assert_eq!(Some(output.port_type()), k.output_type(name), "{engine}");
             let by_position = polydat::kernel::Accessor::bind(&mut *k, &[name])
                 .expect("an output")
-                .read_at(0);
+                .pull_at(0);
             assert_eq!(by_position, k.pull(name), "{engine}: {name}");
         }
         assert_eq!(
@@ -243,14 +243,14 @@ fn a_volatile_step_shared_by_two_outputs_runs_once_per_set_read() {
         let mut k = build(SOURCE, engine);
         let mut accessor = Accessor::bind(k.as_mut(), &["a", "b"]).expect("its outputs");
         let mut row = Vec::new();
-        accessor.kernel().set_inputs(&[1]);
+        accessor.kernel().put_coordinates(&[1]);
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["t"], "{engine}: the first read of the set");
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["t"], "{engine}: a second read, nothing written");
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["t"], "{engine}: a third");
-        accessor.kernel().set_inputs(&[2]);
+        accessor.kernel().put_coordinates(&[2]);
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["t"], "{engine}: a read after a put");
         assert_eq!(row.len(), 2, "{engine}");
@@ -267,8 +267,8 @@ fn a_volatile_step_shared_by_two_outputs_runs_once_per_set_read() {
         k.pull("b");
         assert_eq!(rows(), ["t", "t"], "{engine}: two pulls");
         let mut accessor = Accessor::bind(k.as_mut(), &["a", "b"]).expect("its outputs");
-        accessor.read_at(0);
-        accessor.read_at(1);
+        accessor.pull_at(0);
+        accessor.pull_at(1);
         assert_eq!(rows(), ["t", "t"], "{engine}: two reads by position");
     }
 }
@@ -286,13 +286,13 @@ fn a_side_channel_in_the_union_runs_once_after_a_put() {
         let mut k = build(SOURCE, engine);
         let mut accessor = Accessor::bind(k.as_mut(), &["a", "b"]).expect("its outputs");
         let mut row = Vec::new();
-        accessor.kernel().set_inputs(&[1, 2]);
+        accessor.kernel().put_coordinates(&[1, 2]);
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["x", "y"], "{engine}: the first read");
         accessor.pull_into(&mut row);
         assert_eq!(rows(), [] as [&str; 0], "{engine}: read again");
 
-        accessor.kernel().set_inputs(&[3, 4]);
+        accessor.kernel().put_coordinates(&[3, 4]);
         accessor.pull_into(&mut row);
         assert_eq!(rows(), ["x", "y"], "{engine}: both put");
         accessor.pull_into(&mut row);
@@ -323,14 +323,14 @@ fn an_output_outside_the_set_is_not_evaluated() {
         // A set of one output.
         let mut one = Accessor::bind(k.as_mut(), &["p"]).expect("its output");
         let mut row = Vec::new();
-        one.kernel().set_inputs(&[1, 2]);
+        one.kernel().put_coordinates(&[1, 2]);
         one.pull_into(&mut row);
         assert_eq!(rows(), ["p"], "{engine}: a set of one");
         assert_eq!(row.len(), 1, "{engine}");
 
         // A set of two leaves the third.
         let mut two = Accessor::bind(k.as_mut(), &["r", "p"]).expect("its outputs");
-        two.kernel().set_inputs(&[3, 4]);
+        two.kernel().put_coordinates(&[3, 4]);
         two.pull_into(&mut row);
         assert_eq!(rows(), ["p", "r"], "{engine}: a set of two");
         k.pull("q");
@@ -340,7 +340,7 @@ fn an_output_outside_the_set_is_not_evaluated() {
         let names = k.output_names();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut all = Accessor::bind(k.as_mut(), &names).expect("every output");
-        all.kernel().set_inputs(&[5, 6]);
+        all.kernel().put_coordinates(&[5, 6]);
         all.pull_into(&mut row);
         assert_eq!(rows(), ["p", "q", "r"], "{engine}: every output");
         assert_eq!(row.len(), names.len(), "{engine}");
@@ -357,7 +357,7 @@ fn an_output_outside_the_set_is_not_evaluated() {
 
         // A set of none reads nothing and runs nothing.
         let mut none = Accessor::bind(k.as_mut(), &[]).expect("no outputs");
-        none.kernel().set_inputs(&[7, 8]);
+        none.kernel().put_coordinates(&[7, 8]);
         none.pull_into(&mut row);
         assert!(row.is_empty() && none.is_empty(), "{engine}");
         assert_eq!(rows(), [] as [&str; 0], "{engine}: a set of none");
@@ -386,7 +386,7 @@ fn a_failing_node_is_attributed_and_the_accessor_stays_usable() {
         let mut pulled = build(SOURCE, engine);
         let mut clean = build(SOURCE, engine);
 
-        pulled.set_inputs(&[10]);
+        pulled.put_coordinates(&[10]);
         let by_pull = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pulled.pull("checked");
         }))
@@ -396,7 +396,7 @@ fn a_failing_node_is_attributed_and_the_accessor_stays_usable() {
         let mut accessor =
             Accessor::bind(k.as_mut(), &["plain", "checked", "doubled"]).expect("its outputs");
         let mut row = Vec::new();
-        accessor.kernel().set_inputs(&[10]);
+        accessor.kernel().put_coordinates(&[10]);
         let by_set = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             accessor.pull_into(&mut row);
         }))
@@ -419,8 +419,8 @@ fn a_failing_node_is_attributed_and_the_accessor_stays_usable() {
             .is_err(),
             "{engine}: the input still stands"
         );
-        accessor.kernel().set_inputs(&[2]);
-        clean.set_inputs(&[2]);
+        accessor.kernel().put_coordinates(&[2]);
+        clean.put_coordinates(&[2]);
         accessor.pull_into(&mut row);
         assert_eq!(row.len(), 3, "{engine}");
         for (position, name) in ["plain", "checked", "doubled"].into_iter().enumerate() {
@@ -443,8 +443,8 @@ fn an_assigner_puts_and_then_reads_its_set() {
     for engine in engines() {
         let mut k = build(SOURCE, engine);
         let mut reference = build(SOURCE, Engine::Interpreter(JitMode::Off));
-        reference.set_inputs(&[0, 2, 0]);
-        k.set_inputs(&[0, 2, 0]);
+        reference.put_coordinates(&[0, 2, 0]);
+        k.put_coordinates(&[0, 2, 0]);
 
         // With no outputs named, an assigner reads nothing.
         let mut plain = Assigner::bind(k.as_mut(), &["c", "a"], &[], &["e"]).expect("its inputs");
@@ -471,7 +471,7 @@ fn an_assigner_puts_and_then_reads_its_set() {
                     "{engine}: cycle {cycle}: {name}"
                 );
                 assert_eq!(
-                    drive.read_at(position),
+                    drive.pull_at(position),
                     row[position],
                     "{engine}: cycle {cycle}: {name} alone"
                 );
@@ -520,7 +520,7 @@ fn a_fork_and_a_created_kernel_read_through_their_own_accessors() {
         let mut k = build(NUMBERS, engine);
         let mut reference = build(NUMBERS, Engine::Interpreter(JitMode::Off));
         let names = ["t", "f", "n"];
-        k.set_inputs(&[5, 6]);
+        k.put_coordinates(&[5, 6]);
         k.set_input("scale", Value::U64(4)).expect("a u64");
 
         // A fork starts with the kernel's inputs.
@@ -528,7 +528,7 @@ fn a_fork_and_a_created_kernel_read_through_their_own_accessors() {
         let mut row = Vec::new();
         let mut accessor = Accessor::bind(fork.as_mut(), &names).expect("its outputs");
         accessor.pull_into(&mut row);
-        reference.set_inputs(&[5, 6]);
+        reference.put_coordinates(&[5, 6]);
         reference.set_input("scale", Value::U64(4)).expect("a u64");
         for (position, name) in names.into_iter().enumerate() {
             assert_eq!(
@@ -537,9 +537,9 @@ fn a_fork_and_a_created_kernel_read_through_their_own_accessors() {
                 "{engine}: fork: {name}"
             );
         }
-        accessor.kernel().set_inputs(&[8, 9]);
+        accessor.kernel().put_coordinates(&[8, 9]);
         accessor.pull_into(&mut row);
-        reference.set_inputs(&[8, 9]);
+        reference.put_coordinates(&[8, 9]);
         for (position, name) in names.into_iter().enumerate() {
             assert_eq!(
                 row[position],
@@ -548,7 +548,7 @@ fn a_fork_and_a_created_kernel_read_through_their_own_accessors() {
             );
         }
         // The original is untouched by the fork's writes.
-        reference.set_inputs(&[5, 6]);
+        reference.put_coordinates(&[5, 6]);
         let mut original = Accessor::bind(k.as_mut(), &names).expect("its outputs");
         original.pull_into(&mut row);
         for (position, name) in names.into_iter().enumerate() {
@@ -565,8 +565,8 @@ fn a_fork_and_a_created_kernel_read_through_their_own_accessors() {
         let mut defaults = build(NUMBERS, Engine::Interpreter(JitMode::Off));
         let mut accessor = Accessor::bind(created.as_mut(), &names).expect("its outputs");
         for coords in [[1u64, 2], [3, 4]] {
-            accessor.kernel().set_inputs(&coords);
-            defaults.set_inputs(&coords);
+            accessor.kernel().put_coordinates(&coords);
+            defaults.put_coordinates(&coords);
             accessor.pull_into(&mut row);
             for (position, name) in names.into_iter().enumerate() {
                 assert_eq!(
@@ -590,7 +590,7 @@ fn a_set_read_publishes_as_a_pull_does() {
         let mut accessor = Accessor::bind(k.as_mut(), &["n", "t"]).expect("its outputs");
         let mut row = Vec::new();
         for coords in [[1u64, 2], [3, 4]] {
-            accessor.kernel().set_inputs(&coords);
+            accessor.kernel().put_coordinates(&coords);
             accessor.pull_into(&mut row);
             assert_eq!(cell.snapshot().value, row[1], "{engine}: at {coords:?}");
         }
@@ -610,8 +610,8 @@ fn an_unset_extern_answers_for_the_outputs_that_depend_on_it() {
     for engine in engines() {
         let mut k = build(SOURCE, engine);
         let mut reference = build(SOURCE, Engine::Interpreter(JitMode::Off));
-        k.set_inputs(&[3]);
-        reference.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
+        reference.put_coordinates(&[3]);
         let mut row = Vec::new();
 
         let mut independent = Accessor::bind(k.as_mut(), &["a"]).expect("its output");

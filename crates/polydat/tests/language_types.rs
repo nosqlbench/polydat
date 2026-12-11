@@ -21,7 +21,7 @@
 //! - no refusal shows a Rust form of a type, a value or the syntax tree.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// The interpreter under each cone mode, the closure tier and native in
@@ -75,11 +75,11 @@ fn value_over_none(src: &str, cycle: u64, name: &str) -> serde_json::Value {
 fn value_on(engines: &[Engine], src: &str, cycle: u64, name: &str) -> serde_json::Value {
     let mut first: Option<serde_json::Value> = None;
     for &engine in engines {
-        let mut k: Box<dyn Kernel> =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut k: Box<dyn Kernel> = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         // A program with no coordinate (one that reads only externs)
         // takes no value.
-        k.set_inputs(&[cycle][..k.coord_slots().min(1)]);
+        k.put_coordinates(&[cycle][..k.coord_slots().min(1)]);
         // Read by the output's declared type, so an `f32` is its number
         // and not its bit pattern.
         let ty = k.output_type(name).expect("the output");
@@ -98,7 +98,8 @@ fn value_on(engines: &[Engine], src: &str, cycle: u64, name: &str) -> serde_json
 fn type_of(src: &str, name: &str) -> String {
     let mut first: Option<String> = None;
     for engine in engines() {
-        let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let ty = k
             .output_type(name)
             .unwrap_or_else(|| panic!("{engine}: no output `{name}`"))
@@ -116,7 +117,7 @@ fn type_of(src: &str, name: &str) -> String {
 fn refusal(src: &str) -> String {
     let mut first: Option<String> = None;
     for engine in engines() {
-        let text = match compile_polydat_with(src, engine) {
+        let text = match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(_) => panic!("{engine}: built\n{src}"),
             Err(e) => e.to_string(),
         };
@@ -302,22 +303,18 @@ fn true_and_false_are_bool_literals_everywhere() {
 fn an_undeclared_name_is_an_input() {
     for src in ["y := hash(foo)\n", "input cycle: u64\ny := hash(foo)\n"] {
         for engine in engines() {
-            let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let k = compile(src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert!(
                 k.input_names().iter().any(|n| n == "foo"),
                 "{engine}: {:?}",
                 k.input_names()
             );
         }
-        let options = CompileOptions {
-            strict: true,
-            ..CompileOptions::default()
-        };
-        let err = compile_polydat_with_engine(
+        let options = CompileOptions::default().strict(true);
+        let err = compile(
             &format!("input cycle: u64\n{src}"),
-            Engine::Interpreter(JitMode::Off),
-            &options,
-            None,
+            &options.clone().engine(Engine::Interpreter(JitMode::Off)),
         )
         .err()
         .expect("strict refuses an undeclared name");
@@ -351,8 +348,9 @@ fn statements_and_predicates_compare_by_one_table() {
                for w in \"x\", \"y\", \"z\" where {w} < \"y\" {\n    o := w\n}\n\
                for v in \"x\", \"7\" where {v} != 7 {\n    p := v\n}\n";
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
         let traversals = k.traversals();
         assert_eq!(traversals.len(), 2, "{engine}");
     }

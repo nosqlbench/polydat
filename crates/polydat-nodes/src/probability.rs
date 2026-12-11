@@ -1205,10 +1205,10 @@ mod tests {
         );
         asm.add_output("greeting", WireRef::node("greeting"));
 
-        let mut kernel = asm.compile().unwrap();
+        let mut kernel = asm.compile_interpreter().unwrap();
 
         // Before any capture: input is None → should get fallback
-        kernel.set_inputs(&[0]);
+        kernel.put_coordinates(&[0]);
         let val = kernel.pull_ref("greeting");
         assert_eq!(
             val.to_display_string(),
@@ -1243,7 +1243,8 @@ mod tests {
 
 #[cfg(test)]
 mod const_constraint_tests {
-    use polydat::dsl::compile::compile_polydat_kernel;
+    use polydat::dsl::CompileOptions;
+    use polydat::dsl::compile::compile;
 
     /// A constraint declared on a const argument is checked when the
     /// node is built, so a bad literal is a compile error naming the
@@ -1261,7 +1262,7 @@ mod const_constraint_tests {
                 "m must be in [1, 65536]",
             ),
         ] {
-            let err = compile_polydat_kernel(src)
+            let err = compile(src, &CompileOptions::default())
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| panic!("should not build: {src}"));
@@ -1272,7 +1273,7 @@ mod const_constraint_tests {
             "input cycle: u64\nx := chance(cycle, 0.3)\n",
             "input cycle: u64\nx := n_of(cycle, 3, 10)\n",
         ] {
-            assert!(compile_polydat_kernel(src).is_ok(), "{src}");
+            assert!(compile(src, &CompileOptions::default()).is_ok(), "{src}");
         }
     }
 
@@ -1284,7 +1285,7 @@ mod const_constraint_tests {
     /// the native tier, where the body is never run.
     #[test]
     fn a_relation_between_parameters_is_refused_on_every_engine() {
-        use polydat::dsl::compile::compile_polydat_with;
+        use polydat::dsl::compile::compile;
         use polydat::{Engine, JitMode, Provenance};
 
         let src = "input cycle: u64\nx := n_of(cycle, 9, 3)\n";
@@ -1293,7 +1294,7 @@ mod const_constraint_tests {
             Engine::Closures(Provenance::Auto),
             Engine::Native(Provenance::Auto),
         ] {
-            let err = compile_polydat_with(src, engine)
+            let err = compile(src, &CompileOptions::default().engine(engine))
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| panic!("{engine:?} must refuse n > m, not build it"));

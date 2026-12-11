@@ -6,11 +6,14 @@
 //! The assembler validates wiring and types, auto-inserts edge adapters,
 //! topologically sorts nodes, and builds a kernel on any engine: a host
 //! adds nodes and wires (or takes the assembler the DSL built from
-//! source) and calls [`PolydatAssembler::compile_kernel`] for the default
-//! engine, [`PolydatAssembler::compile_with`] for a named one, or
-//! [`PolydatAssembler::compile`] for the interpreter kernel as a concrete
-//! type. The `try_compile*` constructors build one engine's kernel as its
-//! concrete type for the differential suites and the ladder.
+//! source) and calls [`PolydatAssembler::compile`] for an engine it
+//! names ([`Engine::default`](crate::Engine::default) for the most
+//! native one the build has), or
+//! [`PolydatAssembler::compile_interpreter`] for the interpreter kernel
+//! as a concrete type; each has a `_logged` form that records the
+//! assembly events. The `try_compile*` constructors build one engine's
+//! kernel as its concrete type for the differential suites and the
+//! ladder.
 
 use std::collections::HashMap;
 
@@ -120,7 +123,7 @@ pub enum AssemblyError {
     OpenInputs(Vec<(String, PortType)>),
     /// These coordinates were declared with a type that is neither
     /// `u64` nor a register type, as `(name, declared type)`. A
-    /// coordinate is positioned with `set_inputs` and is one of two
+    /// coordinate is positioned with `put_coordinates` and is one of two
     /// kinds: a `u64`, or a register word of two `u64` limbs
     /// (`reg128` and the `reg_*` views). It has no stored value of
     /// another type, so a reader typed by such a declaration would read
@@ -275,7 +278,7 @@ impl std::fmt::Display for AssemblyError {
                 }
                 write!(
                     f,
-                    "A coordinate is positioned with `set_inputs` and never varies in type. \
+                    "A coordinate is positioned with `put_coordinates` and never varies in type. \
                      Declare it `input name: u64` and convert it in the program (or with a \
                      register type, `reg128` or a `reg_*` view, for a 128-bit word), or, for a \
                      value of another type that the host writes by name with `set_input`, \
@@ -965,9 +968,10 @@ pub struct PolydatAssembler {
     /// scope ([`Self::set_cell_input`]): `resolve` never opens one,
     /// whatever its origin (input_variance.md §7).
     cell_inputs: std::collections::HashSet<String>,
-    /// How much of the interpreter's graph `compile()` fuses into native
-    /// cones; `None` is [`JitMode::Auto`](crate::compile::cone::JitMode).
-    /// `compile_with(Engine::Interpreter(mode))` takes its mode from the
+    /// How much of the interpreter's graph `compile_interpreter()` fuses
+    /// into native cones; `None` is
+    /// [`JitMode::Auto`](crate::compile::cone::JitMode).
+    /// `compile(Engine::Interpreter(mode))` takes its mode from the
     /// engine.
     pub(crate) jit_mode: Option<crate::compile::cone::JitMode>,
     /// The compile ledger every program built from this assembler
@@ -1588,13 +1592,26 @@ impl PolydatAssembler {
         }
     }
 
-    /// Validate, resolve, and produce a Phase 1 runtime kernel.
-    pub fn compile(self) -> Result<PolydatKernel, AssemblyError> {
-        self.compile_with_log(None)
+    /// Validate, resolve, and build the interpreter's concrete kernel,
+    /// with the cone mode the assembler was given, `JitMode::Auto` when
+    /// none. The interpreter-typed counterpart of [`Self::compile`], for
+    /// a caller whose subject is the interpreter's own internals.
+    pub fn compile_interpreter(self) -> Result<PolydatKernel, KernelError> {
+        Ok(self.build_interpreter(None)?)
     }
 
-    /// Compile with diagnostic event logging.
-    pub fn compile_with_log(
+    /// [`Self::compile_interpreter`], recording the assembly events in
+    /// `log`.
+    pub fn compile_interpreter_logged(
+        self,
+        log: &mut crate::dsl::events::CompileEventLog,
+    ) -> Result<PolydatKernel, KernelError> {
+        Ok(self.build_interpreter(Some(log))?)
+    }
+
+    /// The interpreter's kernel, with the assembly events recorded in
+    /// `log` when one is given: what every interpreter build reduces to.
+    pub(crate) fn build_interpreter(
         self,
         mut log: Option<&mut crate::dsl::events::CompileEventLog>,
     ) -> Result<PolydatKernel, AssemblyError> {
@@ -2221,7 +2238,7 @@ impl PolydatAssembler {
 
     /// Compile the conservative perfect-ordinal Tier-1 SIMD execution plan.
     ///
-    /// Ordinary `compile()` semantics are unchanged. This explicit surface
+    /// Ordinary [`Self::compile`] semantics are unchanged. This explicit surface
     /// retains the selected scalar DAG as a fallback and synthesizes a second,
     /// register-typed DAG for one named output and driving cursor input.
     #[cfg(feature = "jit")]
@@ -2230,14 +2247,21 @@ impl PolydatAssembler {
         self,
         driving_input: &str,
         output: &str,
-    ) -> Result<
-        crate::compile::simd_tier1::Tier1SimdExecutor,
-        crate::compile::simd_tier1::Tier1SimdError,
-    > {
+    ) -> Result<crate::compile::simd_tier1::Tier1SimdExecutor, KernelError> {
+        // The executor is native code over one output's cone; a graph
+        // it cannot plan is refused as an engine refuses one.
+        let refused = |reason: String| KernelError::Refused {
+            engine: Engine::Native(crate::Provenance::Raw),
+            reason: format!("the Tier-1 SIMD ordinal executor: {reason}"),
+        };
         let resolved = self.resolve().map_err(|error| {
-            crate::compile::simd_tier1::Tier1SimdError::VectorGraphBuild(error.to_string())
+            refused(
+                crate::compile::simd_tier1::Tier1SimdError::VectorGraphBuild(error.to_string())
+                    .to_string(),
+            )
         })?;
         crate::compile::simd_tier1::compile_tier1_ordinal(resolved, driving_input, output)
+            .map_err(|error| refused(error.to_string()))
     }
 
     fn hybrid_from(
@@ -2380,7 +2404,7 @@ impl PolydatAssembler {
         // and extern passes below see like any other.
         self.capture_consts()?;
         // A coordinate is one of two kinds, both positioned by the host
-        // with `set_inputs`: a `u64`, or a register word of two `u64`
+        // with `put_coordinates`: a `u64`, or a register word of two `u64`
         // limbs under the lane view of its declared register type. It
         // holds no value of another type. Typed otherwise, its readers
         // would take the number for what it is not, each engine in its
@@ -2414,7 +2438,7 @@ impl PolydatAssembler {
         // by the host's setting it keeps its inferred type, stops the
         // build, or takes any value, converted in front of its readers
         // by a node placed below. Coordinates are never open: they are
-        // positioned with `set_inputs` and are a `u64` or a register
+        // positioned with `put_coordinates` and are a `u64` or a register
         // word, as declared. Nor is the
         // slot of an enclosing scope's shared cell: the cell's type is
         // its declaration's.
@@ -4035,22 +4059,24 @@ impl PolydatAssembler {
     /// the hybrid kernel, or pure native code, with the provenance mode
     /// the engine names. Every engine accepts every program the
     /// interpreter accepts, or refuses it with a reason naming the node
-    /// or construct ([`KernelError::Refused`]). The older constructors
-    /// (`compile`, `try_compile*`, `compile_hybrid`)
-    /// remain as aliases of this one for their engine.
-    pub fn compile_with(self, engine: Engine) -> Result<Box<dyn Kernel>, KernelError> {
-        self.compile_engine_with_log(engine, None)
+    /// or construct ([`KernelError::Refused`]).
+    pub fn compile(self, engine: Engine) -> Result<Box<dyn Kernel>, KernelError> {
+        self.build_on(engine, None)
     }
 
-    /// [`Self::compile_with`] on [`Engine::default`]: compiled code, with
-    /// the JIT where the build has it.
-    pub fn compile_kernel(self) -> Result<Box<dyn Kernel>, KernelError> {
-        self.compile_with(Engine::default())
+    /// [`Self::compile`], recording the assembly events in `log`, for
+    /// every engine.
+    pub fn compile_logged(
+        self,
+        engine: Engine,
+        log: &mut crate::dsl::events::CompileEventLog,
+    ) -> Result<Box<dyn Kernel>, KernelError> {
+        self.build_on(engine, Some(log))
     }
 
-    /// [`Self::compile_with`] with the compile event log, which
-    /// receives the assembly events for every engine.
-    pub fn compile_engine_with_log(
+    /// The kernel on `engine`, with the assembly events recorded in
+    /// `log` when one is given: what every engine build reduces to.
+    pub(crate) fn build_on(
         self,
         engine: Engine,
         log: Option<&mut crate::dsl::events::CompileEventLog>,
@@ -4061,40 +4087,49 @@ impl PolydatAssembler {
             Engine::Interpreter(cones) => {
                 let mut asm = self;
                 asm.jit_mode = Some(cones);
-                Ok(Box::new(asm.compile_with_log(log)?))
+                Ok(Box::new(asm.build_interpreter(log)?))
             }
-            // Every compiled engine is built once, by
-            // `compile_slots_with_log`, and upcast for the caller who
-            // asked for the ordinary surface. One builder, two views.
-            _ => Ok(self.compile_slots_with_log(engine, log)?),
+            // Every compiled engine is built once, by `build_slots_on`,
+            // and upcast for the caller who asked for the ordinary
+            // surface. One builder, two views.
+            _ => Ok(self.build_slots_on(engine, log)?),
         }
     }
 
     /// Build on `engine` and keep the slot surface: the same kernel
-    /// [`Self::compile_with`] builds, typed as
+    /// [`Self::compile`] builds, typed as
     /// [`SlotKernel`](crate::compile::SlotKernel) so a caller can read
     /// a buffer slot and evaluate one without boxing a `Value`.
     ///
     /// For testing, measurement and diagnostics, where the layout is
-    /// the subject. Normative use is `compile_with`, which returns the
+    /// the subject. Normative use is `compile`, which returns the
     /// same kernel as `Box<dyn Kernel>`; a `Box<dyn SlotKernel>`
     /// upcasts to one wherever the ordinary surface will do, so a
     /// caller that wants both needs only this call.
     ///
     /// `Engine::Interpreter` is refused, and cannot be anything else:
     /// the interpreter holds typed `Value` buffers and has no slot to
-    /// name. Ask for a compiled engine, or use `compile_with` and the
+    /// name. Ask for a compiled engine, or use `compile` and the
     /// `Kernel` trait, which every engine answers.
     pub fn compile_slots(
         self,
         engine: Engine,
     ) -> Result<Box<dyn crate::compile::SlotKernel>, KernelError> {
-        self.compile_slots_with_log(engine, None)
+        self.build_slots_on(engine, None)
     }
 
-    /// [`Self::compile_slots`] with the compile event log. The kernel is
-    /// initialized before it is returned: its consts are evaluated.
-    pub fn compile_slots_with_log(
+    /// [`Self::compile_slots`], recording the assembly events in `log`.
+    pub fn compile_slots_logged(
+        self,
+        engine: Engine,
+        log: &mut crate::dsl::events::CompileEventLog,
+    ) -> Result<Box<dyn crate::compile::SlotKernel>, KernelError> {
+        self.build_slots_on(engine, Some(log))
+    }
+
+    /// The slot surface on `engine`, initialized: its consts are
+    /// evaluated.
+    fn build_slots_on(
         self,
         engine: Engine,
         log: Option<&mut crate::dsl::events::CompileEventLog>,
@@ -4127,7 +4162,7 @@ impl PolydatAssembler {
             Engine::Interpreter(_) => Err(refused(
                 "the interpreter has no slot buffer: its buffers are typed `Value`s, so \
                  there is no slot to name. Ask for `closures`, `native` or `pure-native` \
-                 for the slot surface, or compile with `compile_with` and drive the \
+                 for the slot surface, or compile with `compile` and drive the \
                  kernel through the `Kernel` trait, which every engine answers."
                     .into(),
             )),

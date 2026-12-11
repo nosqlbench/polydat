@@ -964,7 +964,8 @@ mod tests {
 
 #[cfg(test)]
 mod node_validator_tests {
-    use polydat::dsl::compile::compile_polydat_kernel;
+    use polydat::dsl::CompileOptions;
+    use polydat::dsl::compile::compile;
 
     /// `mixed_radix`'s positional rule is declared on the node, so
     /// the factory refuses a zero in a non-terminal radix when the
@@ -973,15 +974,21 @@ mod node_validator_tests {
     /// body reads and stays legal.
     #[test]
     fn a_zero_radix_is_refused_except_in_the_last_position() {
-        let err = compile_polydat_kernel("input cycle: u64\n(a, b) := mixed_radix(cycle, 0, 10)\n")
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| panic!("a zero leading radix must not build"));
+        let err = compile(
+            "input cycle: u64\n(a, b) := mixed_radix(cycle, 0, 10)\n",
+            &CompileOptions::default(),
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| panic!("a zero leading radix must not build"));
         assert!(err.contains("radix 0 must be non-zero"), "{err}");
 
         assert!(
-            compile_polydat_kernel("input cycle: u64\n(a, b) := mixed_radix(cycle, 10, 0)\n")
-                .is_ok(),
+            compile(
+                "input cycle: u64\n(a, b) := mixed_radix(cycle, 10, 0)\n",
+                &CompileOptions::default()
+            )
+            .is_ok(),
             "a trailing zero is the remainder sentinel"
         );
     }

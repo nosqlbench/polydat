@@ -21,11 +21,11 @@ mod fusion {
         asm.add_node("m", Box::new(Mod::new(100)), vec![WireRef::node("h")]);
         asm.add_output("out", WireRef::node("m"));
 
-        let mut kernel = asm.compile().unwrap();
+        let mut kernel = asm.compile_interpreter().unwrap();
 
         // Verify output correctness after fusion.
         for cycle in 0..1000u64 {
-            kernel.set_inputs(&[cycle]);
+            kernel.put_coordinates(&[cycle]);
             let result = kernel.pull_ref("out").as_u64();
             // Must match hash_range semantics: hash(cycle) % 100
             let expected = polydat::numeric::hash::splitmix64_u64(cycle) % 100;
@@ -43,11 +43,11 @@ mod fusion {
         asm.add_output("out1", WireRef::node("m"));
         asm.add_output("out2", WireRef::node("m2"));
 
-        let mut kernel = asm.compile().unwrap();
+        let mut kernel = asm.compile_interpreter().unwrap();
 
         // Both outputs should still work correctly.
         for cycle in 0..100u64 {
-            kernel.set_inputs(&[cycle]);
+            kernel.put_coordinates(&[cycle]);
             let h = polydat::numeric::hash::splitmix64_u64(cycle);
             assert_eq!(
                 kernel.pull_ref("out1").as_u64(),
@@ -194,10 +194,10 @@ mod fusion {
         );
         asm.add_output("out", WireRef::node("s"));
 
-        let mut kernel = asm.compile().unwrap();
+        let mut kernel = asm.compile_interpreter().unwrap();
 
         // Verify it works.
-        kernel.set_inputs(&[10, 20, 30]);
+        kernel.put_coordinates(&[10, 20, 30]);
         assert_eq!(kernel.pull_ref("out").as_u64(), 60);
     }
 
@@ -283,8 +283,8 @@ mod codegen {
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
         // Verify same result as the node
-        kernel.eval(&[42]);
-        let jit_result = kernel.get("out");
+        kernel.eval_coords(&[42]);
+        let jit_result = kernel.output_word("out");
 
         let mut out = [polydat::ast::Value::None];
         node.eval(&[polydat::ast::Value::U64(42)], &mut out);
@@ -310,11 +310,11 @@ mod codegen {
             output_map.insert("out".into(), 1);
             let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-            kernel.eval(&[42]);
+            kernel.eval_coords(&[42]);
             let mut out = [polydat::ast::Value::None];
             node.eval(&[polydat::ast::Value::U64(42)], &mut out);
-            assert_eq!(kernel.get("out"), out[0].as_u64(), "min={min}");
-            assert_eq!(kernel.get("out"), min, "min={min}");
+            assert_eq!(kernel.output_word("out"), out[0].as_u64(), "min={min}");
+            assert_eq!(kernel.output_word("out"), min, "min={min}");
         }
     }
 
@@ -332,18 +332,18 @@ mod codegen {
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
         // Input 0.5 → should give ~50.0
-        kernel.eval(&[0.5f64.to_bits()]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0.5f64.to_bits()]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 50.0).abs() < 0.1, "got {v}");
 
         // Input 0.0 → should give 0.0
-        kernel.eval(&[0.0f64.to_bits()]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0.0f64.to_bits()]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 0.0).abs() < 0.1, "got {v}");
 
         // Input 1.0 → should give 100.0
-        kernel.eval(&[1.0f64.to_bits()]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[1.0f64.to_bits()]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 100.0).abs() < 0.1, "got {v}");
     }
 
@@ -361,13 +361,13 @@ mod codegen {
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
         // Median of standard normal = 0.0
-        kernel.eval(&[0.5f64.to_bits()]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0.5f64.to_bits()]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 0.0).abs() < 0.01, "median should be ~0, got {v}");
 
         // p=0.5 + 1σ ≈ 0.8413 → should give ~1.0
-        kernel.eval(&[0.8413f64.to_bits()]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0.8413f64.to_bits()]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 1.0).abs() < 0.05, "1σ should be ~1.0, got {v}");
     }
 

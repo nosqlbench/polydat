@@ -1594,9 +1594,9 @@ fn an_extract_mismatch_names_the_node_and_both_types() {
     );
     asm.add_output("out", WireRef::node("len"));
     let mut kernel = asm
-        .compile_with(polydat::Engine::Interpreter(polydat::JitMode::Off))
+        .compile(polydat::Engine::Interpreter(polydat::JitMode::Off))
         .expect("the graph builds");
-    kernel.set_inputs(&[7]);
+    kernel.put_coordinates(&[7]);
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = kernel.pull("out");
     }))
@@ -1626,12 +1626,15 @@ fn macro_pilot_handle_probe(handle: std::sync::Arc<dyn std::any::Any + Send + Sy
 #[test]
 fn a_string_into_a_handle_port_without_a_resolver_is_a_type_error() {
     let src = "extern source: str\nout := macro_pilot_handle_probe(source)\n";
-    let err = match polydat::dsl::compile::compile_polydat_to_assembler(src)
-        .map_err(|e| e.to_string())
-        .and_then(|asm| {
-            asm.compile_with(polydat::Engine::Interpreter(polydat::JitMode::Off))
-                .map_err(|e| e.to_string())
-        }) {
+    let err = match polydat::dsl::compile::compile_to_assembler(
+        src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|asm| {
+        asm.compile(polydat::Engine::Interpreter(polydat::JitMode::Off))
+            .map_err(|e| e.to_string())
+    }) {
         Ok(_) => panic!("a Str wire into a Handle port builds"),
         Err(e) => e,
     };
@@ -1657,7 +1660,10 @@ fn macro_pilot_group_probe(
 #[test]
 fn a_resolved_port_without_vectordata_names_the_missing_feature() {
     let src = "extern source: str\nout := macro_pilot_group_probe(source)\n";
-    let err = match polydat::dsl::compile::compile_polydat_to_assembler(src) {
+    let err = match polydat::dsl::compile::compile_to_assembler(
+        src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    ) {
         Ok(_) => panic!("the resolver splice builds without vectordata"),
         Err(e) => e.to_string(),
     };

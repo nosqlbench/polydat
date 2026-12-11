@@ -294,7 +294,7 @@ fn run_all_functions_concurrency_benchmarks() {
                     Vec::new(),
                 )
                 .unwrap();
-                k.eval(&coords);
+                k.eval_coords(&coords);
             }))
             .is_ok();
 
@@ -316,8 +316,8 @@ fn run_all_functions_concurrency_benchmarks() {
                                 )
                                 .unwrap();
                                 for _ in 0..iters_per_thread {
-                                    local_kernel.eval(&coords_clone);
-                                    std::hint::black_box(local_kernel.get("out"));
+                                    local_kernel.eval_coords(&coords_clone);
+                                    std::hint::black_box(local_kernel.output_word("out"));
                                 }
                             });
                         }

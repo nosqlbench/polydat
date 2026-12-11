@@ -16,7 +16,7 @@
 //! where it did.
 
 use polydat::ast::Value;
-use polydat::dsl::compile_polydat_with;
+use polydat::dsl::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Provenance};
 
 /// Every engine in every provenance mode it has, pure native among
@@ -109,11 +109,14 @@ fn want(cycle: u64, coin: bool) -> Vec<(&'static str, Value)> {
 fn truth_valued_nodes_answer_bool_on_every_engine() {
     // The coins and `n_of` are pure functions of the cycle; the
     // interpreter's draws are the reference.
-    let mut oracle = compile_polydat_with(PROGRAM, Engine::Interpreter(JitMode::Off))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let mut oracle = compile(
+        PROGRAM,
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     let mut draws = Vec::new();
     for cycle in 0..32u64 {
-        oracle.set_inputs(&[cycle]);
+        oracle.put_coordinates(&[cycle]);
         let draw: Vec<Value> = ["coin", "fair", "nof"]
             .iter()
             .map(|n| oracle.pull(n))
@@ -131,10 +134,10 @@ fn truth_valued_nodes_answer_bool_on_every_engine() {
         );
     }
     for engine in every_engine() {
-        let mut k =
-            compile_polydat_with(PROGRAM, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(PROGRAM, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for (cycle, draw) in draws.iter().enumerate() {
-            k.set_inputs(&[cycle as u64]);
+            k.put_coordinates(&[cycle as u64]);
             for (n, v) in ["coin", "fair", "nof"].iter().zip(draw) {
                 assert_eq!(&k.pull(n), v, "{engine} at {cycle}: {n}");
             }
@@ -159,7 +162,8 @@ fn a_bool_select_takes_its_operands_as_written_in_native_code() {
         Engine::Native(Provenance::PushPull),
         Engine::Interpreter(JitMode::Force),
     ] {
-        let k = compile_polydat_with(PROGRAM, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(PROGRAM, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         let node = |name: &str| {
             let (_, region) = regions
@@ -211,10 +215,11 @@ fn is_stable_answers_a_bool_on_every_engine() {
                label := if(stable, \"settled\", \"moving\")\n";
     let window = |v: &[f64]| Value::VecF64(polydat::ast::SliceArc::from_vec(v.to_vec()));
     for engine in every_engine() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for (samples, stable) in [(&[5.0, 5.0][..], true), (&[1.0, 9.0][..], false)] {
             k.set_input("w", window(samples)).unwrap();
-            k.set_inputs(&[0][..k.coord_slots().min(1)]);
+            k.put_coordinates(&[0][..k.coord_slots().min(1)]);
             assert_eq!(
                 k.pull("stable"),
                 Value::Bool(stable),

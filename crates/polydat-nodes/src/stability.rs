@@ -170,8 +170,9 @@ mod tests {
     /// history.
     #[test]
     fn both_outputs_read_one_window_in_any_order() {
-        let mut k = polydat::dsl::compile::compile_polydat_kernel(
+        let mut k = polydat::dsl::compile::compile(
             "extern samples: vec_f64\n(stable_value, stable) := is_stable(samples, 0.05, 4)",
+            &polydat::dsl::compile::CompileOptions::default(),
         )
         .expect("compile");
         k.set_input("samples", window(&[5.0; 8]))

@@ -481,15 +481,15 @@ pub struct PolydatProgram {
     /// (e.g., "workload.yaml bindings", "phase rampup (pname=label-1)").
     /// Required on all construction paths — no silent empty contexts.
     context: Arc<String>,
-    /// How many of the inputs are coordinate inputs (set via set_inputs(&[u64])).
+    /// How many of the inputs are coordinate inputs (set via put_coordinates(&[u64])).
     /// Inputs at indices [0..coord_count) are coordinates.
     /// Inputs at indices [coord_count..) are capture inputs.
     coord_count: usize,
     /// How many values the coordinates' flat form holds, which
-    /// `set_inputs` takes: one for a `u64` coordinate, two for a
+    /// `put_coordinates` takes: one for a `u64` coordinate, two for a
     /// register coordinate.
     coord_slots: usize,
-    /// How long a `set_inputs` list may be and still be one value per
+    /// How long a `put_coordinates` list may be and still be one value per
     /// input, written by index: the coordinate count of a program with
     /// no register coordinate, and zero for a program with one, every
     /// list of which is read by `register_layout`.
@@ -1439,13 +1439,13 @@ impl PolydatProgram {
     }
 
     /// How many values the coordinates' flat form holds, which
-    /// `set_inputs` takes: one for each `u64` coordinate and two for
+    /// `put_coordinates` takes: one for each `u64` coordinate and two for
     /// each register coordinate, low limb first.
     pub fn coord_slots(&self) -> usize {
         self.coord_slots
     }
 
-    /// How long a `set_inputs` list may be and still be one value per
+    /// How long a `put_coordinates` list may be and still be one value per
     /// input, written by index: the coordinate count of a program with
     /// no register coordinate, and zero for a program with one.
     #[inline]
@@ -3000,20 +3000,22 @@ fn canonical_const_value(v: &crate::ast::ConstValue, h: &mut sha2::Sha256) {
 
 #[cfg(test)]
 mod canonical_hash_tests {
-    use crate::dsl::compile_polydat_interpreter;
+    use crate::dsl::{CompileOptions, compile_interpreter};
 
     #[test]
     fn identical_source_produces_identical_hash() {
         let src = "const dataset := \"sift1m\"\nconst count := 100\n";
-        let k1 = compile_polydat_interpreter(src).expect("compile1");
-        let k2 = compile_polydat_interpreter(src).expect("compile2");
+        let k1 = compile_interpreter(src, &CompileOptions::default()).expect("compile1");
+        let k2 = compile_interpreter(src, &CompileOptions::default()).expect("compile2");
         assert_eq!(k1.program().canonical_hash(), k2.program().canonical_hash());
     }
 
     #[test]
     fn different_const_value_changes_hash() {
-        let a = compile_polydat_interpreter("const x := 100\n").expect("compile a");
-        let b = compile_polydat_interpreter("const x := 101\n").expect("compile b");
+        let a =
+            compile_interpreter("const x := 100\n", &CompileOptions::default()).expect("compile a");
+        let b =
+            compile_interpreter("const x := 101\n", &CompileOptions::default()).expect("compile b");
         assert_ne!(
             a.program().canonical_hash(),
             b.program().canonical_hash(),
@@ -3023,8 +3025,10 @@ mod canonical_hash_tests {
 
     #[test]
     fn different_string_value_changes_hash() {
-        let a = compile_polydat_interpreter("const s := \"sift1m\"\n").expect("compile a");
-        let b = compile_polydat_interpreter("const s := \"sift10m\"\n").expect("compile b");
+        let a = compile_interpreter("const s := \"sift1m\"\n", &CompileOptions::default())
+            .expect("compile a");
+        let b = compile_interpreter("const s := \"sift10m\"\n", &CompileOptions::default())
+            .expect("compile b");
         assert_ne!(
             a.program().canonical_hash(),
             b.program().canonical_hash(),
@@ -3037,8 +3041,10 @@ mod canonical_hash_tests {
         // Same RHS, different output name → different program
         // identity. The output map contributes to canonical
         // identity.
-        let a = compile_polydat_interpreter("const foo := 42\n").expect("compile a");
-        let b = compile_polydat_interpreter("const bar := 42\n").expect("compile b");
+        let a = compile_interpreter("const foo := 42\n", &CompileOptions::default())
+            .expect("compile a");
+        let b = compile_interpreter("const bar := 42\n", &CompileOptions::default())
+            .expect("compile b");
         assert_ne!(
             a.program().canonical_hash(),
             b.program().canonical_hash(),
@@ -3048,9 +3054,11 @@ mod canonical_hash_tests {
 
     #[test]
     fn comment_only_change_does_not_change_hash() {
-        let a = compile_polydat_interpreter("const x := 42\n").expect("compile a");
-        let b = compile_polydat_interpreter(
+        let a =
+            compile_interpreter("const x := 42\n", &CompileOptions::default()).expect("compile a");
+        let b = compile_interpreter(
             "# explanatory comment\nconst x := 42\n# trailing comment\n",
+            &CompileOptions::default(),
         )
         .expect("compile b");
         assert_eq!(
@@ -3063,8 +3071,10 @@ mod canonical_hash_tests {
 
     #[test]
     fn whitespace_change_does_not_change_hash() {
-        let a = compile_polydat_interpreter("const x := 42\n").expect("compile a");
-        let b = compile_polydat_interpreter("const  x  :=  42\n\n\n").expect("compile b");
+        let a =
+            compile_interpreter("const x := 42\n", &CompileOptions::default()).expect("compile a");
+        let b = compile_interpreter("const  x  :=  42\n\n\n", &CompileOptions::default())
+            .expect("compile b");
         assert_eq!(
             a.program().canonical_hash(),
             b.program().canonical_hash(),
@@ -3074,8 +3084,10 @@ mod canonical_hash_tests {
 
     #[test]
     fn additional_binding_changes_hash() {
-        let a = compile_polydat_interpreter("const x := 1\n").expect("compile a");
-        let b = compile_polydat_interpreter("const x := 1\nconst y := 2\n").expect("compile b");
+        let a =
+            compile_interpreter("const x := 1\n", &CompileOptions::default()).expect("compile a");
+        let b = compile_interpreter("const x := 1\nconst y := 2\n", &CompileOptions::default())
+            .expect("compile b");
         assert_ne!(
             a.program().canonical_hash(),
             b.program().canonical_hash(),
@@ -3094,7 +3106,7 @@ mod canonical_hash_tests {
         // distinguishable. Prevents a caller from accidentally
         // comparing an instance_hash against a canonical_hash
         // and getting a coincidental match.
-        let p = compile_polydat_interpreter("const x := 1\n").expect("compile");
+        let p = compile_interpreter("const x := 1\n", &CompileOptions::default()).expect("compile");
         let prog = p.program();
         assert_ne!(prog.instance_hash(&[]), prog.canonical_hash());
     }
@@ -3104,9 +3116,12 @@ mod canonical_hash_tests {
         // Parent A vs B differ only in a const-slot literal —
         // canonical_hash distinguishes them, so instance_hash
         // computed against the same child must distinguish too.
-        let parent_a = compile_polydat_interpreter("const ds := \"v1\"\n").expect("a");
-        let parent_b = compile_polydat_interpreter("const ds := \"v2\"\n").expect("b");
-        let child = compile_polydat_interpreter("const y := 42\n").expect("child");
+        let parent_a =
+            compile_interpreter("const ds := \"v1\"\n", &CompileOptions::default()).expect("a");
+        let parent_b =
+            compile_interpreter("const ds := \"v2\"\n", &CompileOptions::default()).expect("b");
+        let child =
+            compile_interpreter("const y := 42\n", &CompileOptions::default()).expect("child");
         let cp = child.program();
         let h_a = cp.instance_hash(&[parent_a.program().as_ref()]);
         let h_b = cp.instance_hash(&[parent_b.program().as_ref()]);
@@ -3123,9 +3138,9 @@ mod canonical_hash_tests {
         // must map to different identities. The hash mixes
         // ancestor[i].canonical_hash() in chain order, so swapping
         // ancestors yields a different result.
-        let g = compile_polydat_interpreter("const g := 1\n").expect("g");
-        let p = compile_polydat_interpreter("const p := 2\n").expect("p");
-        let c = compile_polydat_interpreter("const c := 3\n").expect("c");
+        let g = compile_interpreter("const g := 1\n", &CompileOptions::default()).expect("g");
+        let p = compile_interpreter("const p := 2\n", &CompileOptions::default()).expect("p");
+        let c = compile_interpreter("const c := 3\n", &CompileOptions::default()).expect("c");
         let cp = c.program();
         let chain1 = cp.instance_hash(&[p.program().as_ref(), g.program().as_ref()]);
         let chain2 = cp.instance_hash(&[g.program().as_ref(), p.program().as_ref()]);
@@ -3137,9 +3152,10 @@ mod canonical_hash_tests {
         // Two independent compiles of the same source feeding
         // the same child must produce the same instance_hash.
         let parent_src = "const ds := \"sift1m\"\n";
-        let p1 = compile_polydat_interpreter(parent_src).expect("p1");
-        let p2 = compile_polydat_interpreter(parent_src).expect("p2");
-        let child = compile_polydat_interpreter("const y := 42\n").expect("child");
+        let p1 = compile_interpreter(parent_src, &CompileOptions::default()).expect("p1");
+        let p2 = compile_interpreter(parent_src, &CompileOptions::default()).expect("p2");
+        let child =
+            compile_interpreter("const y := 42\n", &CompileOptions::default()).expect("child");
         let cp = child.program();
         let h1 = cp.instance_hash(&[p1.program().as_ref()]);
         let h2 = cp.instance_hash(&[p2.program().as_ref()]);
@@ -3151,22 +3167,22 @@ mod canonical_hash_tests {
     #[test]
     fn is_equivalent_to_identical_programs() {
         let src = "const x := 100\n";
-        let a = compile_polydat_interpreter(src).expect("a");
-        let b = compile_polydat_interpreter(src).expect("b");
+        let a = compile_interpreter(src, &CompileOptions::default()).expect("a");
+        let b = compile_interpreter(src, &CompileOptions::default()).expect("b");
         assert!(a.program().is_equivalent_to(b.program()));
         assert!(b.program().is_equivalent_to(a.program())); // symmetric
     }
 
     #[test]
     fn is_equivalent_to_differs_when_const_differs() {
-        let a = compile_polydat_interpreter("const x := 100\n").expect("a");
-        let b = compile_polydat_interpreter("const x := 101\n").expect("b");
+        let a = compile_interpreter("const x := 100\n", &CompileOptions::default()).expect("a");
+        let b = compile_interpreter("const x := 101\n", &CompileOptions::default()).expect("b");
         assert!(!a.program().is_equivalent_to(b.program()));
     }
 
     #[test]
     fn is_subset_of_self_is_true() {
-        let p = compile_polydat_interpreter("const x := 1\n").expect("p");
+        let p = compile_interpreter("const x := 1\n", &CompileOptions::default()).expect("p");
         // A program is trivially a subset of itself (the
         // equivalence shortcut at the top of is_subset_of).
         assert!(p.program().is_subset_of(p.program()));
@@ -3176,21 +3192,24 @@ mod canonical_hash_tests {
     fn is_subset_of_distinct_definitions_is_false() {
         // Inner declares a NEW output the parent doesn't —
         // structurally not a subset.
-        let parent = compile_polydat_interpreter("const x := 1\n").expect("parent");
-        let inner = compile_polydat_interpreter("const y := 2\n").expect("inner");
+        let parent =
+            compile_interpreter("const x := 1\n", &CompileOptions::default()).expect("parent");
+        let inner =
+            compile_interpreter("const y := 2\n", &CompileOptions::default()).expect("inner");
         assert!(!inner.program().is_subset_of(parent.program()));
     }
 }
 
 #[cfg(test)]
 mod ast_metadata_tests {
+    use crate::dsl::CompileOptions;
     use crate::dsl::ast::Statement;
-    use crate::dsl::compile_polydat_interpreter;
+    use crate::dsl::compile_interpreter;
 
     #[test]
     fn retained_ast_is_present_after_compile() {
         let src = "const dataset := \"sift1m\"\ncount := 100\n";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         assert!(
             k.program().ast().is_some(),
             "AST should be retained on program"
@@ -3200,7 +3219,7 @@ mod ast_metadata_tests {
     #[test]
     fn binding_ast_for_finds_init_binding() {
         let src = "const dataset := \"sift1m\"\nratio := 2.5\n";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let stmt = k
             .program()
             .binding_ast_for("dataset")
@@ -3214,7 +3233,7 @@ mod ast_metadata_tests {
     #[test]
     fn binding_ast_for_finds_cycle_binding() {
         let src = "count := 42\n";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let stmt = k
             .program()
             .binding_ast_for("count")
@@ -3232,13 +3251,13 @@ mod ast_metadata_tests {
 
     #[test]
     fn binding_ast_for_unknown_name_returns_none() {
-        let k = compile_polydat_interpreter("const x := 1\n").expect("compile");
+        let k = compile_interpreter("const x := 1\n", &CompileOptions::default()).expect("compile");
         assert!(k.program().binding_ast_for("does_not_exist").is_none());
     }
 
     #[test]
     fn local_inclusion_chain_unknown_name_is_empty() {
-        let k = compile_polydat_interpreter("const x := 1\n").expect("compile");
+        let k = compile_interpreter("const x := 1\n", &CompileOptions::default()).expect("compile");
         let chain = k
             .program()
             .local_inclusion_chain("missing", &std::collections::HashSet::new());
@@ -3256,8 +3275,8 @@ mod ast_metadata_tests {
 #[cfg(test)]
 mod r1v_contagion_tests {
     use crate::ast::Value;
-    use crate::dsl::compile_polydat_interpreter;
-    use crate::kernel::Kernel as _;
+    use crate::dsl::CompileOptions;
+    use crate::dsl::compile_interpreter;
 
     #[test]
     fn every_read_re_evaluates_a_volatile_node() {
@@ -3266,8 +3285,8 @@ mod r1v_contagion_tests {
         // write between them.
         let src = "input cycle: u64\n\
                    c := counter()\n";
-        let mut k = compile_polydat_interpreter(src).expect("compile");
-        k.set_inputs(&[0]);
+        let mut k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
+        k.put_coordinates(&[0]);
         let a = match k.pull_ref("c") {
             Value::U64(v) => *v,
             _ => panic!(),

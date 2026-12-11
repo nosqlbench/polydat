@@ -13,7 +13,7 @@
 //!    documented projection contract (`pprint.rs`). A doc example that
 //!    is not real, parseable, canonical Polydat fails here.
 //! 2. **Every ` ```polydat compile ` block compiles.** The
-//!    `compile`-tagged subset is run through `compile_polydat`. Blocks
+//!    `compile`-tagged subset is run through `compile`. Blocks
 //!    additionally tagged `vectordata` are compiled only when that
 //!    feature is on (parsing is feature-independent; compiling the
 //!    vectordata cursor sugar is not).
@@ -34,9 +34,9 @@ use polydat::dsl::ast::{
     ForSourceKind, ForStmt, InputDecl, ModuleDef, PolydatFile, Statement, TileBodyKind, TileDef,
     TileOptions, TilePiece, TypedParam,
 };
-use polydat::dsl::compile_polydat;
 use polydat::dsl::lexer::Span;
 use polydat::dsl::pprint::pp_file;
+use polydat::dsl::{CompileOptions, compile};
 use polydat::dsl::{lexer, parser};
 use polydat::iteration::comprehension::spec::parse_comprehension_algebra;
 
@@ -139,7 +139,7 @@ fn polydat_compile_blocks_compile() {
         if b.directives.iter().any(|d| d == "vectordata") && !cfg!(feature = "vectordata") {
             continue;
         }
-        compile_polydat(&b.body).unwrap_or_else(|e| {
+        compile(&b.body, &CompileOptions::default()).unwrap_or_else(|e| {
             panic!(
                 "```polydat compile block at line {} failed to compile: {e}\n\
                  --- source ---\n{}",

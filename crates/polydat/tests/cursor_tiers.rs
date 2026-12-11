@@ -13,7 +13,7 @@
 #![cfg(feature = "jit")]
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::iteration::cursor_partition::Partition;
 use polydat::kernel::Kernel as _;
 
@@ -46,19 +46,19 @@ fn program(over: &str) -> String {
 /// Every output on every engine, for a run of cycles, after `narrow`
 /// has been applied to each kernel.
 fn agree(src: &str, narrow: Option<&Partition>) {
-    let mut p1 = compile_polydat_to_assembler(src)
+    let mut p1 = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
-        .compile()
+        .compile_interpreter()
         .unwrap();
-    let mut p2 = compile_polydat_to_assembler(src)
+    let mut p2 = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|_| panic!("the partition family has a closure form\n{src}"));
-    let mut p2pp = compile_polydat_to_assembler(src)
+    let mut p2pp = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
         .unwrap_or_else(|_| panic!("P2 push-pull\n{src}"));
-    let mut hybrid = compile_polydat_to_assembler(src)
+    let mut hybrid = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap_or_else(|e| panic!("hybrid: {e}\n{src}"));
@@ -69,14 +69,14 @@ fn agree(src: &str, narrow: Option<&Partition>) {
         hybrid.set_cursor("q", p).unwrap();
     }
     for c in [0u64, 1, 7, 250, 999, 1000, 4096] {
-        p1.set_inputs(&[c]);
+        p1.put_coordinates(&[c]);
         let want: Vec<Value> = OUTPUTS.iter().map(|o| p1.pull_ref(o).clone()).collect();
-        p2.eval_at(&[c]);
-        let got_p2: Vec<Value> = OUTPUTS.iter().map(|o| p2.get_value(o)).collect();
-        p2pp.eval_at(&[c]);
-        let got_p2pp: Vec<Value> = OUTPUTS.iter().map(|o| p2pp.get_value(o)).collect();
-        hybrid.eval_at(&[c]);
-        let got_hybrid: Vec<Value> = OUTPUTS.iter().map(|o| hybrid.get_value(o)).collect();
+        p2.eval_coords(&[c]);
+        let got_p2: Vec<Value> = OUTPUTS.iter().map(|o| p2.output_value(o)).collect();
+        p2pp.eval_coords(&[c]);
+        let got_p2pp: Vec<Value> = OUTPUTS.iter().map(|o| p2pp.output_value(o)).collect();
+        hybrid.eval_coords(&[c]);
+        let got_hybrid: Vec<Value> = OUTPUTS.iter().map(|o| hybrid.output_value(o)).collect();
         for (i, out) in OUTPUTS.iter().enumerate() {
             for (tier, got) in [
                 ("P2", &got_p2[i]),
@@ -102,17 +102,17 @@ fn agree(src: &str, narrow: Option<&Partition>) {
 fn a_single_partition_clause_needs_no_host_call_on_any_engine() {
     for over in ["0..50%", "25%..75%", "*"] {
         let src = program(over);
-        let asm = compile_polydat_to_assembler(&src).unwrap();
+        let asm = compile_to_assembler(&src, &CompileOptions::default()).unwrap();
         let schema = &asm.cursor_schemas()[0];
         let parts = schema.partitions.as_ref().expect("resolved at build");
         assert_eq!(parts.len(), 1, "`over \"{over}\"` denotes one partition");
         agree(&src, None);
         // What the interpreter reads is the one partition.
-        let mut p1 = compile_polydat_to_assembler(&src)
+        let mut p1 = compile_to_assembler(&src, &CompileOptions::default())
             .unwrap()
-            .compile()
+            .compile_interpreter()
             .unwrap();
-        p1.set_inputs(&[0]);
+        p1.put_coordinates(&[0]);
         assert_eq!(
             p1.pull_ref("n").as_u64(),
             parts[0].end_ord - parts[0].start_ord
@@ -125,7 +125,7 @@ fn a_single_partition_clause_needs_no_host_call_on_any_engine() {
 fn every_partition_of_a_list_narrows_every_engine_alike() {
     for over in ["*/4", "20%,30%,*", "10%,*"] {
         let src = program(over);
-        let asm = compile_polydat_to_assembler(&src).unwrap();
+        let asm = compile_to_assembler(&src, &CompileOptions::default()).unwrap();
         let parts = asm.cursor_schemas()[0]
             .partitions
             .clone()
@@ -143,16 +143,16 @@ fn every_partition_of_a_list_narrows_every_engine_alike() {
 #[test]
 fn the_compiled_kernels_report_the_cursors_the_interpreter_does() {
     let src = program("*/4");
-    let p1 = compile_polydat_to_assembler(&src)
+    let p1 = compile_to_assembler(&src, &CompileOptions::default())
         .unwrap()
-        .compile()
+        .compile_interpreter()
         .unwrap();
-    let p2 = compile_polydat_to_assembler(&src)
+    let p2 = compile_to_assembler(&src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .ok()
         .unwrap();
-    let hybrid = compile_polydat_to_assembler(&src)
+    let hybrid = compile_to_assembler(&src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
@@ -193,36 +193,38 @@ fn a_clause_denoting_several_partitions_is_unset_until_narrowed() {
     // closure tier alike (engines.md §3.3, §3.5). Native code
     // cannot carry `None` and refuses to run.
     let src = program("*/4");
-    let mut p1 = compile_polydat_to_assembler(&src)
+    let mut p1 = compile_to_assembler(&src, &CompileOptions::default())
         .unwrap()
-        .compile()
+        .compile_interpreter()
         .unwrap();
-    p1.set_inputs(&[0]);
+    p1.put_coordinates(&[0]);
     assert_eq!(*p1.pull_ref("n"), Value::None);
-    let mut p2 = compile_polydat_to_assembler(&src)
+    let mut p2 = compile_to_assembler(&src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .ok()
         .unwrap();
-    p2.eval_at(&[0]);
+    p2.eval_coords(&[0]);
     for o in OUTPUTS {
         // The partition consumers read `None`; the scalar projections
         // read their declared defaults, on both engines.
         assert_eq!(
-            p2.get_value(o),
+            p2.output_value(o),
             *p1.pull_ref(o),
             "`{o}` on the closure tier"
         );
     }
     // Narrowed, the same kernel computes; the outputs stop being `None`.
-    let parts = compile_polydat_to_assembler(&src).unwrap().cursor_schemas()[0]
+    let parts = compile_to_assembler(&src, &CompileOptions::default())
+        .unwrap()
+        .cursor_schemas()[0]
         .partitions
         .clone()
         .unwrap();
     p2.set_cursor("q", &parts[1]).unwrap();
-    p2.eval_at(&[0]);
+    p2.eval_coords(&[0]);
     assert_eq!(
-        p2.get_value("n").as_u64(),
+        p2.output_value("n").as_u64(),
         parts[1].end_ord - parts[1].start_ord
     );
 }

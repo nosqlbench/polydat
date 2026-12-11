@@ -4,15 +4,17 @@
 //! Tutorial companion: every program in docs/tutorials/polytile_tutorial.md,
 //! compiled and rendered here so the document's output is real.
 
-use polydat::dsl::{compile_polydat_kernel, compile_polydat_with};
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile;
 use polydat::kernel::Kernel as _;
 use polydat::{Engine, JitMode, Provenance};
 
 fn show(title: &str, src: &str, cycles: &[u64], outputs: &[&str]) {
     println!("== {title} ==");
-    let mut kernel = compile_polydat_kernel(src).unwrap_or_else(|e| panic!("{title}: {e}"));
+    let mut kernel =
+        compile(src, &CompileOptions::default()).unwrap_or_else(|e| panic!("{title}: {e}"));
     for &cycle in cycles {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         for name in outputs {
             let value = kernel.pull(name);
             println!("cycle {cycle} {name}: {}", value.to_display_string());
@@ -246,7 +248,7 @@ fn main() {
 
 /// Print the compiler's diagnostic for a program it refuses.
 fn fail(title: &str, src: &str) {
-    match compile_polydat_kernel(src) {
+    match compile(src, &CompileOptions::default()) {
         Ok(_) => println!("{title}: compiled (unexpected)"),
         Err(e) => println!("{title}:\n  {}", e.to_string().replace('\n', "\n  ")),
     }
@@ -256,7 +258,7 @@ fn fail(title: &str, src: &str) {
 /// with native cones forced on, the P2 closure kernel, and P3, the
 /// default, produce identical bytes.
 fn tiers() {
-    use polydat::dsl::compile::compile_polydat_to_assembler;
+    use polydat::dsl::compile::compile_to_assembler;
     let src = r#"
         input cycle: u64
         user_id := mod(hash(cycle), 1000000)
@@ -264,23 +266,26 @@ fn tiers() {
         tile doc : json := {"id": ${user_id}, "name": ${name}, "label": "id-${user_id}", "tags": [@for k in 0..2 { ${k + user_id} }]}
     "#;
     println!("== 16. One tile, every engine ==");
-    let mut p1 = compile_polydat_to_assembler(src).unwrap();
+    let mut p1 = compile_to_assembler(src, &CompileOptions::default()).unwrap();
     p1.set_jit_mode(JitMode::Off);
-    let mut p1 = p1.compile().unwrap();
-    let mut cones = compile_polydat_to_assembler(src).unwrap();
+    let mut p1 = p1.compile_interpreter().unwrap();
+    let mut cones = compile_to_assembler(src, &CompileOptions::default()).unwrap();
     cones.set_jit_mode(JitMode::Force);
-    let mut cones = cones.compile().unwrap();
-    let mut p2 =
-        compile_polydat_with(src, Engine::Closures(Provenance::Auto)).expect("P2 closures");
-    let mut p3 = compile_polydat_kernel(src).expect("P3");
+    let mut cones = cones.compile_interpreter().unwrap();
+    let mut p2 = compile(
+        src,
+        &CompileOptions::default().engine(Engine::Closures(Provenance::Auto)),
+    )
+    .expect("P2 closures");
+    let mut p3 = compile(src, &CompileOptions::default()).expect("P3");
     for cycle in [0u64, 1] {
-        p1.set_inputs(&[cycle]);
+        p1.put_coordinates(&[cycle]);
         let a = p1.pull_ref("doc").to_display_string();
-        cones.set_inputs(&[cycle]);
+        cones.put_coordinates(&[cycle]);
         let b = cones.pull_ref("doc").to_display_string();
-        p2.set_inputs(&[cycle]);
+        p2.put_coordinates(&[cycle]);
         let c = p2.pull("doc").to_display_string();
-        p3.set_inputs(&[cycle]);
+        p3.put_coordinates(&[cycle]);
         let d = p3.pull("doc").to_display_string();
         println!("cycle {cycle} P1:    {a}");
         println!(
@@ -320,15 +325,13 @@ fn host_boundary() {
     let source = "input cycle: u64\n";
     let mut program = polydat::dsl::parse_polydat(source).expect("parse");
     add_tiles(&mut program, vec![tile]).expect("add tiles");
-    let mut kernel = polydat::dsl::compile_ast_with_engine(
+    let mut kernel = polydat::dsl::compile_ast(
         &program,
         source,
-        &polydat::dsl::CompileOptions::default(),
-        None,
-        polydat::Engine::default(),
+        &polydat::dsl::CompileOptions::default().engine(polydat::Engine::default()),
     )
     .expect("compile");
-    kernel.set_inputs(&[4]);
+    kernel.put_coordinates(&[4]);
     println!("== 10. A tile from a parsed JSON value ==");
     println!("cycle 4 doc: {}", kernel.pull("doc").as_str());
     println!();

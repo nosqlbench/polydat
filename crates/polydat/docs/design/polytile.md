@@ -362,11 +362,14 @@ binding: literals, declared inputs and externs, node return types, and
 `"${ts}"` in a structural template renders as a number.
 
 A hole of an `f32` or `f16`, by its wire's type or declared, renders
-the number it holds in every encoding: the renderer reads its holes by
-value, and the assembler reads a narrow float into it widened to `f64`
-([type_system.md](type_system.md) §2.3), so `${x}` of the `f32` 1.5 is
-`1.5`, as the hole of an `f64` holding the same number is, and `${x}`
-of the `f32` 0.1 is `0.10000000149011612`, the text of that `f64`. A
+the number it holds in every encoding, as the shortest text that reads
+back as it at its own width: the renderer reads its holes by value, the
+assembler reads a narrow float into it widened to `f64`
+([type_system.md](type_system.md) §2.3), and the hole, typed as the
+wire, narrows it back, so `${x}` of the `f32` 1.5 is `1.5`, and `${x}`
+of the `f32` nearest 0.1 is `0.1`, where the `f64` holding it reads
+`0.10000000149011612`. A `.N` precision writes the exact value to `N`
+places (`${x|.10}` of that `f32` is `0.1000000015`). A
 hole writes every value in its type's one text form
 ([type_system.md](type_system.md) §3.5): a float with `.0` on a whole
 number, bytes as lowercase hex.

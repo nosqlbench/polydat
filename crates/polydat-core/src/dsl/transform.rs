@@ -89,7 +89,7 @@ pub fn assign_values(
 /// the converter cannot convert fails the converter, attributed as any
 /// node's failure. For one input a host knows varies, without opening
 /// every input the author left untyped. A name that is not a top-level
-/// `extern` is an error: a coordinate is positioned with `set_inputs`
+/// `extern` is an error: a coordinate is positioned with `put_coordinates`
 /// and never varies in type.
 pub fn convert_input(file: &mut PolydatFile, name: &str) -> Result<(), TransformError> {
     for stmt in &mut file.statements {

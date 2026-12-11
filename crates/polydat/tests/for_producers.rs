@@ -6,13 +6,14 @@
 //! one wire are independent; cardinality metadata is exposed.
 
 use polydat::ast::PortType;
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::{CompileOptions, compile_interpreter};
 use polydat::iteration::comprehension::cardinality::CardinalityClass;
 use polydat::iteration::comprehension::strategies::TupleValue;
 use polydat::kernel::Kernel as _;
 
 fn compile(src: &str) -> polydat::kernel::PolydatKernel {
-    compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
+    compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
 }
 
 fn tuples(stream: polydat::iteration::comprehension::surfaces::CoordinateStream) -> Vec<Vec<i64>> {
@@ -38,7 +39,7 @@ fn producer_binding_is_a_const_streamer_wire() {
     assert!(p.output_names().contains(&"sweep"));
     assert!(p.const_outputs().contains(&"sweep"));
     assert_eq!(p.output_port_type("sweep"), Some(PortType::Ext));
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let v = k.pull_ref("sweep").clone();
     let s = v.as_streamer().expect("streamer value");
     assert_eq!(s.text, "k in 1..4, limit in 10, 20, 30");
@@ -50,7 +51,7 @@ fn producer_binding_is_a_const_streamer_wire() {
 #[test]
 fn streams_from_one_wire_advance_independently() {
     let mut k = compile("input cycle: u64\nsweep := for k in 1..4, limit in 10,20,30\n");
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let v = k.pull_ref("sweep").clone();
     let s = v.as_streamer().unwrap();
     let mut a = s.coordinate_stream().unwrap();
@@ -70,7 +71,7 @@ fn derived_where_filters_and_keeps_the_base_shape() {
     let mut k = compile(
         "input cycle: u64\nbase := for k in 1..4, limit in 10,20,30\nedges := for base where {k} == 1 || {k} == 3\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let v = k.pull_ref("edges").clone();
     let s = v.as_streamer().unwrap();
     assert_eq!(s.element_names(), vec!["k", "limit"]);
@@ -97,7 +98,7 @@ fn derived_order_permutes_and_truncates() {
     let mut k = compile(
         "input cycle: u64\nbase := for k in 1..4, limit in 10,20,30\nlast := for base order reverse_lex/2\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let v = k.pull_ref("last").clone();
     let got = tuples(v.as_streamer().unwrap().coordinate_stream().unwrap());
     assert_eq!(got, vec![vec![3, 30], vec![3, 20]]);
@@ -108,7 +109,7 @@ fn derivations_chain_and_each_wire_is_distinct() {
     let mut k = compile(
         "input cycle: u64\nbase := for k in 1..4, limit in 10,20,30\nedges := for base order reverse_lex\ntail := for edges where {k} != 2\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let base = tuples(
         k.pull_ref("base")
             .clone()
@@ -152,7 +153,7 @@ fn a_producer_orders_a_filter_as_a_traversal_does() {
                first := for edges order lex/2\ntail := for edges order reverse_lex\n\
                for edges order reverse_lex {\n    s := u64_add(k, limit)\n}\n";
     let mut k = compile(src);
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let mut stream = |name: &str| {
         k.pull_ref(name)
             .clone()
@@ -207,12 +208,15 @@ fn traversal_over_a_derived_producer_resolves_elements() {
 
 #[test]
 fn derived_form_over_an_unknown_base_is_an_error() {
-    let err =
-        compile_polydat_interpreter("input cycle: u64\nedges := for nowhere where {k} == 1\n")
-            .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\nedges := for nowhere where {k} == 1\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("nowhere"), "{err}");
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\nbase := for k in 1..4\nbad := for base order zigzag\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(err.to_string().contains("zigzag"), "{err}");
@@ -223,7 +227,7 @@ fn producer_wire_is_visible_to_ordinary_bindings() {
     // The wire is a value like any other: interpolation renders its
     // display form.
     let mut k = compile("input cycle: u64\nsweep := for k in 1..4\nlabel := \"plan={sweep}\"\n");
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     assert_eq!(k.pull_ref("label").as_str(), "plan=for k in 1..4");
 }
 
@@ -235,7 +239,7 @@ fn a_bracketed_union_carries_each_members_modifiers() {
     let mut k = compile(
         "input cycle: u64\nmixed := for [\n    for k in 1..4 where {k} > 1,\n    for k in 10..13 order lex/2,\n]\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let v = k.pull_ref("mixed").clone();
     let got = tuples(v.as_streamer().unwrap().coordinate_stream().unwrap());
     assert_eq!(got, vec![vec![2], vec![3], vec![10], vec![11]]);
@@ -249,7 +253,7 @@ fn shuffle_and_an_ordered_union_are_text_forms() {
     let mut k = compile(
         "input cycle: u64\nsome := for k in 1..10 order shuffle/3\nboth := for k in 1..3, k in 10..12 order halton/2\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let some = tuples(
         k.pull_ref("some")
             .clone()
@@ -280,7 +284,7 @@ fn a_context_required_producer_traverses_but_has_no_coordinate_stream() {
     let mut k = compile(
         "input cycle: u64\nextern total: u64 = 100\nparts := for p in partitions(\"*/2\", {total})\nfor parts {\n    n := cardinality(p)\n}\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
@@ -314,15 +318,15 @@ fn a_traversal_captures_its_sources_references_when_it_opens() {
         }
         seen
     };
-    k.set_inputs(&[8]);
+    k.put_coordinates(&[8]);
     assert_eq!(counts(&mut k), vec![4, 4]);
-    k.set_inputs(&[100]);
+    k.put_coordinates(&[100]);
     assert_eq!(counts(&mut k), vec![50, 50]);
     // An open traversal is a snapshot: a change after the open does not
     // reach it.
-    k.set_inputs(&[8]);
+    k.put_coordinates(&[8]);
     let mut stream = k.traverse(0).unwrap();
-    k.set_inputs(&[100]);
+    k.put_coordinates(&[100]);
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
         seen.push(a.cycle(0).pull("n").as_u64());
@@ -343,7 +347,7 @@ fn a_producer_streams_what_a_traversal_activates() {
     ] {
         let src = format!("input cycle: u64\nsweep := for {text}\nfor {text} {{\n    c := 1\n}}\n");
         let mut k = compile(&src);
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let streamed: Vec<Vec<String>> = k
             .pull_ref("sweep")
             .clone()
@@ -369,7 +373,7 @@ fn a_producer_streams_what_a_traversal_activates() {
         let mut traversed = Vec::new();
         while let Some(a) = stream.advance().unwrap() {
             traversed.push(
-                a.coords
+                a.bindings
                     .iter()
                     .map(|(_, v)| match v {
                         Value::F64(f) => f.to_string(),

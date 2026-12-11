@@ -14,7 +14,8 @@
 //! integer form keeps its place in native code.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile;
 use polydat::{Engine, JitMode, Kernel, Provenance, RegionKind};
 
 /// The interpreter under each cone mode, the closure tier and native in
@@ -173,10 +174,10 @@ fn comparisons_refused(x: Kind, y: Kind) {
 /// [`INTEGER_OUTPUTS`] that `src` binds to `want`.
 fn check(src: &str, want: impl Fn(&str, u64) -> Value) {
     for engine in engines() {
-        let mut k: Box<dyn Kernel> =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut k: Box<dyn Kernel> = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             for (name, _) in INTEGER_OUTPUTS {
                 if !src.contains(&format!("\n{name} :=")) {
                     continue;
@@ -203,7 +204,8 @@ fn check_native(src: &str, prefix: &str) {
         Engine::Native(Provenance::PushPull),
         Engine::PureNative(Provenance::Raw),
     ] {
-        let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let regions = k.regions();
         for (name, op) in INTEGER_OUTPUTS {
             if !src.contains(&format!("\n{name} :=")) {
@@ -272,8 +274,9 @@ fn unsigned_integers_and_bools_compute_in_u64_on_every_engine() {
     // The case the rule was written for, against the cycle.
     let src = "input cycle: u64\nextern d: u8 = 5\nout := d + cycle\n";
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[3]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[3]);
         assert_eq!(k.pull("out"), Value::U64(8), "{engine}");
         assert_eq!(k.output_type("out"), Some(polydat::ast::PortType::U64));
     }
@@ -333,9 +336,9 @@ fn a_shift_is_of_the_family_of_what_it_shifts() {
             "o_shl := a << 3\no_shr := a >> 2\no_by := a >> ((b & 7) + 1)\n",
         );
         for engine in engines() {
-            let mut k =
-                compile_polydat_with(&src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-            k.set_inputs(&[0]);
+            let mut k = compile(&src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            k.put_coordinates(&[0]);
             let (shl, shr, by) = if x.ty.starts_with('i') {
                 let a = x.value as i64;
                 (Value::I64(a << 3), Value::I64(a >> 2), Value::I64(a >> 1))
@@ -385,10 +388,10 @@ fn a_float_makes_it_f64_on_every_engine() {
             comparisons_refused(x, y);
         }
         for engine in engines() {
-            let mut k = compile_polydat_with(&src, engine)
+            let mut k = compile(&src, &CompileOptions::default().engine(engine))
                 .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
             for cycle in [0, 2] {
-                k.set_inputs(&[cycle]);
+                k.put_coordinates(&[cycle]);
                 assert_eq!(k.pull("o_add"), Value::F64(a + b), "{engine}\n{src}");
                 assert_eq!(k.pull("o_mul"), Value::F64(a * b), "{engine}\n{src}");
                 if !mixes_bool(x, y) {
@@ -404,12 +407,12 @@ fn a_float_makes_it_f64_on_every_engine() {
 /// The text a refused program's build fails with, the same on every
 /// engine.
 fn refusal(src: &str) -> String {
-    let mut texts = engines()
-        .into_iter()
-        .map(|engine| match compile_polydat_with(src, engine) {
+    let mut texts = engines().into_iter().map(|engine| {
+        match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(_) => panic!("{engine}: built\n{src}"),
             Err(e) => e.to_string(),
-        });
+        }
+    });
     let first = texts.next().expect("an engine");
     for text in texts {
         assert_eq!(text, first, "{src}");
@@ -460,9 +463,10 @@ fn a_u64_constant_i64_holds_is_an_i64() {
                o_if := if(cycle > 1, a, 7)\n";
     let a = -5_000_000_000i64;
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for cycle in [0, 2] {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(k.pull("o_lit"), Value::I64(a - 1), "{engine}");
             assert_eq!(k.pull("o_const"), Value::I64(a * 3), "{engine}");
             assert_eq!(k.pull("o_left"), Value::I64(3 - a), "{engine}");
@@ -521,14 +525,15 @@ fn a_signed_quotient_with_no_answer_is_none() {
     ];
     for engine in engines() {
         let src = format!("{operands}ok := num / 2\n");
-        let mut k = compile_polydat_with(&src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(&src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("ok"), Value::I64(i64::MIN / 2), "{engine}");
         for (node, expr) in cases {
             let src = format!("{operands}o := {expr}\n");
-            let mut k =
-                compile_polydat_with(&src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-            k.set_inputs(&[0]);
+            let mut k = compile(&src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            k.put_coordinates(&[0]);
             if matches!(engine, Engine::PureNative(_)) {
                 let failure =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("o")))
@@ -599,9 +604,10 @@ fn negation_follows_the_families_on_every_engine() {
                plus := a + -1\n\
                times := a * -k\n";
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let a = (cycle % 5) as i64;
             for (name, want) in [
                 ("n_a", Value::I64(-a)),
@@ -624,7 +630,8 @@ fn negation_follows_the_families_on_every_engine() {
             Engine::Native(Provenance::Raw),
             Engine::PureNative(Provenance::Raw),
         ] {
-            let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let k = compile(src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert!(native_function(&*k, engine, "n_a").ends_with("= i64_neg"));
             assert!(native_function(&*k, engine, "plus").ends_with("= i64_add"));
         }
@@ -655,11 +662,12 @@ fn negation_of_a_float_flips_its_sign_on_every_engine() {
                n_c := -c\n";
     let bits = |v: Value| v.as_f64().to_bits();
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         k.set_input("big", Value::F64(f64::INFINITY))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             for (name, want) in [
                 ("z", -0.0f64),
                 ("four", -4.0),
@@ -687,11 +695,10 @@ fn negation_of_a_float_flips_its_sign_on_every_engine() {
     }
     for engine in engines() {
         let mut log = polydat::dsl::events::CompileEventLog::default();
-        polydat::dsl::compile::compile_polydat_with_engine(
+        polydat::dsl::compile::compile_logged(
             src,
-            engine,
-            &polydat::dsl::compile::CompileOptions::default(),
-            Some(&mut log),
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+            &mut log,
         )
         .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for literal in ["-0", "-4"] {
@@ -711,7 +718,8 @@ fn negation_of_a_float_flips_its_sign_on_every_engine() {
             Engine::Native(Provenance::Raw),
             Engine::PureNative(Provenance::Raw),
         ] {
-            let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let k = compile(src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert!(native_function(&*k, engine, "n_c").ends_with("= f64_neg"));
         }
     }
@@ -772,9 +780,10 @@ fn min_and_max_follow_the_families_on_every_engine() {
                nan_min := min(1.0, sqrt(neg))\n\
                one := min(a)\n";
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             let a = (cycle % 5) as i64 - 2;
             for (name, want) in [
                 ("u_min", Value::U64(cycle.min(7))),
@@ -807,7 +816,8 @@ fn min_and_max_follow_the_families_on_every_engine() {
             Engine::Native(Provenance::PushPull),
             Engine::PureNative(Provenance::Raw),
         ] {
-            let k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let k = compile(src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
             for (name, form) in [
                 ("u_min", "min_u64"),
                 ("u_max", "max_u64"),
@@ -959,10 +969,10 @@ fn a_hosts_min_and_max_compute_as_a_programs_on_every_engine() {
     };
     for engine in engines() {
         let mut k = build()
-            .compile_with(engine)
+            .compile(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(k.pull("u_min"), Value::U64(cycle), "{engine}");
             assert_eq!(k.pull("i_max"), Value::I64(cycle as i64), "{engine}");
             assert_eq!(k.pull("f_min"), Value::F64(cycle as f64), "{engine}");
@@ -994,9 +1004,10 @@ fn a_module_named_after_a_library_node_is_typed_as_the_module() {
                q := sin(cycle) + 1\n\
                p := max(s, cycle) - 1\n";
     for engine in engines() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(
                 k.pull("r"),
                 Value::F64((cycle as f64 + 0.5) * 2.0),

@@ -14,11 +14,11 @@ use std::collections::HashMap;
 pub enum ProvMode {
     /// No provenance — eval runs all nodes unconditionally.
     Raw,
-    /// Pull-side cone guard only. `set_inputs` tracks `changed_mask`,
+    /// Pull-side cone guard only. `put_coordinates` tracks `changed_mask`,
     /// `eval_for_slot` skips eval when the output cone is clean.
     /// Zero overhead on all-dirty graphs.
     Pull,
-    /// Push + pull. Per-node dirty tracking in `set_inputs` +
+    /// Push + pull. Per-node dirty tracking in `put_coordinates` +
     /// cone guard. Selected whenever the graph has two or more inputs.
     PushPull,
 }
@@ -141,7 +141,7 @@ pub fn select_prov_mode(analysis: &GraphAnalysis) -> ProvMode {
     // PushPull is the right choice because:
     // - If an output's cone is clean: pull guard skips eval entirely
     // - If an output's cone is dirty: push skip avoids stable nodes
-    // The push overhead (~10ns in set_inputs for dependent marking)
+    // The push overhead (~10ns in put_coordinates for dependent marking)
     // is justified by the potential to skip 30-80% of nodes within
     // dirty cones.
     if analysis.num_inputs >= 2 {

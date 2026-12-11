@@ -373,6 +373,76 @@ pub fn fixed_is_fast(f: f64, prec: usize) -> bool {
     f.is_finite() && fixed_scaled(f, prec).is_some()
 }
 
+// ── Narrow floats: the shortest text at their own width ────────────
+
+/// Write an `f32` as the shortest text that reads back as the same
+/// `f32` (type_system.md §3.5): `0.1` for the `f32` nearest 0.1, where
+/// the `f64` holding it reads `0.10000000149011612`. The layout is the
+/// `f64` text's, Rust's `Debug`: a decimal with at least one
+/// fractional digit (`1.0`, `-0.0`) for a magnitude in `[1e-4, 1e16)`,
+/// exponent form outside it (`1e-5`, `3.4028235e38`), and `NaN`,
+/// `inf`, `-inf`.
+pub fn write_shortest_f32<W: fmt::Write>(f: f32, out: &mut W) -> fmt::Result {
+    write!(out, "{f:?}")
+}
+
+/// Write an `f16` as the shortest text that reads back as the same
+/// `f16`, in the layout [`write_shortest_f32`] describes: `0.1` for
+/// the `f16` nearest 0.1, which holds 0.0999755859375.
+pub fn write_shortest_f16<W: fmt::Write>(h: half::f16, out: &mut W) -> fmt::Result {
+    if !h.is_finite() {
+        return write_shortest(h.to_f64(), out);
+    }
+    write_shortest(f16_decimal(h), out)
+}
+
+/// [`write_shortest_f32`] into a new `String`.
+pub fn shortest_f32_string(f: f32) -> String {
+    let mut s = String::with_capacity(16);
+    let _ = write_shortest_f32(f, &mut s);
+    s
+}
+
+/// [`write_shortest_f16`] into a new `String`.
+pub fn shortest_f16_string(h: half::f16) -> String {
+    let mut s = String::with_capacity(12);
+    let _ = write_shortest_f16(h, &mut s);
+    s
+}
+
+/// The `f64` the shortest text of `f` names ([`write_shortest_f32`]):
+/// the number a reader of that text gets, which is what a narrow float
+/// is written as where the writer takes an `f64`, as a JSON number is.
+/// `0.1` for the `f32` nearest 0.1; NaN and the infinities are
+/// themselves.
+pub fn f32_decimal(f: f32) -> f64 {
+    if !f.is_finite() {
+        return f64::from(f);
+    }
+    shortest_f32_string(f)
+        .parse()
+        .unwrap_or_else(|_| f64::from(f))
+}
+
+/// [`f32_decimal`] for an `f16`: the `f64` its shortest text names.
+/// The shortest text is the one with the fewest significant digits,
+/// at most five, that reads back as the same `f16`.
+pub fn f16_decimal(h: half::f16) -> f64 {
+    let wide = h.to_f64();
+    if !h.is_finite() || wide == 0.0 {
+        return wide;
+    }
+    for digits in 0..5 {
+        let text = format!("{wide:.digits$e}");
+        if let Ok(read) = text.parse::<f64>()
+            && half::f16::from_f64(read) == h
+        {
+            return read;
+        }
+    }
+    wide
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

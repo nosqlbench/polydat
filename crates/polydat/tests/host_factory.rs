@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use polydat::ast::{PolydatNode, PortType, SlotType, Value};
 use polydat::compile::assembly::WireRef;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::dsl::factories::{NodeFactory, PolydatRuntime};
 use polydat::dsl::factory::{BuildContext, ConstArg, build_node};
 use polydat::dsl::registry::{FactoryRegistration, FuncCategory, FuncSig, ParamSpec, lookup};
@@ -104,13 +104,13 @@ fn the_compiler_builds_a_host_factorys_node_through_it_on_every_engine() {
             format!("{engine}").replace(['(', ')', ' ', '-'], "_")
         );
         let src = format!("input cycle: u64\n{binding} := counted_mod(cycle, 7)\n");
-        let mut k = compile_polydat_with_engine(&src, engine, &CompileOptions::default(), None)
+        let mut k = compile(&src, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert!(
             built_for(&binding),
             "{engine}: the factory built `{binding}`"
         );
-        k.set_inputs(&[23]);
+        k.put_coordinates(&[23]);
         assert_eq!(k.pull(&binding), Value::U64(23 % 7), "{engine}");
     }
 }
@@ -119,7 +119,7 @@ fn the_compiler_builds_a_host_factorys_node_through_it_on_every_engine() {
 fn a_host_factorys_validate_refuses_a_constant_before_build() {
     let src = "input cycle: u64\nrefused := counted_mod(cycle, 0)\n";
     for engine in every_engine() {
-        let err = compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
+        let err = compile(src, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a zero modulus compiles"));
         assert!(
@@ -137,7 +137,7 @@ fn a_host_factorys_validate_refuses_a_constant_before_build() {
 fn a_host_factorys_constant_of_the_wrong_kind_is_refused_before_validate() {
     for engine in every_engine() {
         let src = "input cycle: u64\nwrong_kind := counted_mod(cycle, \"7\")\n";
-        let err = compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
+        let err = compile(src, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a string modulus compiles"));
         assert!(

@@ -9,10 +9,7 @@
 
 use polydat::ast::{Bits128, RegLanes, Value};
 use polydat::compile::{SlotKernel, SlotReader};
-use polydat::dsl::compile::{
-    CompileOptions, InputVariance, compile_polydat_to_assembler, compile_polydat_with,
-    compile_polydat_with_engine,
-};
+use polydat::dsl::compile::{CompileOptions, InputVariance, compile, compile_to_assembler};
 use polydat::iteration::cursor_partition::whole_extent_partition;
 use polydat::kernel::WriteError;
 use polydat::{Engine, JitMode, Kernel, Provenance};
@@ -52,11 +49,12 @@ fn compiled() -> Vec<Engine> {
 }
 
 fn build(source: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine} builds: {e}"))
+    compile(source, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine} builds: {e}"))
 }
 
 fn slots(source: &str, engine: Engine) -> Box<dyn SlotKernel> {
-    compile_polydat_to_assembler(source)
+    compile_to_assembler(source, &CompileOptions::default())
         .expect("assembles")
         .compile_slots(engine)
         .unwrap_or_else(|e| panic!("{engine} builds: {e}"))
@@ -82,8 +80,12 @@ fn a_trait_put_between_slot_reads_is_seen() {
         drive.put_at(0, 5);
         drop(drive);
         assert_eq!(ya.eval_for(&[], 0), 105, "{engine}: the put is seen");
-        ya.kernel().set_inputs(&[6, 2]);
-        assert_eq!(ya.eval_for(&[], 0), 106, "{engine}: set_inputs is seen");
+        ya.kernel().put_coordinates(&[6, 2]);
+        assert_eq!(
+            ya.eval_for(&[], 0),
+            106,
+            "{engine}: put_coordinates is seen"
+        );
     }
 }
 
@@ -94,7 +96,7 @@ fn a_slot_put_is_counted_until_what_reads_it_is_read() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
         let mut reads = SlotReader::bind(k.as_mut(), &["ya", "za"]).expect("ya, za");
-        reads.eval(&[1, 2]);
+        reads.eval_coords(&[1, 2]);
         assert_eq!(reads.eval_for(&[5], 0), 105, "{engine}");
         assert_eq!(reads.eval_for(&[], 1), 10, "{engine}: za reads the put a");
     }
@@ -107,8 +109,8 @@ fn a_slot_put_is_counted_until_what_reads_it_is_read() {
 fn a_slot_write_supersedes_a_pending_put() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
-        k.set_inputs(&[1, 2]);
-        k.eval_at(&[7]);
+        k.put_coordinates(&[1, 2]);
+        k.eval_coords(&[7]);
         assert_eq!(k.input_value("a"), Some(Value::U64(7)), "{engine}");
         assert_eq!(k.input_value("b"), Some(Value::U64(2)), "{engine}");
         k.set_input("e", Value::U64(3)).expect("e");
@@ -130,12 +132,12 @@ fn a_slot_write_supersedes_a_pending_put() {
 fn a_guarded_slot_read_leaves_its_put_for_the_trait() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
-        k.eval_at(&[1, 2]);
+        k.eval_coords(&[1, 2]);
         let mut ya = SlotReader::bind(k.as_mut(), &["ya"]).expect("ya");
         assert_eq!(ya.eval_for(&[1, 9], 0), 101, "{engine}");
         drop(ya);
         assert_eq!(k.pull("yb"), Value::U64(1009), "{engine}");
-        assert_eq!(k.get_value("yb"), Value::U64(1009), "{engine}");
+        assert_eq!(k.output_value("yb"), Value::U64(1009), "{engine}");
     }
 }
 
@@ -240,9 +242,10 @@ fn a_signed_slot_holds_its_carrier() {
 fn a_register_slot_holds_its_lane_view() {
     let word = Bits128([1, 2]);
     for engine in engines() {
-        let Ok(mut k) =
-            compile_polydat_with("input cycle: u64\nextern r: reg_i32x4\nrr := r\n", engine)
-        else {
+        let Ok(mut k) = compile(
+            "input cycle: u64\nextern r: reg_i32x4\nrr := r\n",
+            &CompileOptions::default().engine(engine),
+        ) else {
             assert!(!matches!(engine, Engine::Interpreter(_)), "{engine} builds");
             continue;
         };
@@ -308,14 +311,15 @@ fn set_cursor_needs_a_declared_cursor() {
 #[test]
 fn raw_state_writes_only_coordinates() {
     let source = "input a: u64\nextern e: u64 = 7\nout := e\n";
-    let mut k = polydat::dsl::compile_polydat_interpreter(source).expect("builds");
+    let mut k = polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default())
+        .expect("builds");
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        k.set_inputs(&[1, 2]);
+        k.put_coordinates(&[1, 2]);
     }));
     assert!(refused.is_err(), "a list longer than the coordinates");
     assert_eq!(Kernel::input_value(&k, "a"), Some(Value::U64(0)));
     assert_eq!(Kernel::input_value(&k, "e"), Some(Value::U64(7)));
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     assert_eq!(Kernel::input_value(&k, "a"), Some(Value::U64(1)));
     assert_eq!(k.pull_ref("out"), &Value::U64(7));
 }
@@ -337,16 +341,13 @@ fn a_const_fallback_reads_through_the_converter() {
         InputVariance::Warn,
         InputVariance::Info,
     ] {
-        let options = CompileOptions {
-            input_variance: variance,
-            ..Default::default()
-        };
+        let options = CompileOptions::default().input_variance(variance);
         for engine in engines() {
             if matches!(engine, Engine::PureNative(_)) {
                 continue;
             }
             let parent = build(parent_src, engine);
-            let child = compile_polydat_with_engine(child_src, engine, &options, None)
+            let child = compile(child_src, &options.clone().engine(engine))
                 .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));
             let mut child = polydat::kernel::bind_under(parent.as_ref(), child.into_program(), &[])
                 .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"));

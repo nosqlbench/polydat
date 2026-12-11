@@ -49,15 +49,15 @@ section.
 - **Wire.** A named value, connecting one node's output port to
   the input ports that read it.
 - **Input.** A slot whose value comes from outside the graph: a
-  coordinate, written together with the others by `set_inputs`,
+  coordinate, written together with the others by `put_coordinates`,
   or an extern, written by name through `set_input`. An extern
   bound to a shared cell takes the cell's published value (§5).
   A third kind, the const slot (`InputKind::Const`), holds a
   `const` binding's value and is written only by initialization.
 - **Write.** A host act that sets one or more inputs:
-  `set_inputs`, a put, `set_input`, `set_cursor`, `reset_inputs`
+  `put_coordinates`, a put, `set_input`, `set_cursor`, `reset_inputs`
   (a put of each extern's default), a compiled kernel's slot surface
-  writing coordinates (`eval_at`, a `SlotReader`'s `eval_for`), or a cell
+  writing coordinates (`eval_coords`, a `SlotReader`'s `eval_for`), or a cell
   publication a kernel observes at its next evaluation. A value an
   input takes is held under its declared type's carrier, one shape
   per type on every engine ([engines.md](engines.md) §3.5).
@@ -67,7 +67,7 @@ section.
   written with the one it replaces. The mask of the inputs a write
   put is the signal, which is what spares both the comparison and
   the recomputation of every step that reads none of them. A host
-  puts the coordinates together with `set_inputs`, or one alone with
+  puts the coordinates together with `put_coordinates`, or one alone with
   `put` (`put_register` for a register-word coordinate), which leaves
   the others unwritten. A reset puts each default, compared with
   nothing, and leaves a const's slot as initialization left it. The
@@ -525,7 +525,7 @@ knowing which engine it has. All four engines implement the
 trait, and each call below has the same meaning on all four.
 
 - **Writing inputs.** A host writes inputs to give the program
-  new values to compute from. `set_inputs(coords)` writes the
+  new values to compute from. `put_coordinates(coords)` writes the
   coordinates from a slice of `u64`, in their flat form: one value for
   a `u64` coordinate and two, the low limb then the high, for a
   register-word coordinate ([input_variance.md](input_variance.md) §3).
@@ -590,7 +590,7 @@ trait, and each call below has the same meaning on all four.
   pure-native fusion unit, or one of the interpreter's native
   cones), running one of its steps runs the whole unit, so a
   pull may also run other nodes in the same unit (R1, R2).
-  An `Accessor`'s or `Assigner`'s `read_at(position)` is the same
+  An `Accessor`'s or `Assigner`'s `pull_at(position)` is the same
   call for an output it bound, for a host that resolves the name
   once. Each is one read.
 - **A read of a set.** `Accessor::bind(kernel, names)` binds a

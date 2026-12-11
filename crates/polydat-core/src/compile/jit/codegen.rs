@@ -5641,8 +5641,8 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[42]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[42]);
+        assert_eq!(kernel.output_word("out"), 42);
     }
 
     #[test]
@@ -5651,8 +5651,8 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[5]);
-        assert_eq!(kernel.get("out"), 105);
+        kernel.eval_coords(&[5]);
+        assert_eq!(kernel.output_word("out"), 105);
     }
 
     #[test]
@@ -5661,8 +5661,8 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[6]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[6]);
+        assert_eq!(kernel.output_word("out"), 42);
     }
 
     #[test]
@@ -5671,8 +5671,8 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[542]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[542]);
+        assert_eq!(kernel.output_word("out"), 42);
     }
 
     #[test]
@@ -5682,8 +5682,8 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[42]);
-        let v1 = kernel.get("out");
+        kernel.eval_coords(&[42]);
+        let v1 = kernel.output_word("out");
 
         // Verify it matches the Rust xxh3 implementation
         let expected = xxhash_rust::xxh3::xxh3_64(&42u64.to_le_bytes());
@@ -5697,10 +5697,10 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[42]);
-        let v1 = kernel.get("out");
-        kernel.eval(&[42]);
-        let v2 = kernel.get("out");
+        kernel.eval_coords(&[42]);
+        let v1 = kernel.output_word("out");
+        kernel.eval_coords(&[42]);
+        let v2 = kernel.output_word("out");
         assert_eq!(v1, v2);
     }
 
@@ -5715,8 +5715,8 @@ mod tests {
         output_map.insert("user_id".into(), 2);
         let mut kernel = compile_jit_raw(1, 3, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[42]);
-        let uid = kernel.get("user_id");
+        kernel.eval_coords(&[42]);
+        let uid = kernel.output_word("user_id");
         assert!(uid < 1_000_000, "got {uid}");
     }
 
@@ -5727,14 +5727,14 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[5]);
-        assert_eq!(kernel.get("out"), 10); // below min
+        kernel.eval_coords(&[5]);
+        assert_eq!(kernel.output_word("out"), 10); // below min
 
-        kernel.eval(&[30]);
-        assert_eq!(kernel.get("out"), 30); // in range
+        kernel.eval_coords(&[30]);
+        assert_eq!(kernel.output_word("out"), 30); // in range
 
-        kernel.eval(&[100]);
-        assert_eq!(kernel.get("out"), 50); // above max
+        kernel.eval_coords(&[100]);
+        assert_eq!(kernel.output_word("out"), 50); // above max
     }
 
     #[test]
@@ -5744,9 +5744,9 @@ mod tests {
         output_map.insert("out".into(), 2);
         let mut kernel = compile_jit_raw(2, 3, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[0b101, 0b010]);
+        kernel.eval_coords(&[0b101, 0b010]);
         // Same as the Interleave node test: result = 0b011001
-        assert_eq!(kernel.get("out"), 0b01_10_01);
+        assert_eq!(kernel.output_word("out"), 0b01_10_01);
     }
 
     #[test]
@@ -5764,10 +5764,10 @@ mod tests {
         let mut kernel = compile_jit_raw(1, 4, steps, output_map, Vec::new()).unwrap();
 
         // 4201337 → (37, 13, 42)
-        kernel.eval(&[4_201_337]);
-        assert_eq!(kernel.get("d0"), 37);
-        assert_eq!(kernel.get("d1"), 13);
-        assert_eq!(kernel.get("d2"), 42);
+        kernel.eval_coords(&[4_201_337]);
+        assert_eq!(kernel.output_word("d0"), 37);
+        assert_eq!(kernel.output_word("d1"), 13);
+        assert_eq!(kernel.output_word("d2"), 42);
     }
 
     #[test]
@@ -5777,12 +5777,12 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[0]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 0.0).abs() < 1e-10);
 
-        kernel.eval(&[u64::MAX]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[u64::MAX]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 1.0).abs() < 1e-10);
     }
 
@@ -5794,8 +5794,8 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[3.7f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 3); // truncate toward zero
+        kernel.eval_coords(&[3.7f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 3); // truncate toward zero
     }
 
     #[test]
@@ -5805,11 +5805,11 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[3.7f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 4);
+        kernel.eval_coords(&[3.7f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 4);
 
-        kernel.eval(&[3.2f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 3);
+        kernel.eval_coords(&[3.2f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 3);
     }
 
     #[test]
@@ -5823,14 +5823,14 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[(-0.5f64).to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 0.0);
+        kernel.eval_coords(&[(-0.5f64).to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 0.0);
 
-        kernel.eval(&[0.5f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 0.5);
+        kernel.eval_coords(&[0.5f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 0.5);
 
-        kernel.eval(&[1.5f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 1.0);
+        kernel.eval_coords(&[1.5f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 1.0);
     }
 
     #[test]
@@ -5844,14 +5844,14 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[0.0f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 10.0);
+        kernel.eval_coords(&[0.0f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 10.0);
 
-        kernel.eval(&[1.0f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 20.0);
+        kernel.eval_coords(&[1.0f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 20.0);
 
-        kernel.eval(&[0.5f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 15.0);
+        kernel.eval_coords(&[0.5f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 15.0);
     }
 
     #[test]
@@ -5865,12 +5865,12 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[0]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 10.0).abs() < 0.001);
 
-        kernel.eval(&[u64::MAX]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[u64::MAX]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 20.0).abs() < 0.001);
     }
 
@@ -5881,11 +5881,11 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[13.0f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 10.0);
+        kernel.eval_coords(&[13.0f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 10.0);
 
-        kernel.eval(&[17.0f64.to_bits()]);
-        assert_eq!(f64::from_bits(kernel.get("out")), 20.0);
+        kernel.eval_coords(&[17.0f64.to_bits()]);
+        assert_eq!(f64::from_bits(kernel.output_word("out")), 20.0);
     }
 
     #[test]
@@ -5899,18 +5899,18 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[0.0f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 0);
+        kernel.eval_coords(&[0.0f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 0);
 
-        kernel.eval(&[55.0f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 5);
+        kernel.eval_coords(&[55.0f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 5);
 
-        kernel.eval(&[99.0f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 9);
+        kernel.eval_coords(&[99.0f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 9);
 
         // Clamp above range
-        kernel.eval(&[200.0f64.to_bits()]);
-        assert_eq!(kernel.get("out"), 9);
+        kernel.eval_coords(&[200.0f64.to_bits()]);
+        assert_eq!(kernel.output_word("out"), 9);
     }
 
     #[test]
@@ -5928,12 +5928,12 @@ mod tests {
         output_map.insert("out".into(), 2);
         let mut kernel = compile_jit_raw(1, 3, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[0]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[0]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 100.0).abs() < 0.001);
 
-        kernel.eval(&[u64::MAX]);
-        let v = f64::from_bits(kernel.get("out"));
+        kernel.eval_coords(&[u64::MAX]);
+        let v = f64::from_bits(kernel.output_word("out"));
         assert!((v - 200.0).abs() < 0.001);
     }
 
@@ -5949,9 +5949,9 @@ mod tests {
         output_map.insert("out".into(), 3);
         let mut kernel = compile_jit_raw(1, 4, steps, output_map, Vec::new()).unwrap();
 
-        kernel.eval(&[5]);
+        kernel.eval_coords(&[5]);
         // (5 + 10) * 3 = 45, 45 % 100 = 45
-        assert_eq!(kernel.get("out"), 45);
+        assert_eq!(kernel.output_word("out"), 45);
     }
 
     // ── Parameter helper predicates ────────────────────────────
@@ -5969,12 +5969,12 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[42]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[42]);
+        assert_eq!(kernel.output_word("out"), 42);
         // Large values pass through unchanged — happy path is a
         // bare store, not a clamp.
-        kernel.eval(&[u64::MAX]);
-        assert_eq!(kernel.get("out"), u64::MAX);
+        kernel.eval_coords(&[u64::MAX]);
+        assert_eq!(kernel.output_word("out"), u64::MAX);
     }
 
     #[test]
@@ -5983,13 +5983,13 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[50]);
-        assert_eq!(kernel.get("out"), 50);
+        kernel.eval_coords(&[50]);
+        assert_eq!(kernel.output_word("out"), 50);
         // Boundaries are inclusive.
-        kernel.eval(&[10]);
-        assert_eq!(kernel.get("out"), 10);
-        kernel.eval(&[100]);
-        assert_eq!(kernel.get("out"), 100);
+        kernel.eval_coords(&[10]);
+        assert_eq!(kernel.output_word("out"), 10);
+        kernel.eval_coords(&[100]);
+        assert_eq!(kernel.output_word("out"), 100);
     }
 
     // Violation paths longjmp back to `invoke_with_catch` and
@@ -6012,8 +6012,8 @@ mod tests {
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
         // Every allowed value passes straight through.
         for v in [1u64, 2, 3, 5, 8] {
-            kernel.eval(&[v]);
-            assert_eq!(kernel.get("out"), v);
+            kernel.eval_coords(&[v]);
+            assert_eq!(kernel.output_word("out"), v);
         }
     }
 
@@ -6033,8 +6033,8 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        kernel.eval(&[42]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[42]);
+        assert_eq!(kernel.output_word("out"), 42);
     }
 
     // ── Catchable panic from JIT predicate fails ──────────────
@@ -6067,8 +6067,9 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval(&[0])))
-            .expect_err("JIT violation should panic");
+        let err =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval_coords(&[0])))
+                .expect_err("JIT violation should panic");
         assert!(extract_panic_msg(err).contains("must be > 0"));
     }
 
@@ -6079,12 +6080,14 @@ mod tests {
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval(&[5])))
-            .expect_err("below-range should panic");
+        let err =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval_coords(&[5])))
+                .expect_err("below-range should panic");
         assert!(extract_panic_msg(err).contains("outside [10, 100]"));
 
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval(&[500])))
-            .expect_err("above-range should panic");
+        let err =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval_coords(&[500])))
+                .expect_err("above-range should panic");
         assert!(extract_panic_msg(err).contains("outside [10, 100]"));
     }
 
@@ -6102,8 +6105,9 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval(&[2])))
-            .expect_err("disallowed value should panic");
+        let err =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval_coords(&[2])))
+                .expect_err("disallowed value should panic");
         assert!(extract_panic_msg(err).contains("not in allowed set"));
     }
 
@@ -6133,13 +6137,14 @@ mod tests {
         let mut output_map = HashMap::new();
         output_map.insert("out".into(), 1);
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval(&[0])))
-            .expect_err("JIT violation should panic cleanly after foreign panic");
+        let err =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval_coords(&[0])))
+                .expect_err("JIT violation should panic cleanly after foreign panic");
         assert!(extract_panic_msg(err).contains("must be > 0"));
 
         // And the happy path too — no stale pointer lingering.
-        kernel.eval(&[42]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[42]);
+        assert_eq!(kernel.output_word("out"), 42);
     }
 
     #[test]
@@ -6160,12 +6165,13 @@ mod tests {
         let mut kernel = compile_jit_raw(1, 2, steps, output_map, Vec::new()).unwrap();
 
         for _ in 0..3 {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval(&[0])))
-                .expect_err("violation should still panic");
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.eval_coords(&[0])))
+                    .expect_err("violation should still panic");
         }
         // Happy path still works.
-        kernel.eval(&[42]);
-        assert_eq!(kernel.get("out"), 42);
+        kernel.eval_coords(&[42]);
+        assert_eq!(kernel.output_word("out"), 42);
     }
 
     /// The engine ladder's graph (crates/polydat/examples), with each
@@ -6182,16 +6188,24 @@ mod tests {
 
     /// Pure native's units and native's segments for `src`.
     fn unit_counts(src: &str) -> (usize, usize) {
-        let asm = || crate::dsl::compile::compile_polydat_to_assembler(src).unwrap();
+        let asm = || {
+            crate::dsl::compile::compile_to_assembler(
+                src,
+                &crate::dsl::compile::CompileOptions::default(),
+            )
+            .unwrap()
+        };
         let pure = asm()
             .try_compile_pure_jit_raw()
             .unwrap()
             .core
             .cones
             .unit_count();
-        let native = crate::dsl::compile::compile_polydat_with(
+        let native = crate::dsl::compile::compile(
             src,
-            crate::compile::select::Engine::Native(crate::compile::select::Provenance::Raw),
+            &crate::dsl::compile::CompileOptions::default().engine(
+                crate::compile::select::Engine::Native(crate::compile::select::Provenance::Raw),
+            ),
         )
         .unwrap()
         .plan()

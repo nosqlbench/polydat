@@ -24,7 +24,8 @@
 //! with the counts the rule gives.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_with};
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::{compile, compile_interpreter};
 use polydat::dsl::traversal::BodySource;
 use polydat::kernel::subcontext::{BodyFragment, SubcontextBuilder};
 use polydat::{Engine, JitMode, Kernel, Provenance};
@@ -137,19 +138,19 @@ fn write_e_and_pull(v: u64) -> impl FnOnce(&mut dyn Kernel) {
 /// case).
 fn drive(source: &str, has_extern: bool, engine: Engine) -> Vec<Step> {
     let _ = runs();
-    let mut built = compile_polydat_with(source, engine)
+    let mut built = compile(source, &CompileOptions::default().engine(engine))
         .unwrap_or_else(|e| panic!("{engine} builds the program: {e}\n{source}"));
     let mut seen: Vec<Step> = vec![("build", runs())];
     let k = built.as_mut();
     call(&mut seen, "first pull", k, pull);
     call(&mut seen, "pull again", k, pull);
     call(&mut seen, "cycle=1, pull", k, |k| {
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         k.pull("s");
     });
     call(&mut seen, "pull again", k, pull);
     call(&mut seen, "cycle=2, pull twice", k, |k| {
-        k.set_inputs(&[2]);
+        k.put_coordinates(&[2]);
         k.pull("s");
         k.pull("s");
     });
@@ -162,7 +163,7 @@ fn drive(source: &str, has_extern: bool, engine: Engine) -> Vec<Step> {
     call(&mut seen, "eval", k, |k| k.eval());
     call(&mut seen, "eval again", k, |k| k.eval());
     call(&mut seen, "cycle=3, eval", k, |k| {
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         k.eval();
     });
     call(&mut seen, "pull after eval", k, pull);
@@ -187,7 +188,7 @@ fn drive(source: &str, has_extern: bool, engine: Engine) -> Vec<Step> {
     call(&mut seen, "first pull of the created kernel", k, pull);
     call(&mut seen, "pull again", k, pull);
     call(&mut seen, "cycle=1, pull", k, |k| {
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         k.pull("s");
     });
     let mut other = program.create_kernel();
@@ -523,14 +524,14 @@ fn a_side_channel_in_a_traversal_body_runs_by_the_same_rule() {
         for engine in engines() {
             let what = format!("{} on {engine}", body.name);
             let _ = runs();
-            let mut k =
-                compile_polydat_with(body.source, engine).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut k = compile(body.source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(
                 runs(),
                 usize::from(body.constant),
                 "{what}: building the root builds the body once, on the interpreter"
             );
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             let stream = k.traverse(0).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(runs(), 0, "{what}: opening the traversal runs nothing");
             stream
@@ -550,7 +551,7 @@ fn a_side_channel_in_a_traversal_body_runs_by_the_same_rule() {
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 let mut got = vec![runs()];
                 for cycle in 0..3u64 {
-                    act.kernel.set_inputs(&[cycle]);
+                    act.kernel.put_coordinates(&[cycle]);
                     act.kernel.pull("s");
                     got.push(runs());
                 }
@@ -586,19 +587,19 @@ fn a_constant_side_channel_in_a_nested_body_fires_once() {
                   z := 5\n        s := emit_row(\"map\", \"z\", z)\n    }\n}\n";
     for engine in engines() {
         let _ = runs();
-        let mut k =
-            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         expect_runs(
             1,
             &format!("{engine}: the root's build folds the nested body"),
         );
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let outer = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         for i in 0..outer.len() {
             let mut act = outer
                 .activation_on(i, engine)
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
-            act.kernel.set_inputs(&[0]);
+            act.kernel.put_coordinates(&[0]);
             expect_runs(
                 0,
                 &format!(
@@ -614,7 +615,7 @@ fn a_constant_side_channel_in_a_nested_body_fires_once() {
                     .activation_on(j, engine)
                     .unwrap_or_else(|e| panic!("{engine}: {e}"));
                 for cycle in 0..2u64 {
-                    nested.kernel.set_inputs(&[cycle]);
+                    nested.kernel.put_coordinates(&[cycle]);
                     nested.kernel.pull("s");
                 }
                 expect_runs(0, &format!("{engine}: nested activation {i}.{j}"));
@@ -631,7 +632,8 @@ fn a_constant_side_channel_in_a_nested_body_fires_once() {
 /// fires it.
 #[test]
 fn a_constant_side_channel_in_a_scope_module_fires_once() {
-    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    let parent =
+        compile_interpreter("input cycle: u64\nbase := 3\n", &CompileOptions::default()).unwrap();
     for engine in engines() {
         let _ = runs();
         let mut b = SubcontextBuilder::under(&parent);
@@ -645,7 +647,7 @@ fn a_constant_side_channel_in_a_scope_module_fires_once() {
                 .instantiate_under(&parent, engine, &[])
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
             for cycle in 0..2u64 {
-                child.set_inputs(&[cycle]);
+                child.put_coordinates(&[cycle]);
                 child.pull("s");
             }
             child.invalidate_all();
@@ -672,7 +674,8 @@ fn a_constant_side_channel_in_a_scope_module_fires_once() {
 /// body is.
 #[test]
 fn a_constant_side_channel_in_a_module_s_for_body_fires_once() {
-    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    let parent =
+        compile_interpreter("input cycle: u64\nbase := 3\n", &CompileOptions::default()).unwrap();
     for engine in engines() {
         let _ = runs();
         let mut b = SubcontextBuilder::under(&parent);
@@ -687,7 +690,7 @@ fn a_constant_side_channel_in_a_module_s_for_body_fires_once() {
             let mut child = module
                 .instantiate_under(&parent, engine, &[])
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
-            child.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
             expect_runs(0, &format!("{engine}: instance {instance}"));
             let stream = child
                 .traverse(0)
@@ -696,7 +699,7 @@ fn a_constant_side_channel_in_a_module_s_for_body_fires_once() {
                 let mut act = stream
                     .activation_on(i, engine)
                     .unwrap_or_else(|e| panic!("{engine}: {e}"));
-                act.kernel.set_inputs(&[0]);
+                act.kernel.put_coordinates(&[0]);
                 act.kernel.pull("s");
             }
             expect_runs(0, &format!("{engine}: instance {instance}'s activations"));
@@ -718,19 +721,19 @@ fn a_constant_side_channel_in_a_tile_projection_body_fires_once() {
     let mut texts: Vec<(Engine, String)> = Vec::new();
     for engine in engines() {
         let _ = runs();
-        let mut k =
-            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         expect_runs(1, &format!("{engine}: the build folds the projection body"));
         let mut text = String::new();
         for cycle in 0..3u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             text = k.pull("rows").as_str().to_string();
         }
         let mut fork = k.fork();
-        fork.set_inputs(&[9]);
+        fork.put_coordinates(&[9]);
         assert_eq!(fork.pull("rows").as_str(), text, "{engine}: a fork's text");
         let mut created = k.into_program().create_kernel();
-        created.set_inputs(&[1]);
+        created.put_coordinates(&[1]);
         assert_eq!(
             created.pull("rows").as_str(),
             text,
@@ -767,20 +770,20 @@ fn a_constant_side_channel_in_a_tile_in_a_for_body_fires_once() {
         for engine in engines() {
             let what = format!("{name} on {engine}");
             let _ = runs();
-            let mut k =
-                compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut k = compile(&source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
             expect_runs(
                 1,
                 &format!("{what}: the root's build folds the projection body"),
             );
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             let stream = k.traverse(0).unwrap_or_else(|e| panic!("{what}: {e}"));
             for (i, text) in want.iter().enumerate() {
                 let mut act = stream
                     .activation_on(i, engine)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 for cycle in 0..2u64 {
-                    act.kernel.set_inputs(&[cycle]);
+                    act.kernel.put_coordinates(&[cycle]);
                     assert_eq!(
                         act.kernel.pull("rows").as_str(),
                         *text,
@@ -840,14 +843,14 @@ fn the_constants_of_a_compiled_body_are_the_interpreter_s() {
     let mut reference: Option<Vec<(&'static str, String)>> = None;
     for engine in engines() {
         let _ = runs();
-        let mut k =
-            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
         let stream = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         let mut act = stream
             .activation_on(0, engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        act.kernel.set_inputs(&[0]);
+        act.kernel.put_coordinates(&[0]);
         let on_activation = constants_of(act.kernel.as_mut());
         let want = reference.get_or_insert_with(|| on_activation.clone());
         assert_eq!(&on_activation, want, "{engine}: an activation");
@@ -869,7 +872,7 @@ fn the_constants_of_a_compiled_body_are_the_interpreter_s() {
         created
             .set_input("i", Value::U64(1))
             .expect("`i` takes a u64");
-        created.set_inputs(&[0]);
+        created.put_coordinates(&[0]);
         assert_eq!(
             &constants_of(created.as_mut()),
             want,
@@ -906,7 +909,8 @@ fn the_constants_of_a_compiled_body_are_the_interpreter_s() {
 /// instance reads, on every engine.
 #[test]
 fn the_constants_of_a_compiled_module_are_the_interpreter_s() {
-    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    let parent =
+        compile_interpreter("input cycle: u64\nbase := 3\n", &CompileOptions::default()).unwrap();
     let body = format!(
         "input cycle: u64\nextern r: u64 = 1\n{}",
         constants_body("r")
@@ -920,7 +924,7 @@ fn the_constants_of_a_compiled_module_are_the_interpreter_s() {
         let mut child = module
             .instantiate_under(&parent, engine, &[])
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        child.set_inputs(&[0]);
+        child.put_coordinates(&[0]);
         let on_instance = constants_of(child.as_mut());
         let want = reference.get_or_insert_with(|| on_instance.clone());
         assert_eq!(&on_instance, want, "{engine}: an instance");
@@ -931,7 +935,7 @@ fn the_constants_of_a_compiled_module_are_the_interpreter_s() {
             .program_on(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"))
             .create_kernel();
-        created.set_inputs(&[0]);
+        created.put_coordinates(&[0]);
         assert_eq!(
             &constants_of(created.as_mut()),
             want,
@@ -963,7 +967,7 @@ fn a_source_is_folded_by_whichever_engine_builds_it_first() {
             .program_on(engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"))
             .create_kernel();
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         constants_of(k.as_mut())
     };
     let _ = runs();
@@ -1031,16 +1035,16 @@ fn a_coordinate_rewritten_with_its_own_value() {
     let source = OVER_A_COORDINATE.source;
     for engine in engines() {
         let _ = runs();
-        let mut k = compile_polydat_with(source, engine)
+        let mut k = compile(source, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine} builds the program: {e}"));
-        k.set_inputs(&[4]);
+        k.put_coordinates(&[4]);
         k.pull("s");
         assert_eq!(runs(), 1, "{engine}: the first pull of cycle 4");
-        k.set_inputs(&[4]);
+        k.put_coordinates(&[4]);
         k.pull("s");
         let rewritten = runs();
-        k.set_inputs(&[5]);
-        k.set_inputs(&[4]);
+        k.put_coordinates(&[5]);
+        k.put_coordinates(&[4]);
         k.pull("s");
         let restored = runs();
         assert_eq!(
@@ -1102,7 +1106,11 @@ fn a_constant_side_channel_runs_once_whatever_its_value() {
             A_CONSTANT_NONE.want,
             &format!("{} on {engine}", A_CONSTANT_NONE.name),
         );
-        let mut k = compile_polydat_with(A_CONSTANT_NONE.source, engine).unwrap();
+        let mut k = compile(
+            A_CONSTANT_NONE.source,
+            &CompileOptions::default().engine(engine),
+        )
+        .unwrap();
         assert_eq!(
             k.pull("s"),
             Value::None,
@@ -1115,9 +1123,12 @@ fn a_constant_side_channel_runs_once_whatever_its_value() {
         .filter(|e| matches!(e, Engine::PureNative(_)))
     {
         let _ = runs();
-        let refused = compile_polydat_with(A_CONSTANT_NONE.source, engine)
-            .err()
-            .unwrap_or_else(|| panic!("{engine}: a None output builds on pure native"));
+        let refused = compile(
+            A_CONSTANT_NONE.source,
+            &CompileOptions::default().engine(engine),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{engine}: a None output builds on pure native"));
         assert!(
             refused.to_string().contains("is None"),
             "{engine}: {refused}"
@@ -1149,7 +1160,7 @@ fn builds(engine: Engine, what: &str) -> bool {
 /// bound is read as one whose element is.
 fn exercise(mut k: Box<dyn Kernel>) {
     for cycle in 0..2u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         k.pull("s");
     }
     k.invalidate_all();
@@ -1177,10 +1188,13 @@ fn a_body_s_constant_side_channel_fires_once_whatever_its_value() {
         for engine in engines() {
             let label = format!("{what} on {engine}");
             let _ = runs();
-            let built = compile_polydat_with(&source, Engine::Interpreter(JitMode::Off));
+            let built = compile(
+                &source,
+                &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+            );
             let mut k = built.unwrap_or_else(|e| panic!("{label}: {e}"));
             expect_runs(1, &format!("{label}: the root's build folds the body"));
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             let stream = k.traverse(0).unwrap_or_else(|e| panic!("{label}: {e}"));
             match stream.traversal().program_on(engine) {
                 Ok(program) => {
@@ -1209,7 +1223,8 @@ fn a_body_s_constant_side_channel_fires_once_whatever_its_value() {
 /// `invalidate_all` runs it again.
 #[test]
 fn a_module_s_constant_side_channel_fires_once_whatever_its_value() {
-    let parent = compile_polydat_interpreter("input cycle: u64\nbase := 3\n").unwrap();
+    let parent =
+        compile_interpreter("input cycle: u64\nbase := 3\n", &CompileOptions::default()).unwrap();
     for (what, value) in SECOND_BUILD_VALUES {
         for engine in engines() {
             let label = format!("{what} on {engine}");

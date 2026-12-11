@@ -6,17 +6,16 @@
 //! The builder holds a [`ParentView`] of the scope it builds under,
 //! records imports / exports / body fragments / pull consumers, and
 //! at `finalize` validates the import contract against the parent's
-//! exports + compiles the body via the ordinary `compile_polydat` /
+//! exports + compiles the body via the ordinary `compile` /
 //! `compile_ast` pipeline (subcontext_construction.md §2, §3). The
 //! result is a closed [`ScopeModule<Child<P>>`] artifact.
 
 use std::marker::PhantomData;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::ast::PortType;
 use crate::dsl::ast::{Arg, CallExpr, Expr, ExternPort, PolydatFile, Statement};
-use crate::dsl::compile::{CompileOptions as DslOptions, compile_ast_interpreter_with_options};
+use crate::dsl::compile::{CompileOptions, compile_interpreter_ast_with_log};
 use crate::dsl::lexer::{Span, lex};
 use crate::dsl::parser::parse;
 use crate::kernel::PolydatKernel;
@@ -33,37 +32,6 @@ use crate::kernel::SharedCellEntry;
 /// a normal local computation; spawn pulls it per cycle and
 /// fans the value through the parent's `SharedCell`.
 const WRITE_THROUGH_PREFIX: &str = "__write_";
-
-/// Optional compile-time configuration that finalize maps into the
-/// [`dsl::compile::CompileOptions`](crate::dsl::compile::CompileOptions)
-/// the body compiles under, on the interpreter at finalize and on every
-/// other engine afterwards (subcontext_construction.md §2.3).
-#[derive(Clone, Debug, Default)]
-pub struct CompileOptions {
-    /// The directory relative data-file paths resolve against.
-    pub workload_dir: Option<PathBuf>,
-    /// Library search paths.
-    pub polydat_lib_paths: Vec<PathBuf>,
-    /// Whether to enforce strict validation.
-    pub strict: bool,
-    /// The outputs to keep; every output when empty.
-    pub required_outputs: Vec<String>,
-    /// The diagnostic context label, if any.
-    pub context_label: Option<String>,
-    /// A limit on every cursor's extent, if any.
-    pub cursor_limit: Option<u64>,
-    /// Session-wide optimization level for op-template synthesis.
-    /// `Release` (the default) injects a magic extern (`body` /
-    /// `count` / `ok`) only when the result source references it;
-    /// `Diagnostic` allocates all three so step-debug / cycle-replay
-    /// sees every write (subcontext_construction.md §3.2). See
-    /// [`KernelOptLevel`](crate::kernel::KernelOptLevel).
-    pub kernel_opt: crate::kernel::KernelOptLevel,
-    /// What the compiler does with an input whose type it inferred
-    /// (input_variance.md §4); the same setting as
-    /// [`crate::dsl::compile::CompileOptions::input_variance`].
-    pub input_variance: crate::dsl::compile::InputVariance,
-}
 
 /// Everything a builder reads of the scope it builds under: the names
 /// the parent declares, the modifier on each output, the ledger the
@@ -173,9 +141,8 @@ pub struct SubcontextBuilder<P> {
     /// explicit synthesisers that don't need cascade pass-through
     /// leave this empty.
     inherited_outputs: Vec<String>,
-    /// Compile-time options forwarded into the AST compile. Empty
-    /// for callers that don't need libs / strict / required-output
-    /// filtering.
+    /// The options the body compiles under, as the host gave them;
+    /// `finalize` adds what the scope supplies.
     compile_options: CompileOptions,
     /// The result externs this builder synthesized (`body`, `count`,
     /// `ok`), whose types it chose rather than the author: named as
@@ -213,11 +180,21 @@ impl<P> SubcontextBuilder<P> {
         }
     }
 
-    /// Set the compile options finalize maps into the
-    /// [`compile_ast_interpreter_with_options`](crate::dsl::compile::compile_ast_interpreter_with_options) knobs (lib paths, strict mode,
-    /// required-output filter, workload dir, context label)
-    /// (subcontext_construction.md §2.3). A builder left at the
-    /// default maps the defaults the same way.
+    /// Set the options the body compiles under (subcontext_construction.md
+    /// §2.3): library paths, strict mode, the outputs to keep, the source
+    /// directory, the context label, the cursor limit, input variance and
+    /// the op-template optimization level. A builder left at the default
+    /// compiles under the defaults.
+    ///
+    /// What belongs to the scope rather than the host is `finalize`'s:
+    /// the body is charged to the parent's ledger and joins its resource
+    /// scope, gets a fold record of its own, has the externs this builder
+    /// synthesized added to `inferred_externs` and `cell_externs`, and is
+    /// labelled with the builder's [`SourceContext`] when the options
+    /// name no context. The options' engine is not read: a module is
+    /// compiled for the interpreter here and for each engine a parent
+    /// instantiates it under
+    /// ([`ScopeModule::program_on`](super::ScopeModule::program_on)).
     pub fn with_compile_options(&mut self, options: CompileOptions) -> &mut Self {
         self.compile_options = options;
         self
@@ -663,29 +640,23 @@ impl<P> SubcontextBuilder<P> {
         // only of `PolydatSource` fragments that no rewrite touched
         // compiles from their concatenated source text, so the
         // compiler keeps `source_text` for diagnostics.
-        let dsl_options = DslOptions {
-            source_dir: compile_options.workload_dir.clone(),
-            lib_paths: compile_options.polydat_lib_paths.clone(),
-            required_outputs: compile_options.required_outputs.clone(),
-            strict: compile_options.strict,
-            context: compile_options
-                .context_label
-                .clone()
-                .unwrap_or_else(|| context.label.clone()),
-            cursor_limit: compile_options.cursor_limit,
-            input_variance: compile_options.input_variance,
-            inferred_externs: synthesized,
-            cell_externs,
-            ledger: Some(ledger),
-            resources: Some(parent.resources().clone()),
-            // The module is one source built once per engine: the
-            // interpreter's program, compiled below, folds its
-            // compile-constant steps into this record, and the program
-            // `ScopeModule::program_on` builds for any other engine
-            // takes their values from it (engines.md §3.1).
-            folds: Some(crate::kernel::FoldRecord::new()),
-            engine: crate::Engine::default(),
-        };
+        let mut dsl_options = compile_options;
+        dsl_options.inferred_externs.extend(synthesized);
+        dsl_options.cell_externs.extend(cell_externs);
+        if dsl_options.context.is_none() {
+            dsl_options.context = Some(context.label.clone());
+        }
+        dsl_options.ledger = Some(ledger);
+        dsl_options.resources = Some(parent.resources().clone());
+        // The module is one source built once per engine: the
+        // interpreter's program, compiled below, folds its
+        // compile-constant steps into this record, and the program
+        // `ScopeModule::program_on` builds for any other engine takes
+        // their values from it (engines.md §3.1).
+        dsl_options.folds = Some(crate::kernel::FoldRecord::new());
+        // The interpreter's program is built here; every other engine's
+        // is built from the same options by `program_on`, which names it.
+        dsl_options.engine = None;
         let mut kernel = if !write_throughs.is_empty()
             || body
                 .iter()
@@ -695,7 +666,7 @@ impl<P> SubcontextBuilder<P> {
             // write-through) OR the body was submitted as
             // `Statements` (no source-string round-trip), compile the
             // statements themselves.
-            compile_ast_interpreter_with_options(
+            compile_interpreter_ast_with_log(
                 &PolydatFile {
                     statements: statements.clone(),
                 },
@@ -722,12 +693,8 @@ impl<P> SubcontextBuilder<P> {
                     ),
                 }
             }
-            crate::dsl::compile::compile_polydat_interpreter_with_options(
-                &src,
-                &dsl_options,
-                Some(&mut log),
-            )
-            .map_err(ContractViolation::compile)?
+            crate::dsl::compile::compile_interpreter_logged(&src, &dsl_options, &mut log)
+                .map_err(ContractViolation::compile)?
         };
 
         // ----- Apply inherited-output marking, before the program Arc

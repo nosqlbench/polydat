@@ -930,12 +930,16 @@ impl Compiler {
                         }
                     }
 
-                    // All inputs treated as Str via auto-adapters.
-                    // `Printf::new(fmt, n_wires)`: the macro-emitted
-                    // constructor declares each variadic slot as
-                    // `PortType::Str`, so the call takes no input-type
-                    // vector.
-                    let node = Box::new(Printf::new(fmt_str.clone(), bind_names.len()));
+                    // Each input is read by the type of the wire that
+                    // feeds it (`printf`'s `&[DeclaredValue]` list), so
+                    // the node is built with those types, as the
+                    // registry's build closure builds it.
+                    let parts_types: Vec<PortType> = wire_refs
+                        .iter()
+                        .map(|w| asm.wire_type(w).unwrap_or(PortType::Dyn))
+                        .collect();
+                    let node =
+                        Box::new(Printf::new(fmt_str.clone(), parts_types, bind_names.len()));
                     let name = &targets[0];
                     asm.add_node(name, node, wire_refs);
                     self.all_names.push(name.clone());

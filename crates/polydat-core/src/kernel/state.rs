@@ -702,7 +702,7 @@ impl PolydatKernel {
     }
 
     /// Put the leading coordinates on the owned state, from their flat
-    /// form ([`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)).
+    /// form ([`Kernel::put_coordinates`](crate::kernel::Kernel::put_coordinates)).
     pub(crate) fn put_coordinates(&mut self, coords: &[u64]) {
         // A list no longer than the coordinates of a program with no
         // register coordinate is one value per input, by index. Every
@@ -714,7 +714,7 @@ impl PolydatKernel {
         self.state.write_indexed(coords);
     }
 
-    /// [`Self::set_inputs`] for a list longer than the coordinates, and
+    /// [`Self::put_coordinates`] for a list longer than the coordinates, and
     /// for every list of a program with a register coordinate. Out of
     /// line, so the per-cycle write of a program with only `u64`
     /// coordinates is the indexed loop and one comparison.
@@ -728,7 +728,7 @@ impl PolydatKernel {
         if coords.len() > slots {
             crate::kernel::too_many_coordinates(coords.len(), slots);
         }
-        self.state.set_inputs(coords);
+        self.state.put_coordinates(coords);
     }
 
     /// Put one `u64` coordinate and leave the others unwritten: the
@@ -869,14 +869,6 @@ impl PolydatKernel {
             }
         }
         Ok(())
-    }
-
-    /// Read an input value by name. Cell-aware: cell-bound
-    /// slots return the cell's current value.
-    pub fn get_input(&self, name: &str) -> Option<Value> {
-        self.program
-            .find_input(name)
-            .map(|idx| self.state.get_input(idx))
     }
 
     /// Evaluate `output_name`'s cone and borrow the result, which is
@@ -1249,7 +1241,7 @@ impl PolydatKernel {
             }
             match child.input_index(crate::kernel::SEAL, &entry.name) {
                 // A coordinate is never bound to a cell: it is
-                // positioned with `set_inputs`, and a cell would be a
+                // positioned with `put_coordinates`, and a cell would be a
                 // second register beside it. The cell stops here, as a
                 // local declaration's does.
                 Some(index) if index < child.coord_count() => {}
@@ -1276,7 +1268,7 @@ impl PolydatKernel {
         //   attached the cell for shared / iter-var slots;
         //   for plain passthrough we value-copy the current
         //   slot value. Cycle-derived coord propagation goes
-        //   through the explicit set_inputs path on the
+        //   through the explicit put_coordinates path on the
         //   inner kernel, not through this bind step.
         //
         // - Otherwise the name is a truly-computed output
@@ -1313,7 +1305,7 @@ impl PolydatKernel {
             // overhead.
             let outer_is_const =
                 outer.output_modifier(&name) == Some(crate::dsl::ast::BindingModifier::CONST);
-            // A coordinate is positioned with `set_inputs`, never copied.
+            // A coordinate is positioned with `put_coordinates`, never copied.
             if inner_idx < child.coord_count() {
                 continue;
             }
@@ -1679,8 +1671,9 @@ mod scope_values_tests {
     /// them; the extern it reads is.
     #[test]
     fn scope_values_leave_out_const_slots() {
-        let k = crate::dsl::compile::compile_polydat_interpreter(
+        let k = crate::dsl::compile::compile_interpreter(
             "extern tag: str = \"t1\"\nconst label := \"x_{tag}\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let names: Vec<String> = k.scope_values().into_iter().map(|(n, _)| n).collect();
@@ -1818,7 +1811,7 @@ mod type_stability_tests {
 #[cfg(test)]
 mod raw_state_tests {
     use crate::ast::{PortType, Value};
-    use crate::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use crate::dsl::compile::{CompileOptions, compile_interpreter};
     use crate::kernel::Kernel;
 
     /// A value of another type written raw into a slot reaches the node
@@ -1827,15 +1820,11 @@ mod raw_state_tests {
     /// the inputs (engines.md §3.4), with the original panic's location.
     #[test]
     fn type_mismatch_panic_carries_node_and_output_context() {
-        let options = CompileOptions {
-            context: "test_workload".into(),
-            ..CompileOptions::default()
-        };
-        let mut k = compile_polydat_interpreter_with_options(
+        let options = CompileOptions::default().context("test_workload");
+        let mut k = compile_interpreter(
             "extern x: u64\n\
              doubled := mul(x, 2)\n",
             &options,
-            None,
         )
         .expect("compile");
         let idx = k.program().find_input("x").unwrap();
@@ -1888,9 +1877,10 @@ mod raw_state_tests {
             .meta()
             .name
             .clone();
-        let mut k = crate::dsl::compile::compile_polydat_interpreter(&format!(
-            "input cycle: u64\nshared t := {start}(7)\n"
-        ))
+        let mut k = crate::dsl::compile::compile_interpreter(
+            &format!("input cycle: u64\nshared t := {start}(7)\n"),
+            &crate::dsl::compile::CompileOptions::default(),
+        )
         .expect("builds");
         Kernel::init(&mut k).expect("initializes");
         let cell = Kernel::shared_cells(&k)[0].cell.clone();

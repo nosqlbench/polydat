@@ -742,6 +742,13 @@ enum VariadicElement {
     /// each element as the polydat runtime carrier; type
     /// inspection / coercion is the body's responsibility.
     Value,
+    /// `&[DeclaredValue]` — polymorphic per-element type, each element
+    /// handed to the body with the type of the wire that feeds it
+    /// (`derive_support::DeclaredValue`), as a `DeclaredValue` argument
+    /// is: an `f32` or `f16` arrives as its bit pattern beside the type
+    /// that says how to read it, not widened. The node keeps the wire
+    /// types it was built with, so it has no arity-only constructor.
+    DeclaredValue,
 }
 
 impl VariadicElement {
@@ -758,7 +765,9 @@ impl VariadicElement {
             VariadicElement::F64 => quote!(polydat::ast::PortType::F64),
             VariadicElement::BorrowedStr => quote!(polydat::ast::PortType::Str),
             VariadicElement::OwnedString => quote!(polydat::ast::PortType::Str),
-            VariadicElement::Value => quote!(polydat::ast::PortType::Str),
+            VariadicElement::Value | VariadicElement::DeclaredValue => {
+                quote!(polydat::ast::PortType::Str)
+            }
         }
     }
 
@@ -808,6 +817,9 @@ impl VariadicElement {
                 quote!(|v: &polydat::ast::Value| v.as_str().to_string())
             }
             VariadicElement::Value => quote!(|v: &polydat::ast::Value| v.clone()),
+            VariadicElement::DeclaredValue => {
+                unreachable!("a `DeclaredValue` list is read with its wire types")
+            }
         }
     }
 }
@@ -1543,6 +1555,12 @@ fn declared_type_field(a: &ClassifiedArg) -> Ident {
     format_ident!("{}_type", a.name)
 }
 
+/// The node field, and `new()` parameter, holding the wire types a
+/// `&[DeclaredValue]` list's elements are read with, one per element.
+fn declared_types_field(a: &ClassifiedArg) -> Ident {
+    format_ident!("{}_types", a.name)
+}
+
 /// Structural classifier for the
 /// wrapper-typed wire arg shapes. Returns the matching wire
 /// kind, or `None` if the type isn't one of the recognised
@@ -1993,6 +2011,7 @@ fn classify_variadic(ty: &Type) -> Option<VariadicElement> {
         "bool" => Some(VariadicElement::Bool),
         "String" => Some(VariadicElement::OwnedString),
         "Value" => Some(VariadicElement::Value),
+        "DeclaredValue" => Some(VariadicElement::DeclaredValue),
         _ => None,
     }
 }
@@ -2559,6 +2578,23 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     let variadic_slot_extends: Vec<TokenStream2> = args
         .iter()
         .filter_map(|a| match &a.kind {
+            ArgKind::Variadic(VariadicElement::DeclaredValue) => {
+                let name_str = a.name.to_string();
+                let types = declared_types_field(a);
+                // Each slot is declared with the type of the wire that
+                // feeds it and takes the wire as it is: no adapter and
+                // no widening, since the body reads each element by
+                // that type.
+                Some(quote! {
+                    for __i in 0..n_wires {
+                        ins.push(polydat::ast::Slot::Wire(
+                            polydat::ast::Port::new(
+                                format!("{}_{__i}", #name_str),
+                                #types[__i],
+                            ).any_type()));
+                    }
+                })
+            }
             ArgKind::Variadic(elem) => {
                 let name_str = a.name.to_string();
                 let pt = elem.port_type_tokens();
@@ -2901,6 +2937,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 );
                 Some(quote!(#[doc = #doc] pub #n: polydat::ast::PortType))
             }
+            ArgKind::Variadic(VariadicElement::DeclaredValue) => {
+                let n = declared_types_field(a);
+                let doc = format!(
+                    "The wire types the `{}` list was built with, one per element, which its body reads each element by.",
+                    a.name
+                );
+                Some(quote!(#[doc = #doc] pub #n: Vec<polydat::ast::PortType>))
+            }
             ArgKind::Wire | ArgKind::PolyWire | ArgKind::Variadic(_) => None,
             ArgKind::Const(shape) => {
                 let n = &a.name;
@@ -2949,6 +2993,11 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 let n = format_ident!("{}_type", a.name);
                 Some(quote!(#n: polydat::ast::PortType))
             }
+            // A `DeclaredValue` list takes its elements' wire types.
+            ArgKind::Variadic(VariadicElement::DeclaredValue) => {
+                let n = declared_types_field(a);
+                Some(quote!(#n: Vec<polydat::ast::PortType>))
+            }
             // Variadic args don't add their OWN per-arg param —
             // the variadic-arity is supplied via a SINGLE
             // `n_wires: usize` parameter appended once at the end
@@ -2992,6 +3041,20 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         ));
     }
     let is_split_halves = variadic_count == 2;
+    if let Some(list) = args
+        .iter()
+        .find(|a| matches!(a.kind, ArgKind::Variadic(VariadicElement::DeclaredValue)))
+        && (is_split_halves
+            || args
+                .iter()
+                .any(|a| matches!(a.kind, ArgKind::Wire | ArgKind::PolyWire)))
+    {
+        return Err(syn::Error::new_spanned(
+            &list.declared_ty,
+            "a `&[DeclaredValue]` list is the node's only wire argument: its elements \
+             are every wire the node takes, each read by its own type",
+        ));
+    }
     // Positional index of each Variadic arg in declaration
     // order, used by `arg_bindings` to slice `inputs` at the
     // midpoint in split-halves mode.
@@ -3135,6 +3198,10 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     Some(quote!(#field: #param))
                 }
             }
+            ArgKind::Variadic(VariadicElement::DeclaredValue) => {
+                let n = declared_types_field(a);
+                Some(quote!(#n))
+            }
             ArgKind::Wire | ArgKind::PolyWire | ArgKind::Variadic(_) => None,
             ArgKind::Const(_) | ArgKind::ConstVec(..) | ArgKind::Setup(_) => {
                 let n = &a.name;
@@ -3222,6 +3289,21 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                         quote! {
                             let #n: polydat::ast::Value = inputs[#idx].clone();
                         }
+                    }
+                }
+                ArgKind::Variadic(VariadicElement::DeclaredValue) => {
+                    // Each element with the wire type it was built with.
+                    let owned = format_ident!("__{}_owned", a.name);
+                    let types = declared_types_field(a);
+                    quote! {
+                        let #owned: Vec<polydat::derive_support::DeclaredValue> = inputs
+                            .iter()
+                            .zip(self.#types.iter())
+                            .map(|(__v, __t)| {
+                                polydat::derive_support::DeclaredValue::new(__v.clone(), *__t)
+                            })
+                            .collect();
+                        let #n = #owned.as_slice();
                     }
                 }
                 ArgKind::Variadic(elem) => {
@@ -3364,6 +3446,12 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             }
         })
         .collect();
+    for a in &args {
+        if matches!(a.kind, ArgKind::Variadic(VariadicElement::DeclaredValue)) {
+            let n = declared_types_field(a);
+            new_call_args.push(quote!(#n));
+        }
+    }
     if has_variadic {
         new_call_args.push(quote!(n_wires));
         if needs_variadic_out_type {
@@ -3480,6 +3568,16 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             match &a.kind {
                 ArgKind::Wire => {
                     wire_idx += 1;
+                }
+                ArgKind::Variadic(VariadicElement::DeclaredValue) => {
+                    // A `DeclaredValue` list's elements are the
+                    // remaining wires, each read by its own type.
+                    let n = declared_types_field(a);
+                    let i = syn::Index::from(wire_idx);
+                    out.push(quote! {
+                        let #n: Vec<polydat::ast::PortType> =
+                            _wire_types.get(#i..).map(<[_]>::to_vec).unwrap_or_default();
+                    });
                 }
                 ArgKind::Variadic(_) => {
                     // Variadic args consume the REMAINDER of the
@@ -4412,6 +4510,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                                 quote!(polydat::derive_support::read_poly(__wire_types[__p], &inputs[__i..])),
                                 quote!(polydat::ast::SlotShape::slot_width(&__wire_types[__p])),
                             ),
+                            VariadicElement::DeclaredValue => (
+                                quote!(polydat::derive_support::DeclaredValue),
+                                quote!(polydat::derive_support::DeclaredValue::new(
+                                    polydat::derive_support::read_poly(__wire_types[__p], &inputs[__i..]),
+                                    __wire_types[__p],
+                                )),
+                                quote!(polydat::ast::SlotShape::slot_width(&__wire_types[__p])),
+                            ),
                         };
                         // A run of whole words is read in place: the
                         // kit allocates nothing per call.
@@ -5076,9 +5182,13 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // built from an arity alone, so it has no arity-only thunk; the
     // build closure, which has the wire types, is its one path. Nor
     // can a node whose setup reads the build context.
+    let has_declared_list = args
+        .iter()
+        .any(|a| matches!(a.kind, ArgKind::Variadic(VariadicElement::DeclaredValue)));
     let variadic_ctor_field: TokenStream2 = if has_variadic
         && !has_const_arg
         && !has_polywire
+        && !has_declared_list
         && !needs_variadic_out_type
         && !takes_ctx
     {

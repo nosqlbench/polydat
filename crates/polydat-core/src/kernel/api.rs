@@ -20,7 +20,6 @@
 //! one evaluation state. It implements [`Kernel`] and keeps three
 //! traits of its own, for the interpreter alone:
 //!
-//! - [`Dataflow`], the raw read of an input wire by name.
 //! - [`Metadata`], structural queries the program answers directly.
 //! - [`Construction`], the subcontext protocol: a root from source
 //!   matter, a subscope built against this kernel with new matter.
@@ -128,7 +127,7 @@ pub enum WriteError {
     },
 
     /// The slot is a coordinate, which is put with
-    /// [`Kernel::set_inputs`], or alone through an
+    /// [`Kernel::put_coordinates`], or alone through an
     /// [`Assigner`](crate::kernel::Assigner)'s
     /// [`put_at`](crate::kernel::Assigner::put_at) (a `u64`) or
     /// [`put_register_at`](crate::kernel::Assigner::put_register_at)
@@ -387,7 +386,7 @@ impl std::fmt::Display for WriteError {
             WriteError::CoordinateSlot { slot } => {
                 write!(
                     f,
-                    "'{slot}' is a coordinate: put it with set_inputs, or alone with put \
+                    "'{slot}' is a coordinate: put it with put_coordinates, or alone with put \
                      (put_register for a register word), not as an extern"
                 )
             }
@@ -936,49 +935,6 @@ impl From<WriteThroughError> for String {
     }
 }
 
-/// A wire reference: the input's name, as `&str`, `String` or
-/// `&String`, resolved against the context's input map.
-///
-/// A bare index is not a wire key: a position from another program's
-/// kernel would name another input here, and nothing public of a
-/// kernel takes one (engines.md §3.5).
-///
-/// Sealed: only the in-crate impls are valid wire keys, because the
-/// resolution is tied to the context's input layout.
-pub trait WireKey: sealed::Sealed {
-    /// Resolve to a wire index in `metadata`. Returns `None`
-    /// when the key doesn't match a wire on this context.
-    fn resolve<M: Metadata + ?Sized>(self, metadata: &M) -> Option<usize>;
-}
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for &str {}
-    impl Sealed for String {}
-    impl Sealed for &String {}
-}
-
-impl WireKey for &str {
-    #[inline]
-    fn resolve<M: Metadata + ?Sized>(self, metadata: &M) -> Option<usize> {
-        metadata.find_input(self)
-    }
-}
-
-impl WireKey for String {
-    #[inline]
-    fn resolve<M: Metadata + ?Sized>(self, metadata: &M) -> Option<usize> {
-        metadata.find_input(&self)
-    }
-}
-
-impl WireKey for &String {
-    #[inline]
-    fn resolve<M: Metadata + ?Sized>(self, metadata: &M) -> Option<usize> {
-        metadata.find_input(self)
-    }
-}
-
 /// Read-only metadata about the interpreter's kernel that the
 /// [`Kernel`] surface does not carry: an input's position and its type
 /// by position, and an output's type by name as the program resolves
@@ -1001,16 +957,6 @@ pub trait Metadata {
     /// (`crate::binder::verify_against_kernel`) to look up wire
     /// types for type-checking adapter binding shapes.
     fn output_port_type(&self, name: &str) -> Option<PortType>;
-}
-
-/// The interpreter kernel's raw read of its input wires, by name.
-/// Writes go through [`Kernel::set_input`], which refuses a value of
-/// another type. Interpreter-only.
-pub trait Dataflow: Metadata {
-    /// Read the current value of the wire `key` names: a cell-bound
-    /// wire's cell, and the wire's own register otherwise. `None` when
-    /// the kernel has no input of that name.
-    fn get_wire<W: WireKey>(&self, key: W) -> Option<Value>;
 }
 
 /// Construction interface — the two sanctioned construction
@@ -1112,7 +1058,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// [`Assigner`](crate::kernel::Assigner)
     /// ([`put_at`](crate::kernel::Assigner::put_at),
     /// [`put_register_at`](crate::kernel::Assigner::put_register_at)).
-    fn set_inputs(&mut self, coords: &[u64]);
+    fn put_coordinates(&mut self, coords: &[u64]);
 
     /// The `u64` coordinate named, described: its index and its slot
     /// ([`CoordinateRef`](crate::kernel::CoordinateRef)). The reference
@@ -1171,7 +1117,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     }
 
     /// How many values the flat form of the coordinates holds, which
-    /// is what [`Self::set_inputs`] takes: one for each `u64`
+    /// is what [`Self::put_coordinates`] takes: one for each `u64`
     /// coordinate and two for each register coordinate. Equal to
     /// [`Self::coord_count`] in a program with no register coordinate.
     fn coord_slots(&self) -> usize {
@@ -1219,7 +1165,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// write ([`WriteError::TypeMismatch`]), and so is a carrier outside
     /// a narrow type's range ([`WriteError::OutOfRange`]): a write is
     /// never converted, wrapped or truncated. A coordinate of either
-    /// kind is put with [`Self::set_inputs`] or through an
+    /// kind is put with [`Self::put_coordinates`] or through an
     /// [`Assigner`](crate::kernel::Assigner), not here. An unknown name
     /// is an error naming the known ones.
     fn set_input(&mut self, name: &str, value: Value) -> Result<(), WriteError>;
@@ -1327,7 +1273,9 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     fn regions(&self) -> crate::EngineRegions;
 
     /// The value of a named input as the kernel holds it now, an extern
-    /// or a coordinate; `None` for a name that is not an input.
+    /// or a coordinate, read without evaluating anything: an input bound
+    /// to a cell reads the cell. `None` for a name that is not an input.
+    /// This is the one read of an input by name, on every engine.
     fn input_value(&self, name: &str) -> Option<Value>;
 
     /// The output named, described: its index and the type the kernel
@@ -1690,7 +1638,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     // host's own order of the names it bound.
 
     /// How many of the inputs are coordinates: they come first in
-    /// `input_names`, and `set_inputs` writes them. A register
+    /// `input_names`, and `put_coordinates` writes them. A register
     /// coordinate is one coordinate, though it is two values of the
     /// flat form ([`Self::coord_slots`]).
     fn coord_count(&self) -> usize;
@@ -1755,7 +1703,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     fn program_id(&self) -> ProgramId;
 
     /// The interpreter's kernel, when this is one: what a caller that
-    /// needs the interpreter's own extras ([`Metadata`], [`Dataflow`],
+    /// needs the interpreter's own extras ([`Metadata`],
     /// its program) reaches them through. `None` on a
     /// compiled engine.
     fn as_interpreter(&self) -> Option<&crate::kernel::PolydatKernel> {
@@ -1988,7 +1936,7 @@ pub(crate) mod internals {
         fn put_planned(&mut self, _: Seal, plan: &crate::kernel::PutPlan, values: &[u64]);
 
         /// Put one `u64` coordinate and leave the others unwritten: the
-        /// change [`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)
+        /// change [`Kernel::put_coordinates`](crate::kernel::Kernel::put_coordinates)
         /// makes to that one register. The steps that read it are not
         /// current, and the steps that read only the others keep their
         /// values. Puts made before a read all take effect at that

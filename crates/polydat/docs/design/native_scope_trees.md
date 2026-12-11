@@ -74,10 +74,10 @@ order of the names it bound, and which reaches only the kernel it holds.
 
 | Interpreter raw operation | `Kernel` surface | What it does |
 |---|---|---|
-| `pull_by_index` | `Accessor::read_at`, `Assigner::read_at` | pulls the bound output at a position in the binding; `pull_into` reads the whole bound set as one read |
+| `pull_by_index` | `Accessor::pull_at`, `Assigner::pull_at` | pulls the bound output at a position in the binding; `pull_into` reads the whole bound set as one read |
 | `read_input_value(idx)` | `input_value(name)` | returns the value the input holds now, a cell-bound input's cell's; `None` for a name that is not an input |
 | raw `set_input(idx, v)` | `Assigner::set_at`, `set_input(name, v)` | typed; a value that must be converted is converted first (input_variance.md §6) |
-| `set_inputs` on coordinates | `set_inputs`, `Assigner::put`, `put_at` | an extern binding refuses a coordinate |
+| `put_coordinates` on coordinates | `put_coordinates`, `Assigner::put`, `put_at` | an extern binding refuses a coordinate |
 | `coord_count` | `coord_count()` | returns how many inputs are coordinates (they come first in `input_names`); also derivable from `input_names` and `externs` |
 | `input_default_by_idx` | `input_default(name)` | returns the value the input starts with: an extern's declared default, `U64(0)` for a coordinate; `None` for a name that is not an input |
 | `reset_inputs_from(coord_count)` | `reset_inputs()` | puts every non-coordinate input's default, whatever the input holds, compared with nothing, so it marks dependents not current as `set_input(default)` does; leaves cell-bound slots untouched, and a const's slot too, fixed until `init` |
@@ -86,7 +86,7 @@ order of the names it bound, and which reaches only the kernel it holds.
 | `advance_broadcasts` | `publish_broadcasts()` | pulls every output a descendant asked a broadcast cell for, so descendants read current values |
 | `commit_write_throughs` | `commit_write_throughs()` | pulls each synthetic `__write_<name>` output and writes it through the parent's shared cell (Rule 2 write-through) |
 | `PullPlan` sealed by `Arc<PolydatProgram>` identity | an `Accessor` or `Assigner` holding the kernel; `program_id() -> ProgramId`, on `Kernel` and on `KernelProgram` | see below |
-| settle pulse: raw `set_input` on `cycle` to advance the generation | `set_inputs` then `invalidate_all` | |
+| settle pulse: raw `set_input` on `cycle` to advance the generation | `put_coordinates` then `invalidate_all` | |
 
 **A binding, not a sealed plan.** A host's plan of pre-resolved positions
 is a binding: an `Accessor` or `Assigner` holds its kernel and the
@@ -179,7 +179,7 @@ four engines. An iteration binding the child refuses is returned as
 `propagate_inputs(parent, child)` writes each of the parent's inputs that has
 a value into the child's input of the same name, by the typed write of
 `set_input`, resolved on the child. It
-skips the child's coordinates, which a host positions with `set_inputs`, and
+skips the child's coordinates, which a host positions with `put_coordinates`, and
 the child's cell-bound inputs, because writing one would publish into a
 register the scope shares. A value the child's declared input refuses is
 returned as an error naming it, not skipped.
@@ -212,7 +212,7 @@ a computed output pulls it.
 ## 7. Performance contract
 
 The per-cycle path is the purpose of this surface, so the surface is held to
-these costs: a binding's `set_at`, `put`, `put_at`, `read_at` and
+these costs: a binding's `set_at`, `put`, `put_at`, `pull_at` and
 `pull_into`, and `reset_inputs`, allocate nothing and do no name lookup;
 `publish_broadcasts` does nothing on a kernel with no broadcast cells; and
 `fork` allocates the new state and nothing per cycle afterwards. The cone

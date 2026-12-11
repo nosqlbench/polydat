@@ -8,7 +8,7 @@
 //! body under its enclosing scope's plus its own, and the program under
 //! its own. Each case compiles on every engine.
 
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile_logged};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::{Engine, JitMode, Provenance};
 
@@ -33,7 +33,7 @@ const TRIP: &str = "__i64_to_u64(__u64_to_i64(a))";
 /// the compile error.
 fn warnings(source: &str, engine: Engine) -> Result<usize, String> {
     let mut log = CompileEventLog::new();
-    compile_polydat_with_engine(source, engine, &CompileOptions::default(), Some(&mut log))
+    compile_logged(source, &CompileOptions::default().engine(engine), &mut log)
         .map_err(|e| e.to_string())?;
     Ok(log
         .events()

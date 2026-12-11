@@ -7,8 +7,7 @@
 //! `polytile` binding in source.
 
 use polydat::dsl::compile::{
-    CompileOptions, compile_ast_interpreter_with_options, compile_polydat_interpreter,
-    parse_polydat,
+    CompileOptions, compile_interpreter, compile_interpreter_ast, parse_polydat,
 };
 use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
@@ -26,7 +25,7 @@ use polydat::tile::{
 fn with_tiles(source: &str, tiles: Vec<TileDef>) -> Result<PolydatKernel, polydat::KernelError> {
     let mut program = parse_polydat(source)?;
     add_tiles(&mut program, tiles).map_err(|e| polydat::KernelError::Source(e.to_string()))?;
-    compile_ast_interpreter_with_options(&program, source, &CompileOptions::default(), None)
+    compile_interpreter_ast(&program, source, &CompileOptions::default())
 }
 
 const PROGRAM: &str = "input cycle: u64\n\
@@ -38,9 +37,9 @@ const PROGRAM: &str = "input cycle: u64\n\
     tags := for t in a,b\n";
 
 fn render(src: &str, cycle: u64, name: &str) -> String {
-    let mut k =
-        compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
-    k.set_inputs(&[cycle]);
+    let mut k = compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
+    k.put_coordinates(&[cycle]);
     k.pull_ref(name).as_str().to_string()
 }
 
@@ -80,8 +79,8 @@ fn structural_and_textual_forms_render_the_same_document() {
         assert_eq!(canonical(&a), canonical(&b), "cycle {cycle}\n{a}\n{b}");
     }
     let doc = canonical(&render(&src_struct, 3, "doc"));
-    let mut k = compile_polydat_interpreter(&src_struct).unwrap();
-    k.set_inputs(&[3]);
+    let mut k = compile_interpreter(&src_struct, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[3]);
     assert_eq!(doc["tenant"], k.pull_ref("tenant_id").as_u64());
     assert_eq!(doc["device"], "dev-3");
     assert_eq!(doc["label"], "row-3");
@@ -107,7 +106,7 @@ fn host_builds_a_tile_from_a_parsed_json_value() {
     .unwrap();
     assert_eq!(tile.encoding.as_deref(), Some("json"));
     let mut k = with_tiles(PROGRAM, vec![tile]).unwrap();
-    k.set_inputs(&[3]);
+    k.put_coordinates(&[3]);
     let doc = canonical(k.pull_ref("doc").as_str());
     assert_eq!(doc["device"], "dev-3");
     assert_eq!(doc["samples"][0]["n"], 0);
@@ -133,7 +132,7 @@ fn host_builds_tiles_from_json_text_and_template_text() {
     )
     .unwrap();
     let mut k = with_tiles("input cycle: u64\n", vec![json, text]).unwrap();
-    k.set_inputs(&[7]);
+    k.put_coordinates(&[7]);
     assert_eq!(k.pull_ref("doc").as_str(), "{\"n\": 7, \"s\": \"7\"}");
     assert_eq!(
         k.pull_ref("line").as_str(),
@@ -162,30 +161,42 @@ fn heredoc_string_literals_work_as_ordinary_strings_too() {
 
 #[test]
 fn structural_errors_name_the_problem() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\ndoc := polytile_json(\"{\\\"a\\\": \\\"@for s in 0..4\\\"}\")\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(
         err.to_string().contains("outside a directive position"),
         "{err}"
     );
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\ndoc := polytile_json(\"{\\\"a\\\": [\\\"@else\\\", 1]}\")\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(err.to_string().contains("without a leading"), "{err}");
-    let err = compile_polydat_interpreter("input cycle: u64\ndoc := polytile_json(\"not json\")\n")
-        .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\ndoc := polytile_json(\"not json\")\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("not JSON"), "{err}");
-    let err = compile_polydat_interpreter("input cycle: u64\ndoc := polytile(\"yaml\", \"x\")\n")
-        .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\ndoc := polytile(\"yaml\", \"x\")\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("unknown encoding 'yaml'"), "{err}");
-    let err = compile_polydat_interpreter("input cycle: u64\ndoc := polytile(\"json\", cycle)\n")
-        .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\ndoc := polytile(\"json\", cycle)\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("template body"), "{err}");
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\ndoc := polytile(\"json\", \"${missing}\")\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(err.to_string().contains("missing"), "{err}");
@@ -295,7 +306,7 @@ fn text_fragments_and_built_pieces_compose_into_one_tile() {
     // And the same rendered bytes, which is what a tile is for.
     let render = |t: &TileDef| {
         let mut k = with_tiles(PROGRAM, vec![t.clone()]).expect("compiles");
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         k.pull_ref("t").to_display_string()
     };
     assert_eq!(render(&assembled), render(&whole));
@@ -380,15 +391,13 @@ fn a_transform_rewrites_one_tile_and_the_change_projects_forward() {
 
     // The rewritten program compiles and renders what the transform
     // wrote, not what the source said.
-    let mut k = polydat::dsl::compile_ast_with_engine(
+    let mut k = polydat::dsl::compile_ast(
         &file,
         src,
-        &polydat::dsl::CompileOptions::default(),
-        None,
-        polydat::Engine::default(),
+        &polydat::dsl::CompileOptions::default().engine(polydat::Engine::default()),
     )
     .expect("the rewritten program compiles");
-    k.set_inputs(&[7]);
+    k.put_coordinates(&[7]);
     assert_eq!(k.pull("a").to_display_string(), "a=707", "{printed}");
     assert_eq!(k.pull("b").to_display_string(), "b=7", "{printed}");
 }

@@ -23,7 +23,7 @@ runtime's evaluation rule and the ownership of every output).
 
 | Engine | Representation | Construction |
 | --- | --- | --- |
-| Interpreter (P1) | `PolydatKernel` over `Box<dyn PolydatNode>` and typed `Value` buffers, with native cones per its `JitMode` | `Engine::Interpreter(mode)`; `compile_polydat_interpreter` and `PolydatAssembler::compile` for the concrete type |
+| Interpreter (P1) | `PolydatKernel` over `Box<dyn PolydatNode>` and typed `Value` buffers, with native cones per its `JitMode` | `Engine::Interpreter(mode)`; `compile_interpreter` and `PolydatAssembler::compile` for the concrete type |
 | Closure tier (P2) | Every node's generated closure over one flat `u64` slot buffer | `Engine::Closures(provenance)` |
 | Native (P3) | Cranelift native code for every node with a lowering and the node's closure elsewhere, over the same slot buffer, one native function per fusion unit: a connected, convex group of eligible nodes (§8) | `Engine::Native(provenance)`, in every build: without the `jit` feature the same kernel runs with every step a closure and no native segment in it |
 | Pure native | Cranelift native code and nothing else: no closure fallback, so a node with a kit but no lowering runs through its kit, and a node with neither refuses the program | `Engine::PureNative(provenance)`, with `Raw` or `PushPull` only; refused by a build without the `jit` feature |
@@ -61,9 +61,10 @@ without a code generator.
 it. The default is the fastest engine the build has, which is decided by
 measurement rather than by which engines are available.
 
-A host names an engine with `compile_polydat_with(src, engine)`,
-`compile_polydat_with_engine(src, engine, &options, log)`, or
-`PolydatAssembler::compile_with(engine)`, and gets a `Box<dyn Kernel>` or one
+A host names an engine in the compile options,
+`compile(src, &CompileOptions::default().engine(engine))` (or
+`compile_ast`, or either `_logged`), or with
+`PolydatAssembler::compile(engine)`, and gets a `Box<dyn Kernel>` or one
 error type, `KernelError`. A host that names none gets `Engine::default()`:
 P3 with the `jit` feature and the closure tier without it, with the
 provenance mode left to the selector. Compiled code is the default. The
@@ -77,7 +78,7 @@ host that never mentions an engine gets the most compiled engine the build
 has, and gets a faster one automatically when a build gains a tier. Naming an
 engine is for testing, measurement, and demonstration, such as a differential
 test that wants the interpreter as its reference or a benchmark that runs each
-tier in turn. `compile_polydat_with_engine` takes an engine argument as a
+tier in turn. `compile` takes an engine argument as a
 per-call override for a caller that holds one options value across several
 tiers.
 
@@ -107,7 +108,7 @@ Only two things are outside that rule:
   program, its `Lookup` view, its subcontext builder, and its constant and
   wire readers. A differential test asserting on the graph that was built,
   and a diagnostic reporting on it, both need these, and nothing else should
-  use them. `compile_polydat_interpreter` is the only entry point that
+  use them. `compile_interpreter` is the only entry point that
   returns this concrete type, and its name says so.
 
 The compiled engines' implementation detail is exposed through a
@@ -137,17 +138,17 @@ The entry points state in their names which surface they return:
 
 | Returns | Entry points |
 | --- | --- |
-| A kernel through the trait on the default engine | `compile_polydat`, which is `compile_polydat_kernel` under a shorter name |
-| A kernel through the trait, engine from the options | `compile_polydat_kernel` and its `_with_options` form |
-| A kernel through the trait, engine named | `compile_polydat_with`; `compile_polydat_with_engine` and `compile_ast_with_engine`, which take an engine beside options |
-| The interpreter's concrete kernel | `compile_polydat_interpreter` and its `_with_options` and `_with_log` forms; every such entry point has `interpreter` in its name |
-| No kernel | `compile_polydat_to_assembler` (an assembler, which has no engine until something compiles it); `compile_polydat_checked` (a diagnostic report beside its result); `parse_polydat` (the program tree, which is the form a transform rewrites) |
+| A kernel through the trait on the default engine | `compile`, which is `compile` under a shorter name |
+| A kernel through the trait, engine from the options | `compile` and its `_with_options` form |
+| A kernel through the trait, engine named | `compile`; `compile` and `compile_ast`, which take an engine beside options |
+| The interpreter's concrete kernel | `compile_interpreter` and its `_with_options` and `_with_log` forms; every such entry point has `interpreter` in its name |
+| No kernel | `compile_to_assembler` (an assembler, which has no engine until something compiles it); `compile_checked` (a diagnostic report beside its result); `parse_polydat` (the program tree, which is the form a transform rewrites) |
 
 Every kernel-returning entry point without `interpreter` in its name
 builds on the engine the options name, and so defaults to the most
 compiled engine the build has; so does the binary, whose default is
 `--engine auto`. A differential test that needs the interpreter as its
-oracle asks for it by name, through `compile_polydat_interpreter` or
+oracle asks for it by name, through `compile_interpreter` or
 `Engine::Interpreter`.
 
 A host that changes a program before running it takes three steps: parse,
@@ -164,7 +165,7 @@ than a sentence: the wire was not found (with the names that would have
 resolved), the value did not satisfy the slot's declared type (with both
 types), the value is a carrier outside the declared narrow type's range
 (with the type and the value), the slot is a coordinate and is written
-through `set_inputs`
+through `put_coordinates`
 instead, the slot is a `const` and is not written at all, or the value
 was one a binder copied from a parent (with the parent as its source).
 A traversal that does not open returns `TraverseError` (no traversal at
@@ -681,7 +682,7 @@ interpreter, the closure tier, and native, and is refused on pure native
 with a message naming `mode`.
 
 The refusal is a failure of the read, as a node's failure is: `pull`, a
-binding's `read_at` and a read of a set return a `Value`, not a `Result`,
+binding's `pull_at` and a read of a set return a `Value`, not a `Result`,
 on every engine, and every engine fails a read by raising the attributed
 message (§3.4), which a host catches as it catches any failed read. A
 `Result` for this one refusal would put a branch, and a wider return, on
@@ -819,7 +820,7 @@ The `Kernel` trait has the same meaning on all four engines:
   with any other type is refused at the build. A coordinate of either kind
   is positioned by the host and is never an extern. Each is one entry of
   `input_names` and one of `coord_count`.
-- `set_inputs` writes the leading coordinates from their flat form: the
+- `put_coordinates` writes the leading coordinates from their flat form: the
   coordinates in declaration order, a `u64` coordinate as one value and a
   register coordinate as two, its low limb then its high. `coord_slots` is
   the length of that form, equal to `coord_count` in a program with no
@@ -835,7 +836,7 @@ The `Kernel` trait has the same meaning on all four engines:
   slots of the buffer, one per `u64` coordinate and two per register word
   (§6, `Imm2`). `input_value` reports the same value on all four: a
   `U64`, or the `Reg128` of the two limbs under the declared lanes.
-  `set_inputs` is positional, and is the one positional write the trait
+  `put_coordinates` is positional, and is the one positional write the trait
   keeps: its positions are the coordinates of this kernel's own program,
   in declaration order, and nothing in it was resolved on another kernel,
   so it is the program's contract and not an index a host carries
@@ -846,7 +847,7 @@ The `Kernel` trait has the same meaning on all four engines:
 - A coordinate is put alone through an `Assigner` bound to it: `put_at`
   takes a bound `u64` coordinate's position with a `u64`, and
   `put_register_at` a bound register coordinate's with a `Bits128`, both
-  limbs at once. Either write of a coordinate, `set_inputs` or a put, is a
+  limbs at once. Either write of a coordinate, `put_coordinates` or a put, is a
   change of each coordinate it writes, whatever the value (§4.1), and a put
   writes one and leaves the others as they are, so the steps that read only
   the others are not recomputed. No put reaches one limb of a register word.
@@ -879,7 +880,7 @@ The `Kernel` trait has the same meaning on all four engines:
   way, through the sealed `HeldSlotKernel` (`&mut K` or `Box<K>`, for a
   concrete compiled kernel or `dyn SlotKernel`). The three bindings have
   one shape: `bind`, `kernel()`, `into_kernel()`, `fork()`, `outputs()`,
-  `len()` and `is_empty()` (the positions `read_at` takes), and `Debug`;
+  `len()` and `is_empty()` (the positions `pull_at` takes), and `Debug`;
   an `Accessor` is a closure of its reads by `into_pull`, as an
   `Assigner` is of its puts by `into_put`. A kernel of the same program gets the binding by
   `fork()`, which forks the kernel and carries the references and plans to
@@ -893,8 +894,8 @@ The `Kernel` trait has the same meaning on all four engines:
   input by name (`set_input`, `input_value`, `input_default`,
   `input_is_cell_bound`) and reads an output by name (`pull`); a host that
   wants no lookup per cycle binds the names once, in an `Assigner`
-  (`set_at`, `put_at`, `put_register_at`, `read_at`) or an `Accessor`
-  (`read_at`, `pull_into`), whose positions are the host's own order of
+  (`set_at`, `put_at`, `put_register_at`, `pull_at`) or an `Accessor`
+  (`pull_at`, `pull_into`), whose positions are the host's own order of
   the names it bound and reach only the kernel the binding holds. A
   reference's `index()` describes its input or output, and nothing public
   takes it back. The reads and writes by position that the bindings, the
@@ -963,7 +964,7 @@ The `Kernel` trait has the same meaning on all four engines:
   the names the kernel has: `WriteError::UnknownWire { name, known }`,
   `ReadError::UnknownOutput { name, known }`,
   `SharedCellError::NotShared { name, known }`. A compiled kernel's slot
-  surface (`SlotKernel::get`, `get_value`) panics with the
+  surface (`SlotKernel::output_word`, `output_value`) panics with the
   `UnknownOutput` text too.
 - **A cell is refused by one error per mistake**, whoever offers it: a
   cell of a type the slot does not take is `SharedCellError::CellType`,
@@ -986,7 +987,7 @@ The `Kernel` trait has the same meaning on all four engines:
   volatile step included. A cell another holder published to is taken as a
   pull takes it: a compiled engine refreshes its cells once, before any step
   of the read runs, and the interpreter reads a cell where it reaches a node
-  that reads it. Reading the same outputs with one `pull` or `read_at`
+  that reads it. Reading the same outputs with one `pull` or `pull_at`
   each is one read per output, so a volatile step two of them share runs
   once for each. An output outside the set is not evaluated. A node that
   fails in the cone of any output of the set fails the read with the
@@ -997,7 +998,7 @@ The `Kernel` trait has the same meaning on all four engines:
   outputs of the set that depend on it (§3.3): they read `None`, and on pure
   native the read of a set holding one is refused. Each value read is
   published through its output's broadcast cell, as a pull publishes it
-  (§3.6). `read_at(position)` reads one output of the set alone: a pull of
+  (§3.6). `pull_at(position)` reads one output of the set alone: a pull of
   it by the index the bind resolved, one read of that output.
 - Binding a set has the engine work out a read plan for it, held by the
   object that holds the kernel and sealed as an assigner's plans are:
@@ -1009,15 +1010,15 @@ The `Kernel` trait has the same meaning on all four engines:
   | Pure native | each output's slot and type; the union of the outputs' fusion-unit cones as one unit list; the inputs those units read | begins the read once, checks the unset-extern count once, enters the program's function once with the list, and decodes each slot |
 
   The pull-side guard of §4.2 belongs to the slot surface's `eval_for` (a
-  `SlotReader`'s); `pull`, `read_at` and a read of a set do not consult it,
+  `SlotReader`'s); `pull`, `pull_at` and a read of a set do not consult it,
   so a plan holds no provenance mask.
 - An `Assigner` carries a set of outputs beside its inputs when given one
   (`Assigner::bind(…)?.reading(&[names])?`), with the same `pull_into` and
-  `read_at`, so a host that puts and then reads every cycle does both
+  `pull_at`, so a host that puts and then reads every cycle does both
   through one object. An `Accessor` and an `Assigner` each hold the kernel
   exclusively, so the two are not alive at once over one kernel; the set and
   its plan are a value either can carry, and neither needs a check at use.
-- A compiled kernel's slot surface (`SlotKernel`'s `eval_at` and
+- A compiled kernel's slot surface (`SlotKernel`'s `eval_coords` and
   `get_value`, a `SlotReader`'s `eval` and `eval_for`) and the trait drive
   one kernel by one
   rule. A coordinate the slot surface writes is a put of that coordinate,
@@ -1025,7 +1026,7 @@ The `Kernel` trait has the same meaning on all four engines:
   applied first, since the write begins a read, and the record of the
   coordinates last put together takes the value written, so the trait
   neither applies the value it replaced again nor reports it
-  (`input_value`). After `set_inputs(&[1, 2])` and `eval_at(&[7])`,
+  (`input_value`). After `put_coordinates(&[1, 2])` and `eval_coords(&[7])`,
   coordinate 0 holds 7 and coordinate 1 holds 2, whatever is written or
   read next. The guard of `eval_for` (§4.2) counts every put since
   every step last ran, however it was made: a put through an `Assigner`, an
@@ -1192,16 +1193,16 @@ than building one.
 ### 4.1 Push-side invalidation
 
 Compiled push kernels store a dependent-step list for each graph input and a
-clean flag for each compiled step. `set_inputs` marks the dependent steps of
+clean flag for each compiled step. `put_coordinates` marks the dependent steps of
 every coordinate it writes dirty, with no comparison against the value
-replaced, and the kernel applies the coordinates once per `set_inputs`: a
+replaced, and the kernel applies the coordinates once per `put_coordinates`: a
 write of something else, or an `eval` with nothing written, puts none of
-them. A write of the slot surface (`eval_at`, a `SlotReader`'s `eval_for`) is a put of
+them. A write of the slot surface (`eval_coords`, a `SlotReader`'s `eval_for`) is a put of
 each coordinate it writes, marked the same way (§3.5). A reset
 (`reset_inputs`) is a put of each extern's default, also compared with
 nothing. Evaluation skips clean steps inside an otherwise-entered cone. The
 lists are kept per buffer slot, and a register coordinate's two slots carry
-one list, its readers': a write of either limb through `set_inputs`, or of
+one list, its readers': a write of either limb through `put_coordinates`, or of
 both through an `Assigner`'s `put_register_at`, marks the same steps.
 
 The interpreter uses the same dependency relation and the same rule: the act
@@ -1222,14 +1223,14 @@ unit (pure native), or nothing evaluated yet. Before entering evaluation for
 a slot, the kernel tests the flag and whether the slot provenance intersects
 the mask; with the flag down, a disjoint mask returns the cached slot
 without executing the compiled body. An evaluation of every step clears
-both: `eval` and `eval_at`, and on the closure tier and native the guarded
+both: `eval` and `eval_coords`, and on the closure tier and native the guarded
 read itself, which runs every step. Pure native's guarded read runs the
 slot's cone alone and clears neither, so a coordinate it put stays counted
 until the outputs it reaches have been read. The mask grows a word per
 sixty-four input slots, so a program's input count is not bounded by the
 guard.
 
-The trait's reads (`pull`, a binding's `read_at`, a read of a set) do not consult the
+The trait's reads (`pull`, a binding's `pull_at`, a read of a set) do not consult the
 guard, so the puts of an `Assigner` keep no mask: such a put raises the
 flag, one store, and its per-cycle path maintains no changed-input mask.
 
@@ -1259,7 +1260,7 @@ resolved graph, through one function both engine arms share; a named
 provenance is taken as given. On pure native, `Auto` applies the same rule
 and builds `PushPull` where the rule returns `Pull`, because pure native has
 no pull-only kernel and the push-pull guard includes the pull guard. `engine()` reports the mode the kernel was built in, so
-`compile_with(Native(Auto))` on a small single-input graph reports
+`compile(Native(Auto))` on a small single-input graph reports
 `Native(Raw)`. Cone ratios remain diagnostic metadata; the selector does not
 use a `stable_ratio` threshold. The interpreter uses `JitMode` and cone
 qualification instead.

@@ -36,7 +36,7 @@ current, read, volatile, fulcrum, initialization) and these:
   interpreter (P1), the closure tier (P2), the native tier (P3,
   native segments and closure steps in one hybrid kernel), and
   pure native. The last three are the *compiled engines*.
-- **Cycle.** One coordinate write (`set_inputs`) and the pulls
+- **Cycle.** One coordinate write (`put_coordinates`) and the pulls
   that follow it. The conventional coordinate input is named
   `cycle`.
 - **Scope activation.** One instance of a scope's kernel, bound
@@ -111,7 +111,7 @@ Nodes that depend only on unchanged inputs keep their cached
 values.
 
 ```
-1. kernel.set_inputs(&[cycle])
+1. kernel.put_coordinates(&[cycle])
    → write each coordinate input in the leading coordinate prefix
    → dirty every transitive dependent of each written coordinate
 
@@ -147,7 +147,7 @@ The evaluation rule is the same on all four engines
 - A side channel runs only when it is not current, in every
   provenance mode; a compile-constant one runs once, when its
   source is first built ([engines.md](engines.md) §3.1).
-- `set_inputs` writes the coordinate prefix.
+- `put_coordinates` writes the coordinate prefix.
 - `pull` evaluates the named output's cone and nothing else.
 
 A compiled engine is built with a provenance mode (`Raw`,
@@ -439,7 +439,7 @@ record with `register` set, whose `slot` is the register's own
 input `x`. The declaring kernel's initialization evaluates it once,
 in dependency order with the consts, and seeds the register only
 while the register's cell is not seeded
-(`SharedCellInner::is_seeded`). A cell a host makes is seeded from
+(`SharedCell::is_seeded`). A cell a host makes is seeded from
 the start, holding the host's value; a kernel's own cell is seeded
 by its first publication or by this seed. The test and the seed
 are one step under the cell's lock. A child attached to the
@@ -557,7 +557,7 @@ Consumer pulls a binding that reads {user_name}
   → standard input read → returns the value
 ```
 
-External-write inputs keep their values across `set_inputs()`
+External-write inputs keep their values across `put_coordinates()`
 calls, which write only the leading coordinate-input prefix. A
 host resets the non-coordinate inputs to their declared
 defaults at a scope boundary with `Kernel::reset_inputs`, on any
@@ -578,8 +578,8 @@ The polydat mechanism is generic population of external inputs.
 
 ## Compilation Levels
 
-The host chooses an `Engine` (`compile_polydat_with`,
-`PolydatAssembler::compile_with`): the interpreter; the closure
+The host chooses an `Engine` (`compile`,
+`PolydatAssembler::compile`): the interpreter; the closure
 tier (P2); native code (P3), which runs a node natively where it
 has a lowering and as a closure elsewhere; or pure native (with
 the `jit` feature), which compiles the whole program to native

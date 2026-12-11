@@ -25,14 +25,15 @@ fn main() {
         "fib(94)",
     ] {
         let src = format!("input cycle: u64\ns := for x in {call}\n");
-        let mut kernel = match polydat::dsl::compile_polydat_kernel(&src) {
+        let mut kernel = match polydat::dsl::compile(&src, &polydat::dsl::CompileOptions::default())
+        {
             Ok(kernel) => kernel,
             Err(e) => {
                 println!("{call:<30} error: {e}");
                 continue;
             }
         };
-        kernel.set_inputs(&[0]);
+        kernel.put_coordinates(&[0]);
         let value = kernel.pull("s");
         let producer = value.as_streamer().expect("a producer");
         let stream = match producer.coordinate_stream() {

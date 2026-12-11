@@ -8,7 +8,7 @@
 // kernel's. A host drives a kernel. Must not compile.
 use polydat::kernel::ProvScanState;
 fn main() {
-    let k = polydat::dsl::compile::compile_polydat_interpreter("input p\nr := p\n").unwrap();
+    let k = polydat::dsl::compile::compile_interpreter("input p\nr := p\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let program = k.program().clone();
     let mut scan: ProvScanState = program.create_provscan_state();
     let _ = scan.pull(&program, "r");

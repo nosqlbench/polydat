@@ -6,7 +6,7 @@
 //! bad values fail at compile time with the program's diagnostic.
 
 use polydat::dsl::transform::{assign_values, parse_assignment};
-use polydat::dsl::{CompileOptions, compile_ast_interpreter_with_options};
+use polydat::dsl::{CompileOptions, compile_interpreter_ast};
 use polydat::kernel::Kernel as _;
 
 fn compile(
@@ -20,7 +20,7 @@ fn compile(
         .map(|(n, v)| (n.to_string(), v.to_string()))
         .collect();
     assign_values(&mut ast, &pairs).map_err(polydat::KernelError::Source)?;
-    compile_ast_interpreter_with_options(&ast, src, &CompileOptions::default(), None)
+    compile_interpreter_ast(&ast, src, &CompileOptions::default())
 }
 
 const SRC: &str = "input cycle: u64\ninput seed: u64\nextern interval_ms: u64 = 1000\nextern label: str = \"x\"\nextern scale: f64 = 1.0\nextern on: bool = false\nts := cycle * interval_ms + seed\nout := \"{label}:{scale}:{on}\"";
@@ -37,7 +37,7 @@ fn string_text_fuses_to_declared_extern_types() {
         ],
     )
     .unwrap();
-    k.set_inputs(&[3, 4]);
+    k.put_coordinates(&[3, 4]);
     assert_eq!(k.pull_ref("ts").as_u64(), 3 * 60000 + 4);
     assert_eq!(k.pull_ref("out").as_str(), "run-1:2.5:true");
 }
@@ -47,7 +47,7 @@ fn assigned_input_becomes_a_fixed_extern() {
     let mut k = compile(SRC, &[("seed", "7")]).unwrap();
     // The assigned `seed` is not a coordinate: only `cycle` is.
     assert_eq!(k.program().coord_count(), 1);
-    k.set_inputs(&[2]);
+    k.put_coordinates(&[2]);
     assert_eq!(k.pull_ref("ts").as_u64(), 2 * 1000 + 7);
 }
 

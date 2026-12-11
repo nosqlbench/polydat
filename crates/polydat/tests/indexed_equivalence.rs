@@ -66,7 +66,7 @@ fn valid(ast: &Comprehension) -> Validated {
 /// reads, and the lists composed names read (`{k_{k}_limits}`,
 /// `{t_{n}_vals}`), some compositions of which nothing binds.
 fn scope() -> polydat::kernel::PolydatKernel {
-    polydat::dsl::compile_polydat_interpreter(SCOPE).unwrap()
+    polydat::dsl::compile_interpreter(SCOPE, &polydat::dsl::CompileOptions::default()).unwrap()
 }
 
 const SCOPE: &str = "input cycle: u64\ncursor row = range(0, 5)\n\
@@ -921,8 +921,9 @@ fn an_empty_operand_empties_a_cycle_zip() {
                sweep := for (k, color) in zip_cycle(1..5, 5..5)\n\
                for (k, color) in zip_cycle(1..5, 5..5) {\n    \
                s := u64_add(k, color)\n}\n";
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let mut stream = kernel.traverse(0).unwrap();
     assert_eq!(stream.len(), 0);
     assert!(stream.advance().unwrap().is_none());
@@ -1065,8 +1066,9 @@ fn a_strict_mismatch_fails_on_every_path() {
     // open, and the producer's stream after two tuples.
     let src = "input cycle: u64\n\
                sweep := for (k, c) in (1..5, 5..7)\n";
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let sweep = kernel.pull_ref("sweep").clone();
     let mut stream = sweep.as_streamer().unwrap().coordinate_stream().unwrap();
     assert!(stream.advance().unwrap().is_some());
@@ -1078,8 +1080,9 @@ fn a_strict_mismatch_fails_on_every_path() {
     let src = "input cycle: u64\n\
                for (k, c) in (1..5, 5..7) {\n    \
                s := u64_add(k, c)\n}\n";
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let error = kernel
         .traverse(0)
         .err()
@@ -1807,8 +1810,9 @@ fn an_order_over_a_filter_ranks_the_survivors() {
     let src = format!(
         "input cycle: u64\nsweep := for {text}\nfor {text} {{\n    s := u64_add(a, b)\n}}\n"
     );
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(&src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let sweep = kernel.pull_ref("sweep").clone();
     let streamer = sweep.as_streamer().unwrap();
     assert_eq!(streamer.coordinate_stream().unwrap().count(), 4);
@@ -2087,8 +2091,9 @@ fn every_strategy_orders_every_order() {
     // Halton points, and a traversal over it yields each point once.
     let src = "input cycle: u64\nsweep := for u in 0.0..1.0 order halton/50\n\
                mixed := for sweep order shuffle\nfor mixed {\n    x := hash(cycle)\n}\n";
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let mut points = |wire: &str| -> Vec<u64> {
         let value = kernel.pull_ref(wire).clone();
         let mut us: Vec<u64> = value
@@ -2159,14 +2164,18 @@ fn names_resolve_in_the_comprehension_or_the_surface() {
     use polydat::iteration::comprehension::surfaces::compile;
     let scope = scope();
     let compile_program = |pragma: &str, text: &str| {
-        polydat::dsl::compile_polydat_interpreter(&format!(
-            "{pragma}input cycle: u64\nsweep := for {text}\nfor {text} {{\n    s := u64_add(k, 1)\n}}\n"
-        ))
+        polydat::dsl::compile_interpreter(
+            &format!(
+                "{pragma}input cycle: u64\nsweep := for {text}\nfor {text} {{\n    s := u64_add(k, 1)\n}}\n"
+            ),
+            &polydat::dsl::CompileOptions::default(),
+        )
     };
     let compile_traversal = |pragma: &str, text: &str| {
-        polydat::dsl::compile_polydat_interpreter(&format!(
-            "{pragma}input cycle: u64\nfor {text} {{\n    s := u64_add(k, 1)\n}}\n"
-        ))
+        polydat::dsl::compile_interpreter(
+            &format!("{pragma}input cycle: u64\nfor {text} {{\n    s := u64_add(k, 1)\n}}\n"),
+            &polydat::dsl::CompileOptions::default(),
+        )
     };
     let parse = |text: &str| {
         polydat::iteration::comprehension::spec::parse_comprehension_algebra(text).unwrap()
@@ -2255,11 +2264,12 @@ fn names_resolve_in_the_comprehension_or_the_surface() {
             Err(ValidationError::V3UnresolvedNames { .. })
         ));
         assert_eq!(compile(&ast).unwrap().coordinate_stream().count(), 0);
-        let mut kernel = polydat::dsl::compile_polydat_interpreter(&format!(
-            "input cycle: u64\nsweep := for {text}\nfor {text} {{\n    {body}\n}}\n"
-        ))
+        let mut kernel = polydat::dsl::compile_interpreter(
+            &format!("input cycle: u64\nsweep := for {text}\nfor {text} {{\n    {body}\n}}\n"),
+            &polydat::dsl::CompileOptions::default(),
+        )
         .unwrap_or_else(|e| panic!("{text}: {e}"));
-        kernel.set_inputs(&[2]);
+        kernel.put_coordinates(&[2]);
         let mut stream = kernel.traverse(0).unwrap();
         let mut values = Vec::new();
         while let Some(mut activation) = stream.advance().unwrap() {
@@ -2319,8 +2329,9 @@ fn a_traversal_over_an_at_most_shape_counts_what_it_dispenses() {
     let src = format!(
         "input cycle: u64\nsweep := for {text}\nfor {text} {{\n    s := u64_add(k, 1)\n}}\n"
     );
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(&src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let sweep = kernel.pull_ref("sweep").clone();
     let streamer = sweep.as_streamer().unwrap();
     assert_eq!(streamer.cardinality(), CardinalityClass::BoundedAtMost(18));
@@ -2467,8 +2478,9 @@ fn a_traversal_over_a_huge_product_activates_by_position() {
     let src = "input cycle: u64\n\
                for a in 0..1000000, b in 0..1000000 order halton/10 {\n    \
                s := u64_add(a, b)\n}\n";
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let started = std::time::Instant::now();
     let mut stream = kernel.traverse(0).unwrap();
     eprintln!(
@@ -2477,7 +2489,7 @@ fn a_traversal_over_a_huge_product_activates_by_position() {
     );
     assert_eq!(stream.len(), 10);
     let mut last = stream.activation(9).unwrap();
-    let expected = last.coord("a").unwrap().as_u64() + last.coord("b").unwrap().as_u64();
+    let expected = last.binding("a").unwrap().as_u64() + last.binding("b").unwrap().as_u64();
     assert_eq!(last.cycle(0).pull("s").as_u64(), expected);
     let mut count = 0;
     while stream.advance().unwrap().is_some() {
@@ -2538,8 +2550,9 @@ fn an_untruncated_lhs_visits_every_tuple_once() {
     // The `for` statement's run-time path: sixteen activations, sixteen
     // distinct tuples.
     let src = "input cycle: u64\nfor a in 1..5, b in 1..5 order lhs {\n    z := a * 10 + b\n}\n";
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(src).unwrap();
-    kernel.set_inputs(&[0]);
+    let mut kernel =
+        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
+    kernel.put_coordinates(&[0]);
     let mut stream = kernel.traverse(0).unwrap();
     assert_eq!(stream.len(), 16);
     let mut seen = std::collections::BTreeSet::new();
@@ -2674,8 +2687,10 @@ fn an_untruncated_low_discrepancy_order_visits_every_tuple_once() {
              for a in 0..3, b in 0..3, c in 0..3, d in 0..3, e in 0..3 order {strategy} {{\n    \
              z := (((a * 3 + b) * 3 + c) * 3 + d) * 3 + e\n}}\n"
         );
-        let mut kernel = polydat::dsl::compile_polydat_interpreter(&src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel =
+            polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default())
+                .unwrap();
+        kernel.put_coordinates(&[0]);
         let mut stream = kernel.traverse(0).unwrap();
         assert_eq!(stream.len(), 243, "{strategy}");
         let mut seen = std::collections::BTreeSet::new();

@@ -17,7 +17,7 @@
 
 #![cfg(all(feature = "jit", target_os = "linux"))]
 
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::subcontext::{BodyFragment, SourceContext, SubcontextBuilder};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -50,9 +50,9 @@ fn program(n: u64) -> String {
 
 /// Builds one kernel of [`program`] and runs a cycle on it.
 fn build(engine: Engine, n: u64) -> Box<dyn Kernel> {
-    let mut k =
-        compile_polydat_with(&program(n), engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-    k.set_inputs(&[7]);
+    let mut k = compile(&program(n), &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    k.put_coordinates(&[7]);
     let _ = k.pull("s");
     let _ = k.pull("c");
     k
@@ -73,9 +73,9 @@ fn native_code_is_unmapped_when_its_last_holder_is_dropped() {
 fn a_scope_module_keeps_its_programs_code_until_it_is_dropped() {
     const MODULES: u64 = 50;
     const CHILDREN: usize = 4;
-    let parent = compile_polydat_with(
+    let parent = compile(
         "input cycle: u64\nbase := 3\n",
-        Engine::Interpreter(JitMode::Off),
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
     )
     .expect("the parent compiles");
     for engine in [
@@ -95,7 +95,7 @@ fn a_scope_module_keeps_its_programs_code_until_it_is_dropped() {
                     let mut child = module
                         .instantiate_under(parent.as_ref(), engine, &[])
                         .unwrap_or_else(|e| panic!("{engine}: {e}"));
-                    child.set_inputs(&[7]);
+                    child.put_coordinates(&[7]);
                     let _ = child.pull("s");
                     child
                 })
@@ -125,7 +125,7 @@ fn a_scope_module_keeps_its_programs_code_until_it_is_dropped() {
         let mut late = modules[0]
             .instantiate_under(parent.as_ref(), engine, &[])
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        late.set_inputs(&[7]);
+        late.put_coordinates(&[7]);
         let _ = late.pull("s");
         assert_eq!(
             executable_regions(),
@@ -135,7 +135,7 @@ fn a_scope_module_keeps_its_programs_code_until_it_is_dropped() {
 
         // The modules go while one child still runs their code.
         drop(modules);
-        late.set_inputs(&[8]);
+        late.put_coordinates(&[8]);
         let _ = late.pull("s");
         drop(late);
 
@@ -185,11 +185,11 @@ fn kernels_and_forks_release_their_code() {
         let mut fork = held.last().expect("kernels were built").fork();
         let expected = {
             let last = held.last_mut().expect("kernels were built");
-            last.set_inputs(&[11]);
+            last.put_coordinates(&[11]);
             last.pull("s")
         };
         held.clear();
-        fork.set_inputs(&[11]);
+        fork.put_coordinates(&[11]);
         assert_eq!(
             fork.pull("s"),
             expected,

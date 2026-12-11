@@ -264,8 +264,8 @@ mod tests {
             vec![WireRef::Node("to_text".into(), 0)],
         );
         asm.add_output("y", WireRef::node("back"));
-        match asm.compile() {
-            Err(AssemblyError::Other(msg)) => {
+        match asm.compile_interpreter() {
+            Err(crate::KernelError::Assembly(AssemblyError::Other(msg))) => {
                 assert!(msg.contains("type round trip"), "got: {msg}");
                 assert!(msg.contains("U64") && msg.contains("Str"), "got: {msg}");
             }
@@ -289,7 +289,8 @@ mod tests {
             vec![WireRef::Node("to_text".into(), 0)],
         );
         asm.add_output("y", WireRef::node("back"));
-        asm.compile().expect("non-strict compile must succeed");
+        asm.compile_interpreter()
+            .expect("non-strict compile must succeed");
     }
 
     /// A round trip closed by a node written in another scope is
@@ -315,7 +316,7 @@ mod tests {
             );
             asm.set_scope_strict_values(before);
             asm.add_output("y", WireRef::node("back"));
-            let result = asm.compile();
+            let result = asm.compile_interpreter();
             assert_eq!(
                 result.is_err(),
                 scope_strict,
@@ -342,7 +343,8 @@ mod tests {
             vec![WireRef::Node("to_json".into(), 0)],
         );
         asm.add_output("y", WireRef::node("back"));
-        asm.compile().expect("Json hand-off must be sanctioned");
+        asm.compile_interpreter()
+            .expect("Json hand-off must be sanctioned");
     }
 
     /// A parser fed from a genuine text ORIGIN (a Str extern) is not a
@@ -363,6 +365,7 @@ mod tests {
             vec![WireRef::Input("s".into())],
         );
         asm.add_output("y", WireRef::node("parse"));
-        asm.compile().expect("parsing a text origin is legitimate");
+        asm.compile_interpreter()
+            .expect("parsing a text origin is legitimate");
     }
 }

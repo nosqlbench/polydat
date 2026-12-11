@@ -37,7 +37,7 @@ The examples build a `PolydatFile` and project it with `pp_file`, rather
 than touring the wider Rust API, because the claim under test is that
 both paths yield the same kernel definition, and the canonical syntax is
 where that definition is compared. Compiling
-and running a kernel (`set_inputs`/`pull`, and the typed `Dataflow` path)
+and running a kernel (`put_coordinates`/`pull`, and `set_input`/`input_value`)
 is shown in §[10](#sec-driving).
 
 <a id="sec-setup"></a>
@@ -93,10 +93,11 @@ fn file(statements: Vec<Statement>) -> PolydatFile { PolydatFile { statements } 
 To print a built file as canonical source, call
 `polydat::dsl::pprint::pp_file(&file)`, which returns the source as a
 `String`. To compile it directly, call
-`polydat::dsl::compile_ast_with_engine(&file, source, &options, log, engine)`,
+`polydat::dsl::compile_ast(&file, source, &CompileOptions::default().engine(engine))`,
 which builds the program on `engine`, or
-`polydat::dsl::compile_ast_interpreter_with_options(&file, source, &options, log)`
-for the interpreter's concrete kernel. `source` is the text the file
+`polydat::dsl::compile_interpreter_ast(&file, source, &CompileOptions::default())`
+for the interpreter's concrete kernel; each has a `_logged` form that
+takes a compile event log last. `source` is the text the file
 was parsed from, used for error locations; a file built entirely in
 code passes `pp_file(&file)`.
 
@@ -418,32 +419,30 @@ parsed from the body under them.
 ## 10. Driving a kernel (reference)
 
 The builders above are verified at the *syntax* layer. To check
-behaviour, compile a kernel and drive it. `compile_polydat(source)`
+behaviour, compile a kernel and drive it. `compile(source, &CompileOptions::default())`
 compiles a source string and returns a kernel, or a compile error.
-`set_inputs(&[u64])` writes the coordinate inputs, and `pull(name)`
+`put_coordinates(&[u64])` writes the coordinate inputs, and `pull(name)`
 evaluates the named output and returns its `Value`; as the first
 example's comment notes, this path panics on an unknown name or type.
 The `Kernel` trait's write and read of one named input do not panic:
 `set_input(name, value)` writes an extern and returns a `WriteError`
 for an unknown name or a value of another type, and `input_value(name)`
 returns `None` for a name that is not an input.
-`compile_polydat` and `compile_polydat_kernel` are the same entry point:
+`compile` and `compile` are the same entry point:
 both build the program on the default engine, P3 in a build with `jit`.
 
 ```rust
-use polydat::dsl::compile_polydat;
-let mut kernel = compile_polydat(
-    "input cycle: u64\nhashed := hash(cycle)\nuser_id := mod(hashed, 1000000)\n",
-).unwrap();
-kernel.set_inputs(&[42]);                 // writes the `cycle` coordinate
+use polydat::dsl::compile;
+let mut kernel = compile("input cycle: u64\nhashed := hash(cycle)\nuser_id := mod(hashed, 1000000)\n", &CompileOptions::default()).unwrap();
+kernel.put_coordinates(&[42]);                 // writes the `cycle` coordinate
 let user_id = kernel.pull("user_id").as_u64();   // panics on unknown name/type
 assert!(user_id < 1_000_000);
 ```
 
 ```rust
-use polydat::dsl::compile_polydat;
+use polydat::dsl::compile;
 use polydat::ast::Value;
-let mut k = compile_polydat("input cycle: u64\nextern n: u64\nout := n\n").unwrap();
+let mut k = compile("input cycle: u64\nextern n: u64\nout := n\n", &CompileOptions::default()).unwrap();
 k.set_input("n", Value::U64(5)).expect("typed write");
 assert!(k.set_input("n", Value::Str("5".into())).is_err()); // another type is refused
 assert_eq!(k.input_value("n"), Some(Value::U64(5)));        // None for a name that is not an input

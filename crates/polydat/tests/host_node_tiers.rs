@@ -21,7 +21,7 @@
 //!    read one value forever and nothing would say so. The steps
 //!    upstream of it keep their cache.
 
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -99,7 +99,7 @@ fn src(prefix: &str) -> String {
 }
 
 fn read(k: &mut dyn Kernel, cycle: u64) -> Vec<polydat::ast::Value> {
-    k.set_inputs(&[cycle][..k.coord_slots().min(1)]);
+    k.put_coordinates(&[cycle][..k.coord_slots().min(1)]);
     ["a", "b"].iter().map(|n| k.pull(n)).collect()
 }
 
@@ -113,7 +113,7 @@ fn kernels(prefix: &str) -> Vec<(String, Box<dyn Kernel>)> {
 fn kernels_of(source: &str) -> Vec<(String, Box<dyn Kernel>)> {
     let mut out: Vec<(String, Box<dyn Kernel>)> = Vec::new();
     for tier in tiers() {
-        match compile_polydat_with(source, tier) {
+        match compile(source, &CompileOptions::default().engine(tier)) {
             Ok(k) => out.push((format!("{tier}"), k)),
             // A tier that refuses says so; it is not a silent skip.
             Err(KernelError::Refused { .. }) => {
@@ -204,7 +204,7 @@ fn every_read_re_reads_a_volatile_step() {
     for (name, k) in kernels("midcycle").iter_mut() {
         set("midcycle.a", 3.0);
         set("midcycle.b", 3.0);
-        k.set_inputs(&[]);
+        k.put_coordinates(&[]);
         let a = k.pull("a");
         set("midcycle.b", 9.0);
         let b = k.pull("b");
@@ -234,7 +234,7 @@ fn connected_volatile_reads_agree_on_every_engine() {
     for (name, k) in kernels_of(source).iter_mut() {
         set("joined.a", 3.0);
         set("joined.b", 3.0);
-        k.set_inputs(&[]);
+        k.put_coordinates(&[]);
         let a = k.pull("a");
         set("joined.b", 9.0);
         let b = k.pull("b");
@@ -259,7 +259,7 @@ fn a_volatile_read_leaves_its_upstream_cached() {
     for (name, k) in kernels_of(source).iter_mut() {
         set("memo.count", 0.0);
         set("memo.v", 1.0);
-        k.set_inputs(&[10]);
+        k.put_coordinates(&[10]);
         assert_eq!(k.pull("v"), polydat::ast::Value::F64(11.0), "{name}");
         set("memo.v", 2.0);
         assert_eq!(
@@ -272,7 +272,7 @@ fn a_volatile_read_leaves_its_upstream_cached() {
             1.0,
             "{name}: the pure step upstream of the volatile one did not re-run"
         );
-        k.set_inputs(&[20]);
+        k.put_coordinates(&[20]);
         assert_eq!(k.pull("v"), polydat::ast::Value::F64(22.0), "{name}");
         assert_eq!(
             get("memo.count"),
@@ -372,15 +372,15 @@ fn a_body_s_pure_constants_are_folded_once() {
                 .collect()
         };
 
-        let mut k =
-            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let folded = counts();
         assert_eq!(
             folded[..2],
             [1.0; 2],
             "{engine}: the root's build folds the body, once"
         );
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let stream = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         let program = stream
             .traversal()
@@ -395,11 +395,11 @@ fn a_body_s_pure_constants_are_folded_once() {
         let mut act = stream
             .activation_on(0, engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        act.kernel.set_inputs(&[0]);
+        act.kernel.put_coordinates(&[0]);
         let on_activation = read(act.kernel.as_mut());
         let want = reference.get_or_insert_with(|| on_activation.clone());
         assert_eq!(&on_activation, want, "{engine}: an activation");
-        act.kernel.set_inputs(&[1]);
+        act.kernel.put_coordinates(&[1]);
         assert_eq!(&read(act.kernel.as_mut()), want, "{engine}: the next cycle");
         let mut fork = act.kernel.fork();
         drop(act);
@@ -408,7 +408,7 @@ fn a_body_s_pure_constants_are_folded_once() {
         created
             .set_input("i", polydat::ast::Value::U64(1))
             .expect("`i` takes a u64");
-        created.set_inputs(&[0]);
+        created.put_coordinates(&[0]);
         assert_eq!(&read(created.as_mut()), want, "{engine}: a created kernel");
 
         let per_step_currency = matches!(
@@ -476,8 +476,8 @@ fn a_constant_side_channel_with_two_outputs_runs_once() {
     for (n, engine) in every_mode().into_iter().enumerate() {
         let key = format!("pair.{n}");
         let source = format!("input cycle: u64\n(lo, hi) := host_tap_pair(5, \"{key}\")\n");
-        let mut k =
-            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(get(&key), 1.0, "{engine}: the build runs it");
         let read = |k: &mut dyn Kernel| (k.pull("lo"), k.pull("hi"));
         let want = (
@@ -485,7 +485,7 @@ fn a_constant_side_channel_with_two_outputs_runs_once() {
             polydat::ast::Value::U64(6),
         );
         assert_eq!(read(k.as_mut()), want, "{engine}: the first pull");
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         assert_eq!(read(k.as_mut()), want, "{engine}: a new cycle");
         k.eval();
         k.invalidate_all();
@@ -519,16 +519,16 @@ fn a_constant_side_channel_with_two_outputs_in_a_body_runs_once() {
             "input cycle: u64\nfor i in [1, 2] {{\n    (lo, hi) := host_tap_pair(5, \"{key}\")\n    \
              s := vec_len_f64(lo) + hi + i\n}}\n"
         );
-        let mut k =
-            compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(&source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(get(&key), 1.0, "{engine}: the root's build folds the body");
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let stream = k.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         for index in 0..stream.len() {
             let mut act = stream
                 .activation_on(index, engine)
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
-            act.kernel.set_inputs(&[0]);
+            act.kernel.put_coordinates(&[0]);
             assert_eq!(
                 act.kernel.pull("s"),
                 polydat::ast::Value::U64(9 + index as u64),
@@ -563,9 +563,9 @@ fn a_side_channel_that_fails_runs_again_at_the_next_read() {
             let source = format!(
                 "input cycle: u64\nextern e: u64 = 4\ns := host_fails_once(e + cycle, \"{key}\")\n"
             );
-            let mut k =
-                compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-            k.set_inputs(&[1]);
+            let mut k = compile(&source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            k.put_coordinates(&[1]);
             let failed =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(k.as_mut())));
             assert!(failed.is_err(), "{engine}, {what}: the first run fails");

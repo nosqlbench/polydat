@@ -10,10 +10,8 @@
 use polydat::ast::Value;
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
 use polydat::dsl::compile::{
-    CompileOptions, compile_polydat, compile_polydat_interpreter,
-    compile_polydat_interpreter_with_log, compile_polydat_interpreter_with_options,
-    compile_polydat_kernel, compile_polydat_kernel_with_options, compile_polydat_to_assembler,
-    compile_polydat_to_assembler_with, compile_polydat_with, compile_polydat_with_engine,
+    CompileOptions, compile, compile_interpreter, compile_interpreter_logged, compile_logged,
+    compile_to_assembler,
 };
 use polydat::dsl::events::CompileEventLog;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
@@ -37,62 +35,61 @@ fn engines() -> Vec<Engine> {
 }
 
 fn values(k: &mut dyn Kernel, cycle: u64) -> Vec<Value> {
-    k.set_inputs(&[cycle]);
+    k.put_coordinates(&[cycle]);
     k.output_names().iter().map(|o| k.pull(o)).collect()
 }
 
 #[test]
 fn every_entry_point_reaches_the_same_kernel() {
-    let mut oracle = compile_polydat_interpreter(SRC).unwrap();
+    let mut oracle = compile_interpreter(SRC, &CompileOptions::default()).unwrap();
     let want: Vec<Value> = values(&mut oracle, 5);
     let options = CompileOptions::default();
     let mut log = CompileEventLog::new();
     let mut kernels: Vec<(&str, Box<dyn Kernel>)> = vec![
+        ("compile", compile(SRC, &CompileOptions::default()).unwrap()),
+        ("compile", compile_logged(SRC, &options, &mut log).unwrap()),
         (
-            "compile_polydat_kernel",
-            compile_polydat_kernel(SRC).unwrap(),
+            "compile_interpreter",
+            Box::new(compile_interpreter(SRC, &options).unwrap()),
         ),
         (
-            "compile_polydat_kernel_with_options",
-            compile_polydat_kernel_with_options(SRC, &options, Some(&mut log)).unwrap(),
-        ),
-        (
-            "compile_polydat_interpreter_with_options",
-            Box::new(compile_polydat_interpreter_with_options(SRC, &options, None).unwrap()),
-        ),
-        (
-            "compile_polydat_interpreter_with_log",
+            "compile_interpreter_logged",
             Box::new(
-                compile_polydat_interpreter_with_log(SRC, &mut CompileEventLog::new()).unwrap(),
+                compile_interpreter_logged(
+                    SRC,
+                    &CompileOptions::default(),
+                    &mut CompileEventLog::new(),
+                )
+                .unwrap(),
             ),
         ),
         (
-            "compile_polydat_to_assembler",
-            compile_polydat_to_assembler(SRC)
+            "compile_to_assembler",
+            compile_to_assembler(SRC, &CompileOptions::default())
                 .unwrap()
-                .compile_kernel()
+                .compile(polydat::Engine::default())
                 .unwrap(),
         ),
         (
-            "compile_polydat_to_assembler_with",
+            "compile_to_assembler",
             Box::new(
-                compile_polydat_to_assembler_with(SRC, &options)
+                compile_to_assembler(SRC, &options)
                     .unwrap()
-                    .compile()
+                    .compile_interpreter()
                     .unwrap(),
             ),
         ),
     ];
     for engine in engines() {
-        if let Ok(k) = compile_polydat_with(SRC, engine) {
-            kernels.push(("compile_polydat_with", k));
+        if let Ok(k) = compile(SRC, &CompileOptions::default().engine(engine)) {
+            kernels.push(("compile", k));
         }
-        if let Ok(k) = compile_polydat_with_engine(SRC, engine, &options, None) {
-            kernels.push(("compile_polydat_with_engine", k));
+        if let Ok(k) = compile(SRC, &options.clone().engine(engine)) {
+            kernels.push(("compile", k));
         }
-        if let Ok(k) = compile_polydat_to_assembler(SRC)
+        if let Ok(k) = compile_to_assembler(SRC, &CompileOptions::default())
             .unwrap()
-            .compile_with(engine)
+            .compile(engine)
         {
             kernels.push(("PolydatAssembler::compile_with", k));
         }
@@ -140,24 +137,26 @@ fn a_hand_built_assembler_compiles_on_every_engine() {
         asm
     }
     fn hk(k: &mut dyn Kernel) -> (Value, Value) {
-        k.set_inputs(&[9]);
+        k.put_coordinates(&[9]);
         (k.pull("h"), k.pull("k"))
     }
-    let mut from_source =
-        compile_polydat_interpreter("input cycle: u64\nh := hash(cycle)\nk := mod(h, 7)\n")
-            .unwrap();
+    let mut from_source = compile_interpreter(
+        "input cycle: u64\nh := hash(cycle)\nk := mod(h, 7)\n",
+        &CompileOptions::default(),
+    )
+    .unwrap();
     let want = hk(&mut from_source);
-    let mut p1 = build().compile().unwrap();
+    let mut p1 = build().compile_interpreter().unwrap();
     assert_eq!(hk(&mut p1), want);
     for engine in engines() {
-        let mut k = match build().compile_with(engine) {
+        let mut k = match build().compile(engine) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
         };
         assert_eq!(hk(k.as_mut()), want, "{engine}");
     }
-    let mut default = build().compile_kernel().unwrap();
+    let mut default = build().compile(polydat::Engine::default()).unwrap();
     // The default engine, in the provenance mode the selector chose.
     assert!(matches!(
         (default.engine(), Engine::default()),
@@ -172,13 +171,10 @@ fn a_hand_built_assembler_compiles_on_every_engine() {
 #[test]
 fn strict_refuses_implicit_coercions_on_every_engine() {
     let src = "input cycle: u64\nh := hash(cycle)\nf := sqrt(h)\n";
-    let strict = CompileOptions {
-        strict: true,
-        ..CompileOptions::default()
-    };
-    assert!(compile_polydat_interpreter_with_options(src, &strict, None).is_err());
+    let strict = CompileOptions::default().strict(true);
+    assert!(compile_interpreter(src, &strict).is_err());
     for engine in engines() {
-        let outcome = compile_polydat_with_engine(src, engine, &strict, None);
+        let outcome = compile(src, &strict.clone().engine(engine));
         assert!(
             matches!(
                 outcome,
@@ -187,7 +183,7 @@ fn strict_refuses_implicit_coercions_on_every_engine() {
             "{engine}: strict must refuse the implicit coercion, got {:?}",
             outcome.map(|k| k.engine())
         );
-        let lax = compile_polydat_with_engine(src, engine, &CompileOptions::default(), None);
+        let lax = compile(src, &CompileOptions::default().engine(engine));
         assert!(
             lax.is_ok() || matches!(lax, Err(KernelError::Refused { .. })),
             "{engine}: {:?}",
@@ -208,14 +204,14 @@ fn strict_refuses_implicit_coercions_on_every_engine() {
 fn the_slot_surface_is_a_subtrait_reachable_without_a_kernel_type() {
     use polydat::SlotKernel;
 
-    let mut oracle = compile_polydat_interpreter(SRC).unwrap();
+    let mut oracle = compile_interpreter(SRC, &CompileOptions::default()).unwrap();
     let want = values(&mut oracle, 5);
 
     for engine in engines() {
         if matches!(engine, Engine::Interpreter(_)) {
             // Honestly refused, with a reason that says why and what to
             // ask for instead.
-            match compile_polydat_to_assembler(SRC)
+            match compile_to_assembler(SRC, &CompileOptions::default())
                 .unwrap()
                 .compile_slots(engine)
             {
@@ -227,7 +223,7 @@ fn the_slot_surface_is_a_subtrait_reachable_without_a_kernel_type() {
             }
             continue;
         }
-        let mut k = match compile_polydat_to_assembler(SRC)
+        let mut k = match compile_to_assembler(SRC, &CompileOptions::default())
             .unwrap()
             .compile_slots(engine)
         {
@@ -240,7 +236,7 @@ fn the_slot_surface_is_a_subtrait_reachable_without_a_kernel_type() {
         let raw = polydat::SlotReader::bind(k.as_mut(), &["k"])
             .expect("a named output")
             .eval_for(&[5], 0);
-        assert_eq!(raw, SlotKernel::get(k.as_ref(), "k"));
+        assert_eq!(raw, SlotKernel::output_word(k.as_ref(), "k"));
 
         // And the core surface, on the same box, because the extended
         // trait extends it. No second build, no downcast.
@@ -268,12 +264,13 @@ fn engine_of(asked: Engine, reported: Engine) -> Engine {
 #[test]
 #[cfg(feature = "jit")]
 fn the_pure_tier_names_itself_and_refuses_the_modes_it_lacks() {
-    let mut oracle = compile_polydat_interpreter(SRC).unwrap();
+    let mut oracle = compile_interpreter(SRC, &CompileOptions::default()).unwrap();
     let want = values(&mut oracle, 5);
 
     for prov in [Provenance::Auto, Provenance::Raw, Provenance::PushPull] {
         let engine = Engine::PureNative(prov);
-        let mut k = compile_polydat_with(SRC, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(SRC, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         // The tier it ran, not the `Native` tier it stands behind.
         let ran = k.engine();
         assert!(
@@ -291,7 +288,7 @@ fn the_pure_tier_names_itself_and_refuses_the_modes_it_lacks() {
     // the engine, not silent substitutions of push+pull.
     for prov in [Provenance::Push, Provenance::Pull] {
         let engine = Engine::PureNative(prov);
-        match compile_polydat_with(SRC, engine) {
+        match compile(SRC, &CompileOptions::default().engine(engine)) {
             Err(KernelError::Refused {
                 engine: named,
                 reason,
@@ -324,7 +321,7 @@ fn every_engine_folds_its_constants_at_build() {
     let src = "input cycle: u64\nn := to_i64(18446744073709551615)\nv := n + 1\n";
     for engine in engines() {
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compile_polydat_with(src, engine).map(|k| k.engine())
+            compile(src, &CompileOptions::default().engine(engine)).map(|k| k.engine())
         }))
         .unwrap_or_else(|_| panic!("{engine}: a build failure is an error, never a panic"));
         match built {
@@ -344,7 +341,7 @@ fn every_engine_folds_its_constants_at_build() {
     let dynamic = "input cycle: u64\nn := to_i64(cycle)\n";
     for engine in engines() {
         assert!(
-            compile_polydat_with(dynamic, engine).is_ok(),
+            compile(dynamic, &CompileOptions::default().engine(engine)).is_ok(),
             "{engine}: a dynamic divisor is not a compile-time constant",
         );
     }
@@ -360,8 +357,16 @@ fn every_engine_folds_its_constants_at_build() {
 #[test]
 #[cfg(feature = "jit")]
 fn the_two_native_tiers_agree_in_value_and_differ_in_name() {
-    let mut hybrid = compile_polydat_with(SRC, Engine::Native(Provenance::Auto)).unwrap();
-    let mut pure = compile_polydat_with(SRC, Engine::PureNative(Provenance::Auto)).unwrap();
+    let mut hybrid = compile(
+        SRC,
+        &CompileOptions::default().engine(Engine::Native(Provenance::Auto)),
+    )
+    .unwrap();
+    let mut pure = compile(
+        SRC,
+        &CompileOptions::default().engine(Engine::PureNative(Provenance::Auto)),
+    )
+    .unwrap();
     assert!(matches!(hybrid.engine(), Engine::Native(_)));
     assert!(matches!(pure.engine(), Engine::PureNative(_)));
     assert_eq!(values(hybrid.as_mut(), 9), values(pure.as_mut(), 9));
@@ -369,20 +374,20 @@ fn the_two_native_tiers_agree_in_value_and_differ_in_name() {
 
 /// The diagnostic entry point diagnoses the program it would compile.
 ///
-/// `compile_polydat_checked` builds the same program the kernel entry
+/// `compile_checked` builds the same program the kernel entry
 /// points build, pragmas and source text included, so a host is never
 /// told a program is fine and then has it refused, or the reverse.
-/// It goes through `compile_ast_with_engine` on the default
-/// engine, so it accepts exactly what `compile_polydat_kernel` accepts,
+/// It goes through `compile_ast` on the default
+/// engine, so it accepts exactly what `compile` accepts,
 /// across the shapes that depend on the pragmas and the source text.
 ///
-/// `compile_polydat_to_assembler` is the one entry point that may
+/// `compile_to_assembler` is the one entry point that may
 /// disagree, and only about `for`: an assembler holds no traversal, so
 /// it refuses a program with one and says so. That is a property of
 /// what an assembler is, not a second opinion about the program.
 #[test]
 fn the_diagnostic_entry_point_agrees_with_the_compile_it_diagnoses() {
-    use polydat::dsl::compile::compile_polydat_checked;
+    use polydat::dsl::compile::compile_checked;
 
     for (label, src) in [
         ("plain", "input cycle: u64\nh := hash(cycle)\n"),
@@ -401,8 +406,8 @@ fn the_diagnostic_entry_point_agrees_with_the_compile_it_diagnoses() {
         ),
         ("broken", "input cycle: u64\nh := no_such_function(cycle)\n"),
     ] {
-        let compiles = compile_polydat_kernel(src).is_ok();
-        let (checked, report) = compile_polydat_checked(src);
+        let compiles = compile(src, &CompileOptions::default()).is_ok();
+        let (checked, report) = compile_checked(src, &CompileOptions::default());
         assert_eq!(
             checked.is_ok(),
             compiles,
@@ -416,10 +421,19 @@ fn the_diagnostic_entry_point_agrees_with_the_compile_it_diagnoses() {
     }
 
     // The assembler's one documented disagreement, and only that one.
-    assert!(compile_polydat_to_assembler("input cycle: u64\nh := hash(cycle)\n").is_ok());
     assert!(
-        compile_polydat_to_assembler("input cycle: u64\nfor k in 1..3 {\n  y := k * 10\n}\n")
-            .is_err(),
+        compile_to_assembler(
+            "input cycle: u64\nh := hash(cycle)\n",
+            &CompileOptions::default()
+        )
+        .is_ok()
+    );
+    assert!(
+        compile_to_assembler(
+            "input cycle: u64\nfor k in 1..3 {\n  y := k * 10\n}\n",
+            &CompileOptions::default()
+        )
+        .is_err(),
         "an assembler holds no traversal, so it refuses a program with one"
     );
 }
@@ -430,7 +444,7 @@ fn the_diagnostic_entry_point_agrees_with_the_compile_it_diagnoses() {
 fn the_logged_compile_accepts_a_traversal() {
     let src = "input cycle: u64\nfor k in 1..3 {\n  y := k * 10\n}\n";
     let mut log = CompileEventLog::new();
-    let k = compile_polydat_interpreter_with_log(src, &mut log)
+    let k = compile_interpreter_logged(src, &CompileOptions::default(), &mut log)
         .expect("a for statement compiles with a log");
     assert_eq!(k.traversals().len(), 1);
 }
@@ -441,10 +455,13 @@ fn the_logged_compile_accepts_a_traversal() {
 #[test]
 fn deferred_cursor_extents_resolve_on_every_engine() {
     let src = "input cycle: u64\nn := 10 + 5\ncursor q = range(0, n)\nv := hash(q.ordinal)\n";
-    let want = compile_polydat_interpreter(src).unwrap().cursor_schemas()[0].extent;
+    let want = compile_interpreter(src, &CompileOptions::default())
+        .unwrap()
+        .cursor_schemas()[0]
+        .extent;
     assert_eq!(want, Some(15));
     for engine in engines() {
-        let k = match compile_polydat_with(src, engine) {
+        let k = match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
@@ -469,18 +486,18 @@ for k in 1..4 {
 }
 ";
     for engine in engines() {
-        let mut k = match compile_polydat_with(src, engine) {
+        let mut k = match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
         };
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let streams = k.traverse_all().unwrap();
         let mut seen = Vec::new();
         for s in &streams {
             for i in 0..s.len() {
                 let mut act = s.activation(i).unwrap();
-                act.kernel.set_inputs(&[0]);
+                act.kernel.put_coordinates(&[0]);
                 seen.push(act.kernel.pull("d").as_u64());
             }
         }
@@ -503,17 +520,16 @@ fn the_engine_less_entry_points_build_the_default_engine() {
 
     for (name, kernel) in [
         (
-            "compile_polydat",
-            compile_polydat(src).expect("it compiles"),
+            "compile",
+            compile(src, &CompileOptions::default()).expect("it compiles"),
         ),
         (
-            "compile_polydat_kernel",
-            compile_polydat_kernel(src).expect("it compiles"),
+            "compile",
+            compile(src, &CompileOptions::default()).expect("it compiles"),
         ),
         (
-            "compile_polydat_kernel_with_options",
-            compile_polydat_kernel_with_options(src, &CompileOptions::default(), None)
-                .expect("it compiles"),
+            "compile",
+            compile(src, &CompileOptions::default()).expect("it compiles"),
         ),
     ] {
         let got = kernel.engine();
@@ -536,18 +552,15 @@ fn the_engine_less_entry_points_build_the_default_engine() {
 fn the_interpreter_is_reached_by_naming_it() {
     let src = "out := hash(cycle)\n";
 
-    let named = compile_polydat_interpreter(src).expect("it compiles");
+    let named = compile_interpreter(src, &CompileOptions::default()).expect("it compiles");
     assert!(
         matches!(Kernel::engine(&named), Engine::Interpreter(_)),
-        "compile_polydat_interpreter must build the interpreter"
+        "compile_interpreter must build the interpreter"
     );
 
     let mut configured = {
-        let options = CompileOptions {
-            engine: Engine::Interpreter(JitMode::Off),
-            ..CompileOptions::default()
-        };
-        compile_polydat_kernel_with_options(src, &options, None).expect("it compiles")
+        let options = CompileOptions::default().engine(Engine::Interpreter(JitMode::Off));
+        compile(src, &options).expect("it compiles")
     };
     assert!(
         matches!(configured.engine(), Engine::Interpreter(_)),
@@ -556,7 +569,7 @@ fn the_interpreter_is_reached_by_naming_it() {
 
     // And it computes what the default engine computes: the oracle is
     // an oracle, not a different program.
-    let mut default_engine = compile_polydat(src).expect("it compiles");
+    let mut default_engine = compile(src, &CompileOptions::default()).expect("it compiles");
     for cycle in [0u64, 1, 7, 99] {
         assert_eq!(
             values(configured.as_mut(), cycle),

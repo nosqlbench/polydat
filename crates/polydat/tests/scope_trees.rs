@@ -14,7 +14,7 @@
 //! the test asserts that refusal.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::CompileOptions;
 use polydat::kernel::interp::KernelLookup;
 use polydat::kernel::interp::Lookup as _;
 use polydat::kernel::subcontext::{
@@ -39,7 +39,8 @@ fn engines() -> Vec<Engine> {
 }
 
 fn compile(src: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"))
+    polydat::dsl::compile(src, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}"))
 }
 
 /// A module of `source` built under `parent`.
@@ -102,7 +103,7 @@ fn a_scope_tree_answers_alike_on_every_engine_pair() {
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             propagate_inputs(root.as_ref(), phase.as_mut())
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            phase.set_inputs(&[1]);
+            phase.put_coordinates(&[1]);
             assert_eq!(
                 phase.pull("label"),
                 str_value("mode_for_small/small/3"),
@@ -258,18 +259,14 @@ fn propagate_inputs_reports_a_refusal() {
 /// value as written and its converter converts it.
 #[test]
 fn propagate_inputs_copies_by_the_binder_s_rule() {
-    use polydat::dsl::compile::{
-        CompileOptions, InputVariance, compile_polydat_kernel_with_options,
-    };
+    use polydat::dsl::compile::{CompileOptions, InputVariance};
     let child_src = "extern shard: u64 = 1\nout := u64_add(shard, 1)\n";
     let inferred = |engine: Engine, variance: InputVariance| {
-        let options = CompileOptions {
-            engine,
-            input_variance: variance,
-            inferred_externs: vec!["shard".to_string()],
-            ..CompileOptions::default()
-        };
-        compile_polydat_kernel_with_options(child_src, &options, None)
+        let options = CompileOptions::default()
+            .engine(engine)
+            .input_variance(variance)
+            .inferred_externs(vec!["shard".to_string()]);
+        polydat::dsl::compile(child_src, &options)
             .unwrap_or_else(|e| panic!("{engine} {variance:?}: {e}"))
     };
     for engine in engines() {
@@ -331,11 +328,11 @@ fn a_write_through_commits_into_the_parent_s_cell() {
             let mut child = op
                 .instantiate_under(root.as_ref(), child_engine, &[])
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            child.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
             child
                 .commit_write_throughs()
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            root.set_inputs(&[0]);
+            root.put_coordinates(&[0]);
             assert_eq!(root.pull("total"), Value::U64(5), "{pair}");
         }
     }
@@ -365,13 +362,13 @@ fn a_parent_s_output_reaches_its_child_by_either_pull() {
                     Some(Value::None),
                     "{pair}: before the parent computes it"
                 );
-                child.set_inputs(&[0]);
+                child.put_coordinates(&[0]);
                 for (cycle, expected) in [(1u64, 21u64), (2, 22)] {
-                    root.set_inputs(&[cycle]);
+                    root.put_coordinates(&[cycle]);
                     let value = if by_index {
                         polydat::kernel::Accessor::bind(root.as_mut(), &["total"])
                             .expect("an output")
-                            .read_at(0)
+                            .pull_at(0)
                     } else {
                         root.pull("total")
                     };
@@ -402,7 +399,7 @@ fn a_child_bound_after_the_parent_computes_reads_the_value() {
         for child_engine in engines() {
             let pair = format!("{parent_engine} → {child_engine}");
             let mut root = compile(parent_src, parent_engine);
-            root.set_inputs(&[4]);
+            root.put_coordinates(&[4]);
             assert_eq!(root.pull("total"), Value::U64(24), "{pair}");
             let mut child = module(
                 root.as_ref(),
@@ -411,7 +408,7 @@ fn a_child_bound_after_the_parent_computes_reads_the_value() {
             )
             .instantiate_under(root.as_ref(), child_engine, &[])
             .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            child.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
             assert_eq!(child.pull("next"), Value::U64(25), "{pair}");
         }
     }
@@ -423,7 +420,7 @@ fn a_child_bound_after_the_parent_computes_reads_the_value() {
 fn many_threads_bind_and_fork_under_one_shared_parent() {
     for engine in engines() {
         let mut root = compile(ROOT, engine);
-        root.set_inputs(&[0][..root.coord_slots().min(1)]);
+        root.put_coordinates(&[0][..root.coord_slots().min(1)]);
         let root: std::sync::Arc<dyn Kernel> = root.into();
         let iter = std::sync::Arc::new(module(
             root.as_ref(),
@@ -470,7 +467,7 @@ fn a_subscope_and_a_spawned_child_run_on_the_parent_s_engine() {
             .build_under(parent.as_ref())
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(child.engine(), engine, "build_under");
-        child.set_inputs(&[0]);
+        child.put_coordinates(&[0]);
         assert_eq!(child.pull("out"), Value::U64(42), "{engine}");
 
         let root = wrap_root_kernel(parent, "root");
@@ -483,7 +480,7 @@ fn a_subscope_and_a_spawned_child_run_on_the_parent_s_engine() {
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let mut inner = spawned.lock_inner();
         assert_eq!(inner.engine(), engine, "spawn");
-        inner.set_inputs(&[0]);
+        inner.put_coordinates(&[0]);
         assert_eq!(inner.pull("out"), Value::U64(42), "{engine}");
     }
 }
@@ -520,10 +517,10 @@ fn a_computed_output_shadows_an_ancestor_s_shared_cell() {
             );
             let mut child = bind(parent.as_ref(), READS_X, outer, &pair);
             let mut grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
-            child.set_inputs(&[0]);
-            grandchild.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
+            grandchild.put_coordinates(&[0]);
             for cycle in [1u64, 2] {
-                parent.set_inputs(&[cycle]);
+                parent.put_coordinates(&[cycle]);
                 assert_eq!(parent.pull("x"), Value::U64(100 + cycle), "{pair}");
                 assert_eq!(
                     child.pull("v"),
@@ -539,7 +536,7 @@ fn a_computed_output_shadows_an_ancestor_s_shared_cell() {
             grandparent
                 .set_input("x", Value::U64(1000))
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
-            grandparent.set_inputs(&[0]);
+            grandparent.put_coordinates(&[0]);
             assert_eq!(grandparent.pull("x"), Value::U64(1000), "{pair}");
             assert_eq!(child.pull("v"), Value::U64(102), "{pair}: after the write");
             assert!(
@@ -564,8 +561,8 @@ fn a_const_shadows_an_ancestor_s_shared_cell() {
             let parent = bind(grandparent.as_ref(), "const x := 50\n", inner, &pair);
             let mut child = bind(parent.as_ref(), READS_X, outer, &pair);
             let mut grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
-            child.set_inputs(&[0]);
-            grandchild.set_inputs(&[0]);
+            child.put_coordinates(&[0]);
+            grandchild.put_coordinates(&[0]);
             assert_eq!(child.pull("v"), Value::U64(50), "{pair}");
             assert_eq!(grandchild.pull("w"), Value::U64(51), "{pair}");
         }
@@ -590,7 +587,7 @@ fn a_shadowed_cell_does_not_pass_a_silent_scope() {
             );
             let child = bind(parent.as_ref(), "input cycle: u64\n", outer, &pair);
             let grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
-            parent.set_inputs(&[1]);
+            parent.put_coordinates(&[1]);
             assert_eq!(parent.pull("x"), Value::U64(101), "{pair}");
             assert_eq!(
                 grandchild.input_value("x"),
@@ -626,7 +623,10 @@ fn a_traversal_reports_a_refused_binding() {
     );
     let compiled = traversal(&clause).expect("compiles");
     let canonical = |src: &str| {
-        Arc::new(polydat::dsl::compile_polydat_interpreter(src).expect("the canonical compiles"))
+        Arc::new(
+            polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+                .expect("the canonical compiles"),
+        )
     };
     type Refusal = fn(&KernelError) -> bool;
     let cases: [(&str, &str, Refusal); 3] = [

@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Modules defined in the program itself resolve by name in that
-//! compile, ahead of the filesystem and the library: `compile_polydat`
+//! compile, ahead of the filesystem and the library: `compile`
 //! on a string sees them, and an author's definition shadows a library
 //! node of the same name.
 
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile_interpreter;
 use polydat::kernel::Kernel as _;
 
 #[test]
@@ -17,8 +18,8 @@ fn a_module_defined_in_the_same_source_resolves_without_a_source_directory() {
         }\n\
         s := pair_sum(cycle, 10)\n\
         t := pair_sum(s, s)\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[5]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[5]);
     assert_eq!(k.pull_ref("s").as_u64(), 15);
     assert_eq!(k.pull_ref("t").as_u64(), 30);
 }
@@ -31,11 +32,15 @@ fn a_local_module_shadows_a_library_node_of_the_same_name() {
             chosen := n * 2\n\
         }\n\
         r := pick(cycle)\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[21]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[21]);
     assert_eq!(k.pull_ref("r").as_u64(), 42);
     // Without the definition the library node is still the one called.
-    let e = compile_polydat_interpreter("input cycle: u64\nr := pick(cycle)\n").unwrap_err();
+    let e = compile_interpreter(
+        "input cycle: u64\nr := pick(cycle)\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         e.to_string().contains("pick") || e.to_string().contains("inputs"),
         "{e}"
@@ -49,8 +54,8 @@ fn a_local_module_with_a_tile_resolves_too() {
             tile doc : json := {\"n\": ${n}, \"twice\": ${n * 2}}\n\
         }\n\
         d := card(cycle + 1)\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[4]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[4]);
     assert_eq!(k.pull_ref("d").as_str(), "{\"n\": 5, \"twice\": 10}");
 }
 
@@ -59,8 +64,8 @@ fn variadic_value_nodes_receive_typed_values() {
     // `json_array` sees numbers as numbers, not as their text.
     let src = "input cycle: u64\nf := to_f64(cycle) / 2.0\n\
         arr := json_array(cycle, f, \"s\")\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[7]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[7]);
     let arr: serde_json::Value =
         serde_json::from_str(&k.pull_ref("arr").to_display_string()).unwrap();
     assert_eq!(arr, serde_json::json!([7, 3.5, "s"]));
@@ -74,14 +79,17 @@ fn as_casts_through_the_adapter_catalog() {
         j := cycle as json\n\
         s := cycle as str\n\
         t := b as bool\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[3]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[3]);
     assert_eq!(k.pull_ref("j").to_display_string(), "3");
     assert_eq!(k.pull_ref("s").as_str(), "3");
     assert!(k.pull_ref("t").as_bool());
     // Narrowing is still refused with the explicit alternatives.
-    let e = compile_polydat_interpreter("input cycle: u64\nf := to_f64(cycle)\nn := f as u64\n")
-        .unwrap_err();
+    let e = compile_interpreter(
+        "input cycle: u64\nf := to_f64(cycle)\nn := f as u64\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("floor_u64"), "{e}");
 }
 
@@ -93,13 +101,13 @@ fn a_producer_bound_inside_a_module_projects_in_its_tiles() {
             tile cells : text := \"@for axes sep \\\",\\\" {${r * n + c}} | @for axes where {c} > 0 sep \\\",\\\" {${r}}\"\n\
         }\n\
         g := grid(cycle + 10)\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     assert_eq!(k.pull_ref("g").as_str(), "0,1,10,11 | 0,1");
     // Two calls bind two producers under their own prefixes.
     let src = format!("{src}h := grid(cycle + 100)\n");
-    let mut k = compile_polydat_interpreter(&src).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(&src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     assert_eq!(k.pull_ref("h").as_str(), "0,1,100,101 | 0,1");
 }
 
@@ -112,8 +120,8 @@ fn module_string_parameters_spell_str_like_inputs_and_externs() {
             line := \"hello {name} #{n}\"\n\
         }\n\
         a := greet(\"world\", cycle)\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[3]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[3]);
     assert_eq!(k.pull_ref("a").as_str(), "hello world #3");
     // The library's older spelling `String` names the same type.
     let src = "input cycle: u64\n\
@@ -121,13 +129,14 @@ fn module_string_parameters_spell_str_like_inputs_and_externs() {
             line := \"hi {name}\"\n\
         }\n\
         a := greet(\"there\")\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     assert_eq!(k.pull_ref("a").as_str(), "hi there");
     // A literal of the wrong kind is still refused, in the keyword the
     // author will recognise.
-    let e = compile_polydat_interpreter(
+    let e = compile_interpreter(
         "input cycle: u64\nf(name: str) -> (line: str) := {\n line := name\n}\na := f(7)\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(
@@ -140,7 +149,7 @@ fn module_string_parameters_spell_str_like_inputs_and_externs() {
 
 #[test]
 fn library_directory_files_are_parsed_once_and_reread_when_modified() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter};
     let dir = std::env::temp_dir().join(format!("polydat-module-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // A file whose name is not the module's, so resolution scans the directory.
@@ -151,18 +160,16 @@ fn library_directory_files_are_parsed_once_and_reread_when_modified() {
     )
     .unwrap();
     let program = "input cycle: u64\nr := twice(cycle)\n";
-    let options = CompileOptions {
-        lib_paths: vec![dir.clone()],
-        context: "cache test".into(),
-        ..CompileOptions::default()
-    };
-    let compile = || compile_polydat_interpreter_with_options(program, &options, None);
+    let options = CompileOptions::default()
+        .lib_paths(vec![dir.clone()])
+        .context("cache test");
+    let compile = || compile_interpreter(program, &options);
     let mut k = compile().unwrap();
-    k.set_inputs(&[4]);
+    k.put_coordinates(&[4]);
     assert_eq!(k.pull_ref("r").as_u64(), 8);
     // A second compiler in the same process reuses the parse and agrees.
     let mut k = compile().unwrap();
-    k.set_inputs(&[5]);
+    k.put_coordinates(&[5]);
     assert_eq!(k.pull_ref("r").as_u64(), 10);
     // An edit with a later modification time is seen on the next compile.
     std::fs::write(
@@ -178,6 +185,6 @@ fn library_directory_files_are_parsed_once_and_reread_when_modified() {
         .set_modified(later)
         .unwrap();
     let mut k = compile().unwrap();
-    k.set_inputs(&[4]);
+    k.put_coordinates(&[4]);
     assert_eq!(k.pull_ref("r").as_u64(), 12);
 }

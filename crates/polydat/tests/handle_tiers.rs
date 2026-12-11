@@ -26,7 +26,7 @@
 
 use polydat::JitMode;
 use polydat::ast::{PortType, Value};
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 
@@ -929,9 +929,11 @@ fn host_partition(idx: u64) -> Value {
 }
 
 fn kernel(src: &str, mode: JitMode) -> PolydatKernel {
-    let mut asm = compile_polydat_to_assembler(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut asm = compile_to_assembler(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     asm.set_jit_mode(mode);
-    asm.compile().unwrap_or_else(|e| panic!("{e}\n{src}"))
+    asm.compile_interpreter()
+        .unwrap_or_else(|e| panic!("{e}\n{src}"))
 }
 
 fn same(a: &Value, b: &Value, tier: &str, out: &str, c: u64, src: &str) {
@@ -965,24 +967,24 @@ fn check_with(src: &str, outputs: &[&str], cycles: u64, externs: &[(String, Valu
     let p1_built = built();
     let mut cones = kernel(src, JitMode::Force);
     let cones_built = built();
-    let mut p2 = compile_polydat_to_assembler(src)
+    let mut p2 = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|e| {
             panic!("every node here has a P2 form, but the closure tier refused it: {e}\n{src}")
         });
     let p2_built = built();
-    let mut p2pp = compile_polydat_to_assembler(src)
+    let mut p2pp = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
         .unwrap_or_else(|_| panic!("P2 push-pull\n{src}"));
     let _ = built();
-    let mut p3 = compile_polydat_to_assembler(src)
+    let mut p3 = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
         .ok();
     let p3_built = built();
-    let mut hybrid = compile_polydat_to_assembler(src)
+    let mut hybrid = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap_or_else(|e| panic!("hybrid: {e}\n{src}"));
@@ -1013,21 +1015,21 @@ fn check_with(src: &str, outputs: &[&str], cycles: u64, externs: &[(String, Valu
     let _ = polydat::library::emit::take_rows();
     for c in 0..cycles {
         let first = |n: usize| if c == 0 { n } else { 0 };
-        p1.set_inputs(&[c]);
+        p1.put_coordinates(&[c]);
         let want: Vec<Value> = outputs.iter().map(|o| p1.pull_ref(o).clone()).collect();
         let want_rows = built() + first(p1_built);
-        cones.set_inputs(&[c]);
+        cones.put_coordinates(&[c]);
         let got_cones: Vec<Value> = outputs.iter().map(|o| cones.pull_ref(o).clone()).collect();
         let cones_rows = built() + first(cones_built);
-        p2.set_inputs(&[c]);
+        p2.put_coordinates(&[c]);
         let got_p2: Vec<Value> = outputs.iter().map(|o| p2.pull(o)).collect();
         let p2_rows = built() + first(p2_built);
         let got_p3: Option<Vec<Value>> = p3.as_mut().map(|k| {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             outputs.iter().map(|o| k.pull(o)).collect()
         });
         let p3_rows = built() + first(p3_built);
-        hybrid.set_inputs(&[c]);
+        hybrid.put_coordinates(&[c]);
         let got_hybrid: Vec<Value> = outputs.iter().map(|o| hybrid.pull(o)).collect();
         let hybrid_rows = built() + first(hybrid_built);
         for (i, out) in outputs.iter().enumerate() {
@@ -1055,10 +1057,10 @@ fn check_with(src: &str, outputs: &[&str], cycles: u64, externs: &[(String, Valu
     // output skipped as current must still be the value its inputs
     // produced (axioms S3, S5).
     for &c in &[0u64, 1, 1, 2, 2, 2, 0, 3, 3, 1] {
-        p1.set_inputs(&[c]);
+        p1.put_coordinates(&[c]);
         let want: Vec<Value> = outputs.iter().map(|o| p1.pull_ref(o).clone()).collect();
-        p2pp.eval_at(&[c]);
-        let got: Vec<Value> = outputs.iter().map(|o| p2pp.get_value(o)).collect();
+        p2pp.eval_coords(&[c]);
+        let got: Vec<Value> = outputs.iter().map(|o| p2pp.output_value(o)).collect();
         for (i, out) in outputs.iter().enumerate() {
             same(&want[i], &got[i], "P2 push-pull", out, c, src);
         }
@@ -1145,7 +1147,7 @@ fn the_corpus_agrees_across_every_tier() {
         format!("{WIRES}q := partitions(\"20%,30%,*\", 500)\nn := partition_count(q)\np := partition_at(q, u64_mod(h, n))\nc := cardinality(p)\nm := mod_in(h, p)\nl := subdivide(p, 4)\nk := streamer(\"k in 1..4\")\nr := random_in(p, h)\na := at(p, u64_mod(h, cardinality(p)))\nj := json_object(json_with(\"p\", p), json_with(\"k\", k))\nd := printf(\"{{}} {{}} {{}}\", p, l, k)\ne := \"{{p}}/{{l}}\"\nx := str_concat(\"x\", p, k)\n"),
     ];
     for src in &corpus {
-        let asm = compile_polydat_to_assembler(src).unwrap();
+        let asm = compile_to_assembler(src, &CompileOptions::default()).unwrap();
         let outputs: Vec<String> = asm.output_names().iter().map(|s| s.to_string()).collect();
         let outs: Vec<&str> = outputs.iter().map(String::as_str).collect();
         check(src, &outs, 8);
@@ -1160,25 +1162,25 @@ fn the_corpus_agrees_across_every_tier() {
 fn provenance_kernels_keep_reference_outputs_current_on_repeated_coordinates() {
     let src = "input cycle: u64\nh := hash(cycle)\ns := __u64_to_string(h)\nj := to_json(s)\nt := json_to_str(j)\nn := __str_to_u64(s)\n";
     let mut p1 = kernel(src, JitMode::Off);
-    let mut p2 = compile_polydat_to_assembler(src)
+    let mut p2 = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
         .unwrap_or_else(|_| panic!("P2 push-pull"));
-    let mut hybrid = compile_polydat_to_assembler(src)
+    let mut hybrid = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
     let coords = [3u64, 3, 3, 4, 4, 3, 3, 5, 5, 5];
     for &c in &coords {
-        p1.set_inputs(&[c]);
+        p1.put_coordinates(&[c]);
         let want: Vec<Value> = ["s", "j", "t", "n"]
             .iter()
             .map(|o| p1.pull_ref(o).clone())
             .collect();
-        p2.eval_at(&[c]);
+        p2.eval_coords(&[c]);
         let got: Vec<Value> = ["s", "j", "t", "n"]
             .iter()
-            .map(|o| p2.get_value(o))
+            .map(|o| p2.output_value(o))
             .collect();
         assert_eq!(
             got.iter().map(Value::to_display_string).collect::<Vec<_>>(),
@@ -1187,10 +1189,10 @@ fn provenance_kernels_keep_reference_outputs_current_on_repeated_coordinates() {
                 .collect::<Vec<_>>(),
             "P2 at {c}"
         );
-        hybrid.eval_at(&[c]);
+        hybrid.eval_coords(&[c]);
         let got: Vec<Value> = ["s", "j", "t", "n"]
             .iter()
-            .map(|o| hybrid.get_value(o))
+            .map(|o| hybrid.output_value(o))
             .collect();
         assert_eq!(
             got.iter().map(Value::to_display_string).collect::<Vec<_>>(),
@@ -1208,15 +1210,15 @@ fn provenance_kernels_keep_reference_outputs_current_on_repeated_coordinates() {
 #[test]
 fn a_p2_kernel_replaces_reference_outputs_in_place() {
     let src = "input cycle: u64\nh := hash(cycle)\nj := __u64_to_json(h)\nk := to_json(h)\nt := json_to_str(k)\n";
-    let mut p2 = compile_polydat_to_assembler(src)
+    let mut p2 = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|_| panic!("P2"));
     for c in 0..50u64 {
-        p2.eval_at(&[c]);
+        p2.eval_coords(&[c]);
         assert_eq!(
-            p2.get_value("t").as_str(),
-            p2.get_value("j").to_display_string()
+            p2.output_value("t").as_str(),
+            p2.output_value("j").to_display_string()
         );
     }
 }
@@ -1250,7 +1252,7 @@ fn externs_agree_across_every_tier() {
         ),
         ("part".to_string(), host_partition(2)),
     ];
-    let asm = compile_polydat_to_assembler(src).unwrap();
+    let asm = compile_to_assembler(src, &CompileOptions::default()).unwrap();
     let outputs: Vec<String> = asm.output_names().iter().map(|s| s.to_string()).collect();
     let outs: Vec<&str> = outputs.iter().map(String::as_str).collect();
     check_with(src, &outs, 8, &externs);

@@ -8,13 +8,15 @@
 //! over it validates; a call that references a name is left to the
 //! traversal.
 
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile_interpreter;
 use polydat::iteration::comprehension::cardinality::CardinalityClass;
 use polydat::kernel::Kernel as _;
 
 fn traversed(src: &str) -> Vec<u64> {
-    let mut k = compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    k.put_coordinates(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
@@ -45,8 +47,12 @@ fn an_order_over_a_context_free_generator_validates_and_samples() {
 /// and its stream is the generator's values.
 #[test]
 fn a_producer_over_a_context_free_generator_is_bounded_by_its_values() {
-    let mut k = compile_polydat_interpreter("input cycle: u64\nfibs := for k in fib(8)\n").unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(
+        "input cycle: u64\nfibs := for k in fib(8)\n",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    k.put_coordinates(&[0]);
     let streamer = k.pull_ref("fibs").clone();
     let streamer = streamer.as_streamer().unwrap();
     assert!(
@@ -67,17 +73,13 @@ fn a_producer_over_a_context_free_generator_is_bounded_by_its_values() {
 /// refuse: unbounded and without a closed-form index function (V4).
 #[test]
 fn a_generator_over_a_runtime_name_stays_unbounded_at_compile() {
-    let err = compile_polydat_interpreter(
-        "input cycle: u64\ninput n: u64\nfor k in pow2({n}) order halton/2 {\n    v := u64_add(k, 0)\n}\n",
-    )
+    let err = compile_interpreter("input cycle: u64\ninput n: u64\nfor k in pow2({n}) order halton/2 {\n    v := u64_add(k, 0)\n}\n", &CompileOptions::default())
     .unwrap_err();
     assert!(err.to_string().contains("V4"), "{err}");
     // Without an order the traversal evaluates it with the wire bound.
-    let mut k = compile_polydat_interpreter(
-        "input cycle: u64\nextern total: u64 = 100\nfor p in partitions(\"*/2\", {total}) {\n    v := cardinality(p)\n}\n",
-    )
+    let mut k = compile_interpreter("input cycle: u64\nextern total: u64 = 100\nfor p in partitions(\"*/2\", {total}) {\n    v := cardinality(p)\n}\n", &CompileOptions::default())
     .unwrap();
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
@@ -95,7 +97,7 @@ fn a_built_source_projects_the_comprehension_it_traverses() {
     use polydat::dsl::ast::{
         Binding, BindingModifier, Expr, ForSource, InputDecl, PolydatFile, Statement,
     };
-    use polydat::dsl::compile::{CompileOptions, compile_ast_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter_ast};
     use polydat::dsl::lexer::Span;
     use polydat::iteration::comprehension::ast::Comprehension;
     use polydat::iteration::comprehension::source::Source;
@@ -145,10 +147,8 @@ fn a_built_source_projects_the_comprehension_it_traverses() {
         projected.contains("sweep := for k in 1..4, limit in 10..12"),
         "{projected}"
     );
-    let mut k =
-        compile_ast_interpreter_with_options(&file(built), "", &CompileOptions::default(), None)
-            .unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter_ast(&file(built), "", &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     let streamer = k.pull_ref("sweep").clone();
     assert!(
         matches!(
@@ -184,7 +184,7 @@ fn a_built_tile_projects_the_body_it_renders() {
     use polydat::dsl::ast::{
         InputDecl, PolydatFile, Statement, TileBodyKind, TileDef, TileOptions,
     };
-    use polydat::dsl::compile::{CompileOptions, compile_ast_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter_ast};
     use polydat::dsl::lexer::Span;
 
     let sp = Span { line: 0, col: 0 };
@@ -212,14 +212,15 @@ fn a_built_tile_projects_the_body_it_renders() {
         projected.contains("tile t := \"n=${u64_add(cycle, 1)}\""),
         "{projected}"
     );
-    let mut k =
-        compile_ast_interpreter_with_options(&file, "", &CompileOptions::default(), None).unwrap();
-    k.set_inputs(&[41]);
+    let mut k = compile_interpreter_ast(&file, "", &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[41]);
     assert_eq!(k.pull_ref("t").as_str(), "n=42");
     // The same text written as source gives the same program.
-    let mut written =
-        compile_polydat_interpreter("input cycle: u64\ntile t := \"n=${u64_add(cycle, 1)}\"\n")
-            .unwrap();
-    written.set_inputs(&[41]);
+    let mut written = compile_interpreter(
+        "input cycle: u64\ntile t := \"n=${u64_add(cycle, 1)}\"\n",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    written.put_coordinates(&[41]);
     assert_eq!(written.pull_ref("t").as_str(), "n=42");
 }

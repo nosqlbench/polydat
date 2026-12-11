@@ -70,7 +70,11 @@ fn standalone_cell(initial: Value) -> SharedCell {
 /// different words, in separate groups.
 fn scope_cells(n: usize) -> Vec<SharedCell> {
     let src: String = (0..n).map(|i| format!("shared s{i} := 0\n")).collect();
-    let scope = polydat::dsl::compile::compile_polydat_interpreter(&src).expect("a scope of cells");
+    let scope = polydat::dsl::compile::compile_interpreter(
+        &src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    )
+    .expect("a scope of cells");
     let mut cells = Kernel::shared_cells(&scope);
     cells.sort_by_key(|e| e.name[1..].parse::<usize>().expect("s<i>"));
     cells
@@ -99,7 +103,7 @@ fn build_n_input_kernel(n_inputs: usize) -> PolydatKernel {
     let refs: Vec<WireRef> = input_names.iter().map(WireRef::input).collect();
     asm.add_node("sum", Box::new(SumU64::new(n_inputs)), refs);
     asm.add_output("out", WireRef::node("sum"));
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 /// Bind input `in{i}` to `cell`, as a binder binds a child's input to

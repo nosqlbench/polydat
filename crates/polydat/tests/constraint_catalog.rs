@@ -87,8 +87,9 @@ fn every_constraint_variant_has_a_catalog_row() {
 /// quotes.
 #[test]
 fn the_catalog_example_fails_with_its_quoted_message() {
-    let err = match polydat::dsl::compile::compile_polydat_to_assembler(
+    let err = match polydat::dsl::compile::compile_to_assembler(
         "input cycle: u64\nout := n_of(cycle, 1, 0)\n",
+        &polydat::dsl::compile::CompileOptions::default(),
     ) {
         Ok(_) => panic!("n_of with m = 0 builds"),
         Err(e) => e.to_string(),

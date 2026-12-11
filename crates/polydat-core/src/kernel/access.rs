@@ -110,14 +110,14 @@ impl std::fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// The panic of [`Kernel::set_inputs`] given more values than the
+/// The panic of [`Kernel::put_coordinates`] given more values than the
 /// kernel has coordinate slots, on every engine.
 #[cold]
 #[inline(never)]
 #[track_caller]
 pub(crate) fn too_many_coordinates(given: usize, slots: usize) -> ! {
     panic!(
-        "set_inputs: {given} values for {slots} coordinate slot(s); a value past the \
+        "put_coordinates: {given} values for {slots} coordinate slot(s); a value past the \
          coordinates has no register to go to"
     )
 }
@@ -292,7 +292,7 @@ impl ReadSet {
     /// Read the output at `position` alone on `kernel`: a pull of that
     /// one output, by its index.
     #[inline]
-    pub(crate) fn read_at(&self, kernel: &mut dyn Kernel, position: usize) -> Value {
+    pub(crate) fn pull_at(&self, kernel: &mut dyn Kernel, position: usize) -> Value {
         kernel.pull_at(crate::kernel::SEAL, self.outputs[position].index())
     }
 }
@@ -321,7 +321,7 @@ impl ReadSet {
 /// use polydat_core::ast::Value;
 /// use polydat_core::kernel::Accessor;
 ///
-/// let mut kernel = polydat_core::dsl::compile_polydat_kernel(
+/// let mut kernel = polydat_core::dsl::compile(
 ///     r#"
 ///     input cycle: u64
 ///     input shard: u64
@@ -329,21 +329,22 @@ impl ReadSet {
 ///     key   := "{shard}/{label}"
 ///     other := "shard-{shard}"
 /// "#,
+///     &polydat_core::dsl::CompileOptions::default(),
 /// )?;
 /// let mut reads = Accessor::bind(kernel.as_mut(), &["key", "cycle", "label"])?;
 /// let mut row: Vec<Value> = Vec::new();
 /// for cycle in 0..3u64 {
-///     reads.kernel().set_inputs(&[cycle, 7]);
+///     reads.kernel().put_coordinates(&[cycle, 7]);
 ///     reads.pull_into(&mut row);
 ///     assert_eq!(row[0].as_str(), format!("7/row-{cycle}"));
 ///     assert_eq!(row[1].as_u64(), cycle);
 ///     assert_eq!(row[2].as_str(), format!("row-{cycle}"));
 /// }
 /// // One output of the set, by its position in it.
-/// assert_eq!(reads.read_at(1), row[1]);
+/// assert_eq!(reads.pull_at(1), row[1]);
 /// // The set on a fork, which owns its kernel: nothing resolved again.
 /// let mut fork = reads.fork();
-/// fork.kernel().set_inputs(&[40, 7]);
+/// fork.kernel().put_coordinates(&[40, 7]);
 /// fork.pull_into(&mut row);
 /// assert_eq!(row[0].as_str(), "7/row-40");
 /// // Between reads the kernel is driven through the accessor.
@@ -404,8 +405,8 @@ impl<K: HeldKernel> Accessor<K> {
     ///
     /// If `position` is past the bound outputs.
     #[inline]
-    pub fn read_at(&mut self, position: usize) -> Value {
-        self.set.read_at(self.kernel.kernel_mut(), position)
+    pub fn pull_at(&mut self, position: usize) -> Value {
+        self.set.pull_at(self.kernel.kernel_mut(), position)
     }
 
     /// The bound outputs, in order.

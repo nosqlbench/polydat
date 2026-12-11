@@ -71,11 +71,14 @@ fn a_projection_renders_the_same_on_every_engine() {
     }
     let mut answers = Vec::new();
     for engine in engines {
-        let mut k = polydat::dsl::compile::compile_polydat_with(src, engine)
-            .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        let mut k = polydat::dsl::compile::compile(
+            src,
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
         let mut rows = Vec::new();
         for c in 0..4u64 {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             rows.push(k.pull("rows").as_str().to_string());
         }
         answers.push((engine, rows));
@@ -100,8 +103,11 @@ fn a_projection_body_sees_the_program_s_modules() {
     let src = "input cycle: u64\n\
                dbl(a: u64) -> (o: u64) := { o := u64_mul(a, 2) }\n\
                tile rows : csv := <<<@for k in 1..4 sep \",\" {${dbl(k)}}>>>\n";
-    let mut k = polydat::dsl::compile::compile_polydat_interpreter(src)
-        .expect("a module the program defines resolves inside the body");
-    k.set_inputs(&[1]);
+    let mut k = polydat::dsl::compile::compile_interpreter(
+        src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    )
+    .expect("a module the program defines resolves inside the body");
+    k.put_coordinates(&[1]);
     assert_eq!(polydat::Kernel::pull(&mut k, "rows").as_str(), "2,4,6");
 }

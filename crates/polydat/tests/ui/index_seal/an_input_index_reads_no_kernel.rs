@@ -6,9 +6,9 @@
 // input by name (`input_value`, `input_default`, `input_is_cell_bound`);
 // the reads by position are the kernel's sealed hooks. Must not compile.
 fn main() {
-    let a = polydat::dsl::compile::compile_polydat_kernel("input x\nextern e: u64 = 1\ny := x + e\n")
+    let a = polydat::dsl::compile::compile("input x\nextern e: u64 = 1\ny := x + e\n", &polydat::dsl::compile::CompileOptions::default())
         .unwrap();
-    let b = polydat::dsl::compile::compile_polydat_kernel("input p\nextern t: u64 = 2\nr := p * t\n")
+    let b = polydat::dsl::compile::compile("input p\nextern t: u64 = 2\nr := p * t\n", &polydat::dsl::compile::CompileOptions::default())
         .unwrap();
     let e = a.extern_ref("e").unwrap().index();
     let _ = b.input_value_at(e);

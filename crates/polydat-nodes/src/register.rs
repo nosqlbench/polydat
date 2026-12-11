@@ -412,8 +412,12 @@ mod tests {
             s := reg_add_i16(a, b)
             out := reg_lane_i16(s, 7)
         "#;
-        let p1 = polydat::dsl::compile_polydat(src).unwrap();
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src).unwrap();
+        let p1 = polydat::dsl::compile(src, &polydat::dsl::CompileOptions::default()).unwrap();
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let mut p2 = asm
             .compile_slots(polydat_core::Engine::Closures(
                 polydat_core::Provenance::Raw,
@@ -422,7 +426,7 @@ mod tests {
 
         let mut k1 = p1;
         for cycle in [0u64, 5, 0xFFFF, 0x1_0005] {
-            k1.set_inputs(&[cycle]);
+            k1.put_coordinates(&[cycle]);
             let want = k1.pull("out").as_i64();
             let got = polydat::SlotReader::bind(p2.as_mut(), &["out"])
                 .unwrap()
@@ -493,19 +497,24 @@ mod tests {
                      b := reg_splat_{fam}({eb})
                      out := reg_{op}_{fam}(a, b)"
                 );
-                let mut p1 = polydat::dsl::compile_polydat(&src).unwrap();
+                let mut p1 =
+                    polydat::dsl::compile(&src, &polydat::dsl::CompileOptions::default()).unwrap();
 
                 for cycle in [0u64, 5, 0xFFFF, 0xDEAD_BEEF] {
-                    p1.set_inputs(&[cycle]);
+                    p1.put_coordinates(&[cycle]);
                     let want = p1.pull("out").as_reg_bits();
 
-                    let asm = polydat::dsl::compile::compile_polydat_to_assembler(&src).unwrap();
+                    let asm = polydat::dsl::compile::compile_to_assembler(
+                        &src,
+                        &polydat::dsl::compile::CompileOptions::default(),
+                    )
+                    .unwrap();
                     match asm.compile_slots(polydat_core::Engine::PureNative(
                         polydat_core::Provenance::Raw,
                     )) {
                         Ok(mut p3) => {
                             let mut out = polydat::SlotReader::bind(p3.as_mut(), &["out"]).unwrap();
-                            out.eval(&[cycle]);
+                            out.eval_coords(&[cycle]);
                             let got = out.register_at(0);
                             assert_eq!(got, want, "P3 reg_{op}_{fam} mismatch at cycle={cycle}");
                         }
@@ -513,15 +522,18 @@ mod tests {
                             // Host cranelift declined the vector
                             // lowering — hybrid must still agree.
                             eprintln!("reg_{op}_{fam}: pure-P3 declined ({e}); checking hybrid");
-                            let asm =
-                                polydat::dsl::compile::compile_polydat_to_assembler(&src).unwrap();
+                            let asm = polydat::dsl::compile::compile_to_assembler(
+                                &src,
+                                &polydat::dsl::compile::CompileOptions::default(),
+                            )
+                            .unwrap();
                             let mut hy = asm
                                 .compile_slots(polydat_core::Engine::Native(
                                     polydat_core::Provenance::PushPull,
                                 ))
                                 .unwrap();
                             let mut out = polydat::SlotReader::bind(hy.as_mut(), &["out"]).unwrap();
-                            out.eval(&[cycle]);
+                            out.eval_coords(&[cycle]);
                             let got = out.register_at(0);
                             assert_eq!(
                                 got, want,

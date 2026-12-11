@@ -20,7 +20,7 @@ use std::time::Duration;
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use polydat::JitMode;
 use polydat::compile::assembly::PolydatAssembler;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 
 /// The reading of `examples/toy_test_definition.polydat`, self-contained.
 const READING: &str = r#"
@@ -112,7 +112,8 @@ fn wide_source() -> String {
 }
 
 fn assembler(src: &str) -> PolydatAssembler {
-    compile_polydat_to_assembler(src).expect("tile-ladder program must assemble")
+    compile_to_assembler(src, &CompileOptions::default())
+        .expect("tile-ladder program must assemble")
 }
 
 /// The byte length of a value: a document's text or a scalar's width,
@@ -133,15 +134,17 @@ fn bench_case(c: &mut Criterion, case: &str, src: &str, outputs: &[&str]) {
 
     let mut p1_asm = assembler(src);
     p1_asm.set_jit_mode(JitMode::Off);
-    let mut p1 = p1_asm.compile().expect("P1 compilation must succeed");
+    let mut p1 = p1_asm
+        .compile_interpreter()
+        .expect("P1 compilation must succeed");
     let mut p1 = polydat::kernel::Accessor::bind(&mut p1 as &mut dyn polydat::Kernel, outputs)
         .expect("P1 output must resolve");
     group.bench_function("p1_interpreter", |b| {
         let mut cycle = 1u64;
         b.iter(|| {
-            p1.kernel().set_inputs(&[cycle]);
+            p1.kernel().put_coordinates(&[cycle]);
             for position in 0..outputs.len() {
-                black_box(weight(&p1.read_at(position)));
+                black_box(weight(&p1.pull_at(position)));
             }
             cycle = cycle.wrapping_add(1);
         });
@@ -155,9 +158,9 @@ fn bench_case(c: &mut Criterion, case: &str, src: &str, outputs: &[&str]) {
     group.bench_function("p2_closures", |b| {
         let mut cycle = 1u64;
         b.iter(|| {
-            p2.eval_at(&[cycle]);
+            p2.eval_coords(&[cycle]);
             for name in outputs {
-                black_box(weight(&p2.get_value(name)));
+                black_box(weight(&p2.output_value(name)));
             }
             cycle = cycle.wrapping_add(1);
         });
@@ -171,9 +174,9 @@ fn bench_case(c: &mut Criterion, case: &str, src: &str, outputs: &[&str]) {
         group.bench_function("p3_native", |b| {
             let mut cycle = 1u64;
             b.iter(|| {
-                p3.eval_at(&[cycle]);
+                p3.eval_coords(&[cycle]);
                 for name in outputs {
-                    black_box(weight(&p3.get_value(name)));
+                    black_box(weight(&p3.output_value(name)));
                 }
                 cycle = cycle.wrapping_add(1);
             });
@@ -187,9 +190,9 @@ fn bench_case(c: &mut Criterion, case: &str, src: &str, outputs: &[&str]) {
             group.bench_function("pure_native", |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
-                    pure.eval_at(&[cycle]);
+                    pure.eval_coords(&[cycle]);
                     for name in outputs {
-                        black_box(weight(&pure.get_value(name)));
+                        black_box(weight(&pure.output_value(name)));
                     }
                     cycle = cycle.wrapping_add(1);
                 });

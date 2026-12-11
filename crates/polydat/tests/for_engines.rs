@@ -13,14 +13,15 @@
 use std::sync::Arc;
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::compile::CompileOptions;
+use polydat::dsl::compile_interpreter;
 use polydat::kernel::PolydatKernel;
 use polydat::kernel::activation::TraversalStream;
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 fn compile(src: &str) -> PolydatKernel {
-    compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
+    compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
 }
 
 fn engines() -> Vec<Engine> {
@@ -37,7 +38,7 @@ type Trace = Vec<(u64, u64, String, Value)>;
 /// The trace on the interpreter and on `engine`.
 fn traces(src: &str, coords: &[u64], outputs: &[&str], engine: Engine) -> (Trace, Trace) {
     let mut k = compile(src);
-    k.set_inputs(coords);
+    k.put_coordinates(coords);
     let stream = k.traverse(0).unwrap();
     let mut want = Vec::new();
     let mut got = Vec::new();
@@ -52,7 +53,7 @@ fn traces(src: &str, coords: &[u64], outputs: &[&str], engine: Engine) -> (Trace
             .activation_on(index, engine)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(act.index, index);
-        assert_eq!(act.coords, p1.coords, "{engine}: coordinates");
+        assert_eq!(act.bindings, p1.bindings, "{engine}: coordinates");
         assert_eq!(act.cursor, p1.cursor, "{engine}: cursor slice");
         act.for_each_cycle(|i, kernel| {
             for name in outputs {
@@ -89,7 +90,7 @@ fn cursors_narrow_and_iterate_their_slice_on_every_engine() {
 #[test]
 fn a_body_compiles_once_per_engine_and_every_activation_shares_it() {
     let mut k = compile(SWEEP);
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     let stream = k.traverse(0).unwrap();
     for engine in engines() {
         let a = stream.activation_on(0, engine).unwrap();
@@ -125,7 +126,7 @@ fn trace_on(stream: &TraversalStream, outputs: &[&str], engine: Engine) -> Trace
 }
 
 fn compile_on(src: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
+    polydat::dsl::compile(src, &CompileOptions::default().engine(engine))
         .unwrap_or_else(|e| panic!("{engine}: compile failed: {e}\n{src}"))
 }
 
@@ -147,7 +148,7 @@ fn a_compiled_parent_opens_a_traversal_as_the_interpreter_does() {
             &["n", "o", "v"]
         };
         let mut p1 = compile(src);
-        p1.set_inputs(&[7]);
+        p1.put_coordinates(&[7]);
         let want_stream = p1.traverse(0).unwrap();
         let want = trace_on(&want_stream, outputs, Engine::Interpreter(JitMode::Auto));
         for engine in engines() {
@@ -157,13 +158,13 @@ fn a_compiled_parent_opens_a_traversal_as_the_interpreter_does() {
                 "{engine}: {}",
                 root.engine()
             );
-            root.set_inputs(&[7]);
+            root.put_coordinates(&[7]);
             let stream = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert_eq!(stream.len(), want_stream.len(), "{engine}: activations");
             for index in 0..stream.len() {
                 let a = stream.activation(index).unwrap();
                 let b = want_stream.activation(index).unwrap();
-                assert_eq!(a.coords, b.coords, "{engine}: coordinates of {index}");
+                assert_eq!(a.bindings, b.bindings, "{engine}: coordinates of {index}");
                 assert_eq!(a.cursor, b.cursor, "{engine}: cursor of {index}");
             }
             assert_eq!(trace_on(&stream, outputs, engine), want, "{engine}");
@@ -181,14 +182,14 @@ type NestRow = (u64, u64, u64, Value);
 /// activation above it, with the engine every level reports.
 fn nest_on(engine: Engine, coord: u64) -> (Vec<NestRow>, Vec<Engine>) {
     let mut root = compile_on(NEST, engine);
-    root.set_inputs(&[coord]);
+    root.put_coordinates(&[coord]);
     let mut rows = Vec::new();
     let mut seen = vec![root.engine()];
     let outer = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
     for i in 0..outer.len() {
         let mut a = outer.activation_on(i, engine).unwrap();
         seen.push(a.kernel.engine());
-        let a_val = a.coord("a").unwrap().clone();
+        let a_val = a.binding("a").unwrap().clone();
         let middle = a
             .kernel
             .traverse(0)
@@ -196,7 +197,7 @@ fn nest_on(engine: Engine, coord: u64) -> (Vec<NestRow>, Vec<Engine>) {
         for j in 0..middle.len() {
             let mut b = middle.activation_on(j, engine).unwrap();
             seen.push(b.kernel.engine());
-            let b_val = b.coord("b").unwrap().clone();
+            let b_val = b.binding("b").unwrap().clone();
             let inner = b
                 .kernel
                 .traverse(0)
@@ -204,7 +205,7 @@ fn nest_on(engine: Engine, coord: u64) -> (Vec<NestRow>, Vec<Engine>) {
             for k in 0..inner.len() {
                 let mut c = inner.activation_on(k, engine).unwrap();
                 seen.push(c.kernel.engine());
-                let c_val = c.coord("c").unwrap().clone();
+                let c_val = c.binding("c").unwrap().clone();
                 let (Value::U64(av), Value::U64(bv), Value::U64(cv)) = (&a_val, &b_val, &c_val)
                 else {
                     panic!("{engine}: element types {a_val:?} {b_val:?} {c_val:?}");
@@ -240,7 +241,7 @@ fn a_nest_runs_compiled_at_every_level() {
 fn a_body_with_its_own_traversal_opens_it_from_any_activation() {
     let src = "input cycle: u64\nfor a in 1..3 {\n    x := u64_add(a, cycle)\n    for b in 1..3 {\n        y := u64_add(x, b)\n    }\n}\n";
     let mut k = compile(src);
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let stream = k.traverse(0).unwrap();
     for engine in engines() {
         let mut outer = stream.activation_on(0, engine).unwrap();
@@ -273,8 +274,8 @@ fn a_kernel_created_from_a_compiled_program_opens_its_traversals() {
         let program = root.into_program();
         let mut a = program.clone().create_kernel();
         let mut b = program.create_kernel();
-        a.set_inputs(&[3]);
-        b.set_inputs(&[4]);
+        a.put_coordinates(&[3]);
+        b.put_coordinates(&[4]);
         assert_eq!(a.traversals().len(), 1, "{engine}");
         let sa = a.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         let sb = b.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
@@ -285,7 +286,7 @@ fn a_kernel_created_from_a_compiled_program_opens_its_traversals() {
         let gb = trace_on(&sb, &["g"], engine);
         assert_ne!(ga, gb, "{engine}");
         let mut p1 = compile(SWEEP);
-        p1.set_inputs(&[3]);
+        p1.put_coordinates(&[3]);
         let want = trace_on(
             &p1.traverse(0).unwrap(),
             &["g"],
@@ -319,9 +320,9 @@ fn a_body_reading_an_outer_shared_wire_sees_the_value_at_open() {
     let mut all = vec![Engine::Interpreter(JitMode::Auto)];
     all.extend(engines());
     for engine in all {
-        let mut k = compile_polydat_with_engine(SRC, engine, &CompileOptions::default(), None)
+        let mut k = polydat::dsl::compile(SRC, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let cell = k.shared_cells()[0].clone();
 
         let y_at = |stream: &TraversalStream, i: usize| -> u64 {
@@ -346,7 +347,7 @@ fn a_body_reading_an_outer_shared_wire_sees_the_value_at_open() {
         drop(stream);
 
         // And the parent's own read of the wire is the cell, live.
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("scale"), Value::U64(100), "{engine}: the parent");
     }
 }
@@ -377,7 +378,7 @@ const PARTITIONED: &str = "input cycle: u64\nextern total: u64 = 1000\nextern sp
 fn a_for_over_a_cursors_partitions_covers_the_cursor_once_on_every_engine() {
     for engine in all_engines() {
         let mut root = compile_on(PARTITIONED, engine);
-        root.set_inputs(&[0]);
+        root.put_coordinates(&[0]);
         for (total, spec, parts) in [(1000u64, "*/4", 4usize), (90, "20%,30%,*", 3)] {
             root.set_input("total", Value::U64(total))
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
@@ -390,7 +391,7 @@ fn a_for_over_a_cursors_partitions_covers_the_cursor_once_on_every_engine() {
                 let mut act = stream
                     .activation_on(index, engine)
                     .unwrap_or_else(|e| panic!("{engine}: {e}"));
-                let p = *act.coord("p").unwrap().as_partition().unwrap();
+                let p = *act.binding("p").unwrap().as_partition().unwrap();
                 assert_eq!(p.idx, index as u64, "{engine}");
                 assert_eq!(p.count, parts as u64, "{engine}");
                 let slice = act.cursor.clone().expect("the body has a cursor");
@@ -421,7 +422,7 @@ fn a_body_and_its_nested_for_read_an_enclosing_cursors_partitions() {
     let src = "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\nfor k in 1,2 {\n    n := partition_count(rows.partitions)\n    for p in rows.partitions {\n        z := u64_add(start_of(p), k)\n    }\n}\n";
     for engine in all_engines() {
         let mut root = compile_on(src, engine);
-        root.set_inputs(&[0]);
+        root.put_coordinates(&[0]);
         let outer = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_eq!(outer.len(), 2, "{engine}");
         let mut got = Vec::new();
@@ -457,7 +458,7 @@ fn a_nested_source_reads_a_wire_from_beyond_the_body_it_is_written_in() {
     assert!(k.program().ledger().unresolved_names().is_empty());
     for engine in all_engines() {
         let mut root = compile_on(src, engine);
-        root.set_inputs(&[0]);
+        root.put_coordinates(&[0]);
         let outer = root.traverse(0).unwrap_or_else(|e| panic!("{engine}: {e}"));
         let mut a = outer.activation_on(1, engine).unwrap();
         let inner = a.kernel.traverse(0).unwrap();
@@ -558,7 +559,7 @@ fn a_clause_over_an_earlier_element_is_typed_by_that_element() {
         );
         for engine in every_mode() {
             let mut root =
-                match compile_polydat_with_engine(&src, engine, &CompileOptions::default(), None) {
+                match polydat::dsl::compile(&src, &CompileOptions::default().engine(engine)) {
                     Ok(k) => k,
                     Err(polydat::KernelError::Refused { .. })
                         if !matches!(engine, Engine::Interpreter(_)) =>
@@ -567,7 +568,7 @@ fn a_clause_over_an_earlier_element_is_typed_by_that_element() {
                     }
                     Err(e) => panic!("{engine}: {e}\n{src}"),
                 };
-            root.set_inputs(&[1]);
+            root.put_coordinates(&[1]);
             if let Some(tile) = tile {
                 assert_eq!(
                     root.pull("t").to_display_string(),

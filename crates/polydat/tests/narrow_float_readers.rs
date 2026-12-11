@@ -1,28 +1,31 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! An untyped reader sees a narrow float as the number it holds
-//! (type_system.md §2.3).
+//! A reader that writes a value as text or JSON sees a narrow float as
+//! the number it holds, written as the shortest text that reads back as
+//! it at its own width (type_system.md §2.3, §3.5).
 //!
 //! `f32` and `f16` have no `Value` variant: a wire of either carries
-//! its bit pattern in a `Value::U64`. A node that reads a value by its
-//! variant alone (string interpolation, `printf`, `to_json`,
-//! `json_array`, a tile hole, the binary's emitted row) would read that
-//! pattern as an integer, so the assembler reads such a wire through
-//! the catalog's exact widening to `f64`. Each reader of an `f32` or
-//! `f16` wire here is compared with the same reader of an `f64` wire
-//! holding the widened number, on every engine in every provenance
-//! mode, and the passthrough `v := x` still pulls the bit pattern its
-//! declared type documents. `type_of` and `debug_repr` read the wire
-//! unwidened, by the type it declares: `type_of` names `f32`, and
-//! `debug_repr` writes the number under that name, `F32(1.5)`.
+//! its bit pattern in a `Value::U64`. The text and JSON readers (string
+//! interpolation, `printf`, `to_json`, `json_array`, `json_text`, the
+//! binary's emitted row) read each value by the type of the wire that
+//! feeds it, and a tile reads each hole through a wire of the hole's
+//! own type, so none of them takes the pattern for an integer. Each
+//! reader of an `f32` or `f16` wire here is compared with the same
+//! reader of an `f64` wire holding the number the narrow float's
+//! shortest text names (`0.1` for the `f32` nearest 0.1), on every
+//! engine in every provenance mode, and the passthrough `v := x` still
+//! pulls the bit pattern its declared type documents. `type_of` and
+//! `debug_repr` read the wire by the type it declares: `type_of` names
+//! `f32`, and `debug_repr` writes the number under that name,
+//! `F32(1.5)`.
 //!
 //! A comprehension's source and predicate read a scope's names outside
 //! the graph, through a `Lookup`, and read a narrow float as its number
 //! too, whichever scope answers.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::interp::Lookup as _;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
@@ -52,11 +55,8 @@ fn engines() -> Vec<Engine> {
 
 /// `src` on `engine`, or `None` for a mode the engine does not have.
 fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(engine);
+    match compile(src, &options) {
         Ok(k) => Some(k),
         Err(KernelError::Refused { .. })
             if !matches!(
@@ -73,9 +73,11 @@ fn build(src: &str, engine: Engine) -> Option<Box<dyn Kernel>> {
     }
 }
 
-/// A program of every untyped reader over the narrow wire `x` of type
-/// `ty`, each beside the same reader over `w`, an `f64` wire that holds
-/// `x` widened. A reader of `x` is named `<reader>`, of `w` `<reader>_w`.
+/// A program of every text and JSON reader over the narrow wire `x` of
+/// type `ty`, each beside the same reader over `w`, an `f64` wire that
+/// holds the number `x`'s shortest text names. A reader of `x` is named
+/// `<reader>`, of `w` `<reader>_w`. A `.N` hole writes a float's exact
+/// value, and is held by [`a_precision_hole_writes_the_exact_value`].
 fn program(ty: &str) -> String {
     format!(
         "input cycle: u64\n\
@@ -98,27 +100,38 @@ fn program(ty: &str) -> String {
          d_w := debug_repr(w)\n\
          tile tj : json := {{ \"v\": ${{x}}, \"d\": ${{x: {ty}}}, \"q\": \"${{x}}\", \"a\": [${{x}}] }}\n\
          tile tj_w : json := {{ \"v\": ${{w}}, \"d\": ${{w: f64}}, \"q\": \"${{w}}\", \"a\": [${{w}}] }}\n\
-         tile tt := \"v=${{x}} d=${{x: {ty}}} p=${{x|.3}}\"\n\
-         tile tt_w := \"v=${{w}} d=${{w: f64}} p=${{w|.3}}\"\n\
+         tile tt := \"v=${{x}} d=${{x: {ty}}}\"\n\
+         tile tt_w := \"v=${{w}} d=${{w: f64}}\"\n\
          tile tc : csv := \"${{x}},${{x: {ty}}}\"\n\
          tile tc_w : csv := \"${{w}},${{w: f64}}\"\n"
     )
 }
 
-/// The untyped readers [`program`] pairs, by the name of the narrow
-/// one. `t` and `d`, `type_of` and `debug_repr`, read by the declared
+/// The text and JSON readers [`program`] pairs, by the name of the
+/// narrow one. `t` and `d`, `type_of` and `debug_repr`, read by the declared
 /// type and are held apart.
 const READERS: &[&str] = &["s", "p", "j", "ja", "jt", "tj", "tt", "tc"];
 
 /// What `debug_repr` writes of a value of the narrow float type `ty`
-/// holding `wide`: the number as an `f64` holding it is written, under
-/// the type's name.
+/// whose shortest text names `wide`: that text, under the type's name.
 fn debug_text(ty: &str, wide: f64) -> String {
     format!(
         "{}({})",
         ty.to_uppercase(),
         Value::F64(wide).to_display_string()
     )
+}
+
+/// The `f64` the shortest text of the narrow float of type `ty` with
+/// bit pattern `bits` names: `0.1` for the `f32` nearest 0.1. `exact`
+/// is its number, which a non-finite float is.
+fn decimal(ty: &str, bits: u64, exact: f64) -> f64 {
+    use polydat::library::support::float_text;
+    match ty {
+        "f32" => float_text::f32_decimal(f32::from_bits(bits as u32)),
+        "f16" => float_text::f16_decimal(half::f16::from_bits(bits as u16)),
+        _ => exact,
+    }
 }
 
 /// Whether two values read the same; two `NaN`s do.
@@ -140,7 +153,8 @@ fn cases() -> Vec<(&'static str, Vec<(u64, f64)>)> {
             vec![
                 f32_case(1.5),
                 // No exact short decimal: the f64 holding it prints
-                // every digit the widening keeps.
+                // every digit the widening keeps, and the f32 is
+                // written `0.1`.
                 f32_case(0.1),
                 f32_case(-2.75),
                 f32_case(-0.0),
@@ -175,7 +189,9 @@ fn cases() -> Vec<(&'static str, Vec<(u64, f64)>)> {
 fn an_untyped_reader_reads_a_narrow_float_as_its_number() {
     for (ty, values) in cases() {
         let src = program(ty);
-        for &(bits, wide) in &values {
+        for &(bits, exact) in &values {
+            // The number the narrow float's shortest text names.
+            let wide = decimal(ty, bits, exact);
             let mut reference: Option<Vec<Value>> = None;
             for engine in engines() {
                 let Some(mut k) = build(&src, engine) else {
@@ -212,10 +228,27 @@ fn an_untyped_reader_reads_a_narrow_float_as_its_number() {
     }
 }
 
-/// The readers' text of a few values, stated: the number, never the
-/// integer its bit pattern is.
+/// A tile hole under a `.N` precision writes the narrow float's exact
+/// value to `N` places, as a `printf` `{:.N}` does: the precision asks
+/// for digits the shortest text does not have.
 #[test]
-fn an_untyped_reader_writes_the_number() {
+fn a_precision_hole_writes_the_exact_value() {
+    let src = "input cycle: u64\nextern x: f32 = 0.3\n\
+               tile t := \"${x|.10} ${x}\"\n\
+               p := printf(\"{:.10} {}\", x, x)\n";
+    for engine in engines() {
+        let Some(mut k) = build(src, engine) else {
+            continue;
+        };
+        assert_eq!(k.pull("t").as_str(), "0.3000000119 0.3", "{engine}");
+        assert_eq!(k.pull("p").as_str(), "0.3000000119 0.3", "{engine}");
+    }
+}
+
+/// The readers' text of a few values, stated: the number, never the
+/// integer its bit pattern is, and at the narrow float's own width.
+#[test]
+fn a_text_reader_writes_the_number() {
     let src = program("f32");
     for engine in engines() {
         let Some(mut k) = build(&src, engine) else {
@@ -234,8 +267,22 @@ fn an_untyped_reader_writes_the_number() {
             r#"{ "v": -1.5, "d": -1.5, "q": "-1.5", "a": [-1.5] }"#,
             "{engine}"
         );
-        assert_eq!(text(&mut k, "tt"), "v=-1.5 d=-1.5 p=-1.500", "{engine}");
+        assert_eq!(text(&mut k, "tt"), "v=-1.5 d=-1.5", "{engine}");
         assert_eq!(text(&mut k, "tc"), "-1.5,-1.5", "{engine}");
+        k.set_input("x", Value::U64(u64::from(0.1f32.to_bits())))
+            .expect("a bit pattern");
+        assert_eq!(text(&mut k, "s"), "0.1", "{engine}");
+        assert_eq!(text(&mut k, "p"), "<0.1|0.1>", "{engine}");
+        assert_eq!(text(&mut k, "j"), "0.1", "{engine}");
+        assert_eq!(text(&mut k, "ja"), "[0.1,0.1]", "{engine}");
+        assert_eq!(text(&mut k, "jt"), "0.1", "{engine}");
+        assert_eq!(
+            text(&mut k, "tj"),
+            r#"{ "v": 0.1, "d": 0.1, "q": "0.1", "a": [0.1] }"#,
+            "{engine}"
+        );
+        assert_eq!(text(&mut k, "tt"), "v=0.1 d=0.1", "{engine}");
+        assert_eq!(text(&mut k, "tc"), "0.1,0.1", "{engine}");
     }
     let src = program("f16");
     for engine in engines() {
@@ -250,11 +297,19 @@ fn an_untyped_reader_writes_the_number() {
         k.set_input("w", Value::F64(0.25)).expect("an f64");
         assert_eq!(k.pull("s").to_display_string(), "0.25", "{engine}");
         assert_eq!(k.pull("j").to_display_string(), "0.25", "{engine}");
+        // The `f16` nearest 0.1 holds 0.0999755859375.
+        k.set_input(
+            "x",
+            Value::U64(u64::from(half::f16::from_f64(0.1).to_bits())),
+        )
+        .expect("a bit pattern");
+        assert_eq!(k.pull("s").to_display_string(), "0.1", "{engine}");
+        assert_eq!(k.pull("j").to_display_string(), "0.1", "{engine}");
     }
 }
 
-/// A narrow float with no value is `None` to every untyped reader, as
-/// an `f64` with none is. Pure native carries no `None` and is not
+/// A narrow float with no value is `None` to every text and JSON reader,
+/// as an `f64` with none is. Pure native carries no `None` and is not
 /// asked.
 #[test]
 fn an_untyped_reader_of_an_unset_narrow_float_reads_none_as_for_f64() {
@@ -267,7 +322,7 @@ fn an_untyped_reader_of_an_unset_narrow_float_reads_none_as_for_f64() {
             let Some(mut k) = build(&src, engine) else {
                 continue;
             };
-            k.set_inputs(&[0]);
+            k.put_coordinates(&[0]);
             assert_eq!(k.pull("v"), Value::None, "{ty} on {engine}");
             for r in READERS {
                 let narrow = k.pull(r);
@@ -316,18 +371,18 @@ fn a_narrow_float_entering_a_dyn_port_is_its_number() {
     }
 }
 
-/// The widening is placed once per wire, however many untyped readers
-/// the wire has: every reader of `x` in [`program`] reads it untyped but
-/// the passthrough `v`, `type_of` and `debug_repr`, and `x` is widened
-/// once.
-/// (A tile reads each hole through a wire of the hole's own, which is
-/// widened once in turn.)
+/// No text or JSON reader widens the narrow wire it reads: every reader
+/// of `x` in [`program`] reads it by its declared type, so `x` is never
+/// widened. A tile reads each hole through a wire of the hole's own,
+/// typed as the hole, which its render reads through the exact widening
+/// and narrows back; that widening is placed once per hole wire.
 #[test]
-fn one_widening_serves_every_untyped_reader_of_a_wire() {
-    use polydat::dsl::compile::compile_polydat_interpreter_with_log;
+fn no_text_reader_widens_the_narrow_wire_it_reads() {
+    use polydat::dsl::compile::compile_interpreter_logged;
     use polydat::dsl::events::{CompileEvent, CompileEventLog};
     let mut log = CompileEventLog::new();
-    compile_polydat_interpreter_with_log(&program("f32"), &mut log).expect("compiles");
+    compile_interpreter_logged(&program("f32"), &CompileOptions::default(), &mut log)
+        .expect("compiles");
     let widenings: Vec<String> = log
         .events()
         .iter()
@@ -339,7 +394,7 @@ fn one_widening_serves_every_untyped_reader_of_a_wire() {
         })
         .collect();
     let of_x = widenings.iter().filter(|c| c.starts_with("x → ")).count();
-    assert_eq!(of_x, 1, "{widenings:?}");
+    assert_eq!(of_x, 0, "{widenings:?}");
     let mut wires: Vec<&str> = widenings
         .iter()
         .map(|c| c.split(" → ").next().unwrap_or_default())
@@ -502,7 +557,9 @@ fn a_scope_s_narrow_float_reads_as_its_number_through_every_lookup() {
                 k.set_input("w", Value::F64(wide)).expect("an f64");
             };
             // The interpreter kernel is a scope itself.
-            let mut interpreter = polydat::dsl::compile_polydat_interpreter(&src).expect("builds");
+            let mut interpreter =
+                polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default())
+                    .expect("builds");
             write(&mut interpreter);
             for engine in engines() {
                 let Some(mut k) = build(&src, engine) else {
@@ -599,7 +656,9 @@ fn a_narrow_float_scope_coordinate_is_its_number() {
     for (ty, values) in cases() {
         let src = format!("input cycle: u64\nextern w: {ty}\nextern n: u64\n");
         for &(bits, wide) in &values {
-            let mut k = polydat::dsl::compile_polydat_interpreter(&src).expect("builds");
+            let mut k =
+                polydat::dsl::compile_interpreter(&src, &polydat::dsl::CompileOptions::default())
+                    .expect("builds");
             k.set_input("w", Value::U64(bits)).expect("a bit pattern");
             k.set_input("n", Value::U64(7)).expect("a u64");
             // What the binder does once a child's inputs are in.

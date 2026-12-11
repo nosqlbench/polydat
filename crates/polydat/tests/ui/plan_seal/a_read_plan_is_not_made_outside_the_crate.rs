@@ -3,7 +3,7 @@
 // sealed hooks. A host cannot make one, or hand one kernel's to
 // another. Must not compile.
 fn main() {
-    let mut a = polydat::dsl::compile::compile_polydat_kernel("input x\ny := x + 1\n").unwrap();
+    let mut a = polydat::dsl::compile::compile("input x\ny := x + 1\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let y = a.output("y").unwrap();
     let plan = a.plan_read(&[y]);
     let mut into = Vec::new();

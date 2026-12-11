@@ -8,7 +8,7 @@
 //! activation's cycles.
 
 fn main() {
-    let mut kernel = polydat::dsl::compile_polydat_kernel(
+    let mut kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
         extern total: u64 = 1000
@@ -20,9 +20,10 @@ fn main() {
             v    := u64_add(u64_mul(row, scale), base)
         }
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
-    kernel.set_inputs(&[7]);
+    kernel.put_coordinates(&[7]);
 
     let program = kernel.traversals()[0].program.clone();
     println!(
@@ -46,7 +47,7 @@ fn main() {
     for index in 0..stream.len() {
         let mut act = stream.activation(index).expect("activation");
         let slice = act.cursor.clone().expect("cursor slice");
-        let scale = act.coord("scale").unwrap().as_u64();
+        let scale = act.binding("scale").unwrap().as_u64();
         let cycles = act.cycle_count();
         let kernel = act.cycle(0);
         let row = kernel.pull("row").as_u64();

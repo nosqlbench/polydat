@@ -13,7 +13,7 @@
 //! buffer), so the rows drained after a call name the steps that ran.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::{Assigner, WriteError};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -78,7 +78,8 @@ fn ran(k: &mut dyn Kernel) -> Vec<String> {
 
 fn build(engine: Engine) -> Box<dyn Kernel> {
     let _ = polydat::library::emit::take_rows();
-    compile_polydat_with(SOURCE, engine).unwrap_or_else(|e| panic!("{engine} builds: {e}"))
+    compile(SOURCE, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine} builds: {e}"))
 }
 
 /// One coordinate put alone runs the steps that read it and no others,
@@ -89,7 +90,7 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
         let mut k = build(engine);
         assert_eq!(k.coord_count(), 3, "{engine}");
         let mut drive = Assigner::bind(k.as_mut(), &["a", "b", "c"], &[], &[]).expect("its inputs");
-        drive.kernel().set_inputs(&[1, 2, 3]);
+        drive.kernel().put_coordinates(&[1, 2, 3]);
         assert_eq!(
             ran(drive.kernel()),
             ["za", "zb", "zc"],
@@ -170,7 +171,7 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
         );
 
         // A put of a prefix, then one alone past it, then all of them.
-        drive.kernel().set_inputs(&[13]);
+        drive.kernel().put_coordinates(&[13]);
         drive.put_at(2, 31);
         assert_eq!(
             ran(drive.kernel()),
@@ -178,7 +179,7 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
             "{engine}: a prefix and c alone"
         );
         drive.put_at(1, 21);
-        drive.kernel().set_inputs(&[14, 22, 32]);
+        drive.kernel().put_coordinates(&[14, 22, 32]);
         assert_eq!(
             ran(drive.kernel()),
             ["za", "zb", "zc"],
@@ -192,7 +193,7 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
             );
         }
         // One alone joining a pending put of all of them.
-        drive.kernel().set_inputs(&[15, 23, 33]);
+        drive.kernel().put_coordinates(&[15, 23, 33]);
         drive.put_at(1, 24);
         assert_eq!(
             ran(drive.kernel()),
@@ -221,9 +222,13 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
 /// What the interpreter with no cones computes for `name` over
 /// `coords`, with the extern at 8: the value every engine must hold.
 fn reference(coords: &[u64], name: &str) -> Value {
-    let mut k = compile_polydat_with(SOURCE, Engine::Interpreter(JitMode::Off)).expect("builds");
+    let mut k = compile(
+        SOURCE,
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+    )
+    .expect("builds");
     k.set_input("e", Value::U64(8)).expect("e takes a u64");
-    k.set_inputs(coords);
+    k.put_coordinates(coords);
     let value = k.pull(name);
     let _ = polydat::library::emit::take_rows();
     value
@@ -282,7 +287,7 @@ fn an_assigner_carries_to_a_fork_of_its_kernel() {
     for engine in engines() {
         let k = build(engine);
         let mut drive = Assigner::bind(k, &["c", "a"], &[], &["e"]).expect("its inputs");
-        drive.kernel().set_inputs(&[1, 2, 3]);
+        drive.kernel().put_coordinates(&[1, 2, 3]);
         assert_eq!(ran(drive.kernel()), ["za", "zb", "zc"], "{engine}");
 
         let mut fork = drive.fork();
@@ -336,7 +341,7 @@ fn an_assigner_carries_to_a_fork_of_its_kernel() {
 fn an_assigner_writes_the_inputs_it_was_bound_to() {
     for engine in engines() {
         let mut k = build(engine);
-        k.set_inputs(&[1, 2, 3]);
+        k.put_coordinates(&[1, 2, 3]);
         assert_eq!(ran(k.as_mut()), ["za", "zb", "zc"], "{engine}");
 
         let mut drive = Assigner::bind(k.as_mut(), &["c", "a"], &[], &["e"]).expect("its inputs");
@@ -434,9 +439,9 @@ fn an_assigner_s_put_marks_the_union_of_its_coordinates_readers() {
     };
     for engine in engines() {
         let _ = polydat::library::emit::take_rows();
-        let mut k =
-            compile_polydat_with(SHARED, engine).unwrap_or_else(|e| panic!("{engine} builds: {e}"));
-        k.set_inputs(&[1, 2, 3]);
+        let mut k = compile(SHARED, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine} builds: {e}"));
+        k.put_coordinates(&[1, 2, 3]);
         assert_eq!(fired(k.as_mut()), ["zab", "zbc", "zc"], "{engine}");
 
         let mut drive = Assigner::bind(k.as_mut(), &["a", "b"], &[], &[]).expect("its inputs");
@@ -454,8 +459,8 @@ fn an_assigner_s_put_marks_the_union_of_its_coordinates_readers() {
             .to_vec();
 
         // The same coordinates put one by one, on a kernel of its own.
-        let mut one = compile_polydat_with(SHARED, engine).expect("builds");
-        one.set_inputs(&[1, 2, 3]);
+        let mut one = compile(SHARED, &CompileOptions::default().engine(engine)).expect("builds");
+        one.put_coordinates(&[1, 2, 3]);
         let mut singly = Assigner::bind(one.as_mut(), &["a", "b"], &[], &[]).expect("its inputs");
         singly.put_at(0, 10);
         singly.put_at(1, 20);

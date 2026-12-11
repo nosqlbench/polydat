@@ -9,7 +9,7 @@
 //! and write one register.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 const SRC: &str = "input cycle: u64\nshared counter := 10\nout := cycle + counter\n";
@@ -34,14 +34,15 @@ fn engines() -> Vec<Engine> {
 }
 
 fn kernel(engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with(SRC, engine).unwrap_or_else(|e| panic!("{engine}: {e}"))
+    compile(SRC, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}"))
 }
 
 #[test]
 fn a_shared_binding_runs_on_every_engine_and_writes_through() {
     for engine in engines() {
         let mut k = kernel(engine);
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         assert_eq!(k.pull("out"), Value::U64(13), "{engine}: the default");
         assert_eq!(k.pull("counter"), Value::U64(10), "{engine}: the binding");
         k.set_input("counter", Value::U64(4)).unwrap();
@@ -62,8 +63,8 @@ fn kernels_attached_to_one_cell_read_and_write_one_register() {
     for engine in engines() {
         let mut a = kernel(engine);
         let mut b = kernel(engine);
-        a.set_inputs(&[3]);
-        b.set_inputs(&[100]);
+        a.put_coordinates(&[3]);
+        b.put_coordinates(&[100]);
         assert_eq!(a.pull("out"), Value::U64(13), "{engine}");
         assert_eq!(b.pull("out"), Value::U64(110), "{engine}");
         // Their cells are their own until attached.
@@ -94,8 +95,8 @@ fn kernels_created_from_a_shared_program_have_their_own_cells() {
         let program = kernel(engine).into_program();
         let mut a = program.clone().create_kernel();
         let mut b = program.create_kernel();
-        a.set_inputs(&[0]);
-        b.set_inputs(&[0]);
+        a.put_coordinates(&[0]);
+        b.put_coordinates(&[0]);
         a.set_input("counter", Value::U64(7)).unwrap();
         assert_eq!(a.pull("out"), Value::U64(7), "{engine}");
         assert_eq!(

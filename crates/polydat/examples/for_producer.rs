@@ -34,7 +34,7 @@ fn show(label: &str, s: &polydat::iteration::comprehension::StreamerValue) {
 }
 
 fn main() {
-    let mut kernel = polydat::dsl::compile_polydat_kernel(
+    let mut kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
 
@@ -43,10 +43,11 @@ fn main() {
         sampled := for base order halton/4
         label   := "plan: {base}"
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
 
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     println!("{}", kernel.pull("label").as_str());
     for name in ["base", "corners", "sampled"] {
         let value = kernel.pull(name);

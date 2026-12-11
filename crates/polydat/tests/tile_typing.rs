@@ -7,8 +7,8 @@
 //! writes the value. One test per row of the §4.3 table, one per error
 //! case, and one for the `explain tiles` events.
 
-use polydat::dsl::compile_polydat;
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
+use polydat::dsl::{CompileOptions, compile};
 
 const WIRES: &str = "input cycle: u64\n\
     n := cycle * 3\n\
@@ -18,13 +18,14 @@ const WIRES: &str = "input cycle: u64\n\
     j := str_to_json(\"{\\\"k\\\": [1, 2]}\")\n";
 
 fn render(src: &str, cycle: u64, name: &str) -> String {
-    let mut k = compile_polydat(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
-    k.set_inputs(&[cycle]);
+    let mut k = compile(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
+    k.put_coordinates(&[cycle]);
     k.pull(name).as_str().to_string()
 }
 
 fn err(src: &str) -> String {
-    compile_polydat(src)
+    compile(src, &CompileOptions::default())
         .err()
         .unwrap_or_else(|| panic!("expected a compile error\n{src}"))
         .to_string()
@@ -165,7 +166,12 @@ fn explain_events_report_wire_type_declaration_expectation_and_encoder() {
     let src = format!(
         "{WIRES}tile d : json := {{\"n\": ${{n}}, \"s\": \"x-${{s}}\", \"w\": ${{cycle: f64}}, \"b\": @if t {{ 1 }} @else {{ 0 }}}}\n"
     );
-    polydat::dsl::compile::compile_polydat_interpreter_with_log(&src, &mut log).unwrap();
+    polydat::dsl::compile::compile_interpreter_logged(
+        &src,
+        &polydat::dsl::compile::CompileOptions::default(),
+        &mut log,
+    )
+    .unwrap();
     let holes: Vec<&CompileEvent> = log
         .events()
         .iter()

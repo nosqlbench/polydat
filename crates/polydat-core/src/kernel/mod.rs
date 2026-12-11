@@ -35,7 +35,7 @@
 //! └──────────────────────────────────────────────────────────────┘
 //!
 //! Evaluation:
-//!   1. kernel.set_inputs(&[cycle])  → writes the coordinates and
+//!   1. kernel.put_coordinates(&[cycle])  → writes the coordinates and
 //!                                     marks their dependents unclean
 //!   2. kernel.pull("name")          → walks the output's cone, skips
 //!                                     clean nodes, returns the buffer
@@ -71,8 +71,8 @@ pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet, too_many_coordinates, 
 pub(crate) use api::SharedKernel;
 pub(crate) use api::internals::{KernelInternals, SEAL, Seal};
 pub use api::{
-    Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, RefusedValue,
-    SharedCellError, TraverseError, WireKey, WriteError, WriteThroughError,
+    Construction, Kernel, KernelProgram, Metadata, ProgramId, RefusedValue, SharedCellError,
+    TraverseError, WriteError, WriteThroughError,
 };
 pub use assign::{Assigner, CoordinateRef, ExternRef, HeldKernel, RegisterCoordinateRef};
 pub(crate) use assign::{PutPlan, RegisterPutPlan};
@@ -260,7 +260,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn capture_inputs_persist_across_set_inputs() {
+    fn capture_inputs_persist_across_put_coordinates() {
         // Program with 1 coordinate (cycle) + 2 capture inputs
         let program = Arc::new(PolydatProgram::with_inputs(
             vec![],
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(state.get_input(2), Value::Str("token_abc".into()));
 
         // Capture inputs persist when coordinates change
-        state.set_inputs(&[42]);
+        state.put_coordinates(&[42]);
         assert_eq!(state.get_input(1), Value::F64(1234.56));
         assert_eq!(state.get_input(2), Value::Str("token_abc".into()));
     }
@@ -396,7 +396,7 @@ mod tests {
         ));
         let mut kernel = PolydatKernel::from_program(program);
 
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
         kernel
             .set_input("token", Value::Str("alice".into()))
             .unwrap();
@@ -408,7 +408,7 @@ mod tests {
             Some(Value::Str("alice".into()))
         );
         // A reset puts every extern's default and leaves the
-        // coordinates, which `set_inputs` positions, as they are.
+        // coordinates, which `put_coordinates` positions, as they are.
         Kernel::reset_inputs(&mut kernel);
         assert_eq!(Kernel::input_value(&kernel, "cycle"), Some(Value::U64(42)));
         assert_eq!(
@@ -480,7 +480,7 @@ mod tests {
         asm.add_output("result", WireRef::node("test_node"));
 
         let mut log = CompileEventLog::new();
-        let k = asm.compile_with_log(Some(&mut log)).unwrap();
+        let k = asm.compile_interpreter_logged(&mut log).unwrap();
         let _program = k.program().clone();
 
         // Check: no ConfigWireCycleWarning in events
@@ -526,7 +526,7 @@ mod tests {
         asm.add_output("result", WireRef::node("test_node"));
 
         let mut log = CompileEventLog::new();
-        let _k = asm.compile_with_log(Some(&mut log)).unwrap();
+        let _k = asm.compile_interpreter_logged(&mut log).unwrap();
 
         let warnings: Vec<_> = log
             .events()
@@ -586,7 +586,7 @@ mod tests {
             engines.push(Engine::PureNative(Provenance::Auto));
         }
         for engine in engines {
-            let outcome = build().compile_with(engine);
+            let outcome = build().compile(engine);
             let err = match outcome {
                 Err(e) => e.to_string(),
                 Ok(_) => panic!("{engine}: strict must refuse a cycle-fed config wire"),
@@ -606,7 +606,7 @@ mod tests {
         let mut asm = build();
         asm.set_strict(false);
         assert!(
-            asm.compile_with(Engine::Interpreter(crate::JitMode::Auto))
+            asm.compile(Engine::Interpreter(crate::JitMode::Auto))
                 .is_ok()
         );
     }
@@ -630,7 +630,7 @@ mod tests {
         asm.add_output("result", WireRef::node("test_node"));
 
         let mut log = CompileEventLog::new();
-        let _k = asm.compile_with_log(Some(&mut log)).unwrap();
+        let _k = asm.compile_interpreter_logged(&mut log).unwrap();
 
         let warnings: Vec<_> = log
             .events()
@@ -667,7 +667,7 @@ mod tests {
         asm.add_output("result", WireRef::node("test_node"));
 
         let mut log = CompileEventLog::new();
-        let _k = asm.compile_with_log(Some(&mut log)).unwrap();
+        let _k = asm.compile_interpreter_logged(&mut log).unwrap();
 
         let warnings: Vec<_> = log
             .events()
@@ -718,7 +718,7 @@ mod tests {
         asm.add_output("result", WireRef::node("outer"));
 
         let mut log = CompileEventLog::new();
-        let _k = asm.compile_with_log(Some(&mut log)).unwrap();
+        let _k = asm.compile_interpreter_logged(&mut log).unwrap();
 
         // inner's config wire from constant is fine. outer's config wire
         // from init-time inner output is also fine.
@@ -770,7 +770,7 @@ mod tests {
         asm.add_output("result", WireRef::node("outer"));
 
         let mut log = CompileEventLog::new();
-        let _k = asm.compile_with_log(Some(&mut log)).unwrap();
+        let _k = asm.compile_interpreter_logged(&mut log).unwrap();
 
         let warnings: Vec<_> = log
             .events()

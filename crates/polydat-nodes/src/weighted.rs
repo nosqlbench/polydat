@@ -819,8 +819,12 @@ mod tests {
             result := dynamic_weighted_select(hash(cycle), spec)
         "#;
         let mut log = CompileEventLog::new();
-        let _k =
-            polydat::dsl::compile::compile_polydat_interpreter_with_log(source, &mut log).unwrap();
+        let _k = polydat::dsl::compile::compile_interpreter_logged(
+            source,
+            &polydat::dsl::compile::CompileOptions::default(),
+            &mut log,
+        )
+        .unwrap();
 
         let warnings: Vec<_> = log
             .events()
@@ -847,8 +851,12 @@ mod tests {
             result := dynamic_weighted_select(hash(cycle), spec)
         "#;
         let mut log = CompileEventLog::new();
-        let _k =
-            polydat::dsl::compile::compile_polydat_interpreter_with_log(source, &mut log).unwrap();
+        let _k = polydat::dsl::compile::compile_interpreter_logged(
+            source,
+            &polydat::dsl::compile::CompileOptions::default(),
+            &mut log,
+        )
+        .unwrap();
 
         let warnings: Vec<_> = log
             .events()
@@ -898,7 +906,7 @@ mod tests {
 
         // Non-strict compile: should succeed with warning
         let mut log = CompileEventLog::new();
-        let _kernel = asm.compile_with_log(Some(&mut log)).unwrap();
+        let _kernel = asm.compile_interpreter_logged(&mut log).unwrap();
         let warnings: Vec<_> = log
             .events()
             .iter()
@@ -931,7 +939,7 @@ mod tests {
         asm2.add_output("result", WireRef::node("dws"));
 
         asm2.set_strict(true);
-        let result = asm2.compile();
+        let result = asm2.compile_interpreter();
         assert!(
             result.is_err(),
             "strict mode should reject cycle-time config wire"

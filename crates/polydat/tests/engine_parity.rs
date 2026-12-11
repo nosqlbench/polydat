@@ -20,8 +20,8 @@
 
 use super::common;
 
-use polydat::dsl::compile::compile_polydat_to_assembler;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::compile;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 use std::path::Path;
 
@@ -51,10 +51,11 @@ fn outcome<T>(r: std::thread::Result<Result<T, String>>) -> (&'static str, Strin
 /// reads every output, as a host would.
 fn row(src: &str) -> [(&'static str, String); 4] {
     let p1 = outcome(std::panic::catch_unwind(|| {
-        let mut asm = compile_polydat_to_assembler(src).map_err(|e| e.to_string())?;
+        let mut asm =
+            compile_to_assembler(src, &CompileOptions::default()).map_err(|e| e.to_string())?;
         asm.set_jit_mode(polydat::JitMode::Off);
-        let mut k = asm.compile().map_err(|e| e.to_string())?;
-        k.set_inputs(&[3]);
+        let mut k = asm.compile_interpreter().map_err(|e| e.to_string())?;
+        k.put_coordinates(&[3]);
         let outs: Vec<String> = k.output_names().iter().map(|s| s.to_string()).collect();
         for o in &outs {
             let _ = k.pull_ref(o);
@@ -62,38 +63,38 @@ fn row(src: &str) -> [(&'static str, String); 4] {
         Ok::<(), String>(())
     }));
     let p2 = outcome(std::panic::catch_unwind(|| {
-        let mut k = compile_polydat_to_assembler(src)
+        let mut k = compile_to_assembler(src, &CompileOptions::default())
             .map_err(|e| e.to_string())?
             .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
             .map_err(|_| "no closure form for some node".to_string())?;
-        k.eval_at(&[3]);
+        k.eval_coords(&[3]);
         let outs: Vec<String> = k.output_names().iter().map(|s| s.to_string()).collect();
         for o in &outs {
-            let _ = k.get_value(o);
+            let _ = k.output_value(o);
         }
         Ok::<(), String>(())
     }));
     let p3 = outcome(std::panic::catch_unwind(|| {
-        let mut k = compile_polydat_to_assembler(src)
+        let mut k = compile_to_assembler(src, &CompileOptions::default())
             .map_err(|e| e.to_string())?
             .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
             .map_err(|e| e.to_string())?;
-        k.eval_at(&[3]);
+        k.eval_coords(&[3]);
         let outs: Vec<String> = k.output_names().iter().map(|s| s.to_string()).collect();
         for o in &outs {
-            let _ = k.get_value(o);
+            let _ = k.output_value(o);
         }
         Ok::<(), String>(())
     }));
     let pure = outcome(std::panic::catch_unwind(|| {
-        let mut k = compile_polydat_to_assembler(src)
+        let mut k = compile_to_assembler(src, &CompileOptions::default())
             .map_err(|e| e.to_string())?
             .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
             .map_err(|e| e.to_string())?;
-        k.eval_at(&[3]);
+        k.eval_coords(&[3]);
         let outs: Vec<String> = k.output_names().iter().map(|s| s.to_string()).collect();
         for o in &outs {
-            let _ = k.get_value(o);
+            let _ = k.output_value(o);
         }
         Ok::<(), String>(())
     }));
@@ -172,11 +173,11 @@ fn the_engines_agree_on_every_node() {
     let cycles: [u64; 3] = [3, 4, 11];
     let mut disagreements = Vec::new();
     for (name, src) in common::coverage_cases::programs() {
-        let Ok(mut asm) = compile_polydat_to_assembler(&src) else {
+        let Ok(mut asm) = compile_to_assembler(&src, &CompileOptions::default()) else {
             continue;
         };
         asm.set_jit_mode(polydat::JitMode::Off);
-        let Ok(mut p1) = asm.compile() else {
+        let Ok(mut p1) = asm.compile_interpreter() else {
             continue;
         };
         let program = p1.program();
@@ -189,15 +190,15 @@ fn the_engines_agree_on_every_node() {
             continue;
         }
         let outs: Vec<String> = p1.output_names().iter().map(|s| s.to_string()).collect();
-        let mut p2 = compile_polydat_to_assembler(&src)
+        let mut p2 = compile_to_assembler(&src, &CompileOptions::default())
             .unwrap()
             .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
             .ok();
-        let mut p3 = compile_polydat_to_assembler(&src)
+        let mut p3 = compile_to_assembler(&src, &CompileOptions::default())
             .unwrap()
             .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
             .ok();
-        let mut pure = compile_polydat_to_assembler(&src)
+        let mut pure = compile_to_assembler(&src, &CompileOptions::default())
             .unwrap()
             .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
             .ok();
@@ -207,7 +208,7 @@ fn the_engines_agree_on_every_node() {
             // fails too must fail with the same message, location
             // aside (the matrix pins the failures at cycle 3).
             let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                p1.set_inputs(&[c]);
+                p1.put_coordinates(&[c]);
                 outs.iter()
                     .map(|o| p1.pull_ref(o).clone())
                     .collect::<Vec<Value>>()
@@ -216,22 +217,22 @@ fn the_engines_agree_on_every_node() {
             let mut got: Vec<(&str, Result<Vec<Value>, String>)> = Vec::new();
             if let Some(k) = p2.as_mut() {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    k.eval_at(&[c]);
-                    outs.iter().map(|o| k.get_value(o)).collect::<Vec<_>>()
+                    k.eval_coords(&[c]);
+                    outs.iter().map(|o| k.output_value(o)).collect::<Vec<_>>()
                 }));
                 got.push(("P2", r.map_err(payload_text)));
             }
             if let Some(k) = p3.as_mut() {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    k.eval_at(&[c]);
-                    outs.iter().map(|o| k.get_value(o)).collect::<Vec<_>>()
+                    k.eval_coords(&[c]);
+                    outs.iter().map(|o| k.output_value(o)).collect::<Vec<_>>()
                 }));
                 got.push(("P3", r.map_err(payload_text)));
             }
             if let Some(k) = pure.as_mut() {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    k.eval_at(&[c]);
-                    outs.iter().map(|o| k.get_value(o)).collect::<Vec<_>>()
+                    k.eval_coords(&[c]);
+                    outs.iter().map(|o| k.output_value(o)).collect::<Vec<_>>()
                 }));
                 got.push(("pure", r.map_err(payload_text)));
             }
@@ -296,21 +297,33 @@ fn nondeterministic_and_side_channel_nodes_run_alike_on_pure_native_code() {
     let mut kernels: Vec<(&str, Box<dyn Kernel>)> = vec![
         (
             "interpreter",
-            compile_polydat_with(src, Engine::Interpreter(JitMode::Off)).unwrap(),
+            compile(
+                src,
+                &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+            )
+            .unwrap(),
         ),
         (
             "closures",
-            compile_polydat_with(src, Engine::Closures(Provenance::PushPull)).unwrap(),
+            compile(
+                src,
+                &CompileOptions::default().engine(Engine::Closures(Provenance::PushPull)),
+            )
+            .unwrap(),
         ),
         (
             "native",
-            compile_polydat_with(src, Engine::Native(Provenance::PushPull)).unwrap(),
+            compile(
+                src,
+                &CompileOptions::default().engine(Engine::Native(Provenance::PushPull)),
+            )
+            .unwrap(),
         ),
         (
             "pure native",
             // Already a box, and `SlotKernel` extends `Kernel`, so it
             // upcasts here rather than needing a second one.
-            compile_polydat_to_assembler(src)
+            compile_to_assembler(src, &CompileOptions::default())
                 .unwrap()
                 .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
                 .expect("pure native code runs a counter and a side channel"),
@@ -325,7 +338,7 @@ fn nondeterministic_and_side_channel_nodes_run_alike_on_pure_native_code() {
         let _ = polydat::library::emit::take_rows();
         let mut seen = Vec::new();
         for &c in &writes {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             k.eval();
             let n = k.pull("n").as_u64();
             let line = k.pull("line").as_str().to_string();
@@ -587,9 +600,10 @@ fn the_128_bit_carriers_agree_on_every_engine() {
             let mut p1 = {
                 let mut asm = build(signed);
                 asm.set_jit_mode(JitMode::Off);
-                asm.compile().expect("the interpreter builds it")
+                asm.compile_interpreter()
+                    .expect("the interpreter builds it")
             };
-            p1.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
             let want: Vec<Value> = outs.iter().map(|o| p1.pull(o)).collect();
             // The round trip and the carrier itself, so the test also
             // states what the value is rather than only that the
@@ -613,10 +627,10 @@ fn the_128_bit_carriers_agree_on_every_engine() {
                     continue;
                 };
                 built.insert(format!("{engine:?}"));
-                k.eval_at(&[cycle]);
+                k.eval_coords(&[cycle]);
                 for (i, o) in outs.iter().enumerate() {
                     assert_eq!(
-                        k.get_value(o),
+                        k.output_value(o),
                         want[i],
                         "{engine:?} disagrees on {o}, signed={signed}, cycle={cycle}"
                     );
@@ -646,8 +660,9 @@ fn the_128_bit_carriers_agree_on_every_engine() {
 /// "P1 interpreter".
 #[test]
 fn a_slot_kit_node_reports_the_tier_it_runs_on() {
-    let k = polydat::dsl::compile_polydat_interpreter(
+    let k = polydat::dsl::compile_interpreter(
         "input cycle: u64\ntext := printf(\"n=%d\", cycle)\n",
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile");
     let program = k.program();
@@ -683,7 +698,7 @@ fn a_slot_kit_node_reports_the_tier_it_runs_on() {
 /// it is added.
 #[test]
 fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
-    use polydat::dsl::compile::compile_polydat_with;
+    use polydat::dsl::compile::compile;
     use polydat::dsl::registry;
     use polydat::{Engine, JitMode, KernelError, Provenance};
 
@@ -743,14 +758,14 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
     for (name, identity) in variadics {
         let src = format!("input cycle: u64\nout := {name}()\n");
         for engine in &engines {
-            let mut k = match compile_polydat_with(&src, *engine) {
+            let mut k = match compile(&src, &CompileOptions::default().engine(*engine)) {
                 Ok(k) => k,
                 Err(KernelError::Refused { .. }) => continue,
                 // A variadic that refuses zero wires refuses it on
                 // every engine; that is the arity rule, not this one.
                 Err(_) => break,
             };
-            k.set_inputs(&[1]);
+            k.put_coordinates(&[1]);
             assert_eq!(
                 k.pull("out"),
                 identity,
@@ -761,7 +776,7 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
     for name in at_least_one {
         let src = format!("input cycle: u64\nout := {name}()\n");
         for engine in &engines {
-            match compile_polydat_with(&src, *engine) {
+            match compile(&src, &CompileOptions::default().engine(*engine)) {
                 Ok(_) => panic!("{name}() built on {engine}, below its declared minimum"),
                 Err(e) => assert!(
                     e.to_string().contains(&format!("`{name}` takes at least")),
@@ -779,7 +794,7 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
 /// compiled engine handed the register back as its low limb.
 #[test]
 fn every_carrier_passes_through_a_polymorphic_node_on_every_engine() {
-    use polydat::dsl::compile::compile_polydat_with;
+    use polydat::dsl::compile::compile;
     use polydat::{Engine, JitMode, Provenance};
     let producers = [
         "reg_splat_f64(cycle)",
@@ -792,9 +807,12 @@ fn every_carrier_passes_through_a_polymorphic_node_on_every_engine() {
     for p in producers {
         let src = format!("input cycle: u64\nv := {p}\nout := log_warn(v)\n");
         let want = {
-            let mut k = compile_polydat_with(&src, Engine::Interpreter(JitMode::Off))
-                .unwrap_or_else(|e| panic!("{p}: {e}"));
-            k.set_inputs(&[7]);
+            let mut k = compile(
+                &src,
+                &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+            )
+            .unwrap_or_else(|e| panic!("{p}: {e}"));
+            k.put_coordinates(&[7]);
             k.pull("out")
         };
         for engine in [
@@ -805,8 +823,8 @@ fn every_carrier_passes_through_a_polymorphic_node_on_every_engine() {
             Engine::Native(Provenance::Auto),
             Engine::PureNative(Provenance::Raw),
         ] {
-            let mut k = compile_polydat_with(&src, engine).unwrap();
-            k.set_inputs(&[7]);
+            let mut k = compile(&src, &CompileOptions::default().engine(engine)).unwrap();
+            k.put_coordinates(&[7]);
             let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("out")))
                 .map_err(payload_text);
             assert_eq!(got, Ok(want.clone()), "{p} on {engine}");
@@ -926,17 +944,18 @@ fn a_fresh_kernel_reads_a_counter_from_its_start_on_every_engine() {
             n := counter(7)\n\
         }\n";
     for engine in every_engine_and_mode() {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         let mut seen = Vec::new();
         for c in 0..3u64 {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             seen.push(k.pull("k").as_u64());
         }
         assert_eq!(seen, [100, 101, 102], "the build's kernel on {engine}");
         let program = k.into_program();
         let mut fresh = std::sync::Arc::clone(&program).create_kernel();
         let mut other = program.create_kernel();
-        fresh.set_inputs(&[0]);
+        fresh.put_coordinates(&[0]);
         // The count is the program's (`counter` keeps it in its node,
         // which every kernel of the program shares), so a created kernel
         // goes on from the last value read, and making it took none.
@@ -945,7 +964,7 @@ fn a_fresh_kernel_reads_a_counter_from_its_start_on_every_engine() {
             103,
             "a created kernel on {engine}"
         );
-        other.set_inputs(&[0]);
+        other.put_coordinates(&[0]);
         assert_eq!(
             other.pull("k").as_u64(),
             104,
@@ -977,7 +996,7 @@ fn a_fresh_kernel_reads_a_counter_from_its_start_on_every_engine() {
 /// every engine (engines.md §3.1). Pure native's unset-extern trap is
 /// the one runtime exception engines.md §8 names.
 fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
-    use polydat::dsl::compile::{compile_polydat_interpreter, compile_polydat_with};
+    use polydat::dsl::compile::{compile, compile_interpreter};
     use polydat::{Engine, JitMode, KernelError, Provenance};
 
     type Read = Result<Vec<polydat::ast::Value>, String>;
@@ -985,7 +1004,7 @@ fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
     // panicked is not trusted for the next input, so the caller rebuilds.
     fn read(k: &mut dyn polydat::Kernel, names: &[String], c: u64) -> Read {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             names.iter().map(|n| k.pull(n)).collect::<Vec<_>>()
         }))
         .map_err(payload_text)
@@ -1006,7 +1025,7 @@ fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
     }
     let mut findings = Vec::new();
     let mut compared = 0usize;
-    let Ok(probe) = compile_polydat_interpreter(src) else {
+    let Ok(probe) = compile_interpreter(src, &CompileOptions::default()) else {
         return (findings, compared);
     };
     // Values are compared exactly when the program is deterministic, or
@@ -1015,7 +1034,7 @@ fn engine_disagreements(src: &str, inputs: &[u64]) -> (Vec<String>, usize) {
     let exact = probe.program().is_deterministic() || is_counter_program(src);
     let names: Vec<String> = polydat::Kernel::output_names(&probe);
 
-    let build = |e: Engine| compile_polydat_with(src, e);
+    let build = |e: Engine| compile(src, &CompileOptions::default().engine(e));
     let Ok(mut oracle) = build(Engine::Interpreter(JitMode::Off)) else {
         return (findings, compared);
     };
@@ -1208,7 +1227,7 @@ fn a_constant_outside_its_node_s_contract_is_refused_at_build() {
             Engine::Native(Provenance::Raw),
             Engine::PureNative(Provenance::Raw),
         ] {
-            let err = compile_polydat_with(&src, engine)
+            let err = compile(&src, &CompileOptions::default().engine(engine))
                 .err()
                 .unwrap_or_else(|| panic!("{call} built on {engine}"))
                 .to_string();
@@ -1226,7 +1245,7 @@ fn a_constant_outside_its_node_s_contract_is_refused_at_build() {
 /// advance, on each pull of `a`, a counter nothing had asked for.
 #[test]
 fn a_pull_runs_its_own_cone_and_nothing_else_on_every_engine() {
-    use polydat::dsl::compile::compile_polydat_with;
+    use polydat::dsl::compile::compile;
     use polydat::{Engine, JitMode, Provenance};
     let src = "input cycle: u64\na := hash(cycle)\nn := counter()\n";
     for engine in [
@@ -1239,12 +1258,12 @@ fn a_pull_runs_its_own_cone_and_nothing_else_on_every_engine() {
         Engine::PureNative(Provenance::Raw),
         Engine::PureNative(Provenance::PushPull),
     ] {
-        let mut k = compile_polydat_with(src, engine).unwrap();
+        let mut k = compile(src, &CompileOptions::default().engine(engine)).unwrap();
         for c in 0..5u64 {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let _ = k.pull("a");
         }
-        k.set_inputs(&[5]);
+        k.put_coordinates(&[5]);
         assert_eq!(
             k.pull("n"),
             polydat::ast::Value::U64(0),
@@ -1261,7 +1280,7 @@ fn a_pull_runs_its_own_cone_and_nothing_else_on_every_engine() {
 #[cfg(feature = "jit")]
 #[test]
 fn independent_chains_are_separate_native_segments() {
-    use polydat::dsl::compile::compile_polydat_with;
+    use polydat::dsl::compile::compile;
     use polydat::{Engine, Provenance};
     let src = "input cycle: u64\n\
                a1 := hash(cycle)\nb1 := hash(cycle)\nc1 := hash(cycle)\n\
@@ -1272,12 +1291,18 @@ fn independent_chains_are_separate_native_segments() {
     // cancels out: each further chain is one further segment.
     let one = "input cycle: u64\na1 := hash(cycle)\na2 := hash(a1)\na3 := hash(a2)\n";
     for provenance in [Provenance::Raw, Provenance::PushPull] {
-        let plan = compile_polydat_with(src, Engine::Native(provenance))
-            .unwrap()
-            .plan();
-        let base = compile_polydat_with(one, Engine::Native(provenance))
-            .unwrap()
-            .plan();
+        let plan = compile(
+            src,
+            &CompileOptions::default().engine(Engine::Native(provenance)),
+        )
+        .unwrap()
+        .plan();
+        let base = compile(
+            one,
+            &CompileOptions::default().engine(Engine::Native(provenance)),
+        )
+        .unwrap()
+        .plan();
         assert_eq!(
             (plan.native_segments, plan.closure_steps),
             (base.native_segments + 2, 0),
@@ -1292,11 +1317,15 @@ fn independent_chains_are_separate_native_segments() {
         Engine::PureNative(Provenance::Raw),
         Engine::PureNative(Provenance::PushPull),
     ] {
-        let mut want = compile_polydat_with(src, Engine::Closures(Provenance::Raw)).unwrap();
-        let mut k = compile_polydat_with(src, engine).unwrap();
+        let mut want = compile(
+            src,
+            &CompileOptions::default().engine(Engine::Closures(Provenance::Raw)),
+        )
+        .unwrap();
+        let mut k = compile(src, &CompileOptions::default().engine(engine)).unwrap();
         for c in 0..6u64 {
-            want.set_inputs(&[c]);
-            k.set_inputs(&[c]);
+            want.put_coordinates(&[c]);
+            k.put_coordinates(&[c]);
             for name in ["c3", "a1", "b3", "a3", "c2"] {
                 assert_eq!(k.pull(name), want.pull(name), "{engine}: {name} at {c}");
             }
@@ -1304,14 +1333,14 @@ fn independent_chains_are_separate_native_segments() {
     }
 }
 
-/// `set_inputs` writes the coordinates and nothing past them: a longer
+/// `put_coordinates` writes the coordinates and nothing past them: a longer
 /// slice than the program has coordinates leaves its externs alone, on
 /// every engine. The extra value never lands in the first extern on the
 /// interpreter, nor in the extern's slots on the compiled engines, where
 /// a by-reference extern keeps a pointer.
 #[test]
-fn set_inputs_never_reaches_past_the_coordinates() {
-    use polydat::dsl::compile::compile_polydat_with;
+fn put_coordinates_never_reaches_past_the_coordinates() {
+    use polydat::dsl::compile::compile;
     use polydat::{Engine, JitMode, Provenance};
     let src = "extern n: u64 = 7\nextern s: str = \"text\"\nout := n\nlabel := \"{s}\"\n";
     let mut engines = vec![
@@ -1325,12 +1354,12 @@ fn set_inputs_never_reaches_past_the_coordinates() {
         engines.push(Engine::Native(Provenance::PushPull));
     }
     for engine in engines {
-        let mut k = compile_polydat_with(src, engine).unwrap();
+        let mut k = compile(src, &CompileOptions::default().engine(engine)).unwrap();
         // More values than the program has coordinates is refused, with
         // nothing written: no value reaches an extern, and none is
         // dropped silently.
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            k.set_inputs(&[99, 98, 97]);
+            k.put_coordinates(&[99, 98, 97]);
         }))
         .expect_err("a list longer than the coordinates");
         let text = refused
@@ -1338,7 +1367,7 @@ fn set_inputs_never_reaches_past_the_coordinates() {
             .cloned()
             .unwrap_or_default();
         assert!(
-            text.contains("set_inputs: 3 values for 0 coordinate slot(s)"),
+            text.contains("put_coordinates: 3 values for 0 coordinate slot(s)"),
             "{engine}: {text}"
         );
         assert_eq!(k.pull("out"), polydat::ast::Value::U64(7), "{engine}");

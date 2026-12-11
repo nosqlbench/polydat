@@ -165,7 +165,7 @@ Two cycles per activation, showing the hierarchy each slice starts from:
 
 ```text
 $ polydat run toy_test_definition.polydat --cycles 2 --emit map \
-    --outputs phase,interval_ms,row,tenant,device,reading,ts,status
+    --emit-outputs phase,interval_ms,row,tenant,device,reading,ts,status
 traversal 0: for flow  (16 activations)
 phase=load interval_ms=1000 row=0 tenant=0 device=0 reading=0 ts=1700000000000 status=ok
 phase=load interval_ms=1000 row=1 tenant=1 device=0 reading=0 ts=1700000000000 status=ok
@@ -198,7 +198,7 @@ The load statement includes that document inline. Here is one
 activation's statement as a CSV row:
 
 ```text
-$ polydat run toy_test_definition.polydat --cycles 1 --emit csv --outputs phase,stmt -q
+$ polydat run toy_test_definition.polydat --cycles 1 --emit csv --emit-outputs phase,stmt -q
 phase,stmt
 load,"INSERT INTO toy.readings (tenant_id, device_id, ts, doc) VALUES (607535, 'd9ac876f-bb3a-4bc7-b9f8-382893178079', 1700000000000, '{
     ""meta"": { ""schema"": 3, ""source"": ""polydat"", ""units"": { ""temp"": ""C"", ""rh"": ""%"" } },
@@ -212,7 +212,7 @@ extern declarations before compiling, and nothing else in the file
 changes:
 
 ```text
-$ polydat run toy_test_definition.polydat base_epoch_ms=5 rows_total=400 --cycles 1 --emit map --outputs row,ts -q
+$ polydat run toy_test_definition.polydat base_epoch_ms=5 rows_total=400 --cycles 1 --emit map --emit-outputs row,ts -q
 row=0 ts=5
 row=100 ts=5
 row=200 ts=5

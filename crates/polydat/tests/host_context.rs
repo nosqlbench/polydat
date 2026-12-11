@@ -17,9 +17,7 @@ use std::sync::Arc;
 
 use polydat::ast::{NodeMeta, PolydatNode, Port, PortType, Purity, Slot, SlotType, Value};
 use polydat::compile::assembly::WireRef;
-use polydat::dsl::compile::{
-    CompileOptions, compile_polydat_interpreter_with_options, compile_polydat_with_engine,
-};
+use polydat::dsl::compile::{CompileOptions, compile, compile_interpreter};
 use polydat::dsl::factory::{BuildContext, ConstArg};
 use polydat::dsl::registry::{FuncCategory, FuncSig, NodeRegistration, ParamSpec};
 use polydat::dsl::stub::{ExprStub, GraphMatter, ScopedExpr};
@@ -172,13 +170,10 @@ fn scope_holding(key: &'static str, value: u64) -> ResourceScope {
 }
 
 fn interpreter(src: &str, resources: Option<ResourceScope>) -> Box<dyn Kernel> {
-    let options = CompileOptions {
-        resources,
-        ..CompileOptions::default()
-    };
+    let mut options = CompileOptions::default();
+    options.resources = resources;
     Box::new(
-        compile_polydat_interpreter_with_options(src, &options, None)
-            .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}")),
+        compile_interpreter(src, &options).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}")),
     )
 }
 
@@ -307,7 +302,7 @@ fn a_subscope_reads_through_its_parents_accessor() {
     matter.bind(ExprStub::parse("__r", "host_resource(\"session\")").expect("parse"));
     let mut child = ScopedExpr::bind(parent.as_ref(), "__r", matter).expect("bind");
     assert!(child.kernel().resources().same_scope(parent.resources()));
-    assert_eq!(child.eval(), Value::U64(9));
+    assert_eq!(child.pull(), Value::U64(9));
 }
 
 #[test]
@@ -395,11 +390,8 @@ fn every_engine_carries_the_trees_scope_to_its_children() {
     }
     for engine in engines {
         let scope = ResourceScope::new();
-        let options = CompileOptions {
-            resources: Some(scope.clone()),
-            ..CompileOptions::default()
-        };
-        let mut k = polydat::dsl::compile::compile_polydat_with_engine(src, engine, &options, None)
+        let options = CompileOptions::default().resources(scope.clone());
+        let mut k = polydat::dsl::compile::compile(src, &options.clone().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert!(k.resources().same_scope(&scope), "{engine}: root");
         assert!(k.fork().resources().same_scope(&scope), "{engine}: fork");
@@ -523,12 +515,9 @@ fn four_engines() -> Vec<Engine> {
 }
 
 fn compile_on(src: &str, engine: Engine, resources: Option<ResourceScope>) -> Box<dyn Kernel> {
-    let options = CompileOptions {
-        resources,
-        ..CompileOptions::default()
-    };
-    compile_polydat_with_engine(src, engine, &options, None)
-        .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
+    let mut options = CompileOptions::default();
+    options.resources = resources;
+    compile(src, &options.clone().engine(engine)).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
 }
 
 #[test]
@@ -536,10 +525,10 @@ fn a_macro_node_captures_its_binding_on_every_engine() {
     let src = "input cycle: u64\nrate_adj := macro_control_set(\"rate\", cycle)\n";
     for engine in four_engines() {
         let mut k = compile_on(src, engine, None);
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         assert_eq!(text(k.as_mut(), "rate_adj"), "rate_adj:rate=3", "{engine}");
         let mut forked = k.fork();
-        forked.set_inputs(&[4]);
+        forked.put_coordinates(&[4]);
         assert_eq!(
             text(forked.as_mut(), "rate_adj"),
             "rate_adj:rate=4",
@@ -553,7 +542,7 @@ fn a_nested_macro_node_captures_the_whole_chain_on_every_engine() {
     let src = "input cycle: u64\nouter := macro_control_tag(macro_control_set(\"rate\", cycle))\n";
     for engine in four_engines() {
         let mut k = compile_on(src, engine, None);
-        k.set_inputs(&[5]);
+        k.put_coordinates(&[5]);
         let got = text(k.as_mut(), "outer");
         let inner = got
             .strip_prefix("outer<")
@@ -581,7 +570,7 @@ fn a_macro_node_looks_its_resource_up_when_it_evaluates_on_every_engine() {
         late.resources()
             .install(Arc::new(Sessions("cluster-a", 23)))
             .unwrap_or_else(|_| panic!("{engine}: the tree had no accessor"));
-        late.set_inputs(&[1]);
+        late.put_coordinates(&[1]);
         assert_eq!(late.pull("session"), Value::U64(23), "{engine}: installed");
     }
 }

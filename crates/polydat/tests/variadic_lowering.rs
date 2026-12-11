@@ -15,7 +15,7 @@
 
 use polydat::JitMode;
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 
@@ -23,9 +23,11 @@ use polydat::kernel::PolydatKernel;
 const REF_NATIVE: bool = true;
 
 fn kernel(src: &str, mode: JitMode) -> PolydatKernel {
-    let mut asm = compile_polydat_to_assembler(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut asm = compile_to_assembler(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     asm.set_jit_mode(mode);
-    asm.compile().unwrap_or_else(|e| panic!("{e}\n{src}"))
+    asm.compile_interpreter()
+        .unwrap_or_else(|e| panic!("{e}\n{src}"))
 }
 
 fn cones(k: &PolydatKernel) -> Vec<String> {
@@ -69,8 +71,8 @@ fn agree(
         );
     }
     for c in 0..cycles {
-        p1.set_inputs(&[c]);
-        p3.set_inputs(&[c]);
+        p1.put_coordinates(&[c]);
+        p3.put_coordinates(&[c]);
         for out in outputs {
             let a = p1.pull_ref(out).clone();
             let b = p3.pull_ref(out).clone();
@@ -97,11 +99,14 @@ fn pure_agrees(src: &str, outputs: &[&str], cycles: u64) {
     let mut p1 = kernel(src, JitMode::Off);
     for mode in [Provenance::PushPull, Provenance::Raw] {
         let engine = Engine::PureNative(mode);
-        let mut pure = polydat::dsl::compile::compile_polydat_with(src, engine)
-            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut pure = polydat::dsl::compile::compile(
+            src,
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for c in 0..cycles {
-            p1.set_inputs(&[c]);
-            pure.set_inputs(&[c]);
+            p1.put_coordinates(&[c]);
+            pure.put_coordinates(&[c]);
             for out in outputs {
                 assert_eq!(
                     Kernel::pull(pure.as_mut(), out).to_display_string(),
@@ -159,7 +164,7 @@ fn json_constructors_lower_and_agree() {
         "{WIRES}obj := json_object(json_with(\"id\", h), json_with(\"name\", s), json_with(\"ok\", b))\nt := json_to_str(obj)\n"
     );
     let mut p3 = agree(&src, &["obj", "t"], 6, &["json_object", "json_with"], &[]);
-    p3.set_inputs(&[3]);
+    p3.put_coordinates(&[3]);
     let obj = p3.pull_ref("obj").clone();
     assert!(matches!(obj, Value::Json(_)));
     assert!(obj.to_display_string().contains("\"name\""));
@@ -183,23 +188,23 @@ fn value_port_nodes_join_a_cone_only_behind_a_member() {
 #[test]
 fn value_port_nodes_agree_on_the_hybrid_kernel() {
     let src = "input cycle: u64\nh := hash(cycle)\nj := to_json(h)\nt := json_text(j)\ns := printf(\"{}/{:x}\", h, h)\n";
-    let mut k = compile_polydat_to_assembler(src)
+    let mut k = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
     let mut p1 = kernel(src, JitMode::Off);
     for c in 0..20u64 {
-        k.eval_at(&[c]);
-        p1.set_inputs(&[c]);
+        k.eval_coords(&[c]);
+        p1.put_coordinates(&[c]);
         assert_eq!(
-            k.get_value("j").to_display_string(),
+            k.output_value("j").to_display_string(),
             p1.pull_ref("j").to_display_string()
         );
         assert_eq!(
-            k.get_value("t").to_display_string(),
+            k.output_value("t").to_display_string(),
             p1.pull_ref("t").to_display_string()
         );
-        assert_eq!(k.get_value("s").as_str(), p1.pull_ref("s").as_str());
+        assert_eq!(k.output_value("s").as_str(), p1.pull_ref("s").as_str());
     }
 }
 
@@ -253,7 +258,7 @@ fn a_tile_with_a_projection_renders_natively_and_agrees() {
 fn a_projection_body_with_cones_renders_inside_a_render() {
     let src = "input cycle: u64\nh := hash(cycle)\ns := __u64_to_string(h)\ntile t : json := {\"h\": ${h}, \"xs\": [@for k in 1..4 sep \",\" { {\"k\": ${k}, \"hk\": ${hash(k)}, \"s\": ${__u64_to_string(hash(k))}, \"outer\": ${s}} }]}\n";
     let mut p3 = agree(src, &["t"], 5, &["tile_render"], &[]);
-    p3.set_inputs(&[2]);
+    p3.put_coordinates(&[2]);
     let text = p3.pull_ref("t").to_display_string();
     assert!(text.contains("\"hk\":"), "{text}");
     pure_agrees(src, &["t"], 5);
@@ -265,15 +270,15 @@ fn a_projection_body_with_cones_renders_inside_a_render() {
 #[test]
 fn a_projection_tile_renders_on_the_hybrid_kernel() {
     let src = "input cycle: u64\nh := hash(cycle)\ntile t : text := \"${h}: @for k in 1..3 sep \\\"-\\\" {${hash(k)}}\"\n";
-    let mut k = compile_polydat_to_assembler(src)
+    let mut k = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
     let mut p1 = kernel(src, JitMode::Off);
     for c in 0..6u64 {
-        k.eval_at(&[c]);
-        p1.set_inputs(&[c]);
-        assert_eq!(k.get_value("t").as_str(), p1.pull_ref("t").as_str());
+        k.eval_coords(&[c]);
+        p1.put_coordinates(&[c]);
+        assert_eq!(k.output_value("t").as_str(), p1.pull_ref("t").as_str());
     }
 }
 
@@ -283,15 +288,15 @@ fn a_projection_tile_renders_on_the_hybrid_kernel() {
 #[test]
 fn a_pure_native_kernel_carries_a_reference_output() {
     let src = "input cycle: u64\nh := hash(cycle)\ns := __u64_to_string(h)\n";
-    let mut pure = compile_polydat_to_assembler(src)
+    let mut pure = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
         .expect("a string output runs as a slot call in native code");
     let mut p1 = kernel(src, JitMode::Off);
     for c in [3u64, 4, 4, 5] {
-        pure.eval_at(&[c]);
-        p1.set_inputs(&[c]);
-        assert_eq!(pure.get_value("s").as_str(), p1.pull_ref("s").as_str());
+        pure.eval_coords(&[c]);
+        p1.put_coordinates(&[c]);
+        assert_eq!(pure.output_value("s").as_str(), p1.pull_ref("s").as_str());
     }
 }
 
@@ -301,23 +306,23 @@ fn a_pure_native_kernel_carries_a_reference_output() {
 #[test]
 fn a_hybrid_kernels_string_output_is_owned_by_its_step() {
     let src = "input cycle: u64\nh := hash(cycle)\ns := __u64_to_string(h)\nn := __str_to_u64(s)\n";
-    let mut hy = compile_polydat_to_assembler(src)
+    let mut hy = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
     let mut p1 = kernel(src, JitMode::Off);
     let want: Vec<u64> = (1..500u64)
         .map(|c| {
-            p1.set_inputs(&[c]);
+            p1.put_coordinates(&[c]);
             p1.pull_ref("n").as_u64()
         })
         .collect();
     let mut kept = None;
     for c in 1..500u64 {
         let mut n = polydat::SlotReader::bind(hy.as_mut(), &["n"]).unwrap();
-        n.eval(&[c]);
+        n.eval_coords(&[c]);
         assert_eq!(n.word_at(0), want[(c - 1) as usize]);
-        let s = hy.get_value("s");
+        let s = hy.output_value("s");
         assert_eq!(s.as_str(), want[(c - 1) as usize].to_string());
         if c == 100 {
             kept = Some(s);
@@ -328,5 +333,7 @@ fn a_hybrid_kernels_string_output_is_owned_by_its_step() {
         want[99].to_string(),
         "a value read earlier is the reader's own"
     );
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hy.get("s"))).is_err());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hy.output_word("s"))).is_err()
+    );
 }

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use polydat_core::ast::Value;
-use polydat_core::dsl::compile::compile_polydat_to_assembler;
+use polydat_core::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat_core::{Engine, JitMode, Provenance};
 use vectordata::binding::{BindType, Layout, LayoutSource, Nullability};
 use vectordata::formats::mnode::{MNode, MValue};
@@ -98,8 +98,8 @@ fn engines() -> Vec<Engine> {
 
 /// The error building `src` gives, on the interpreter.
 fn refusal(src: &str) -> String {
-    match compile_polydat_to_assembler(src)
-        .and_then(|asm| asm.compile_with(Engine::Interpreter(JitMode::Off)))
+    match compile_to_assembler(src, &CompileOptions::default())
+        .and_then(|asm| asm.compile(Engine::Interpreter(JitMode::Off)))
     {
         Ok(_) => panic!("built, and should have been refused:\n{src}"),
         Err(e) => e.to_string(),
@@ -163,11 +163,11 @@ fn a_field_reads_as_what_the_record_holds_on_every_engine() {
     // Past the last record, to show the index wraps.
     let cycles: Vec<u64> = (0..count).chain([count, count + 1]).collect();
     for engine in engines() {
-        let mut k = compile_polydat_to_assembler(&src)
-            .and_then(|asm| asm.compile_with(engine))
+        let mut k = compile_to_assembler(&src, &CompileOptions::default())
+            .and_then(|asm| asm.compile(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for &c in &cycles {
-            k.set_inputs(&[c]);
+            k.put_coordinates(&[c]);
             let record = &records[(c % count) as usize];
             for (out, name) in &outputs {
                 let held = record
@@ -201,8 +201,8 @@ fn a_field_of_another_type_is_refused_when_the_program_is_built() {
                  out := record_{wire}_at(field, cycle)\n",
                 dataset()
             );
-            let built = compile_polydat_to_assembler(&src)
-                .and_then(|asm| asm.compile_with(Engine::Interpreter(JitMode::Off)));
+            let built = compile_to_assembler(&src, &CompileOptions::default())
+                .and_then(|asm| asm.compile(Engine::Interpreter(JitMode::Off)));
             if wire_of(bind) == Some(wire) && !nullable {
                 built.unwrap_or_else(|e| panic!("`{name}` ({bind:?}) as {wire}: {e}"));
                 continue;
@@ -274,9 +274,9 @@ fn an_accessor_reads_only_a_field_resolved_for_its_type() {
         dataset()
     );
     let outcome = std::panic::catch_unwind(|| {
-        let mut k = compile_polydat_to_assembler(&src)
-            .and_then(|asm| asm.compile_with(Engine::Interpreter(JitMode::Off)))?;
-        k.set_inputs(&[0]);
+        let mut k = compile_to_assembler(&src, &CompileOptions::default())
+            .and_then(|asm| asm.compile(Engine::Interpreter(JitMode::Off)))?;
+        k.put_coordinates(&[0]);
         Ok::<_, polydat_core::KernelError>(k.pull("out").to_display_string())
     });
     let message = match outcome {
@@ -302,8 +302,8 @@ fn an_accessor_reads_only_a_field_resolved_for_its_type() {
 fn a_source_string_names_a_dataset_by_path() {
     for profile in polydat_core::library::vectors::fixtures::PREDICATED_PROFILES {
         let src = format!("n := vector_count(\"{}:{profile}\")\n", dataset());
-        let mut k = compile_polydat_to_assembler(&src)
-            .and_then(|asm| asm.compile_with(Engine::Interpreter(JitMode::Off)))
+        let mut k = compile_to_assembler(&src, &CompileOptions::default())
+            .and_then(|asm| asm.compile(Engine::Interpreter(JitMode::Off)))
             .unwrap_or_else(|e| panic!("{profile}: {e}"));
         let expected = TestDataGroup::load(dataset())
             .expect("load the fixture")

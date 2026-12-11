@@ -9,9 +9,7 @@
 use std::process::Command;
 
 use polydat::dsl::ast::TileOptions;
-use polydat::dsl::compile::{
-    CompileOptions, compile_ast_interpreter_with_options, compile_polydat_interpreter_with_log,
-};
+use polydat::dsl::compile::{CompileOptions, compile_interpreter_ast, compile_interpreter_logged};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::kernel::Kernel as _;
 
@@ -19,7 +17,7 @@ use polydat::kernel::Kernel as _;
 fn compile_ast(
     ast: &polydat::dsl::ast::PolydatFile,
 ) -> Result<polydat::kernel::PolydatKernel, polydat::KernelError> {
-    compile_ast_interpreter_with_options(ast, "", &CompileOptions::default(), None)
+    compile_interpreter_ast(ast, "", &CompileOptions::default())
 }
 
 #[test]
@@ -43,7 +41,7 @@ fn tile_defaults_transform_rereads_untouched_tiles_only() {
     // to the reading, so they are supplied to the parse.
     let ast = polydat::dsl::parser::parse_with_tile_defaults(tokens, &defaults).unwrap();
     let mut k = compile_ast(&ast).unwrap();
-    k.set_inputs(&[3]);
+    k.put_coordinates(&[3]);
     assert_eq!(k.pull_ref("a").as_str(), "3 on ${keep}");
     // `b` declared its own delimiters and keeps them.
     assert_eq!(k.pull_ref("b").as_str(), "3 <%cycle%>");
@@ -70,7 +68,7 @@ fn a_tile_inside_a_module_body_inlines_with_the_call() {
         "1",
         "--emit",
         "jsonl",
-        "--outputs",
+        "--emit-outputs",
         "first,second",
         "-q",
     ]);
@@ -109,7 +107,7 @@ fn a_module_tile_projection_reads_module_wires() {
         "1",
         "--emit",
         "jsonl",
-        "--outputs",
+        "--emit-outputs",
         "r,expect",
         "-q",
     ]);
@@ -140,7 +138,7 @@ fn the_compile_log_describes_each_tile_skeleton() {
     let mut log = CompileEventLog::default();
     let src = "input cycle: u64\n\
         tile doc : json := {\"meta\": {\"schema\": 3}, \"n\": ${cycle}, \"xs\": [@for i in 0..2 { ${i} }], \"f\": @if cycle { 1 } @else { 0 }}\n";
-    compile_polydat_interpreter_with_log(src, &mut log).unwrap();
+    compile_interpreter_logged(src, &CompileOptions::default(), &mut log).unwrap();
     let shape = log
         .events()
         .iter()
@@ -351,7 +349,7 @@ fn the_toy_definition_emits_a_json_document_per_reading() {
         "1",
         "--emit",
         "jsonl",
-        "--outputs",
+        "--emit-outputs",
         "phase,stmt",
         "-q",
     ]);

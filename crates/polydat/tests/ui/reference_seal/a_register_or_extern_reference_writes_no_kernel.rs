@@ -3,11 +3,9 @@
 // written through on a kernel of another, alone or as a list. Must not
 // compile.
 fn main() {
-    let a = polydat::dsl::compile::compile_polydat_kernel(
-        "input w: reg128\nextern e: u64 = 1\ny := reg_lane_i64(w, 0)\nz := e + 1\n",
-    )
+    let a = polydat::dsl::compile::compile("input w: reg128\nextern e: u64 = 1\ny := reg_lane_i64(w, 0)\nz := e + 1\n", &polydat::dsl::compile::CompileOptions::default())
     .unwrap();
-    let mut b = polydat::dsl::compile::compile_polydat_kernel("input p\nr := p + 1\n").unwrap();
+    let mut b = polydat::dsl::compile::compile("input p\nr := p + 1\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let w = a.register_coordinate("w").unwrap();
     let e = a.extern_ref("e").unwrap();
     b.put_register(w, polydat::ast::Bits128([1, 2]));

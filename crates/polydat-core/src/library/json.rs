@@ -41,10 +41,10 @@ use half::f16;
 #[crate::polydat_node(category = Json)]
 fn json_with(
     key: crate::derive_support::Const<&str>,
-    value: Value,
+    value: crate::derive_support::DeclaredValue,
 ) -> std::sync::Arc<serde_json::Value> {
     let mut m = serde_json::Map::new();
-    m.insert(key.0.to_string(), value_to_json(&value));
+    m.insert(key.0.to_string(), value.to_json_value());
     std::sync::Arc::new(serde_json::Value::Object(m))
 }
 
@@ -58,8 +58,12 @@ fn json_with(
 /// composable with conditional `if(...)` branches that may yield
 /// `null`. Later parts shadow earlier on key collision.
 #[crate::polydat_node(category = Json, variadic_min = 0)]
-fn json_object(parts: &[Value]) -> std::sync::Arc<serde_json::Value> {
-    std::sync::Arc::new(json_object_of(parts))
+fn json_object(
+    parts: &[crate::derive_support::DeclaredValue],
+) -> std::sync::Arc<serde_json::Value> {
+    std::sync::Arc::new(json_object_of_refs(
+        parts.iter().map(|p| ValueRef::from(p.value())),
+    ))
 }
 
 /// The merge `json_object` performs, over borrowed views
@@ -78,43 +82,31 @@ pub(crate) fn json_object_of_refs<'a>(
     serde_json::Value::Object(merged)
 }
 
-/// The merge `json_object` performs, over owned values.
-pub(crate) fn json_object_of(parts: &[Value]) -> serde_json::Value {
-    json_object_of_refs(parts.iter().map(ValueRef::from))
-}
-
-/// The array `json_array` builds, over borrowed views.
-pub(crate) fn json_array_of_refs<'a>(
-    elems: impl IntoIterator<Item = ValueRef<'a>>,
-) -> serde_json::Value {
-    serde_json::Value::Array(elems.into_iter().map(|v| json_of_ref(v)).collect())
-}
-
-/// The array `json_array` builds, over owned values.
-pub(crate) fn json_array_of(elems: &[Value]) -> serde_json::Value {
-    json_array_of_refs(elems.iter().map(ValueRef::from))
-}
-
 /// Build a JSON array from N inputs.
 ///
 /// Signature: `(elem_0: any, elem_1: any, ...) -> (json)`
 ///
-/// Each element is converted through `value_to_json`, which
-/// dispatches on the `Value` variant.
+/// Each element is its JSON projection, read by the type of the wire
+/// that feeds it (`Value::to_json_value_as`): an `f32` or `f16` is the
+/// number its shortest text names, so the `f32` nearest 0.1 is `0.1`.
 #[crate::polydat_node(category = Json, variadic_min = 0)]
-fn json_array(elems: &[Value]) -> std::sync::Arc<serde_json::Value> {
-    std::sync::Arc::new(json_array_of(elems))
+fn json_array(elems: &[crate::derive_support::DeclaredValue]) -> std::sync::Arc<serde_json::Value> {
+    std::sync::Arc::new(serde_json::Value::Array(
+        elems.iter().map(|e| e.to_json_value()).collect(),
+    ))
 }
 
 /// Wrap a single value as a JSON value.
 ///
 /// Signature: `(input: any) -> (json)`
 ///
-/// Useful for promoting a scalar to JSON for further composition.
-/// Each variant is coerced through `value_to_json`.
+/// Useful for promoting a scalar to JSON for further composition. The
+/// value is read by the type of the wire that feeds it
+/// (`Value::to_json_value_as`): an `f32` or `f16` is the number its
+/// shortest text names.
 #[crate::polydat_node(category = Json)]
-fn to_json(input: Value) -> std::sync::Arc<serde_json::Value> {
-    std::sync::Arc::new(value_to_json(&input))
+fn to_json(input: crate::derive_support::DeclaredValue) -> std::sync::Arc<serde_json::Value> {
+    std::sync::Arc::new(input.to_json_value())
 }
 
 /// Merge two JSON objects into one (shallow merge, right wins).
@@ -211,18 +203,6 @@ fn json_field(
 // Helpers
 // =================================================================
 
-pub(crate) fn value_to_json(v: &Value) -> serde_json::Value {
-    json_of_ref(ValueRef::from(v))
-}
-
-/// The JSON coercion over a borrowed view (compiled_handles.md §6), so a caller
-/// need not own a `Value`: the canonical typed-to-JSON projection
-/// (`Value::to_json_value`), bytes as their lowercase hex string as
-/// everywhere else (type_system.md §3.5).
-pub(crate) fn json_of_ref(v: ValueRef<'_>) -> serde_json::Value {
-    v.to_json_value()
-}
-
 /// Flatten a JSON tree into a single newline-separated text by
 /// concatenating every leaf value's textual form.
 ///
@@ -253,8 +233,13 @@ pub(crate) fn json_of_ref(v: ValueRef<'_>) -> serde_json::Value {
 /// `str_eq(json_text(body), "")` is `None` for a body that never
 /// arrived and `1` only for one that holds nothing.
 #[crate::polydat_node(category = Json, propagates_none)]
-fn json_text(input: Value) -> String {
-    json_text_of(&input)
+fn json_text(input: crate::derive_support::DeclaredValue) -> String {
+    match input.value() {
+        Value::Json(_) => json_text_of(input.value()),
+        // A value that is not JSON is its text, a narrow float at its
+        // own width.
+        _ => input.to_display_string(),
+    }
 }
 
 /// The text `json_text` produces, as an owned `String`.
@@ -784,7 +769,7 @@ mod tests {
         let age = jw("age", PortType::U64, Value::U64(30));
         let active = jw("active", PortType::Bool, Value::Bool(true));
 
-        let node = JsonObject::new(3);
+        let node = JsonObject::new(vec![PortType::Dyn; 3], 3);
         let mut out = [Value::None];
         node.eval(&[name, age, active], &mut out);
         let j = out[0].as_json();
@@ -798,7 +783,7 @@ mod tests {
         // Inner object: { x: 10, y: 20 }.
         let inner_x = jw("x", PortType::U64, Value::U64(10));
         let inner_y = jw("y", PortType::U64, Value::U64(20));
-        let inner_node = JsonObject::new(2);
+        let inner_node = JsonObject::new(vec![PortType::Dyn; 2], 2);
         let mut inner_out = [Value::None];
         inner_node.eval(&[inner_x, inner_y], &mut inner_out);
 
@@ -808,7 +793,7 @@ mod tests {
             PortType::Json,
             std::mem::replace(&mut inner_out[0], Value::None),
         );
-        let outer = JsonObject::new(1);
+        let outer = JsonObject::new(vec![PortType::Dyn; 1], 1);
         let mut out = [Value::None];
         outer.eval(&[point], &mut out);
         let j = out[0].as_json();
@@ -822,7 +807,7 @@ mod tests {
         // earlier, mirroring how json_merge treats right-wins.
         let first = jw("k", PortType::U64, Value::U64(1));
         let second = jw("k", PortType::U64, Value::U64(2));
-        let node = JsonObject::new(2);
+        let node = JsonObject::new(vec![PortType::Dyn; 2], 2);
         let mut out = [Value::None];
         node.eval(&[first, second], &mut out);
         assert_eq!(out[0].as_json()["k"], 2);
@@ -833,7 +818,7 @@ mod tests {
         // Composability with conditional branches that may yield
         // non-Json (e.g. `if(cond, json_with(...), null)`).
         let valid = jw("k", PortType::U64, Value::U64(1));
-        let node = JsonObject::new(2);
+        let node = JsonObject::new(vec![PortType::Dyn; 2], 2);
         let mut out = [Value::None];
         node.eval(&[valid, Value::None], &mut out);
         let j = out[0].as_json();
@@ -843,7 +828,7 @@ mod tests {
 
     #[test]
     fn json_array_basic() {
-        let node = JsonArray::new(3);
+        let node = JsonArray::new(vec![PortType::Dyn; 3], 3);
         let mut out = [Value::None];
         node.eval(
             &[Value::U64(1), Value::Str("two".into()), Value::F64(3.0)],

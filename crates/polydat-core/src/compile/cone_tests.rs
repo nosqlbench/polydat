@@ -11,8 +11,6 @@
 //! for predicate violations inside native code. The cone mode is a
 //! property of each compile, so the tests need no serialization.
 
-use crate::kernel::Kernel as _;
-
 /// Reduced from the workspace fuzz (`fuzz_type_adapters`, seed
 /// 0xDEADBEEF, iteration 261): eligible nodes whose only path
 /// between them runs through ineligible nodes form a non-convex
@@ -37,7 +35,10 @@ fn non_convex_components_split_into_convex_pieces() {
     // The result may be Ok or a clean Err (the fuzz feeds garbage
     // types on purpose); the invariant under test is NO PANIC in
     // cone extraction/splicing under the default (auto) mode.
-    let _ = crate::dsl::compile::compile_polydat_interpreter(src);
+    let _ = crate::dsl::compile::compile_interpreter(
+        src,
+        &crate::dsl::compile::CompileOptions::default(),
+    );
 }
 
 /// A node whose native form is withdrawn after the planner admits it:
@@ -115,7 +116,7 @@ fn late_rejected_program(mode: super::cone::JitMode) -> super::assembly::Polydat
 fn a_failed_cone_build_under_auto_is_recorded_and_interpreted() {
     use super::cone::JitMode;
     let mut auto = late_rejected_program(JitMode::Auto)
-        .compile()
+        .compile_interpreter()
         .expect("Auto compiles whatever the cone's build does");
     let fallbacks = auto.program().ledger().cone_fallbacks();
     assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
@@ -131,11 +132,11 @@ fn a_failed_cone_build_under_auto_is_recorded_and_interpreted() {
         "the cone stays on the interpreter"
     );
     let mut off = late_rejected_program(JitMode::Off)
-        .compile()
+        .compile_interpreter()
         .expect("Off compiles");
     for x in [0u64, 1, 7, u64::MAX] {
-        auto.set_inputs(&[x]);
-        off.set_inputs(&[x]);
+        auto.put_coordinates(&[x]);
+        off.put_coordinates(&[x]);
         for out in ["tripled", "copied"] {
             assert_eq!(
                 auto.pull_ref(out).clone(),
@@ -151,11 +152,14 @@ fn a_failed_cone_build_under_auto_is_recorded_and_interpreted() {
 #[test]
 fn a_failed_cone_build_under_force_fails_the_compile() {
     let err = late_rejected_program(super::cone::JitMode::Force)
-        .compile()
+        .compile_interpreter()
         .map(|_| ())
         .expect_err("Force builds native code or fails");
     match &err {
-        super::assembly::AssemblyError::NativeCone { cone, reason } => {
+        crate::KernelError::Assembly(super::assembly::AssemblyError::NativeCone {
+            cone,
+            reason,
+        }) => {
             assert!(cone.contains("late_rejected"), "{cone}");
             assert!(reason.contains("late_rejected"), "{reason}");
         }

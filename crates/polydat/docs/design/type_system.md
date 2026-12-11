@@ -139,7 +139,7 @@ only knows "u-bits" or "s-bits".
   word, so a value outside the range would be two different numbers.
   A shared cell is held to it as a slot is: the value a host makes a
   cell with and a host's publication to it are checked against the
-  cell's type (`SharedCellInner::new`, `standalone`, `publish`, §4).
+  cell's type (`SharedCell::new`, `SharedCell::publish`, §4).
   The surface that writes a slot with no type to check is outside it,
   and is the caller's to keep: the interpreter's raw state
   (`PolydatKernel::state`), whose write to a slot no cell is bound to
@@ -540,7 +540,8 @@ and native; pure native refuses a pull whose output depends on an
 unset extern and serves every other pull, and fails by name where a
 node answers `None`, so no `None` arises there
 ([engines.md](engines.md) §3.3). `None` is not a `PortType`: no wire
-declares `None`, and `port_type()` reports `U64` as a placeholder.
+declares `None`, and `Value::port_type()` answers `None` for it: the
+absence of a value has no type, and no placeholder stands in for one.
 
 ### 2.2.1 Constant arguments
 
@@ -604,11 +605,20 @@ assembler reads it through the catalog's exact widening to `f64`
 (`F32ToF64`, `F16ToF64`), one adapter per wire shared by all such
 readers, and the reader sees a `Value::F64` holding the number. This
 is the same on every engine: the adapter is in the graph each engine
-receives (§6.1), and native code runs it natively. So an `f32` reads
-as the `f64` of its number would: `"{x}"` is `"1.5"`, `to_json(x)` is
-`1.5`, a tile hole writes `1.5` under any encoding, and an infinity or
-`NaN` is written as an `f64`'s is: its text in a text position and
-`null` in JSON (§3.4).
+receives (§6.1), and native code runs it natively.
+
+The readers that write a value as text or JSON are not untyped
+readers: `printf` (and so interpolation), `str_concat` (and so `+`),
+`to_json`, `json_array`, `json_object`, `json_with`, `json_text` and
+`emit_row` read each argument by the type of the wire that feeds it
+(`DeclaredValue`, `&[DeclaredValue]`), and a tile reads each hole
+through a wire typed as the hole, which it narrows back after the
+widening. So a narrow float is written as text at its own width
+(§3.5): `"{x}"` of the `f32` 1.5 is `"1.5"`, of the `f32` nearest 0.1
+`"0.1"`, `to_json(x)` the number `0.1`, a tile hole `0.1` under any
+encoding, and an infinity or `NaN` is written as an `f64`'s is: its
+text in a text position and `null` in JSON (§3.4). A `.N` precision,
+in a `printf` or a tile hole, writes the exact value to `N` places.
 
 A scope's names are read outside the graph, by a comprehension's
 source or predicate, so no adapter stands in front of them. A scope
@@ -647,12 +657,11 @@ wire declares, not by the carrier the value rides in:
 `type_of` names the declared type of every type (an `i16` is `"i16"`,
 a register is its lane view), and of a `dyn` wire, whose values are
 known by their variant, the type of the value it holds. `debug_repr`
-and `inspect` write a narrow float as the number it holds, written as
-an `f64` holding it is, under its type's name (`F16(0.25)`; an `f32`
-0.1 is `F32(0.10000000149011612)`, the exact widening), and every other
-value in `Value`'s `Debug` form; the `log_*` nodes write it as
-`Value::to_display_string_as` does, the number as an `f64`'s display
-form writes it. `inspect` and the `log_*` nodes are passthroughs: what
+and `inspect` write a narrow float as the number it holds, as the
+shortest text that reads back as it at its own width, under its type's
+name (`F16(0.25)`; the `f32` nearest 0.1 is `F32(0.1)`), and every
+other value in `Value`'s `Debug` form; the `log_*` nodes write it as
+`Value::to_display_string_as` does. `inspect` and the `log_*` nodes are passthroughs: what
 they hand on is the value as it came, an `f32` still its bit pattern.
 
 ---
@@ -1085,18 +1094,20 @@ tile hole, an emitted row (`--emit map|csv|jsonl|text`) and a host's
 | integers to 64 bits | decimal (`-3`) | number |
 | `u128`, `i128` | decimal | string of the decimal digits (`"340282366920938463463374607431768211455"`): a JSON number past 2^53 loses digits in many readers, a string loses none |
 | `f64` | the shortest text that reads back as the float, `.0` on a whole number (`1.0`, `0.1`, `1e20`); `NaN`, `inf`, `-inf` | number; `null` for NaN and the infinities (§3.4) |
-| `f32`, `f16` | the text of the `f64` holding its number, its exact widening: an `f32` `0.1` is `0.10000000149011612` | that `f64`'s number |
+| `f32`, `f16` | the shortest text that reads back as the same value at its own width, in the `f64` layout: the `f32` nearest 0.1 is `0.1`, where the `f64` holding it reads `0.10000000149011612` | the number that text names (`0.1`); `null` for NaN and the infinities |
 | float lists and lanes | each element as its scalar is written | array of the elements' JSON |
 | `bool` | `true` / `false` | `true` / `false` |
 | `bytes` | lowercase hex (`7879`) | string of the lowercase hex |
 | `str` | itself | string |
 | `json` | compact JSON text; a JSON string's own text in a tile's text position | itself |
 
-A narrow float is written as its `f64` because that is the number every
-reader computes with: an untyped reader (`printf`, `+`, `json_array`, a
-row, a tile) reads an `f32` wire through the catalog's exact widening
-(§2.3) and has only the `f64`, so a typed path writing the `f32`'s own
-shortest text (`0.1`) would write the same value two ways.
+A narrow float is written at its own width on every path and every
+engine: `as str`, interpolation, `printf`, `+`, the JSON nodes, a tile,
+`Value::to_display_string_as` and `to_json_value_as`, and every emitted
+row. Every one of them reads the value by its declared type (§2.3), so
+there is one text for it. Its number is unchanged: a reader that
+computes with it reads the exact widening, so `f64(x)` of the `f32`
+nearest 0.1 is `0.10000000149011612`, and only its text is short.
 
 ---
 
@@ -1125,7 +1136,7 @@ together by every such write on every engine (`WriteError::check`):
 a host's `set_input` and an `Assigner`'s `set_at`, a binder's copy, an input's
 default at the build. A shared cell has a type as a slot has, and the
 same two tests decide what enters one: the value a host makes a cell
-with, a host's publication (`SharedCellInner::publish`), a kernel's
+with, a host's publication (`SharedCell::publish`), a kernel's
 write to a slot bound to the cell, and a write-through commit
 ([scope_model.md](scope_model.md) §6.1).
 
@@ -1313,7 +1324,9 @@ the consumer's input `PortType`, and:
   port types and the offending wire path.
 - An `f32` or `f16` wire into an untyped reader's port or a `dyn`
   port → the catalog's exact widening to `f64`, one per wire however
-  many such ports it feeds, recorded as `TypeWidening` (§2.3).
+  many such ports it feeds, recorded as `TypeWidening` (§2.3). A text
+  or JSON reader's port is declared with its wire's type and takes the
+  wire unwidened.
 
 This pass runs once, before any engine is built, so the resolved graph
 that each of the four engines (the interpreter, the closure tier,

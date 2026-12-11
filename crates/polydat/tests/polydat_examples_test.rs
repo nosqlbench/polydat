@@ -7,7 +7,7 @@
 //! captures the Polydat event stream, runs a few cycles to verify output,
 //! and checks that expected optimization events were emitted.
 
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::kernel::Kernel as _;
 
@@ -21,8 +21,8 @@ fn compile_with_events(source: &str) -> (polydat::kernel::PolydatKernel, Compile
         statements: ast.statements.len(),
     });
 
-    let asm =
-        compile_polydat_to_assembler(source).unwrap_or_else(|e| panic!("compile failed: {e}"));
+    let asm = compile_to_assembler(source, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}"));
     for name in asm.output_names() {
         log.push(CompileEvent::OutputDeclared {
             name: name.to_string(),
@@ -30,7 +30,7 @@ fn compile_with_events(source: &str) -> (polydat::kernel::PolydatKernel, Compile
     }
 
     let kernel = asm
-        .compile_with_log(Some(&mut log))
+        .compile_interpreter_logged(&mut log)
         .unwrap_or_else(|e| panic!("assembly failed: {e}"));
 
     let program = kernel.program();
@@ -89,17 +89,17 @@ fn constant_folding_compiles_and_folds() {
     );
 
     // user_id should vary per cycle (not folded)
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let a = kernel.pull_ref("user_id").as_u64();
-    kernel.set_inputs(&[1]);
+    kernel.put_coordinates(&[1]);
     let b = kernel.pull_ref("user_id").as_u64();
     assert_ne!(a, b, "user_id should vary per cycle");
     assert!(a < 1_000_000 && b < 1_000_000);
 
     // seed should be constant across cycles
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let s0 = kernel.pull_ref("seed").as_u64();
-    kernel.set_inputs(&[999]);
+    kernel.put_coordinates(&[999]);
     let s1 = kernel.pull_ref("seed").as_u64();
     assert_eq!(s0, s1, "seed should be folded to a constant");
 }
@@ -115,7 +115,7 @@ fn type_adapters_compiles() {
 
     // sin and cos should produce values in [-1, 1]
     for cycle in 0..100 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let s = kernel.pull_ref("s").as_f64();
         let c = kernel.pull_ref("c").as_f64();
         assert!((-1.0..=1.0).contains(&s), "sin out of range: {s}");
@@ -134,17 +134,17 @@ fn multi_output_compiles() {
     let source = load_polydat("multi_output.polydat");
     let (mut kernel, log) = compile_with_events(&source);
 
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     assert_eq!(kernel.pull_ref("region").as_u64(), 0);
     assert_eq!(kernel.pull_ref("store").as_u64(), 0);
 
-    kernel.set_inputs(&[51]);
+    kernel.put_coordinates(&[51]);
     assert_eq!(kernel.pull_ref("region").as_u64(), 1); // 51 % 50 = 1
     assert_eq!(kernel.pull_ref("store").as_u64(), 1); // 51 / 50 = 1
 
     // region_id and store_id should be bounded
     for cycle in 0..200 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         assert!(kernel.pull_ref("region_id").as_u64() < 10000);
         assert!(kernel.pull_ref("store_id").as_u64() < 100000);
     }
@@ -162,7 +162,7 @@ fn string_generation_compiles() {
     let (mut kernel, log) = compile_with_events(&source);
 
     for cycle in 0..10 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let code = kernel.pull_ref("code").to_display_string();
         let decimal = kernel.pull_ref("decimal").to_display_string();
         let hex = kernel.pull_ref("hex").to_display_string();
@@ -189,7 +189,7 @@ fn distributions_compiles() {
     let mut normal_sum = 0.0;
     let valid_outcomes = [100u64, 200, 300];
     for cycle in 0..1000 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         normal_sum += kernel.pull_ref("normal").as_f64();
         let outcome = kernel.pull_ref("outcome").as_u64();
         assert!(
@@ -217,7 +217,7 @@ fn weighted_selection_compiles() {
 
     let mut heads = 0u64;
     for cycle in 0..1000 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         if kernel.pull_ref("coin").as_bool() {
             heads += 1;
         }
@@ -244,7 +244,7 @@ fn datetime_context_compiles() {
     let source = load_polydat("datetime_context.polydat");
     let (mut kernel, log) = compile_with_events(&source);
 
-    kernel.set_inputs(&[0]);
+    kernel.put_coordinates(&[0]);
     let ts = kernel.pull_ref("ts").to_display_string();
     assert!(
         ts.contains("2024"),
@@ -273,7 +273,7 @@ fn math_trig_compiles() {
     let (mut kernel, log) = compile_with_events(&source);
 
     for cycle in 0..100 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let sine = kernel.pull_ref("sine").as_f64();
         let cosine = kernel.pull_ref("cosine").as_f64();
         let root = kernel.pull_ref("root").as_f64();
@@ -304,7 +304,7 @@ fn json_encoding_compiles() {
     let source = load_polydat("json_encoding.polydat");
     let (mut kernel, log) = compile_with_events(&source);
 
-    kernel.set_inputs(&[42]);
+    kernel.put_coordinates(&[42]);
     let js = kernel.pull_ref("js").to_display_string();
     assert!(!js.is_empty(), "json_to_str should produce output");
 
@@ -327,7 +327,7 @@ fn noise_pcg_compiles() {
     let (mut kernel, log) = compile_with_events(&source);
 
     for cycle in 0..100 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let noise = kernel.pull_ref("noise").as_f64();
         assert!((-1.0..=1.0).contains(&noise), "perlin_1d: {noise}");
 
@@ -348,7 +348,7 @@ fn real_data_compiles() {
     let (mut kernel, log) = compile_with_events(&source);
 
     for cycle in 0..10 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let fname = kernel.pull_ref("fname").to_display_string();
         let fullname = kernel.pull_ref("fullname").to_display_string();
         let state = kernel.pull_ref("state").to_display_string();
@@ -377,7 +377,7 @@ fn empirical_dist_compiles() {
     let (mut kernel, log) = compile_with_events(&source);
 
     for cycle in 0..1000 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let v = kernel.pull_ref("latency").as_f64();
         assert!(
             (0.5..=100.0).contains(&v),

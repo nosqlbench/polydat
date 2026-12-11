@@ -61,7 +61,7 @@ fn engines() -> Vec<Engine> {
 
 fn kernel(src: &str, engine: Engine) -> Box<dyn Kernel> {
     let options = polydat::dsl::compile::CompileOptions::default();
-    polydat::dsl::compile::compile_polydat_with_engine(src, engine, &options, None)
+    polydat::dsl::compile::compile(src, &options.clone().engine(engine))
         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
 }
 

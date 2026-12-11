@@ -38,11 +38,8 @@ mod dsl_compile_tests {
 
     /// The interpreter kernel under `strict` alone.
     fn strict(src: &str, strict: bool) -> Result<PolydatKernel, polydat::KernelError> {
-        let options = CompileOptions {
-            strict,
-            ..CompileOptions::default()
-        };
-        compile_polydat_interpreter_with_options(src, &options, None)
+        let options = CompileOptions::default().strict(strict);
+        compile_interpreter(src, &options)
     }
 
     /// The interpreter kernel keeping `required` outputs, under `strict`.
@@ -51,12 +48,10 @@ mod dsl_compile_tests {
         required: &[String],
         strict: bool,
     ) -> Result<PolydatKernel, polydat::KernelError> {
-        let options = CompileOptions {
-            required_outputs: required.to_vec(),
-            strict,
-            ..CompileOptions::default()
-        };
-        compile_polydat_interpreter_with_options(src, &options, None)
+        let options = CompileOptions::default()
+            .keep_outputs(required.to_vec())
+            .strict(strict);
+        compile_interpreter(src, &options)
     }
 
     #[test]
@@ -81,7 +76,7 @@ mod dsl_compile_tests {
 
     #[test]
     fn typed_strict_kernel_bound() {
-        let kernel = compile_polydat_interpreter("const k := 10\n").unwrap();
+        let kernel = compile_interpreter("const k := 10\n", &CompileOptions::default()).unwrap();
         // Lossless: u64 → String, the display round-trip.
         let v: String = eval_kernel_bound_typed_strict("{k} * 2", &kernel).unwrap();
         assert_eq!(v, "20");
@@ -100,7 +95,7 @@ mod dsl_compile_tests {
 
     #[test]
     fn typed_surface_kernel_bound() {
-        let kernel = compile_polydat_interpreter("const k := 10\n").unwrap();
+        let kernel = compile_interpreter("const k := 10\n", &CompileOptions::default()).unwrap();
         let v: bool = eval_kernel_bound_typed("{k} > 5", &kernel).unwrap();
         assert!(v);
         let v: u64 = eval_kernel_bound_typed("{k} * 2", &kernel).unwrap();
@@ -114,8 +109,8 @@ mod dsl_compile_tests {
             hashed := hash(cycle)
             user_id := mod(hashed, 1000000)
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[42]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[42]);
         let uid = kernel.pull_ref("user_id").as_u64();
         assert!(uid < 1_000_000, "user_id={uid}");
     }
@@ -126,8 +121,8 @@ mod dsl_compile_tests {
             input cycle: u64
             result := mod(hash(cycle), 100)
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[42]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[42]);
         assert!(kernel.pull_ref("result").as_u64() < 100);
     }
 
@@ -137,10 +132,10 @@ mod dsl_compile_tests {
             input cycle: u64
             h := hash(cycle)
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[42]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[42]);
         let v1 = kernel.pull_ref("h").as_u64();
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
         let v2 = kernel.pull_ref("h").as_u64();
         assert_eq!(v1, v2);
     }
@@ -152,7 +147,7 @@ mod dsl_compile_tests {
             shared counter := 0
             normal := mod(hash(cycle), 100)
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(
             kernel.program().output_modifier("counter"),
             polydat::dsl::ast::BindingModifier::SHARED
@@ -171,7 +166,7 @@ mod dsl_compile_tests {
             shared budget := 100
             normal := hash(cycle)
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         let mut shared = kernel.program().shared_outputs();
         shared.sort();
         assert_eq!(shared, vec!["budget", "counter"]);
@@ -186,7 +181,7 @@ mod dsl_compile_tests {
             const dataset := "example"
             normal := hash(cycle)
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         let mut finals = kernel.program().const_outputs();
         finals.sort();
         assert_eq!(finals, vec!["dataset", "dim"]);
@@ -200,7 +195,7 @@ mod dsl_compile_tests {
             h := hash(cycle)
             v := mod(h, 100)
         "#;
-        let kernel = compile_polydat_interpreter(src).unwrap();
+        let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(
             kernel.program().output_modifier("h"),
             polydat::dsl::ast::BindingModifier::NONE
@@ -219,8 +214,8 @@ mod dsl_compile_tests {
             tenant_h := hash(tenant)
             tenant_code := mod(tenant_h, 10000)
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[4_201_337]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[4_201_337]);
         let tc = kernel.pull_ref("tenant_code").as_u64();
         assert!(tc < 10000, "tenant_code={tc}");
     }
@@ -233,15 +228,15 @@ mod dsl_compile_tests {
             // Another comment
             h := hash(cycle)
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[1]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[1]);
         assert!(kernel.pull_ref("h").as_u64() != 0);
     }
 
     #[test]
     fn error_unknown_function_suggests() {
         let src = "input cycle: u64\nresult := hahs(cycle)";
-        let (_, report) = compile_polydat_checked(src);
+        let (_, report) = compile_checked(src, &CompileOptions::default());
         let errors = report.errors();
         let err = errors.iter().find(|e| e.message.contains("hahs")).unwrap();
         assert!(
@@ -255,9 +250,9 @@ mod dsl_compile_tests {
     fn inferred_coordinates() {
         // Without explicit coordinates, 'cycle' is inferred as a coordinate input
         let src = "h := hash(cycle)";
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(kernel.input_names(), &["cycle"]);
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
         let h = kernel.pull_ref("h").as_u64();
         assert_ne!(h, 42); // hashed, not identity
     }
@@ -266,9 +261,9 @@ mod dsl_compile_tests {
     fn inferred_multi_coordinates() {
         // Multiple unbound names become multiple coordinate inputs (sorted)
         let src = "h := hash(interleave(row, col))";
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
         assert_eq!(kernel.input_names(), &["col", "row"]); // alphabetically sorted
-        kernel.set_inputs(&[10, 20]);
+        kernel.put_coordinates(&[10, 20]);
         let h = kernel.pull_ref("h").as_u64();
         assert_ne!(h, 0);
     }
@@ -280,7 +275,7 @@ mod dsl_compile_tests {
             h := hash(cycle)
             result := mod(h, 1000)
         "#;
-        let (result, report) = compile_polydat_checked(src);
+        let (result, report) = compile_checked(src, &CompileOptions::default());
         assert!(!report.has_errors());
         assert!(result.is_ok());
     }
@@ -293,7 +288,7 @@ mod dsl_compile_tests {
             h := hash(cycle)
         "#;
         let mut kernel = strict(src, true).unwrap();
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
         let h = kernel.pull_ref("h").as_u64();
         assert_ne!(h, 42); // hashed, not identity
     }
@@ -303,7 +298,7 @@ mod dsl_compile_tests {
         // Without strict, coordinate inference works as before
         let src = "h := hash(cycle)";
         let mut kernel = strict(src, false).unwrap();
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
         assert_ne!(kernel.pull_ref("h").as_u64(), 42);
     }
 
@@ -318,7 +313,7 @@ mod dsl_compile_tests {
         "#;
         let required = vec!["b".to_string()];
         let mut kernel = with_outputs(src, &required, false).unwrap();
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
 
         // "b" should be available and correct
         let b = kernel.pull_ref("b").as_u64();
@@ -349,7 +344,7 @@ mod dsl_compile_tests {
         "#;
         let required = vec!["result".to_string()];
         let mut kernel = with_outputs(src, &required, false).unwrap();
-        kernel.set_inputs(&[42]);
+        kernel.put_coordinates(&[42]);
 
         let result = kernel.pull_ref("result").as_u64();
         assert!(result < 1000, "result={result}");
@@ -363,13 +358,13 @@ mod dsl_compile_tests {
 
     #[test]
     fn dce_empty_required_compiles_all() {
-        // Empty required_outputs should produce the same kernel as compile_polydat
+        // Empty required_outputs should produce the same kernel as compile
         let src = r#"
             input cycle: u64
             a := hash(cycle)
             b := mod(a, 100)
         "#;
-        let kernel_all = compile_polydat_interpreter(src).unwrap();
+        let kernel_all = compile_interpreter(src, &CompileOptions::default()).unwrap();
         let kernel_empty = with_outputs(src, &[], false).unwrap();
 
         assert_eq!(
@@ -400,7 +395,7 @@ mod dsl_compile_tests {
         "#;
         let required = vec!["b".to_string()];
         let mut kernel = with_outputs(src, &required, false).unwrap();
-        kernel.set_inputs(&[0]);
+        kernel.put_coordinates(&[0]);
 
         let outputs = kernel.output_names();
         assert!(
@@ -421,7 +416,7 @@ mod dsl_compile_tests {
         "#;
         let required = vec!["y".to_string(), "z".to_string()];
         let mut kernel = with_outputs(src, &required, false).unwrap();
-        kernel.set_inputs(&[5]);
+        kernel.put_coordinates(&[5]);
 
         assert!(kernel.pull_ref("y").as_u64() < 50);
         assert_eq!(kernel.pull_ref("z").as_u64(), 15);
@@ -512,8 +507,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := cycle & 0xFF
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0x1234]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0x1234]);
         assert_eq!(kernel.pull_ref("out").as_u64(), 0x34);
     }
 
@@ -523,8 +518,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := cycle << 8
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[1]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[1]);
         assert_eq!(kernel.pull_ref("out").as_u64(), 256);
     }
 
@@ -534,8 +529,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := !cycle
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0]);
         assert_eq!(kernel.pull_ref("out").as_u64(), u64::MAX);
     }
 
@@ -545,8 +540,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := cycle ^ 0xFF
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0xF0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0xF0]);
         assert_eq!(kernel.pull_ref("out").as_u64(), 0x0F);
     }
 
@@ -556,8 +551,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := cycle | 0x0F
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0xF0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0xF0]);
         assert_eq!(kernel.pull_ref("out").as_u64(), 0xFF);
     }
 
@@ -567,8 +562,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := cycle >> 4
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0xFF]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0xFF]);
         assert_eq!(kernel.pull_ref("out").as_u64(), 0x0F);
     }
 
@@ -578,8 +573,8 @@ mod dsl_compile_tests {
             input cycle: u64
             out := to_f64(cycle) ** 2.0
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[3]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[3]);
         // pow(3.0, 2.0) = 9.0
         let result = kernel.pull_ref("out").as_f64();
         assert!((result - 9.0).abs() < 0.001);
@@ -632,9 +627,12 @@ mod dsl_compile_tests {
         let src = "input cycle: u64\n\
                    const bad := hash(cycle)\n";
         for engine in every_engine() {
-            let err = polydat::dsl::compile::compile_polydat_with(src, engine)
-                .err()
-                .unwrap_or_else(|| panic!("{engine}: a const may not read a coordinate"));
+            let err = polydat::dsl::compile::compile(
+                src,
+                &polydat::dsl::compile::CompileOptions::default().engine(engine),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{engine}: a const may not read a coordinate"));
             assert!(
                 err.to_string().contains("const 'bad'")
                     && err.to_string().contains("coordinate 'cycle'"),
@@ -651,8 +649,11 @@ mod dsl_compile_tests {
         let src = "extern session_id: u64 = 7\n\
                    const derived := mod(session_id, 100)\n";
         for engine in every_engine() {
-            let mut k = polydat::dsl::compile::compile_polydat_with(src, engine)
-                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let mut k = polydat::dsl::compile::compile(
+                src,
+                &polydat::dsl::compile::CompileOptions::default().engine(engine),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
             assert_eq!(k.pull("derived").as_u64(), 7, "{engine}: captured at build");
             k.set_input("session_id", polydat::ast::Value::U64(142))
                 .unwrap();
@@ -684,7 +685,7 @@ mod dsl_compile_tests {
         // butter case and must keep working.
         let src = "input cycle: u64\n\
                    user_id := mod(hash(cycle), 1000)\n";
-        let _kernel = compile_polydat_interpreter(src)
+        let _kernel = compile_interpreter(src, &CompileOptions::default())
             .expect("non-init bindings wired to cycle must still compile");
     }
 
@@ -695,8 +696,8 @@ mod dsl_compile_tests {
             input cycle: u64
             greeting := "hello, " + "world"
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0]);
         assert_eq!(kernel.pull_ref("greeting").as_str(), "hello, world");
     }
 
@@ -712,8 +713,8 @@ mod dsl_compile_tests {
             z := " end"
             out := x + y + z
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0]);
         assert_eq!(kernel.pull_ref("out").as_str(), "id=42 end");
     }
 
@@ -726,8 +727,8 @@ mod dsl_compile_tests {
             n := 7
             out := "n=" + n
         "#;
-        let mut kernel = compile_polydat_interpreter(src).unwrap();
-        kernel.set_inputs(&[0]);
+        let mut kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
+        kernel.put_coordinates(&[0]);
         assert_eq!(kernel.pull_ref("out").as_str(), "n=7");
     }
 
@@ -739,7 +740,7 @@ mod dsl_compile_tests {
             extern other: u64
             const y := other + 1
         "#;
-        let kernel = compile_polydat_interpreter(src).expect("compile");
+        let kernel = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         assert_eq!(
             kernel.program().input_port_type("y"),
             Some(polydat::ast::PortType::U64),
@@ -754,7 +755,7 @@ mod dsl_compile_tests {
     #[test]
     fn logical_and_or_eval_precedence_and_truthiness() {
         let eval = |src: &str| -> Value {
-            compile_polydat_interpreter(src)
+            compile_interpreter(src, &CompileOptions::default())
                 .unwrap_or_else(|e| panic!("compile `{src}`: {e}"))
                 .pull_ref("out")
                 .clone()
@@ -838,13 +839,13 @@ mod dsl_compile_tests {
     #[test]
     fn as_cast_type_fusion_and_precedence() {
         let f64_of = |src: &str| {
-            compile_polydat_interpreter(src)
+            compile_interpreter(src, &CompileOptions::default())
                 .unwrap_or_else(|e| panic!("compile `{src}`: {e}"))
                 .pull_ref("out")
                 .as_f64()
         };
         let u64_of = |src: &str| {
-            compile_polydat_interpreter(src)
+            compile_interpreter(src, &CompileOptions::default())
                 .unwrap_or_else(|e| panic!("compile `{src}`: {e}"))
                 .pull_ref("out")
                 .as_u64()
@@ -854,7 +855,7 @@ mod dsl_compile_tests {
         // Narrowing f64 → u64 is NOT allowed under `as` (ambiguous
         // rounding); the author chooses an explicit conversion.
         assert!(
-            compile_polydat_interpreter("out := 7.9 as u64").is_err(),
+            compile_interpreter("out := 7.9 as u64", &CompileOptions::default()).is_err(),
             "narrowing f64 → u64 under `as` is rejected"
         );
         assert_eq!(u64_of("out := trunc_u64(7.9)"), 7, "explicit truncate");
@@ -867,7 +868,7 @@ mod dsl_compile_tests {
         assert_eq!(f64_of("out := (5 / 2) as f64"), 2.0);
         // No valid fusion → compile error.
         assert!(
-            compile_polydat_interpreter("out := \"x\" as f64").is_err(),
+            compile_interpreter("out := \"x\" as f64", &CompileOptions::default()).is_err(),
             "str → f64 has no defined fusion → error"
         );
     }
@@ -892,20 +893,17 @@ mod compile_cone_tests {
 
     /// The interpreter kernel of `src` with its cones per `mode`.
     fn compile(src: &str, mode: JitMode) -> polydat::kernel::PolydatKernel {
-        let options = CompileOptions {
-            context: "cone_test".into(),
-            ..CompileOptions::default()
-        };
-        let mut asm = compile_polydat_to_assembler_with(src, &options).expect("assemble");
+        let options = CompileOptions::default().context("cone_test");
+        let mut asm = compile_to_assembler(src, &options).expect("assemble");
         asm.set_jit_mode(mode);
-        asm.compile().expect("compile")
+        asm.compile_interpreter().expect("compile")
     }
 
     /// Write `x`, the program's one coordinate or an extern, as a host
-    /// writes it: a coordinate with `set_inputs`, an extern by name.
+    /// writes it: a coordinate with `put_coordinates`, an extern by name.
     fn put_x(k: &mut polydat::kernel::PolydatKernel, x: u64) {
         if polydat::Kernel::coordinate(k, "x").is_ok() {
-            k.set_inputs(&[x]);
+            k.put_coordinates(&[x]);
         } else {
             k.set_input("x", Value::U64(x)).expect("x takes a u64");
         }
@@ -963,7 +961,11 @@ mod compile_cone_tests {
     fn a_plain_compile_fuses_by_default() {
         // A host that names no mode gets `Auto`: the chain fuses as it does
         // under an explicit `Auto`, and the kernel reports that engine.
-        let k = polydat::dsl::compile::compile_polydat_interpreter(U64_CHAIN).expect("compile");
+        let k = polydat::dsl::compile::compile_interpreter(
+            U64_CHAIN,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .expect("compile");
         assert_eq!(
             polydat::Kernel::engine(&k),
             polydat::Engine::Interpreter(JitMode::Auto)
@@ -1172,16 +1174,19 @@ mod compile_cone_tests {
             Engine::PureNative(Provenance::Auto),
         ]
         .into_iter()
-        .map(|e| compile_polydat_with(src, e).unwrap_or_else(|err| panic!("{e}: {err}")))
+        .map(|e| {
+            polydat::dsl::compile(src, &CompileOptions::default().engine(e))
+                .unwrap_or_else(|err| panic!("{e}: {err}"))
+        })
         .collect();
         for seed in [0u64, 1, 0x9e37_79b9] {
             let coords: Vec<u64> = (0..n as u64)
                 .map(|i| seed.wrapping_mul(i + 11).rotate_left(i as u32))
                 .collect();
-            off.set_inputs(&coords);
-            auto.set_inputs(&coords);
+            off.put_coordinates(&coords);
+            auto.put_coordinates(&coords);
             for t in tiers.iter_mut() {
-                t.set_inputs(&coords);
+                t.put_coordinates(&coords);
             }
             for out in outputs {
                 let want = off.pull_ref(out).to_display_string();
@@ -1397,7 +1402,8 @@ k := 3
 m := u64_mul(base.ordinal, k)
 out := u64_add(m, k)
 ";
-        polydat::dsl::compile::compile_polydat_tier1_simd_ordinal(source, "base__ordinal", "out")
+        polydat::dsl::compile_to_assembler(source, &polydat::dsl::CompileOptions::default())
+            .and_then(|asm| asm.try_compile_tier1_simd_ordinal("base__ordinal", "out"))
             .unwrap()
     }
 
@@ -1456,10 +1462,13 @@ input (base__ordinal: u64, k: u64)
 m := u64_mul(base__ordinal, k)
 out := u64_add(m, k)
 ";
-        let mut executor = polydat::dsl::compile::compile_polydat_to_assembler(source)
-            .unwrap()
-            .try_compile_tier1_simd_ordinal("base__ordinal", "out")
-            .unwrap();
+        let mut executor = polydat::dsl::compile::compile_to_assembler(
+            source,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap()
+        .try_compile_tier1_simd_ordinal("base__ordinal", "out")
+        .unwrap();
         assert_eq!(executor.descriptor().broadcast_inputs, ["k"]);
         executor.set_broadcast("k", Value::U64(5)).unwrap();
 
@@ -1533,13 +1542,17 @@ cursor other = range(0, 64)
 m := u64_mul(base.ordinal, other.ordinal)
 out := u64_add(m, other.ordinal)
 ";
-        let error = polydat::dsl::compile::compile_polydat_to_assembler(source)
-            .unwrap()
-            .try_compile_tier1_simd_ordinal("base__ordinal", "out")
-            .err()
-            .expect("mutable broadcast must be rejected");
+        let error = polydat::dsl::compile::compile_to_assembler(
+            source,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap()
+        .try_compile_tier1_simd_ordinal("base__ordinal", "out")
+        .err()
+        .expect("mutable broadcast must be rejected");
         assert!(
-            matches!(error, Tier1SimdError::MutableBroadcast(ref name) if name == "other__ordinal"),
+            matches!(error, polydat::KernelError::Refused { ref reason, .. }
+                if reason.contains("input 'other__ordinal' is externally writable")),
             "unexpected rejection: {error:?}"
         );
     }
@@ -1560,7 +1573,7 @@ mod kernel_program_r1v_contagion_tests {
     /// Pull `out` from kernel `k` at coordinate `cycle`,
     /// returning the resulting u64.
     fn pull_u64_at(k: &mut polydat::kernel::PolydatKernel, cycle: u64, out: &str) -> u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         match k.pull_ref(out) {
             Value::U64(v) => *v,
             other => panic!("expected U64, got {other:?}"),
@@ -1575,7 +1588,7 @@ mod kernel_program_r1v_contagion_tests {
         let src = "input cycle: u64\n\
                    now := current_epoch_millis()\n\
                    b := add(now, 1)\n";
-        let mut k = compile_polydat_interpreter(src).expect("compile");
+        let mut k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let v0 = pull_u64_at(&mut k, 0, "b");
         // Spin briefly to ensure system clock advances. A few ms
         // is enough; if clock granularity is coarser the test
@@ -1607,7 +1620,7 @@ mod kernel_program_r1v_contagion_tests {
                    now := current_epoch_millis()\n\
                    b := add(now, 1)\n\
                    c := add(b, 1)\n";
-        let mut k = compile_polydat_interpreter(src).expect("compile");
+        let mut k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let v0 = pull_u64_at(&mut k, 0, "c");
         std::thread::sleep(std::time::Duration::from_millis(4));
         let v1 = pull_u64_at(&mut k, 1, "c");
@@ -1626,7 +1639,7 @@ mod kernel_program_r1v_contagion_tests {
         let src = "input cycle: u64\n\
                    c := counter()\n\
                    wrapped := add(c, 1000)\n";
-        let mut k = compile_polydat_interpreter(src).expect("compile");
+        let mut k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let v0 = pull_u64_at(&mut k, 0, "wrapped");
         let v1 = pull_u64_at(&mut k, 1, "wrapped");
         let v2 = pull_u64_at(&mut k, 2, "wrapped");
@@ -1652,13 +1665,13 @@ mod kernel_program_r1v_contagion_tests {
         let src = "input cycle: u64\n\
                    pure_chain := add(cycle, 1)\n\
                    pure_outer := mul(pure_chain, 2)\n";
-        let mut k = compile_polydat_interpreter(src).expect("compile");
+        let mut k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         // For the same coordinate, multiple pulls must return
         // the same value AND not re-evaluate the eval function.
         // The latter property is hard to assert without
         // instrumentation, so check the former; the implicit
         // claim is that nondeterministic_nodes is precise.
-        k.set_inputs(&[42]);
+        k.put_coordinates(&[42]);
         let r1 = match k.pull_ref("pure_outer") {
             Value::U64(v) => *v,
             _ => panic!(),
@@ -1669,7 +1682,7 @@ mod kernel_program_r1v_contagion_tests {
         };
         assert_eq!(r1, r2);
         // Pure path: same coord → same output.
-        k.set_inputs(&[42]);
+        k.put_coordinates(&[42]);
         let r3 = match k.pull_ref("pure_outer") {
             Value::U64(v) => *v,
             _ => panic!(),
@@ -1679,7 +1692,7 @@ mod kernel_program_r1v_contagion_tests {
             "pure (non-volatile) chain must be coord-deterministic"
         );
         // Different coord → different output.
-        k.set_inputs(&[43]);
+        k.put_coordinates(&[43]);
         let r4 = match k.pull_ref("pure_outer") {
             Value::U64(v) => *v,
             _ => panic!(),
@@ -1708,7 +1721,7 @@ mod kernel_program_ast_metadata_tests {
 foo := hash(cycle)
 bar := mod(foo, 100)
 ";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let chain = k
             .program()
             .local_inclusion_chain("bar", &std::collections::HashSet::new());
@@ -1736,7 +1749,7 @@ bar := mod(foo, 100)
 const seed := 12345
 mixed := hash(seed)
 ";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let chain = k
             .program()
             .local_inclusion_chain("mixed", &std::collections::HashSet::new());
@@ -1756,7 +1769,7 @@ mixed := hash(seed)
 foo := hash(cycle)
 bar := mod(foo, 100)
 ";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let mut excluded = std::collections::HashSet::new();
         excluded.insert("foo".to_string());
         let chain = k.program().local_inclusion_chain("bar", &excluded);
@@ -1779,7 +1792,7 @@ const seed := 7
 mixed := u64_add(tenant, device)
 key   := hash(u64_add(mixed, seed))
 ";
-        let k = compile_polydat_interpreter(src).expect("compile");
+        let k = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let chain = k
             .program()
             .local_inclusion_chain("key", &std::collections::HashSet::new());
@@ -1819,10 +1832,16 @@ mod kernel_program_canonical_hash_tests {
         // slot that canonical_hash should cover — even when it's
         // an argument to a function call rather than a top-level
         // `const X := <literal>` binding.
-        let a = compile_polydat_interpreter("input cycle: u64\nshard := mod(hash(cycle), 8)\n")
-            .expect("a");
-        let b = compile_polydat_interpreter("input cycle: u64\nshard := mod(hash(cycle), 16)\n")
-            .expect("b");
+        let a = compile_interpreter(
+            "input cycle: u64\nshard := mod(hash(cycle), 8)\n",
+            &CompileOptions::default(),
+        )
+        .expect("a");
+        let b = compile_interpreter(
+            "input cycle: u64\nshard := mod(hash(cycle), 16)\n",
+            &CompileOptions::default(),
+        )
+        .expect("b");
         assert_ne!(
             a.program().canonical_hash(),
             b.program().canonical_hash(),
@@ -1847,16 +1866,17 @@ mod kernel_tests {
     fn fold_init_constants_basic() {
         // base=42, seed=hash(base) should both be folded
         // user_id=hash(cycle) should NOT be folded (depends on coordinate)
-        use polydat::dsl::compile::compile_polydat_interpreter;
-        let mut k = compile_polydat_interpreter(
+        use polydat::dsl::compile::compile_interpreter;
+        let mut k = compile_interpreter(
             "input cycle: u64\nbase := 42\nseed := hash(base)\nuser_id := hash(cycle)",
+            &CompileOptions::default(),
         )
         .unwrap();
 
         // seed should be constant across cycles
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let seed_0 = k.pull_ref("seed").clone();
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let seed_1 = k.pull_ref("seed").clone();
         assert_eq!(
             seed_0.as_u64(),
@@ -1865,9 +1885,9 @@ mod kernel_tests {
         );
 
         // user_id should vary
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let uid_0 = k.pull_ref("user_id").clone();
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let uid_1 = k.pull_ref("user_id").clone();
         assert_ne!(
             uid_0.as_u64(),
@@ -1878,22 +1898,30 @@ mod kernel_tests {
 
     #[test]
     fn fold_does_not_touch_cycle_dependent() {
-        use polydat::dsl::compile::compile_polydat_interpreter;
-        let mut k = compile_polydat_interpreter("input cycle: u64\nout := hash(cycle)").unwrap();
-        k.set_inputs(&[42]);
+        use polydat::dsl::compile::compile_interpreter;
+        let mut k = compile_interpreter(
+            "input cycle: u64\nout := hash(cycle)",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        k.put_coordinates(&[42]);
         let v1 = k.pull_ref("out").as_u64();
-        k.set_inputs(&[43]);
+        k.put_coordinates(&[43]);
         let v2 = k.pull_ref("out").as_u64();
         assert_ne!(v1, v2, "cycle-dependent node should not be folded");
     }
 
     #[test]
     fn implicit_u64_to_f64_adapter_does_not_crash() {
-        use polydat::dsl::compile::compile_polydat_interpreter;
+        use polydat::dsl::compile::compile_interpreter;
         // sin() expects f64, cycle is u64. The compiler should auto-insert
         // a __u64_to_f64 adapter. This must not panic.
-        let mut k = compile_polydat_interpreter("input cycle: u64\nout := sin(cycle)").unwrap();
-        k.set_inputs(&[1]);
+        let mut k = compile_interpreter(
+            "input cycle: u64\nout := sin(cycle)",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        k.put_coordinates(&[1]);
         let v = k.pull_ref("out");
         // sin(1.0) ≈ 0.8414709848078965
         let f = v.as_f64();
@@ -1919,9 +1947,9 @@ mod compile_lattice_tests {
     use std::sync::Arc;
 
     fn report_for(src: &str, mode: JitMode) -> LatticeReport {
-        let mut asm = compile_polydat_to_assembler(src).expect("assemble");
+        let mut asm = compile_to_assembler(src, &CompileOptions::default()).expect("assemble");
         asm.set_jit_mode(mode);
-        let k = asm.compile().expect("compile");
+        let k = asm.compile_interpreter().expect("compile");
         lattice_report(k.program())
     }
 
@@ -1990,7 +2018,7 @@ mod library_context_tests {
         // canonical form. Confirm the expression compiles.
         let src = "extern phase_start: u64 = 0\n\
                    volatile te := current_epoch_millis() - phase_start\n";
-        let k = polydat::dsl::compile_polydat_interpreter(src)
+        let k = polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
             .expect("clock-minus-injected-origin must compile");
         assert!(
             k.program().output_names().contains(&"te"),
@@ -2028,14 +2056,18 @@ addend_v := reg_splat_i32(addend)
 n0 := reg_mul_i32(packet, factor_v)
 out := reg_add_i32(n0, addend_v)
 ";
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src).unwrap();
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let mut jit = asm
             .compile_slots(polydat::Engine::PureNative(polydat::Provenance::Raw))
             .expect("i32x4 graph must lower");
         let vector = move |lanes: [i32; 4]| {
             let input = Bits128::from_lanes_i32(lanes);
             let mut out = polydat::SlotReader::bind(jit.as_mut(), &["out"]).unwrap();
-            out.eval(&[input.0[0], input.0[1], 3, 17]);
+            out.eval_coords(&[input.0[0], input.0[1], 3, 17]);
             out.register_at(0).lanes_i32()
         };
         let scalar = |x: i32| x.wrapping_mul(3).wrapping_add(17);
@@ -2076,12 +2108,14 @@ mod iteration_cursor_partition_over_tests {
     #[test]
     fn set_cursor_writes_declared_slots() {
         let src = "input cycle: u64\ncursor q = range(0, 100) over \"*/4\"\nn := cardinality(q.cursor)\ns := q.cursor.start_ordinal";
-        let mut k = polydat::dsl::compile_polydat_interpreter(src).unwrap();
+        let mut k =
+            polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+                .unwrap();
         let program = k.program().clone();
         let parts = cursor_over_partitions_on(&mut k, &program.cursor_schemas()[0]).unwrap();
         assert_eq!(parts.len(), 4);
         k.set_cursor("q", &parts[2]).expect("q is a cursor");
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull_ref("n").as_u64(), 25);
         assert_eq!(k.pull_ref("s").as_u64(), 50);
     }
@@ -2108,8 +2142,11 @@ mod dsl_stub_tests {
         // sub-context of a parent kernel and evaluates it many times
         // against injected inputs, as truthiness.
         use polydat::ast::Value;
-        let parent = polydat::dsl::compile_polydat_interpreter("input cycle: u64\nx := 5")
-            .expect("parent kernel");
+        let parent = polydat::dsl::compile_interpreter(
+            "input cycle: u64\nx := 5",
+            &polydat::dsl::CompileOptions::default(),
+        )
+        .expect("parent kernel");
         let mut matter = GraphMatter::new();
         matter.extern_wire::<u64>("threshold").bind(
             ExprStub::parse("__pred", "threshold > 50")
@@ -2138,8 +2175,9 @@ fn the_cursor_advancer_injects_each_ordinal_into_the_state() {
     use polydat::iteration::source::{Cursors, DataSourceFactory, RangeSourceFactory};
     use std::collections::HashMap;
     use std::sync::Arc;
-    let mut k = polydat::dsl::compile_polydat_interpreter(
+    let mut k = polydat::dsl::compile_interpreter(
         "input cycle: u64\ncursor rows = range(0, 100)\nout := u64_mul(rows.ordinal, 3)\n",
+        &polydat::dsl::CompileOptions::default(),
     )
     .unwrap();
     let factories: HashMap<String, Arc<dyn DataSourceFactory>> = HashMap::from([(
@@ -2156,7 +2194,7 @@ fn the_cursor_advancer_injects_each_ordinal_into_the_state() {
         .expect("`out` is an output");
     while cursors.advance() {
         cursors.inject(&mut ordinals).expect("the ordinal is a u64");
-        seen.push(ordinals.read_at(0).as_u64());
+        seen.push(ordinals.pull_at(0).as_u64());
     }
     assert_eq!(seen, vec![21, 24, 27]);
     assert_eq!(cursors.consumed(), 3);
@@ -2225,22 +2263,21 @@ mod polymorphic_output_types {
 
     #[test]
     fn pick_reports_the_type_its_wires_carry() {
-        let mut k = polydat::dsl::compile::compile_polydat_interpreter(
-            "input cycle: u64\nb := cycle > 0\ns := pick(b, \"yes\")\nout := assert_matches(s, \"y.*\")\n",
-        )
+        let mut k = polydat::dsl::compile::compile_interpreter("input cycle: u64\nb := cycle > 0\ns := pick(b, \"yes\")\nout := assert_matches(s, \"y.*\")\n", &polydat::dsl::compile::CompileOptions::default())
         .expect("it builds");
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("s").as_str(), "yes");
         assert_eq!(k.pull("out").as_str(), "yes");
     }
 
     #[test]
     fn and_a_numeric_pick_still_reports_a_number() {
-        let mut k = polydat::dsl::compile::compile_polydat_interpreter(
+        let mut k = polydat::dsl::compile::compile_interpreter(
             "input cycle: u64\nb := cycle > 0\nn := pick(b, 7)\nout := u64_add(n, 1)\n",
+            &polydat::dsl::compile::CompileOptions::default(),
         )
         .expect("it builds");
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         assert_eq!(k.pull("out").as_u64(), 8);
     }
 
@@ -2263,7 +2300,10 @@ mod polymorphic_output_types {
         for (call, got) in [("pick(a, b, \"p\")", 3), ("pick(a)", 1)] {
             let src = format!("input cycle: u64\na := cycle > 0\nb := cycle > 1\nout := {call}\n");
             for &engine in &engines {
-                let e = match polydat::dsl::compile::compile_polydat_with(&src, engine) {
+                let e = match polydat::dsl::compile::compile(
+                    &src,
+                    &polydat::dsl::compile::CompileOptions::default().engine(engine),
+                ) {
                     Err(e) => e.to_string(),
                     Ok(_) => panic!("{engine}: `{call}` built"),
                 };
@@ -2290,7 +2330,8 @@ mod polymorphic_output_types {
 /// the program a second time on the interpreter.
 #[cfg(test)]
 mod kernel_bound_on_every_engine {
-    use polydat::dsl::compile::{compile_polydat_with, eval_kernel_bound_typed};
+    use polydat::dsl::CompileOptions;
+    use polydat::dsl::compile::eval_kernel_bound_typed;
     use polydat::{Engine, JitMode, Kernel, Provenance};
 
     #[test]
@@ -2302,8 +2343,9 @@ mod kernel_bound_on_every_engine {
             Engine::Native(Provenance::PushPull),
         ] {
             let mut kernel: Box<dyn Kernel> =
-                compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine:?}: {e}"));
-            kernel.set_inputs(&[3]);
+                polydat::dsl::compile(src, &CompileOptions::default().engine(engine))
+                    .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+            kernel.put_coordinates(&[3]);
             let scope = polydat::kernel::interp::KernelLookup::new(kernel.as_ref());
 
             // A folded constant of the program.

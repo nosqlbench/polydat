@@ -406,13 +406,29 @@ fn file_line_at(
 ///
 /// Signature: `str_concat(in_0, in_1, ...) -> (str)`
 #[polydat::polydat_node(category = String)]
-fn str_concat(parts: &[polydat::ast::Value]) -> String {
-    use polydat::ast::Value;
+fn str_concat(parts: &[polydat::derive_support::DeclaredValue]) -> String {
+    use polydat::ast::{PortType, Value};
+    use polydat::library::support::float_text;
     let mut out = String::new();
-    for v in parts {
+    for part in parts {
         // The scalars are written straight into the text, each in its
-        // one form; every other value through its display form.
-        match v {
+        // one form, a narrow float at its own width; every other value
+        // through its display form.
+        match (part.declared_type(), part.value()) {
+            (PortType::F32, Value::U64(bits)) => {
+                let _ = float_text::write_shortest_f32(f32::from_bits(*bits as u32), &mut out);
+                continue;
+            }
+            (PortType::F16, Value::U64(bits)) => {
+                let _ = float_text::write_shortest_f16(
+                    polydat::half::f16::from_bits(*bits as u16),
+                    &mut out,
+                );
+                continue;
+            }
+            _ => {}
+        }
+        match part.value() {
             Value::Str(s) => out.push_str(s),
             Value::U64(n) => out.push_str(&n.to_string()),
             Value::I64(n) => out.push_str(&n.to_string()),
@@ -619,7 +635,7 @@ mod tests {
 
     #[test]
     fn str_concat_basic() {
-        let node = StrConcat::new(2);
+        let node = StrConcat::new(vec![polydat::ast::PortType::Dyn; 2], 2);
         let mut out = [Value::None];
         node.eval(
             &[Value::Str("hello ".into()), Value::Str("world".into())],
@@ -646,7 +662,7 @@ mod tests {
                 self
             }
         }
-        let node = StrConcat::new(2);
+        let node = StrConcat::new(vec![polydat::ast::PortType::Dyn; 2], 2);
         let mut out = [Value::None];
         node.eval(
             &[Value::Str("x".into()), Value::Ext(Box::new(Tag(7)))],
@@ -657,7 +673,7 @@ mod tests {
 
     #[test]
     fn str_concat_mixed_types() {
-        let node = StrConcat::new(4);
+        let node = StrConcat::new(vec![polydat::ast::PortType::Dyn; 4], 4);
         let mut out = [Value::None];
         node.eval(
             &[
@@ -673,7 +689,7 @@ mod tests {
 
     #[test]
     fn str_concat_empty() {
-        let node = StrConcat::new(0);
+        let node = StrConcat::new(vec![polydat::ast::PortType::Dyn; 0], 0);
         let mut out = [Value::None];
         node.eval(&[], &mut out);
         assert_eq!(out[0].as_str(), "");

@@ -23,9 +23,7 @@
 //! in every provenance mode.
 
 use polydat::ast::{Bits128, PortType, Value};
-use polydat::dsl::compile::{
-    CompileOptions, compile_ast_with_engine, compile_polydat_kernel_with_options,
-};
+use polydat::dsl::compile::{CompileOptions, compile, compile_ast};
 use polydat::dsl::transform::assign_values;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
@@ -300,11 +298,8 @@ fn literal_cases() -> Vec<Case> {
 /// `src` built on `engine`; `None` where the engine refuses the program
 /// as one it does not run, never on the reference interpreter.
 fn build(src: &str, engine: Engine) -> Option<Result<Box<dyn Kernel>, String>> {
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_polydat_kernel_with_options(src, &options, None) {
+    let options = CompileOptions::default().engine(engine);
+    match compile(src, &options) {
         Ok(k) => Some(Ok(k)),
         Err(KernelError::Refused { .. }) if engine != Engine::Interpreter(JitMode::Off) => None,
         Err(e) => Some(Err(e.to_string())),
@@ -406,11 +401,8 @@ fn build_assigned(src: &str, assignments: &[(&str, &str)], engine: Engine) -> Bu
         .map(|(n, v)| (n.to_string(), v.to_string()))
         .collect();
     assign_values(&mut ast, &pairs).expect("the names are declared");
-    let options = CompileOptions {
-        engine,
-        ..CompileOptions::default()
-    };
-    match compile_ast_with_engine(&ast, src, &options, None, engine) {
+    let options = CompileOptions::default().engine(engine);
+    match compile_ast(&ast, src, &options.clone().engine(engine)) {
         Ok(k) => Some(Ok(k)),
         Err(KernelError::Refused { .. }) if engine != Engine::Interpreter(JitMode::Off) => None,
         Err(e) => Some(Err(e.to_string())),

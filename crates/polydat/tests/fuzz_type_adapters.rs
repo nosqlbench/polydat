@@ -20,7 +20,7 @@
 //! 2. **Random-DAG fuzz** ([`random_dags_compile_or_fail_cleanly`]).
 //!    A tiny deterministic RNG picks native registry entries and
 //!    wires their outputs together irrespective of type compatibility.
-//!    Each generated module is fed to `compile_polydat_interpreter_with_log`; the
+//!    Each generated module is fed to `compile_interpreter_logged`; the
 //!    compile must never panic, every error string must be non-empty
 //!    and free of panic-style wording, and every Ok result whose
 //!    event log mentions a `TypeAdapterInserted` must refer to a
@@ -69,7 +69,7 @@
 
 use polydat::ast::{PortType, SlotType};
 use polydat::dsl::compile::{
-    compile_polydat_interpreter, compile_polydat_interpreter_with_log, compile_polydat_with,
+    CompileOptions, compile, compile_interpreter, compile_interpreter_logged,
 };
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::dsl::registry::{self, FuncSig};
@@ -191,8 +191,8 @@ fn adapter_table_is_consistent() {
             );
             let expected = expected_adapt(p.src, c.dst);
             let mut log = CompileEventLog::new();
-            let result =
-                compile_polydat_interpreter_with_log(&source, &mut log).map_err(|e| e.to_string());
+            let result = compile_interpreter_logged(&source, &CompileOptions::default(), &mut log)
+                .map_err(|e| e.to_string());
             let observed = classify_result(&result, &log);
             if !adapt_agrees(expected, observed) {
                 mismatches.push(format!(
@@ -629,7 +629,7 @@ fn sweep_engines() -> Vec<polydat::Engine> {
 /// engine rather than only on some.
 fn drive_once(kernel: &mut dyn polydat::Kernel) -> Result<Vec<polydat::ast::Value>, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        kernel.set_inputs(&[7]);
+        kernel.put_coordinates(&[7]);
         let names = kernel.output_names();
         names.iter().map(|n| kernel.pull(n)).collect::<Vec<_>>()
     }))
@@ -682,7 +682,7 @@ fn engine_sweep_failures(source: &str) -> Vec<String> {
     // concrete kernel is the one thing only it can answer, and the
     // documented reason to hold a `PolydatKernel` rather than a
     // `dyn Kernel`.
-    let deterministic = match compile_polydat_interpreter(source) {
+    let deterministic = match compile_interpreter(source, &CompileOptions::default()) {
         Ok(k) => k.program().is_deterministic(),
         // The interpreter did not accept it; invariants 1 and 2 already
         // judged that, and there is nothing to compare against.
@@ -692,14 +692,17 @@ fn engine_sweep_failures(source: &str) -> Vec<String> {
     // the list holds is what the rest are measured against. Taking it
     // from a different compile than the list names is how cones-on went
     // uncompared while being the reference.
-    let mut reference = match compile_polydat_with(source, sweep_engines()[0]) {
+    let mut reference = match compile(
+        source,
+        &CompileOptions::default().engine(sweep_engines()[0]),
+    ) {
         Ok(k) => k,
         Err(_) => return out,
     };
     let want = drive_once(reference.as_mut());
 
     for engine in sweep_engines().into_iter().skip(1) {
-        let mut kernel = match compile_polydat_with(source, engine) {
+        let mut kernel = match compile(source, &CompileOptions::default().engine(engine)) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => {
@@ -782,7 +785,7 @@ fn check_module(source: &str, sweep: bool, tag: &str, repro: &str) -> Vec<String
     let mut failures: Vec<String> = Vec::new();
     let mut log = CompileEventLog::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_polydat_interpreter_with_log(source, &mut log)
+        compile_interpreter_logged(source, &CompileOptions::default(), &mut log)
     }));
 
     // Invariant 1: compiler never panics on any input. A panic
@@ -928,7 +931,11 @@ fn nodes_that_take_none_agree_on_every_engine() {
             }
             // What the node answers on the interpreter with no cones.
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut k = compile_polydat_with(&source, sweep_engines()[0]).ok()?;
+                let mut k = compile(
+                    &source,
+                    &CompileOptions::default().engine(sweep_engines()[0]),
+                )
+                .ok()?;
                 drive_once(k.as_mut()).ok()
             }))
             .ok()
@@ -997,10 +1004,11 @@ fn nodes_that_take_none_agree_on_every_engine() {
 /// number, on every engine: an untyped reader that saw the narrow
 /// float's bit pattern would answer with the integer it is. Values with
 /// no exact short decimal are used, so a misread cannot pass by luck.
-/// `to_json`, `json_array` and `printf` must be among the nodes found;
-/// `type_of`, `debug_repr`, `inspect` and the `log_*` nodes read the wire
-/// by its declared type and must not be
-/// (declared_value_readers.rs).
+/// `atan`, a typed `f64` port, must be among the nodes found; the text
+/// and JSON readers (`to_json`, `json_array`, `printf`, `str_concat`),
+/// `type_of`, `debug_repr`, `inspect` and the `log_*` nodes read the
+/// wire by its declared type and must not be (declared_value_readers.rs,
+/// narrow_float_readers.rs).
 #[test]
 fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
     use polydat::ast::Value;
@@ -1038,7 +1046,7 @@ fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
             );
             let mut log = CompileEventLog::new();
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile_polydat_interpreter_with_log(&source, &mut log).is_ok()
+                compile_interpreter_logged(&source, &CompileOptions::default(), &mut log).is_ok()
             }));
             if !matches!(built, Ok(true)) {
                 continue;
@@ -1078,8 +1086,8 @@ fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
                 .collect();
             let read = |src: &str, engine: polydat::Engine| -> Option<Vec<Value>> {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut k = compile_polydat_with(src, engine).ok()?;
-                    k.set_inputs(&[7]);
+                    let mut k = compile(src, &CompileOptions::default().engine(engine)).ok()?;
+                    k.put_coordinates(&[7]);
                     Some(names.iter().map(|n| k.pull(n)).collect::<Vec<_>>())
                 }))
                 .ok()
@@ -1107,13 +1115,20 @@ fn nodes_that_widen_a_narrow_float_read_its_number_on_every_engine() {
         found.len(),
         found.join(", ")
     );
-    for name in ["to_json", "json_array", "printf"] {
-        assert!(
-            found.iter().any(|n| n == name),
-            "`{name}` was not found among the nodes that widen a narrow float: {found:?}"
-        );
-    }
-    for name in ["type_of", "debug_repr", "inspect", "log_info"] {
+    assert!(
+        found.iter().any(|n| n == "atan"),
+        "`atan` was not found among the nodes that widen a narrow float: {found:?}"
+    );
+    for name in [
+        "type_of",
+        "debug_repr",
+        "inspect",
+        "log_info",
+        "to_json",
+        "json_array",
+        "printf",
+        "str_concat",
+    ] {
         assert!(
             !found.iter().any(|n| n == name),
             "`{name}` reads by the declared type, yet its narrow float was widened: {found:?}"
@@ -1191,8 +1206,12 @@ fn nodes_over_arithmetic_edge_values_agree_on_every_engine() {
                 .collect();
             // What the node answers on the interpreter with no cones.
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut k = compile_polydat_with(&source, sweep_engines()[0]).ok()?;
-                k.set_inputs(&[7]);
+                let mut k = compile(
+                    &source,
+                    &CompileOptions::default().engine(sweep_engines()[0]),
+                )
+                .ok()?;
+                k.put_coordinates(&[7]);
                 Some(names.iter().map(|n| k.pull(n)).collect::<Vec<_>>())
             }))
             .ok()
@@ -1269,7 +1288,7 @@ fn split_halves_nodes_refuse_an_odd_argument_count() {
                 // Every argument is `cycle`, which the input's
                 // declaration names once more.
                 let total = source.matches("cycle").count() - 1;
-                let built = compile_polydat_interpreter(&source)
+                let built = compile_interpreter(&source, &CompileOptions::default())
                     .map(|_| ())
                     .map_err(|e| e.to_string());
                 (total, source, built)
@@ -1295,7 +1314,7 @@ fn split_halves_nodes_refuse_an_odd_argument_count() {
                 continue;
             }
             for engine in sweep_engines() {
-                match compile_polydat_with(source, engine) {
+                match compile(source, &CompileOptions::default().engine(engine)) {
                     Err(e) if e.to_string().contains(PAIRS) => {}
                     Err(e) => failures.push(format!(
                         "`{}` with {total} arguments on {engine}: refused, and not for its \
@@ -1428,7 +1447,7 @@ fn every_constant_of_the_wrong_kind_is_refused_on_every_engine() {
                 let want = format!("{}: {}", sig.name, arg.mismatch(p.name, p.slot_type));
                 programs += 1;
                 for engine in sweep_engines() {
-                    match compile_polydat_with(&source, engine) {
+                    match compile(&source, &CompileOptions::default().engine(engine)) {
                         Err(e) if e.to_string().contains(&want) => {}
                         Err(e) => failures.push(format!(
                             "{engine}: refused, but not naming `{want}`: {e}\n  source: {source}"
@@ -1556,7 +1575,7 @@ fn strict_values_inserts_nonzero_assertion_on_mod_wire() {
         b := mod_wire(cycle, d)\n\
     ";
     let mut log = CompileEventLog::new();
-    let result = compile_polydat_interpreter_with_log(strict_source, &mut log);
+    let result = compile_interpreter_logged(strict_source, &CompileOptions::default(), &mut log);
     assert!(result.is_ok(), "compile failed: {:?}", result.err());
     let assertion_inserts: Vec<&CompileEvent> = log
         .events()
@@ -1575,7 +1594,8 @@ fn strict_values_inserts_nonzero_assertion_on_mod_wire() {
         b := mod_wire(cycle, d)\n\
     ";
     let mut lax_log = CompileEventLog::new();
-    let lax_result = compile_polydat_interpreter_with_log(lax_source, &mut lax_log);
+    let lax_result =
+        compile_interpreter_logged(lax_source, &CompileOptions::default(), &mut lax_log);
     assert!(lax_result.is_ok(), "compile failed: {:?}", lax_result.err());
     let lax_inserts: Vec<&CompileEvent> = lax_log
         .events()
@@ -1599,7 +1619,7 @@ fn strict_values_skips_assertion_when_source_is_constant() {
         b := mod_wire(cycle, 7)\n\
     ";
     let mut log = CompileEventLog::new();
-    let result = compile_polydat_interpreter_with_log(source, &mut log);
+    let result = compile_interpreter_logged(source, &CompileOptions::default(), &mut log);
     assert!(result.is_ok(), "compile failed: {:?}", result.err());
     let inserts: Vec<&CompileEvent> = log
         .events()
@@ -1629,8 +1649,11 @@ fn strict_values_skips_assertion_when_source_is_constant() {
 /// pragma (graph_compiler.md §2.3).
 #[test]
 fn strict_values_rejects_a_constant_that_fails_the_constraint() {
-    let err = compile_polydat_interpreter("pragma strict_values\nb := mod_wire(cycle, 0)\n")
-        .expect_err("a constant zero divisor must not build under strict_values");
+    let err = compile_interpreter(
+        "pragma strict_values\nb := mod_wire(cycle, 0)\n",
+        &CompileOptions::default(),
+    )
+    .expect_err("a constant zero divisor must not build under strict_values");
     let text = err.to_string();
     assert!(
         text.contains("strict_values")
@@ -1639,7 +1662,7 @@ fn strict_values_rejects_a_constant_that_fails_the_constraint() {
             && text.contains("constant 0"),
         "{text}"
     );
-    let text = compile_polydat_interpreter("b := mod_wire(cycle, 0)\n")
+    let text = compile_interpreter("b := mod_wire(cycle, 0)\n", &CompileOptions::default())
         .expect_err("a constant zero divisor builds in no scope")
         .to_string();
     assert!(
@@ -1668,7 +1691,7 @@ fn strict_values_guards_a_nondeterministic_source() {
         "pragma strict_values\nvolatile d := 0\nb := mod_wire(cycle, d)\n",
     ] {
         let mut log = CompileEventLog::new();
-        compile_polydat_interpreter_with_log(source, &mut log)
+        compile_interpreter_logged(source, &CompileOptions::default(), &mut log)
             .unwrap_or_else(|e| panic!("{source}: {e}"));
         let inserted = log
             .events()
@@ -1685,22 +1708,24 @@ fn strict_values_guards_a_nondeterministic_source() {
 /// call with no answer, naming none.
 #[test]
 fn a_for_body_pragma_applies_to_the_body_only() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\n\
          for k in 1..3 {\n\
              pragma strict_values\n\
              c := mod_wire(k, 0)\n\
          }\n",
+        &CompileOptions::default(),
     )
     .expect_err("the body's pragma must check the body");
     assert!(err.to_string().contains("strict_values"), "{err}");
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\n\
          b := mod_wire(cycle, 0)\n\
          for k in 1..3 {\n\
              pragma strict_values\n\
              c := mod_wire(k, 7)\n\
          }\n",
+        &CompileOptions::default(),
     )
     .expect_err("a constant zero divisor builds in no scope");
     assert!(
@@ -1728,7 +1753,7 @@ fn a_nested_scope_inherits_the_enclosing_pragmas() {
              }\n\
          }\n",
     ] {
-        let err = compile_polydat_interpreter(source)
+        let err = compile_interpreter(source, &CompileOptions::default())
             .expect_err("the enclosing pragma must check the nested body");
         assert!(err.to_string().contains("strict_values"), "{source}: {err}");
     }
@@ -1749,13 +1774,13 @@ fn a_module_pragma_does_not_reach_its_host() {
              b := mod_wire(cycle, {divisor})\n"
         )
     };
-    let err = compile_polydat_interpreter(&module("mod_wire(a, 7)", 0))
+    let err = compile_interpreter(&module("mod_wire(a, 7)", 0), &CompileOptions::default())
         .expect_err("a constant zero divisor builds in no scope");
     assert!(
         refused_lax(&err),
         "the module's pragma must not check the host's divisor: {err}"
     );
-    let err = compile_polydat_interpreter(&module("mod_wire(a, 0)", 7))
+    let err = compile_interpreter(&module("mod_wire(a, 0)", 7), &CompileOptions::default())
         .expect_err("the module's pragma must check the module's divisor");
     assert!(err.to_string().contains("strict_values"), "{err}");
 }
@@ -1775,7 +1800,7 @@ fn pragmas_round_trip_through_compile() {
         id := mod(hash(cycle), 1000)\n\
     ";
     let mut log = CompileEventLog::new();
-    let result = compile_polydat_interpreter_with_log(source, &mut log);
+    let result = compile_interpreter_logged(source, &CompileOptions::default(), &mut log);
     assert!(result.is_ok(), "compile failed: {:?}", result.err());
     let acknowledged: Vec<&str> = log
         .events()
@@ -1817,7 +1842,7 @@ fn sanity_same_type_chain_has_no_adapters() {
         b := add(a, 2)\n\
     ";
     let mut log = CompileEventLog::new();
-    let result = compile_polydat_interpreter_with_log(source, &mut log);
+    let result = compile_interpreter_logged(source, &CompileOptions::default(), &mut log);
     assert!(
         result.is_ok(),
         "simple chain should compile: {:?}",
@@ -1837,7 +1862,7 @@ fn sanity_u64_to_f64_is_reported_as_a_widening() {
         a := clamp_f64(cycle, 0.0, 1.0)\n\
     ";
     let mut log = CompileEventLog::new();
-    let result = compile_polydat_interpreter_with_log(source, &mut log);
+    let result = compile_interpreter_logged(source, &CompileOptions::default(), &mut log);
     assert!(
         result.is_ok(),
         "u64→f64 widening should auto-adapt: {:?}",
@@ -1870,7 +1895,8 @@ fn sanity_f64_to_u64_rejects_without_cast() {
         x := to_f64(cycle)\n\
         y := add(x, 1)\n\
     ";
-    let err = compile_polydat_interpreter(source).expect_err("narrowing f64→u64 must not compile");
+    let err = compile_interpreter(source, &CompileOptions::default())
+        .expect_err("narrowing f64→u64 must not compile");
     assert!(
         err.to_string().contains("type mismatch"),
         "expected a type-mismatch error for narrowing, got: {err}"
@@ -1879,7 +1905,7 @@ fn sanity_f64_to_u64_rejects_without_cast() {
 
 /// The strictness pragmas reach the graph on every entry point, so
 /// `pragma strict_values` inserts its assertion under the logged
-/// compile and under `compile_polydat` alike: the two programs have
+/// compile and under `compile` alike: the two programs have
 /// the same node count on every path, and so does the default engine's.
 #[test]
 fn strict_pragmas_reach_every_compile_path() {
@@ -1893,10 +1919,11 @@ fn strict_pragmas_reach_every_compile_path() {
         d := mod(hash(cycle), 100)\n\
         b := mod_wire(cycle, d)\n\
     ";
-    let plain = compile_polydat_interpreter(source).expect("plain compile");
+    let plain = compile_interpreter(source, &CompileOptions::default()).expect("plain compile");
     let mut log = CompileEventLog::new();
-    let logged = compile_polydat_interpreter_with_log(source, &mut log).expect("logged compile");
-    let lax_kernel = compile_polydat_interpreter(lax).expect("lax compile");
+    let logged = compile_interpreter_logged(source, &CompileOptions::default(), &mut log)
+        .expect("logged compile");
+    let lax_kernel = compile_interpreter(lax, &CompileOptions::default()).expect("lax compile");
     let plain_nodes = plain.program().node_count();
     assert_eq!(
         plain_nodes,
@@ -1914,10 +1941,10 @@ fn strict_pragmas_reach_every_compile_path() {
         "strict_values must insert the assertion on the plain path too"
     );
     let mut default_log = CompileEventLog::new();
-    let compiled = polydat::dsl::compile::compile_polydat_kernel_with_options(
+    let compiled = polydat::dsl::compile::compile_logged(
         source,
         &polydat::dsl::compile::CompileOptions::default(),
-        Some(&mut default_log),
+        &mut default_log,
     )
     .expect("default-engine compile");
     let count = |log: &CompileEventLog| {
@@ -1946,7 +1973,7 @@ fn strict_value_assertion_fails_alike_on_every_engine() {
     ";
     // The whole message: no engine names where the panic was raised.
     fn failure(kernel: &mut dyn Kernel) -> String {
-        kernel.set_inputs(&[7]);
+        kernel.put_coordinates(&[7]);
         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.pull("b")));
         let err = hit.expect_err("a zero divisor must trip the assertion");
         err.downcast_ref::<String>()
@@ -1954,13 +1981,11 @@ fn strict_value_assertion_fails_alike_on_every_engine() {
             .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_default()
     }
-    let mut interpreter = compile_polydat_interpreter(source).expect("interpreter compile");
-    let mut default = polydat::dsl::compile::compile_polydat_kernel_with_options(
-        source,
-        &polydat::dsl::compile::CompileOptions::default(),
-        None,
-    )
-    .expect("default-engine compile");
+    let mut interpreter =
+        compile_interpreter(source, &CompileOptions::default()).expect("interpreter compile");
+    let mut default =
+        polydat::dsl::compile::compile(source, &polydat::dsl::compile::CompileOptions::default())
+            .expect("default-engine compile");
     let on_interpreter = failure(&mut interpreter);
     let on_default = failure(default.as_mut());
     assert!(

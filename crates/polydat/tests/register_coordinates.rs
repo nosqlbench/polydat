@@ -5,7 +5,7 @@
 //! reg_i32x4`) is a coordinate of its own kind: one 128-bit word, two
 //! limbs with the low limb first, under the lane view it was declared
 //! with (input_variance.md §3, engines.md §3.5). It is one coordinate
-//! among `input_names` and two values of the flat form `set_inputs`
+//! among `input_names` and two values of the flat form `put_coordinates`
 //! takes, and it is put through a reference of its own type
 //! (`Kernel::register_coordinate`, `Kernel::put_register`).
 //!
@@ -16,7 +16,7 @@
 //! steps that ran.
 
 use polydat::ast::{Bits128, PortType, RegLanes, Value};
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::kernel::{Assigner, WriteError};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -93,7 +93,8 @@ const OUTPUTS: [&str; 8] = ["za", "zb", "doubled", "lo", "hi", "l16", "mixed", "
 
 fn build(source: &str, engine: Engine) -> Box<dyn Kernel> {
     let _ = polydat::library::emit::take_rows();
-    compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine} builds: {e}"))
+    compile(source, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine} builds: {e}"))
 }
 
 /// The coordinates' flat form for `order`: one value for a `u64`
@@ -133,11 +134,11 @@ fn outputs(k: &mut dyn Kernel) -> Vec<Value> {
 }
 
 /// What the interpreter with no cones holds for every output after
-/// `set_inputs` of the flat form: the values every engine must hold
+/// `put_coordinates` of the flat form: the values every engine must hold
 /// after any form of the same writes.
 fn reference(order: [&str; 3], a: u64, b: u64, packet: Bits128) -> Vec<Value> {
     let mut k = build(&source(order), Engine::Interpreter(JitMode::Off));
-    k.set_inputs(&flat(order, a, b, packet));
+    k.put_coordinates(&flat(order, a, b, packet));
     let values = outputs(k.as_mut());
     for (name, want) in expected_registers(b, packet) {
         let at = OUTPUTS.iter().position(|n| *n == name).unwrap();
@@ -221,7 +222,7 @@ fn a_register_coordinate_is_one_coordinate_of_two_slots() {
                 assert_eq!(c.slot(), at + usize::from(at > index), "{about}: {name}");
             }
 
-            k.set_inputs(&flat(order, 5, 6, WORD_1));
+            k.put_coordinates(&flat(order, 5, 6, WORD_1));
             let word = Value::Reg128(WORD_1, RegLanes::I32x4);
             assert_eq!(k.input_value("packet"), Some(word.clone()), "{about}");
             assert_eq!(k.input_value("packet"), Some(word.clone()), "{about}");
@@ -249,14 +250,22 @@ fn every_form_of_write_gives_the_same_values_on_every_engine() {
 
             // The flat form.
             let mut k = build(&text, engine);
-            k.set_inputs(&flat(order, 5, 6, WORD_1));
-            assert_eq!(outputs(k.as_mut()), first, "{about}: set_inputs");
-            k.set_inputs(&flat(order, 9, 3, WORD_2));
-            assert_eq!(outputs(k.as_mut()), second, "{about}: set_inputs again");
+            k.put_coordinates(&flat(order, 5, 6, WORD_1));
+            assert_eq!(outputs(k.as_mut()), first, "{about}: put_coordinates");
+            k.put_coordinates(&flat(order, 9, 3, WORD_2));
+            assert_eq!(
+                outputs(k.as_mut()),
+                second,
+                "{about}: put_coordinates again"
+            );
             // Through `eval`, which runs every step.
-            k.set_inputs(&flat(order, 5, 6, WORD_1));
+            k.put_coordinates(&flat(order, 5, 6, WORD_1));
             k.eval();
-            assert_eq!(outputs(k.as_mut()), first, "{about}: set_inputs and eval");
+            assert_eq!(
+                outputs(k.as_mut()),
+                first,
+                "{about}: put_coordinates and eval"
+            );
 
             // The puts one at a time, on a kernel nothing else has written.
             let mut k = build(&text, engine);
@@ -285,11 +294,11 @@ fn every_form_of_write_gives_the_same_values_on_every_engine() {
                 "{about}"
             );
             // A typed put joining a pending flat put, and the reverse.
-            d.kernel().set_inputs(&flat(order, 5, 6, WORD_2));
+            d.kernel().put_coordinates(&flat(order, 5, 6, WORD_2));
             d.put_register_at(0, WORD_1);
             assert_eq!(outputs(d.kernel()), first, "{about}: flat, then the word");
             d.put_register_at(0, WORD_1);
-            d.kernel().set_inputs(&flat(order, 9, 3, WORD_2));
+            d.kernel().put_coordinates(&flat(order, 9, 3, WORD_2));
             assert_eq!(outputs(d.kernel()), second, "{about}: the word, then flat");
 
             // Through an assigner.
@@ -325,7 +334,7 @@ fn a_put_of_one_kind_leaves_the_other_kind_s_readers_untouched() {
             let mut k = build(&source(order), engine);
             let mut d =
                 Assigner::bind(k.as_mut(), &["a", "b"], &["packet"], &[]).expect("its inputs");
-            d.kernel().set_inputs(&flat(order, 5, 6, WORD_1));
+            d.kernel().put_coordinates(&flat(order, 5, 6, WORD_1));
             assert_eq!(
                 ran(d.kernel()),
                 ["lo", "mlo", "za", "zb"],
@@ -382,7 +391,7 @@ fn an_assigner_puts_each_kind_under_its_own_plan() {
         for engine in engines() {
             let about = format!("{engine} {order:?}");
             let mut k = build(&source(order), engine);
-            k.set_inputs(&flat(order, 5, 6, WORD_1));
+            k.put_coordinates(&flat(order, 5, 6, WORD_1));
             assert_eq!(ran(k.as_mut()), ["lo", "mlo", "za", "zb"], "{about}");
 
             let mut drive =
@@ -498,7 +507,7 @@ fn a_reference_of_the_wrong_kind_is_an_error() {
     }
 }
 
-/// `set_inputs` writes the leading values of the flat form. A list
+/// `put_coordinates` writes the leading values of the flat form. A list
 /// shorter than the form leaves the coordinates past it as they were,
 /// and one that ends between a word's limbs writes the low limb and
 /// keeps the high, alike on every engine.
@@ -509,7 +518,7 @@ fn a_short_flat_list_writes_the_leading_slots() {
             let about = format!("{engine} {order:?}");
             let mut k = build(&source(order), engine);
             let full = flat(order, 5, 6, WORD_1);
-            k.set_inputs(&full);
+            k.put_coordinates(&full);
             assert_eq!(
                 outputs(k.as_mut()),
                 reference(order, 5, 6, WORD_1),
@@ -520,7 +529,7 @@ fn a_short_flat_list_writes_the_leading_slots() {
             let mut held = full.clone();
             for len in 0..=next.len() {
                 held[..len].copy_from_slice(&next[..len]);
-                k.set_inputs(&next[..len]);
+                k.put_coordinates(&next[..len]);
                 let (a, b, word) = unflat(order, &held);
                 assert_eq!(
                     k.input_value("packet"),
@@ -535,11 +544,11 @@ fn a_short_flat_list_writes_the_leading_slots() {
             }
             // A list longer than the form is refused before anything is
             // written: no extern, and no coordinate.
-            k.set_inputs(&full);
+            k.put_coordinates(&full);
             let mut long = next.clone();
             long.push(99);
             let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                k.set_inputs(&long);
+                k.put_coordinates(&long);
             }));
             assert!(refused.is_err(), "{about}: a list longer than the form");
             assert_eq!(k.input_value("e"), Some(Value::U64(7)), "{about}");
@@ -618,7 +627,7 @@ fn two_register_coordinates_are_put_apart() {
             "{engine}"
         );
 
-        k.set_inputs(&[11, 12, 100, 21, 22]);
+        k.put_coordinates(&[11, 12, 100, 21, 22]);
         assert_eq!(fired(k.as_mut()), ["p0", "q1", "s0"], "{engine}");
         let read = |k: &mut dyn Kernel| ["p0", "p1", "q0", "q1"].map(|name| k.pull(name));
         assert_eq!(
@@ -704,7 +713,7 @@ fn every_register_type_is_a_coordinate_under_its_own_view() {
                 Some(Value::Reg128(Bits128([0, 0]), lanes)),
                 "{about}"
             );
-            k.set_inputs(&[4, WORD_1.0[0], WORD_1.0[1]]);
+            k.put_coordinates(&[4, WORD_1.0[0], WORD_1.0[1]]);
             assert_eq!(k.pull("next"), Value::U64(5), "{about}");
             assert_eq!(
                 (k.pull("lo"), k.pull("hi")),
@@ -747,7 +756,7 @@ fn a_binding_carries_to_a_fork_and_a_created_kernel_is_bound_by_name() {
         let about = format!("{engine}");
         let k = build(&source(order), engine);
         let mut drive = Assigner::bind(k, &["b"], &["packet"], &[]).expect("its inputs");
-        drive.kernel().set_inputs(&flat(order, 5, 6, WORD_1));
+        drive.kernel().put_coordinates(&flat(order, 5, 6, WORD_1));
         assert_eq!(
             outputs(drive.kernel()),
             reference(order, 5, 6, WORD_1),
@@ -798,7 +807,7 @@ fn a_coordinate_of_another_type_is_still_refused() {
     for ty in ["u8", "i64", "f64", "u128", "i128", "str", "dyn", "vec_f32"] {
         let text = format!("input cycle: u64\ninput d: {ty}\nout := cycle + 1\n");
         for engine in engines() {
-            match compile_polydat_with(&text, engine) {
+            match compile(&text, &CompileOptions::default().engine(engine)) {
                 Err(e) => {
                     let message = e.to_string();
                     assert!(

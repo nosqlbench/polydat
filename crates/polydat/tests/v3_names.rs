@@ -10,7 +10,7 @@
 //! Traversals, producer bindings, and the streams of a producer's wire
 //! agree, on every engine.
 
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile_logged};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::iteration::comprehension::strategies::TupleValue;
 use polydat::iteration::comprehension::{ReadSite, ValidationError};
@@ -48,22 +48,20 @@ fn run(src: &str, engine: Engine) -> Result<Run, String> {
 /// [`run`] with the host's `CompileOptions::strict` set to `host_strict`.
 fn run_with(src: &str, engine: Engine, host_strict: bool) -> Result<Run, String> {
     let ledger = CompileLedger::new();
-    let options = CompileOptions {
-        ledger: Some(ledger.clone()),
-        strict: host_strict,
-        ..CompileOptions::default()
-    };
+    let options = CompileOptions::default()
+        .ledger(ledger.clone())
+        .strict(host_strict);
     let mut log = CompileEventLog::new();
-    let mut kernel = compile_polydat_with_engine(src, engine, &options, Some(&mut log))
+    let mut kernel = compile_logged(src, &options.clone().engine(engine), &mut log)
         .map_err(|e| e.to_string())?;
-    kernel.set_inputs(&[2]);
+    kernel.put_coordinates(&[2]);
     let mut traversals = Vec::new();
     for stream in kernel.traverse_all()? {
         let mut stream = stream;
         let mut ks = Vec::new();
         while let Some(activation) = stream.advance()? {
             let k = activation
-                .coords
+                .bindings
                 .iter()
                 .find(|(n, _)| n == "k")
                 .map(|(_, v)| v.as_u64())
@@ -222,9 +220,10 @@ fn a_producer_and_its_stream_read_an_unbound_name_as_none() {
         }
     }
     for (text, expected) in CASES {
-        let mut kernel = polydat::dsl::compile_polydat_interpreter(&format!(
-            "input cycle: u64\nsweep := for {text}\n"
-        ))
+        let mut kernel = polydat::dsl::compile_interpreter(
+            &format!("input cycle: u64\nsweep := for {text}\n"),
+            &polydat::dsl::CompileOptions::default(),
+        )
         .unwrap_or_else(|e| panic!("{text}: {e}"));
         let sweep = kernel.pull_ref("sweep").clone();
         let streamed: Vec<u64> = sweep
@@ -243,8 +242,9 @@ fn a_producer_and_its_stream_read_an_unbound_name_as_none() {
             .collect();
         assert_eq!(streamed, expected.to_vec(), "{text}");
     }
-    let mut kernel = polydat::dsl::compile_polydat_interpreter(
+    let mut kernel = polydat::dsl::compile_interpreter(
         "input cycle: u64\nsweep := for k in 1..6 where {k} > {cycle} || {k} > {zz}\n",
+        &polydat::dsl::CompileOptions::default(),
     )
     .unwrap();
     let sweep = kernel.pull_ref("sweep").clone();

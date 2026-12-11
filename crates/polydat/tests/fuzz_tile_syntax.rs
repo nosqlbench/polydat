@@ -1140,8 +1140,9 @@ fn wellformed_failures(
     // program that compiles must render without panicking.
     let mut rendered = stopped();
     match std::panic::catch_unwind(|| {
-        let mut k = polydat::dsl::compile_polydat(source).map_err(|e| e.to_string())?;
-        k.set_inputs(&[1]);
+        let mut k = polydat::dsl::compile(source, &polydat::dsl::CompileOptions::default())
+            .map_err(|e| e.to_string())?;
+        k.put_coordinates(&[1]);
         Ok::<String, String>(k.pull("t").to_display_string())
     }) {
         Ok(Ok(text)) => {
@@ -1177,7 +1178,7 @@ fn wellformed_failures(
 ///
 /// The block above compiles once and throws the rendered string away —
 /// it was asking whether the tile lowers and renders at all, on
-/// whichever engine `compile_polydat` happens to build. A tile is a
+/// whichever engine `compile` happens to build. A tile is a
 /// projection body compiled in its own right, so which engine built it
 /// is exactly the thing worth varying, and the rendered text is the
 /// whole observable: one string per program, already the display form.
@@ -1190,22 +1191,26 @@ fn engine_render_failures(source: &str) -> Vec<String> {
     use polydat::{Engine, JitMode, KernelError};
     let mut out = Vec::new();
 
-    let deterministic = match polydat::dsl::compile_polydat_interpreter(source) {
-        Ok(k) => k.program().is_deterministic(),
-        Err(_) => return out,
-    };
+    let deterministic =
+        match polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default()) {
+            Ok(k) => k.program().is_deterministic(),
+            Err(_) => return out,
+        };
     if !deterministic {
         return out;
     }
 
     let render_on = |engine: Engine| -> Result<Result<String, String>, String> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut k = match polydat::dsl::compile_polydat_with(source, engine) {
+            let mut k = match polydat::dsl::compile(
+                source,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            ) {
                 Ok(k) => k,
                 Err(KernelError::Refused { .. }) => return Err("refused".to_string()),
                 Err(e) => return Err(format!("compile: {e}")),
             };
-            k.set_inputs(&[1]);
+            k.put_coordinates(&[1]);
             Ok(k.pull("t").to_display_string())
         }))
         .map_err(|p| panic_text(&p))
@@ -1377,13 +1382,16 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
     // left with no value. The outer error is a panic's text.
     let render = |engine: Engine, set: bool| -> Result<Result<String, String>, String> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut k =
-                polydat::dsl::compile_polydat_with(source, engine).map_err(|e| e.to_string())?;
+            let mut k = polydat::dsl::compile(
+                source,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            )
+            .map_err(|e| e.to_string())?;
             if set {
                 k.set_input(name, sentinel.clone())
                     .map_err(|e| e.to_string())?;
             }
-            k.set_inputs(&[1]);
+            k.put_coordinates(&[1]);
             Ok(k.pull("t").to_display_string())
         }))
         .map_err(|p| panic_text(&p))
@@ -1438,17 +1446,10 @@ fn check_none_hole(source: &str, plan: TilePlan, sweep: bool, tag: &str) -> Opti
                 let written = pp_file(&file);
                 let want = std::panic::catch_unwind(|| {
                     use polydat::Kernel as _;
-                    use polydat::dsl::compile::{
-                        CompileOptions, compile_ast_interpreter_with_options,
-                    };
-                    let mut k = compile_ast_interpreter_with_options(
-                        &file,
-                        source,
-                        &CompileOptions::default(),
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    k.set_inputs(&[1]);
+                    use polydat::dsl::compile::{CompileOptions, compile_interpreter_ast};
+                    let mut k = compile_interpreter_ast(&file, source, &CompileOptions::default())
+                        .map_err(|e| e.to_string())?;
+                    k.put_coordinates(&[1]);
                     Ok::<String, String>(k.pull("t").to_display_string())
                 })
                 .map_err(|p| panic_text(&p));
@@ -1508,20 +1509,27 @@ fn check_for_tuples(kind: usize, seed: u64, sweep: bool, tag: &str) -> Option<Ve
     // `Ok(None)`: the engine declines the program, as it may any.
     let projected = |engine: Engine| -> Result<Option<String>, String> {
         std::panic::catch_unwind(|| {
-            let mut k = match polydat::dsl::compile_polydat_with(&tile, engine) {
+            let mut k = match polydat::dsl::compile(
+                &tile,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            ) {
                 Ok(k) => k,
                 Err(polydat::KernelError::Refused { .. }) => return Ok(None),
                 Err(e) => return Err(e.to_string()),
             };
-            k.set_inputs(&[1]);
+            k.put_coordinates(&[1]);
             Ok(Some(k.pull("t").to_display_string()))
         })
         .map_err(|p| format!("panicked: {}", panic_text(&p)))?
     };
     let traversed = |engine: Engine| -> Option<Result<String, String>> {
         std::panic::catch_unwind(|| {
-            let mut k = polydat::dsl::compile_polydat_with(&traversal, engine).ok()?;
-            k.set_inputs(&[1]);
+            let mut k = polydat::dsl::compile(
+                &traversal,
+                &polydat::dsl::CompileOptions::default().engine(engine),
+            )
+            .ok()?;
+            k.put_coordinates(&[1]);
             let index = k.traversals().len().checked_sub(1)?;
             let mut stream = k.traverse(index).ok()?;
             let mut cells = Vec::new();
@@ -1587,7 +1595,7 @@ fn check_refusal(source: &str, needle: &str, sweep: bool, tag: &str) -> Vec<Stri
     judge(
         "the interpreter",
         std::panic::catch_unwind(|| {
-            polydat::dsl::compile_polydat_interpreter(source)
+            polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default())
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
@@ -1598,9 +1606,12 @@ fn check_refusal(source: &str, needle: &str, sweep: bool, tag: &str) -> Vec<Stri
             judge(
                 &engine.to_string(),
                 std::panic::catch_unwind(|| {
-                    polydat::dsl::compile_polydat_with(source, engine)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    polydat::dsl::compile(
+                        source,
+                        &polydat::dsl::CompileOptions::default().engine(engine),
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
                 })
                 .map_err(|p| panic_text(&p)),
             );
@@ -1670,7 +1681,8 @@ fn check_mutant(source: &str, tag: &str, repro: &str) -> Vec<String> {
         parse(&printed).map_err(|e| {
             format!("printed form of a parsed mutant does not parse: {e}\n  printed:\n{printed}")
         })?;
-        polydat::dsl::compile_polydat(source).map_err(|e| e.to_string())
+        polydat::dsl::compile(source, &polydat::dsl::CompileOptions::default())
+            .map_err(|e| e.to_string())
     });
     match outcome {
         Err(p) => failures.push(format!(
@@ -2030,7 +2042,10 @@ fn truth_sweep_failures(cond: &str) -> Vec<String> {
     );
     let mut failures = Vec::new();
     for engine in every_engine() {
-        let mut k = match polydat::dsl::compile_polydat_with(&source, engine) {
+        let mut k = match polydat::dsl::compile(
+            &source,
+            &polydat::dsl::CompileOptions::default().engine(engine),
+        ) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => {
@@ -2040,7 +2055,7 @@ fn truth_sweep_failures(cond: &str) -> Vec<String> {
         };
         for cycle in 0..3u64 {
             let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                k.set_inputs(&[cycle]);
+                k.put_coordinates(&[cycle]);
                 let tile = k.pull("t").to_display_string();
                 let index = k.traversals().len() - 1;
                 let mut stream = k.traverse(index).expect("the `for` opens");

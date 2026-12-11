@@ -231,7 +231,7 @@ pub(crate) struct Externs {
     /// How many inputs are coordinates (they come first).
     coordinates: u32,
     /// How many buffer slots the coordinates occupy, from slot 0: what
-    /// `set_inputs` writes, a word per slot.
+    /// `put_coordinates` writes, a word per slot.
     coordinate_slots: u32,
     /// How many externs that native code reads have no value: kept
     /// current by every write and cell refresh, so a pure native run
@@ -441,7 +441,7 @@ impl Externs {
     }
 
     /// How many buffer slots the coordinates occupy, from slot 0: the
-    /// words `set_inputs` writes, one for a `u64` coordinate and two
+    /// words `put_coordinates` writes, one for a `u64` coordinate and two
     /// for a register coordinate. Not the core's `coord_count`, which
     /// spans every input's slots, externs included.
     #[inline]

@@ -15,7 +15,7 @@
 //! closure tier and native in every provenance mode, and pure native.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// Every value kind a hole can read, as an expression, with its truth.
@@ -157,10 +157,10 @@ fn program() -> (String, Vec<(String, String)>) {
 fn every_kind_has_one_truth_in_every_tile_form_on_every_engine() {
     let (src, expected) = program();
     for engine in engines() {
-        let mut k =
-            compile_polydat_with(&src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut k = compile(&src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for cycle in 0..3u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             for (name, want) in &expected {
                 assert_eq!(
                     &text(k.as_mut(), name, engine),
@@ -182,10 +182,10 @@ fn a_bool_hole_writes_the_same_truth() {
                n := cycle + 1\n\
                tile b : json := {\"z\": ${z: bool}, \"n\": ${n: bool}}\n";
     for engine in engines() {
-        let mut k =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for cycle in 0..3u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(
                 text(k.as_mut(), "b", engine),
                 "{\"z\": false, \"n\": true}",
@@ -207,9 +207,9 @@ fn none_is_false_in_a_branch() {
                tile t : text := \"@if unset {1} @else {0}|@if unset_s {1} @else {0}|@if unset_j {1} @else {0}\"\n\
                tile p : text := \"@for k in 0..2 sep \\\";\\\" {@if unset {1} @else {0}}\"\n";
     for engine in engines() {
-        let mut k =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        k.put_coordinates(&[0]);
         if matches!(engine, Engine::PureNative(_)) {
             let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("t")));
             assert!(pulled.is_err(), "{engine}: pure native reads no None");

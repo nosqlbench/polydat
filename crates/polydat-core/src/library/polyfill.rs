@@ -670,7 +670,7 @@ fn __f64_to_json(f: f64) -> Arc<serde_json::Value> {
 
 #[crate::polydat_node(category = Conversions)]
 fn __f32_to_json(f: f32) -> Arc<serde_json::Value> {
-    Arc::new(crate::ast::float_json(f64::from(f)))
+    Arc::new(crate::ast::f32_json(f))
 }
 
 #[crate::polydat_node(category = Conversions)]
@@ -811,10 +811,7 @@ fn __json_to_vec_str(j: &serde_json::Value) -> Vec<Arc<str>> {
 
 #[crate::polydat_node(category = Conversions)]
 fn __vec_f32_to_str(elems: &[f32]) -> String {
-    let arr: Vec<serde_json::Value> = elems
-        .iter()
-        .map(|&f| crate::ast::float_json(f64::from(f)))
-        .collect();
+    let arr: Vec<serde_json::Value> = elems.iter().map(|&f| crate::ast::f32_json(f)).collect();
     serde_json::Value::Array(arr).to_string()
 }
 
@@ -862,10 +859,7 @@ fn __vec_i32_to_bytes(elems: &[i32]) -> Vec<u8> {
 
 #[crate::polydat_node(category = Conversions)]
 fn __vec_f32_to_json(elems: &[f32]) -> Arc<serde_json::Value> {
-    let arr: Vec<serde_json::Value> = elems
-        .iter()
-        .map(|&f| crate::ast::float_json(f64::from(f)))
-        .collect();
+    let arr: Vec<serde_json::Value> = elems.iter().map(|&f| crate::ast::f32_json(f)).collect();
     Arc::new(serde_json::Value::Array(arr))
 }
 

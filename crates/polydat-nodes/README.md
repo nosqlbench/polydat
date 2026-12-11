@@ -24,7 +24,7 @@ so the native engine runs it as a closure step and pure native calls it
 through its kit:
 
 ```rust
-use polydat::dsl::compile_polydat_kernel;
+use polydat::dsl::{CompileOptions, compile};
 
 #[polydat::polydat_node(category = Math)]
 fn host_checksum(a: u64, b: u64) -> u64 {
@@ -37,12 +37,12 @@ fn host_tag(prefix: &str, n: u64) -> String {
 }
 
 fn main() -> Result<(), polydat::KernelError> {
-    let mut kernel = compile_polydat_kernel(r#"
+    let mut kernel = compile(r#"
         input cycle: u64
         c := host_checksum(cycle, hash(cycle))
         t := host_tag("job", mod(c, 10000))
-    "#)?;
-    kernel.set_inputs(&[1]);
+    "#, &CompileOptions::default())?;
+    kernel.put_coordinates(&[1]);
     println!("{}", kernel.pull("t").as_str());
     Ok(())
 }

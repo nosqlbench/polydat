@@ -6,9 +6,9 @@
 // private, so it cannot be assembled from a kernel and slots found
 // elsewhere. Must not compile.
 use polydat::SlotReader;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{compile_to_assembler, CompileOptions};
 fn main() {
-    let mut b = compile_polydat_to_assembler("input p\ninput q\nr := p * q\n")
+    let mut b = compile_to_assembler("input p\ninput q\nr := p * q\n", &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap();

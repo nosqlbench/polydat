@@ -13,7 +13,7 @@
 //! reads it with the type it is declared with.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// The interpreter under each cone mode, the closure tier and native in
@@ -50,10 +50,10 @@ fn engines() -> Vec<Engine> {
 /// output to what `want` says it is at the cycle.
 fn check(src: &str, names: &[&str], want: impl Fn(&str, u64) -> Value) {
     for engine in engines() {
-        let mut k: Box<dyn Kernel> =
-            compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+        let mut k: Box<dyn Kernel> = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for cycle in 0..4u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             for name in names {
                 assert_eq!(
                     k.pull(name),
@@ -196,8 +196,9 @@ fn not_of_none_is_none() {
             // Pure native carries no `None`.
             continue;
         }
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
         for name in ["n_u", "n_cmp", "n_s", "n_f"] {
             assert_eq!(k.pull(name), Value::None, "{engine}: `{name}`");
         }
@@ -330,7 +331,11 @@ fn a_binding_read_before_its_declaration_has_its_type() {
             other => unreachable!("{other}"),
         }
     });
-    let k = compile_polydat_with(src, Engine::Interpreter(JitMode::Off)).unwrap();
+    let k = compile(
+        src,
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+    )
+    .unwrap();
     let names: Vec<String> = k.output_names();
     let declared: Vec<&str> = [
         "y", "n_s", "n_j", "n_f", "both", "pick", "x", "a", "f", "s", "j",
@@ -349,7 +354,7 @@ fn a_binding_read_before_its_declaration_has_its_type() {
 fn bindings_that_read_each_other_are_refused_by_name() {
     let src = "input cycle: u64\nc := 1\na := b + cycle\nb := a + 1\n";
     for engine in engines() {
-        let err = compile_polydat_with(src, engine)
+        let err = compile(src, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a cycle compiled"))
             .to_string();

@@ -188,7 +188,7 @@ declared externs.
 
 **The cycle-time slot mutations are the `Kernel` trait's typed
 writes, and each one invalidates exactly its own dependents
-([runtime_model.md](runtime_model.md) R4). `set_inputs` writes
+([runtime_model.md](runtime_model.md) R4). `put_coordinates` writes
 exactly the slots whose `InputKind` is `Coordinate`;
 `set_input`, and an `Assigner`'s `set_at`, write one named extern;
 `set_cursor` writes one cursor's `Ext` slot and its six scalar
@@ -205,7 +205,7 @@ inputs, which are dynamic and written per coordinate, from
 every other input, which is effectively-const for the scope's
 lifetime unless a host writes it.
 
-**Coordinate/cell exclusion.** `set_inputs` writes coordinate
+**Coordinate/cell exclusion.** `put_coordinates` writes coordinate
 values directly into the coordinate prefix. It does not consult
 attached cells and is not a synchronisation point for
 cell-bound slots. Coordinate slots and shared cells are
@@ -554,7 +554,7 @@ X, and one that yields None leaves the outer X visible.
 None can hide an authoring error: the layer may have meant to
 provide a shadow that happens to compute to None, or it may
 have meant to declare `extern X` and omitted it. Under the
-`strict` flag of `subcontext::CompileOptions`, `build_subscope`
+`strict` flag of `CompileOptions`, `build_subscope`
 calls `PolydatKernel::find_l2f_violations` after scope-init and
 raises any const whose own expression (the output
 `__init_<name>`) evaluated to `Value::None` as

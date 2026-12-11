@@ -34,7 +34,7 @@ use clap::{Args, ValueEnum};
 use polydat::{Engine as KernelEngine, Kernel, KernelError};
 use serde::{Deserialize, Serialize};
 
-use super::{Cones, Engine, ProvenanceArg, kernel_engine};
+use super::{Cones, Engine, EngineArgs, ProvenanceArg, kernel_engine};
 
 /// `polydat perf` arguments.
 #[derive(Args)]
@@ -52,21 +52,16 @@ pub struct PerfArgs {
     /// Measurement per rung per round, in milliseconds.
     #[arg(long, value_name = "MS")]
     measure_ms: Option<u64>,
-    /// Provenance mode of the compiled engines, overriding the suite's
-    /// `settings.provenance`; the values `run --provenance` takes.
-    #[arg(long, value_enum)]
-    provenance: Option<ProvenanceArg>,
-    /// Native cones in the interpreter's programs, overriding the
-    /// suite's `settings.cones`; the values `run --cones` takes.
-    #[arg(long, value_enum)]
-    cones: Option<Cones>,
     /// Run only this group. Repeatable.
     #[arg(long = "group", value_name = "NAME")]
     groups: Vec<String>,
-    /// Run only this engine; the engines `run --engine` names, each
-    /// meaning what it means there. Repeatable.
-    #[arg(long = "engine", value_enum)]
-    engines: Vec<Engine>,
+    /// The engines to measure, each meaning what it means on `run`
+    /// (`--engine`, repeatable or comma-separated; every engine of a
+    /// group when none is named), with `--provenance` and `--cones`
+    /// overriding the suite's `settings.provenance` and
+    /// `settings.cones`.
+    #[command(flatten)]
+    engines: EngineArgs,
     /// Write the results to this file as JSON.
     #[arg(long, value_name = "FILE")]
     save: Option<PathBuf>,
@@ -395,7 +390,7 @@ impl Rung {
         self.coords[self.cycle_at] = self.coords[self.cycle_at].wrapping_add(1);
         self.drive.put_at(0, self.coords[self.cycle_at]);
         for position in 0..self.drive.outputs().len() {
-            black_box(self.drive.read_at(position));
+            black_box(self.drive.pull_at(position));
         }
     }
 
@@ -519,10 +514,10 @@ fn load_suite(args: &PerfArgs) -> Result<Suite, String> {
     if let Some(m) = args.measure_ms {
         suite.settings.measure_ms = m;
     }
-    if let Some(p) = &args.provenance {
+    if let Some(p) = &args.engines.provenance {
         suite.settings.provenance = value_name(p);
     }
-    if let Some(c) = &args.cones {
+    if let Some(c) = &args.engines.cones {
         suite.settings.cones = value_name(c);
     }
     parse_value::<ProvenanceArg>("provenance", &suite.settings.provenance)?;
@@ -536,8 +531,8 @@ fn load_suite(args: &PerfArgs) -> Result<Suite, String> {
     if !args.groups.is_empty() {
         suite.groups.retain(|g| args.groups.contains(&g.name));
     }
-    if !args.engines.is_empty() {
-        let wanted: Vec<String> = args.engines.iter().map(value_name).collect();
+    if !args.engines.engines.is_empty() {
+        let wanted: Vec<String> = args.engines.engines.iter().map(value_name).collect();
         for g in &mut suite.groups {
             g.engines.retain(|e| wanted.contains(e));
         }
@@ -584,7 +579,10 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
         let (source, generated_outputs) = group_source(g)?;
         for e in &g.engines {
             let engine = parse_engine(e, provenance, cones)?;
-            let kernel = match polydat::dsl::compile::compile_polydat_with(&source, engine) {
+            let kernel = match polydat::dsl::compile::compile(
+                &source,
+                &polydat::dsl::compile::CompileOptions::default().engine(engine),
+            ) {
                 Ok(k) => k,
                 Err(KernelError::Refused { .. }) => {
                     notes.push(format!(
@@ -620,7 +618,7 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
             // Every coordinate once, here; a cycle then puts only the
             // one that moves.
             let mut kernel = kernel;
-            kernel.set_inputs(&coords);
+            kernel.put_coordinates(&coords);
             let drive = polydat::kernel::Assigner::bind(kernel, &[g.cycle.as_str()], &[], &[])
                 .map_err(|e| format!("group `{}`: the input to cycle: {e}", g.name))?
                 .reading(&outputs)
@@ -908,13 +906,13 @@ fn paired(args: &PerfArgs, suite: &Suite, other: &Path) -> Result<(), String> {
     leg_args.extend(["--measure-ms".into(), suite.settings.measure_ms.to_string()]);
     leg_args.extend(["--provenance".into(), suite.settings.provenance.clone()]);
     // Only when it was given, so a binary from before the flag runs.
-    if let Some(c) = &args.cones {
+    if let Some(c) = &args.engines.cones {
         leg_args.extend(["--cones".into(), value_name(c)]);
     }
     for g in &args.groups {
         leg_args.extend(["--group".into(), g.clone()]);
     }
-    for e in &args.engines {
+    for e in &args.engines.engines {
         leg_args.extend(["--engine".into(), value_name(e)]);
     }
     let legs = [("this", me.as_path()), ("other", other)];
@@ -1136,9 +1134,12 @@ mod tests {
             assert_eq!(count, bindings as usize, "{shape}:\n{src}");
             for e in default_engines() {
                 let engine = parse_engine(&e, ProvenanceArg::Auto, Cones::Auto).unwrap();
-                let mut k = polydat::dsl::compile::compile_polydat_with(&src, engine)
-                    .unwrap_or_else(|err| panic!("{shape} on {e}: {err}\n{src}"));
-                k.set_inputs(&[1]);
+                let mut k = polydat::dsl::compile::compile(
+                    &src,
+                    &polydat::dsl::compile::CompileOptions::default().engine(engine),
+                )
+                .unwrap_or_else(|err| panic!("{shape} on {e}: {err}\n{src}"));
+                k.put_coordinates(&[1]);
                 for o in &outs {
                     let _ = k.pull(o);
                 }

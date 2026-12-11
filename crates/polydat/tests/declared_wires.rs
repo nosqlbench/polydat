@@ -13,14 +13,14 @@
 //! agrees with the first. This checks that it does, over the example
 //! programs and the shapes the binary's own tests use.
 
-use polydat::dsl::compile::compile_polydat_interpreter;
+use polydat::dsl::compile::{CompileOptions, compile_interpreter};
 use polydat::dsl::parse_polydat;
 use polydat::dsl::transform::declared_wires;
 
 /// The compiler's answer for the root scope: the outputs a program
 /// declares, less the inputs it declares and the compiler's own.
 fn compiled_root_names(src: &str) -> Vec<String> {
-    let kernel = compile_polydat_interpreter(src).expect("it compiles");
+    let kernel = compile_interpreter(src, &CompileOptions::default()).expect("it compiles");
     let program = kernel.program();
     let inputs = program.input_names();
     program
@@ -119,7 +119,7 @@ fn the_shipped_examples_agree() {
             continue;
         };
         let declared = declared_wires(&file);
-        let Ok(kernel) = compile_polydat_interpreter(&src) else {
+        let Ok(kernel) = compile_interpreter(&src, &CompileOptions::default()) else {
             continue;
         };
         let program = kernel.program();

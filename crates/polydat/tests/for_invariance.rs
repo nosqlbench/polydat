@@ -12,7 +12,8 @@
 
 use std::sync::Arc;
 
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile_interpreter;
 use polydat::kernel::Kernel as _;
 use polydat::kernel::{PolydatKernel, program_count};
 
@@ -29,7 +30,7 @@ for p in partitions(\"*/4\", 100000) {\n\
 
 #[test]
 fn compiling_three_levels_builds_exactly_four_programs() {
-    let k = compile_polydat_interpreter(THREE_LEVELS).unwrap();
+    let k = compile_interpreter(THREE_LEVELS, &CompileOptions::default()).unwrap();
     // Element-type probes and the body compiles themselves build
     // intermediate programs, all recorded in the tree's ledger, but
     // the compiled result holds exactly one per lexical position.
@@ -79,8 +80,8 @@ fn walk_three_levels(
 
 #[test]
 fn activating_thousands_of_tuples_builds_no_programs() {
-    let mut k = compile_polydat_interpreter(THREE_LEVELS).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(THREE_LEVELS, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     let ledger = k.program().ledger().clone();
     let leaf_program = k.program().traversals()[0].program.traversals()[0]
         .program
@@ -115,8 +116,8 @@ fn activating_thousands_of_tuples_builds_no_programs() {
 
 #[test]
 fn opening_a_generator_sourced_traversal_compiles_its_source_once() {
-    let mut k = compile_polydat_interpreter(THREE_LEVELS).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(THREE_LEVELS, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     let ledger = k.program().ledger().clone();
     let before = ledger.programs();
     let first = k.traverse(0).unwrap();
@@ -137,19 +138,19 @@ fn opening_a_generator_sourced_traversal_compiles_its_source_once() {
 
 #[test]
 fn a_second_host_shares_the_same_programs_and_builds_none() {
-    let k = compile_polydat_interpreter(THREE_LEVELS).unwrap();
+    let k = compile_interpreter(THREE_LEVELS, &CompileOptions::default()).unwrap();
     let program = k.program().clone();
     let ledger = program.ledger().clone();
     let before = ledger.programs();
     let mut a = PolydatKernel::over(program.clone());
     let mut b = PolydatKernel::over(program.clone());
-    a.set_inputs(&[0]);
-    b.set_inputs(&[0]);
+    a.put_coordinates(&[0]);
+    b.put_coordinates(&[0]);
     let sa = a.traverse(0).unwrap();
     let sb = b.traverse(0).unwrap();
     let act_a = sa.activation(3).unwrap();
     let act_b = sb.activation(3).unwrap();
-    assert_eq!(act_a.coords, act_b.coords);
+    assert_eq!(act_a.bindings, act_b.bindings);
     // Two hosts over one program open traversals over one body
     // program: the second host's stream compiles nothing.
     assert!(Arc::ptr_eq(
@@ -170,8 +171,8 @@ fn a_second_host_shares_the_same_programs_and_builds_none() {
 fn activation_cost_is_flat_across_the_tuple_index() {
     use std::time::Instant;
     let src = "input cycle: u64\nfor k in 0..4000 {\n    v := hash(k)\n}\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[0]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[0]);
     let stream = k.traverse(0).unwrap();
     assert_eq!(stream.len(), 4000);
 
@@ -213,13 +214,11 @@ fn activation_cost_is_flat_across_the_tuple_index() {
 
 #[test]
 fn producers_and_derivations_do_not_add_programs_per_tuple() {
-    let k = compile_polydat_interpreter(
-        "input cycle: u64\nbase := for k in 1..200, limit in 1..50\nedges := for base where {k} == 1 || {k} == 199\nfor edges {\n    f := u64_add(k, limit)\n}\n",
-    )
+    let k = compile_interpreter("input cycle: u64\nbase := for k in 1..200, limit in 1..50\nedges := for base where {k} == 1 || {k} == 199\nfor edges {\n    f := u64_add(k, limit)\n}\n", &CompileOptions::default())
     .unwrap();
     assert_eq!(program_count(k.program()), 2);
     let mut k = k;
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let ledger = k.program().ledger().clone();
     // The filter evaluates in the comprehension grammar directly, so
     // neither opening nor activating compiles anything, on the first
@@ -246,24 +245,21 @@ fn producers_and_derivations_do_not_add_programs_per_tuple() {
 /// its own.
 #[test]
 fn a_host_ledger_collects_every_tree_compiled_under_it() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter};
     use polydat::kernel::CompileLedger;
     let ledger = CompileLedger::new();
-    let options = CompileOptions {
-        ledger: Some(ledger.clone()),
-        ..CompileOptions::default()
-    };
-    let a = compile_polydat_interpreter_with_options(THREE_LEVELS, &options, None).unwrap();
+    let options = CompileOptions::default().ledger(ledger.clone());
+    let a = compile_interpreter(THREE_LEVELS, &options).unwrap();
     let after_a = ledger.programs();
     assert!(after_a >= 4, "{after_a} programs after the first tree");
-    let b = compile_polydat_interpreter_with_options(THREE_LEVELS, &options, None).unwrap();
+    let b = compile_interpreter(THREE_LEVELS, &options).unwrap();
     let after_b = ledger.programs();
     assert!(
         after_b >= after_a + 4,
         "{after_b} programs after the second tree"
     );
     assert!(Arc::ptr_eq(a.program().ledger(), b.program().ledger()));
-    let alone = compile_polydat_interpreter(THREE_LEVELS).unwrap();
+    let alone = compile_interpreter(THREE_LEVELS, &CompileOptions::default()).unwrap();
     assert!(!Arc::ptr_eq(alone.program().ledger(), &ledger));
     assert_eq!(ledger.programs(), after_b);
     assert!(alone.program().ledger().programs() >= 4);

@@ -4,15 +4,17 @@
 // The raw-state seal (engines.md §3.5): the interpreter's evaluation
 // state writes a slot's register by a bare index with no type check, so
 // it is the crate's own. A host writes through the `Kernel` trait, and
-// an interpreter kernel's wires are read by name. Must not compile.
+// an input is read by name (`Kernel::input_value`). Must not compile.
 use polydat::ast::Value;
-use polydat::kernel::Dataflow;
+use polydat::Kernel;
 fn main() {
-    let mut k =
-        polydat::dsl::compile::compile_polydat_interpreter("input p\nextern t: u64 = 2\nr := p * t\n")
-            .unwrap();
+    let mut k = polydat::dsl::compile_interpreter(
+        "input p\nextern t: u64 = 2\nr := p * t\n",
+        &polydat::dsl::CompileOptions::default(),
+    )
+    .unwrap();
     k.state().set_input(1, Value::Str("not a u64".into()));
     let _ = k.state_ref();
     let _ = k.program().create_state();
-    let _ = k.get_wire(1usize);
+    let _ = k.input_value(1usize);
 }

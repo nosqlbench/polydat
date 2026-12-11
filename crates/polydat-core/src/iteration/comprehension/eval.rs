@@ -2673,23 +2673,29 @@ mod tests {
 
     #[test]
     fn kernel_resolves_via_get_constant() {
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const dataset := \"example\"\n")
-                .unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const dataset := \"example\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let out = interpolate_via_kernel("path/{dataset}/data", &kernel).unwrap();
         assert_eq!(out, "path/example/data");
     }
 
     #[test]
     fn kernel_resolves_via_get_input() {
-        let parent =
-            crate::dsl::compile::compile_polydat_interpreter("const k_values := \"1, 10\"\n")
-                .unwrap();
-        let child_program =
-            crate::dsl::compile::compile_polydat_interpreter("extern k_values: str\n")
-                .unwrap()
-                .program()
-                .clone();
+        let parent = crate::dsl::compile::compile_interpreter(
+            "const k_values := \"1, 10\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
+        let child_program = crate::dsl::compile::compile_interpreter(
+            "extern k_values: str\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap()
+        .program()
+        .clone();
         let child = crate::kernel::PolydatKernel::materialize_subscope(&parent, child_program, &[])
             .expect("binds");
         let out = interpolate_via_kernel("values={k_values}", &child).unwrap();
@@ -2698,7 +2704,11 @@ mod tests {
 
     #[test]
     fn kernel_unresolved_name_errors() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter("const x := 1\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const x := 1\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let err = interpolate_via_kernel("hello {nope}", &kernel)
             .unwrap_err()
             .to_string();
@@ -2708,8 +2718,9 @@ mod tests {
 
     #[test]
     fn kernel_nested_template_iterates_to_fixed_point() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "const k := \"1\"\nconst k_1_limits := \"1, 2, 4, 8\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let out = interpolate_via_kernel("{k_{k}_limits}", &kernel).unwrap();
@@ -2743,9 +2754,10 @@ mod tests {
         // constants. The real cursor compiler emits these via
         // `__cursor_extent_<name>_{start,end}` outputs; for this
         // test we synthesize them directly.
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "const __cursor_extent_row_start := 0\n\
              const __cursor_extent_row_end := 5\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let values = evaluate_spec("all(row)", &kernel).unwrap();
@@ -2763,9 +2775,10 @@ mod tests {
 
     #[test]
     fn all_cursor_non_zero_start() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "const __cursor_extent_data_start := 100\n\
              const __cursor_extent_data_end := 103\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let values = evaluate_spec("all(data)", &kernel).unwrap();
@@ -2777,8 +2790,11 @@ mod tests {
 
     #[test]
     fn all_cursor_missing_extent_errors() {
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const unrelated := 1\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const unrelated := 1\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let err = evaluate_spec("all(no_such_cursor)", &kernel)
             .unwrap_err()
             .to_string();
@@ -2797,9 +2813,10 @@ mod tests {
         // `all`, so eval fails and the failure is propagated as
         // a clean clause-level error rather than split into a
         // literal list.
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "const __cursor_extent_row_start := 0\n\
              const __cursor_extent_row_end := 5\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let err = evaluate_spec("all(row, 5)", &kernel)
@@ -2827,8 +2844,11 @@ mod tests {
         // downstream into malformed output. Every layer on the
         // way (the dataset open, the handle read, and
         // `evaluate_spec`) propagates an actionable diagnostic.
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const unrelated := 1\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const unrelated := 1\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let result = evaluate_spec(
             "matching_profiles('nonexistent_dataset_xyz_qqq', 'label_')",
             &kernel,
@@ -2856,8 +2876,11 @@ mod tests {
         // must propagate the failure rather than splitting on
         // commas. This guards the broader contract that
         // protected the dataset-resolution case above.
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const unrelated := 1\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const unrelated := 1\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let err = evaluate_spec("nonexistent_func('a', 'b', 'c')", &kernel)
             .unwrap_err()
             .to_string();
@@ -2875,8 +2898,11 @@ mod tests {
         // (which it should — `1, 10, 100` isn't a single GK
         // expression). This is the legitimate use case that the
         // fallback exists for.
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const unrelated := 1\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const unrelated := 1\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let values = evaluate_spec("1, 10, 100", &kernel).unwrap();
         assert_eq!(values, vec![Value::U64(1), Value::U64(10), Value::U64(100)]);
 
@@ -2897,9 +2923,11 @@ mod tests {
         // the compiler-side change that emits
         // __cursor_extent_<name>_{start,end} as final bindings
         // even in the literal-args case.
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("cursor row = range(0, 50)\n")
-                .unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "cursor row = range(0, 50)\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let start = kernel.lookup("__cursor_extent_row_start");
         let end = kernel.lookup("__cursor_extent_row_end");
         assert_eq!(
@@ -2912,8 +2940,11 @@ mod tests {
 
     #[test]
     fn all_cursor_with_real_cursor_decl_works() {
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("cursor row = range(0, 5)\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "cursor row = range(0, 5)\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let values = evaluate_spec("all(row)", &kernel).unwrap();
         assert_eq!(
             values,
@@ -2929,9 +2960,10 @@ mod tests {
 
     #[test]
     fn all_cursor_ignores_whitespace() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "const __cursor_extent_row_start := 0\n\
              const __cursor_extent_row_end := 3\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let values = evaluate_spec("  all( row )  ", &kernel).unwrap();
@@ -2940,9 +2972,11 @@ mod tests {
 
     #[test]
     fn evaluate_spec_resolves_against_kernel() {
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const k_values := \"1, 10, 100\"\n")
-                .unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const k_values := \"1, 10, 100\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let v = evaluate_spec("{k_values}", &kernel).unwrap();
         assert_eq!(v, vec![Value::U64(1), Value::U64(10), Value::U64(100)]);
     }
@@ -2953,8 +2987,9 @@ mod tests {
     /// kernel and through a composed name.
     #[test]
     fn pre_evaluation_reads_a_whole_placeholder_as_the_reference() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "extern load_timeout_1m: str = \"30m\"\nextern count: u64 = 4\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let none = HashMap::new();
@@ -2988,9 +3023,10 @@ mod tests {
     /// values they refer to, whole, from the kernel, a probe or a param.
     #[test]
     fn pre_evaluation_reads_list_elements_as_the_traversal_does() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "extern load_timeout_1m: str = \"30m\"\nextern size: str = \"1m\"\n\
              extern pair: str = \"1, 2\"\nextern count: u64 = 5\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let none = HashMap::new();
@@ -3054,9 +3090,11 @@ mod tests {
         // A bare identifier source is a direct wire/param reference
         // (comprehension_forms.md §3.1.4) and resolves identically to
         // the braced `{name}` interpolation form.
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const k_values := \"1, 10, 100\"\n")
-                .unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const k_values := \"1, 10, 100\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let bare = evaluate_spec("k_values", &kernel).unwrap();
         let braced = evaluate_spec("{k_values}", &kernel).unwrap();
         assert_eq!(bare, braced);
@@ -3068,7 +3106,11 @@ mod tests {
         // A bare identifier source that doesn't resolve is a hard
         // error (comprehension_forms.md §3.1.4) (not silently bound as its own
         // name-string), and the message points at the fix.
-        let kernel = crate::dsl::compile::compile_polydat_interpreter("\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let err = evaluate_spec("nonexistent", &kernel)
             .unwrap_err()
             .to_string();
@@ -3081,8 +3123,9 @@ mod tests {
     /// reads of None, and a failure over a name the scope has is not.
     #[test]
     fn a_read_of_none_is_decided_on_the_composed_name() {
-        let kernel = crate::dsl::compile::compile_polydat_interpreter(
+        let kernel = crate::dsl::compile::compile_interpreter(
             "const k_1_limits := \"1, 2\"\nconst n := 3\n",
+            &crate::dsl::compile::CompileOptions::default(),
         )
         .unwrap();
         let at = |k: u64| vec![("k".to_string(), Value::U64(k))];
@@ -3126,8 +3169,11 @@ mod tests {
     fn bracket_list_spread_and_no_peel() {
         // `[xs…]` destructures (peels one level); `[xs]` binds the
         // whole value once.
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const xs := \"1, 2, 3\"\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const xs := \"1, 2, 3\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         // spread → peel the string's tokens
         let spread = evaluate_spec("[xs…]", &kernel).unwrap();
         assert_eq!(spread, vec![Value::U64(1), Value::U64(2), Value::U64(3)]);
@@ -3138,8 +3184,11 @@ mod tests {
 
     #[test]
     fn bracket_list_mixes_refs_literals_and_spread() {
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const mid := \"7, 8\"\n").unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const mid := \"7, 8\"\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let v = evaluate_spec("[1, mid…, \"x\"]", &kernel).unwrap();
         assert_eq!(
             v,
@@ -3230,7 +3279,11 @@ mod tests {
     // ── Range operator ──
 
     fn empty_kernel() -> PolydatKernel {
-        crate::dsl::compile::compile_polydat_interpreter("\n").unwrap()
+        crate::dsl::compile::compile_interpreter(
+            "\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -3384,9 +3437,11 @@ mod tests {
 
     #[test]
     fn range_with_kernel_referenced_bounds() {
-        let kernel =
-            crate::dsl::compile::compile_polydat_interpreter("const lo := 5\nconst hi := 12\n")
-                .unwrap();
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const lo := 5\nconst hi := 12\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let v = evaluate_spec("{lo}..{hi}", &kernel).unwrap();
         assert_eq!(
             v,

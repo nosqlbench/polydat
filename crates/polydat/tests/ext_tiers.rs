@@ -10,7 +10,8 @@
 
 use polydat::ast::{ReflectedValue, Value};
 use polydat::derive_support::Ext;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile_to_assembler;
 use polydat::kernel::Kernel as _;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,23 +95,23 @@ fn a_path_qualified_extension_node_has_a_slot_kit() {
                w := span_widen(s, 3)\n\
                n := span_len(w)\n\
                label := span_text(w)\n";
-    let mut p1 = compile_polydat_to_assembler(src).unwrap();
+    let mut p1 = compile_to_assembler(src, &CompileOptions::default()).unwrap();
     p1.set_jit_mode(polydat::JitMode::Off);
-    let mut p1 = p1.compile().expect("P1");
+    let mut p1 = p1.compile_interpreter().expect("P1");
     for engine in [
         polydat::Engine::Closures(polydat::Provenance::Raw),
         polydat::Engine::Native(polydat::Provenance::PushPull),
     ] {
-        let mut k = compile_polydat_to_assembler(src)
+        let mut k = compile_to_assembler(src, &CompileOptions::default())
             .unwrap()
             .compile_slots(engine)
             .unwrap_or_else(|_| panic!("{engine} refused a path-qualified extension node"));
         for cycle in 0..16u64 {
-            p1.set_inputs(&[cycle]);
-            k.eval_at(&[cycle]);
-            assert_eq!(k.get("n"), p1.pull_ref("n").as_u64(), "{engine}: n");
+            p1.put_coordinates(&[cycle]);
+            k.eval_coords(&[cycle]);
+            assert_eq!(k.output_word("n"), p1.pull_ref("n").as_u64(), "{engine}: n");
             assert_eq!(
-                k.get_value("label").as_str(),
+                k.output_value("label").as_str(),
                 p1.pull_ref("label").as_str(),
                 "{engine}: label at cycle {cycle}"
             );
@@ -128,19 +129,19 @@ const SRC: &str = "input cycle: u64\n\
 
 #[test]
 fn extension_nodes_agree_between_interpreter_closures_and_hybrid() {
-    let mut p1 = compile_polydat_to_assembler(SRC).unwrap();
+    let mut p1 = compile_to_assembler(SRC, &CompileOptions::default()).unwrap();
     p1.set_jit_mode(polydat::JitMode::Off);
-    let mut p1 = p1.compile().expect("P1");
-    let mut p2 = compile_polydat_to_assembler(SRC)
+    let mut p1 = p1.compile_interpreter().expect("P1");
+    let mut p2 = compile_to_assembler(SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|_| panic!("the closure tier refused a program with extension nodes"));
-    let mut hybrid = compile_polydat_to_assembler(SRC)
+    let mut hybrid = compile_to_assembler(SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
     for cycle in 0..64u64 {
-        p1.set_inputs(&[cycle]);
+        p1.put_coordinates(&[cycle]);
         let n = p1.pull_ref("n").as_u64();
         let label = p1.pull_ref("label").as_str().to_string();
         let doc = p1.pull_ref("doc").to_display_string();
@@ -149,19 +150,19 @@ fn extension_nodes_agree_between_interpreter_closures_and_hybrid() {
         };
         let t = t.as_any().downcast_ref::<Span>().expect("a Span").clone();
 
-        p2.eval_at(&[cycle]);
-        assert_eq!(p2.get("n"), n, "cycle {cycle}: P2 n");
+        p2.eval_coords(&[cycle]);
+        assert_eq!(p2.output_word("n"), n, "cycle {cycle}: P2 n");
         assert_eq!(
-            p2.get_value("label").as_str(),
+            p2.output_value("label").as_str(),
             label,
             "cycle {cycle}: P2 label"
         );
         assert_eq!(
-            p2.get_value("doc").to_display_string(),
+            p2.output_value("doc").to_display_string(),
             doc,
             "cycle {cycle}: P2 doc"
         );
-        let Value::Ext(t2) = p2.get_value("t") else {
+        let Value::Ext(t2) = p2.output_value("t") else {
             panic!("P2 t is an Ext wire")
         };
         assert_eq!(
@@ -170,19 +171,19 @@ fn extension_nodes_agree_between_interpreter_closures_and_hybrid() {
             "cycle {cycle}: P2 t"
         );
 
-        hybrid.eval_at(&[cycle]);
-        assert_eq!(hybrid.get("n"), n, "cycle {cycle}: hybrid n");
+        hybrid.eval_coords(&[cycle]);
+        assert_eq!(hybrid.output_word("n"), n, "cycle {cycle}: hybrid n");
         assert_eq!(
-            hybrid.get_value("label").as_str(),
+            hybrid.output_value("label").as_str(),
             label,
             "cycle {cycle}: hybrid label"
         );
         assert_eq!(
-            hybrid.get_value("doc").to_display_string(),
+            hybrid.output_value("doc").to_display_string(),
             doc,
             "cycle {cycle}: hybrid doc"
         );
-        let Value::Ext(t3) = hybrid.get_value("t") else {
+        let Value::Ext(t3) = hybrid.output_value("t") else {
             panic!("hybrid t is an Ext wire")
         };
         assert_eq!(
@@ -202,7 +203,7 @@ fn extension_nodes_agree_between_interpreter_closures_and_hybrid() {
 fn extension_nodes_run_as_slot_calls_in_native_code() {
     // The engine builds in every configuration; what differs is how
     // much of it native code got, which is the plan and not the engine.
-    let hybrid = compile_polydat_to_assembler(SRC)
+    let hybrid = compile_to_assembler(SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
@@ -225,19 +226,19 @@ fn extension_nodes_run_as_slot_calls_in_native_code() {
             native >= 1,
             "the program runs as native segments, got {native}"
         );
-        let mut p1 = compile_polydat_to_assembler(SRC).unwrap();
+        let mut p1 = compile_to_assembler(SRC, &CompileOptions::default()).unwrap();
         p1.set_jit_mode(polydat::JitMode::Off);
-        let mut p1 = p1.compile().expect("P1");
-        let mut pure = compile_polydat_to_assembler(SRC)
+        let mut p1 = p1.compile_interpreter().expect("P1");
+        let mut pure = compile_to_assembler(SRC, &CompileOptions::default())
             .unwrap()
             .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
             .expect("pure native code calls the extension nodes' kits");
         for cycle in [0u64, 1, 1, 9] {
-            p1.set_inputs(&[cycle]);
-            pure.eval_at(&[cycle]);
+            p1.put_coordinates(&[cycle]);
+            pure.eval_coords(&[cycle]);
             for name in ["n", "label", "doc"] {
                 assert_eq!(
-                    pure.get_value(name).to_display_string(),
+                    pure.output_value(name).to_display_string(),
                     p1.pull_ref(name).to_display_string(),
                     "cycle {cycle}: pure native `{name}`"
                 );
@@ -317,14 +318,14 @@ const SHAPES: &str = "input cycle: u64\n\
 
 #[test]
 fn fallible_and_tuple_nodes_agree_between_interpreter_closures_and_hybrid() {
-    let mut p1 = compile_polydat_to_assembler(SHAPES).unwrap();
+    let mut p1 = compile_to_assembler(SHAPES, &CompileOptions::default()).unwrap();
     p1.set_jit_mode(polydat::JitMode::Off);
-    let mut p1 = p1.compile().expect("P1");
-    let mut p2 = compile_polydat_to_assembler(SHAPES)
+    let mut p1 = p1.compile_interpreter().expect("P1");
+    let mut p2 = compile_to_assembler(SHAPES, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|e| panic!("the closure tier refused a fallible or tuple node: {e}"));
-    let mut hybrid = compile_polydat_to_assembler(SHAPES)
+    let mut hybrid = compile_to_assembler(SHAPES, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
@@ -332,7 +333,7 @@ fn fallible_and_tuple_nodes_agree_between_interpreter_closures_and_hybrid() {
         "seed", "label", "fs", "fd", "len", "text", "moved", "doc", "tail", "line",
     ];
     for cycle in 0..64u64 {
-        p1.set_inputs(&[cycle]);
+        p1.put_coordinates(&[cycle]);
         let want: Vec<(Option<polydat::ast::PortType>, String)> = outputs
             .iter()
             .map(|o| {
@@ -340,18 +341,18 @@ fn fallible_and_tuple_nodes_agree_between_interpreter_closures_and_hybrid() {
                 (v.port_type(), v.to_display_string())
             })
             .collect();
-        p2.eval_at(&[cycle]);
+        p2.eval_coords(&[cycle]);
         for (i, o) in outputs.iter().enumerate() {
-            let v = p2.get_value(o);
+            let v = p2.output_value(o);
             assert_eq!(
                 (v.port_type(), v.to_display_string()),
                 want[i],
                 "cycle {cycle}: P2 `{o}`"
             );
         }
-        hybrid.eval_at(&[cycle]);
+        hybrid.eval_coords(&[cycle]);
         for (i, o) in outputs.iter().enumerate() {
-            let v = hybrid.get_value(o);
+            let v = hybrid.output_value(o);
             assert_eq!(
                 (v.port_type(), v.to_display_string()),
                 want[i],
@@ -379,7 +380,7 @@ fn fallible_and_tuple_nodes_agree_between_interpreter_closures_and_hybrid() {
 #[test]
 fn a_failing_construction_is_a_compile_error_on_every_tier() {
     let src = "input cycle: u64\nseed := fixed_seed(0)\n";
-    let err = compile_polydat_to_assembler(src)
+    let err = compile_to_assembler(src, &CompileOptions::default())
         .err()
         .expect("construction fails at compile time");
     assert!(err.to_string().contains("base must be non-zero"), "{err}");
@@ -441,16 +442,18 @@ fn host_values(doc_n: u64, region: &str) -> [(&'static str, Value); 4] {
 
 #[test]
 fn externs_agree_between_interpreter_closures_hybrid_and_native() {
-    let mut p1 = polydat::dsl::compile::compile_polydat(EXTERNS).expect("interpreter");
-    let mut p2 = compile_polydat_to_assembler(EXTERNS)
+    let mut p1 =
+        polydat::dsl::compile::compile(EXTERNS, &polydat::dsl::compile::CompileOptions::default())
+            .expect("interpreter");
+    let mut p2 = compile_to_assembler(EXTERNS, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|_| panic!("the closure tier refused externs"));
-    let mut p2pp = compile_polydat_to_assembler(EXTERNS)
+    let mut p2pp = compile_to_assembler(EXTERNS, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
         .unwrap_or_else(|_| panic!("the push-pull closure tier refused externs"));
-    let mut hybrid = compile_polydat_to_assembler(EXTERNS)
+    let mut hybrid = compile_to_assembler(EXTERNS, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
@@ -469,7 +472,7 @@ fn externs_agree_between_interpreter_closures_hybrid_and_native() {
             hybrid.set_input(name, value).expect("hybrid set_input");
         }
         for cycle in [0u64, 1, 1, 2, 2, 0] {
-            p1.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
             let want: Vec<(Option<polydat::ast::PortType>, String)> = read
                 .iter()
                 .map(|o| {
@@ -477,27 +480,27 @@ fn externs_agree_between_interpreter_closures_hybrid_and_native() {
                     (v.port_type(), v.to_display_string())
                 })
                 .collect();
-            p2.eval_at(&[cycle]);
+            p2.eval_coords(&[cycle]);
             for (i, o) in read.iter().enumerate() {
-                let v = p2.get_value(o);
+                let v = p2.output_value(o);
                 assert_eq!(
                     (v.port_type(), v.to_display_string()),
                     want[i],
                     "round {round} cycle {cycle}: P2 `{o}`"
                 );
             }
-            p2pp.eval_at(&[cycle]);
+            p2pp.eval_coords(&[cycle]);
             for (i, o) in read.iter().enumerate() {
-                let v = p2pp.get_value(o);
+                let v = p2pp.output_value(o);
                 assert_eq!(
                     (v.port_type(), v.to_display_string()),
                     want[i],
                     "round {round} cycle {cycle}: P2 push-pull `{o}`"
                 );
             }
-            hybrid.eval_at(&[cycle]);
+            hybrid.eval_coords(&[cycle]);
             for (i, o) in read.iter().enumerate() {
-                let v = hybrid.get_value(o);
+                let v = hybrid.output_value(o);
                 assert_eq!(
                     (v.port_type(), v.to_display_string()),
                     want[i],
@@ -510,7 +513,7 @@ fn externs_agree_between_interpreter_closures_hybrid_and_native() {
 
 #[test]
 fn an_extern_set_to_the_wrong_type_is_refused_by_name() {
-    let mut p2 = compile_polydat_to_assembler(EXTERNS)
+    let mut p2 = compile_to_assembler(EXTERNS, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .unwrap_or_else(|_| panic!("P2"));
@@ -558,8 +561,10 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
         id := mod_wire(h, scale)\n\
         n := u64_add(id, offset)\n\
         f := to_f64(n) / 2.0\n";
-    let mut p1 = polydat::dsl::compile::compile_polydat(SRC).expect("interpreter");
-    let mut p3 = compile_polydat_to_assembler(SRC)
+    let mut p1 =
+        polydat::dsl::compile::compile(SRC, &polydat::dsl::compile::CompileOptions::default())
+            .expect("interpreter");
+    let mut p3 = compile_to_assembler(SRC, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
         .expect("pure native code with carrier externs");
@@ -574,7 +579,7 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
             p3.set_input(name, value).expect("P3 set_input");
         }
         for cycle in [0u64, 1, 1, 2, 2, 0] {
-            p1.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
             let want: Vec<(Option<polydat::ast::PortType>, String)> = all
                 .iter()
                 .map(|o| {
@@ -582,9 +587,9 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
                     (v.port_type(), v.to_display_string())
                 })
                 .collect();
-            p3.eval_at(&[cycle]);
+            p3.eval_coords(&[cycle]);
             for (i, o) in all.iter().enumerate() {
-                let v = p3.get_value(o);
+                let v = p3.output_value(o);
                 assert_eq!(
                     (v.port_type(), v.to_display_string()),
                     want[i],
@@ -594,8 +599,10 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
         }
     }
     // Every kind of extern, read through by-reference nodes.
-    let mut p1 = polydat::dsl::compile::compile_polydat(EXTERNS).expect("interpreter");
-    let mut p3 = compile_polydat_to_assembler(EXTERNS)
+    let mut p1 =
+        polydat::dsl::compile::compile(EXTERNS, &polydat::dsl::compile::CompileOptions::default())
+            .expect("interpreter");
+    let mut p3 = compile_to_assembler(EXTERNS, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
         .expect("pure native code with string, JSON, and extension externs");
@@ -607,7 +614,7 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
             p3.set_input(name, value).expect("P3 set_input");
         }
         for cycle in [0u64, 1, 1, 2, 2, 0] {
-            p1.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
             let want: Vec<(Option<polydat::ast::PortType>, String)> = read
                 .iter()
                 .map(|o| {
@@ -615,9 +622,9 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
                     (v.port_type(), v.to_display_string())
                 })
                 .collect();
-            p3.eval_at(&[cycle]);
+            p3.eval_coords(&[cycle]);
             for (i, o) in read.iter().enumerate() {
-                let v = p3.get_value(o);
+                let v = p3.output_value(o);
                 assert_eq!(
                     (v.port_type(), v.to_display_string()),
                     want[i],
@@ -644,7 +651,7 @@ fn externs_agree_between_interpreter_and_pure_native_code() {
 /// entry is what moves the buffer the pair must be republished from.
 #[test]
 fn a_vector_rides_a_polymorphic_node_on_every_engine() {
-    use polydat::dsl::compile::compile_polydat_with;
+    use polydat::dsl::compile::compile;
     use polydat::{Engine, JitMode, KernelError, Provenance};
 
     let src = "input cycle: u64\n\
@@ -665,12 +672,12 @@ fn a_vector_rides_a_polymorphic_node_on_every_engine() {
     }
 
     for engine in engines {
-        let mut k = match compile_polydat_with(src, engine) {
+        let mut k = match compile(src, &CompileOptions::default().engine(engine)) {
             Ok(k) => k,
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
         };
-        k.set_inputs(&[7]);
+        k.put_coordinates(&[7]);
         // The vector itself survives the round trip, and the typed
         // readers downstream see the same three elements.
         assert_eq!(k.pull("n"), polydat::ast::Value::U64(3), "{engine}: length");

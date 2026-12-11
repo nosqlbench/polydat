@@ -12,13 +12,13 @@
 
 use polydat::Kernel;
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::kernel::bind_under;
 
 /// A kernel of `source` on the default engine.
 fn kernel(source: &str) -> Box<dyn Kernel> {
-    compile_polydat_to_assembler(source)
-        .and_then(|asm| asm.compile_kernel())
+    compile_to_assembler(source, &CompileOptions::default())
+        .and_then(|asm| asm.compile(polydat::Engine::default()))
         .unwrap_or_else(|e| panic!("{e}\n{source}"))
 }
 
@@ -61,7 +61,7 @@ fn main() {
         "before any cycle, table holds: {}",
         held(reader.as_ref(), "table")
     );
-    reader.set_inputs(&[0]);
+    reader.put_coordinates(&[0]);
     println!("label = {}", reader.pull("label").to_display_string());
 
     println!();
@@ -77,9 +77,9 @@ fn main() {
         held(follower.as_ref(), "slot")
     );
     for cycle in [7u64, 8] {
-        parent.set_inputs(&[cycle]);
+        parent.put_coordinates(&[cycle]);
         let slot = parent.pull("slot").to_display_string();
-        follower.set_inputs(&[cycle]);
+        follower.put_coordinates(&[cycle]);
         println!(
             "cycle {cycle}: parent slot = {slot}, child next = {}",
             follower.pull("next").to_display_string()
@@ -119,8 +119,8 @@ fn main() {
         held(maker.as_ref(), "buckets")
     );
     for cycle in [7u64, 8] {
-        parent.set_inputs(&[cycle]);
-        maker.set_inputs(&[cycle]);
+        parent.put_coordinates(&[cycle]);
+        maker.put_coordinates(&[cycle]);
         println!(
             "cycle {cycle}: parent slot = {}, child slot = {}",
             parent.pull("slot").to_display_string(),
@@ -136,7 +136,7 @@ fn main() {
          const buckets := 4\n\
          slot := hash(cycle) % buckets\n",
     );
-    owner.set_inputs(&[7]);
+    owner.put_coordinates(&[7]);
     println!(
         "child buckets = {}",
         owner.pull("buckets").to_display_string()

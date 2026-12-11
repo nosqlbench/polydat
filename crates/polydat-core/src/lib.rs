@@ -32,18 +32,18 @@
 //! crate linked as well:
 //!
 //! ```rust,ignore
-//! use polydat_core::dsl::compile_polydat_with;
+//! use polydat_core::dsl::{CompileOptions, compile};
 //! use polydat_core::{Engine, Provenance};
 //!
-//! let mut kernel = compile_polydat_with(
+//! let mut kernel = compile(
 //!     r#"
 //!         input cycle: u64
 //!         id := mod(hash(cycle), 1000)
 //!     "#,
-//!     Engine::Closures(Provenance::PushPull),
+//!     &CompileOptions::default().engine(Engine::Closures(Provenance::PushPull)),
 //! )?;
 //!
-//! kernel.set_inputs(&[7]);
+//! kernel.put_coordinates(&[7]);
 //! assert!(kernel.pull("id").as_u64() < 1000);
 //! ```
 //!
@@ -110,10 +110,10 @@
 //!
 //! - [`ast`]: the value model and node contract: [`ast::Value`],
 //!   the [`ast::PolydatNode`] trait, [`ast::Port`].
-//! - [`dsl`]: compiling Polydat source:
-//!   [`dsl::compile_polydat_with`] for a chosen engine,
-//!   [`dsl::compile_polydat_kernel`] for the default, and
-//!   [`dsl::compile_polydat`] for the interpreter kernel; the node
+//! - [`dsl`]: compiling Polydat source: [`dsl::compile()`] on the engine
+//!   the [`dsl::CompileOptions`] name (the build's most native when they
+//!   name none), [`dsl::compile_interpreter`] for the interpreter's
+//!   concrete kernel, their `_ast` and `_logged` forms; the node
 //!   registry, factories, and compile events.
 //! - [`compile`]: graph construction and the engines:
 //!   [`compile::assembly`] (the assembler and adapter insertion),
@@ -194,7 +194,7 @@ pub use polydat_grammar::viz;
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use polydat_core::dsl::{CompileOptions, compile_ast_with_engine, parse_polydat};
+/// use polydat_core::dsl::{CompileOptions, compile_ast, parse_polydat};
 /// use polydat_core::tile::{Span, TileOptions, add_tiles, tile_from_text};
 ///
 /// let tile = tile_from_text(
@@ -207,13 +207,7 @@ pub use polydat_grammar::viz;
 /// let source = "input cycle: u64\nwho := \"world\"\n";
 /// let mut program = parse_polydat(source)?;
 /// add_tiles(&mut program, vec![tile])?;
-/// let kernel = compile_ast_with_engine(
-///     &program,
-///     source,
-///     &CompileOptions::default(),
-///     None,
-///     polydat_core::Engine::default(),
-/// )?;
+/// let kernel = compile_ast(&program, source, &CompileOptions::default())?;
 /// # let _ = kernel;
 /// # Ok(())
 /// # }

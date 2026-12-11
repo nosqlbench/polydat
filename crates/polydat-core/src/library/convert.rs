@@ -107,13 +107,13 @@ fn __i64_to_string(input: i64) -> String {
     input.to_string()
 }
 
-/// The text of an `f32`: the text of the `f64` holding its number,
-/// its exact widening, as every text of an `f32` is (type_system.md
-/// §3.5): `1.5` is `1.5`, and `0.1` as an `f32` is
-/// `0.10000000149011612`.
+/// The text of an `f32`: the shortest text that reads back as the same
+/// `f32`, as every text of an `f32` is (type_system.md §3.5): `1.5` is
+/// `1.5`, and the `f32` nearest 0.1 is `0.1`, where the `f64` holding it
+/// reads `0.10000000149011612`.
 #[crate::polydat_node(category = Conversions)]
 fn __f32_to_string(input: f32) -> String {
-    crate::library::support::float_text::shortest_string(f64::from(input))
+    crate::library::support::float_text::shortest_f32_string(input)
 }
 
 #[crate::polydat_node(category = Conversions)]

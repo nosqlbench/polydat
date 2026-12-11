@@ -905,10 +905,36 @@ impl DeclaredValue {
 
     /// The value as text, read as a value of its declared type
     /// ([`Value::to_display_string_as`]): an `f32` or `f16` as the
-    /// number it holds, written as an `f64` holding it is, every other
-    /// value as [`Value::to_display_string`] writes it.
+    /// shortest text that reads back as it at its own width (`0.1`),
+    /// every other value as [`Value::to_display_string`] writes it.
     pub fn to_display_string(&self) -> String {
         self.value.to_display_string_as(self.declared)
+    }
+
+    /// The value as JSON, read as a value of its declared type
+    /// ([`Value::to_json_value_as`]): an `f32` or `f16` as the JSON
+    /// number its shortest text names, every other value as
+    /// [`Value::to_json_value`] projects it.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        self.value.to_json_value_as(self.declared)
+    }
+
+    /// The value as a `printf`, a concatenation and an emitted row read
+    /// it: the value itself, except that an `f32` or `f16` carried as
+    /// its bit pattern is the `f64` its shortest text names
+    /// ([`f32_decimal`](crate::library::support::float_text::f32_decimal)),
+    /// which every one of them writes as that text.
+    pub fn text_value(&self) -> std::borrow::Cow<'_, Value> {
+        use crate::library::support::float_text;
+        match (self.declared, &self.value) {
+            (PortType::F32, Value::U64(bits)) => std::borrow::Cow::Owned(Value::F64(
+                float_text::f32_decimal(f32::from_bits(*bits as u32)),
+            )),
+            (PortType::F16, Value::U64(bits)) => std::borrow::Cow::Owned(Value::F64(
+                float_text::f16_decimal(half::f16::from_bits(*bits as u16)),
+            )),
+            (_, value) => std::borrow::Cow::Borrowed(value),
+        }
     }
 
     /// The value as an untyped reader reads it (type_system.md §2.3):

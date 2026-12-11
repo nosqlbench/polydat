@@ -122,7 +122,7 @@ is run.
 | Round-trip lint | same pass, `compile::roundtrip_lint` | A value converted `T → Y → … → T` through pure conversion nodes is a warning, and an error under `strict_values`. |
 | → `ResolvedDag` | | The engine-neutral product: nodes in topological order, wiring, input definitions, output map. |
 | Hoisting | `PolydatProgram::classify_lifecycle` | Classifies every node as compile-constant, scope-init, or dynamic (§3); run by the engine build. |
-| Engine build | `PolydatAssembler::compile_with(Engine)` | Interpreter: native cone extraction, then the fold (`fold_init_constants_impl`). Closure tier: the closure plan (`build_p2_layout`). Native: the hybrid kernel's segments. Pure native (with the `jit` feature): one native kernel over the whole program (`JitKernelRaw` or `JitKernelPushPull`). The strict refusals (`refuse_strict`) and the compile-constant fold run on all four engines, and `ConstantFolded` is logged on all four. |
+| Engine build | `PolydatAssembler::compile(Engine)` | Interpreter: native cone extraction, then the fold (`fold_init_constants_impl`). Closure tier: the closure plan (`build_p2_layout`). Native: the hybrid kernel's segments. Pure native (with the `jit` feature): one native kernel over the whole program (`JitKernelRaw` or `JitKernelPushPull`). The strict refusals (`refuse_strict`) and the compile-constant fold run on all four engines, and `ConstantFolded` is logged on all four. |
 | Context Fusion | `kernel::bind_under` | Slot synthesis at scope-init, on the child's engine under a parent of any engine (§4). |
 
 ### 2.1 What the pipeline produces
@@ -286,7 +286,7 @@ a loop. In polydat the term is narrower:
 > execution into code paths built into the same program: a
 > compile-constant fold that runs once at build, a scope-init
 > evaluation that runs once when the kernel materialises, and
-> a per-cycle dispatch that runs each `set_inputs` advance.**
+> a per-cycle dispatch that runs each `put_coordinates` advance.**
 
 Hoisting partitions work within one kernel; it does not move
 code between kernels. Kernels are optimization boundaries: no
@@ -364,7 +364,7 @@ per class:
   bound iteration externs and the const slots, and its value is
   stored in a slot or buffer.
 - **Per-cycle path.** Every dynamic node is evaluated per
-  `set_inputs` advance, reading effectively-const upstream
+  `put_coordinates` advance, reading effectively-const upstream
   values from their folded constants or pre-evaluated buffers.
 
 The boundary is structural, not declared. A node author does not
@@ -596,7 +596,7 @@ Changes between coordinates are made by the typed writes (S3),
 each of which is narrow and named.**
 
 Enforcement: the private materializer runs once per child
-construction, and `set_inputs`, the per-cycle write, changes
+construction, and `put_coordinates`, the per-cycle write, changes
 only coordinate slots. No operation re-runs Context Fusion in
 the middle of a scope's lifetime.
 
@@ -792,7 +792,7 @@ substrate's T1 and T2 hold across the inserted adapter.
                                 │ ResolvedDag (engine-neutral)
                                 ▼
                   ┌──────────────────────────────┐
-                  │   compile_with(Engine)       │   classify_lifecycle (§3) on
+                  │   compile(Engine)       │   classify_lifecycle (§3) on
                   │   interpreter: cones + fold  │   every engine; strict refusals;
                   │   closures: closure plan     │   compile-constant fold;
                   │   native: hybrid segments    │   ConstantFolded logged
@@ -820,7 +820,7 @@ substrate's T1 and T2 hold across the inserted adapter.
 In this diagram, "every engine" means all four engines
 (interpreter, closure tier, native, and pure native); pure
 native, which the diagram does not list, is built by the same
-`compile_with(Engine)` step (§2).
+`compile(Engine)` step (§2).
 
 The pipeline is correct when every pass preserves the slot
 contract. The substrate guarantees that the slot contract holds

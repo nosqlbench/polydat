@@ -6,16 +6,17 @@
 //! calls), nested projections inside a body, the bounded-cardinality
 //! check, and member projections through the structural form.
 
-use polydat::dsl::compile_polydat;
+use polydat::dsl::{CompileOptions, compile};
 
 fn render(src: &str, cycle: u64, name: &str) -> String {
-    let mut k = compile_polydat(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
-    k.set_inputs(&[cycle]);
+    let mut k = compile(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
+    k.put_coordinates(&[cycle]);
     k.pull(name).as_str().to_string()
 }
 
 fn err(src: &str) -> String {
-    compile_polydat(src)
+    compile(src, &CompileOptions::default())
         .err()
         .unwrap_or_else(|| panic!("expected a compile error\n{src}"))
         .to_string()
@@ -51,9 +52,9 @@ fn generator_call_sources_compile_to_wires_of_the_scope() {
     // A scalar generator is one tuple whose element is the wire's value.
     let src = "input cycle: u64\nexpect := hash_range(cycle, 1000)\n\
         tile t : text := \"@for g in hash_range(cycle, 1000) sep \\\",\\\" {${g}}\"\n";
-    let mut k = compile_polydat(src).unwrap();
+    let mut k = compile(src, &CompileOptions::default()).unwrap();
     for cycle in [1u64, 2, 3] {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let expect = k.pull("expect").as_u64().to_string();
         assert_eq!(k.pull("t").as_str(), expect);
     }
@@ -67,8 +68,8 @@ fn generator_call_sources_compile_to_wires_of_the_scope() {
     // A generator reading an outer wire inside a nested projection.
     let src = "input cycle: u64\nseed := cycle + 1\n\
         tile t : text := \"@for a in 0..2 sep \\\" \\\" {@for g in hash_range(seed, 100) {${a}:${g}}}\"\n";
-    let mut k = compile_polydat(src).unwrap();
-    k.set_inputs(&[4]);
+    let mut k = compile(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[4]);
     let text = k.pull("t").as_str().to_string();
     let parts: Vec<&str> = text.split(' ').collect();
     assert_eq!(parts.len(), 2, "{text}");
@@ -258,12 +259,14 @@ fn a_projection_body_runs_on_the_engine_of_the_kernel_rendering() {
         engines.push(Engine::PureNative(Provenance::Raw));
     }
     for engine in engines {
-        let mut k: Box<dyn Kernel> = polydat::dsl::compile_polydat_with(src, engine).unwrap();
+        let mut k: Box<dyn Kernel> =
+            polydat::dsl::compile(src, &polydat::dsl::CompileOptions::default().engine(engine))
+                .unwrap();
         for cycle in 0..3u64 {
-            k.set_inputs(&[cycle]);
+            k.put_coordinates(&[cycle]);
             assert_eq!(k.pull("t").as_str(), want(cycle), "{engine} cycle {cycle}");
         }
-        k.set_inputs(&[7]);
+        k.put_coordinates(&[7]);
         assert_eq!(k.pull("t").as_str(), want(7), "{engine}");
     }
 }

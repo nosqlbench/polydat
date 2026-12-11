@@ -47,19 +47,19 @@ polydat = "0.15"
 Compile a graph from source and pull named results:
 
 ```rust
-use polydat::dsl::compile_polydat_kernel;
+use polydat::dsl::{CompileOptions, compile};
 
 fn main() -> Result<(), polydat::KernelError> {
-    let mut kernel = compile_polydat_kernel(r#"
+    let mut kernel = compile(r#"
         input cycle: u64
 
         hashed := hash(cycle)
         user_id := mod(hashed, 1000000)
         bucket := mod(hashed, 64)
-    "#)?;
+    "#, &CompileOptions::default())?;
 
     for cycle in 0..5 {
-        kernel.set_inputs(&[cycle]);
+        kernel.put_coordinates(&[cycle]);
         let user_id = kernel.pull("user_id").as_u64();
         let bucket = kernel.pull("bucket").as_u64();
         println!("{cycle:>5}  {user_id:>7}  {bucket:>6}");

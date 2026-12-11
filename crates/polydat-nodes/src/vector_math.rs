@@ -543,9 +543,13 @@ mod tests {
             s := vec_add(a, b)
             out := vec_dot(s, b)
         "#;
-        let mut p1 = polydat::dsl::compile_polydat(src).unwrap();
+        let mut p1 = polydat::dsl::compile(src, &polydat::dsl::CompileOptions::default()).unwrap();
 
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src).unwrap();
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let mut p2 = asm
             .compile_slots(polydat_core::Engine::Closures(
                 polydat_core::Provenance::Raw,
@@ -553,7 +557,7 @@ mod tests {
             .expect("slice-bearing nodes are P2-eligible via compiled_slot");
 
         for cycle in [0u64, 7, 0xFEED] {
-            p1.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
             let want = p1.pull("out").as_f64();
             let got = polydat::SlotReader::bind(p2.as_mut(), &["out"])
                 .unwrap()
@@ -564,17 +568,21 @@ mod tests {
 
         #[cfg(feature = "jit")]
         {
-            let asm = polydat::dsl::compile::compile_polydat_to_assembler(src).unwrap();
+            let asm = polydat::dsl::compile::compile_to_assembler(
+                src,
+                &polydat::dsl::compile::CompileOptions::default(),
+            )
+            .unwrap();
             let mut hy = asm
                 .compile_slots(polydat_core::Engine::Native(
                     polydat_core::Provenance::PushPull,
                 ))
                 .unwrap();
             for cycle in [0u64, 7, 0xFEED] {
-                p1.set_inputs(&[cycle]);
+                p1.put_coordinates(&[cycle]);
                 let want = p1.pull("out").as_f64();
                 let mut out = polydat::SlotReader::bind(hy.as_mut(), &["out"]).unwrap();
-                out.eval(&[cycle]);
+                out.eval_coords(&[cycle]);
                 let got = f64::from_bits(out.word_at(0));
                 assert_eq!(got, want, "hybrid vec flow mismatch at cycle={cycle}");
             }
@@ -591,8 +599,12 @@ mod tests {
             a := hash_vec(cycle, 16)
             out := vec_l2(a, vec_scale(a, 2.0))
         "#;
-        let mut p1 = polydat::dsl::compile_polydat(src).unwrap();
-        let asm = polydat::dsl::compile::compile_polydat_to_assembler(src).unwrap();
+        let mut p1 = polydat::dsl::compile(src, &polydat::dsl::CompileOptions::default()).unwrap();
+        let asm = polydat::dsl::compile::compile_to_assembler(
+            src,
+            &polydat::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
         let mut p2 = asm
             .compile_slots(polydat_core::Engine::Closures(
                 polydat_core::Provenance::Raw,
@@ -602,7 +614,7 @@ mod tests {
         // Interleave cycles so stale-scratch bugs would surface as
         // cross-cycle contamination.
         for cycle in [1u64, 9, 1, 42, 9, 1] {
-            p1.set_inputs(&[cycle]);
+            p1.put_coordinates(&[cycle]);
             let want = p1.pull("out").as_f64();
             let got = f64::from_bits(out.eval_for(&[cycle], 0));
             assert_eq!(got, want, "scratch reuse mismatch at cycle={cycle}");

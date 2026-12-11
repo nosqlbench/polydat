@@ -345,7 +345,7 @@ pub(crate) struct SourceMatter {
     pub(crate) body: String,
     pub(crate) result_bindings: Option<String>,
     pub(crate) inherited_outputs: Vec<String>,
-    pub(crate) options: super::builder::CompileOptions,
+    pub(crate) options: crate::dsl::compile::CompileOptions,
 }
 
 pub(crate) struct StatementsMatter {
@@ -353,7 +353,7 @@ pub(crate) struct StatementsMatter {
     pub(crate) statements: Vec<crate::dsl::ast::Statement>,
     pub(crate) result_bindings: Option<String>,
     pub(crate) inherited_outputs: Vec<String>,
-    pub(crate) options: super::builder::CompileOptions,
+    pub(crate) options: crate::dsl::compile::CompileOptions,
 }
 
 pub(crate) struct ProgramMatter<'a> {
@@ -383,7 +383,7 @@ pub struct PolydatMatterBuilder<'a> {
     iter_bindings: &'a [(String, Value)],
     result_bindings: Option<String>,
     inherited_outputs: Vec<String>,
-    options: super::builder::CompileOptions,
+    options: crate::dsl::compile::CompileOptions,
     log: Option<&'a mut crate::dsl::events::CompileEventLog>,
 }
 
@@ -450,9 +450,14 @@ impl<'a> PolydatMatterBuilder<'a> {
         self
     }
 
-    /// Compile-time knobs (lib paths, strict mode, required
-    /// outputs, cursor limit). Source / statements forms only.
-    pub fn options(mut self, options: super::builder::CompileOptions) -> Self {
+    /// The options the matter compiles under
+    /// ([`CompileOptions`](crate::dsl::compile::CompileOptions)): library
+    /// paths, strict mode, the outputs to keep, the cursor limit, and the
+    /// rest. A root built from the matter compiles under them as given; a
+    /// child takes them as a scope builder does
+    /// ([`SubcontextBuilder::with_compile_options`](super::SubcontextBuilder::with_compile_options)).
+    /// Source / statements forms only.
+    pub fn options(mut self, options: crate::dsl::compile::CompileOptions) -> Self {
         self.options = options;
         self
     }
@@ -521,7 +526,7 @@ impl<'a> PolydatMatterBuilder<'a> {
 impl PolydatMatter<'_> {
     /// THE subscope-construction path. Per the kernel-construction
     /// invariant, this is how a parent kernel of any engine produces a
-    /// child. `compile_polydat` produces root kernels; everything else
+    /// child. `compile` produces root kernels; everything else
     /// is a subscope and routes here.
     ///
     /// A child from source or statements is compiled once and bound on
@@ -652,7 +657,7 @@ fn enforce_l2f_strict(
 
 // Per the kernel-construction invariant, two paths exist:
 //
-//   1. Root kernel built from source via `compile_polydat` (and family).
+//   1. Root kernel built from source via `compile` (and family).
 //   2. Subscope kernel bound under a parent kernel of any engine via
 //      `PolydatMatter::build_under`, `ScopeKernel::spawn`,
 //      `ScopeModule::instantiate_under`, or `bind_under`, each

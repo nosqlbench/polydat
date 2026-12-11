@@ -27,10 +27,11 @@ use polydat::dsl::ast::TileOptions;
 use polydat::dsl::ast::{Statement, WireModifier};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::dsl::transform::{assign_values, declared_wires, parse_assignment};
-use polydat::dsl::{CompileOptions, compile_ast_with_engine};
+use polydat::dsl::{CompileOptions, compile_ast_logged};
 use polydat::iteration::cursor_partition::{Partition, cursor_over_partitions_on};
+use polydat::kernel::FoldRecord;
 use polydat::kernel::activation::Activation;
-use polydat::kernel::{KernelProgram, PolydatProgram, WireSource, extract_manifest};
+use polydat::kernel::{PolydatProgram, WireSource, extract_manifest};
 use polydat::library::emit::{self, EmitFormat};
 use polydat::library::support::audit::{self, LogLevel};
 use polydat::{Engine as KernelEngine, EnginePlan, JitMode, Kernel, Provenance};
@@ -65,6 +66,16 @@ enum Command {
 struct CompileArgs {
     /// Path to the `.polydat` source file.
     file: PathBuf,
+    #[command(flatten)]
+    flags: CompileFlags,
+    #[command(flatten)]
+    engines: EngineArgs,
+}
+
+/// The compile flags every command that compiles a program takes: `run`,
+/// `check`, `explain` and `viz`, each meaning the same on all four.
+#[derive(Args, Clone)]
+struct CompileFlags {
     /// Directory searched for `.polydat` modules. Repeatable.
     #[arg(long = "lib", value_name = "DIR")]
     libs: Vec<PathBuf>,
@@ -72,11 +83,10 @@ struct CompileArgs {
     /// inputs, and apply `pragma strict` at the program's top scope.
     #[arg(long)]
     strict: bool,
-    #[command(flatten)]
-    engines: EngineArgs,
-    /// Keep only these outputs and what they depend on. Repeatable.
-    #[arg(long = "output", value_name = "NAME")]
-    required: Vec<String>,
+    /// Keep only these outputs, what they depend on, and every `const`
+    /// binding; every binding when none is named. Repeatable.
+    #[arg(long = "keep", value_name = "NAME")]
+    keep: Vec<String>,
     /// Default hole delimiters for tiles that declare none of their own:
     /// `--tile-delims '<%' '%>'`. A tile body is raw text until it is
     /// read, and these say how to read it, so they are given to the
@@ -88,29 +98,37 @@ struct CompileArgs {
     tile_sigil: Option<String>,
 }
 
-/// The engine flags every command that builds a program takes: `run`,
-/// `check` and `explain` one engine each, and `perf` the same values
-/// for each engine it measures ([`kernel_engine`]).
-#[derive(Args, Clone)]
+/// The engine flags, one group for every command that builds a program:
+/// `run`, `check`, `explain` and `viz` build on one engine, and `perf`
+/// measures each engine named ([`kernel_engine`] reads them, so a value
+/// means the same engine on every command).
+#[derive(Args, Clone, Default)]
 struct EngineArgs {
     /// Execution engine: `auto` is the build's default, native code
     /// where the build has it and closures otherwise; `interpreter`,
     /// `closures`, `native`, and `pure-native` name one. `pure-native`
     /// calls a node's kit where it has no native lowering and refuses
     /// the program when a node has neither, where `native` runs that
-    /// node's closure.
-    #[arg(long, value_enum, default_value_t = Engine::Auto)]
-    engine: Engine,
+    /// node's closure. `perf` takes it repeated, or as a comma-separated
+    /// list, to measure several; every other command takes one.
+    #[arg(
+        long = "engine",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "ENGINE"
+    )]
+    engines: Vec<Engine>,
     /// Provenance mode of a compiled engine: how much work a cycle whose
-    /// inputs repeat skips. `auto` lets the selector choose.
-    #[arg(long, value_enum, default_value_t = ProvenanceArg::Auto)]
-    provenance: ProvenanceArg,
+    /// inputs repeat skips. `auto`, the default, lets the selector
+    /// choose.
+    #[arg(long, value_enum)]
+    provenance: Option<ProvenanceArg>,
     /// Native cones in the interpreter's program: the one `--engine
-    /// interpreter` runs and the one `explain` describes. `--stats`
-    /// reports the run engine's placement, and the program's size is
-    /// the same whatever the cones.
-    #[arg(long, value_enum, default_value_t = Cones::Auto)]
-    cones: Cones,
+    /// interpreter` runs and the one `explain` describes. `auto` is the
+    /// default. `--stats` reports the run engine's placement, and the
+    /// program's size is the same whatever the cones.
+    #[arg(long, value_enum)]
+    cones: Option<Cones>,
 }
 
 /// The kernel engine `engine` names with `provenance` and `cones`:
@@ -144,31 +162,46 @@ fn kernel_engine(engine: Engine, provenance: ProvenanceArg, cones: Cones) -> Ker
     }
 }
 
-impl CompileArgs {
+impl EngineArgs {
+    /// The provenance mode named, `auto` when none.
+    fn provenance(&self) -> ProvenanceArg {
+        self.provenance.unwrap_or(ProvenanceArg::Auto)
+    }
+
+    /// The interpreter's cone mode named, `auto` when none.
+    fn cone_mode(&self) -> Cones {
+        self.cones.unwrap_or(Cones::Auto)
+    }
+
+    /// The one engine a command that builds on one engine runs: what
+    /// `--engine`, `--provenance`, and `--cones` name
+    /// ([`kernel_engine`]), the build's default when no engine is
+    /// named. More than one engine is for `perf`.
+    fn one(&self) -> Result<KernelEngine, String> {
+        let engine = match self.engines.as_slice() {
+            [] => Engine::Auto,
+            [one] => *one,
+            _ => {
+                return Err(
+                    "`--engine` names one engine here; `polydat perf` measures several".into(),
+                );
+            }
+        };
+        Ok(kernel_engine(engine, self.provenance(), self.cone_mode()))
+    }
+
     /// How much of the interpreter's program is fused into cones: what
     /// `--cones` says, and nothing else. The engine and the cone mode
     /// are separate choices, each with its own flag.
     fn cones(&self) -> JitMode {
-        match kernel_engine(
-            Engine::Interpreter,
-            self.engines.provenance,
-            self.engines.cones,
-        ) {
+        match kernel_engine(Engine::Interpreter, self.provenance(), self.cone_mode()) {
             KernelEngine::Interpreter(mode) => mode,
             _ => unreachable!("the interpreter is the interpreter"),
         }
     }
+}
 
-    /// The engine the run drives, from `--engine`, `--provenance`, and
-    /// `--cones` ([`kernel_engine`]).
-    fn run_engine(&self) -> KernelEngine {
-        kernel_engine(
-            self.engines.engine,
-            self.engines.provenance,
-            self.engines.cones,
-        )
-    }
-
+impl CompileFlags {
     /// The host's tile defaults, when any were given.
     fn tile_defaults(&self) -> Option<TileOptions> {
         if self.tile_delims.is_empty() && self.tile_sigil.is_none() {
@@ -239,9 +272,10 @@ struct RunArgs {
     /// the pair out.
     #[arg(long, value_name = "FORMAT", value_parser = parse_emit_spec)]
     emit: Option<EmitSpec>,
-    /// Comma-separated wires to emit. Defaults to every declared output.
-    #[arg(long, value_name = "NAMES")]
-    outputs: Option<String>,
+    /// Comma-separated outputs `--emit` writes, or a run without it
+    /// pulls each cycle. Defaults to every declared output.
+    #[arg(long = "emit-outputs", value_name = "NAMES")]
+    emit_outputs: Option<String>,
     /// Write emitted rows here instead of stdout.
     #[arg(long, value_name = "PATH")]
     out: Option<PathBuf>,
@@ -257,12 +291,17 @@ struct RunArgs {
     /// Cycles to run before timing starts.
     #[arg(long, default_value_t = 0)]
     warmup: u64,
-    /// Report timing after the run, as text or JSON.
-    #[arg(long, value_enum, value_name = "FORMAT", num_args = 0..=1, default_missing_value = "text")]
-    timing: Option<Report>,
-    /// Print program statistics after compiling.
+    /// Report timing after the run, in the `--report` format.
+    #[arg(long)]
+    timing: bool,
+    /// Print program statistics after compiling, in the `--report`
+    /// format.
     #[arg(long)]
     stats: bool,
+    /// The format of the reports `--timing` and `--stats` print: text or
+    /// JSON, as `check --report` takes it.
+    #[arg(long, value_enum, value_name = "FORMAT", default_value_t = Report::Text)]
+    report: Report,
     /// Print the compiler event log after compiling.
     #[arg(long)]
     events: bool,
@@ -284,9 +323,9 @@ struct CheckArgs {
     /// Print the output manifest.
     #[arg(long)]
     manifest: bool,
-    /// Report as text or JSON.
-    #[arg(long, value_enum, default_value_t = Report::Text)]
-    format: Report,
+    /// Report as text or JSON, as `run --report` takes it.
+    #[arg(long, value_enum, value_name = "FORMAT", default_value_t = Report::Text)]
+    report: Report,
 }
 
 #[derive(Args)]
@@ -300,8 +339,9 @@ struct ExplainArgs {
 
 #[derive(Args)]
 struct VizArgs {
-    /// Path to the `.polydat` source file.
-    file: PathBuf,
+    #[command(flatten)]
+    compile: CompileArgs,
+    /// The rendering: DOT, Mermaid, or SVG.
     #[arg(long, value_enum, default_value_t = VizFormat::Dot)]
     format: VizFormat,
 }
@@ -418,7 +458,7 @@ fn main() {
 // Compilation shared by every command
 // ---------------------------------------------------------------------------
 
-/// Everything a compile produced: the program on the run engine, its
+/// Everything a compile produced: the kernel on the run engine, its
 /// event log, and the audit lines the compiler wrote while it ran.
 struct Compiled {
     /// The interpreter's program: what `explain` describes node by
@@ -427,17 +467,31 @@ struct Compiled {
     /// interpreter; otherwise compiled by [`describe`] on demand, since
     /// a run needs nothing from it.
     program: Option<Arc<PolydatProgram>>,
-    /// The program on the run engine: every fiber, warmup, cursor probe,
-    /// and traversal root is a kernel created from it.
-    root: Arc<dyn KernelProgram>,
+    /// The kernel the compile built on the run engine. A run answers the
+    /// program's shape, its `__emit` output and its cursors' partitions
+    /// from it, and drives it as its first fiber or its traversal root,
+    /// so a run creates a kernel only for each further fiber and for the
+    /// warmup: a `const` that is not a compile constant is evaluated
+    /// once per kernel the run uses. `None` once the run has taken it.
+    kernel: Option<Box<dyn Kernel>>,
     /// The engine `--engine` named, which the activations open on too.
     engine: KernelEngine,
+    /// The engine the kernel runs, as it reports it
+    /// ([`Kernel::engine`]): `--engine` with the provenance mode the
+    /// selector chose for `auto`.
+    run_engine: KernelEngine,
     /// What that engine decided for the root: its native segments,
     /// closure steps, and interpreted nodes.
     run_plan: EnginePlan,
     /// How that engine placed the root: its regions, the nodes in each,
     /// and why a node is outside native code.
     run_regions: polydat::EngineRegions,
+    /// The fold record the source's compiles share
+    /// ([`CompileOptions::folds`]): a second compile of the same source,
+    /// the interpreter's program [`describe`] builds, takes the
+    /// compile-constant values from it, so a compile-constant side
+    /// channel, a `log_warn` among them, fires once.
+    folds: Arc<FoldRecord>,
     events: CompileEventLog,
     audit: Vec<(LogLevel, String)>,
     elapsed: Duration,
@@ -484,7 +538,7 @@ fn bind_pulls<'k>(
 fn run_cycle(pulls: &mut polydat::kernel::Accessor<&mut dyn Kernel>, coords: &[u64]) {
     drive_cycle(pulls.kernel(), coords);
     for position in 0..pulls.len() {
-        pulls.read_at(position);
+        pulls.pull_at(position);
     }
 }
 
@@ -500,7 +554,7 @@ fn drive_cycle(kernel: &mut dyn Kernel, coords: &[u64]) {
     if coords.is_empty() {
         kernel.invalidate_all();
     } else {
-        kernel.set_inputs(coords);
+        kernel.put_coordinates(coords);
     }
 }
 
@@ -513,62 +567,60 @@ fn parse_source(source: &str) -> Result<PolydatFile, String> {
 /// under the host's, when `--tile-delims` supplied any.
 fn parse_program(source: &str, args: &CompileArgs) -> Result<PolydatFile, String> {
     let tokens = polydat::dsl::lexer::lex(source)?;
-    match args.tile_defaults() {
+    match args.flags.tile_defaults() {
         Some(defaults) => polydat::dsl::parser::parse_with_tile_defaults(tokens, &defaults),
         None => polydat::dsl::parser::parse(tokens),
     }
 }
 
-/// The options every command compiles under.
-fn compile_options(args: &CompileArgs) -> CompileOptions {
+/// The options every command compiles under, on `engine`, sharing the
+/// fold record `folds` with every other compile of the same source.
+fn compile_options(
+    args: &CompileArgs,
+    engine: KernelEngine,
+    folds: &Arc<FoldRecord>,
+) -> CompileOptions {
     // A bare file name has an empty parent; modules beside it live in
     // the current directory.
-    let source_dir = args.file.parent().map(|p| {
-        if p.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            p.to_path_buf()
-        }
-    });
-    CompileOptions {
-        source_dir,
-        lib_paths: args.libs.clone(),
-        required_outputs: args.required.clone(),
-        strict: args.strict,
-        context: args.file.display().to_string(),
-        cursor_limit: None,
-        ledger: None,
-        // `--engine` and `--provenance` are the command line's spelling
-        // of the options' engine preference; without them `run_engine`
-        // resolves to `Engine::default()`, the most native form the
-        // build has.
-        engine: args.run_engine(),
-        // A program run from the command line declares its own inputs;
-        // an open one keeps its inferred type.
-        ..CompileOptions::default()
-    }
+    let source_dir = match args.file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // A program run from the command line declares its own inputs; an
+    // open one keeps its inferred type, the options' default.
+    CompileOptions::default()
+        .source_dir(source_dir)
+        .lib_paths(args.flags.libs.iter().cloned())
+        .keep_outputs(args.flags.keep.iter().cloned())
+        .strict(args.flags.strict)
+        .context(args.file.display().to_string())
+        .folds(folds.clone())
+        .engine(engine)
 }
 
 /// Compile the program once, on the run engine.
 fn compile_ast(ast: &PolydatFile, source: &str, args: &CompileArgs) -> Result<Compiled, String> {
-    let options = compile_options(args);
-    let engine = options.engine;
+    let engine = args.engines.one()?;
+    let folds = FoldRecord::new();
+    let options = compile_options(args, engine, &folds);
     let mut events = CompileEventLog::new();
     take_audit();
     let start = Instant::now();
-    let root = compile_ast_with_engine(ast, source, &options, Some(&mut events), engine)
-        .map_err(|e| e.to_string())?;
+    let kernel =
+        compile_ast_logged(ast, source, &options, &mut events).map_err(|e| e.to_string())?;
     let elapsed = start.elapsed();
-    let run_plan = root.plan();
-    let run_regions = root.regions();
-    let root = root.into_program();
-    let program = root.clone().as_interpreter();
+    let run_plan = kernel.plan();
+    let run_regions = kernel.regions();
+    let run_engine = kernel.engine();
+    let program = kernel.as_interpreter().map(|k| k.program().clone());
     Ok(Compiled {
         program,
-        root,
+        kernel: Some(kernel),
         engine,
+        run_engine,
         run_plan,
         run_regions,
+        folds,
         events,
         audit: take_audit(),
         elapsed,
@@ -577,8 +629,9 @@ fn compile_ast(ast: &PolydatFile, source: &str, args: &CompileArgs) -> Result<Co
 
 /// The interpreter's program, for the commands that describe a program
 /// node by node: the run's own when the run engine is the interpreter,
-/// else compiled now under `--cones`, its events and audit lines
-/// replacing the run engine's in `compiled`.
+/// else compiled now under `--cones` with the run's fold record, so a
+/// compile-constant step is not run a second time. Its events and audit
+/// lines replace the run engine's in `compiled`.
 fn describe(
     ast: &PolydatFile,
     source: &str,
@@ -588,20 +641,18 @@ fn describe(
     if let Some(program) = &compiled.program {
         return Ok(program.clone());
     }
-    let options = compile_options(args);
+    let options = compile_options(
+        args,
+        KernelEngine::Interpreter(args.engines.cones()),
+        &compiled.folds,
+    );
     let mut events = CompileEventLog::new();
     take_audit();
-    let kernel = compile_ast_with_engine(
-        ast,
-        source,
-        &options,
-        Some(&mut events),
-        KernelEngine::Interpreter(args.cones()),
-    )
-    .map_err(|e| e.to_string())?;
+    let kernel =
+        compile_ast_logged(ast, source, &options, &mut events).map_err(|e| e.to_string())?;
     let program = kernel
-        .into_program()
         .as_interpreter()
+        .map(|k| k.program().clone())
         .expect("the interpreter's program");
     compiled.events = events;
     compiled.audit = take_audit();
@@ -636,7 +687,7 @@ fn run(args: RunArgs) -> Result<(), String> {
     // it against what the compiler resolves.
     let declared = declared_wires(&ast);
     let traversal_mode = !declared.traversal_bodies.is_empty();
-    let selected: Vec<String> = match &args.outputs {
+    let selected: Vec<String> = match &args.emit_outputs {
         Some(list) => list
             .split(',')
             .map(|s| s.trim().to_string())
@@ -655,7 +706,7 @@ fn run(args: RunArgs) -> Result<(), String> {
                 ));
             }
         }
-    } else if args.outputs.is_some() {
+    } else if args.emit_outputs.is_some() {
         for (i, body) in declared.traversal_bodies.iter().enumerate() {
             for name in &selected {
                 if !body.binds(name) {
@@ -736,7 +787,7 @@ fn run(args: RunArgs) -> Result<(), String> {
             for stmt in ast.statements.iter_mut() {
                 if let Statement::For(f) = stmt {
                     let explicit =
-                        args.outputs.is_some() || matches!(args.emit, Some(EmitSpec::Tile(_)));
+                        args.emit_outputs.is_some() || matches!(args.emit, Some(EmitSpec::Tile(_)));
                     let names: Vec<String> = if explicit {
                         selected.clone()
                     } else {
@@ -750,19 +801,21 @@ fn run(args: RunArgs) -> Result<(), String> {
         }
     }
     let mut compiled = compile_ast(&ast, &source, &args.compile)?;
-    let shape = compiled.root.clone().create_kernel();
 
     if args.events {
         print!("{}", compiled.events.format());
     }
     if args.stats {
         let program = describe(&ast, &source, &args.compile, &mut compiled)?;
-        print_stats(&program, &compiled, Report::Text);
+        print_stats(&program, &compiled, args.report);
     }
 
     if traversal_mode {
-        return run_traversals(&args, &compiled, emit_format, &selected);
+        return run_traversals(&args, &mut compiled, emit_format, &selected);
     }
+    // The kernel the compile built: the shape, the `__emit` output and
+    // the cursors are read from it, and it runs as the first fiber.
+    let mut first = compiled.kernel.take().expect("the compile's kernel");
 
     // Cursor narrowing. Each cursor declared `over <spec>` resolves to a
     // list of partitions; this run either represents one of them or, when
@@ -773,9 +826,8 @@ fn run(args: RunArgs) -> Result<(), String> {
         per_fiber: false,
     };
     {
-        let mut probe = compiled.root.clone().create_kernel();
-        for schema in probe.cursor_schemas().to_vec() {
-            let parts = cursor_over_partitions_on(probe.as_mut(), &schema)?;
+        for schema in first.cursor_schemas().to_vec() {
+            let parts = cursor_over_partitions_on(first.as_mut(), &schema)?;
             if parts.is_empty() {
                 continue;
             }
@@ -820,20 +872,21 @@ fn run(args: RunArgs) -> Result<(), String> {
     // Which outputs each cycle pulls. With emission, pulling `__emit`
     // pulls everything it names; without it, pull the selection.
     let pull_names: Vec<String> = if emit_format.is_some() {
-        compiled
-            .root
-            .clone()
-            .create_kernel()
+        first
             .output("__emit")
             .map_err(|_| "emit transform did not produce __emit")?;
         vec!["__emit".to_string()]
     } else {
         selected.to_vec()
     };
-    // The coordinates in their flat form, which `set_inputs` takes: a
+    // The coordinates in their flat form, which `put_coordinates` takes: a
     // value for each `u64` coordinate and two for each register word.
     // Every one of them takes the cycle.
-    let coord_slots = shape.coord_slots();
+    let coord_slots = first.coord_slots();
+    // The program each further kernel the run uses is created from: one
+    // per fiber after the first, and the warmup's. A fork of the first
+    // kernel, which is fresh, hands it over without evaluating a const.
+    let program = (fibers > 1 || args.warmup > 0).then(|| first.fork().into_program());
 
     let chunk = args.chunk.max(1);
     let total = args.cycles;
@@ -856,8 +909,8 @@ fn run(args: RunArgs) -> Result<(), String> {
     }
 
     // Warmup on one kernel, untimed.
-    if args.warmup > 0 {
-        let mut kernel = compiled.root.clone().create_kernel();
+    if let Some(program) = program.as_ref().filter(|_| args.warmup > 0) {
+        let mut kernel = program.clone().create_kernel();
         plan.apply(kernel.as_mut(), 0)?;
         let mut pulls = bind_pulls(kernel.as_mut(), &pull_names);
         let mut coords = vec![0u64; coord_slots];
@@ -878,9 +931,16 @@ fn run(args: RunArgs) -> Result<(), String> {
     let fiber_busy: Mutex<Vec<Duration>> = Mutex::new(vec![Duration::ZERO; fibers]);
     let run_start = Instant::now();
 
+    let mut first = Some(first);
     std::thread::scope(|s| {
         for fiber in 0..fibers {
-            let root = compiled.root.clone();
+            let mut kernel = match first.take() {
+                Some(kernel) => kernel,
+                None => program
+                    .clone()
+                    .expect("a program for every fiber after the first")
+                    .create_kernel(),
+            };
             let tx = tx.clone();
             let pull_names = &pull_names;
             let next_chunk = &next_chunk;
@@ -888,7 +948,6 @@ fn run(args: RunArgs) -> Result<(), String> {
             let emitting = emit_format.is_some();
             let plan = &plan;
             s.spawn(move || {
-                let mut kernel = root.create_kernel();
                 plan.apply(kernel.as_mut(), fiber)
                     .expect("the plan names cursors the program declares");
                 // The outputs bound once per fiber: no lookup per pull.
@@ -959,14 +1018,14 @@ fn run(args: RunArgs) -> Result<(), String> {
     });
     let wall = run_start.elapsed();
 
-    if let Some(report) = args.timing {
+    if args.timing {
         let busy = fiber_busy.into_inner().unwrap();
         let ran = if per_fiber {
             total * fibers as u64
         } else {
             total
         };
-        print_timing(report, &compiled, ran, fibers, wall, &busy);
+        print_timing(args.report, &compiled, ran, fibers, wall, &busy);
     }
     Ok(())
 }
@@ -1027,7 +1086,7 @@ fn body_output_names(body: &[Statement]) -> Vec<String> {
 /// unless `--unordered` is given.
 fn run_traversals(
     args: &RunArgs,
-    compiled: &Compiled,
+    compiled: &mut Compiled,
     emit_format: Option<EmitFormat>,
     selected: &[String],
 ) -> Result<(), String> {
@@ -1043,12 +1102,12 @@ fn run_traversals(
     };
     let sink = Arc::new(Mutex::new(sink));
 
-    // Open every traversal against a root on the run engine, positioned
-    // at --start.
-    let mut root = compiled.root.clone().create_kernel();
+    // Open every traversal against the kernel the compile built, on the
+    // run engine, positioned at --start.
+    let mut root = compiled.kernel.take().expect("the compile's kernel");
     // `--start` positions the first coordinate, when the root has one.
     let start = [args.start];
-    root.set_inputs(&start[..root.coord_slots().min(1)]);
+    root.put_coordinates(&start[..root.coord_slots().min(1)]);
     let streams = root.traverse_all()?;
     if !args.quiet {
         for (i, s) in streams.iter().enumerate() {
@@ -1066,7 +1125,7 @@ fn run_traversals(
         .iter()
         .map(|s| {
             let fmt = emit_format?;
-            let names: Vec<String> = if args.outputs.is_some() {
+            let names: Vec<String> = if args.emit_outputs.is_some() {
                 selected.to_vec()
             } else {
                 body_wire_names(&s.traversal().program)
@@ -1092,6 +1151,7 @@ fn run_traversals(
     let cycles_run = AtomicU64::new(0);
     let fiber_busy: Mutex<Vec<Duration>> = Mutex::new(vec![Duration::ZERO; fibers]);
     let run_start = Instant::now();
+    let engine = compiled.engine;
 
     std::thread::scope(|s| {
         for fiber in 0..fibers {
@@ -1107,7 +1167,7 @@ fn run_traversals(
                 for (t, stream) in streams.iter().enumerate() {
                     let pull_names: Vec<String> = if emitting {
                         vec!["__emit".to_string()]
-                    } else if args.outputs.is_some() {
+                    } else if args.emit_outputs.is_some() {
                         selected.to_vec()
                     } else {
                         body_wire_names(&stream.traversal().program)
@@ -1117,7 +1177,7 @@ fn run_traversals(
                         let start = Instant::now();
                         // Every activation runs on the run engine.
                         let activation: Result<Box<dyn CycleKernel>, String> = stream
-                            .activation_on(i, compiled.engine)
+                            .activation_on(i, engine)
                             .map(|act| Box::new(act) as Box<dyn CycleKernel>)
                             .map_err(|e| e.to_string());
                         let rows = match activation {
@@ -1189,7 +1249,7 @@ fn run_traversals(
     });
     let wall = run_start.elapsed();
 
-    if let Some(report) = args.timing {
+    if args.timing {
         let busy = fiber_busy.into_inner().unwrap();
         let ran = cycles_run.load(Ordering::Relaxed);
         if !args.quiet {
@@ -1198,7 +1258,7 @@ fn run_traversals(
                 streams.len()
             );
         }
-        print_timing(report, compiled, ran, fibers, wall, &busy);
+        print_timing(args.report, compiled, ran, fibers, wall, &busy);
     }
     Ok(())
 }
@@ -1234,8 +1294,7 @@ fn print_timing(
             println!("compile      {:?}", compiled.elapsed);
             println!(
                 "engine       {}: {}",
-                compiled.root.engine(),
-                compiled.run_plan
+                compiled.run_engine, compiled.run_plan
             );
             println!("cycles       {cycles}");
             println!("fibers       {fibers}");
@@ -1250,7 +1309,7 @@ fn print_timing(
         Report::Json => {
             let obj = serde_json::json!({
                 "compile_ns": compiled.elapsed.as_nanos() as u64,
-                "engine": compiled.root.engine().to_string(),
+                "engine": compiled.run_engine.to_string(),
                 "plan": {
                     "native_segments": compiled.run_plan.native_segments,
                     "closure_steps": compiled.run_plan.closure_steps,
@@ -1280,7 +1339,7 @@ fn check(args: CheckArgs) -> Result<(), String> {
     let mut compiled = compile_ast(&ast, &source, &args.compile)?;
     let program = describe(&ast, &source, &args.compile, &mut compiled)?;
     let program = &program;
-    match args.format {
+    match args.report {
         Report::Text => {
             println!(
                 "ok: {} nodes, {} wires, {} inputs, {} outputs, compiled in {:?}",
@@ -1455,7 +1514,13 @@ fn print_regions(regions: &polydat::EngineRegions) {
     }
 }
 
-fn print_stats(program: &PolydatProgram, compiled: &Compiled, _report: Report) {
+/// The program's statistics, as text or as the JSON `check --report
+/// json` prints under `stats`.
+fn print_stats(program: &PolydatProgram, compiled: &Compiled, report: Report) {
+    if report == Report::Json {
+        println!("{}", stats_json(program, compiled));
+        return;
+    }
     let (nodes, wires) = graph_size(program);
     let placement = Placement::of(&compiled.run_regions);
     println!();
@@ -1479,8 +1544,7 @@ fn print_stats(program: &PolydatProgram, compiled: &Compiled, _report: Report) {
     );
     println!(
         "run engine    {}: {}",
-        compiled.root.engine(),
-        compiled.run_plan
+        compiled.run_engine, compiled.run_plan
     );
     println!("placement     {}", placement.summary());
     for (why, count) in &placement.not_native {
@@ -1529,7 +1593,7 @@ fn stats_json(program: &PolydatProgram, compiled: &Compiled) -> serde_json::Valu
             "interpreted_nodes": placement.interpreted,
             "not_native": not_native,
         },
-        "run_engine": compiled.root.engine().to_string(),
+        "run_engine": compiled.run_engine.to_string(),
         "run_plan": {
             "native_segments": compiled.run_plan.native_segments,
             "closure_steps": compiled.run_plan.closure_steps,
@@ -1660,7 +1724,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
             Phase::Inputs => {
                 let names = program.input_names();
                 println!(
-                    "The program has {} input slots. Coordinates are advanced by set_inputs; externs are written by the host or a parent scope.",
+                    "The program has {} input slots. Coordinates are advanced by put_coordinates; externs are written by the host or a parent scope.",
                     names.len()
                 );
                 for (i, n) in names.iter().enumerate() {
@@ -1868,8 +1932,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                 );
                 println!(
                     "A run drives the {} engine: {}. Its regions, in the order it runs them:",
-                    compiled.root.engine(),
-                    compiled.run_plan
+                    compiled.run_engine, compiled.run_plan
                 );
                 print_regions(&compiled.run_regions);
                 println!("The region that produces each output:");
@@ -1879,7 +1942,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                     }
                 }
                 let runs_the_interpreter =
-                    matches!(compiled.root.engine(), KernelEngine::Interpreter(_));
+                    matches!(compiled.run_engine, KernelEngine::Interpreter(_));
                 if !runs_the_interpreter {
                     let interpreter = program.engine_regions();
                     println!(
@@ -2143,11 +2206,16 @@ fn expr_summary(e: &polydat::dsl::ast::Expr) -> String {
 
 fn viz(args: VizArgs) -> Result<(), String> {
     install_audit(false);
-    let source = read_source(&args.file)?;
+    let source = read_source(&args.compile.file)?;
+    // The graph drawn is the program `run` would compile under the same
+    // flags: read with the same tile defaults, and refused with the same
+    // error when it does not compile.
+    let ast = parse_program(&source, &args.compile)?;
+    compile_ast(&ast, &source, &args.compile)?;
     let out = match args.format {
-        VizFormat::Dot => polydat::viz::polydat_to_dot(&source)?,
-        VizFormat::Mermaid => polydat::viz::polydat_to_mermaid(&source)?,
-        VizFormat::Svg => polydat::viz::polydat_to_svg(&source)?,
+        VizFormat::Dot => polydat::viz::ast_to_dot(&ast)?,
+        VizFormat::Mermaid => polydat::viz::ast_to_mermaid(&ast)?,
+        VizFormat::Svg => polydat::viz::ast_to_svg(&ast)?,
     };
     print!("{out}");
     Ok(())

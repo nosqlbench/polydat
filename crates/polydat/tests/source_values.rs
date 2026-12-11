@@ -10,7 +10,7 @@
 //! traversal on every engine and reads the element of each activation.
 
 use polydat::ast::Value;
-use polydat::dsl::compile::{CompileOptions, compile_polydat_with_engine};
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 fn engines() -> Vec<Engine> {
@@ -38,13 +38,12 @@ fn program(decls: &str, source: &str) -> String {
 /// build's or the open's error.
 fn opened(src: &str, engine: Engine, set: &[(&str, Value)]) -> Result<Vec<Value>, String> {
     let mut k: Box<dyn Kernel> =
-        compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
-            .map_err(|e| e.to_string())?;
+        compile(src, &CompileOptions::default().engine(engine)).map_err(|e| e.to_string())?;
     for (name, value) in set {
         k.set_input(name, value.clone())
             .map_err(|e| e.to_string())?;
     }
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let stream = k.traverse(0).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for i in 0..stream.len() {
@@ -193,9 +192,9 @@ fn a_membership_list_reads_hex_and_si_literals() {
 fn a_tile_projection_reads_its_literals_as_a_for_does() {
     let src = "input cycle: u64\ntile t : text := \"@for k in -1, 0x2, 1K sep \\\",\\\" {${k}}\"\n";
     for engine in engines() {
-        let mut k = compile_polydat_with_engine(src, engine, &CompileOptions::default(), None)
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         assert_eq!(k.pull("t"), s("-1,2,1000"), "{engine}");
     }
 }

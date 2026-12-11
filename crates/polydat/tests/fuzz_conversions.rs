@@ -63,9 +63,7 @@
 
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::{auto_adapter, boundary_adapter};
-use polydat::dsl::compile::{
-    CompileOptions, InputVariance, compile_polydat_with, compile_polydat_with_engine,
-};
+use polydat::dsl::compile::{CompileOptions, InputVariance, compile};
 use polydat::{Engine, JitMode, KernelError, Provenance};
 use std::collections::{HashMap, VecDeque};
 
@@ -158,7 +156,7 @@ impl From<&Conversion> for Step {
 /// and whose output has the type.
 fn seed_for(ty: PortType) -> Option<Step> {
     use polydat::ast::SlotType;
-    use polydat::dsl::compile::compile_polydat_interpreter;
+    use polydat::dsl::compile::compile_interpreter;
     let mut sigs = polydat::dsl::registry::registry();
     sigs.sort_by_key(|s| s.name);
     sigs.into_iter()
@@ -166,7 +164,7 @@ fn seed_for(ty: PortType) -> Option<Step> {
         .filter(|s| s.params.len() == 1 && s.params[0].slot_type == SlotType::Wire)
         .find_map(|s| {
             let src = format!("input cycle: u64\nv := {}(cycle)\n", s.name);
-            let k = compile_polydat_interpreter(&src).ok()?;
+            let k = compile_interpreter(&src, &CompileOptions::default()).ok()?;
             let made = polydat::Kernel::output_type(&k, "v")?;
             (made == ty && k.program().is_deterministic()).then(|| Step {
                 node: s.name.to_string(),
@@ -279,7 +277,7 @@ fn payload_text(p: Box<dyn std::any::Any + Send>) -> String {
 
 fn read(k: &mut dyn polydat::Kernel, names: &[String], c: u64) -> Read {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        k.set_inputs(&[c]);
+        k.put_coordinates(&[c]);
         names.iter().map(|n| k.pull(n)).collect::<Vec<_>>()
     }))
     .map_err(payload_text)
@@ -305,7 +303,7 @@ fn disagreements(src: &str, inputs: &[u64]) -> Vec<String> {
     if std::env::var_os("FUZZ_TRACE").is_some() {
         eprintln!("fuzz_conversions:\n{src}");
     }
-    let build = |e: Engine| compile_polydat_with(src, e);
+    let build = |e: Engine| compile(src, &CompileOptions::default().engine(e));
     let mut oracle = match build(Engine::Interpreter(JitMode::Off)) {
         Ok(k) => k,
         Err(e) => return vec![format!("the interpreter does not compile it: {e}")],
@@ -364,7 +362,7 @@ const READ_UNSET_FIRST: usize = 8;
 /// Each of `names` pulled at `cycle = c`, a failure in its own slot: a
 /// failed pull leaves a kernel usable for the next (engines.md §3.5).
 fn pull_each(k: &mut dyn polydat::Kernel, names: &[String], c: u64) -> Vec<Result<Value, String>> {
-    k.set_inputs(&[c]);
+    k.put_coordinates(&[c]);
     names
         .iter()
         .map(|n| {
@@ -426,7 +424,7 @@ fn through_an_input(
     // The chain over the wire, on the interpreter: every value on the
     // way, so the host has the one to write and the ones to expect.
     let full: Vec<Step> = prefix.iter().chain(chain).cloned().collect();
-    let Ok(mut wire) = compile_polydat_with(&program(&full), oracle) else {
+    let Ok(mut wire) = compile(&program(&full), &CompileOptions::default().engine(oracle)) else {
         // `disagreements` reports a chain the interpreter does not build.
         return (out, false);
     };
@@ -453,22 +451,20 @@ fn through_an_input(
     let about = |what: String| format!("{}: {what}\n    source:\n{src}", ENTRIES[entry]);
 
     let build = |engine: Engine| {
-        let options = CompileOptions {
-            engine,
-            input_variance: match entry {
+        let options = CompileOptions::default()
+            .engine(engine)
+            .input_variance(match entry {
                 5 => InputVariance::Error,
                 6 => InputVariance::Warn,
                 7 => InputVariance::Info,
                 _ => InputVariance::Fixed,
-            },
-            inferred_externs: if (4..=7).contains(&entry) {
+            })
+            .inferred_externs(if (4..=7).contains(&entry) {
                 vec!["d".to_string()]
             } else {
                 Vec::new()
-            },
-            ..CompileOptions::default()
-        };
-        compile_polydat_with_engine(&src, engine, &options, None)
+            });
+        compile(&src, &options.clone().engine(engine))
     };
     let all: Vec<Engine> = std::iter::once(oracle).chain(engines()).collect();
 
@@ -844,8 +840,11 @@ fn samples(paths: &HashMap<PortType, Vec<Step>>) -> Vec<Value> {
             out.extend(EDGES.iter().map(|&c| Value::U64(c)));
             continue;
         }
-        let mut k = compile_polydat_with(&program(path), Engine::Interpreter(JitMode::Off))
-            .unwrap_or_else(|e| panic!("the path to {ty:?} does not compile: {e}"));
+        let mut k = compile(
+            &program(path),
+            &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+        )
+        .unwrap_or_else(|e| panic!("the path to {ty:?} does not compile: {e}"));
         let last = vec![format!("v{}", path.len() - 1)];
         for &c in EDGES {
             if let Some(Ok(v)) = pull_each(k.as_mut(), &last, c).pop() {
@@ -906,13 +905,11 @@ fn a_converter_agrees_with_to_port(shard: usize) {
         let name = vec!["d".to_string()];
         let mut built = 0usize;
         for engine in every_engine_and_mode() {
-            let options = CompileOptions {
-                engine,
-                input_variance: InputVariance::Warn,
-                inferred_externs: name.clone(),
-                ..CompileOptions::default()
-            };
-            let mut k = match compile_polydat_with_engine(&src, engine, &options, None) {
+            let options = CompileOptions::default()
+                .engine(engine)
+                .input_variance(InputVariance::Warn)
+                .inferred_externs(name.clone());
+            let mut k = match compile(&src, &options.clone().engine(engine)) {
                 Ok(k) => k,
                 Err(KernelError::Refused { .. }) => continue,
                 Err(e) => {

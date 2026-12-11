@@ -7,12 +7,14 @@
 //! wires cascaded from the parent.
 
 use polydat::ast::PortType;
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile_interpreter;
 use polydat::kernel::Kernel as _;
 use polydat::kernel::{InputKind, PolydatProgram};
 
 fn compile(src: &str) -> polydat::kernel::PolydatKernel {
-    compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
+    compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
 }
 
 fn elements(p: &PolydatProgram, idx: usize) -> Vec<(String, PortType)> {
@@ -44,8 +46,11 @@ fn element_types_follow_the_source_table() {
 fn int_among_floats_widens_and_mixed_types_are_an_error() {
     let k = compile("input cycle: u64\nfor m in 1,2.5,3 {\n    x := m\n}\n");
     assert_eq!(elements(k.program(), 0)[0].1, PortType::F64);
-    let err = compile_polydat_interpreter("input cycle: u64\nfor m in 1,load {\n    x := m\n}\n")
-        .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\nfor m in 1,load {\n    x := m\n}\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("mixes"), "{err}");
 }
 
@@ -118,9 +123,11 @@ fn traversal_over_a_producer_resolves_its_comprehension() {
             ("limit".to_string(), PortType::U64)
         ]
     );
-    let err =
-        compile_polydat_interpreter("input cycle: u64\nfor nowhere {\n    f := hash(cycle)\n}\n")
-            .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\nfor nowhere {\n    f := hash(cycle)\n}\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("no producer named 'nowhere'"),
         "{err}"
@@ -156,8 +163,9 @@ fn nested_bodies_compile_to_nested_programs_once_each() {
 
 #[test]
 fn body_type_errors_are_reported_at_compile_time() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\nfor name in load,verify {\n    x := u64_add(name, 1)\n}\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(
@@ -169,8 +177,9 @@ fn body_type_errors_are_reported_at_compile_time() {
 
 #[test]
 fn unknown_outer_name_is_an_error_in_the_body() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\nfor k in 1..4 {\n    x := hash(missing)\n}\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(err.to_string().contains("missing"), "{err}");
@@ -178,8 +187,9 @@ fn unknown_outer_name_is_an_error_in_the_body() {
 
 #[test]
 fn body_may_not_declare_another_coordinate() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\nfor k in 1..4 {\n    input other: u64\n    x := hash(other)\n}\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(
@@ -204,9 +214,7 @@ fn a_body_with_a_cursor_over_an_element_compiles() {
 /// lattice, and a union is not one.
 #[test]
 fn a_comprehension_that_violates_a_v_axiom_is_a_compile_error() {
-    let err = compile_polydat_interpreter(
-        "input cycle: u64\nbase := for [ for k in 1..3, for k in 5..7 ]\ncorner := for base order shells\n",
-    )
+    let err = compile_interpreter("input cycle: u64\nbase := for [ for k in 1..3, for k in 5..7 ]\ncorner := for base order shells\n", &CompileOptions::default())
     .unwrap_err();
     assert!(err.to_string().contains("V4"), "{err}");
     assert!(err.to_string().contains("line 3"), "{err}");
@@ -216,9 +224,7 @@ fn a_comprehension_that_violates_a_v_axiom_is_a_compile_error() {
 /// chain of filtering derivations is ordered like one filtered `for`.
 #[test]
 fn a_chain_of_filtering_derivations_is_one_filter() {
-    compile_polydat_interpreter(
-        "input cycle: u64\nbase := for k in 1..10\nlow := for base where {k} < 8\ncorner := for low where {k} > 2 order extrema/1\n",
-    )
+    compile_interpreter("input cycle: u64\nbase := for k in 1..10\nlow := for base where {k} < 8\ncorner := for low where {k} > 2 order extrema/1\n", &CompileOptions::default())
     .expect("one filter under the order");
 }
 
@@ -227,23 +233,19 @@ fn a_chain_of_filtering_derivations_is_one_filter() {
 /// and a strict compile refuses it with the warning as the error.
 #[test]
 fn a_degenerate_composition_warns_lax_and_fails_strict() {
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter, compile_interpreter_logged};
     use polydat::dsl::events::{CompileEvent, CompileEventLog};
     // `extrema` over a one-axis input collapses to its ends.
     let src = "input cycle: u64\nends := for k in 1..10 order extrema/1\n";
     let mut log = CompileEventLog::new();
-    compile_polydat_interpreter_with_options(src, &CompileOptions::default(), Some(&mut log))
-        .unwrap();
+    compile_interpreter_logged(src, &CompileOptions::default(), &mut log).unwrap();
     let warned = log.events().iter().any(|e| {
         matches!(e, CompileEvent::ComprehensionWarning { line, warning, .. }
             if *line == 2 && warning.contains("one-axis"))
     });
     assert!(warned, "{:?}", log.events());
-    let strict = CompileOptions {
-        strict: true,
-        ..CompileOptions::default()
-    };
-    let err = compile_polydat_interpreter_with_options(src, &strict, None).unwrap_err();
+    let strict = CompileOptions::default().strict(true);
+    let err = compile_interpreter(src, &strict).unwrap_err();
     assert!(err.to_string().contains("strict mode"), "{err}");
     assert!(err.to_string().contains("line 2"), "{err}");
 }
@@ -253,13 +255,12 @@ fn a_degenerate_composition_warns_lax_and_fails_strict() {
 /// activation's.
 #[test]
 fn over_naming_a_non_partition_wire_is_a_compile_error() {
-    let err = compile_polydat_interpreter(
-        "input cycle: u64\nfor k in 1..3 {\n    cursor rows = range(0, 100) over k\n    v := rows.ordinal\n}\n",
-    )
+    let err = compile_interpreter("input cycle: u64\nfor k in 1..3 {\n    cursor rows = range(0, 100) over k\n    v := rows.ordinal\n}\n", &CompileOptions::default())
     .unwrap_err();
     assert!(err.to_string().contains("`over` names a u64 wire"), "{err}");
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64\ncursor rows = range(0, 100) over 42\nv := rows.ordinal\n",
+        &CompileOptions::default(),
     )
     .unwrap_err();
     assert!(err.to_string().contains("`over` names a u64 wire"), "{err}");
@@ -331,7 +332,9 @@ fn a_projection_with_no_wire_is_a_compile_error() {
             "cursor `rows` is an extending cursor, whose extent grows as it runs, so it has no partition list",
         ),
     ] {
-        let err = compile_polydat_interpreter(src).unwrap_err().to_string();
+        let err = compile_interpreter(src, &CompileOptions::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains(want), "{src}\n{err}");
         assert!(!err.contains("rows__partitions"), "{err}");
     }
@@ -345,7 +348,7 @@ fn a_producer_over_a_cursors_partitions_traverses_and_is_refused_as_a_stream() {
     let mut k = compile(
         "input cycle: u64\ncursor rows = range(0, 10) over \"*/4\"\nsweep := for p in rows.partitions, k in 1,2\nfor sweep {\n    z := u64_add(start_of(p), k)\n}\n",
     );
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let stream = k.traverse(0).unwrap();
     assert_eq!(stream.len(), 8);
     let mut last = stream.activation(7).unwrap();
@@ -366,7 +369,7 @@ fn a_producer_over_a_cursors_partitions_traverses_and_is_refused_as_a_stream() {
 /// reads a projection is refused where the module is called.
 #[test]
 fn a_module_producer_over_a_projection_is_refused() {
-    let err = compile_polydat_interpreter(
+    let err = compile_interpreter(
         "input cycle: u64
 sweep(n: u64) -> (out: u64) := {
     parts := for p in rows.partitions
@@ -374,6 +377,7 @@ sweep(n: u64) -> (out: u64) := {
 }
 z := sweep(cycle)
 ",
+        &CompileOptions::default(),
     )
     .unwrap_err()
     .to_string();
@@ -391,7 +395,7 @@ z := sweep(cycle)
 #[test]
 fn the_partitions_wire_is_the_list_a_host_resolves() {
     use polydat::Kernel;
-    use polydat::dsl::compile::{CompileOptions, compile_polydat_interpreter_with_options};
+    use polydat::dsl::compile::{CompileOptions, compile_interpreter};
     use polydat::iteration::cursor_partition::cursor_over_partitions_on;
     let literal =
         "input cycle: u64\ncursor rows = range(0, 100) over \"20%,30%,*\"\nz := rows.partitions\n";
@@ -402,13 +406,10 @@ fn the_partitions_wire_is_the_list_a_host_resolves() {
         (literal, Some(10), vec![(0, 2), (2, 5), (5, 10)]),
         (computed, Some(10), vec![(0, 2), (2, 5), (5, 10)]),
     ] {
-        let options = CompileOptions {
-            cursor_limit: limit,
-            ..CompileOptions::default()
-        };
-        let mut k = compile_polydat_interpreter_with_options(src, &options, None)
-            .unwrap_or_else(|e| panic!("{src}: {e}"));
-        k.set_inputs(&[0]);
+        let mut options = CompileOptions::default();
+        options.cursor_limit = limit;
+        let mut k = compile_interpreter(src, &options).unwrap_or_else(|e| panic!("{src}: {e}"));
+        k.put_coordinates(&[0]);
         let schema = k.cursor_schemas()[0].clone();
         let host = cursor_over_partitions_on(&mut k, &schema).unwrap();
         let wire = k.pull("z");

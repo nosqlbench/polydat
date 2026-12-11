@@ -8,7 +8,7 @@
 
 use std::process::Command;
 
-use polydat::dsl::compile::{compile_polydat_interpreter_with_log, compile_polydat_to_assembler};
+use polydat::dsl::compile::{CompileOptions, compile_interpreter_logged, compile_to_assembler};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::{Engine, Provenance};
 
@@ -22,7 +22,7 @@ const SRC: &str = "input cycle: u64\n\
 #[test]
 fn the_log_retells_a_compile_from_parse_to_summary() {
     let mut log = CompileEventLog::new();
-    compile_polydat_interpreter_with_log(SRC, &mut log).unwrap();
+    compile_interpreter_logged(SRC, &CompileOptions::default(), &mut log).unwrap();
     let events = log.events();
     assert!(
         matches!(events.first(), Some(CompileEvent::Parsed { statements: 4 })),
@@ -91,9 +91,9 @@ fn the_log_retells_a_compile_from_parse_to_summary() {
 /// the form is the node's, not the engine's (engines.md §7).
 #[test]
 fn the_compiled_tiers_report_each_nodes_form() {
-    let asm = compile_polydat_to_assembler(SRC).unwrap();
+    let asm = compile_to_assembler(SRC, &CompileOptions::default()).unwrap();
     let mut log = CompileEventLog::new();
-    asm.compile_engine_with_log(Engine::Closures(Provenance::Auto), Some(&mut log))
+    asm.compile_logged(Engine::Closures(Provenance::Auto), &mut log)
         .unwrap();
     let levels: Vec<(String, String)> = log
         .events()

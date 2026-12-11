@@ -24,7 +24,8 @@
 
 use polydat::ast::{NodeMeta, PolydatNode, Port, PortType, Value};
 use polydat::compile::assembly::WireRef;
-use polydat::dsl::compile::{compile_polydat_to_assembler, compile_polydat_with};
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::{compile, compile_to_assembler};
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::dsl::factory::{BuildContext, ConstArg};
 use polydat::dsl::registry::{FuncCategory, FuncSig, NodeRegistration};
@@ -175,12 +176,12 @@ fn host_expected() -> Vec<(&'static str, Value)> {
 
 fn assert_outputs(k: &mut dyn Kernel, engine: Engine, expected: &[(&str, Value)]) {
     for cycle in 0..3u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         for (name, want) in expected {
             assert_eq!(&k.pull(name), want, "{engine}: `{name}` at cycle {cycle}");
             let by_position = polydat::kernel::Accessor::bind(&mut *k, &[name])
                 .unwrap_or_else(|e| panic!("{engine}: {e}"))
-                .read_at(0);
+                .pull_at(0);
             assert_eq!(
                 &by_position, want,
                 "{engine}: `{name}` by index at cycle {cycle}"
@@ -200,9 +201,10 @@ fn a_none_constant_propagates_without_a_guard_on_the_interpreter() {
     let expected = host_expected();
     for engine in INTERPRETERS {
         let mut log = CompileEventLog::new();
-        let asm = compile_polydat_to_assembler(HOST).unwrap_or_else(|e| panic!("{e}\n{HOST}"));
+        let asm = compile_to_assembler(HOST, &CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{e}\n{HOST}"));
         let mut k = asm
-            .compile_engine_with_log(engine, Some(&mut log))
+            .compile_logged(engine, &mut log)
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{HOST}"));
         for sink in ["m", "mu", "md", "mdu"] {
             let skipped = log.events().iter().any(|e| {
@@ -236,7 +238,7 @@ fn a_none_constant_propagates_without_a_guard_on_the_interpreter() {
 #[test]
 fn every_compiled_engine_refuses_a_none_constant_with_no_compiled_form() {
     for engine in compiled().into_iter().chain(pure_native()) {
-        let refused = compile_polydat_with(HOST, engine)
+        let refused = compile(HOST, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a node with no compiled form builds"));
         let message = refused.to_string();
@@ -276,11 +278,12 @@ fn a_const_over_an_unset_extern_propagates_on_every_engine() {
         ("oc", Value::None),
     ];
     for engine in INTERPRETERS.into_iter().chain(compiled()) {
-        let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
         assert_outputs(k.as_mut(), engine, &expected);
     }
     for engine in pure_native() {
-        let refused = compile_polydat_with(src, engine)
+        let refused = compile(src, &CompileOptions::default().engine(engine))
             .err()
             .unwrap_or_else(|| panic!("{engine}: a const that is None initializes"));
         let message = refused.to_string();

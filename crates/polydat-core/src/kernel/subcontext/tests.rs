@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use crate::ast::PortType;
-use crate::dsl::compile::compile_polydat_interpreter;
+use crate::dsl::compile::compile_interpreter;
 
 use super::builder::SubcontextBuilder;
 use super::error::{ContractViolation, SourceContext};
@@ -19,6 +19,7 @@ use super::name::ChildName;
 use super::pull::{NamedPullConsumer, PullConsumer};
 use super::spec::{ExportSpec, ImportSpec};
 use crate::ast::Value;
+use crate::dsl::CompileOptions;
 use crate::kernel::Kernel;
 use crate::kernel::interp::Lookup as _;
 
@@ -31,10 +32,11 @@ fn lookup(kernel: &dyn Kernel, name: &str) -> Option<Value> {
 /// import against. `dataset` is a final-folded string; `cycle`
 /// is the standard coordinate input.
 fn parent_kernel() -> Arc<ScopeKernel<RootMarker>> {
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         "input cycle: u64\n\
          const dataset := \"sift1m\"\n\
          seed := hash(cycle)\n",
+        &CompileOptions::default(),
     )
     .expect("parent kernel compile");
     wrap_root_kernel(Box::new(kernel), "test-root")
@@ -342,7 +344,8 @@ fn parent_with_shared_u64(name: &str, init: u64) -> Arc<ScopeKernel<RootMarker>>
         "input cycle: u64\n\
          shared {name} := {init}\n",
     );
-    let kernel = compile_polydat_interpreter(&src).expect("parent kernel compile");
+    let kernel =
+        compile_interpreter(&src, &CompileOptions::default()).expect("parent kernel compile");
     wrap_root_kernel(Box::new(kernel), "test-root-shared")
 }
 
@@ -603,9 +606,11 @@ fn workload_emulation_shared_cell_through_op_template_chain() {
     // 1. Workload-root carrying the shared cell. Mirror of the
     //    `shared has_sai_column_indexes := false` declaration
     //    in the workload bindings block.
-    let workload_canonical =
-        compile_polydat_interpreter("input cycle: u64\nshared has_match := false\n")
-            .expect("workload-root compile");
+    let workload_canonical = compile_interpreter(
+        "input cycle: u64\nshared has_match := false\n",
+        &CompileOptions::default(),
+    )
+    .expect("workload-root compile");
 
     // 2. Detect-phase op-template program built via Source
     //    matter. The result-binding's LHS `has_match` collides
@@ -680,7 +685,7 @@ fn workload_emulation_shared_cell_through_op_template_chain() {
     // 5. Verify the cell observed the write — root reads via
     //    its own input slot, which is the same Arc<Mutex<…>>
     //    the detect fiber's slot was attached to.
-    let root_value = workload_canonical.get_input("has_match");
+    let root_value = workload_canonical.input_value("has_match");
     match root_value {
         Some(Value::U64(1)) | Some(Value::Bool(true)) => {} // expected
         other => panic!(
@@ -748,7 +753,7 @@ fn shared_bool_literal_init_does_not_leak_false_as_named_input() {
         "shared has_sai_column_indexes := false\n\
          shared has_indexes := true\n",
     ] {
-        let kernel = compile_polydat_interpreter(src).expect("compile");
+        let kernel = compile_interpreter(src, &CompileOptions::default()).expect("compile");
         let inputs = kernel.program().input_names();
         assert!(
             !inputs.iter().any(|n| n == "false" || n == "true"),
@@ -771,30 +776,28 @@ fn log_info_preserves_bool_type_through_result_binding_cell() {
     // declared-Str input, auto_adapter would insert a Bool→Str
     // converter, the cell would receive Str("false"), and
     // downstream `pick` would reject it as non-bool.
-    use super::CompileOptions;
+    use crate::dsl::CompileOptions;
 
-    let root = compile_polydat_interpreter("input cycle: u64\nshared has_match := false\n")
-        .expect("root compile");
+    let root = compile_interpreter(
+        "input cycle: u64\nshared has_match := false\n",
+        &CompileOptions::default(),
+    )
+    .expect("root compile");
 
     // Phase scope (silent intermediate — body never names has_match).
-    let phase_program = compile_polydat_interpreter("input cycle: u64\nlocal := cycle\n")
-        .expect("phase compile")
-        .program()
-        .clone();
+    let phase_program = compile_interpreter(
+        "input cycle: u64\nlocal := cycle\n",
+        &CompileOptions::default(),
+    )
+    .expect("phase compile")
+    .program()
+    .clone();
     let phase_kernel =
         crate::kernel::PolydatKernel::materialize_subscope(&root, phase_program, &[])
             .expect("binds");
 
     // Op-template: result-binding wraps regex_match with log_info.
-    let opts = CompileOptions {
-        workload_dir: None,
-        polydat_lib_paths: Vec::new(),
-        strict: false,
-        required_outputs: Vec::new(),
-        context_label: Some("op-template".to_string()),
-        cursor_limit: None,
-        ..Default::default()
-    };
+    let opts = CompileOptions::default().context("op-template");
     let body = "input cycle: u64\n".to_string();
     // The body magic-extern is auto-injected by
     // add_result_bindings; exactly_one_value walks its
@@ -852,20 +855,25 @@ fn build_kernel_under_parent_full_sees_live_parents_cells() {
     // With the live cell view, Rule 2 fires, write-throughs are
     // populated, and per-cycle commit fans values back through
     // the cell.
-    use super::CompileOptions;
+    use crate::dsl::CompileOptions;
 
     // Workload root with a `shared` cell.
-    let root =
-        compile_polydat_interpreter("input cycle: u64\nshared has_sai_column_indexes := false\n")
-            .expect("root compile");
+    let root = compile_interpreter(
+        "input cycle: u64\nshared has_sai_column_indexes := false\n",
+        &CompileOptions::default(),
+    )
+    .expect("root compile");
 
     // Phase scope built under root via the typed subscope path
     // — the canonical activity-layer path. Phase body never
     // names the shared wire; the cell rides as transit.
-    let phase_program = compile_polydat_interpreter("input cycle: u64\nlocal := cycle\n")
-        .expect("phase compile")
-        .program()
-        .clone();
+    let phase_program = compile_interpreter(
+        "input cycle: u64\nlocal := cycle\n",
+        &CompileOptions::default(),
+    )
+    .expect("phase compile")
+    .program()
+    .clone();
     let phase_kernel =
         crate::kernel::PolydatKernel::materialize_subscope(&root, phase_program, &[])
             .expect("binds");
@@ -873,15 +881,7 @@ fn build_kernel_under_parent_full_sees_live_parents_cells() {
     // Op-template kernel built under the phase via the typed
     // subscope-from-source method, with a result-binding source
     // that writes through the shared cell.
-    let opts = CompileOptions {
-        workload_dir: None,
-        polydat_lib_paths: Vec::new(),
-        strict: false,
-        required_outputs: Vec::new(),
-        context_label: Some("op-template".to_string()),
-        cursor_limit: None,
-        ..Default::default()
-    };
+    let opts = CompileOptions::default().context("op-template");
     let body = "input cycle: u64\n".to_string();
     // RHS uses a comparison so the value is unambiguously a
     // Bool produced by a node (compile_binding's expression
@@ -938,21 +938,30 @@ fn shared_cell_cascade_survives_for_iteration_through_silent_intermediates() {
     use crate::kernel::PolydatKernel;
     use std::sync::Arc;
 
-    let root_kernel =
-        compile_polydat_interpreter("input cycle: u64\nshared flag := 0\n").expect("root compile");
+    let root_kernel = compile_interpreter(
+        "input cycle: u64\nshared flag := 0\n",
+        &CompileOptions::default(),
+    )
+    .expect("root compile");
 
     // Scenario: synthesised via for_iteration (the comprehension
     // code path).
-    let scenario_canon = compile_polydat_interpreter("input cycle: u64\nlocal := cycle\n")
-        .expect("scenario compile");
+    let scenario_canon = compile_interpreter(
+        "input cycle: u64\nlocal := cycle\n",
+        &CompileOptions::default(),
+    )
+    .expect("scenario compile");
     let scenario =
         PolydatKernel::for_iteration(&Arc::new(scenario_canon), &root_kernel, &[]).expect("binds");
 
     // for_each scope: iter-var only.
-    let foreach_program = compile_polydat_interpreter("input cycle: u64\nextern profile: str\n")
-        .expect("for_each compile")
-        .program()
-        .clone();
+    let foreach_program = compile_interpreter(
+        "input cycle: u64\nextern profile: str\n",
+        &CompileOptions::default(),
+    )
+    .expect("for_each compile")
+    .program()
+    .clone();
     let mut foreach =
         crate::kernel::PolydatKernel::materialize_subscope(scenario.as_ref(), foreach_program, &[])
             .expect("binds");
@@ -963,10 +972,11 @@ fn shared_cell_cascade_survives_for_iteration_through_silent_intermediates() {
     foreach.state().set_input(pidx, Value::Str("p0".into()));
 
     // Phase op: writes through the shared cell.
-    let leaf_program = compile_polydat_interpreter(
+    let leaf_program = compile_interpreter(
         "input cycle: u64\n\
          extern flag: u64\n\
          __write_flag := 7\n",
+        &CompileOptions::default(),
     )
     .expect("leaf compile")
     .program()
@@ -981,7 +991,7 @@ fn shared_cell_cascade_survives_for_iteration_through_silent_intermediates() {
         .expect("type-stable write-through");
 
     assert_eq!(
-        leaf.get_input("flag"),
+        leaf.input_value("flag"),
         Some(Value::U64(7)),
         "leaf's cell-bound input should reflect its own write through the cell",
     );
@@ -990,11 +1000,13 @@ fn shared_cell_cascade_survives_for_iteration_through_silent_intermediates() {
     // chain should observe the write too. This proves the
     // cell handle (not just the local snapshot) carried the
     // value.
-    let reader_program =
-        compile_polydat_interpreter("input cycle: u64\nextern flag: u64\nseen := flag\n")
-            .expect("reader compile")
-            .program()
-            .clone();
+    let reader_program = compile_interpreter(
+        "input cycle: u64\nextern flag: u64\nseen := flag\n",
+        &CompileOptions::default(),
+    )
+    .expect("reader compile")
+    .program()
+    .clone();
     let mut reader =
         crate::kernel::PolydatKernel::materialize_subscope(&foreach, reader_program, &[])
             .expect("binds");
@@ -1021,16 +1033,22 @@ fn shared_cell_cascade_survives_legacy_bind_program_under_parent_chain() {
     // as an output on every intermediate scope, which a walk of
     // outer's `output_names()` alone would miss.
     // Workload root: `shared X := <literal>`.
-    let root_kernel = compile_polydat_interpreter("input cycle: u64\nshared counter := 0\n")
-        .expect("root compile");
+    let root_kernel = compile_interpreter(
+        "input cycle: u64\nshared counter := 0\n",
+        &CompileOptions::default(),
+    )
+    .expect("root compile");
 
     // Scenario kernel: body never names `counter`. Built via
     // the typed subscope path — exactly how the activity layer
     // builds phase / scenario / for_each kernels.
-    let mid_program = compile_polydat_interpreter("input cycle: u64\nlocal := cycle\n")
-        .expect("mid compile")
-        .program()
-        .clone();
+    let mid_program = compile_interpreter(
+        "input cycle: u64\nlocal := cycle\n",
+        &CompileOptions::default(),
+    )
+    .expect("mid compile")
+    .program()
+    .clone();
     let mid = crate::kernel::PolydatKernel::materialize_subscope(&root_kernel, mid_program, &[])
         .expect("binds");
 
@@ -1038,10 +1056,11 @@ fn shared_cell_cascade_survives_legacy_bind_program_under_parent_chain() {
     // Rule-2-equivalent shape (`extern counter: u64` + write
     // through). The cell cascade must reach this kernel for
     // the write to land.
-    let leaf_program = compile_polydat_interpreter(
+    let leaf_program = compile_interpreter(
         "input cycle: u64\n\
          extern counter: u64\n\
          __write_counter := 42\n",
+        &CompileOptions::default(),
     )
     .expect("leaf compile")
     .program()
@@ -1149,18 +1168,20 @@ fn bind_program_under_parent_rebinds_compiled_program() {
     // scope cache-and-rebind path and the OpBuilder's per-op-
     // template instancing loop. Verify it produces a kernel
     // whose `lookup` resolves a parent constant.
-    let parent_kernel = compile_polydat_interpreter(
+    let parent_kernel = compile_interpreter(
         "input cycle: u64\n\
          const n := 7\n",
+        &CompileOptions::default(),
     )
     .expect("parent compile");
 
     // Compile the child program standalone. The rebind helper
     // does NOT compile — it takes a pre-compiled `Arc<PolydatProgram>`.
-    let child_kernel = compile_polydat_interpreter(
+    let child_kernel = compile_interpreter(
         "input cycle: u64\n\
          extern n: u64\n\
          passthrough := mul(n, 1)\n",
+        &CompileOptions::default(),
     )
     .expect("child compile");
     let program = child_kernel.program().clone();
@@ -1181,18 +1202,13 @@ fn build_kernel_under_parent_threads_compile_options() {
     // through the bridge into the builder's compile. Verify the
     // bridge accepts a non-default options struct and produces a
     // working kernel.
-    let parent_kernel =
-        compile_polydat_interpreter("input cycle: u64\nconst n := 5\n").expect("parent compile");
+    let parent_kernel = compile_interpreter(
+        "input cycle: u64\nconst n := 5\n",
+        &CompileOptions::default(),
+    )
+    .expect("parent compile");
 
-    let opts = super::builder::CompileOptions {
-        workload_dir: None,
-        polydat_lib_paths: Vec::new(),
-        strict: false,
-        required_outputs: Vec::new(),
-        context_label: Some("phase-3-options-test".to_string()),
-        cursor_limit: None,
-        ..Default::default()
-    };
+    let opts = crate::dsl::CompileOptions::default().context("phase-3-options-test");
     let matter = super::PolydatMatter::builder()
         .label("phase-3-options-test")
         .source("extern n: u64\ndoubled := mul(n, 2)\n")
@@ -1212,9 +1228,10 @@ fn parent_final_export_collision_still_errors() {
     // `const X := ...` on the parent + same-named child binding
     // is an immutable-export violation. Rule 2 routes shared
     // collisions but final collisions remain hard errors.
-    let kernel = compile_polydat_interpreter(
+    let kernel = compile_interpreter(
         "input cycle: u64\n\
          const fixed := 42\n",
+        &CompileOptions::default(),
     )
     .expect("parent kernel compile");
     let parent = wrap_root_kernel(Box::new(kernel), "test-root-final");
@@ -1284,10 +1301,9 @@ fn add_result_bindings_diagnostic_force_allocates_unreferenced_magic_externs() {
     let parent = parent_kernel();
     let mut b = parent.subcontext_builder();
     b.context(SourceContext::new("rb-diagnostic"));
-    b.with_compile_options(super::CompileOptions {
-        kernel_opt: crate::kernel::KernelOptLevel::Diagnostic,
-        ..Default::default()
-    });
+    b.with_compile_options(
+        crate::dsl::CompileOptions::default().kernel_opt(crate::kernel::KernelOptLevel::Diagnostic),
+    );
     b.body(BodyFragment::PolydatSource(
         "input cycle: u64\n".to_string(),
     ));
@@ -1319,7 +1335,8 @@ fn add_result_bindings_rule2_writethrough_to_parent_shared() {
         input cycle: u64\n\
         shared count_seen := 0\n\
     ";
-    let parent_kernel = compile_polydat_interpreter(parent_src).expect("parent compile");
+    let parent_kernel =
+        compile_interpreter(parent_src, &CompileOptions::default()).expect("parent compile");
     let parent = wrap_root_kernel(Box::new(parent_kernel), "rb-rule2-root");
 
     let mut b = parent.clone().subcontext_builder();
@@ -1406,18 +1423,13 @@ fn add_result_bindings_empty_source_is_noop() {
 fn l2f_silent_fall_through_when_strict_off() {
     use crate::ast::Value;
     use crate::kernel::subcontext::PolydatMatter;
-    let outer = compile_polydat_interpreter("input cycle: u64\nconst X := \"outer-value\"\n")
-        .expect("outer compile");
+    let outer = compile_interpreter(
+        "input cycle: u64\nconst X := \"outer-value\"\n",
+        &CompileOptions::default(),
+    )
+    .expect("outer compile");
 
-    let opts = super::CompileOptions {
-        workload_dir: None,
-        polydat_lib_paths: Vec::new(),
-        strict: false,
-        required_outputs: Vec::new(),
-        context_label: Some("inner".to_string()),
-        cursor_limit: None,
-        ..Default::default()
-    };
+    let opts = crate::dsl::CompileOptions::default().context("inner");
     // Inner declares `extern Y: str` (no default → defaults to
     // None at scope-init) and `const X := "{Y}"`. The
     // string-interpolation `"{Y}"` with Y=None yields None per
@@ -1455,18 +1467,15 @@ fn l2f_silent_fall_through_when_strict_off() {
 #[test]
 fn l2f_strict_rejects_silent_fall_through() {
     use crate::kernel::subcontext::PolydatMatter;
-    let outer = compile_polydat_interpreter("input cycle: u64\nconst X := \"outer-value\"\n")
-        .expect("outer compile");
+    let outer = compile_interpreter(
+        "input cycle: u64\nconst X := \"outer-value\"\n",
+        &CompileOptions::default(),
+    )
+    .expect("outer compile");
 
-    let opts = super::CompileOptions {
-        workload_dir: None,
-        polydat_lib_paths: Vec::new(),
-        strict: true, // ← the L2.f hardening trigger
-        required_outputs: Vec::new(),
-        context_label: Some("inner-strict".to_string()),
-        cursor_limit: None,
-        ..Default::default()
-    };
+    let opts = crate::dsl::CompileOptions::default()
+        .strict(true)
+        .context("inner-strict");
     let inner_matter = PolydatMatter::builder()
         .label("inner-strict")
         .source("input cycle: u64\nextern Y: str\nconst X := \"{Y}\"\n".to_string())
@@ -1499,8 +1508,11 @@ fn l2f_strict_rejects_silent_fall_through() {
 /// child's export reaches the cell the parent itself reads.
 #[test]
 fn a_parent_view_carries_the_parents_live_cells() {
-    let parent = compile_polydat_interpreter("input cycle: u64\nshared X := 0\n")
-        .expect("parent kernel compile");
+    let parent = compile_interpreter(
+        "input cycle: u64\nshared X := 0\n",
+        &CompileOptions::default(),
+    )
+    .expect("parent kernel compile");
     let view = super::builder::ParentView::of(&parent);
     assert!(view.output_names().iter().any(|n| n == "X"));
     let cell = view
@@ -1528,8 +1540,11 @@ fn a_parent_view_carries_the_parents_live_cells() {
 /// rejects the import.
 #[test]
 fn a_parent_view_rejects_an_import_the_parent_cannot_answer() {
-    let parent = compile_polydat_interpreter("input cycle: u64\nseed := hash(cycle)\n")
-        .expect("parent kernel compile");
+    let parent = compile_interpreter(
+        "input cycle: u64\nseed := hash(cycle)\n",
+        &CompileOptions::default(),
+    )
+    .expect("parent kernel compile");
     let mut b: SubcontextBuilder<RootMarker> =
         SubcontextBuilder::new(super::builder::ParentView::of(&parent));
     b.context(SourceContext::for_phase("view-rule1"));
@@ -1557,9 +1572,12 @@ fn a_parent_view_rejects_an_import_the_parent_cannot_answer() {
 /// would hold on one engine and fail on three.
 #[test]
 fn a_child_follows_its_parents_computed_output() {
-    let mut parent = compile_polydat_interpreter("input cycle: u64\nseed := hash(cycle)\n")
-        .expect("parent compile");
-    parent.set_inputs(&[1]);
+    let mut parent = compile_interpreter(
+        "input cycle: u64\nseed := hash(cycle)\n",
+        &CompileOptions::default(),
+    )
+    .expect("parent compile");
+    parent.put_coordinates(&[1]);
     let first = parent.pull_ref("seed").clone();
     let matter = crate::kernel::subcontext::PolydatMatter::builder()
         .label("follows-computed")
@@ -1567,13 +1585,13 @@ fn a_child_follows_its_parents_computed_output() {
         .build()
         .expect("matter");
     let mut child = parent.build_subscope(matter).expect("subscope");
-    child.set_inputs(&[1]);
+    child.put_coordinates(&[1]);
     assert_eq!(child.pull("v"), first);
 
-    parent.set_inputs(&[2]);
+    parent.put_coordinates(&[2]);
     let second = parent.pull_ref("seed").clone();
     assert_ne!(first, second, "the parent's seed moved with the cycle");
-    child.set_inputs(&[2]);
+    child.put_coordinates(&[2]);
     assert_eq!(
         child.pull("v"),
         second,
@@ -1605,19 +1623,22 @@ fn a_computed_output_broadcasts_on_every_engine_a_host_composes_under() {
         engines.push(Engine::PureNative(Provenance::Raw));
     }
     for engine in engines {
-        let mut k = crate::dsl::compile::compile_polydat_with(src, engine)
-            .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        let mut k = crate::dsl::compile::compile(
+            src,
+            &crate::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
         let cell = k
             .output_cell("seed")
             .unwrap_or_else(|| panic!("{engine:?} has no broadcast cell for a computed output"));
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let first = k.pull("seed");
         assert_eq!(
             cell.0.value.lock().unwrap().clone(),
             first,
             "{engine:?}: the cell holds the pull"
         );
-        k.set_inputs(&[2]);
+        k.put_coordinates(&[2]);
         let second = k.pull("seed");
         assert_ne!(first, second, "{engine:?}: the seed moved with the cycle");
         assert_eq!(
@@ -1657,10 +1678,13 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
         engines.push(Engine::PureNative(Provenance::Raw));
     }
     for engine in engines {
-        let mut k = crate::dsl::compile::compile_polydat_with(src, engine)
-            .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        let mut k = crate::dsl::compile::compile(
+            src,
+            &crate::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
         // Pulled before anyone asks: the first asker gets that value.
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let first = k.pull("seed");
         let cell = k.output_cell("seed").expect("a computed output has a cell");
         assert_eq!(
@@ -1671,7 +1695,7 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
 
         // Held: a pull publishes, and a second asker is handed the same
         // cell with what the holder sees.
-        k.set_inputs(&[2]);
+        k.put_coordinates(&[2]);
         let second = k.pull("seed");
         let again = k.output_cell("seed").expect("the same cell");
         assert!(
@@ -1685,7 +1709,7 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
         let held_at = cell.revision();
         let weak = Arc::downgrade(&cell.0);
         drop(cell);
-        k.set_inputs(&[3]);
+        k.put_coordinates(&[3]);
         let third = k.pull("seed");
         let late = k.output_cell("seed").expect("the same cell");
         assert!(
@@ -1698,7 +1722,7 @@ fn an_output_cell_is_current_when_asked_for_and_as_its_holders_see_it() {
         // Written and not pulled: a later ask hands the cell out as it
         // is, holding the last pull, and writes nothing.
         let at = late.revision();
-        k.set_inputs(&[4]);
+        k.put_coordinates(&[4]);
         let beside = k.output_cell("seed").expect("the same cell");
         assert_eq!(beside.revision(), at, "{engine:?}: an ask is not a write");
         assert_eq!(beside.snapshot().value, third, "{engine:?}: the last pull");
@@ -1727,8 +1751,11 @@ fn a_parent_answers_the_binder_the_same_on_every_engine() {
         Engine::Closures(Provenance::PushPull),
         Engine::Native(Provenance::PushPull),
     ] {
-        let mut k = crate::dsl::compile::compile_polydat_with(src, engine)
-            .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        let mut k = crate::dsl::compile::compile(
+            src,
+            &crate::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
         assert!(
             k.output_modifier("fixed").is_some_and(|m| m.is_const()),
             "{engine:?}: `const fixed` reads as const"
@@ -1792,19 +1819,23 @@ fn a_second_state_over_one_program_publishes_to_nobody() {
         Engine::Closures(Provenance::PushPull),
         Engine::Native(Provenance::PushPull),
     ] {
-        let k = crate::dsl::compile::compile_polydat_with(src, engine).unwrap();
+        let k = crate::dsl::compile::compile(
+            src,
+            &crate::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap();
         let program: std::sync::Arc<dyn KernelProgram> = k.into_program();
 
         let mut first = program.clone().create_kernel();
         let bound = first
             .output_cell("seed")
             .expect("the descendant binds to this state's register");
-        first.set_inputs(&[1]);
+        first.put_coordinates(&[1]);
         let seen = first.pull("seed");
         assert_eq!(bound.0.value.lock().unwrap().clone(), seen);
 
         let mut second = program.create_kernel();
-        second.set_inputs(&[2]);
+        second.put_coordinates(&[2]);
         let other = second.pull("seed");
         assert_ne!(seen, other, "{engine:?}: the two states differ");
         assert_eq!(
@@ -1837,18 +1868,24 @@ fn a_child_follows_a_compiled_parents_computed_output() {
         Engine::Closures(Provenance::PushPull),
         Engine::Native(Provenance::PushPull),
     ] {
-        let mut parent = crate::dsl::compile::compile_polydat_with(parent_src, engine)
-            .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
-        parent.set_inputs(&[1]);
+        let mut parent = crate::dsl::compile::compile(
+            parent_src,
+            &crate::dsl::compile::CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
+        parent.put_coordinates(&[1]);
         let first = parent.pull("seed");
 
-        let child_program = crate::dsl::compile::compile_polydat_interpreter(child_src)
-            .expect("child compiles")
-            .program()
-            .clone();
+        let child_program = crate::dsl::compile::compile_interpreter(
+            child_src,
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .expect("child compiles")
+        .program()
+        .clone();
         let mut child = PolydatKernel::materialize_subscope(parent.as_ref(), child_program, &[])
             .expect("the child binds");
-        child.set_inputs(&[1]);
+        child.put_coordinates(&[1]);
         assert_eq!(
             child.pull_ref("v").clone(),
             first,
@@ -1857,10 +1894,10 @@ fn a_child_follows_a_compiled_parents_computed_output() {
 
         // The parent moves; the child follows, because the import is a
         // link and not a copy taken when the child was built.
-        parent.set_inputs(&[2]);
+        parent.put_coordinates(&[2]);
         let second = parent.pull("seed");
         assert_ne!(first, second, "{engine:?}: the parent's seed moved");
-        child.set_inputs(&[2]);
+        child.put_coordinates(&[2]);
         assert_eq!(
             child.pull_ref("v").clone(),
             second,
@@ -1878,15 +1915,19 @@ fn the_interpreter_binder_returns_what_bind_under_returns() {
     use crate::ast::Value;
     use crate::kernel::{KernelProgram, PolydatKernel, WriteError};
 
-    let parent = crate::dsl::compile::compile_polydat_interpreter(
+    let parent = crate::dsl::compile::compile_interpreter(
         "input cycle: u64\nconst limit := \"10\"\n",
+        &crate::dsl::compile::CompileOptions::default(),
     )
     .expect("parent compiles");
     let program = |src: &str| {
-        crate::dsl::compile::compile_polydat_interpreter(src)
-            .expect("child compiles")
-            .program()
-            .clone()
+        crate::dsl::compile::compile_interpreter(
+            src,
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .expect("child compiles")
+        .program()
+        .clone()
     };
     let both = |src: &str, bindings: &[(String, Value)]| {
         let interpreter = PolydatKernel::materialize_subscope(&parent, program(src), bindings)
@@ -1945,8 +1986,11 @@ fn the_interpreter_binder_returns_what_bind_under_returns() {
 fn a_module_compiles_once_and_instantiates_many_times() {
     use crate::compile::select::Engine;
 
-    let parent = compile_polydat_interpreter("input cycle: u64\nseed := hash(cycle)\n")
-        .expect("parent compiles");
+    let parent = compile_interpreter(
+        "input cycle: u64\nseed := hash(cycle)\n",
+        &CompileOptions::default(),
+    )
+    .expect("parent compiles");
     let mut b: SubcontextBuilder<RootMarker> =
         SubcontextBuilder::new(super::builder::ParentView::of(&parent));
     b.context(SourceContext::new("reused"));
@@ -1981,7 +2025,7 @@ fn a_module_compiles_once_and_instantiates_many_times() {
         child
             .set_input("offset", crate::ast::Value::U64(i))
             .expect("the child's own extern");
-        child.set_inputs(&[i]);
+        child.put_coordinates(&[i]);
         assert_eq!(child.pull("v"), crate::ast::Value::U64(i + i));
     }
     assert_eq!(
@@ -2023,9 +2067,9 @@ fn a_compiled_child_binds_under_a_parent_of_any_engine() {
         Engine::Native(Provenance::PushPull),
     ];
     for parent_engine in engines {
-        let parent = crate::dsl::compile::compile_polydat_with(
+        let parent = crate::dsl::compile::compile(
             "input cycle: u64\nseed := hash(cycle)\n",
-            parent_engine,
+            &crate::dsl::compile::CompileOptions::default().engine(parent_engine),
         )
         .unwrap_or_else(|e| panic!("{parent_engine:?}: {e}"));
 
@@ -2038,12 +2082,12 @@ fn a_compiled_child_binds_under_a_parent_of_any_engine() {
         let module = b.finalize().expect("finalize");
 
         for child_engine in engines {
-            let mut parent = crate::dsl::compile::compile_polydat_with(
+            let mut parent = crate::dsl::compile::compile(
                 "input cycle: u64\nseed := hash(cycle)\n",
-                parent_engine,
+                &crate::dsl::compile::CompileOptions::default().engine(parent_engine),
             )
             .unwrap();
-            parent.set_inputs(&[1]);
+            parent.put_coordinates(&[1]);
             let first = parent.pull("seed");
 
             let mut child = module
@@ -2054,17 +2098,17 @@ fn a_compiled_child_binds_under_a_parent_of_any_engine() {
                 child_engine,
                 "the child runs on the engine it was asked for"
             );
-            child.set_inputs(&[1]);
+            child.put_coordinates(&[1]);
             assert_eq!(
                 child.pull("v"),
                 first,
                 "{parent_engine:?} → {child_engine:?}: the child starts from the parent's value"
             );
 
-            parent.set_inputs(&[2]);
+            parent.put_coordinates(&[2]);
             let second = parent.pull("seed");
             assert_ne!(first, second);
-            child.set_inputs(&[2]);
+            child.put_coordinates(&[2]);
             assert_eq!(
                 child.pull("v"),
                 second,
@@ -2082,7 +2126,8 @@ fn a_compiled_child_binds_under_a_parent_of_any_engine() {
 /// root's `default`.
 #[test]
 fn a_computed_const_that_shadows_a_param_is_what_the_scope_below_reads() {
-    let compile = |src: &str| compile_polydat_interpreter(src).expect("compile");
+    let compile =
+        |src: &str| compile_interpreter(src, &CompileOptions::default()).expect("compile");
     let under = |parent: &dyn Kernel, src: &str| {
         let matter = super::PolydatMatter::builder()
             .program(compile(src).program().clone())

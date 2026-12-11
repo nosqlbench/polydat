@@ -3,7 +3,7 @@
 // takes a seal only the crate can make. A host cannot work out a plan
 // on one kernel to apply it to another. Must not compile.
 fn main() {
-    let mut a = polydat::dsl::compile::compile_polydat_kernel("input x\ny := x + 1\n").unwrap();
+    let mut a = polydat::dsl::compile::compile("input x\ny := x + 1\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let x = a.coordinate("x").unwrap();
     let plan = a.plan_put(&[x]);
     a.put_planned(&plan, &[5]);

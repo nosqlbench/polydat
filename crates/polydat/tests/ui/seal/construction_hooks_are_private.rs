@@ -6,8 +6,8 @@
 // on a program already shared, `set_ast`, `set_traversals`,
 // `set_cursor_schemas`) are crate-private, so a host cannot reach a
 // program another kernel holds. Must not compile.
-use polydat::dsl::compile::compile_polydat_interpreter;
+use polydat::dsl::compile::{compile_interpreter, CompileOptions};
 fn main() {
-    let mut kernel = compile_polydat_interpreter("input cycle: u64\n").unwrap();
+    let mut kernel = compile_interpreter("input cycle: u64\n", &CompileOptions::default()).unwrap();
     kernel.mark_inherited_outputs(vec!["cycle".to_string()]);
 }

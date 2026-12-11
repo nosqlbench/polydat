@@ -1100,10 +1100,15 @@ impl Value {
                 RegLanes::I16x8 => format!("{:?}", b.lanes_i16()),
                 RegLanes::I32x4 => format!("{:?}", b.lanes_i32()),
                 RegLanes::I64x2 => format!("{:?}", b.lanes_i64()),
-                // A narrow float lane is written as the `f64` holding
-                // its number (type_system.md §3.5).
-                RegLanes::F16x8 => format!("{:?}", b.lanes_f16().map(|f| f.to_f64())),
-                RegLanes::F32x4 => format!("{:?}", b.lanes_f32().map(f64::from)),
+                // A narrow float lane is written as the shortest text
+                // that reads back as it at its own width (type_system.md
+                // §3.5): an `f32` lane holding 0.1 is `0.1`.
+                RegLanes::F16x8 => narrow_list_text(b.lanes_f16().iter(), ", ", |s, f| {
+                    crate::library::support::float_text::write_shortest_f16(*f, s)
+                }),
+                RegLanes::F32x4 => narrow_list_text(b.lanes_f32().iter(), ", ", |s, f| {
+                    crate::library::support::float_text::write_shortest_f32(*f, s)
+                }),
                 RegLanes::F64x2 => format!("{:?}", b.lanes_f64()),
             },
             // `{v:?}` (Rust Debug) for f64 always includes at
@@ -1123,29 +1128,15 @@ impl Value {
             Value::Ext(v) => v.display(),
             Value::Handle(arc) => format!("<handle:{:?}>", arc.type_id()),
             Value::Dataset(d) => d.display(),
-            Value::VecF32(arc) => {
-                // JSON-array text. Per-element format-write into a
-                // pre-sized String avoids the intermediate Vec<String>.
-                // Each element is written as the `f64` holding its
-                // number, in the F64 rule above (type_system.md §3.5):
-                // whole-number floats render as `1.0` so VecF32 stays
-                // distinguishable from VecI32 at the display surface,
-                // and an `f32` `0.1` is `0.10000000149011612`, as its
-                // JSON and a scalar `f32`'s text write it.
-                let mut s = String::with_capacity(arc.len() * 8 + 2);
-                s.push('[');
-                let mut first = true;
-                for v in arc.iter() {
-                    if !first {
-                        s.push(',');
-                    }
-                    first = false;
-                    use std::fmt::Write;
-                    let _ = write!(&mut s, "{:?}", f64::from(*v));
-                }
-                s.push(']');
-                s
-            }
+            // JSON-array text, each element written as the shortest
+            // text that reads back as it at its own width, in the F64
+            // rule's layout (type_system.md §3.5): whole-number floats
+            // render as `1.0`, so VecF32 stays distinguishable from
+            // VecI32 at the display surface, and an `f32` `0.1` is
+            // `0.1`, as its JSON and a scalar `f32`'s text write it.
+            Value::VecF32(arc) => narrow_list_text(arc.iter(), ",", |s, f| {
+                crate::library::support::float_text::write_shortest_f32(*f, s)
+            }),
             Value::VecI32(arc) => {
                 let mut s = String::with_capacity(arc.len() * 4 + 2);
                 s.push('[');
@@ -1192,22 +1183,13 @@ impl Value {
                 s
             }
             Value::VecF16(arc) => {
-                let mut s = String::with_capacity(arc.len() * 6 + 2);
-                s.push('[');
-                let mut first = true;
-                for v in arc.iter() {
-                    if !first {
-                        s.push(',');
-                    }
-                    first = false;
-                    use std::fmt::Write;
-                    // Written as the `f64` holding its number, as
-                    // every narrow float is (type_system.md §3.5): the
-                    // standard "1.0" / "1.5" surface, valid JSON.
-                    let _ = write!(&mut s, "{:?}", v.to_f64());
-                }
-                s.push(']');
-                s
+                // Each element as the shortest text that reads back as
+                // it at its own width, as every narrow float is
+                // (type_system.md §3.5): the standard "1.0" / "1.5"
+                // surface, valid JSON.
+                narrow_list_text(arc.iter(), ",", |s, f| {
+                    crate::library::support::float_text::write_shortest_f16(*f, s)
+                })
             }
             Value::VecI16(arc) => {
                 let mut s = String::with_capacity(arc.len() * 4 + 2);
@@ -1251,16 +1233,25 @@ impl Value {
     ///
     /// An `f32` or `f16` has no `Value` variant and is carried as its
     /// bit pattern in `Value::U64` (type_system.md §2.3), so such a
-    /// value is written as the number it holds, in the form an `f64`
-    /// holding that number is written: an `f32` 1.5 is `1.5`, an `f32`
-    /// 0.1 is `0.10000000149011612`, as its exact widening reads. Every
-    /// text of a narrow float is this one (type_system.md §3.5): a
-    /// reader that knows only the value, such as `printf`, reads the
-    /// widening, so the text a typed reader writes is the same.
-    /// Every other value is written as [`Self::to_display_string`]
-    /// writes it.
+    /// value is written as the number it holds, as the shortest text
+    /// that reads back as the same value at its own width, in the
+    /// layout an `f64` is written in: an `f32` 1.5 is `1.5`, and the
+    /// `f32` nearest 0.1 is `0.1`, where the `f64` holding it reads
+    /// `0.10000000149011612`. Every text of a narrow float is this one
+    /// (type_system.md §3.5), on every engine: `as str`, interpolation,
+    /// `printf`, `+`, a tile hole, and every emitted row. Every other
+    /// value is written as [`Self::to_display_string`] writes it.
     pub fn to_display_string_as(&self, declared: PortType) -> String {
         ValueRef::from(self).to_display_string_as(declared)
+    }
+
+    /// [`Self::to_json_value`] of this value read as a value of
+    /// `declared`: an `f32` or `f16` carried as its bit pattern is the
+    /// JSON number its shortest text names ([`f32_json`], [`f16_json`]),
+    /// so the `f32` nearest 0.1 is `0.1`, and every other value is its
+    /// [`Self::to_json_value`].
+    pub fn to_json_value_as(&self, declared: PortType) -> serde_json::Value {
+        ValueRef::from(self).to_json_value_as(declared)
     }
 
     /// Strict-render variant of [`Self::to_display_string`] for use
@@ -1329,18 +1320,12 @@ impl Value {
                         .map(|i| serde_json::Value::from(*i))
                         .collect(),
                 ),
-                RegLanes::F16x8 => serde_json::Value::Array(
-                    b.lanes_f16()
-                        .iter()
-                        .map(|f| float_json(f.to_f64()))
-                        .collect(),
-                ),
-                RegLanes::F32x4 => serde_json::Value::Array(
-                    b.lanes_f32()
-                        .iter()
-                        .map(|f| float_json(f64::from(*f)))
-                        .collect(),
-                ),
+                RegLanes::F16x8 => {
+                    serde_json::Value::Array(b.lanes_f16().iter().map(|f| f16_json(*f)).collect())
+                }
+                RegLanes::F32x4 => {
+                    serde_json::Value::Array(b.lanes_f32().iter().map(|f| f32_json(*f)).collect())
+                }
                 RegLanes::F64x2 => {
                     serde_json::Value::Array(b.lanes_f64().iter().map(|f| float_json(*f)).collect())
                 }
@@ -1356,7 +1341,7 @@ impl Value {
             // data to serialize: its description, as a handle has none.
             Value::Dataset(d) => serde_json::Value::String(d.display()),
             Value::VecF32(arc) => {
-                serde_json::Value::Array(arc.iter().map(|f| float_json(f64::from(*f))).collect())
+                serde_json::Value::Array(arc.iter().map(|f| f32_json(*f)).collect())
             }
             Value::VecI32(arc) => {
                 serde_json::Value::Array(arc.iter().map(|i| serde_json::Value::from(*i)).collect())
@@ -1368,7 +1353,7 @@ impl Value {
                 serde_json::Value::Array(arc.iter().map(|i| serde_json::Value::from(*i)).collect())
             }
             Value::VecF16(arc) => {
-                serde_json::Value::Array(arc.iter().map(|f| float_json(f.to_f64())).collect())
+                serde_json::Value::Array(arc.iter().map(|f| f16_json(*f)).collect())
             }
             Value::VecI16(arc) => serde_json::Value::Array(
                 arc.iter()
@@ -1406,6 +1391,42 @@ pub fn float_json(f: f64) -> serde_json::Value {
     serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
 }
 
+/// The JSON of an `f32`: the number its shortest text names
+/// ([`float_text::f32_decimal`](crate::library::support::float_text::f32_decimal)),
+/// so the `f32` nearest 0.1 is the JSON number `0.1`, and `null` where
+/// [`float_json`] writes `null` (NaN, an infinity). A narrow float alone,
+/// in a list, and in a register lane is written so (type_system.md
+/// §3.5).
+pub fn f32_json(f: f32) -> serde_json::Value {
+    float_json(crate::library::support::float_text::f32_decimal(f))
+}
+
+/// [`f32_json`] for an `f16`.
+pub fn f16_json(h: half::f16) -> serde_json::Value {
+    float_json(crate::library::support::float_text::f16_decimal(h))
+}
+
+/// The bracketed text of a list of narrow floats, each element written
+/// by `put` and separated by `sep`: the display text of a `vec_f32` and
+/// a `vec_f16` (`,`, their JSON array), and of a narrow float register
+/// lane view (`, `, as every lane view is written).
+fn narrow_list_text<'a, T: 'a>(
+    elems: impl ExactSizeIterator<Item = &'a T>,
+    sep: &str,
+    put: impl Fn(&mut String, &T) -> std::fmt::Result,
+) -> String {
+    let mut s = String::with_capacity(elems.len() * 8 + 2);
+    s.push('[');
+    for (i, e) in elems.enumerate() {
+        if i > 0 {
+            s.push_str(sep);
+        }
+        let _ = put(&mut s, e);
+    }
+    s.push(']');
+    s
+}
+
 /// The JSON text of a float list: its display text with each element
 /// [`float_json`] writes as `null` (NaN, an infinity) written `null`,
 /// and every other element spelled as the display text spells it, in
@@ -1426,14 +1447,27 @@ pub(crate) fn float_list_json_text(v: &Value) -> String {
     }
     // `write_shortest_or_null` is the display's `{f:?}`, byte for
     // byte, and `null` where `float_json` is. A narrow float is spelled
-    // as the `f64` holding its number, as the display text spells it.
+    // as the shortest text that reads back as it at its own width, as
+    // the display text spells it.
     let wide = |s: &mut String, f: f64| {
         let _ = float_text::write_shortest_or_null(f, || true, s);
     };
     match v {
         Value::VecF64(a) => text(a, wide),
-        Value::VecF32(a) => text(a, |s, f| wide(s, f64::from(f))),
-        Value::VecF16(a) => text(a, |s, f| wide(s, f.to_f64())),
+        Value::VecF32(a) => text(a, |s, f| {
+            if f.is_finite() {
+                let _ = float_text::write_shortest_f32(f, s);
+            } else {
+                s.push_str("null");
+            }
+        }),
+        Value::VecF16(a) => text(a, |s, f| {
+            if f.is_finite() {
+                let _ = float_text::write_shortest_f16(f, s);
+            } else {
+                s.push_str("null");
+            }
+        }),
         other => other.to_display_string(),
     }
 }
@@ -2822,6 +2856,8 @@ pub trait PolydatNode: Send + Sync {
 /// where a compiled engine builds it, since a kit is built for wire
 /// types. The assembler checks every node it is given in a debug build
 /// (`PolydatAssembler::add_node`); `Err` names the forms that disagree.
+/// Only that debug-build check calls it, so it is compiled only there.
+#[cfg(debug_assertions)]
 pub(crate) fn node_forms_agree(node: &dyn PolydatNode) -> Result<(), &'static str> {
     let says_none = node.may_answer_none();
     if says_none && node.compiled_u64().is_some() {
@@ -3073,16 +3109,30 @@ impl<'a> ValueRef<'a> {
     /// [`Self::to_display_string`] of the value read as a value of
     /// `declared`, exactly as [`Value::to_display_string_as`] gives it:
     /// an `f32` or `f16` carried as its bit pattern is written as the
-    /// number it holds.
+    /// shortest text that reads back as it at its own width.
     pub fn to_display_string_as(&self, declared: PortType) -> String {
+        use crate::library::support::float_text;
         match (declared, self) {
             (PortType::F32, ValueRef::U64(bits)) => {
-                ValueRef::F64(f64::from(f32::from_bits(*bits as u32))).to_display_string()
+                float_text::shortest_f32_string(f32::from_bits(*bits as u32))
             }
             (PortType::F16, ValueRef::U64(bits)) => {
-                ValueRef::F64(half::f16::from_bits(*bits as u16).to_f64()).to_display_string()
+                float_text::shortest_f16_string(half::f16::from_bits(*bits as u16))
             }
             _ => self.to_display_string(),
+        }
+    }
+
+    /// The JSON of the value read as a value of `declared`
+    /// ([`Value::to_json_value_as`]): an `f32` or `f16` carried as its
+    /// bit pattern is the number its shortest text names ([`f32_json`],
+    /// [`f16_json`]), and every other value its
+    /// [`Self::to_json_value`].
+    pub fn to_json_value_as(&self, declared: PortType) -> serde_json::Value {
+        match (declared, self) {
+            (PortType::F32, ValueRef::U64(bits)) => f32_json(f32::from_bits(*bits as u32)),
+            (PortType::F16, ValueRef::U64(bits)) => f16_json(half::f16::from_bits(*bits as u16)),
+            _ => self.to_json_value(),
         }
     }
 

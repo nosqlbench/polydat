@@ -41,7 +41,7 @@ node, wire, input, write, change, pull, step, current) apply. This
 document also uses the following.
 
 - **Extern.** An input the host writes by name with `set_input`.
-- **Coordinate.** An input positioned with `set_inputs`. A coordinate
+- **Coordinate.** An input positioned with `put_coordinates`. A coordinate
   is one of two kinds: a `u64`, or a register word of 128 bits (§3).
 - **Auto-extern.** The implicit input slot the compiler gives a
   `const` whose right-hand side references at least one name (the
@@ -151,7 +151,7 @@ result and write-through externs this way. A host that synthesizes
 source with exact types does not name its
 externs, so they remain declared.
 
-Coordinates are never open. They are positioned with `set_inputs`, and
+Coordinates are never open. They are positioned with `put_coordinates`, and
 there are two kinds, fixed by the declaration:
 
 - **A `u64` coordinate**: `input x` or `input x: u64`. It holds the
@@ -183,13 +183,13 @@ engines:
 | | `u64` coordinate | register coordinate |
 | --- | --- | --- |
 | Among `input_names`, in `coord_count` | one name, one coordinate | one name, one coordinate |
-| In the flat form `set_inputs` takes (`coord_slots` values) | one value | two values: the low limb, then the high |
+| In the flat form `put_coordinates` takes (`coord_slots` values) | one value | two values: the low limb, then the high |
 | Starts as | `0` | the zero word |
 | `input_value` | `Value::U64` | `Value::Reg128(limbs, lanes)`, the lanes of the declared type |
 | Reference, resolved by name | `CoordinateRef`, from `coordinate` | `RegisterCoordinateRef`, from `register_coordinate` |
 | Put alone, through an `Assigner` bound to it | `put_at(position, u64)` | `put_register_at(position, Bits128)` |
 
-`set_inputs(&[u64])` is the flat form: the coordinates in declaration
+`put_coordinates(&[u64])` is the flat form: the coordinates in declaration
 order, each `u64` coordinate as one value and each register coordinate
 as its two limbs. A program with no register coordinate has one value
 per coordinate. A list shorter than the form writes the leading values
@@ -212,7 +212,7 @@ current (engines.md §3.5, §4.1).
 stored words as that type. A `u64` and a register word are the two
 types whose stored form is exactly the words a host positions: every
 `u64` is a valid `u64`, and every pair of limbs is a valid register
-word under every lane view, so neither needs a check that `set_inputs`,
+word under every lane view, so neither needs a check that `put_coordinates`,
 which has no error to return and is the per-cycle write, could not
 make. Any other type would have each engine read those words in its own
 way: a node body truncated a `u64` to a narrow type or refused it as a
@@ -304,7 +304,7 @@ unreported.
 
 The events are recorded in the compile log, a `CompileEventLog`. A
 compile entry point records them in the log it is given
-(`compile_polydat_kernel_with_options(src, &options, Some(&mut log))`),
+(`compile_logged(src, &options, &mut log)`),
 and a scope's module carries the log of its own body (§7, "The compile
 log of a scope").
 
@@ -496,7 +496,7 @@ it accepts:
 - A child input the child's program declared takes the parent's value
   as it is. A value of another type is refused.
 - A coordinate is never copied; a host positions a child's
-  coordinates with `set_inputs`.
+  coordinates with `put_coordinates`.
 
 A copy the child's input takes is held as a write holds it (§6), under
 the input's carrier.
@@ -851,7 +851,7 @@ the `jit` feature, so a build without it does not run the property.
   as text, and `convert::to_port` asks the second of a carrier. No
   reader of a narrow slot checks its value.
 - A cell records the `PortType` it was made with
-  (`SharedCellInner::port_type`), at every site that makes one, and
+  (`SharedCell::port_type`), at every site that makes one, and
   its value is written only through two functions: `publish`, which
   applies `WriteError::check` against that type, and the crate-private
   `publish_established`, which a kernel calls with a value it has
@@ -885,7 +885,7 @@ the `jit` feature, so a build without it does not run the property.
   compile and the builder's warnings, and `program_on` adds what each
   further engine's compile reports through `CompileEventLog::absorb`,
   which pairs equal events and records only the unpaired ones.
-- `set_inputs` writes only the coordinates. Values beyond the
+- `put_coordinates` writes only the coordinates. Values beyond the
   program's coordinate count are not written into its externs. On the
   interpreter such values would land in the first extern's value, and
   on the compiled engines in its slots, where a by-reference extern

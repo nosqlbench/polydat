@@ -7,8 +7,8 @@
 //! `for` statement over the same comprehension binds them, and a hole
 //! whose wire is `None`.
 
-use polydat::dsl::compile::compile_polydat_interpreter_with_log;
-use polydat::dsl::compile_polydat_with;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile_interpreter_logged;
 use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
@@ -31,7 +31,7 @@ fn engines() -> Vec<Engine> {
 }
 
 fn compile(src: &str, engine: Engine) -> Box<dyn Kernel> {
-    compile_polydat_with(src, engine)
+    polydat::dsl::compile(src, &CompileOptions::default().engine(engine))
         .unwrap_or_else(|e| panic!("{engine}: compile failed: {e}\n{src}"))
 }
 
@@ -41,7 +41,7 @@ fn render_on(src: &str, engines: &[Engine]) -> String {
     let mut rendered: Option<String> = None;
     for &engine in engines {
         let mut k = compile(src, engine);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let text = k.pull("t").to_display_string();
         match &rendered {
             None => rendered = Some(text),
@@ -158,7 +158,7 @@ fn a_tile_in_a_module_and_in_a_for_body_reads_a_wire_declared_after_it() {
         outer := cycle + 1\n";
     for engine in engines() {
         let mut k = compile(src, engine);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let mut stream = k.traverse(0).unwrap();
         let mut cells = Vec::new();
         while let Some(mut activation) = stream.advance().unwrap() {
@@ -230,7 +230,7 @@ fn for_cells(
         .find(|(name, _)| name == "k")
         .map(|(_, ty)| ty.to_keyword().to_string())
         .unwrap_or_else(|| panic!("`for {comprehension}` binds no `k`"));
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     let mut stream = k
         .traverse(0)
         .unwrap_or_else(|e| panic!("{engine}: `for {comprehension}`: {e}"));
@@ -245,7 +245,7 @@ fn for_cells(
 /// its element `k`.
 fn projection_element_type(src: &str) -> String {
     let mut log = CompileEventLog::default();
-    compile_polydat_interpreter_with_log(src, &mut log)
+    compile_interpreter_logged(src, &CompileOptions::default(), &mut log)
         .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
     let body = log
         .events()
@@ -602,7 +602,7 @@ fn for_tuples(
 ) -> Result<Vec<String>, String> {
     let src = format!("{preamble}for {comprehension} {{\n  tile cell : json := [{cell}]\n}}\n");
     let mut k = compile(&src, engine);
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     let mut stream = k
         .traverse(0)
         .unwrap_or_else(|e| panic!("{engine}: `for {comprehension}`: {e}"));
@@ -756,7 +756,7 @@ fn a_union_whose_arms_yield_different_types_is_bound_as_a_for_binds_it() {
             "element '{element}' is {first}, the type the union's first arm gives it, and arm {arm} yields {second} values"
         );
         for engine in engines() {
-            match compile_polydat_with(&tile, engine) {
+            match polydat::dsl::compile(&tile, &CompileOptions::default().engine(engine)) {
                 Ok(_) => panic!("{engine}: `{comprehension}` compiled"),
                 Err(e) => {
                     let e = e.to_string();
@@ -786,7 +786,7 @@ fn a_union_whose_arms_yield_different_types_is_bound_as_a_for_binds_it() {
     let tile = format!("{word}tile t : json := [ @for {comprehension} {{ ${{k}} }} ]\n");
     for engine in engines() {
         let mut k = compile(&tile, engine);
-        k.set_inputs(&[1]);
+        k.put_coordinates(&[1]);
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("t")))
             .expect_err("the word is not bound");
         let text = failed
@@ -807,7 +807,7 @@ fn render_cycles(src: &str, cycles: &[u64]) -> String {
         let text = cycles
             .iter()
             .map(|&c| {
-                k.set_inputs(&[c]);
+                k.put_coordinates(&[c]);
                 k.pull("t").to_display_string()
             })
             .collect::<Vec<_>>()
@@ -855,10 +855,13 @@ fn a_projection_over_a_composed_name_reads_the_wire_it_spells() {
     // composed name in one, which names a wire outside it, is refused.
     let refused =
         "input cycle: u64\na_1 := 1\ntile t := \"@for k in 1..3 where {a_{k}} > 0 {${k}}\"\n";
-    let e = compile_polydat_with(refused, Engine::Interpreter(JitMode::Off))
-        .err()
-        .expect("refused")
-        .to_string();
+    let e = polydat::dsl::compile(
+        refused,
+        &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
+    )
+    .err()
+    .expect("refused")
+    .to_string();
     assert!(e.contains("tile 't'") && e.contains("{a_{k}}"), "{e}");
 }
 

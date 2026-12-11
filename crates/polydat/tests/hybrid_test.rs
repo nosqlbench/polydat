@@ -27,8 +27,8 @@ fn hybrid_simple_identity() {
     let mut kernel = asm
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
-    kernel.eval_at(&[42]);
-    assert_eq!(kernel.get("out"), 42);
+    kernel.eval_coords(&[42]);
+    assert_eq!(kernel.output_word("out"), 42);
 }
 
 #[test]
@@ -41,8 +41,8 @@ fn hybrid_hash_mod_chain() {
     let mut kernel = asm
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
-    kernel.eval_at(&[42]);
-    let v = kernel.get("out");
+    kernel.eval_coords(&[42]);
+    let v = kernel.output_word("out");
     assert!(v < 1000, "got {v}");
 }
 
@@ -76,9 +76,9 @@ fn hybrid_mixed_jit_and_closure() {
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
 
-    kernel.eval_at(&[4242]);
-    let tenant = kernel.get("tenant");
-    let code = kernel.get("code");
+    kernel.eval_coords(&[4242]);
+    let tenant = kernel.output_word("tenant");
+    let code = kernel.output_word("code");
     assert_eq!(tenant, 42); // 4242 % 100
     assert!(code < 10000, "code={code}");
 }
@@ -94,10 +94,10 @@ fn hybrid_deterministic() {
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
 
-    kernel.eval_at(&[42]);
-    let v1 = kernel.get("out");
-    kernel.eval_at(&[42]);
-    let v2 = kernel.get("out");
+    kernel.eval_coords(&[42]);
+    let v1 = kernel.output_word("out");
+    kernel.eval_coords(&[42]);
+    let v2 = kernel.output_word("out");
     assert_eq!(v1, v2);
 }
 
@@ -139,9 +139,9 @@ fn hybrid_multi_output() {
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
 
-    kernel.eval_at(&[4_201_337]);
-    assert!(kernel.get("c0") < 10000);
-    assert!(kernel.get("c1") < 100000);
+    kernel.eval_coords(&[4_201_337]);
+    assert!(kernel.output_word("c0") < 10000);
+    assert!(kernel.output_word("c1") < 100000);
 }
 
 #[test]
@@ -160,12 +160,12 @@ fn hybrid_interleave_plus_hash() {
     let mut kernel = asm
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
-    kernel.eval_at(&[5, 10]);
-    let v1 = kernel.get("out");
+    kernel.eval_coords(&[5, 10]);
+    let v1 = kernel.output_word("out");
     assert!(v1 < 1000);
 
-    kernel.eval_at(&[10, 5]);
-    let v2 = kernel.get("out");
+    kernel.eval_coords(&[10, 5]);
+    let v2 = kernel.output_word("out");
     assert!(v2 < 1000);
     assert_ne!(v1, v2, "interleave should make (5,10) != (10,5)");
 }
@@ -184,8 +184,8 @@ fn hybrid_long_chain() {
     let mut kernel = asm
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
-    kernel.eval_at(&[0]);
+    kernel.eval_coords(&[0]);
     // 0 + 1 + 2 + 3 = 6, hash(6) % 100
-    let v = kernel.get("out");
+    let v = kernel.output_word("out");
     assert!(v < 100);
 }

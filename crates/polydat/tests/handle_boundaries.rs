@@ -16,7 +16,7 @@
 #![cfg(feature = "jit")]
 
 use polydat::JitMode;
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
 use polydat::kernel::Kernel as _;
 use polydat::kernel::PolydatKernel;
 
@@ -24,9 +24,11 @@ use polydat::kernel::PolydatKernel;
 const REF_NATIVE: bool = true;
 
 fn kernel(src: &str, mode: JitMode) -> PolydatKernel {
-    let mut asm = compile_polydat_to_assembler(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut asm = compile_to_assembler(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
     asm.set_jit_mode(mode);
-    asm.compile().unwrap_or_else(|e| panic!("{e}\n{src}"))
+    asm.compile_interpreter()
+        .unwrap_or_else(|e| panic!("{e}\n{src}"))
 }
 
 /// The names of the fused cones in a program, each listing its members.
@@ -51,8 +53,8 @@ fn agree(src: &str, outputs: &[&str], cycles: u64, fused: &[&str]) {
         );
     }
     for c in 0..cycles {
-        p1.set_inputs(&[c]);
-        p3.set_inputs(&[c]);
+        p1.put_coordinates(&[c]);
+        p3.put_coordinates(&[c]);
         for out in outputs {
             let a = p1.pull_ref(out).clone();
             let b = p3.pull_ref(out).clone();
@@ -107,7 +109,7 @@ fn a_string_literal_feeds_a_cone_as_a_boundary_handle() {
     let src = "input cycle: u64\nlabel := \"row-\"\nn := __u64_to_string(hash(cycle))\nline := str_concat(label, n)\n";
     agree(src, &["line"], 6, &["str_concat"]);
     let mut p3 = kernel(src, JitMode::Force);
-    p3.set_inputs(&[2]);
+    p3.put_coordinates(&[2]);
     assert!(p3.pull_ref("line").as_str().starts_with("row-"));
 }
 
@@ -116,9 +118,9 @@ fn a_string_round_trips_through_parse_and_widening() {
     let src = "input cycle: u64\ns := __u64_to_string(hash(cycle))\nn := __str_to_u64(s)\nf := __str_to_f64(s)\n";
     agree(src, &["n", "f"], 6, &["__str_to_u64", "__str_to_f64"]);
     let mut p3 = kernel(src, JitMode::Force);
-    p3.set_inputs(&[3]);
+    p3.put_coordinates(&[3]);
     let mut p1 = kernel(src, JitMode::Off);
-    p1.set_inputs(&[3]);
+    p1.put_coordinates(&[3]);
     assert_eq!(p3.pull_ref("n").as_u64(), p1.pull_ref("n").as_u64());
 }
 
@@ -142,7 +144,7 @@ fn named_string_lowerings_are_chosen_and_agree() {
         classify_node_typed(&f, &[PortType::F64]),
         JitOp::F64ToStr { .. }
     ));
-    let c = polydat::library::string::StrConcat::new(2);
+    let c = polydat::library::string::StrConcat::new(vec![PortType::Str, PortType::Str], 2);
     assert!(matches!(
         classify_node_typed(&c, &[PortType::Str, PortType::Str]),
         JitOp::StrConcat { .. }
@@ -331,14 +333,14 @@ fn the_vector_and_register_groups_have_named_lowerings() {
         8,
         &[],
     );
-    let mut pure = compile_polydat_to_assembler(src)
+    let mut pure = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
         .expect("every node of the two groups lowers");
     let mut p1 = kernel(src, JitMode::Off);
     for c in 0..8 {
-        pure.set_inputs(&[c]);
-        p1.set_inputs(&[c]);
+        pure.put_coordinates(&[c]);
+        p1.put_coordinates(&[c]);
         for name in ["unit", "cos", "rd", "rev", "i16", "i64", "lid"] {
             let want = p1.pull_ref(name).clone();
             let got = pure.pull(name).clone();
@@ -354,7 +356,7 @@ fn a_string_read_is_an_owned_copy_that_outlives_the_next_write() {
     // it, and the step's output stands until its input is written.
     let src = "input cycle: u64\nw := \"w{cycle}\"\nu := str_upper(w)\n";
     let mut p3 = kernel(src, JitMode::Force);
-    p3.set_inputs(&[7]);
+    p3.put_coordinates(&[7]);
     let first = p3.pull_ref("u").clone();
     assert_eq!(first.as_str(), "W7");
     assert_eq!(
@@ -362,7 +364,7 @@ fn a_string_read_is_an_owned_copy_that_outlives_the_next_write() {
         "W7",
         "a second read is the same value"
     );
-    p3.set_inputs(&[8]);
+    p3.put_coordinates(&[8]);
     assert_eq!(p3.pull_ref("u").as_str(), "W8");
     assert_eq!(first.as_str(), "W7", "the earlier read is the reader's own");
 }
@@ -382,7 +384,7 @@ fn a_non_decimal_format_u64_stays_on_p1_and_agrees() {
         "input cycle: u64\nh := hash(cycle)\nd := format_u64(h, 10)\nx := format_u64(h, 16)\n";
     agree(src, &["d", "x"], 4, &["format_u64"]);
     let mut p3 = kernel(src, JitMode::Force);
-    p3.set_inputs(&[1]);
+    p3.put_coordinates(&[1]);
     assert!(p3.pull_ref("x").as_str().starts_with("0x"));
 }
 
@@ -395,7 +397,7 @@ fn a_failed_parse_is_a_diagnostic_at_every_tier() {
     let src = "input cycle: u64\ns := printf(\"nope{}\", cycle)\nn := __str_to_u64(s)\n";
     for mode in [JitMode::Off, JitMode::Force] {
         let mut k = kernel(src, mode);
-        k.set_inputs(&[0]);
+        k.put_coordinates(&[0]);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull_ref("n").as_u64()));
         assert!(r.is_err(), "{mode:?} accepted an unparseable string");
     }
@@ -408,10 +410,11 @@ fn a_failed_parse_is_a_diagnostic_at_every_tier() {
 fn a_failed_parse_over_a_literal_is_a_build_error() {
     let src = "input cycle: u64\ns := \"nope\"\nn := __str_to_u64(s)\n";
     for mode in [JitMode::Off, JitMode::Force] {
-        let mut asm = compile_polydat_to_assembler(src).unwrap();
+        let mut asm = compile_to_assembler(src, &CompileOptions::default()).unwrap();
         asm.set_jit_mode(mode);
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asm.compile()))
-            .unwrap_or_else(|_| panic!("{mode:?}: a build failure is an error, never a panic"));
+        let built =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asm.compile_interpreter()))
+                .unwrap_or_else(|_| panic!("{mode:?}: a build failure is an error, never a panic"));
         assert!(
             built.is_err(),
             "{mode:?}: an unparseable literal must not build",

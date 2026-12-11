@@ -2,9 +2,9 @@
 // on a kernel of one program cannot be read on a kernel of another.
 // Must not compile.
 fn main() {
-    let a = polydat::dsl::compile::compile_polydat_kernel("input x\ny := x + 1\n").unwrap();
+    let a = polydat::dsl::compile::compile("input x\ny := x + 1\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let mut b =
-        polydat::dsl::compile::compile_polydat_kernel("input p\ninput q\nr := p * q\n").unwrap();
+        polydat::dsl::compile::compile("input p\ninput q\nr := p * q\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
     let y = a.output("y").unwrap();
     let _ = b.read(y);
 }

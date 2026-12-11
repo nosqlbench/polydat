@@ -473,18 +473,18 @@ literal-list case (milliseconds, once per text).
 
 ### 3.4 The underlying surface: compiling a kernel
 
-Location: [`crate::dsl::compile::compile_polydat`].
+Location: [`crate::dsl::compile::compile`].
 
 Signatures:
 
 ```rust
-pub fn compile_polydat_with(source: &str, engine: Engine)
+pub fn compile(source: &str, engine: Engine)
     -> Result<Box<dyn Kernel>, KernelError>;
-pub fn compile_polydat_kernel(source: &str)
+pub fn compile(source: &str)
     -> Result<Box<dyn Kernel>, KernelError>;   // on Engine::default()
-pub fn compile_polydat(source: &str)
+pub fn compile(source: &str)
     -> Result<Box<dyn Kernel>, KernelError>;   // the same call
-pub fn compile_polydat_interpreter(source: &str)
+pub fn compile_interpreter(source: &str)
     -> Result<PolydatKernel, KernelError>;     // the interpreter's kernel
 ```
 
@@ -494,11 +494,11 @@ repeatedly, rather than into a single value.
 Arguments: `source` is polydat program or expression text; `engine`
 names the engine to compile for.
 
-Return: `compile_polydat_with` returns a kernel on the named engine,
-used through the `Kernel` trait; `compile_polydat_kernel` does the same
+Return: `compile` returns a kernel on the named engine,
+used through the `Kernel` trait; `compile` does the same
 on `Engine::default()`, which is native code where the build has it
-and the closure tier otherwise, and `compile_polydat` is that call
-under its shorter name; `compile_polydat_interpreter` returns the
+and the closure tier otherwise, and `compile` is that call
+under its shorter name; `compile_interpreter` returns the
 interpreter's concrete `PolydatKernel`. The kernel-bound typed surfaces
 take a `&dyn Lookup`, which a kernel of any engine provides (§3.2.2).
 The three surfaces of §3.1–§3.3 are built on these entry points.
@@ -585,7 +585,7 @@ process.
 need: const-fold via `eval_const_expr` (the expression must
 be effectively-const), kernel-bound dynamic via
 `interpolate_via_kernel` + eval (the expression sees the
-kernel's bound state), or full compile via `compile_polydat`
+kernel's bound state), or full compile via `compile`
 and its engine-taking forms (the host keeps the resulting
 kernel for repeated evaluation). Each surface preserves the
 substrate's lifecycle classification; they differ in
@@ -1294,7 +1294,7 @@ a layered view, or the empty scope.
 [`crate::ast`]: ../../../polydat-core/src/ast.rs
 [`crate::kernel`]: ../../../polydat-core/src/kernel/mod.rs
 [`crate::dsl::compile::eval_const_expr`]: ../../../polydat-core/src/dsl/compile.rs
-[`crate::dsl::compile::compile_polydat`]: ../../../polydat-core/src/dsl/compile.rs
+[`crate::dsl::compile::compile`]: ../../../polydat-core/src/dsl/compile.rs
 [`crate::dsl::factories::register_extern_resolver`]: ../../../polydat-core/src/dsl/factories.rs
 [`crate::kernel::interp::interpolate_via_kernel`]: ../../../polydat-core/src/kernel/interp.rs
 [`crate::iteration::comprehension::eval::evaluate_spec`]: ../../../polydat-core/src/iteration/comprehension/eval.rs

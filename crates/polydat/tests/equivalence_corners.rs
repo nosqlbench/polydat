@@ -27,7 +27,8 @@
 use super::common;
 
 use polydat::ast::{Purity, Slot, Value};
-use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::dsl::CompileOptions;
+use polydat::dsl::compile::compile_to_assembler;
 use polydat::kernel::Kernel as _;
 
 /// The corners of a `u64` coordinate: zero, the small integers a
@@ -189,7 +190,7 @@ impl Engine for Interpreter {
     fn run(&mut self, coords: &[u64], extern_value: Option<&Value>, outs: &[String]) -> Outcome {
         let k = &mut self.0;
         caught(|| {
-            k.set_inputs(coords);
+            k.put_coordinates(coords);
             if let Some(v) = extern_value {
                 k.set_input("x", v.clone()).unwrap();
             }
@@ -208,8 +209,8 @@ impl Engine for Compiled {
             if let Some(v) = extern_value {
                 k.set_input("x", v.clone()).unwrap();
             }
-            k.eval_at(coords);
-            outs.iter().map(|o| canonical(&k.get_value(o))).collect()
+            k.eval_coords(coords);
+            outs.iter().map(|o| canonical(&k.output_value(o))).collect()
         })
     }
 }
@@ -219,9 +220,9 @@ impl Engine for Compiled {
 /// the program (the coverage test owns that) or the program holds a
 /// node declared nondeterministic (a clock, entropy, a counter).
 fn engines(src: &str) -> Option<Engines> {
-    let mut asm = compile_polydat_to_assembler(src).ok()?;
+    let mut asm = compile_to_assembler(src, &CompileOptions::default()).ok()?;
     asm.set_jit_mode(polydat::JitMode::Off);
-    let p1 = asm.compile().ok()?;
+    let p1 = asm.compile_interpreter().ok()?;
     let program = p1.program();
     if (0..program.node_count()).any(|i| {
         matches!(
@@ -233,19 +234,19 @@ fn engines(src: &str) -> Option<Engines> {
     }
     let outs: Vec<String> = p1.output_names().iter().map(|s| s.to_string()).collect();
     let mut engines: Vec<Box<dyn Engine>> = vec![Box::new(Interpreter(p1))];
-    if let Ok(k) = compile_polydat_to_assembler(src)
+    if let Ok(k) = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
     {
         engines.push(Box::new(Compiled("P2", k)));
     }
-    if let Ok(k) = compile_polydat_to_assembler(src)
+    if let Ok(k) = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
     {
         engines.push(Box::new(Compiled("P3", k)));
     }
-    if let Ok(k) = compile_polydat_to_assembler(src)
+    if let Ok(k) = compile_to_assembler(src, &CompileOptions::default())
         .unwrap()
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::PushPull))
     {
@@ -476,9 +477,9 @@ fn every_float_function_computes_identical_bits_at_the_float_corners() {
         // Only a node that reads the extern as an f64 is a float
         // function; the others read it through an adapter, which the
         // integer corners cover.
-        let mut asm = compile_polydat_to_assembler(&src).unwrap();
+        let mut asm = compile_to_assembler(&src, &CompileOptions::default()).unwrap();
         asm.set_jit_mode(polydat::JitMode::Off);
-        let p1 = asm.compile().unwrap();
+        let p1 = asm.compile_interpreter().unwrap();
         let program = p1.program();
         let first_port_is_f64 = (0..program.node_count()).any(|i| {
             let meta = program.node_meta(i);

@@ -51,25 +51,25 @@ axioms behind this rule.
 The smallest host compiles source text, sets a coordinate, and reads
 named outputs. A *kernel* is one running instance of a compiled program:
 it holds the current input values and the outputs computed from them.
-`compile_polydat_kernel` takes the program's source text, compiles it,
+`compile` takes the program's source text, compiles it,
 and returns a `Box<dyn Kernel>` ready to run on the calling thread, or
 an error if the source does not compile. The kernel runs on the default
 engine: native code when the build has the `jit` feature, and the
 closure tier otherwise.
 
 ```rust
-use polydat::dsl::compile_polydat_kernel;
+use polydat::dsl::compile;
 
-let mut kernel = compile_polydat_kernel(r#"
+let mut kernel = compile(r#"
     input cycle: u64
     user_id := mod(hash(cycle), 1000000)
     score   := unit_interval(hash(user_id))
     label   := "user-{user_id}"
-"#)?;
+"#, &CompileOptions::default())?;
 println!("engine: {}", kernel.engine());
 println!("inputs: {:?}", kernel.input_names());
 for cycle in [0u64, 1, 2] {
-    kernel.set_inputs(&[cycle]);
+    kernel.put_coordinates(&[cycle]);
     let user_id = kernel.pull("user_id").as_u64();
     let score = kernel.pull("score").as_f64();
     let label = kernel.pull("label").as_str().to_string();
@@ -86,7 +86,7 @@ cycle 1: user_id=822465 score=0.230 label=user-822465
 cycle 2: user_id=348110 score=0.219 label=user-348110
 ```
 
-`set_inputs` takes one value per coordinate (the program's `input`
+`put_coordinates` takes one value per coordinate (the program's `input`
 declarations, in the order they are declared) and writes them into the
 kernel. (A coordinate declared with a register type is two values; see
 below.) Writing a coordinate is a change of it whatever the value: no
@@ -142,11 +142,11 @@ drive.put_register_at(0, Bits128::from_lanes_i32([1, 2, 3, 4])); // the word alo
 drive.put(&[9]);                                    // the u64 coordinates
 drive.put_registers(&[Bits128::from_lanes_i32([5, 6, 7, 8])]);
 // The flat form: one value per u64 coordinate, two per word, low limb first.
-drive.kernel().set_inputs(&[10, lo, hi]);
+drive.kernel().put_coordinates(&[10, lo, hi]);
 ```
 
 It is one entry of `input_names` and one coordinate of `coord_count`,
-and two values of the flat form `set_inputs` takes, whose length is
+and two values of the flat form `put_coordinates` takes, whose length is
 `coord_slots()`. `input_value` reports it as a
 `Value::Reg128(limbs, lanes)` under the lanes of its declared type, and
 it starts as the zero word. The two kinds of coordinate are different
@@ -192,7 +192,7 @@ small; §11 names the engines and the provenance modes.
 `pull` looks the name up on every call. A host that reads the same
 outputs every cycle binds the names once, in an `Accessor`, which
 resolves each on the kernel it holds, and then reads each by its
-position in the binding with `read_at`, so no lookup runs per cycle.
+position in the binding with `pull_at`, so no lookup runs per cycle.
 A position is the host's own: the order it named the outputs in. The
 index each output resolved to, which `outputs()` reports, is the
 output's position in `output_names`, which lists the anonymous
@@ -207,10 +207,10 @@ let mut at = Accessor::bind(kernel.as_mut(), &["user_id", "score", "label"])?;
 let indices: Vec<usize> = at.outputs().iter().map(|o| o.index()).collect();
 println!("output indices: {indices:?}");
 for cycle in [3u64, 4] {
-    at.kernel().set_inputs(&[cycle]);
-    let user_id = at.read_at(0).as_u64();
-    let score = at.read_at(1).as_f64();
-    let label = at.read_at(2).as_str().to_string();
+    at.kernel().put_coordinates(&[cycle]);
+    let user_id = at.pull_at(0).as_u64();
+    let score = at.pull_at(1).as_f64();
+    let label = at.pull_at(2).as_str().to_string();
     println!("cycle {cycle} by index: user_id={user_id} score={score:.3} label={label}");
 }
 ```
@@ -222,11 +222,11 @@ cycle 4 by index: user_id=603978 score=0.869 label=user-603978
 ```
 
 A name the program does not bind is refused when the accessor is bound
-(`ReadError::UnknownOutput`, listing the outputs). `read_at` with a
+(`ReadError::UnknownOutput`, listing the outputs). `pull_at` with a
 position past the outputs bound panics; like a typed accessor on the
 wrong variant, that is a host bug.
 
-Each `pull` and each `read_at` is a read of its own. A host that reads
+Each `pull` and each `pull_at` is a read of its own. A host that reads
 the same few outputs every cycle reads the bound set instead: an
 `Accessor` has the kernel's engine work out once, when it is bound,
 what reading its outputs together takes. `pull_into` then reads them
@@ -241,7 +241,7 @@ use polydat::kernel::{Accessor, Assigner};
 let mut reads = Accessor::bind(kernel.as_mut(), &["user_id", "score", "label"])?;
 let mut row: Vec<Value> = Vec::new();
 for cycle in [5u64, 6] {
-    reads.kernel().set_inputs(&[cycle]);
+    reads.kernel().put_coordinates(&[cycle]);
     reads.pull_into(&mut row);
     println!(
         "cycle {cycle} as a set: user_id={} score={:.3} label={}",
@@ -277,7 +277,7 @@ that is not in the set is not evaluated. The values are the ones `pull`
 returns, each an owned `Value`. A name the kernel does not bind is
 refused when the set is bound, with a `ReadError::UnknownOutput` that
 lists the kernel's outputs. A single output of the set is read alone
-with `read_at(position)`. The references an `Accessor` resolves are
+with `pull_at(position)`. The references an `Accessor` resolves are
 `OutputRef`s, each carrying its output's type (`outputs()`); like an
 input's, an output's reference describes the output and reads nothing
 by itself, so one resolved on a kernel of another program cannot be
@@ -285,19 +285,30 @@ read here. While an `Accessor` or an `Assigner` lives it holds the
 kernel, which is reached through its `kernel()`; either borrows the
 kernel or owns it, and `fork()` gives the same binding on a fork.
 
-The other compile entry points differ from `compile_polydat_kernel` in
-what they take and what they return:
+Every compile entry point takes one `CompileOptions` and returns
+`KernelError`. The options are built from `CompileOptions::default()`
+with one method per setting, named as the setting, and their fields
+are readable: the source directory, so relative `import` paths resolve
+(`source_dir`); library directories (`lib_paths`, §8); the outputs to
+keep (`keep_outputs`); `strict`, which makes implicit adapters errors
+and puts `pragma strict` in the program's top scope
+([polydat_grammar.md](../design/polydat_grammar.md) §14); a context
+label for errors (`context`); a cursor limit (`cursor_limit`); the
+compile ledger to charge (`ledger`), by default a new one for the
+program tree, or the parent's when a host compiles a subscope; the
+resource scope (`resources`); and the engine (`engine`, §11), the build's
+default when none is named. The entry points differ in what they take
+and what they return:
 
-| Function | Adds |
+| Function | Takes and returns |
 | --- | --- |
-| `compile_polydat_kernel_with_options(src, &options, log)` | `CompileOptions`: the source directory, so relative `import` paths resolve; library directories (§8); required outputs; `strict`, which makes implicit adapters errors and puts `pragma strict` in the program's top scope ([polydat_grammar.md](../design/polydat_grammar.md) §14); a context label for errors; a cursor limit; and the compile ledger to charge (`ledger`), by default a new one for the program tree, or the parent's when a host compiles a subscope. And the compile event log (§13). |
+| `compile(src, &options)` | source, and a `Box<dyn Kernel>` on the engine the options name (`CompileOptions::default().engine(engine)`), the build's default when they name none |
+| `compile_ast(&ast, src, &options)` | the same from a parsed, possibly transformed, program (§12) |
+| `compile_interpreter(src, &options)`, `compile_interpreter_ast(&ast, src, &options)` | the interpreter kernel, `PolydatKernel`, as a concrete type, for observing the interpreter's own internals in testing and diagnostics (§13), not for running a program. The options name the interpreter with its cone mode, or no engine; options that name another engine are refused |
+| `compile_logged`, `compile_ast_logged`, `compile_interpreter_logged`, `compile_interpreter_ast_logged` | each of the four, with a `&mut CompileEventLog` last that receives the compile's events (§13) |
+| `compile_checked(src, &options)` | the kernel or the error beside a `DiagnosticReport` holding every diagnostic |
 | `parse_polydat(src)` | stops after the parse and returns the program tree, the form a transform rewrites (§12); `parse_polydat_with_tile_defaults(src, &defaults)` sets the delimiters a tile body is read with |
-| `compile_polydat_with(src, engine)` | builds on the engine the caller names with an `Engine` value (§11); `compile_polydat_with_engine(src, engine, &options, log)` takes the options and the log as well |
-| `compile_polydat(src)` | the same as `compile_polydat_kernel(src)`: builds on the default engine and returns a `Box<dyn Kernel>`. A host that wants the interpreter, the reference implementation the other three engines are checked against (§11), names it with `compile_polydat_with(src, Engine::Interpreter(..))` or the `interpreter` entry points below. |
-| `compile_polydat_interpreter(src)`, `compile_polydat_interpreter_with_options(src, &options, log)`, `compile_polydat_interpreter_with_log(src, log)` | the interpreter kernel, `PolydatKernel`, as a concrete type. Every one says `interpreter`, because the concrete type is for observing the interpreter's own internals in testing and diagnostics (§13), not for running a program. |
-| `compile_ast_interpreter_with_options(&ast, src, &options, log)` and `compile_ast_with_engine(&ast, src, &options, log, engine)` | the same compiles from a parsed, possibly transformed, program (§12) |
-| `compile_polydat_to_assembler(src)` | stops before engine selection and returns the assembler (§7, §11), the graph a host may extend by hand and then build on any of the four engines |
-| `compile_polydat_to_assembler_with(src, &options)` | the assembler built with the same `CompileOptions` |
+| `compile_to_assembler(src, &options)` | stops before engine selection and returns the assembler (§7, §11), the graph a host may extend by hand and then build on any of the four engines |
 
 All of these entry points share one compile path on all four engines:
 the same prologue applies the options, the same assembly builds the
@@ -321,26 +332,26 @@ let src = r#"
     id := mod_wire(hash(cycle), scale)
     key := "{region}/{id}"
 "#;
-let mut kernel = compile_polydat_kernel(src)?;
-kernel.set_inputs(&[7]);
+let mut kernel = compile(src, &CompileOptions::default())?;
+kernel.put_coordinates(&[7]);
 println!("defaults: {}", kernel.pull("key").as_str());
 
 kernel.set_input("region", Value::Str("eu-west".into()))?;
 kernel.set_input("scale", Value::U64(1000))?;
-kernel.set_inputs(&[7]);
+kernel.put_coordinates(&[7]);
 println!("overridden: {}", kernel.pull("key").as_str());
 
 // The binary's `name=value` arguments are this transform.
 let transformed = src.replace(r#"extern region: str = "us-east""#, r#"extern region: str = "ap-south""#);
-let mut fixed = compile_polydat_kernel(&transformed)?;
-fixed.set_inputs(&[7]);
+let mut fixed = compile(&transformed, &CompileOptions::default())?;
+fixed.put_coordinates(&[7]);
 println!("transformed: {}", fixed.pull("key").as_str());
 
 // The interpreter has the same slots behind the same calls.
-let mut p1 = compile_polydat_with(src, Engine::Interpreter(JitMode::Auto))?;
+let mut p1 = compile(src, &CompileOptions::default().engine(Engine::Interpreter(JitMode::Auto)))?;
 p1.set_input("region", Value::Str("eu-west".into()))?;
 p1.set_input("scale", Value::U64(1000))?;
-p1.set_inputs(&[7]);
+p1.put_coordinates(&[7]);
 println!("interpreter, overridden: {}", p1.pull("key").as_str());
 ```
 
@@ -421,9 +432,9 @@ mismatch, and no lookup runs per cycle.
 let mut drive = Assigner::bind(kernel.as_mut(), &[], &[], &["region"])?.reading(&["key"])?;
 println!("input index of region: {}", drive.externs()[0].index());
 for (cycle, name) in [(8u64, "us-east"), (9, "eu-west"), (10, "ap-south")] {
-    drive.kernel().set_inputs(&[cycle]);
+    drive.kernel().put_coordinates(&[cycle]);
     drive.set_at(0, Value::Str(name.into()))?;
-    println!("cycle {cycle} by index: {}", drive.read_at(0).as_str());
+    println!("cycle {cycle} by index: {}", drive.pull_at(0).as_str());
 }
 ```
 
@@ -522,7 +533,7 @@ coordinate, how the cycles are split across threads does not change
 the results.
 
 ```rust
-let program = compile_polydat_kernel("input cycle: u64\nv := mod(hash(cycle), 1000)\n")?.into_program();
+let program = compile("input cycle: u64\nv := mod(hash(cycle), 1000)\n", &CompileOptions::default())?.into_program();
 let sums: Vec<u64> = std::thread::scope(|s| {
     let handles: Vec<_> = (0..threads).map(|t| {
         let program = program.clone();
@@ -530,7 +541,7 @@ let sums: Vec<u64> = std::thread::scope(|s| {
             let mut kernel = program.create_kernel();
             let mut sum = 0u64;
             for c in t * per_thread..(t + 1) * per_thread {
-                kernel.set_inputs(&[c]);
+                kernel.put_coordinates(&[c]);
                 sum += kernel.pull("v").as_u64();
             }
             sum
@@ -579,8 +590,8 @@ them again.
 A module is compiled once per engine, and each instance adds only a new
 kernel state, so instantiating one per iteration tuple compiles nothing
 after the first. Per cycle, a host drives a scope kernel through a
-binding made once (an `Assigner`'s `put`, `set_at` and `read_at`, an
-`Accessor`'s `read_at` and `pull_into`), `reset_inputs`,
+binding made once (an `Assigner`'s `put`, `set_at` and `pull_at`, an
+`Accessor`'s `pull_at` and `pull_into`), `reset_inputs`,
 `publish_broadcasts`, and `commit_write_throughs`, none of which looks
 a name up. A binding is carried to a fork of its kernel, a kernel of the
 same program, by `fork()`, with nothing resolved again; a kernel the
@@ -618,11 +629,11 @@ fn host_tag(prefix: &str, n: u64) -> String {
     format!("{prefix}-{n:04}")
 }
 
-let mut kernel = compile_polydat_kernel(r#"
+let mut kernel = compile(r#"
     input cycle: u64
     c := host_checksum(cycle, hash(cycle))
     t := host_tag("job", mod(c, 10000))
-"#)?;
+"#, &CompileOptions::default())?;
 ```
 
 ```text
@@ -693,16 +704,16 @@ fn cell_token(cell: Ext<GeoCell>) -> String {
     format!("L{}:{row}:{col}", cell.level)
 }
 
-let mut kernel = compile_polydat_kernel(r#"
+let mut kernel = compile(r#"
     input cycle: u64
     lat  := unit_interval(hash(cycle)) * 180.0 - 90.0
     lon  := unit_interval(hash(cycle + 1000)) * 360.0 - 180.0
     cell := geo_cell(lat, lon, 6)
     tok  := cell_token(cell)
     line := "{tok} is {cell}"
-"#)?;
+"#, &CompileOptions::default())?;
 for cycle in [0u64, 1] {
-    kernel.set_inputs(&[cycle]);
+    kernel.put_coordinates(&[cycle]);
     println!("cycle {cycle}: {}", kernel.pull("line").as_str());
     // The host reads the wire as its own type again.
     let Value::Ext(boxed) = kernel.pull("cell") else { panic!("cell is an Ext wire") };
@@ -771,8 +782,8 @@ let mut asm = PolydatAssembler::new(vec!["cycle".into()]);
 asm.add_node("hashed", Box::new(Hash::new()), vec![WireRef::input("cycle")]);
 asm.add_node("user_id", Box::new(Mod::new(1_000_000)), vec![WireRef::node("hashed")]);
 asm.add_output("user_id", WireRef::node("user_id"));
-let mut kernel = asm.compile_kernel()?;
-kernel.set_inputs(&[42]);
+let mut kernel = asm.compile(polydat::Engine::default())?;
+kernel.put_coordinates(&[42]);
 ```
 
 ```text
@@ -784,13 +795,14 @@ takes the name of the node's output wire, the node instance, and the
 wires it reads, which are either inputs (`WireRef::input`) or other
 nodes' outputs (`WireRef::node`). `add_output` exposes a wire as a named
 output of the program. The DSL compiler produces exactly this
-assembler, so `compile_polydat_to_assembler` is the point where a host
+assembler, so `compile_to_assembler` is the point where a host
 can inspect or adjust the graph between parsing and engine selection.
-Three methods build a kernel from it: `compile_kernel()` builds on the
-default engine, `compile_with(engine)` builds on the engine the caller
-names, and `compile()` builds the interpreter kernel, with
+Two methods build a kernel from it: `compile(engine)` builds on the
+engine the caller names (`Engine::default()` for the build's most native
+one), and `compile_interpreter()` builds the interpreter kernel, with
 `set_jit_mode` choosing how much of that graph the interpreter runs as
-native cones.
+native cones. Each has a `_logged` form that records the assembly
+events.
 
 ## 8. Modules from a library directory
 
@@ -806,15 +818,11 @@ bucketed(input: u64, buckets: u64) -> (bucket: u64, label: str) := {
     label := "b{bucket}"
 }
 "#)?;
-let mut kernel = compile_polydat_kernel_with_options(
-    "input cycle: u64\n(b, l) := bucketed(input: cycle, buckets: 8)\n",
-    &CompileOptions {
+let mut kernel = compile("input cycle: u64\n(b, l) := bucketed(input: cycle, buckets: 8)\n", &CompileOptions {
         lib_paths: vec![dir],   // library directories, searched in order
         context: "embedding guide".into(),
         ..CompileOptions::default()
-    },
-    None,
-)?;
+    })?;
 ```
 
 ```text
@@ -839,14 +847,14 @@ tuples in a deterministic order and types the body, and the host
 decides when and where each activation runs.
 
 ```rust
-let mut kernel = compile_polydat_kernel(r#"
+let mut kernel = compile(r#"
     input cycle: u64
     for shard in 0..3, phase in load,verify {
         row := mod(hash(cycle), 100) + shard * 100
         stmt := "{phase} shard {shard} row {row}"
     }
-"#)?;
-kernel.set_inputs(&[0]);
+"#, &CompileOptions::default())?;
+kernel.put_coordinates(&[0]);
 let stream = kernel.traverse(0)?;
 for index in 0..stream.len() {
     let mut act = stream.activation(index)?;
@@ -881,7 +889,7 @@ the `Kernel` trait, and computes what the interpreter's activation
 computes. Fibers divide a traversal among themselves by activating
 disjoint index ranges.
 
-Each activation exposes its tuple's values (`act.coord("shard")`), its
+Each activation exposes its tuple's values (`act.binding("shard")`), its
 cursor slice when the body declares a cursor, its cycle count, and
 `act.cycle(n)`, which returns the activation's kernel positioned at
 cycle `n`. The body program is compiled once per traversal position and
@@ -899,7 +907,7 @@ templates in their own configuration format without teaching the host
 anything about rendering.
 
 ```rust
-use polydat::dsl::{CompileOptions, compile_ast_with_engine, parse_polydat};
+use polydat::dsl::{CompileOptions, compile_ast, parse_polydat};
 use polydat::tile::{add_tiles, tile_from_json_value, Span, TileOptions};
 
 let template = serde_json::json!({
@@ -911,9 +919,8 @@ let tile = tile_from_json_value("doc", &template, &TileOptions::default(), Span 
 let source = "input cycle: u64\n";
 let mut program = parse_polydat(source)?;
 add_tiles(&mut program, vec![tile])?;
-let mut kernel = compile_ast_with_engine(
-    &program, source, &CompileOptions::default(), None, polydat::Engine::default())?;
-kernel.set_inputs(&[4]);
+let mut kernel = compile_ast(&program, source, &CompileOptions::default().engine(polydat::Engine::default()))?;
+kernel.put_coordinates(&[4]);
 println!("doc: {}", kernel.pull("doc").as_str());
 ```
 
@@ -952,11 +959,11 @@ feature, the closure tier without. The engines are named by one type,
 
 The three compiled variants take a `Provenance`, which says how much
 work the kernel skips when inputs repeat; `Auto` lets the selector
-choose. One constructor, `compile_polydat_with(src, engine)` or
-`compile_with(engine)` on the assembler, builds a `Box<dyn Kernel>` on
+choose. One constructor, `compile(src, &CompileOptions::default().engine(engine))` or
+`compile(engine)` on the assembler, builds a `Box<dyn Kernel>` on
 any of them or returns one error type, `KernelError`, whose `Refused`
 variant names the engine and the node or construct it cannot run. The
-`Kernel` trait offers the same calls on all four engines: `set_inputs`,
+`Kernel` trait offers the same calls on all four engines: `put_coordinates`,
 `set_input`, `set_cursor`, `eval`, `pull`, `traverse`, and the name and
 type listings. The program below includes `host_tag` from §5 and the two
 extension nodes from §6, which have no native lowering of their own; P3
@@ -979,12 +986,12 @@ for engine in [
     Engine::Closures(Provenance::Auto),
     Engine::Native(Provenance::Auto),
 ] {
-    match compile_polydat_with(src, engine) {
+    match compile(src, &CompileOptions::default().engine(engine)) {
         Ok(k) => kernels.push(k),
         Err(e) => println!("{e}"),
     }
 }
-let p3 = compile_polydat_kernel(src)?;
+let p3 = compile(src, &CompileOptions::default())?;
 println!("Engine::default() is {}", p3.engine());
 println!("P3 plan: {}", p3.plan());
 let regions = p3.regions();
@@ -1000,13 +1007,13 @@ println!(
     region.kind,
     region.nodes.len()
 );
-let mut p1 = compile_polydat_with(src, Engine::Interpreter(JitMode::Auto))?;
+let mut p1 = compile(src, &CompileOptions::default().engine(Engine::Interpreter(JitMode::Auto)))?;
 for cycle in [0u64, 1] {
-    p1.set_inputs(&[cycle]);
+    p1.put_coordinates(&[cycle]);
     let want = p1.pull("j").to_display_string();
     println!("cycle {cycle}: j={want}");
     for k in kernels.iter_mut() {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         let got = k.pull("j").to_display_string();
         println!("  {} agrees: {}", k.engine(), got == want);
     }
@@ -1101,8 +1108,8 @@ regions are fused into native cones, as `set_jit_mode` on the assembler
 reference the other three engines are checked against, and its program
 holds the metadata §13 inspects. The engine a host gets when it names
 none, `Engine::default()`, is P3 with the `jit` feature and the closure
-tier without. `compile_polydat_kernel` and its `_with_options` and
-`_with_tiles` forms, `compile_kernel()` on the assembler, and the
+tier without. `compile` and `compile_ast` under options that name no
+engine, `compile(Engine::default())` on the assembler, and the
 `polydat` binary all build on it, and the binary opens every level of a
 traversal nest on it. [Compilation levels](compilation.md)
 describes each engine, [Engines](../design/engines.md) the selection
@@ -1119,9 +1126,9 @@ node is one that writes somewhere the kernel does not see.
 ```rust
 let src = "input cycle: u64\nid := mod(hash(cycle), 1000)\nname := \"user-{id}\"\n";
 let with_emit = format!("{src}__emit := emit_row(\"jsonl\", \"cycle,id,name\", cycle, id, name)\n");
-let mut kernel = compile_polydat_kernel(&with_emit)?;
+let mut kernel = compile(&with_emit, &CompileOptions::default())?;
 for cycle in [0u64, 1, 2] {
-    kernel.set_inputs(&[cycle]);
+    kernel.put_coordinates(&[cycle]);
     kernel.pull("__emit");   // the pull is what emits
 }
 // Drain this thread's buffer. Nothing here refers to the kernel.
@@ -1224,7 +1231,7 @@ kernel's determinism contract does not know it exists.
 The compile log records what the compiler did to a program: what it
 inlined, folded, fused, and why. The binary's `explain` command narrates
 it; a host gets the same events through the log parameter of
-`compile_polydat_kernel_with_options`, and `compile_polydat_interpreter_with_log`
+`compile`, and `compile_interpreter_logged`
 fills the same log while building the interpreter's program. That
 program's metadata (node count, node names, determinism) covers what a
 host usually needs to know at run time.
@@ -1240,7 +1247,7 @@ the engine a run uses, ask that kernel, not the interpreter's program.
 
 ```rust
 let mut log = CompileEventLog::new();
-let kernel = compile_polydat_interpreter_with_log(src, &mut log)?;
+let kernel = compile_interpreter_logged(src, &CompileOptions::default(), &mut log)?;
 println!("compile events: {}", log.events().len());
 for event in log.events() {
     println!("  {:?}: {event:?}", event.level());
@@ -1250,7 +1257,7 @@ println!("nodes: {}, deterministic: {}", program.node_count(), program.is_determ
 let names: Vec<_> = (0..program.node_count()).map(|i| program.node_meta(i).name.clone()).collect();
 
 let mut compiled_log = CompileEventLog::new();
-compile_polydat_kernel_with_options(src, &CompileOptions::default(), Some(&mut compiled_log))?;
+compile_logged(src, &CompileOptions::default(), &mut compiled_log)?;
 println!("compile events on the default engine: {}", compiled_log.events().len());
 ```
 

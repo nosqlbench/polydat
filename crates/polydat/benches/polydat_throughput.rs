@@ -62,7 +62,7 @@ fn asm_wide_sum(width: usize) -> PolydatAssembler {
 /// interpreter tier specifically.
 fn compile_off(mut asm: PolydatAssembler) -> polydat::kernel::PolydatKernel {
     asm.set_jit_mode(polydat::JitMode::Off);
-    asm.compile().unwrap()
+    asm.compile_interpreter().unwrap()
 }
 
 fn bench_p1_single_identity(c: &mut Criterion) {
@@ -70,7 +70,7 @@ fn bench_p1_single_identity(c: &mut Criterion) {
     c.bench_function("p1/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.set_inputs(&[cycle]);
+            kernel.put_coordinates(&[cycle]);
             black_box(kernel.pull_ref("out"));
             cycle = cycle.wrapping_add(1);
         });
@@ -84,7 +84,7 @@ fn bench_p1_identity_chain(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.set_inputs(&[cycle]);
+                kernel.put_coordinates(&[cycle]);
                 black_box(kernel.pull_ref("out"));
                 cycle = cycle.wrapping_add(1);
             });
@@ -102,7 +102,7 @@ fn bench_p1_wide_sum(c: &mut Criterion) {
             let mut base = 0u64;
             b.iter(|| {
                 let c: Vec<u64> = coords.iter().map(|x| x.wrapping_add(base)).collect();
-                kernel.set_inputs(&c);
+                kernel.put_coordinates(&c);
                 black_box(kernel.pull_ref("out"));
                 base = base.wrapping_add(1);
             });
@@ -123,7 +123,7 @@ fn bench_p2_single_identity(c: &mut Criterion) {
     c.bench_function("p2/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.eval(&[cycle]);
+            kernel.eval_coords(&[cycle]);
             black_box(kernel.word_at(0));
             cycle = cycle.wrapping_add(1);
         });
@@ -140,7 +140,7 @@ fn bench_p2_identity_chain(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.eval(&[cycle]);
+                kernel.eval_coords(&[cycle]);
                 black_box(kernel.word_at(0));
                 cycle = cycle.wrapping_add(1);
             });
@@ -161,7 +161,7 @@ fn bench_p2_wide_sum(c: &mut Criterion) {
             let mut base = 0u64;
             b.iter(|| {
                 let c: Vec<u64> = coords.iter().map(|x| x.wrapping_add(base)).collect();
-                kernel.eval(&c);
+                kernel.eval_coords(&c);
                 black_box(kernel.word_at(0));
                 base = base.wrapping_add(1);
             });
@@ -183,7 +183,7 @@ fn bench_p3_single_identity(c: &mut Criterion) {
     c.bench_function("p3/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.eval(&[cycle]);
+            kernel.eval_coords(&[cycle]);
             black_box(kernel.word_at(0));
             cycle = cycle.wrapping_add(1);
         });
@@ -201,7 +201,7 @@ fn bench_p3_identity_chain(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.eval(&[cycle]);
+                kernel.eval_coords(&[cycle]);
                 black_box(kernel.word_at(0));
                 cycle = cycle.wrapping_add(1);
             });
@@ -224,7 +224,7 @@ fn bench_hybrid_single_identity(c: &mut Criterion) {
     c.bench_function("hybrid/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.eval(&[cycle]);
+            kernel.eval_coords(&[cycle]);
             black_box(kernel.word_at(0));
             cycle = cycle.wrapping_add(1);
         });
@@ -241,7 +241,7 @@ fn bench_hybrid_identity_chain(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.eval(&[cycle]);
+                kernel.eval_coords(&[cycle]);
                 black_box(kernel.word_at(0));
                 cycle = cycle.wrapping_add(1);
             });
@@ -279,7 +279,7 @@ fn asm_hash_chain(depth: usize) -> PolydatAssembler {
 fn bench_invalidation_strategy(c: &mut Criterion) {
     let mut group = c.benchmark_group("invalidation");
     for depth in [5, 20, 50] {
-        let mut kernel = asm_hash_chain(depth).compile().unwrap();
+        let mut kernel = asm_hash_chain(depth).compile_interpreter().unwrap();
 
         // The dependent lists, the interpreter kernel's own state. The
         // provenance scan it is measured against is crate-private, and
@@ -288,7 +288,7 @@ fn bench_invalidation_strategy(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("dependent_list", depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.set_inputs(&[cycle]);
+                kernel.put_coordinates(&[cycle]);
                 kernel.pull_ref("out");
                 black_box(());
                 cycle = cycle.wrapping_add(1);
@@ -307,9 +307,13 @@ fn bench_invalidation_strategy(c: &mut Criterion) {
 // =================================================================
 
 fn compile_dsl_mode(src: &str, mode: polydat::JitMode) -> polydat::kernel::PolydatKernel {
-    let mut asm = polydat::dsl::compile::compile_polydat_to_assembler(src).expect("assemble");
+    let mut asm = polydat::dsl::compile::compile_to_assembler(
+        src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    )
+    .expect("assemble");
     asm.set_jit_mode(mode);
-    asm.compile().expect("compile")
+    asm.compile_interpreter().expect("compile")
 }
 
 fn hash_mod_chain_src(depth: usize) -> String {
@@ -356,7 +360,7 @@ fn bench_cone_hash_mod_chain(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::new(label, depth), &depth, |b, _| {
                 let mut cycle = 0u64;
                 b.iter(|| {
-                    kernel.set_inputs(&[cycle]);
+                    kernel.put_coordinates(&[cycle]);
                     black_box(kernel.pull_ref("out"));
                     cycle = cycle.wrapping_add(1);
                 });
@@ -376,7 +380,7 @@ fn bench_cone_workload_bindings(c: &mut Criterion) {
         group.bench_function(label, |b| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.set_inputs(&[cycle]);
+                kernel.put_coordinates(&[cycle]);
                 black_box(kernel.pull_ref("out"));
                 black_box(kernel.pull_ref("scaled"));
                 cycle = cycle.wrapping_add(1);
@@ -398,7 +402,7 @@ fn bench_cone_vector_pipeline(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::new(label, dim), &dim, |b, _| {
                 let mut cycle = 0u64;
                 b.iter(|| {
-                    kernel.set_inputs(&[cycle]);
+                    kernel.put_coordinates(&[cycle]);
                     black_box(kernel.pull_ref("out"));
                     cycle = cycle.wrapping_add(1);
                 });

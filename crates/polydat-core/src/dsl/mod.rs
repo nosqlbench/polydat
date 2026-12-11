@@ -43,11 +43,10 @@ mod literal;
 mod modules;
 
 pub use compile::{
-    CompileOptions, InputVariance, compile_ast_interpreter_with_options, compile_ast_with_engine,
-    compile_polydat, compile_polydat_checked, compile_polydat_interpreter,
-    compile_polydat_interpreter_with_options, compile_polydat_kernel,
-    compile_polydat_kernel_with_options, compile_polydat_with, compile_polydat_with_engine,
-    eval_const_expr, parse_polydat, parse_polydat_with_tile_defaults,
+    CompileOptions, InputVariance, compile, compile_ast, compile_ast_logged, compile_checked,
+    compile_interpreter, compile_interpreter_ast, compile_interpreter_ast_logged,
+    compile_interpreter_logged, compile_logged, compile_to_assembler, eval_const_expr,
+    parse_polydat, parse_polydat_with_tile_defaults,
 };
 
 /// Collect identifier references from an `Expr` tree into `out`.

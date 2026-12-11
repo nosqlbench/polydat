@@ -212,7 +212,7 @@ fn has_closure_form(node: &dyn polydat::ast::PolydatNode) -> bool {
 fn every_registered_node_has_a_closure_form() {
     use polydat::ast::PortType;
     use polydat::compile::assembly::WireRef;
-    use polydat::dsl::compile::compile_polydat_to_assembler;
+    use polydat::dsl::compile::{CompileOptions, compile_to_assembler};
     use polydat::dsl::factory::build_node;
     let (csv, jsonl, txt) = super::common::coverage_cases::fixtures();
     let programs = super::common::coverage_cases::overrides(&csv, &jsonl, &txt);
@@ -263,13 +263,9 @@ fn every_registered_node_has_a_closure_form() {
                 }
             }
             (true, Some(src)) => {
-                let built = compile_polydat_to_assembler(src)
+                let built = compile_to_assembler(src, &CompileOptions::default())
                     .map_err(|e| e.to_string())
-                    .and_then(|asm| {
-                        asm.compile_with(closures)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    });
+                    .and_then(|asm| asm.compile(closures).map(|_| ()).map_err(|e| e.to_string()));
                 if let Err(e) = built {
                     gaps.push(format!("{}: {e}", sig.name));
                 }

@@ -18,7 +18,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use polydat::ast::Value;
-use polydat::dsl::compile::compile_polydat_with;
+use polydat::dsl::compile::{CompileOptions, compile};
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// The system allocator, counting the allocations of the thread that
@@ -122,12 +122,12 @@ fn expected(name: &str, family: &str, arity: usize, cycle: u64) -> Value {
 /// a new cycle, once the kernel has run a few.
 fn allocations_per_reads(k: &mut dyn Kernel, reads: u64) -> u64 {
     for cycle in 0..8u64 {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         k.pull("r");
     }
     let before = allocations();
     for cycle in 8..8 + reads {
-        k.set_inputs(&[cycle]);
+        k.put_coordinates(&[cycle]);
         k.pull("r");
     }
     allocations() - before
@@ -142,10 +142,10 @@ fn every_form_answers_at_every_arity_on_every_engine() {
             for arity in 1..=6 {
                 let src = program(name, family, arity);
                 for engine in engines() {
-                    let mut k = compile_polydat_with(&src, engine)
+                    let mut k = compile(&src, &CompileOptions::default().engine(engine))
                         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
                     for cycle in 0..12u64 {
-                        k.set_inputs(&[cycle]);
+                        k.put_coordinates(&[cycle]);
                         assert_eq!(
                             k.pull("r"),
                             expected(name, family, arity, cycle),
@@ -169,7 +169,7 @@ fn a_signed_or_float_form_allocates_as_the_u64_form_does() {
             for engine in engines() {
                 let count = |family: &str| {
                     let src = program(name, family, arity);
-                    let mut k = compile_polydat_with(&src, engine)
+                    let mut k = compile(&src, &CompileOptions::default().engine(engine))
                         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
                     allocations_per_reads(k.as_mut(), READS)
                 };

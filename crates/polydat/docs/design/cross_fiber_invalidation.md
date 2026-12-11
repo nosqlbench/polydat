@@ -93,7 +93,8 @@ indicates change.
 
 ## 2. Data shapes
 
-- **A cell** (`SharedCellInner`, shared as an `Arc`): the
+- **A cell** (a `SharedCell`, a handle to one register that
+  every holder clones): the
   `PortType` it was made with, the value under a `Mutex`,
   the revision (`AtomicU64`), the `Arc<AtomicU64>` of its
   scope's intent word, its bit within that word, its role
@@ -107,8 +108,10 @@ indicates change.
   the type with `port_type()`, the revision with
   `revision()`, the pair of value and revision with
   `snapshot()`, the role with `role()`, and whether the
-  register holds a start value with `is_seeded()`; the
-  fields are not public.
+  register holds a start value with `is_seeded()`, and
+  whether two handles are one register with
+  `SharedCell::ptr_eq`; the register behind the handle is
+  the crate's own.
 - **A cell's role** is fixed when it is made, as its type
   is, and travels with it. A `CellRole::Register` (a
   `shared` binding's cell, or one a host makes) is read
@@ -240,17 +243,16 @@ made by `create_uninitialized` has a word of its own.
   unbound in the created kernel and is its own register
   again.
 
-- **A host.** `SharedCellInner::standalone(name, type,
-  initial)` makes a cell of the type the host states, with
-  an intent word of its own, and `SharedCellInner::new`
-  makes one on a word and bit the host supplies. Both hold
+- **A host.** `SharedCell::new(name, type, initial)` makes
+  a cell of the type the host states, with an intent word
+  of its own, the one way a host makes a cell. It holds
   `initial` to the type as a publication is held (§4) and
-  return the write's error for a value the type refuses,
-  naming `name` (`NewCellError::Initial` from `new`);
-  `new` refuses a bit of 64 or more with
-  `NewCellError::Bit`. A host's cell is a register and is
+  returns the write's error for a value the type refuses
+  (`WriteError::TypeMismatch`, `WriteError::OutOfRange`),
+  naming `name`. A host's cell is a register and is
   seeded: a kernel it is attached to keeps `initial`
-  through its initialization.
+  through its initialization. The word and the bit are
+  the kernels' own: nothing public names either.
 
 The kernel sites make their cells with no check of the
 initial value, because each holds a value of the cell's
@@ -356,7 +358,7 @@ cell keeps its value, its revision and its intent bit.
 There are two entries, which differ only in who makes the
 check:
 
-- **`SharedCellInner::publish(name, value)`** is a host's
+- **`SharedCell::publish(name, value)`** is a host's
   write. It makes the check and returns
   `Result<u64, WriteError>`: the revision, or
   `WriteError::TypeMismatch` for a value that is no stored
@@ -779,7 +781,7 @@ refresh and never a stale read.
   per pull, whether or not anything moved.
 - `attach_shared_cell` to a coordinate input slot is a
   precondition violation — coordinate slots have an
-  independent write path (`set_inputs`) that bypasses
+  independent write path (`put_coordinates`) that bypasses
   cells, producing dual writers. The trait form refuses any
   slot that is not a `shared` binding, and the binder binds
   no coordinate to a cell on any engine (§3.1); the

@@ -6,13 +6,13 @@
 //! projections repeat over comprehensions with element and outer wires,
 //! and splices inline earlier tiles.
 
-use polydat::dsl::compile_polydat_interpreter;
+use polydat::dsl::{CompileOptions, compile_interpreter};
 use polydat::kernel::Kernel as _;
 
 fn render(src: &str, cycle: u64, name: &str) -> String {
-    let mut k =
-        compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
-    k.set_inputs(&[cycle]);
+    let mut k = compile_interpreter(src, &CompileOptions::default())
+        .unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
+    k.put_coordinates(&[cycle]);
     k.pull_ref(name).as_str().to_string()
 }
 
@@ -98,8 +98,8 @@ fn splicing_inlines_an_earlier_tile() {
 #[test]
 fn a_tile_is_an_ordinary_wire() {
     let src = "input cycle: u64\ntile doc : json := {\"n\": ${cycle}}\nstmt := \"INSERT doc '{doc}'\"\nup := str_upper(doc)\n";
-    let mut k = compile_polydat_interpreter(src).unwrap();
-    k.set_inputs(&[3]);
+    let mut k = compile_interpreter(src, &CompileOptions::default()).unwrap();
+    k.put_coordinates(&[3]);
     assert_eq!(k.pull_ref("stmt").as_str(), "INSERT doc '{\"n\": 3}'");
     assert_eq!(k.pull_ref("up").as_str(), "{\"N\": 3}");
     assert!(k.program().output_names().contains(&"doc"));
@@ -108,7 +108,7 @@ fn a_tile_is_an_ordinary_wire() {
 #[test]
 fn a_tile_without_holes_is_a_constant() {
     let src = "input cycle: u64\ntile fixed : json := {\"schema\": 3}\n";
-    let k = compile_polydat_interpreter(src).unwrap();
+    let k = compile_interpreter(src, &CompileOptions::default()).unwrap();
     assert!(k.program().const_outputs().contains(&"fixed"));
 }
 
@@ -126,8 +126,11 @@ fn custom_delimiters_render_the_same() {
 
 #[test]
 fn unknown_wire_in_a_hole_is_a_compile_error_naming_the_tile() {
-    let err = compile_polydat_interpreter("input cycle: u64\ntile t : text := \"${missing}\"\n")
-        .unwrap_err();
+    let err = compile_interpreter(
+        "input cycle: u64\ntile t : text := \"${missing}\"\n",
+        &CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("missing"), "{err}");
 }
 

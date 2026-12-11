@@ -53,7 +53,7 @@ Three things to notice:
   you could bind with `:=` can sit in a hole.
 - **The tile is a wire named `greeting`.** That is what `:=` says, as
   it does in every binding: pull it like any output, reference it in
-  another binding, or emit it from the binary with `--outputs greeting`.
+  another binding, or emit it from the binary with `--emit-outputs greeting`.
 - **`"..."` is the string-literal body form.** It is convenient for
   one-liners and for tiles that must be carried inside another file
   format as a string. Block and heredoc bodies come next; every form
@@ -478,7 +478,7 @@ a program transform, so it combines with any other rewrite the host
 applies, rather than being a separate path to a kernel.
 
 ```rust
-use polydat::dsl::{CompileOptions, compile_ast_with_engine, parse_polydat};
+use polydat::dsl::{CompileOptions, compile_ast, parse_polydat};
 use polydat::tile::{add_tiles, tile_from_json_value, Span, TileOptions};
 
 let template = serde_json::json!({
@@ -489,9 +489,8 @@ let tile = tile_from_json_value("doc", &template, &TileOptions::default(), Span 
 let source = "input cycle: u64\n";
 let mut program = parse_polydat(source)?;
 add_tiles(&mut program, vec![tile])?;
-let mut kernel = compile_ast_with_engine(
-    &program, source, &CompileOptions::default(), None, polydat::Engine::default())?;
-kernel.set_inputs(&[4]);
+let mut kernel = compile_ast(&program, source, &CompileOptions::default().engine(polydat::Engine::default()))?;
+kernel.put_coordinates(&[4]);
 println!("{}", kernel.pull("doc").as_str());
 ```
 
@@ -548,13 +547,13 @@ for statements.
 Run it with the `polydat` binary (see the README for installing it):
 
 ```sh
-polydat run examples/polytile_demo.polydat --cycles 5 --emit map --outputs load -q
+polydat run examples/polytile_demo.polydat --cycles 5 --emit map --emit-outputs load -q
 ```
 
 The fifth row, where the `alert` branch is taken:
 
 ```text
-$ polydat run polytile_demo.polydat --cycles 5 --emit map --outputs load -q
+$ polydat run polytile_demo.polydat --cycles 5 --emit map --emit-outputs load -q
 load=INSERT INTO toy.readings (tenant_id, device_id, doc) VALUES (603978, '86a03fe5-bba5-4b06-b8ec-3cb9441ca1b6', '{
     "meta": { "schema": 3, "source": "polydat", "units": { "temp": "C" } },
     "tenant": 603978,
@@ -565,7 +564,7 @@ load=INSERT INTO toy.readings (tenant_id, device_id, doc) VALUES (603978, '86a03
 }')
 ```
 
-`--emit jsonl --outputs cycle,doc` gives one JSON object per cycle with
+`--emit jsonl --emit-outputs cycle,doc` gives one JSON object per cycle with
 the document as a string field, and `polydat check --stats` reports the
 tile's nodes alongside everything else in the program. The binary
 treats the tile like any other string output.
@@ -796,7 +795,7 @@ cycle 1 P3:    identical
 
 The example compiles the program four ways: the interpreter, the
 interpreter with cone extraction forced on, the P2 closure kernel, and
-P3, the default `compile_polydat_kernel` builds, and reads the tile
+P3, the default `compile` builds, and reads the tile
 from each. Each engine chooses its own mix of native and closure work;
 nothing in a program selects an engine, and nothing about a tile
 changes its meaning when the engine changes. The differential suite in

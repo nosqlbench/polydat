@@ -10,7 +10,7 @@
 //! contracts between every wire connection.
 
 fn main() {
-    let mut kernel = polydat::dsl::compile_polydat_kernel(
+    let mut kernel = polydat::dsl::compile(
         r#"
         input cycle: u64
 
@@ -26,10 +26,11 @@ fn main() {
         q_temp := unit_interval(h_temp)
         q_humid := unit_interval(h_humid)
     "#,
+        &polydat::dsl::CompileOptions::default(),
     )
     .expect("compile failed");
 
-    kernel.set_inputs(&[12_345]);
+    kernel.put_coordinates(&[12_345]);
     let d = kernel.pull("device").as_u64();
     let r = kernel.pull("reading").as_u64();
     let qt = kernel.pull("q_temp").as_f64();

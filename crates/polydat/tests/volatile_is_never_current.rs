@@ -61,7 +61,7 @@ fn program(volatile: bool) -> polydat::kernel::PolydatKernel {
     if volatile {
         asm.set_output_modifier("t", BindingModifier::VOLATILE);
     }
-    asm.compile().expect("it assembles")
+    asm.compile_interpreter().expect("it assembles")
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn a_volatile_binding_is_re_evaluated_every_cycle() {
     let mut k = program(true);
     let mut seen = Vec::new();
     for c in 0..3u64 {
-        k.set_inputs(&[c]);
+        k.put_coordinates(&[c]);
         seen.push(k.pull("t").as_u64());
     }
     assert_eq!(
@@ -84,7 +84,7 @@ fn a_volatile_binding_is_re_evaluated_every_cycle() {
 fn the_same_binding_without_the_modifier_is_cached_per_cycle() {
     use polydat::Kernel;
     let mut k = program(false);
-    k.set_inputs(&[1]);
+    k.put_coordinates(&[1]);
     let first = k.pull("t").as_u64();
     // Two reads inside one cycle are one evaluation, volatile or not;
     // what volatile changes is whether a new cycle re-runs the node.

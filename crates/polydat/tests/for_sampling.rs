@@ -17,9 +17,9 @@ use polydat::kernel::Kernel as _;
 
 /// Collect the `(px, py)` pairs a traversal body computes, as floats.
 fn float_pairs(src: &str) -> Vec<(f64, f64)> {
-    let mut k =
-        polydat::dsl::compile_polydat_interpreter(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    k.set_inputs(&[0]);
+    let mut k = polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    k.put_coordinates(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
@@ -162,7 +162,11 @@ fn a_filter_over_a_continuous_source_applies_to_the_draws() {
 // ---- Named measures: the AST form, no text spelling ----
 
 fn scope() -> polydat::kernel::PolydatKernel {
-    polydat::dsl::compile_polydat_interpreter("input cycle: u64\n").unwrap()
+    polydat::dsl::compile_interpreter(
+        "input cycle: u64\n",
+        &polydat::dsl::CompileOptions::default(),
+    )
+    .unwrap()
 }
 
 fn xs(ast: &Comprehension) -> Vec<f64> {
@@ -291,11 +295,11 @@ fn distribution_parameters_are_checked_at_compile() {
 
 /// The first three of a shuffle, from the text.
 fn shuffled_prefix(order: &str) -> Vec<u64> {
-    let mut k = polydat::dsl::compile_polydat_interpreter(&format!(
+    let mut k = polydat::dsl::compile_interpreter(&format!(
         "input cycle: u64\nsome := for k in 1..100 order {order}\nfor some {{\n    v := u64_add(k, 0)\n}}\n"
-    ))
+    ), &polydat::dsl::CompileOptions::default())
     .unwrap_or_else(|e| panic!("{e}"));
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let mut seen = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
@@ -334,8 +338,9 @@ fn an_authored_seed_selects_the_permutation() {
         ))
     );
     // A seed on a strategy that reads none is refused at the statement.
-    let err = polydat::dsl::compile_polydat_interpreter(
+    let err = polydat::dsl::compile_interpreter(
         "input cycle: u64\nsome := for k in 1..100 order halton(count=3, seed=42)\n",
+        &polydat::dsl::CompileOptions::default(),
     )
     .unwrap_err();
     assert!(err.to_string().contains("takes no seed"), "{err}");
@@ -346,11 +351,9 @@ fn an_authored_seed_selects_the_permutation() {
 /// measure, and `on <interval>` restricts it.
 #[test]
 fn a_named_measure_is_a_source_in_the_text() {
-    let mut k = polydat::dsl::compile_polydat_interpreter(
-        "input cycle: u64\nfor x in normal(10, 2) order halton/64 {\n    px := f64_add(x, 0.0)\n    py := f64_add(x, 0.0)\n}\n",
-    )
+    let mut k = polydat::dsl::compile_interpreter("input cycle: u64\nfor x in normal(10, 2) order halton/64 {\n    px := f64_add(x, 0.0)\n    py := f64_add(x, 0.0)\n}\n", &polydat::dsl::CompileOptions::default())
     .unwrap();
-    k.set_inputs(&[0]);
+    k.put_coordinates(&[0]);
     let mut stream = k.traverse(0).unwrap();
     let mut xs = Vec::new();
     while let Some(mut a) = stream.advance().unwrap() {
@@ -380,9 +383,7 @@ fn a_named_measure_is_a_source_in_the_text() {
 
     // A call that names no measure is the generator it always was, so
     // the error is the strategy's, not a misread source.
-    let err = polydat::dsl::compile_polydat_interpreter(
-        "input cycle: u64\nfor x in normal(1) order halton/4 {\n    px := f64_add(x, 0.0)\n    py := f64_add(x, 0.0)\n}\n",
-    )
+    let err = polydat::dsl::compile_interpreter("input cycle: u64\nfor x in normal(1) order halton/4 {\n    px := f64_add(x, 0.0)\n    py := f64_add(x, 0.0)\n}\n", &polydat::dsl::CompileOptions::default())
     .unwrap_err();
     assert!(err.to_string().contains("normal(1)"), "{err}");
 }
@@ -407,36 +408,38 @@ fn a_count_too_large_to_hold_is_refused_not_aborted() {
         format!("input cycle: u64\np := partitions(\"linear:{max}\", 1000)\n"),
     ];
     for src in &cases {
-        let outcome = polydat::dsl::compile_polydat_interpreter(src)
-            .map_err(|e| e.to_string())
-            .and_then(|mut k| {
-                k.set_inputs(&[0]);
-                // A failing pull panics, attributed; catch it as the
-                // host would, to read its message.
-                let names: Vec<String> = k.output_names().iter().map(|s| s.to_string()).collect();
-                for n in &names {
-                    let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        k.pull_ref(n).clone()
-                    }))
-                    .map_err(|p| {
-                        p.downcast_ref::<String>()
-                            .cloned()
-                            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                            .unwrap_or_default()
-                    })?;
-                    // A producer is a streamer, evaluated when its
-                    // stream opens.
-                    if let Some(s) = v.as_streamer() {
-                        let mut stream = s.coordinate_stream().map_err(|e| e.to_string())?;
+        let outcome =
+            polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+                .map_err(|e| e.to_string())
+                .and_then(|mut k| {
+                    k.put_coordinates(&[0]);
+                    // A failing pull panics, attributed; catch it as the
+                    // host would, to read its message.
+                    let names: Vec<String> =
+                        k.output_names().iter().map(|s| s.to_string()).collect();
+                    for n in &names {
+                        let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            k.pull_ref(n).clone()
+                        }))
+                        .map_err(|p| {
+                            p.downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                                .unwrap_or_default()
+                        })?;
+                        // A producer is a streamer, evaluated when its
+                        // stream opens.
+                        if let Some(s) = v.as_streamer() {
+                            let mut stream = s.coordinate_stream().map_err(|e| e.to_string())?;
+                            while stream.advance().map_err(|e| e.to_string())?.is_some() {}
+                        }
+                    }
+                    if !k.program().traversals().is_empty() {
+                        let mut stream = k.traverse(0).map_err(|e| e.to_string())?;
                         while stream.advance().map_err(|e| e.to_string())?.is_some() {}
                     }
-                }
-                if !k.program().traversals().is_empty() {
-                    let mut stream = k.traverse(0).map_err(|e| e.to_string())?;
-                    while stream.advance().map_err(|e| e.to_string())?.is_some() {}
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
         let err = outcome.expect_err(&format!("a count of {max} was accepted:\n{src}"));
         assert!(
             err.contains("cannot be allocated"),

@@ -103,24 +103,25 @@ remain protected by the compiler and kernel slot type checks.
 
 ### 2.3 Compile options
 
-The subcontext builder's `CompileOptions` (`kernel::subcontext::CompileOptions`,
-distinct from `dsl::compile::CompileOptions`, into which `finalize` maps it)
-holds the compile-time inputs that affect the child program:
+The subcontext builder takes the one `CompileOptions`
+(`dsl::CompileOptions`, `SubcontextBuilder::with_compile_options`), the
+type every compile entry point takes, and reads the settings that affect
+the child program:
 
 ```text
-workload_dir
-polydat_lib_paths
+source_dir
+lib_paths
 strict
-required_outputs
-context_label
+keep_outputs
+context
 cursor_limit
 kernel_opt
 input_variance
 ```
 
 Every option set, the default one included, compiles through the ordinary
-Polydat compiler the same way. The options are mapped into one
-`dsl::compile::CompileOptions`, which also names the externs the builder
+Polydat compiler the same way. `finalize` completes the options with what
+belongs to the scope: it adds to `inferred_externs` the externs the builder
 synthesized as inferred, names its write-through externs as cell externs
 ([input_variance.md](input_variance.md) §3, §7), and charges the compile to
 the parent's ledger. The interpreter's program compiles under it at
@@ -320,7 +321,7 @@ parent live
   `spawn` for the same named child.
 - Hot rebinding and multi-parent construction are unsupported.
 
-Direct compilation (`compile_polydat_with`) creates a root kernel on any of
+Direct compilation (`compile`) creates a root kernel on any of
 the four engines (the interpreter, the closure tier, native, and pure
 native), but it does not create a typed child relationship. The second
 sanctioned construction path is `PolydatMatter::build_under(&dyn Kernel)`,

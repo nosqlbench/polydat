@@ -3,11 +3,11 @@
 
 //! Trait implementations on the interpreter kernel: the
 //! engine-independent [`Kernel`](crate::kernel::Kernel) surface every
-//! engine shares, and the three interpreter-only traits ([`Metadata`],
-//! [`Dataflow`], [`Construction`]).
+//! engine shares, and the two interpreter-only traits ([`Metadata`],
+//! [`Construction`]).
 
 use crate::ast::{PortType, Value};
-use crate::kernel::{Construction, Dataflow, Metadata, PolydatKernel};
+use crate::kernel::{Construction, Metadata, PolydatKernel};
 
 impl Metadata for PolydatKernel {
     #[inline]
@@ -26,13 +26,6 @@ impl Metadata for PolydatKernel {
     }
 }
 
-impl Dataflow for PolydatKernel {
-    #[inline]
-    fn get_wire<W: crate::kernel::WireKey>(&self, key: W) -> Option<Value> {
-        key.resolve(self).map(|idx| self.state_ref().get_input(idx))
-    }
-}
-
 impl Construction for PolydatKernel {
     type Error = crate::kernel::subcontext::ContractViolation;
 
@@ -42,60 +35,27 @@ impl Construction for PolydatKernel {
         let log = matter.log;
         match matter.inner {
             PolydatMatterInner::Source(s) => {
-                let options = crate::dsl::compile::CompileOptions {
-                    source_dir: s.options.workload_dir.clone(),
-                    lib_paths: s.options.polydat_lib_paths,
-                    required_outputs: s.options.required_outputs.clone(),
-                    strict: s.options.strict,
-                    context: s
-                        .options
-                        .context_label
-                        .clone()
-                        .unwrap_or_else(|| s.label.clone()),
-                    cursor_limit: s.options.cursor_limit,
-                    input_variance: s.options.input_variance,
-                    inferred_externs: Vec::new(),
-                    cell_externs: Vec::new(),
-                    ledger: None,
-                    resources: None,
-                    // A root is one source built once.
-                    folds: None,
-                    engine: crate::Engine::default(),
-                };
-                crate::dsl::compile::compile_polydat_interpreter_with_options(
-                    &s.body, &options, log,
-                )
-                .map_err(crate::kernel::subcontext::ContractViolation::compile)
+                // A root is one source built once, labelled with the
+                // matter's label when its options name no context.
+                let mut options = s.options;
+                if options.context.is_none() {
+                    options.context = Some(s.label.clone());
+                }
+                crate::dsl::compile::compile_interpreter_with_log(&s.body, &options, log)
+                    .map_err(crate::kernel::subcontext::ContractViolation::compile)
             }
             PolydatMatterInner::Statements(s) => {
                 // Pre-parsed AST — go through the compile-from-AST
                 // path. The `PolydatFile` AST root takes the statements
-                // verbatim; the same options surface as the source
-                // path.
+                // verbatim, under the same options as the source path.
                 let file = crate::dsl::ast::PolydatFile {
                     statements: s.statements,
                 };
-                let options = crate::dsl::compile::CompileOptions {
-                    source_dir: s.options.workload_dir.clone(),
-                    lib_paths: s.options.polydat_lib_paths,
-                    required_outputs: s.options.required_outputs.clone(),
-                    strict: s.options.strict,
-                    context: s
-                        .options
-                        .context_label
-                        .clone()
-                        .unwrap_or_else(|| s.label.clone()),
-                    cursor_limit: None,
-                    input_variance: s.options.input_variance,
-                    inferred_externs: Vec::new(),
-                    cell_externs: Vec::new(),
-                    ledger: None,
-                    resources: None,
-                    // A root is one source built once.
-                    folds: None,
-                    engine: crate::Engine::default(),
-                };
-                crate::dsl::compile::compile_ast_interpreter_with_options(&file, "", &options, log)
+                let mut options = s.options;
+                if options.context.is_none() {
+                    options.context = Some(s.label.clone());
+                }
+                crate::dsl::compile::compile_interpreter_ast_with_log(&file, "", &options, log)
                     .map_err(crate::kernel::subcontext::ContractViolation::compile)
             }
             PolydatMatterInner::Program(p) => {
@@ -137,7 +97,7 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn engine(&self) -> crate::compile::select::Engine {
         crate::compile::select::Engine::Interpreter(self.program().cone_mode())
     }
-    fn set_inputs(&mut self, coords: &[u64]) {
+    fn put_coordinates(&mut self, coords: &[u64]) {
         PolydatKernel::put_coordinates(self, coords);
     }
     fn coord_slots(&self) -> usize {
@@ -272,7 +232,7 @@ impl crate::kernel::Kernel for PolydatKernel {
         // `attach_shared_cell` below, and the binder binds through
         // here. The slot's type decides whether it reads the cell's.
         // A coordinate is never bound: it is positioned with
-        // `set_inputs`, as on the compiled engines, which have no extern
+        // `put_coordinates`, as on the compiled engines, which have no extern
         // slot for it.
         let Some(idx) = self
             .program()
@@ -542,23 +502,32 @@ impl crate::kernel::KernelProgram for crate::kernel::PolydatProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::compile::compile_polydat_interpreter;
+    use crate::dsl::CompileOptions;
+    use crate::dsl::compile::compile_interpreter;
     use crate::kernel::Kernel as _;
 
     /// A coordinate's wire reads what the coordinates were set to.
     #[test]
-    fn dataflow_coordinate_get() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\nconst x := 7\n").unwrap();
-        k.set_inputs(&[42]);
-        assert_eq!(k.get_wire("cycle"), Some(Value::U64(42)));
+    fn input_value_coordinate_get() {
+        let mut k = compile_interpreter(
+            "input cycle: u64\nconst x := 7\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        k.put_coordinates(&[42]);
+        assert_eq!(k.input_value("cycle"), Some(Value::U64(42)));
     }
 
     /// Named wire access resolves through metadata.
     #[test]
-    fn dataflow_named_set_get() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\nextern n: u64\n").unwrap();
+    fn input_value_named_set_get() {
+        let mut k = compile_interpreter(
+            "input cycle: u64\nextern n: u64\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
         k.set_input("n", Value::U64(5)).expect("typed write");
-        match k.get_wire("n") {
+        match k.input_value("n") {
             Some(Value::U64(5)) => {}
             other => panic!("expected U64(5), got {other:?}"),
         }
@@ -566,31 +535,38 @@ mod tests {
 
     /// String key works alongside &str.
     #[test]
-    fn dataflow_string_key() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\nextern n: u64\n").unwrap();
+    fn input_value_string_key() {
+        let mut k = compile_interpreter(
+            "input cycle: u64\nextern n: u64\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
         let name = String::from("n");
         k.set_input(&name, Value::U64(99)).expect("typed write");
-        assert_eq!(k.get_wire(&name), Some(Value::U64(99)));
-        assert_eq!(k.get_wire(name.clone()), Some(Value::U64(99)));
+        assert_eq!(k.input_value(&name), Some(Value::U64(99)));
     }
 
     /// Unknown name returns Err(UnknownWire) / None — no panic.
     #[test]
-    fn dataflow_unknown_name_safe() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\n").unwrap();
+    fn input_value_unknown_name_safe() {
+        let mut k = compile_interpreter("input cycle: u64\n", &CompileOptions::default()).unwrap();
         let err = k.set_input("nonexistent", Value::U64(1)).unwrap_err();
         assert!(matches!(
             err,
             crate::kernel::api::WriteError::UnknownWire { .. }
         ));
-        assert!(k.get_wire("nonexistent").is_none());
+        assert!(k.input_value("nonexistent").is_none());
     }
 
     /// S4 type-check: writing the wrong Value variant to a typed
     /// slot returns Err(TypeMismatch).
     #[test]
-    fn dataflow_type_mismatch_rejected() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\nextern n: u64\n").unwrap();
+    fn input_value_type_mismatch_rejected() {
+        let mut k = compile_interpreter(
+            "input cycle: u64\nextern n: u64\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
         let err = k
             .set_input(
                 "n",
@@ -634,7 +610,11 @@ mod tests {
     /// refused, and the host converts it first with `convert::to_port`.
     #[test]
     fn typed_write_converts_through_to_port() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\nextern x: f64\n").unwrap();
+        let mut k = compile_interpreter(
+            "input cycle: u64\nextern x: f64\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
         assert!(matches!(
             k.set_input("x", Value::U64(42)),
             Err(crate::kernel::api::WriteError::TypeMismatch { .. })
@@ -642,7 +622,7 @@ mod tests {
         let converted =
             crate::convert::to_port(Value::U64(42), PortType::F64).expect("u64 converts to f64");
         k.set_input("x", converted).expect("converted value");
-        match k.get_wire("x") {
+        match k.input_value("x") {
             Some(Value::F64(42.0)) => {}
             other => panic!("expected converted F64(42.0), got {other:?}"),
         }
@@ -652,8 +632,12 @@ mod tests {
     /// and always permitted at the boundary regardless of slot
     /// type (per none_semantics.md).
     #[test]
-    fn dataflow_none_passes_through_any_slot() {
-        let mut k = compile_polydat_interpreter("input cycle: u64\nextern n: u64\n").unwrap();
+    fn input_value_none_passes_through_any_slot() {
+        let mut k = compile_interpreter(
+            "input cycle: u64\nextern n: u64\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
         k.set_input("n", Value::None)
             .expect("None always permitted");
     }
@@ -661,8 +645,9 @@ mod tests {
     /// Metadata trait surfaces names + types.
     #[test]
     fn metadata_listings() {
-        let k = compile_polydat_interpreter(
+        let k = compile_interpreter(
             "input (cycle: u64, thread: u64)\nextern n: u64\nconst x := 7\n",
+            &CompileOptions::default(),
         )
         .unwrap();
         let inputs: Vec<String> = k.input_names();
@@ -678,15 +663,7 @@ mod tests {
     /// subscope from source against the root.
     #[test]
     fn construction_symmetric_paths() {
-        let root_opts = crate::kernel::subcontext::CompileOptions {
-            workload_dir: None,
-            polydat_lib_paths: Vec::new(),
-            strict: false,
-            required_outputs: Vec::new(),
-            context_label: Some("root".to_string()),
-            cursor_limit: None,
-            ..Default::default()
-        };
+        let root_opts = crate::dsl::CompileOptions::default().context("root");
         let root_matter = crate::kernel::subcontext::PolydatMatter::builder()
             .label("root")
             .source("input cycle: u64\nshared flag := 0\n")
@@ -696,15 +673,7 @@ mod tests {
         let root =
             <PolydatKernel as Construction>::root(root_matter).expect("root from source matter");
 
-        let sub_opts = crate::kernel::subcontext::CompileOptions {
-            workload_dir: None,
-            polydat_lib_paths: Vec::new(),
-            strict: false,
-            required_outputs: Vec::new(),
-            context_label: Some("sub".to_string()),
-            cursor_limit: None,
-            ..Default::default()
-        };
+        let sub_opts = crate::dsl::CompileOptions::default().context("sub");
         let sub_matter = crate::kernel::subcontext::PolydatMatter::builder()
             .label("sub")
             .source("input cycle: u64\n")
@@ -721,7 +690,11 @@ mod tests {
     /// the input slot — `n` is an extern input.
     #[test]
     fn construction_root_from_program() {
-        let template = compile_polydat_interpreter("input cycle: u64\nextern n: u64\n").unwrap();
+        let template = compile_interpreter(
+            "input cycle: u64\nextern n: u64\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
         let program = template.program().clone();
         let matter = crate::kernel::subcontext::PolydatMatter::builder()
             .program(program)
@@ -730,13 +703,14 @@ mod tests {
         let mut root =
             <PolydatKernel as Construction>::root(matter).expect("root from program matter");
         root.set_input("n", Value::U64(13)).expect("set_input");
-        assert_eq!(root.get_wire("n"), Some(Value::U64(13)));
+        assert_eq!(root.input_value("n"), Some(Value::U64(13)));
     }
 
     /// Builder rejects ambiguous matter (multiple input forms).
     #[test]
     fn builder_rejects_multiple_forms() {
-        let template = compile_polydat_interpreter("input cycle: u64\n").unwrap();
+        let template =
+            compile_interpreter("input cycle: u64\n", &CompileOptions::default()).unwrap();
         match crate::kernel::subcontext::PolydatMatter::builder()
             .source("input cycle: u64\n")
             .program(template.program().clone())
