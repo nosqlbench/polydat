@@ -606,6 +606,9 @@ tuple. The body's own input is the tuple
 index. The enclosing program's `cycle`, like any other outer wire the
 body references, is passed into the body as an extern input (a
 **cascade** extern, as in [The `for` Construct](for_traversal.md) §3.2).
+An outer `const` whose value is known when the program is built is
+declared in the body as that `const` instead, so a constant parameter in
+the body takes it: `${shuffle(i, size: n)}` under `const n := 1000`.
 Render-node inputs are bound into the body as typed values, not display
 text. A filter predicate sees the comprehension's
 elements; a `{name}` that names a wire outside it, and a composed name,

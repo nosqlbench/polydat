@@ -514,6 +514,14 @@ struct BodyContext {
     /// Producers re-bound inside the body program for nested projections.
     producers: Vec<String>,
     counter: usize,
+    /// The enclosing program's consts whose values are known when it is
+    /// built, as the text of their expressions with the consts they read
+    /// inlined. A body that reads one declares it as that const, rather
+    /// than receiving it as a cascaded extern, so a constant parameter in
+    /// the body takes it.
+    known: std::collections::HashMap<String, String>,
+    /// The known consts the body reads, in the order it first reads them.
+    constants: Vec<(String, String)>,
 }
 
 impl TileLowering {
@@ -695,12 +703,22 @@ impl TileLowering {
                             name,
                         })
                         .collect();
+                    let known = compiler
+                        .const_exprs
+                        .keys()
+                        .filter_map(|name| {
+                            let expr = compiler.known_const_expr(name)?;
+                            Some((name.clone(), super::pprint::pp_expr(&expr)))
+                        })
+                        .collect();
                     let mut ctx = BodyContext {
                         elements,
                         bindings: Vec::new(),
                         cascade: Vec::new(),
                         producers: Vec::new(),
                         counter: 0,
+                        known,
+                        constants: Vec::new(),
                     };
                     let saved = self.in_string;
                     let body_ops = self.lower_pieces(compiler, asm, proj_body, Some(&mut ctx))?;
@@ -714,6 +732,9 @@ impl TileLowering {
                     }
                     for (name, _, ty) in &ctx.cascade {
                         src.push_str(&format!("extern {name}: {ty}\n"));
+                    }
+                    for (name, text) in &ctx.constants {
+                        src.push_str(&format!("const {name} := {text}\n"));
                     }
                     for b in &ctx.bindings {
                         src.push_str(b);
@@ -1082,15 +1103,23 @@ impl TileLowering {
     }
 
     /// Make an outer name the body references available inside the body
-    /// program as a cascaded extern typed by the parent's wire. Names
+    /// program as a cascaded extern typed by the parent's wire, or, for a
+    /// const known when the program is built, as that const. Names
     /// the body defines itself, and names the parent does not define,
     /// are left alone; the latter surface as unknown wires when the
     /// body compiles.
     fn cascade_ref(&mut self, asm: &PolydatAssembler, r: String, ctx: &mut BodyContext) {
         if ctx.elements.iter().any(|(n, _)| *n == r)
             || ctx.cascade.iter().any(|(n, _, _)| *n == r)
+            || ctx.constants.iter().any(|(n, _)| *n == r)
             || ctx.producers.contains(&r)
         {
+            return;
+        }
+        // A const known when the program is built is declared in the
+        // body as itself, so it is known when the body is built too.
+        if let Some(text) = ctx.known.get(&r) {
+            ctx.constants.push((r, text.clone()));
             return;
         }
         if let Some(ty) = scope_wire_type(asm, &r) {

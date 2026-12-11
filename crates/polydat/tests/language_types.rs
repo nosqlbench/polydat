@@ -495,6 +495,33 @@ fn a_module_parameter_is_a_typed_slot() {
     );
 }
 
+/// An outer `const` whose value is known when the program is built is
+/// known inside a body too: a tile's projection body and a `for` body
+/// pass it to a constant parameter, as the program's own bindings do, on
+/// every engine, and it reads as its value there.
+#[test]
+fn an_outer_known_const_is_known_inside_a_body() {
+    let tile = "input cycle: u64\n\
+                const n := 500 * 2\n\
+                tile t : text := \"@for i in 0..3 sep \\\",\\\" {${shuffle(i, size: n)}:${n}}\"\n\
+                a := shuffle(0, size: 1000)\n\
+                b := shuffle(1, size: 1000)\n\
+                c := shuffle(2, size: 1000)\n";
+    let want = format!(
+        "{}:1000,{}:1000,{}:1000",
+        value(tile, 0, "a"),
+        value(tile, 0, "b"),
+        value(tile, 0, "c")
+    );
+    assert_eq!(value(tile, 0, "t"), serde_json::Value::String(want));
+    let body =
+        "input cycle: u64\nconst n := 1000\nfor k in 0..2 {\n    x := shuffle(cycle, size: n)\n}\n";
+    for engine in engines() {
+        compile(body, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    }
+}
+
 /// A destructuring binding of a library call binds no more targets than
 /// the node has outputs, refused by name and listing the outputs, as a
 /// module's call is.

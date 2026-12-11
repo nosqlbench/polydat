@@ -2519,6 +2519,17 @@ impl Compiler {
     /// expression it is bound to, at any depth; `None` where it reads a
     /// name that is not one, a module, or a form with no value of its
     /// own (a projection, a comprehension, interpolated text).
+    /// The expression of the `const` `name`, the consts it reads
+    /// inlined, when its value is known when the program is built; `None`
+    /// for any other name. A body (a `for` body, a tile's projection
+    /// body) declares such a const as itself rather than receiving it as
+    /// an extern, so it is known when the body is built too.
+    pub(super) fn known_const_expr(&self, name: &str) -> Option<crate::dsl::ast::Expr> {
+        let expr = self.const_exprs.get(name)?;
+        self.constant_value(expr)?;
+        self.with_consts_inlined(expr, 0)
+    }
+
     pub(super) fn with_consts_inlined(
         &self,
         expr: &crate::dsl::ast::Expr,
@@ -3194,7 +3205,8 @@ impl Compiler {
                     f.span.col
                 )
             })?;
-            let (child, cascade) = child_file(f, &comprehension, &elements, type_of)?;
+            let known = |name: &str| self.known_const_expr(name);
+            let (child, cascade) = child_file(f, &comprehension, &elements, type_of, &known)?;
             let mut child_compiler = Compiler::with_lib_paths(
                 self.source_dir.clone(),
                 self.polydat_lib_paths.clone(),

@@ -209,7 +209,12 @@ Inside the body:
   outer wire the comprehension's own sources reference through `{name}`,
   becomes a **cascade extern** of the child program: an extern input,
   typed from the parent, whose value is copied from the parent when the
-  traversal opens (§5.2).
+  traversal opens (§5.2). An outer `const` whose value is known when the
+  program is built is not cascaded: the child declares it as that
+  `const` (its expression, with the consts it reads inlined), so it is
+  known when the body is built too, and a constant parameter in the body
+  takes it (`const n := 1000` then `for k in 0..2 { x := shuffle(cycle,
+  size: n) }`).
 - **Modules are visible.** The body sees every module the parent had
   resolved when the body was lowered, the parent's own definitions
   included, on whichever engine the body compiles.
@@ -462,9 +467,10 @@ body would be a separate position at every call.
 3. **Element typing.** Each clause source is typed per §3.3.
 4. **Body compilation.** The body compiles to a child program exactly as
    a module body does, from a child file that declares an implicit
-   `cycle` input, one `IterationExtern` per element, and one cascade
+   `cycle` input, one `IterationExtern` per element, one cascade
    extern per outer wire the body or the comprehension references and
-   the parent exposes. A body may not declare an input other than
+   the parent exposes, and one `const` per outer const it references
+   whose value is known when the program is built. A body may not declare an input other than
    `cycle`. This happens once, at parent compile time, on the
    interpreter; the child program is stored on the parent program keyed
    by the `for` statement's lexical position, per §5.1.

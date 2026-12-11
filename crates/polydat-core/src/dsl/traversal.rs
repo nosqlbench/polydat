@@ -1082,13 +1082,18 @@ pub(super) fn projection_reads(statements: &[Statement]) -> BTreeSet<String> {
 /// input, one extern per element, one cascade extern per outer wire
 /// the body references and the parent exposes, then the body itself.
 /// A projection of a name outside the body (`rows.partitions`) is such
-/// a wire, cascaded under the name its levels flatten to. Returns the
-/// file and the cascade list.
+/// a wire, cascaded under the name its levels flatten to. An outer
+/// `const` whose value is known when the program is built (`known`
+/// answers its expression, the parent's consts inlined) is not
+/// cascaded: the body declares it as that `const`, so it is known when
+/// the body is built too, and a constant parameter in the body takes it.
+/// Returns the file and the cascade list.
 pub fn child_file(
     f: &ForStmt,
     comprehension: &Comprehension,
     elements: &[(String, PortType)],
     type_of: &dyn Fn(&str) -> Option<PortType>,
+    known: &dyn Fn(&str) -> Option<Expr>,
 ) -> Result<(PolydatFile, Vec<(String, PortType)>), String> {
     // §7: a body may not declare a coordinate other than `cycle`.
     for stmt in &f.body {
@@ -1130,8 +1135,13 @@ pub fn child_file(
         .collect();
 
     let mut cascade = Vec::new();
+    let mut constants = Vec::new();
     for name in referenced {
         if declared.contains(&name) || shadowed.contains(&name) {
+            continue;
+        }
+        if let Some(value) = known(&name) {
+            constants.push((name, value));
             continue;
         }
         let ty = type_of(&name);
@@ -1164,6 +1174,15 @@ pub fn child_file(
             name: name.clone(),
             typ: ty.to_keyword().to_string(),
             default: None,
+            span,
+        }));
+    }
+    for (name, value) in constants {
+        statements.push(Statement::Binding(Binding {
+            targets: vec![name],
+            value,
+            modifier: BindingModifier::CONST,
+            type_annotation: None,
             span,
         }));
     }
