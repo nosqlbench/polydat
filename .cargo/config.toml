@@ -7,8 +7,14 @@
 # [--dry-run]` requires a clean main, runs the same checks, and only
 # when they all pass runs `cargo ws publish --force '*' --all --exact
 # --allow-branch main` with the options given; with no version it asks.
-ws-check = ["run", "-q", "-p", "xtask", "--", "gate"]
-ws-release = ["run", "-q", "-p", "xtask", "--", "release"]
+#
+# Each is a string, not an array: cargo joins an array alias with the
+# same key from every config file above the working directory, and a
+# git worktree kept inside the checkout reads this file twice, which
+# doubled the arguments (`gate run -q -p xtask -- gate`). A string from
+# the nearest file replaces the others.
+ws-check = "run -q -p xtask -- gate"
+ws-release = "run -q -p xtask -- release"
 
 # Link with rust-lld, which ships with the toolchain, in place of MSVC
 # link.exe: measured 2026-09-12 on the all-features test build (63
