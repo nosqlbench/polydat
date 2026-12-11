@@ -1329,12 +1329,18 @@ fn pure_native_refuses_a_none_an_audited_node_answers() {
 
 /// A file a test writes for a data node to read, under the target's
 /// scratch space, overwritten on each run.
+///
+/// Answers the path as the body of a program's string literal: a `\`
+/// and a `"` escaped, so a Windows path (`…\target\tmp\…`) reads as
+/// itself and not as `\t` escapes.
 fn data_file(name: &str, content: &str) -> String {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("absent_values");
     std::fs::create_dir_all(&dir).expect("create the data directory");
     let path = dir.join(name);
     std::fs::write(&path, content).expect("write the data file");
-    path.to_string_lossy().into_owned()
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 /// A CSV row too short to hold the column, and a JSONL line whose path
