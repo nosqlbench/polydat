@@ -254,6 +254,7 @@ impl Compiler {
             .map(|name| super::call_args::Param {
                 name,
                 required: module_is_formal,
+                default: None,
             })
             .collect();
         let matched =
@@ -276,6 +277,13 @@ impl Compiler {
                     ));
                 }
             }
+        }
+
+        // A formal module is closed (module_system.md §4): its body reads
+        // its parameters and its own bindings, and nothing of the scope
+        // that calls it.
+        if module_is_formal {
+            closed_body_check(func_name, module_line, span, &module_inputs, &module_stmts)?;
         }
 
         // Output arity check
@@ -1391,4 +1399,129 @@ impl Compiler {
             statements: extracted,
         })
     }
+}
+/// The names a module tile's holes, branch conditions and projection
+/// sources read, less the names a projection around them binds: a
+/// comprehension's coordinates (`@for k in 1..3`), or the coordinates of
+/// the producer of the body it projects (`@for grid`, `grid := for k in
+/// …`).
+fn tile_reads(
+    pieces: &[crate::dsl::ast::TilePiece],
+    bound: &std::collections::BTreeSet<String>,
+    module_stmts: &[Statement],
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use crate::dsl::ast::{ForSourceKind, TilePiece};
+    let read = |e: &Expr, out: &mut std::collections::BTreeSet<String>| {
+        let mut names = std::collections::BTreeSet::new();
+        super::refs::collect_expr_refs(e, &mut names);
+        out.extend(names.into_iter().filter(|n| !bound.contains(n)));
+    };
+    for piece in pieces {
+        match piece {
+            TilePiece::Static(_) => {}
+            TilePiece::Hole(h) => read(&h.expr, out),
+            TilePiece::Branch {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                read(cond, out);
+                tile_reads(then, bound, module_stmts, out);
+                if let Some(o) = otherwise {
+                    tile_reads(o, bound, module_stmts, out);
+                }
+            }
+            TilePiece::Projection { source, body, .. } => {
+                let mut inner = bound.clone();
+                inner.extend(source.element_names());
+                if let ForSourceKind::Producer(name) | ForSourceKind::Derived { base: name, .. } =
+                    &source.kind
+                {
+                    if !bound.contains(name) {
+                        out.insert(name.clone());
+                    }
+                    inner.extend(producer_elements(name, module_stmts));
+                }
+                tile_reads(body, &inner, module_stmts, out);
+            }
+        }
+    }
+}
+
+/// The coordinate names of the producer `name` the module body binds:
+/// its comprehension's, or, for a producer over another
+/// (`corners := for base where …`), that one's, followed to the
+/// comprehension. None for a name the body binds no producer to.
+fn producer_elements(name: &str, module_stmts: &[Statement]) -> Vec<String> {
+    use crate::dsl::ast::ForSourceKind;
+    let mut name = name.to_string();
+    // A chain longer than the body has bindings is a cycle; stop there.
+    for _ in 0..=module_stmts.len() {
+        let source = module_stmts.iter().find_map(|s| match s {
+            Statement::Binding(b) if b.targets.contains(&name) => match &b.value {
+                Expr::For(f) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        });
+        match source.map(|f| &f.kind) {
+            Some(ForSourceKind::Comprehension(c)) => return c.coordinate_names(),
+            Some(ForSourceKind::Producer(base) | ForSourceKind::Derived { base, .. }) => {
+                name = base.clone();
+            }
+            None => return Vec::new(),
+        }
+    }
+    Vec::new()
+}
+
+/// Refuse a formal module whose body reads a name that is neither one
+/// of its parameters nor a binding or tile of its own
+/// (module_system.md §4): a module reads only what its call passes it,
+/// so the same call means the same thing wherever it is written. A
+/// producer's names are checked where it is lowered.
+fn closed_body_check(
+    func_name: &str,
+    module_line: Option<usize>,
+    span: crate::dsl::lexer::Span,
+    module_inputs: &[String],
+    module_stmts: &[Statement],
+) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let own: BTreeSet<&str> = module_stmts
+        .iter()
+        .flat_map(|s| match s {
+            Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
+            Statement::Tile(t) => vec![t.name.as_str()],
+            _ => Vec::new(),
+        })
+        .chain(module_inputs.iter().map(String::as_str))
+        .collect();
+    for stmt in module_stmts {
+        let mut reads = BTreeSet::new();
+        match stmt {
+            Statement::Binding(b) if !matches!(b.value, Expr::For(_)) => {
+                super::refs::collect_expr_refs(&b.value, &mut reads);
+            }
+            Statement::Tile(t) => {
+                tile_reads(&t.pieces, &BTreeSet::new(), module_stmts, &mut reads);
+            }
+            _ => continue,
+        }
+        if let Some(name) = reads.iter().find(|n| !own.contains(n.as_str())) {
+            let declared = module_line
+                .map(|l| format!(" (line {l})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "line {}, col {}: module `{func_name}`{declared} reads `{name}`, \
+                 which is neither one of its parameters nor a binding of its body; a \
+                 module reads only what its call passes it: declare `{name}` a parameter \
+                 and pass it",
+                span.line, span.col
+            ));
+        }
+    }
+    Ok(())
 }

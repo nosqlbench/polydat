@@ -1129,8 +1129,11 @@ fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
             // lets both spellings coexist without a lexer change or a migration.
             if name == "if" && !matches!(p.peek(), TokenKind::LParen) {
                 parse_if_block(p, span)
-            } else if matches!(p.peek(), TokenKind::LParen) {
-                // Function call: name(args...)
+            } else if matches!(p.peek(), TokenKind::LParen) && p.span().line == span.line {
+                // Function call: name(args...), its `(` on the name's
+                // line. A `(` that opens the next line starts the next
+                // statement (`x := cycle` then `(a, b) := …`), since
+                // the lexer gives the parser no line ends.
                 parse_call(p, name, span)
             } else if matches!(p.peek(), TokenKind::Dot) {
                 parse_field_chain(p, name, span)
@@ -1492,6 +1495,30 @@ mod tests {
         match &f.statements[0] {
             Statement::Binding(b) => b.modifier,
             other => panic!("expected cycle binding, got {other:?}"),
+        }
+    }
+
+    /// A binding whose value ends in a bare name ends at its line: a
+    /// destructuring binding on the next line is a statement of its own,
+    /// not a call of that name. A call's `(` is on its name's line.
+    #[test]
+    fn a_parenthesis_opening_the_next_line_starts_a_statement() {
+        let f = parse_str("x := cycle\n(a, b) := mixed_radix(cycle, 10, 0)\n");
+        assert_eq!(f.statements.len(), 2, "{:?}", f.statements);
+        match &f.statements[0] {
+            Statement::Binding(b) => {
+                assert!(matches!(b.value, Expr::Ident(ref n, _) if n == "cycle"))
+            }
+            other => panic!("expected a binding, got {other:?}"),
+        }
+        match &f.statements[1] {
+            Statement::Binding(b) => assert_eq!(b.targets, ["a", "b"]),
+            other => panic!("expected a binding, got {other:?}"),
+        }
+        let call = parse_str("y := hash(cycle)\n");
+        match &call.statements[0] {
+            Statement::Binding(b) => assert!(matches!(b.value, Expr::Call(_))),
+            other => panic!("expected a binding, got {other:?}"),
         }
     }
 

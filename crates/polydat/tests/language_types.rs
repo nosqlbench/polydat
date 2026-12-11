@@ -495,6 +495,31 @@ fn a_module_parameter_is_a_typed_slot() {
     );
 }
 
+/// A formal module reads only what its call passes it: a body that reads
+/// a name of the calling scope, through a binding or a tile's hole, is
+/// refused by name, and a tile's own projection elements and the
+/// coordinates of a producer the body binds are its own.
+#[test]
+fn a_module_body_reads_only_its_parameters_and_its_own_bindings() {
+    refused(
+        "input cycle: u64\nm(x: u64) -> (y: u64) := {\n    y := x + cycle\n}\nout := m(5)\n",
+        "line 5, col 8: module `m` (line 2) reads `cycle`, which is neither one of its \
+         parameters nor a binding of its body; a module reads only what its call passes \
+         it: declare `cycle` a parameter and pass it",
+    );
+    refused(
+        "input cycle: u64\nk := 3\nm(x: u64) -> (t: str) := {\n    tile t : text := \"${x}-${k}\"\n}\nout := m(5)\n",
+        "module `m` (line 3) reads `k`",
+    );
+    let own = "input cycle: u64\n\
+               m(n: u64) -> (t: str) := {\n\
+               \x20   grid := for k in 1..3\n\
+               \x20   tile t : text := \"@for grid sep \\\",\\\" {${k}} @for j in 0..2 {${j + n}}\"\n\
+               }\n\
+               out := m(5)\n";
+    assert_eq!(value(own, 0, "out"), "1,2 56");
+}
+
 /// `default_or`'s fallback adapts to the value's type, a literal one as
 /// a value of that type, for every type (L11).
 #[test]

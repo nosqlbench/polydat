@@ -9,6 +9,9 @@
 // primitives for bimodal and conditional models.
 
 // Single-mode service latency with gaussian profile.
+//
+// Example:
+//   latency := service_latency(input: cycle, mean_ms: 12.0, stddev_ms: 3.0)
 service_latency(input: u64, mean_ms: f64, stddev_ms: f64) -> (latency_ms: f64) := {
     q := unit_interval(hash(input))
     latency_ms := clamp_f64(icd_normal(q, mean_ms, stddev_ms), 0.1, 999999.0)
@@ -16,6 +19,9 @@ service_latency(input: u64, mean_ms: f64, stddev_ms: f64) -> (latency_ms: f64) :
 
 // Bimodal service latency: fast path (cache hit) and slow path (miss).
 // slow_pct controls the fraction on the slow path (0.0-1.0).
+//
+// Example:
+//   latency := bimodal_latency(input: cycle, fast_ms: 2.0, fast_std: 0.5, slow_ms: 40.0, slow_std: 8.0, slow_pct: 0.1)
 bimodal_latency(input: u64, fast_ms: f64, fast_std: f64, slow_ms: f64, slow_std: f64, slow_pct: f64) -> (latency_ms: f64) := {
     is_slow := unfair_coin(input, slow_pct)
     fast := clamp_f64(icd_normal(unit_interval(hash(input)), fast_ms, fast_std), 0.1, 999999.0)
@@ -24,6 +30,9 @@ bimodal_latency(input: u64, fast_ms: f64, fast_std: f64, slow_ms: f64, slow_std:
 }
 
 // Full service model: bimodal latency + path-dependent errors.
+//
+// Example:
+//   (latency, failed) := service_model(input: cycle, fast_ms: 2.0, slow_ms: 40.0, slow_pct: 0.1, error_pct: 0.01)
 service_model(input: u64, fast_ms: f64, slow_ms: f64, slow_pct: f64, error_pct: f64) -> (latency_ms: f64, is_error: u64) := {
     is_slow := unfair_coin(input, slow_pct)
     fast := clamp_f64(icd_normal(unit_interval(hash(input)), fast_ms, 0.5), 0.1, 999999.0)

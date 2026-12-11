@@ -23,6 +23,9 @@ sine_wave(input: u64, period: u64) -> (value: f64) := {
 }
 
 // Pure cosine wave: cos(2π * cycle / period).
+//
+// Example:
+//   phase := cosine_wave(input: cycle, period: 100)
 cosine_wave(input: u64, period: u64) -> (value: f64) := {
     pos := to_f64(input % period)
     per := to_f64(identity(period))
@@ -31,6 +34,9 @@ cosine_wave(input: u64, period: u64) -> (value: f64) := {
 }
 
 // Bipolar sine mapped to [0.0, 1.0]: (sin(t) + 1) / 2.
+//
+// Example:
+//   brightness := sine_unit(input: cycle, period: 1440)
 sine_unit(input: u64, period: u64) -> (value: f64) := {
     pos := to_f64(input % period)
     per := to_f64(identity(period))
@@ -40,6 +46,9 @@ sine_unit(input: u64, period: u64) -> (value: f64) := {
 }
 
 // Square wave from 5 odd harmonics.
+//
+// Example:
+//   duty := square_wave(input: cycle, period: 60)
 square_wave(input: u64, period: u64) -> (value: f64) := {
     pos := to_f64(input % period)
     per := to_f64(identity(period))
@@ -68,6 +77,9 @@ square_wave(input: u64, period: u64) -> (value: f64) := {
 }
 
 // Triangle wave from 4 odd harmonics.
+//
+// Example:
+//   ramp := triangle_wave(input: cycle, period: 200)
 triangle_wave(input: u64, period: u64) -> (value: f64) := {
     pos := to_f64(input % period)
     per := to_f64(identity(period))

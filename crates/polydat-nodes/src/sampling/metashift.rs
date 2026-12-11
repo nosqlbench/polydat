@@ -56,6 +56,13 @@ use polydat::numeric::permute::{lfsr_step as step, shuffle_bounded};
 /// has no value to answer for any input, so a call that leaves `size`
 /// out or writes 0 is refused when the program is built.
 ///
+/// `feedback` is the LFSR's polynomial. Left out or 0, it is the
+/// maximal polynomial for the range's width
+/// ([`feedback_for_size`]), so the default call is a permutation:
+/// `shuffle(x, size: 1000)` visits each of `[0, 1000)` once. A zero
+/// polynomial would make the step a plain shift, which reaches only
+/// part of the range.
+///
 /// Use when you need every key in a range visited exactly once without
 /// repetition and without materializing the full sequence in memory.
 /// Common patterns: generating unique primary keys for bulk inserts,
@@ -64,18 +71,51 @@ use polydat::numeric::permute::{lfsr_step as step, shuffle_bounded};
 /// (via [`feedback_for_width_and_bank`]) for independent permutation
 /// orderings across distributed workers.
 ///
-/// JIT level: P3 — every arg + return is `u64`, so the macro auto-emits
-/// `compiled_u64` with `feedback`/`size`/`min` captured by `Copy` and
-/// `jit_constants` returning `[feedback, size, min]` (the layout
-/// `JitOp::ShuffleConst` consumes).
-#[polydat::polydat_node(category = Permutation, validate = shuffle_validate)]
+/// JIT level: P3. The polynomial is resolved once, when the node is
+/// built; the `compiled_u64` override captures it with `size` and `min`
+/// by `Copy`, and the `jit_constants` override gives native code
+/// `[polynomial, size, min]` (the layout `JitOp::ShuffleConst`
+/// consumes).
+#[polydat::polydat_node(
+    category = Permutation,
+    validate = shuffle_validate,
+    compiled_u64 = shuffle_compiled,
+    jit_constants = shuffle_jit_constants,
+)]
 fn shuffle(
     input: u64,
     #[poly_default(0u64)] feedback: Const<u64>,
     size: Const<u64>,
     #[poly_default(0u64)] min: Const<u64>,
+    #[poly_const(shuffle_polynomial, from = (feedback, size))] polynomial: &u64,
 ) -> u64 {
-    shuffle_bounded(input, *feedback, *size, *min)
+    let _ = feedback;
+    shuffle_bounded(input, *polynomial, *size, *min)
+}
+
+/// The polynomial `shuffle` steps with: `feedback` as given, or, for 0,
+/// the maximal polynomial of the range's width. An empty range keeps 0;
+/// it answers its floor without stepping.
+fn shuffle_polynomial(feedback: u64, size: u64) -> u64 {
+    if feedback == 0 && size > 0 {
+        feedback_for_size(size)
+    } else {
+        feedback
+    }
+}
+
+/// `shuffle`'s closure-tier body: the resolved polynomial, `size` and
+/// `min`, captured by `Copy`.
+fn shuffle_compiled(node: &Shuffle) -> polydat::ast::CompiledU64Op {
+    let (polynomial, size, min) = (node.polynomial, node.size, node.min);
+    Box::new(move |inputs, outputs| {
+        outputs[0] = shuffle_bounded(inputs[0], polynomial, size, min);
+    })
+}
+
+/// `shuffle`'s native constants: `[polynomial, size, min]`.
+fn shuffle_jit_constants(node: &Shuffle) -> Vec<u64> {
+    vec![node.polynomial, node.size, node.min]
 }
 
 /// `shuffle`'s range, `[min, min + size)`, must be a range of `u64`

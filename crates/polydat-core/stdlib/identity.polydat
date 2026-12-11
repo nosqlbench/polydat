@@ -38,7 +38,7 @@ hashed_id(input: u64, bound: u64) -> (id: u64) := {
 // unique. Also for visit-every-element patterns (testing every
 // row in a table exactly once).
 shuffled_id(input: u64, size: u64) -> (value: u64) := {
-    value := shuffle(input, size)
+    value := shuffle(input, size: size)
 }
 
 // Bijective permutation of [0, range) via PCG cycle-walking.

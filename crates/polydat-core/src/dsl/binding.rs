@@ -729,6 +729,7 @@ impl Compiler {
                     let params = ["cond", "then", "else"].map(|name| super::call_args::Param {
                         name,
                         required: true,
+                        default: None,
                     });
                     let matched = super::call_args::match_args(
                         "if", call.span, &params, false, false, &call.args,
@@ -819,6 +820,7 @@ impl Compiler {
                         .map(|p| super::call_args::Param {
                             name: p.name,
                             required: false,
+                            default: None,
                         })
                         .collect();
                     let matched = super::call_args::match_args(

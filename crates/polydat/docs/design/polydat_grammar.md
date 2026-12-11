@@ -1003,10 +1003,13 @@ parameter of its name, and each positional argument the first parameter
 no argument has filled yet, in order. A call is refused, naming the
 callee, when it gives an argument past the parameters (unless the
 callee's last parameter repeats, as `sum`'s, `printf`'s and
-`is_one_of`'s do), a name the callee has no parameter of, a parameter
-twice, or leaves out a required parameter; a library node's optional
-parameter is left out only with every one after it. Each refusal is in
-one form:
+`assert_one_of`'s do), a name the callee has no parameter of, a
+parameter twice, or leaves out a required parameter. A library node's
+constants are positional, so an optional parameter it leaves out before
+one it gives takes its default, where the parameter has a literal one:
+`shuffle(x, size: 1000)` leaves `feedback` at its default and is
+`shuffle(x, 0, 1000)`. An optional parameter with no literal default is
+left out only with every one after it. Each refusal is in one form:
 
 ```text
 to_f64(u, 2)               # `to_f64` takes 1 argument (`input`), and got 2

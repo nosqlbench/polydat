@@ -18,7 +18,7 @@
 //
 // Example:
 //   temperature := normal_sample(input: cycle, mean: 22.0, stddev: 3.0)
-//   age := round_to_u64(clamp_f64(normal_sample(input: h, mean: 35.0, stddev: 12.0), 18.0, 90.0))
+//   age := round_u64(clamp_f64(normal_sample(input: h, mean: 35.0, stddev: 12.0), 18.0, 90.0))
 //
 // Use for: any measurement that clusters around a central value
 // with symmetric tails.
@@ -76,7 +76,7 @@ uniform_sample(input: u64, min: f64, max: f64) -> (value: f64) := {
 // cache access patterns.
 zipf_sample(input: u64, n: u64, exponent: f64) -> (value: u64) := {
     q := unit_interval(hash(input))
-    value := round_to_u64(icd_zipf(q, n, exponent))
+    value := round_u64(dist_zipf(q, n, exponent))
 }
 
 // Normal sample clamped to [min, max] and rounded to integer.
@@ -95,5 +95,5 @@ bounded_normal_int(input: u64, mean: f64, stddev: f64, min: f64, max: f64) -> (v
     q := unit_interval(hash(input))
     raw := icd_normal(q, mean, stddev)
     clamped := clamp_f64(raw, min, max)
-    value := round_to_u64(clamped)
+    value := round_u64(clamped)
 }

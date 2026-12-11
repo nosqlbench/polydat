@@ -195,6 +195,8 @@ mod source_values;
 mod spec_section_11_worked_examples;
 #[path = "spec_surface_parity.rs"]
 mod spec_surface_parity;
+#[path = "stdlib_modules.rs"]
+mod stdlib_modules;
 #[path = "string_lists.rs"]
 mod string_lists;
 #[path = "surfaces_independence.rs"]

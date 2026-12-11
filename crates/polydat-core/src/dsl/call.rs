@@ -81,6 +81,10 @@ impl Compiler {
             .map(|p| super::call_args::Param {
                 name: p.name,
                 required: p.required,
+                // An optional constant's example is its declared
+                // default, as program text (`ParamSpec::example`).
+                default: (p.slot_type.is_const() && !p.required && !p.example.is_empty())
+                    .then_some(p.example),
             })
             .collect();
         let matched = super::call_args::match_args(
@@ -116,6 +120,27 @@ impl Compiler {
                 .map_or_else(|| format!("argument {}", i + 1), |p| p.name.to_string())
         };
         let conditioned = registry::overload(&call.func).is_some_and(|o| o.conditioned());
+        // A constant the call leaves out before one it gives takes its
+        // default, compiled as if the call had written it, so every
+        // later constant keeps its position.
+        let last_given = matched.iter().rposition(Option::is_some);
+        let defaults: Vec<Option<Expr>> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match (matched.get(i), p.default) {
+                (Some(None), Some(text)) if last_given.is_some_and(|last| last > i) => {
+                    let parsed = super::lexer::lex(text).and_then(super::parser::parse_expression);
+                    Some(parsed.map_err(|e| {
+                        format!(
+                            "`{}`: the default of `{}`, {text}, does not read as a value: {e}",
+                            call.func, p.name
+                        )
+                    }))
+                    .transpose()
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<_, String>>()?;
 
         let mut wire_refs: Vec<WireRef> = Vec::new();
         let mut wire_types: Vec<PortType> = Vec::new();
@@ -123,9 +148,9 @@ impl Compiler {
         let mut const_args: Vec<ConstArg> = Vec::new();
 
         for (i, arg) in matched.iter().enumerate() {
-            let Some(expr) = *arg else {
-                // Left out: only a trailing optional parameter is
-                // (`match_args`), and its node takes its default.
+            let Some(expr) = arg.or_else(|| defaults.get(i).and_then(Option::as_ref)) else {
+                // Left out with no parameter given after it: its node
+                // takes its default.
                 continue;
             };
             let slot = slot_of(i);

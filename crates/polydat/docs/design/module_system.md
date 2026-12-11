@@ -123,6 +123,18 @@ argument (`x`), and got 2``). A formal module's every parameter is
 required; a compatibility module's may fall through to a name of the
 caller's. A call binds no more targets than the module has outputs.
 
+A formal module is closed: its body reads its parameters and its own
+bindings, tiles and producers, and nothing of the scope that calls it,
+so a call means the same thing wherever it is written. A body that
+reads any other name is refused where the module is called, naming the
+module and the name: `m(x: u64) -> (y: u64) := { y := x + cycle }`
+called as `m(5)` is ``module `m` (line 2) reads `cycle`, which is
+neither one of its parameters nor a binding of its body; a module reads
+only what its call passes it: declare `cycle` a parameter and pass
+it``. A tile's own projection elements (`@for k in 1..3`), and the
+coordinates of a producer the body binds (`@for grid` over
+`grid := for k in …`), are the body's own.
+
 A formal module's parameter is a typed slot: the argument reaches the
 body as a value of the declared type.
 

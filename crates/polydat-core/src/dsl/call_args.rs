@@ -22,6 +22,11 @@ pub(super) struct Param<'a> {
     pub(super) name: &'a str,
     /// Whether a call must give it.
     pub(super) required: bool,
+    /// The parameter's default as program text (`0`, `1.5`, `"x"`),
+    /// where it has a literal one: the value a callee whose parameters
+    /// are positional takes for it when a call leaves it out and gives
+    /// a parameter after it.
+    pub(super) default: Option<&'a str>,
 }
 
 /// The arguments of a call of `func`, at `span`, matched to `params`:
@@ -30,10 +35,12 @@ pub(super) struct Param<'a> {
 /// parameter repeats), by each further positional argument.
 ///
 /// A parameter left out before one the call gives is refused when it
-/// is required, and, for a callee whose parameters are positional
-/// (`gaps` false, a library node, whose constants are read by
-/// position), when it is optional too: the call gives every parameter
-/// up to the last it names.
+/// is required. For a callee whose parameters are positional (`gaps`
+/// false, a library node, whose constants are read by position), an
+/// optional one left out there is refused too unless it has a literal
+/// [`Param::default`], which the caller then compiles in its place:
+/// `shuffle(input, size: n)` leaves out `feedback`, whose default is
+/// `0`.
 pub(super) fn match_args<'e>(
     func: &str,
     span: Span,
@@ -115,7 +122,7 @@ pub(super) fn match_args<'e>(
                 param.name
             )));
         }
-        if !gaps && last_given.is_some_and(|last| last > i) {
+        if !gaps && param.default.is_none() && last_given.is_some_and(|last| last > i) {
             return Err(at(format!(
                 "`{func}`: `{}` is left out, and a parameter after it is given; give `{}` \
                  too, or leave out every parameter after it",
@@ -147,6 +154,7 @@ mod tests {
             .map(|n| Param {
                 name: n,
                 required: true,
+                default: None,
             })
             .collect()
     }
@@ -198,6 +206,44 @@ mod tests {
                 .unwrap()
                 .len(),
             3
+        );
+    }
+
+    /// For a positional callee, an optional parameter left out before
+    /// one the call gives is refused, unless it has a literal default,
+    /// which then fills it.
+    #[test]
+    fn a_defaulted_parameter_may_be_skipped_by_name() {
+        let ps = |default: Option<&'static str>| {
+            vec![
+                Param {
+                    name: "input",
+                    required: true,
+                    default: None,
+                },
+                Param {
+                    name: "feedback",
+                    required: false,
+                    default,
+                },
+                Param {
+                    name: "size",
+                    required: true,
+                    default: None,
+                },
+            ]
+        };
+        let args = vec![
+            Arg::Positional(lit(7)),
+            Arg::Named("size".into(), lit(1000)),
+        ];
+        let got = match_args("shuffle", span(), &ps(Some("0")), false, false, &args).unwrap();
+        assert!(got[1].is_none(), "the caller fills it from the default");
+        assert!(matches!(got[2], Some(Expr::IntLit(1000, _))));
+        assert_eq!(
+            match_args("shuffle", span(), &ps(None), false, false, &args).unwrap_err(),
+            "line 1, col 1: `shuffle`: `feedback` is left out, and a parameter after it is \
+             given; give `feedback` too, or leave out every parameter after it"
         );
     }
 }
