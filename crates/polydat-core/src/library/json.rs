@@ -20,6 +20,7 @@
 //! ```
 
 use crate::ast::{Value, ValueRef};
+use half::f16;
 use serde_json::json;
 
 // =================================================================
@@ -319,61 +320,113 @@ fn walk_json_leaves<W: std::fmt::Write>(j: &serde_json::Value, out: &mut W, firs
     }
 }
 
-/// `body_column_i32(body, "name")` — extract the named column from
-/// every row of a JSON result body, parse each as i32, and return
-/// the values as a `VecI32` wire.
-///
-/// This is the canonical capture path for tabular result data into
-/// typed-vector wires. Adapter result bodies that already serialize
-/// to `[{ "key": 1, ... }, { "key": 2, ... }, ...]`-shaped JSON can
-/// expose per-column wires for downstream readers (the recall
-/// evaluator, custom metrics, etc.) without forcing string
-/// round-trips through the metric reader.
-///
-/// Extraction rules:
-/// - Body shape `[{...}, {...}, ...]`: walks each row, looks up the
-///   column by name, reads it as i32 via `json_value_as_i32`.
-/// - Body shape `{ "rows": [...] }`: walks `rows`; same per-row
-///   extraction as above. Matches common envelope formats (Jolokia,
-///   HTTP wrappers).
-/// - Body shape `{ "key": value, ... }` (single row at top level):
-///   produces a single-element vector.
-/// - An empty array, or an envelope whose `rows` is empty, is a body
-///   with no rows, and its column is the empty vector.
-///
-/// Missing data is `None`, never a shorter list or an empty one
-/// (none_semantics.md, "Nodes that answer None"):
-/// - A `None` body, one that never arrived, is `None` (Rule 1).
-/// - A body that is not JSON, or JSON of another shape (a number, a
-///   string, an array that holds something other than rows), is
-///   `None`: it has no column to read.
-/// - A row whose column is absent, `null`, or not an integer in the
-///   i32 range makes the whole result `None`. A list silently short
-///   one entry is a wrong count everywhere downstream, which is why
-///   `str_to_vec_i32` refuses to drop one too; so
-///   `vec_set_eq_i32(body_column_i32(body, "id"), expected)` is `None`
-///   for a response that never arrived or lacks the column, never `1`.
-///
-/// `column` is a const string with no default (required workload arg).
-#[crate::polydat_node(category = Json, propagates_none)]
-fn body_column_i32(body: Value, column: crate::derive_support::Const<&str>) -> Option<Vec<i32>> {
-    match &body {
-        Value::Json(j) => extract_column_i32(j, column.0),
-        _ => None,
-    }
+// The `body_column_<t>` family: one column of a JSON result body as a
+// typed wire. `<t>` is every vector carrier, so a column of any of
+// them reaches the list nodes (`vec_len_<t>`, `vec_set_eq_<t>`, ...)
+// of its carrier, and `str`, whose column is a `vec_str`, the list of
+// strings the `vec_*_str` nodes read. A bool column has no carrier and
+// no node; `json_field` reads one row's value.
+//
+// This is the canonical capture path for tabular result data into
+// typed wires. Adapter result bodies that already serialize to
+// `[{ "key": 1, ... }, { "key": 2, ... }, ...]`-shaped JSON expose
+// per-column wires for downstream readers (the recall evaluator,
+// custom metrics, etc.) without string round-trips through the metric
+// reader.
+//
+// Extraction rules, the same for every column type (`extract_column`):
+// - Body shape `[{...}, {...}, ...]`: walks each row, looks up the
+//   column by name, and reads it as the column's type.
+// - Body shape `{ "rows": [...] }`: walks `rows`; same per-row
+//   extraction as above. Matches common envelope formats (Jolokia,
+//   HTTP wrappers).
+// - Body shape `{ "key": value, ... }` (single row at top level):
+//   produces a single-element column.
+// - An empty array, or an envelope whose `rows` is empty, is a body
+//   with no rows, and its column is the empty one.
+//
+// Missing data is `None`, never a shorter list or an empty one
+// (none_semantics.md, "Nodes that answer None"):
+// - A `None` body, one that never arrived, is `None` (Rule 1).
+// - A body that is not JSON, or JSON of another shape (a number, a
+//   string, an array that holds something other than rows), is `None`:
+//   it has no column to read.
+// - A row whose column is absent, `null`, or not a value of the
+//   column's type makes the whole result `None`. A list silently short
+//   one entry is a wrong count everywhere downstream, which is why
+//   `str_to_vec_i32` refuses to drop one too; so
+//   `vec_set_eq_i32(body_column_i32(body, "id"), expected)` is `None`
+//   for a response that never arrived or lacks the column, never `1`.
+
+/// The `body_column_<t>` node of each vector carrier `$t`, whose
+/// values `$read` reads from one JSON value. The family is defined
+/// here once; the invocation below names the carriers.
+macro_rules! body_column_nodes {
+    ($($t:ident: $read:ident, $what:literal);+ $(;)?) => { paste::paste! { $(
+        #[doc = "`body_column_" $t "(body, \"name\")` — the named column of every row of a JSON result body, each value read as " $what ", as a `vec_" $t "` wire."]
+        ///
+        /// The column is `None` when the body is `None`, is not JSON,
+        /// or is of no row shape, and when any row's value is absent,
+        /// `null`, or not a value of the column's type; a body with no
+        /// rows has the empty column. `column` is a const string with
+        /// no default.
+        #[crate::polydat_node(category = Json, propagates_none)]
+        fn [<body_column_ $t>](
+            body: Value,
+            column: crate::derive_support::Const<&str>,
+        ) -> Option<Vec<$t>> {
+            match &body {
+                Value::Json(j) => extract_column(j, column.0, $read::<$t>),
+                _ => None,
+            }
+        }
+    )+ } };
 }
 
-/// Walk a JSON value extracting `column` from every row. Handles
-/// top-level array, `{ rows: [...] }` envelope, and bare object
-/// forms — the same shapes adapter `ResultBody::to_json()` produces
-/// across CQL / HTTP / stdout drivers. `None` when any row lacks the
-/// column or holds a value that is not an i32, and when the value is
-/// of no row shape.
-fn extract_column_i32(json: &serde_json::Value, column: &str) -> Option<Vec<i32>> {
-    let rows_of = |rows: &[serde_json::Value]| -> Option<Vec<i32>> {
-        rows.iter()
-            .map(|row| json_value_as_i32(row.get(column)?))
-            .collect()
+body_column_nodes! {
+    i8: json_value_as_int, "an integer in the i8 range (a number, or a string that parses as one)";
+    i16: json_value_as_int, "an integer in the i16 range (a number, or a string that parses as one)";
+    i32: json_value_as_int, "an integer in the i32 range (a number, or a string that parses as one)";
+    i64: json_value_as_int, "an integer in the i64 range (a number, or a string that parses as one)";
+    f16: json_value_as_float, "the f16 nearest a finite number (a number, or a string that parses as one) within the f16 range";
+    f32: json_value_as_float, "the f32 nearest a finite number (a number, or a string that parses as one) within the f32 range";
+    f64: json_value_as_float, "a finite number (a number, or a string that parses as one)";
+}
+
+/// `body_column_str(body, "name")` — the named column of every row of a
+/// JSON result body, each value a string, as a `vec_str` wire.
+///
+/// A text column — names, labels, UUIDs as an adapter writes them —
+/// as one list, which the `vec_*_str` list nodes read as the numeric
+/// columns' lists are read by theirs. The body shapes and the `None`
+/// rules are `body_column_i32`'s: the column is `None` when the body is
+/// `None`, is not JSON, or is of no row shape, and when any row's value
+/// is absent, `null`, or not a string. A number is not read as its
+/// text; a body with no rows has the empty list.
+#[crate::polydat_node(category = Json, propagates_none)]
+fn body_column_str(
+    body: Value,
+    column: crate::derive_support::Const<&str>,
+) -> Option<Vec<std::sync::Arc<str>>> {
+    let Value::Json(j) = &body else {
+        return None;
+    };
+    extract_column(j, column.0, |v| v.as_str().map(std::sync::Arc::from))
+}
+
+/// Walk a JSON value extracting `column` from every row, each value
+/// read by `read`. Handles top-level array, `{ rows: [...] }`
+/// envelope, and bare object forms — the same shapes adapter
+/// `ResultBody::to_json()` produces across CQL / HTTP / stdout
+/// drivers. `None` when any row lacks the column or holds a value
+/// `read` does not read, and when the value is of no row shape.
+fn extract_column<T>(
+    json: &serde_json::Value,
+    column: &str,
+    read: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Option<Vec<T>> {
+    let rows_of = |rows: &[serde_json::Value]| -> Option<Vec<T>> {
+        rows.iter().map(|row| read(row.get(column)?)).collect()
     };
     match json {
         serde_json::Value::Array(rows) => rows_of(rows),
@@ -386,23 +439,65 @@ fn extract_column_i32(json: &serde_json::Value, column: &str) -> Option<Vec<i32>
             if let Some(serde_json::Value::Array(rows)) = obj.get("rows") {
                 return rows_of(rows);
             }
-            obj.get(column).and_then(json_value_as_i32).map(|n| vec![n])
+            obj.get(column).and_then(read).map(|n| vec![n])
         }
         _ => None,
     }
 }
 
-/// Read a JSON value as an i32: an integer number in range, or a
-/// string that parses as one. `None` for anything else: a number
-/// outside the i32 range or with a fraction, `null`, a boolean, an
-/// object or an array. A value that is not the column's integer is
-/// not read as the nearest one.
-fn json_value_as_i32(v: &serde_json::Value) -> Option<i32> {
+/// Read a JSON value as an integer of type `T`: an integer number in
+/// `T`'s range, or a string that parses as one. `None` for anything
+/// else: a number outside the range or with a fraction, `null`, a
+/// boolean, an object or an array. A value that is not the column's
+/// integer is not read as the nearest one.
+fn json_value_as_int<T: TryFrom<i64> + std::str::FromStr>(v: &serde_json::Value) -> Option<T> {
     match v {
-        serde_json::Value::Number(n) => n.as_i64().and_then(|i| i32::try_from(i).ok()),
-        serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
+        serde_json::Value::Number(n) => n.as_i64().and_then(|i| T::try_from(i).ok()),
+        serde_json::Value::String(s) => s.trim().parse::<T>().ok(),
         _ => None,
     }
+}
+
+/// A float carrier's element, narrowed from the `f64` a JSON value
+/// reads as.
+trait ColumnFloat: Sized {
+    /// The element nearest `x`, or `None` when `x` is outside the
+    /// type's finite range.
+    fn nearest(x: f64) -> Option<Self>;
+}
+
+impl ColumnFloat for f64 {
+    fn nearest(x: f64) -> Option<Self> {
+        Some(x)
+    }
+}
+
+impl ColumnFloat for f32 {
+    fn nearest(x: f64) -> Option<Self> {
+        let narrowed = x as f32;
+        narrowed.is_finite().then_some(narrowed)
+    }
+}
+
+impl ColumnFloat for f16 {
+    fn nearest(x: f64) -> Option<Self> {
+        let narrowed = f16::from_f64(x);
+        narrowed.is_finite().then_some(narrowed)
+    }
+}
+
+/// Read a JSON value as a float of type `T`: a number, or a string
+/// that parses as a finite one, narrowed to the nearest `T`. `None` for
+/// anything else: text that names no number or a non-finite one
+/// (`"NaN"`, `"inf"`), a number outside `T`'s finite range, `null`, a
+/// boolean, an object or an array.
+fn json_value_as_float<T: ColumnFloat>(v: &serde_json::Value) -> Option<T> {
+    let x = match v {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if x.is_finite() { T::nearest(x) } else { None }
 }
 
 // =================================================================

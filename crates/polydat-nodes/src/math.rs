@@ -67,6 +67,16 @@ fn f64_sub(a: f64, b: f64) -> f64 {
     a - b
 }
 
+/// `-input` over a float: its sign bit flipped, so the negation of
+/// `0.0` is `-0.0`, of `-0.0` is `0.0`, of a NaN the NaN of the other
+/// sign, and of an infinity the other infinity. Unary `-` over a float
+/// desugars to it (polydat_grammar.md §6.3), where `0.0 - x` would
+/// answer `0.0` for both zeros. Native code is one `fneg`.
+#[polydat::polydat_node(category = Math)]
+fn f64_neg(input: f64) -> f64 {
+    -input
+}
+
 #[polydat::polydat_node(category = Math, simd = "reg_mul_f64", simd_total)]
 fn f64_mul(a: f64, b: f64) -> f64 {
     a * b

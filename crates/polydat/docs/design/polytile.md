@@ -367,6 +367,11 @@ value, and the assembler reads a narrow float into it widened to `f64`
 ([type_system.md](type_system.md) §2.3), so `${x}` of the `f32` 1.5 is
 `1.5`, as the hole of an `f64` holding the same number is.
 
+A comparison, `&&` and `||` are `bool`s
+([polydat_grammar.md](polydat_grammar.md) §7), so `${x > 1}` renders
+`true` or `false` in every encoding, a JSON boolean at a JSON value
+position; `${(x > 1): u64}` renders the number `1` or `0`.
+
 ### 4.3 Contextual type
 
 Where an encoding assigns a meaning to a position, that position has an
@@ -375,7 +380,7 @@ expected type, and the hole is checked against it:
 | Encoding | Position | Expected | Rule |
 | --- | --- | --- | --- |
 | `json` | inside a string literal | text | any type renders as text, escaped |
-| `json` | value position | any JSON value | the wire's type picks the JSON form; `Str` is quoted, numbers bare, `Bool` bare, `Json` serialized, `None` is `null` |
+| `json` | value position | any JSON value | the wire's type picks the JSON form; `Str` is quoted, numbers bare, `Bool` bare, `Json` serialized, a list bare as its JSON array (a `vec_str` an array of JSON strings, `["a","b"]`), `None` is `null`, and a float JSON has no number for (NaN, `inf`, `-inf`) is `null`, alone or as a list's element |
 | `json` | object key | text | any type renders as text, escaped |
 | `csv` | field | text | any type renders as text, quoted when needed |
 | `text` | anywhere | text | display form |
@@ -419,6 +424,26 @@ compact serialization, escaped as the position requires and never
 spliced. The declaration `: str` converts by the `Json → Str` adapter
 (`json_to_str`), which gives the same text
 ([Type System](type_system.md) §3).
+
+JSON has no NaN or infinity, so a float that is one writes `null` at a
+JSON value position, raw or not, under any format and under any
+declared type but `str`, which writes the text as a JSON string, and
+`bool`, which writes the truth ([Type System](type_system.md) §3.4).
+A float list holding one writes `null` for that element:
+`{"v": ${v}}` of a `vec_f64` holding NaN and `1.5` is
+`{"v": [null,1.5]}`. `-0.0` is written `-0.0`. In a text position,
+inside a JSON string or under the `text` and `csv` encodings, the float
+writes its text, `NaN`, `inf` or `-inf`, a fine spelling there. So a
+`json` tile is a JSON document whatever floats its holes read.
+
+A list stays a list. At a JSON value position a vector or a list of
+strings is written bare, as its JSON array (`[1,2]`, `["a","b"]`), not
+quoted as text. In a text position it writes the same array as text,
+escaped or quoted as the position requires: inside a JSON string
+`"[\"a\",\"b\"]"`, in a `csv` field `"[""a"",""b""]"`. The declaration
+`: str` converts a `vec_str` by the `VecStr → Str` adapter, which gives
+the same text. A projection over a list of strings (`@for k in names`)
+binds each string, a `str`.
 
 ### 4.4 Diagnostics and strict mode
 
@@ -521,7 +546,8 @@ the partition it is; a source that is one name of the scope, written
 bare (`k in words`) or as a whole placeholder (`k in {words}`), the
 type its wire gives its values, which is the wire's own for a scalar,
 `f64` for the lanes of a float vector, `i64` for the lanes of an
-integer vector, and `dyn` for a string, whose tokens are each typed as
+integer vector, `str` for the strings of a list of strings (`vec_str`),
+and `dyn` for a string, whose tokens are each typed as
 they are read, a number as a number and a word as a string. A `dyn`
 element is encoded by the value it holds. Any other generator call is
 typed by the type its expression has in the scope.
@@ -695,8 +721,11 @@ The following laws hold, and the test suite checks them:
 A branch reads its condition, an expression of the scope like a hole's,
 for its truth, and renders its then-arm when the value is true and its
 else-arm, or nothing, when it is false. The condition takes a wire of
-any type that has a text form. One rule decides a value's truth, on
-every engine:
+any type that has a text form. Its truth is the language's one truth
+rule ([polydat_grammar.md](polydat_grammar.md) §7.2), the rule `if(…)`,
+`&&`, `||` and a comprehension predicate read a value by too, so a
+branch and `if(cond, …)` over the same value agree, on every engine.
+It is restated here:
 
 | Value | False when |
 |---|---|
@@ -705,11 +734,11 @@ every engine:
 | a number of any width, signed or not | it is zero (`0.0` and `-0.0` among them; `NaN` is true) |
 | `str` | it is `""`, `"0"` or `"false"` |
 | `bytes` | it is empty |
-| a vector of any element type | it is empty |
+| a vector of any element type, or a list of strings | it is empty |
 | `json` | it is `null`, or the boolean, number or string it holds is false by the rows above, or it is an empty array or object |
 
-Every other value is true: a non-empty array, object, byte string or
-vector is true whatever it holds, so `[0]` and `{"k": null}` are true.
+Every other value is true: a non-empty array, object, byte string,
+vector or list of strings is true whatever it holds, so `[0]` and `{"k": null}` are true.
 A `None` takes the else-arm, as it writes nothing at a hole in text
 (§4.3); Rule 1 of [None Semantics](none_semantics.md) does not make the
 whole tile `None`, because the render node takes a `None` itself.

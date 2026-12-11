@@ -123,7 +123,7 @@
 //!   selection).
 //! - [`kernel`]: the runtime: the [`Kernel`] and [`KernelProgram`]
 //!   traits, the interpreter's [`kernel::PolydatProgram`] and
-//!   [`kernel::PolydatState`], shared cells, scopes, subcontexts,
+//!   [`kernel::PolydatKernel`], shared cells, scopes, subcontexts,
 //!   traversal activation.
 //! - [`iteration`]: comprehensions, cursors, partitions, and the
 //!   coordinate algebra.
@@ -253,9 +253,6 @@ pub mod derive_support;
 // for ergonomic use in `#[polydat_node]` function signatures.
 pub use derive_support::Const;
 
-/// The slot surface of a compiled kernel: the extended API, opt-in at
-/// the import, over and above the `Kernel` trait every engine answers.
-pub use compile::SlotKernel;
 /// How much of the interpreter's graph is fused into native cones:
 /// what `Engine::Interpreter` carries.
 pub use compile::cone::JitMode;
@@ -265,6 +262,9 @@ pub use compile::select::{
     Engine, EnginePlan, EngineRegions, KernelError, NotNative, Provenance, Region, RegionKind,
     RegionNode,
 };
+/// The slot surface of a compiled kernel: the extended API, opt-in at
+/// the import, over and above the `Kernel` trait every engine answers.
+pub use compile::{SlotKernel, SlotReader};
 /// One kernel API for every engine, and the one error a write to a
 /// declared slot can fail with. `WriteError` sits beside `KernelError`
 /// at the root because they are the pair a host handles: one for

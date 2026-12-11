@@ -38,12 +38,13 @@ fn json_value_position_by_wire_type() {
     );
     assert_eq!(
         render(&src, 2, "d"),
-        "{\"n\": 6, \"f\": 0.50, \"s\": \"a \\\"q\\\" b\", \"t\": 1, \"j\": {\"k\":[1,2]}}"
+        "{\"n\": 6, \"f\": 0.50, \"s\": \"a \\\"q\\\" b\", \"t\": true, \"j\": {\"k\":[1,2]}}"
     );
-    // A `u64` truth value stays a number unless declared `bool`.
-    let src = format!("{WIRES}tile d : json := {{\"t\": ${{t: bool}}}}\n");
-    assert_eq!(render(&src, 2, "d"), "{\"t\": true}");
-    assert_eq!(render(&src, 0, "d"), "{\"t\": false}");
+    // A comparison is a `bool`, a JSON boolean, and a number when
+    // declared one.
+    let src = format!("{WIRES}tile d : json := {{\"t\": ${{t: bool}}, \"n\": ${{t: u64}}}}\n");
+    assert_eq!(render(&src, 2, "d"), "{\"t\": true, \"n\": 1}");
+    assert_eq!(render(&src, 0, "d"), "{\"t\": false, \"n\": 0}");
 }
 
 // §4.3 row: json, inside a string literal. Any type renders as escaped text.
@@ -54,7 +55,7 @@ fn json_string_position_renders_any_type_as_escaped_text() {
     );
     assert_eq!(
         render(&src, 2, "d"),
-        "{\"all\": \"6|0.5|a \\\"q\\\" b|1|{\\\"k\\\":[1,2]}\"}"
+        "{\"all\": \"6|0.5|a \\\"q\\\" b|true|{\\\"k\\\":[1,2]}\"}"
     );
 }
 
@@ -85,7 +86,7 @@ fn text_encoding_is_display_form() {
     );
     assert_eq!(
         render(&src, 2, "l"),
-        "6 0.50 a \"q\" b 1 true {\"k\":[1,2]}"
+        "6 0.50 a \"q\" b true true {\"k\":[1,2]}"
     );
 }
 

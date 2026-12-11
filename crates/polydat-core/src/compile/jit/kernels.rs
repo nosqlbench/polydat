@@ -1205,7 +1205,7 @@ macro_rules! jit_accessors {
         }
 
         /// Returns the buffer slot index for the named output, if present.
-        pub fn resolve_output(&self, name: &str) -> Option<usize> {
+        pub(crate) fn resolve_output(&self, name: &str) -> Option<usize> {
             self.core.output_map.get(name).copied()
         }
 
@@ -1219,7 +1219,7 @@ macro_rules! jit_accessors {
         /// index. Refuses a `Ref2` slot (axiom S2): read those
         /// through [`Self::get_value`].
         #[inline]
-        pub fn get_slot(&self, slot: usize) -> u64 {
+        pub(crate) fn get_slot(&self, slot: usize) -> u64 {
             if self.core.guard_slots.get(slot).copied().unwrap_or(false) {
                 panic!(
                     "slot {slot} is Ref2-colored; a raw u64 read would leak an interior \
@@ -1324,8 +1324,10 @@ macro_rules! jit_accessors {
             self.write_extern(name, value)
         }
 
-        /// [`Self::set_input`] by input index.
-        pub fn set_input_at(
+        /// [`Self::set_input`] by input index: crate-private, since an
+        /// index of another program's kernel would name another input
+        /// here. A host writes by name or through an `Assigner`.
+        pub(crate) fn set_input_at(
             &mut self,
             index: usize,
             value: crate::ast::Value,
@@ -1340,7 +1342,7 @@ macro_rules! jit_accessors {
         }
 
         /// [`Self::set_input_at`] as initialization writes it: a const's
-        /// slot is accepted (`Kernel::init_input_at`).
+        /// slot is accepted (`KernelInternals::init_input_at`).
         fn init_extern_at(
             &mut self,
             index: usize,
@@ -1687,7 +1689,7 @@ impl JitKernelRaw {
 
     /// Evaluate and return the value at the given buffer slot index.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.eval(coords);
         self.core.buffer[slot]
     }
@@ -1896,7 +1898,7 @@ impl JitKernelPushPull {
     /// that are not current. That run is one cone, so what it noted
     /// stays noted for the next guarded read of another slot.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.put_slot_coords(coords);
         self.after_write();
         self.refresh_cells();

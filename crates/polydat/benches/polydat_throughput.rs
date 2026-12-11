@@ -118,12 +118,12 @@ fn bench_p2_single_identity(c: &mut Criterion) {
     let mut kernel = asm_single_identity()
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
         .unwrap();
-    let out_slot = kernel.resolve_output("out").unwrap();
+    let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
     c.bench_function("p2/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.eval_at(&[cycle]);
-            black_box(kernel.get_slot(out_slot));
+            kernel.eval(&[cycle]);
+            black_box(kernel.word_at(0));
             cycle = cycle.wrapping_add(1);
         });
     });
@@ -135,12 +135,12 @@ fn bench_p2_identity_chain(c: &mut Criterion) {
         let mut kernel = asm_identity_chain(depth)
             .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
             .unwrap();
-        let out_slot = kernel.resolve_output("out").unwrap();
+        let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.eval_at(&[cycle]);
-                black_box(kernel.get_slot(out_slot));
+                kernel.eval(&[cycle]);
+                black_box(kernel.word_at(0));
                 cycle = cycle.wrapping_add(1);
             });
         });
@@ -154,14 +154,14 @@ fn bench_p2_wide_sum(c: &mut Criterion) {
         let mut kernel = asm_wide_sum(width)
             .compile_slots(polydat::Engine::Closures(polydat::Provenance::PushPull))
             .unwrap();
-        let out_slot = kernel.resolve_output("out").unwrap();
+        let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
         let coords: Vec<u64> = (0..width as u64).collect();
         group.bench_with_input(BenchmarkId::from_parameter(width), &width, |b, _| {
             let mut base = 0u64;
             b.iter(|| {
                 let c: Vec<u64> = coords.iter().map(|x| x.wrapping_add(base)).collect();
-                kernel.eval_at(&c);
-                black_box(kernel.get_slot(out_slot));
+                kernel.eval(&c);
+                black_box(kernel.word_at(0));
                 base = base.wrapping_add(1);
             });
         });
@@ -178,12 +178,12 @@ fn bench_p3_single_identity(c: &mut Criterion) {
     let mut kernel = asm_single_identity()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
-    let out_slot = kernel.resolve_output("out").unwrap();
+    let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
     c.bench_function("p3/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.eval_at(&[cycle]);
-            black_box(kernel.get_slot(out_slot));
+            kernel.eval(&[cycle]);
+            black_box(kernel.word_at(0));
             cycle = cycle.wrapping_add(1);
         });
     });
@@ -196,12 +196,12 @@ fn bench_p3_identity_chain(c: &mut Criterion) {
         let mut kernel = asm_identity_chain(depth)
             .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
             .unwrap();
-        let out_slot = kernel.resolve_output("out").unwrap();
+        let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.eval_at(&[cycle]);
-                black_box(kernel.get_slot(out_slot));
+                kernel.eval(&[cycle]);
+                black_box(kernel.word_at(0));
                 cycle = cycle.wrapping_add(1);
             });
         });
@@ -219,12 +219,12 @@ fn bench_hybrid_single_identity(c: &mut Criterion) {
     let mut kernel = asm_single_identity()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .unwrap();
-    let out_slot = kernel.resolve_output("out").unwrap();
+    let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
     c.bench_function("hybrid/single_identity", |b| {
         let mut cycle = 0u64;
         b.iter(|| {
-            kernel.eval_at(&[cycle]);
-            black_box(kernel.get_slot(out_slot));
+            kernel.eval(&[cycle]);
+            black_box(kernel.word_at(0));
             cycle = cycle.wrapping_add(1);
         });
     });
@@ -236,12 +236,12 @@ fn bench_hybrid_identity_chain(c: &mut Criterion) {
         let mut kernel = asm_identity_chain(depth)
             .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
             .unwrap();
-        let out_slot = kernel.resolve_output("out").unwrap();
+        let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             let mut cycle = 0u64;
             b.iter(|| {
-                kernel.eval_at(&[cycle]);
-                black_box(kernel.get_slot(out_slot));
+                kernel.eval(&[cycle]);
+                black_box(kernel.word_at(0));
                 cycle = cycle.wrapping_add(1);
             });
         });
@@ -278,36 +278,21 @@ fn asm_hash_chain(depth: usize) -> PolydatAssembler {
 fn bench_invalidation_strategy(c: &mut Criterion) {
     let mut group = c.benchmark_group("invalidation");
     for depth in [5, 20, 50] {
-        let kernel = asm_hash_chain(depth).compile().unwrap();
-        let program = kernel.into_program();
+        let mut kernel = asm_hash_chain(depth).compile().unwrap();
 
-        // Engine 1: Dependent List
+        // The dependent lists, the interpreter kernel's own state. The
+        // provenance scan it is measured against is crate-private, and
+        // its measurement is `polydat-core`'s ignored test
+        // `provscan_tests::invalidation_strategies`.
         group.bench_with_input(BenchmarkId::new("dependent_list", depth), &depth, |b, _| {
-            let mut state = program.create_state();
             let mut cycle = 0u64;
             b.iter(|| {
-                state.set_inputs(&[cycle]);
-                state.pull(&program, "out");
+                kernel.set_inputs(&[cycle]);
+                kernel.pull_ref("out");
                 black_box(());
                 cycle = cycle.wrapping_add(1);
             });
         });
-
-        // Engine 2: Provenance Scan
-        group.bench_with_input(
-            BenchmarkId::new("provenance_scan", depth),
-            &depth,
-            |b, _| {
-                let mut state = program.create_provscan_state();
-                let mut cycle = 0u64;
-                b.iter(|| {
-                    state.set_inputs(&[cycle]);
-                    state.pull(&program, "out");
-                    black_box(());
-                    cycle = cycle.wrapping_add(1);
-                });
-            },
-        );
     }
     group.finish();
 }

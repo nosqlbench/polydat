@@ -182,9 +182,16 @@ fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
         k.set_inputs(&[3, 4]);
         for name in ["n", "f", "m", "t"] {
             let output = k.output(name).expect("an output");
-            assert_eq!(Some(output.index()), k.output_index(name), "{engine}");
+            assert_eq!(
+                k.output_names().get(output.index()).map(String::as_str),
+                Some(name),
+                "{engine}"
+            );
             assert_eq!(Some(output.port_type()), k.output_type(name), "{engine}");
-            assert_eq!(k.pull_at(output.index()), k.pull(name), "{engine}: {name}");
+            let by_position = polydat::kernel::Accessor::bind(&mut *k, &[name])
+                .expect("an output")
+                .read_at(0);
+            assert_eq!(by_position, k.pull(name), "{engine}: {name}");
         }
         assert_eq!(
             k.output("f").expect("an output").port_type(),

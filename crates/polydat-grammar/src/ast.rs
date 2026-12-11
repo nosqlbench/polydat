@@ -710,7 +710,8 @@ pub enum Expr {
     /// Desugared by the compiler into the equivalent function call.
     BinOp(Box<Expr>, BinOpKind, Box<Expr>),
     /// Unary negation: `-x`.
-    /// Desugared to `f64_sub(0.0, x)`.
+    /// Desugared by the operand's family (polydat_grammar.md §6.3):
+    /// `i64_neg(x)` over an integer, `f64_neg(x)` over a float.
     UnaryNeg(Box<Expr>, Span),
     /// Unary bitwise NOT: `!x`.
     /// Desugared to `u64_not(x)`.
@@ -737,53 +738,63 @@ pub enum Expr {
     For(Box<ForSource>),
 }
 
-/// Binary arithmetic operator kind.
+/// Binary operator kind.
+///
+/// An arithmetic, bitwise or comparison operator desugars to the node of
+/// its operands' family (polydat_grammar.md §6.2): the `u64_*` node over
+/// unsigned integers and `bool`s, the `i64_*` node over integers `i64`
+/// holds with one of them signed, the `f64_*` node beside a float.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOpKind {
-    /// `+` — desugars to `u64_add` or `f64_add` based on operand types
+    /// `+` — `u64_add`, `i64_add` or `f64_add`, by the operands'
+    /// family; `str_concat` beside a `str`
     Add,
-    /// `-` — desugars to `u64_sub` or `f64_sub` based on operand types
+    /// `-` — `u64_sub`, `i64_sub` or `f64_sub`, by the operands' family
     Sub,
-    /// `*` — desugars to `u64_mul` or `f64_mul` based on operand types
+    /// `*` — `u64_mul`, `i64_mul` or `f64_mul`, by the operands' family
     Mul,
-    /// `/` — desugars to `u64_div` or `f64_div` based on operand types
+    /// `/` — `u64_div`, `i64_div` or `f64_div`, by the operands' family
     Div,
-    /// `%` — desugars to `u64_mod` or `f64_mod` based on operand types
+    /// `%` — `u64_mod`, `i64_mod` or `f64_mod`, by the operands' family
     Mod,
     /// `**` — desugars to `pow(a, b)` (always f64)
     Pow,
-    /// `&` — desugars to `u64_and(a, b)`
+    /// `&` — `u64_and` or `i64_and`, by the operands' family;
+    /// `bool_and` between two `bool`s
     BitAnd,
-    /// `|` — desugars to `u64_or(a, b)`
+    /// `|` — `u64_or` or `i64_or`, by the operands' family; `bool_or`
+    /// between two `bool`s
     BitOr,
-    /// `^` — desugars to `u64_xor(a, b)`
+    /// `^` — `u64_xor` or `i64_xor`, by the operands' family;
+    /// `bool_xor` between two `bool`s
     BitXor,
-    /// `<<` — desugars to `u64_shl(a, b)`
+    /// `<<` — `u64_shl` or `i64_shl`, by the family of the value shifted
     Shl,
-    /// `>>` — desugars to `u64_shr(a, b)`
+    /// `>>` — `u64_shr` (logical) or `i64_shr` (arithmetic), by the
+    /// family of the value shifted
     Shr,
-    /// `==` — desugars to `u64_eq` / `f64_eq`. Output type is `u64`
-    /// (0 = false, 1 = true).
+    /// `==` — `u64_eq`, `i64_eq`, `f64_eq` or `str_eq`; `bool_eq`
+    /// between two `bool`s. Output type is `bool`.
     Eq,
-    /// `!=` — desugars to `u64_ne` / `f64_ne`. Output type is `u64`.
+    /// `!=` — `u64_ne`, `i64_ne`, `f64_ne` or `str_ne`; `bool_xor`
+    /// between two `bool`s. Output type is `bool`.
     Ne,
-    /// `<` — desugars to `u64_lt` / `f64_lt`. Output type is `u64`.
+    /// `<` — `u64_lt`, `i64_lt` or `f64_lt`. Output type is `bool`.
     Lt,
-    /// `>` — desugars to `u64_gt` / `f64_gt`. Output type is `u64`.
+    /// `>` — `u64_gt`, `i64_gt` or `f64_gt`. Output type is `bool`.
     Gt,
-    /// `<=` — desugars to `u64_le` / `f64_le`. Output type is `u64`.
+    /// `<=` — `u64_le`, `i64_le` or `f64_le`. Output type is `bool`.
     Le,
-    /// `>=` — desugars to `u64_ge` / `f64_ge`. Output type is `u64`.
+    /// `>=` — `u64_ge`, `i64_ge` or `f64_ge`. Output type is `bool`.
     Ge,
-    /// `&&` — eager logical-and (polydat_grammar.md §7). Desugars to
-    /// `u64_and(a != 0, b != 0)`: both operands evaluate, each is
-    /// normalised to truthiness (`0`/`1`), and the bitwise-and of two
-    /// truthiness values is logical-and. Output type is `u64` (`0`/`1`).
-    /// Lowest precedence, below comparison.
+    /// `&&` — eager logical-and (polydat_grammar.md §7): both operands
+    /// evaluate, each is read for its truth, a `bool`, by the one truth
+    /// rule (§7.2), and the two are combined by `bool_and`. Output type
+    /// is `bool`. Lowest precedence, below comparison.
     And,
-    /// `||` — eager logical-or (polydat_grammar.md §7). Desugars to
-    /// `u64_or(a != 0, b != 0)`. Output type is `u64` (`0`/`1`). Binds
-    /// looser than `&&`.
+    /// `||` — eager logical-or (polydat_grammar.md §7): `bool_or` of the
+    /// two operands' truths, read as for `&&`. Output type is `bool`.
+    /// Binds looser than `&&`.
     Or,
 }
 

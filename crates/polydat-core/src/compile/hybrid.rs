@@ -713,7 +713,7 @@ impl HybridKernelRaw {
 
     /// Eval all steps and return the value at `slot`.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.eval(coords);
         self.core.buffer[slot]
@@ -789,7 +789,7 @@ impl HybridKernelPull {
     /// since every step last ran, the slot is current and nothing
     /// runs. Otherwise run ALL steps (no per-step skip).
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.put_slot_coords(coords);
         if !self.force_run
@@ -923,7 +923,7 @@ impl HybridKernelPushPull {
 
     /// Cone guard + push-side skip: the full optimization.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.put_slot_coords(coords);
         if !self.force_run
@@ -1640,21 +1640,22 @@ struct GraphView<'a> {
 }
 
 impl GraphView<'_> {
-    /// The type of the wire feeding each input port of node `node_idx`,
+    /// The type each input port of node `node_idx` reads its wire as,
     /// in port order: an input's declared type, or the producing
-    /// port's.
+    /// port's, or the port's own where the wire reaches it through a
+    /// free widening (`assembly::read_type`).
     fn wire_types(&self, node_idx: usize) -> Vec<crate::ast::PortType> {
-        self.wiring[node_idx]
-            .iter()
-            .map(|src| match src {
+        crate::compile::assembly::read_types_of(
+            self.nodes[node_idx].as_ref(),
+            self.wiring[node_idx].iter().map(|src| match src {
                 WireSource::Input(c) => self
                     .input_types
                     .get(*c)
                     .copied()
                     .unwrap_or(crate::ast::PortType::U64),
                 WireSource::NodeOutput(j, p) => self.nodes[*j].meta().outs[*p].typ,
-            })
-            .collect()
+            }),
+        )
     }
 }
 
@@ -1906,7 +1907,7 @@ fn build_pushpull_from_steps(
             all_ran: false,
             clean: vec![false; step_count],
             use_clean: true,
-            plan: std::sync::Arc::new(plan),
+            plan: std::sync::Arc::new(plan.without_constants(&constants)),
             volatile: volatile.into(),
             guarded: guarded.into(),
             slot_step: slot_step.into(),

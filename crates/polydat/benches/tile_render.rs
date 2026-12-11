@@ -134,20 +134,14 @@ fn bench_case(c: &mut Criterion, case: &str, src: &str, outputs: &[&str]) {
     let mut p1_asm = assembler(src);
     p1_asm.set_jit_mode(JitMode::Off);
     let mut p1 = p1_asm.compile().expect("P1 compilation must succeed");
-    let p1_outputs: Vec<usize> = outputs
-        .iter()
-        .map(|name| {
-            p1.program()
-                .output_index(name)
-                .expect("P1 output must resolve")
-        })
-        .collect();
+    let mut p1 = polydat::kernel::Accessor::bind(&mut p1 as &mut dyn polydat::Kernel, outputs)
+        .expect("P1 output must resolve");
     group.bench_function("p1_interpreter", |b| {
         let mut cycle = 1u64;
         b.iter(|| {
-            p1.set_inputs(&[cycle]);
-            for &output in &p1_outputs {
-                black_box(weight(p1.pull_ref_at(output)));
+            p1.kernel().set_inputs(&[cycle]);
+            for position in 0..outputs.len() {
+                black_box(weight(&p1.read_at(position)));
             }
             cycle = cycle.wrapping_add(1);
         });

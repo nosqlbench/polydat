@@ -281,7 +281,7 @@ pub fn compile_polydat(source: &str) -> Result<Box<dyn crate::Kernel>, crate::Ke
 /// This is the carve-out from the rule that kernels are used through
 /// the [`Kernel`](crate::Kernel) trait, and it is narrow on purpose:
 /// the concrete type carries the interpreter's implementation detail
-/// (`program()`, `lookup()`, `state()`, `build_subscope()`, the
+/// (`program()`, `lookup()`, `build_subscope()`, the
 /// constant and wire readers), which a test asserting on that detail
 /// and a diagnostic reporting it both need and nothing else should
 /// reach for. Driving a kernel — coordinates, externs, cursors,
@@ -794,6 +794,365 @@ fn eval_const_expr_uncached(
     }
 }
 
+/// The literal that is exactly `value` where it stands, at `span`:
+/// `None` where it has none, and the operand is an `extern` of its type.
+///
+/// A `u64` is an integer literal and an `f64` (an infinity, a NaN and
+/// `-0.0` among them) a float literal holding its bits, wherever they
+/// stand. A string is a string literal in a constant parameter, which
+/// takes the literal as written, and elsewhere only when it holds no
+/// brace, since a string literal in a wire position reads a brace as
+/// interpolation. A `bool`, an `i64`, JSON, a vector, bytes and every
+/// other value have no literal that is exactly them in a call's
+/// argument.
+fn operand_literal(value: &crate::ast::Value, in_const: bool, span: lexer::Span) -> Option<Expr> {
+    use crate::ast::Value;
+    match value {
+        Value::U64(n) => Some(Expr::IntLit(*n, span)),
+        Value::F64(x) => Some(Expr::FloatLit(*x, span)),
+        Value::Str(s) if in_const || !s.contains('{') => Some(Expr::StringLit(s.to_string(), span)),
+        _ => None,
+    }
+}
+
+/// `expr` with each name of `operands` that has a literal where it
+/// stands ([`operand_literal`]) replaced by it, the names replaced
+/// recorded in `replaced`. `in_const` is whether `expr` is an argument
+/// in a constant parameter of the call it is passed to.
+fn substitute_operands<'a>(
+    expr: &mut Expr,
+    operands: &std::collections::HashMap<&'a str, &crate::ast::Value>,
+    in_const: bool,
+    replaced: &mut HashSet<&'a str>,
+) {
+    if let Expr::Ident(name, span) = &*expr
+        && let Some((&key, value)) = operands.get_key_value(name.as_str())
+    {
+        if let Some(literal) = operand_literal(value, in_const, *span) {
+            replaced.insert(key);
+            *expr = literal;
+        }
+        return;
+    }
+    match expr {
+        Expr::ArrayLit(items, _) => {
+            for item in items {
+                substitute_operands(item, operands, false, replaced);
+            }
+        }
+        Expr::Call(call) => {
+            let sig = super::registry::lookup(&call.func);
+            for (i, arg) in call.args.iter_mut().enumerate() {
+                let constant = sig
+                    .and_then(|s| s.params.get(i))
+                    .is_some_and(|p| p.slot_type.is_const());
+                match arg {
+                    Arg::Positional(e) | Arg::Named(_, e) => {
+                        substitute_operands(e, operands, constant, replaced)
+                    }
+                }
+            }
+        }
+        Expr::BinOp(l, _, r) => {
+            substitute_operands(l, operands, false, replaced);
+            substitute_operands(r, operands, false, replaced);
+        }
+        Expr::UnaryNeg(e, _) | Expr::UnaryBitNot(e, _) | Expr::Cast(e, _, _) => {
+            substitute_operands(e, operands, false, replaced)
+        }
+        Expr::Ident(..)
+        | Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::StringLit(..)
+        | Expr::FieldAccess { .. }
+        | Expr::For(_) => {}
+    }
+}
+
+/// What [`eval_bound_expr_for`] keeps for an expression and its
+/// operands' values.
+#[derive(Clone)]
+enum BoundEntry {
+    /// The value of an expression whose operands are all literals,
+    /// folded when it was built.
+    Folded(crate::ast::Value),
+    /// The program of an expression with `extern` operands, which each
+    /// evaluator holds a kernel over ([`BoundKernels`]), and the
+    /// positions of those operands among the expression's.
+    Program {
+        program: std::sync::Arc<crate::kernel::PolydatProgram>,
+        externs: Vec<usize>,
+    },
+}
+
+/// An evaluator's own state of [`eval_bound_expr_for`] for one key of
+/// [`BOUND_EXPR_CACHE`]: the folded value of an expression whose
+/// operands are all literals, or a kernel over the program of one with
+/// `extern` operands, held across evaluations so each evaluation only
+/// writes its operands and pulls.
+enum BoundLocal {
+    /// The folded value.
+    Folded(crate::ast::Value),
+    /// The kernel, and each `extern` operand's position among the
+    /// expression's operands with the kernel's input index it writes.
+    Kernel {
+        kernel: Box<PolydatKernel>,
+        externs: Vec<(usize, usize)>,
+    },
+}
+
+/// The kernels an evaluator of bound expressions keeps between
+/// evaluations ([`eval_bound_expr_for`]): one over each program with
+/// `extern` operands it has evaluated, and the folded value of each
+/// expression whose operands are all literals, so an evaluation builds
+/// nothing and only writes its operands and pulls. A comprehension
+/// predicate holds one
+/// ([`CompiledPredicate`](crate::iteration::comprehension::predicate::CompiledPredicate)).
+///
+/// Its kernels are its own: a clone starts with none, and two threads
+/// evaluating through one share it, each taking a kernel out while it
+/// evaluates. Bounded as the process's caches are.
+#[derive(Default)]
+pub struct BoundKernels {
+    table: std::sync::Mutex<std::collections::HashMap<String, BoundLocal>>,
+}
+
+impl BoundKernels {
+    /// No kernel yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Clone for BoundKernels {
+    /// A clone keeps no kernel of the original's: each evaluator's
+    /// kernels are its own.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for BoundKernels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let held = self.table.lock().map(|t| t.len()).unwrap_or(0);
+        f.debug_struct("BoundKernels").field("held", &held).finish()
+    }
+}
+
+/// Cache of [`eval_bound_expr_for`]: keyed by the expression's text and
+/// each operand's value where it may be a literal, exactly (an `f64` by
+/// its bits), or its type where it is an `extern`. Bounded as
+/// [`CONST_EXPR_CACHE`] is.
+static BOUND_EXPR_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, BoundEntry>>,
+> = std::sync::OnceLock::new();
+
+/// Evaluate an expression whose whole operands are bound to values
+/// ([`crate::kernel::interp::bind_operands`]), charging its compile, when
+/// there is one, to `ledger`: what a comprehension predicate's
+/// expression (`where f64_add({x}, 0.5) > 2`) goes through.
+///
+/// No value is written into the expression's text, so each reaches the
+/// expression as it is (comprehension_forms.md §3.1.5). The expression
+/// is parsed as the program `out := <text>`, and each operand's name in
+/// it is replaced, in the parsed program, by the literal that is
+/// exactly its value where it stands, or, where none is, declared an
+/// `extern` of the value's type and written before the program is
+/// evaluated (`operand_literal`). So an infinity, a NaN, `-0.0`, a
+/// string holding quotes or braces, a `bool`, an `i64`, JSON, a vector
+/// and bytes each reach a call as themselves. A literal operand's value
+/// is known when the program is built, so a `u64`, an `f64` and a
+/// string stand in a constant parameter (`regex_match(s, {pattern})`);
+/// an `extern` operand's is not, and a constant parameter refuses it as
+/// it refuses any value not known then.
+///
+/// An expression with no operand is [`eval_const_expr_for`]. A program
+/// is built once per process for each text and operand values (each
+/// `extern` by its type), and the result of one with only literal
+/// operands is kept, as [`eval_const_expr_for`] keeps it. `kernels`
+/// holds the evaluator's own kernel over each program with `extern`
+/// operands ([`BoundKernels`]), so a later evaluation writes each
+/// `extern` operand (a write, whatever the value it replaces) and pulls
+/// the result, and builds nothing.
+pub fn eval_bound_expr_for(
+    bound: &crate::kernel::interp::BoundOperands,
+    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+    kernels: &BoundKernels,
+) -> Result<crate::ast::Value, EmbeddingError> {
+    use crate::ast::Value;
+    use std::fmt::Write as _;
+    if bound.operands.is_empty() {
+        return eval_const_expr_for(&bound.text, ledger);
+    }
+    // Each operand's name is in the text, in order, so its tag follows
+    // the text in the same order.
+    let mut key = String::with_capacity(bound.text.len() + 24 * bound.operands.len());
+    key.push_str(&bound.text);
+    for (_, value) in &bound.operands {
+        key.push('\0');
+        let _ = match value {
+            Value::U64(n) => write!(key, "u{n}"),
+            Value::F64(x) => write!(key, "f{:016x}", x.to_bits()),
+            Value::Str(s) => write!(key, "s{}:{s}", s.len()),
+            other => write!(key, "x{}", other.port_type().to_keyword()),
+        };
+    }
+    // The evaluator's own entry. A kernel is taken out while it
+    // evaluates, so a panic drops it rather than keeping a kernel in an
+    // unknown state, another thread evaluating the same expression
+    // builds its own, and a node that evaluates another expression
+    // finds the table free.
+    let local = kernels
+        .table
+        .lock()
+        .ok()
+        .and_then(|mut table| match table.get(&key) {
+            Some(BoundLocal::Folded(value)) => Some(Ok(value.clone())),
+            Some(BoundLocal::Kernel { .. }) => table.remove(&key).map(Err),
+            None => None,
+        });
+    let local = match local {
+        Some(Ok(value)) => return Ok(value),
+        Some(Err(local)) => Some(local),
+        None => None,
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<(Value, BoundLocal), EmbeddingError> {
+            let (mut kernel, externs) = match local {
+                Some(BoundLocal::Kernel { kernel, externs }) => (kernel, externs),
+                Some(BoundLocal::Folded(_)) => unreachable!("a folded value is returned above"),
+                None => match bound_entry(&key, bound, ledger)? {
+                    BoundEntry::Folded(value) => {
+                        return Ok((value.clone(), BoundLocal::Folded(value)));
+                    }
+                    BoundEntry::Program { program, externs } => {
+                        let kernel = Box::new(PolydatKernel::from_program(program));
+                        let externs = externs
+                            .into_iter()
+                            .map(|i| {
+                                let name = &bound.operands[i].0;
+                                let index =
+                                    kernel.program().find_input(name).unwrap_or_else(|| {
+                                        unreachable!("the program declares the extern `{name}`")
+                                    });
+                                (i, index)
+                            })
+                            .collect();
+                        (kernel, externs)
+                    }
+                },
+            };
+            for &(i, index) in &externs {
+                kernel
+                    .set_input_at(index, bound.operands[i].1.clone())
+                    .map_err(|e| EmbeddingError::Parse {
+                        source: bound.text.clone(),
+                        message: e.to_string(),
+                        position: None,
+                    })?;
+            }
+            let value = kernel.pull_ref("out").clone();
+            Ok((value, BoundLocal::Kernel { kernel, externs }))
+        },
+    ));
+    match result {
+        Ok(Ok((value, local))) => {
+            if let Ok(mut table) = kernels.table.lock() {
+                if table.len() >= CONST_EXPR_CACHE_CAP {
+                    table.clear();
+                }
+                table.insert(key, local);
+            }
+            Ok(value)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(payload) => Err(EmbeddingError::NodeEvalPanic {
+            node_name: "(unknown)".to_string(),
+            message: panic_payload_message(&payload),
+            source: bound.text.clone(),
+        }),
+    }
+}
+
+/// The process's [`BoundEntry`] for `key`, built and kept when it has
+/// none.
+fn bound_entry(
+    key: &str,
+    bound: &crate::kernel::interp::BoundOperands,
+    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+) -> Result<BoundEntry, EmbeddingError> {
+    let cache =
+        BOUND_EXPR_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(entry) = cache.lock().ok().and_then(|map| map.get(key).cloned()) {
+        return Ok(entry);
+    }
+    let entry = build_bound_expr(bound, ledger)?;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= CONST_EXPR_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(key.to_string(), entry.clone());
+    }
+    Ok(entry)
+}
+
+/// Build the program of [`eval_bound_expr_for`]: the literal operands
+/// substituted in the parsed program, and an `extern` declared for each
+/// other.
+fn build_bound_expr(
+    bound: &crate::kernel::interp::BoundOperands,
+    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+) -> Result<BoundEntry, EmbeddingError> {
+    let text = format!("\nout := {}", bound.text);
+    let fail = |e: crate::KernelError| classify_compile_error(&bound.text, e);
+    let tokens = lexer::lex(&text).map_err(|e| fail(crate::KernelError::Source(e)))?;
+    let mut ast = parser::parse(tokens).map_err(|e| fail(crate::KernelError::Source(e)))?;
+    let operands: std::collections::HashMap<&str, &crate::ast::Value> = bound
+        .operands
+        .iter()
+        .map(|(n, v)| (n.as_str(), v))
+        .collect();
+    let mut replaced = HashSet::new();
+    for statement in &mut ast.statements {
+        if let Statement::Binding(binding) = statement {
+            substitute_operands(&mut binding.value, &operands, false, &mut replaced);
+        }
+    }
+    let externs: Vec<usize> = (0..bound.operands.len())
+        .filter(|&i| !replaced.contains(bound.operands[i].0.as_str()))
+        .collect();
+    let at = lexer::Span { line: 1, col: 1 };
+    let declarations = externs.iter().map(|&i| {
+        let (name, value) = &bound.operands[i];
+        Statement::ExternPort(ExternPort {
+            name: name.clone(),
+            typ: value.port_type().to_keyword().to_string(),
+            default: None,
+            span: at,
+        })
+    });
+    ast.statements.splice(0..0, declarations);
+    let options = CompileOptions {
+        ledger: Some(ledger.clone()),
+        ..CompileOptions::default()
+    };
+    let kernel = compile_ast_interpreter_with_options(&ast, &text, &options, None).map_err(fail)?;
+    if externs.is_empty() {
+        return kernel
+            .get_constant("out")
+            .cloned()
+            .map(BoundEntry::Folded)
+            .ok_or_else(|| EmbeddingError::LifecycleMismatch {
+                source: bound.text.clone(),
+                dynamic_inputs: kernel.input_names(),
+            });
+    }
+    Ok(BoundEntry::Program {
+        program: kernel.into_program(),
+        externs,
+    })
+}
+
 /// Classify a compile failure into a typed [`EmbeddingError`].
 ///
 /// The assembler's own errors are structured, so the fields are
@@ -1181,96 +1540,117 @@ impl<'a> SlotLiteral<'a> {
     }
 
     /// This literal as a value of `ty`, in the type's carrier
-    /// (type_system.md §2.1), for a slot declaring `ty` to start with.
+    /// (type_system.md §2.1), for a slot declaring `ty` to start with:
+    /// the one rule of a starting value written as a literal, for an
+    /// `extern` default, a `shared` initializer and a `name=value`
+    /// assignment (which the CLI writes as a string literal default).
     ///
     /// - An integer literal is a value of every integer type: `u64`
     ///   storage for an unsigned one up to `u64`, `i64` storage for a
     ///   signed one up to `i64`, and the 128-bit carriers for `u128` and
-    ///   `i128`. Whether it fits a narrow type (`256` for a `u8`) is the
-    ///   question of the slot's write rule (`WriteError::admit`), which
-    ///   the assembly asks of every input's default; a number no carrier
-    ///   of the type holds (`-1` for any unsigned type) is refused here.
+    ///   `i128`.
     /// - An integer or a float literal is a value of every float type:
     ///   an `f64` as written, converted to an `f32` or `f16` as
-    ///   `convert::to_port` converts an `f64`.
-    /// - A string literal is a `str`, `true` and `false` a `bool`.
+    ///   `convert::to_port` converts an `f64`, to the nearest value of
+    ///   the type, a float being approximate by nature.
+    /// - A string literal is a `str`, and is converted to any other type
+    ///   by the catalog's adapter from `str` (`convert::to_port`), as
+    ///   text a host writes is: `"5"` for a `u64` is `5`, and text that
+    ///   spells no value of the type is refused in the adapter's words.
+    /// - `true` and `false` are a `bool`.
     /// - A `dyn` slot takes the literal in its own type: a non-negative
-    ///   integer as a `u64`, a float as an `f64`.
+    ///   integer as a `u64`, a float as an `f64`, text as a `str`.
     ///
-    /// A float literal is no value of an integer type, and a string
-    /// literal is converted to another type only by
-    /// [`evaluate_default_expr`], for a default.
-    fn value_of(self, ty: crate::ast::PortType) -> Result<crate::ast::Value, String> {
+    /// A number outside the type's range is
+    /// [`StartRefusal::OutOfRange`], in the form it was written: `256`
+    /// for a `u8`, `-1` for a `u64`, `1e300` or `"1e300"` for an `f32`.
+    /// A float literal is no value of an integer type, a number is no
+    /// value of `str` or `bool`, and `true` and `false` are no value of
+    /// any type but `bool` and `dyn`.
+    fn value_of(self, ty: crate::ast::PortType) -> Result<crate::ast::Value, StartRefusal> {
         use crate::ast::{Bits128, PortType as P, Value};
-        let outside = |n: i128| format!("value {n} is outside the range of {ty}");
+        use crate::kernel::RefusedValue;
+        let other = |text: String| Err(StartRefusal::Other(text));
+        // A number outside the type's range, as written.
+        let outside = match self {
+            Self::Int(n) => RefusedValue::outside(&Value::I128(Bits128::from_i128(n)), ty)
+                .map(|_| RefusedValue::Integer(n)),
+            Self::Float(x) if matches!(ty, P::F64 | P::F32 | P::F16) => {
+                RefusedValue::outside(&Value::F64(x), ty)
+            }
+            _ => None,
+        };
+        if let Some(given) = outside {
+            return Err(StartRefusal::OutOfRange(given));
+        }
+        let float = |x: f64| {
+            crate::convert::to_port(Value::F64(x), ty).map_err(|e| StartRefusal::Other(e.reason()))
+        };
         match (self, ty) {
-            (Self::Int(n), P::U8 | P::U16 | P::U32 | P::U64) => {
-                u64::try_from(n).map(Value::U64).map_err(|_| outside(n))
-            }
-            (Self::Int(n), P::I8 | P::I16 | P::I32 | P::I64) => {
-                i64::try_from(n).map(Value::I64).map_err(|_| outside(n))
-            }
-            (Self::Int(n), P::U128) => u128::try_from(n)
-                .map(|v| Value::U128(Bits128::from_u128(v)))
-                .map_err(|_| outside(n)),
+            // Each in the type's range, as the test above holds.
+            (Self::Int(n), P::U8 | P::U16 | P::U32 | P::U64) => Ok(Value::U64(n as u64)),
+            (Self::Int(n), P::I8 | P::I16 | P::I32 | P::I64) => Ok(Value::I64(n as i64)),
+            (Self::Int(n), P::U128) => Ok(Value::U128(Bits128::from_u128(n as u128))),
             (Self::Int(n), P::I128) => Ok(Value::I128(Bits128::from_i128(n))),
-            (Self::Int(n), P::F64 | P::F32 | P::F16) => {
-                float_value(n as f64, ty).map_err(|_| outside(n))
-            }
-            (Self::Float(x), P::F64 | P::F32 | P::F16) => float_value(x, ty),
+            (Self::Int(n), P::F64 | P::F32 | P::F16) => float(n as f64),
+            (Self::Float(x), P::F64 | P::F32 | P::F16) => float(x),
             (Self::Str(s), P::Str | P::Dyn) => Ok(Value::Str(s.into())),
+            (Self::Str(s), _) => {
+                crate::convert::to_port(Value::Str(s.into()), ty).map_err(|e| match e.refusal {
+                    crate::convert::ConvertRefusal::OutOfRange(given) => {
+                        StartRefusal::OutOfRange(given)
+                    }
+                    crate::convert::ConvertRefusal::Failed(_) => StartRefusal::Other(e.to_string()),
+                })
+            }
             (Self::Bool(b), P::Bool | P::Dyn) => Ok(Value::Bool(b)),
-            (Self::Int(n), P::Dyn) => u64::try_from(n).map(Value::U64).map_err(|_| {
-                format!(
+            (Self::Int(n), P::Dyn) => u64::try_from(n).map(Value::U64).or_else(|_| {
+                other(format!(
                     "a `dyn` slot takes a literal in its own type, and {n} is no `u64`; \
                      declare the slot `i64` for a negative integer"
-                )
+                ))
             }),
             (Self::Float(x), P::Dyn) => Ok(Value::F64(x)),
-            _ => Err(format!("{} is not a value of type {ty}", self.kind())),
+            _ => other(format!("{} is not a value of type {ty}", self.kind())),
         }
     }
 }
 
-/// The `f64` `x` as a value of the float type `ty`, in its carrier: the
-/// `f64` itself, or the `f32` or `f16` bit pattern `convert::to_port`
-/// converts it to. A finite literal the narrow type rounds to an
-/// infinity is refused, `value 1e300 is outside the range of f32`, as
-/// `256` is for a `u8`; one that rounds to a finite value (`0.1`) is
-/// that value, a float literal being approximate by nature.
-fn float_value(x: f64, ty: crate::ast::PortType) -> Result<crate::ast::Value, String> {
-    crate::convert::to_port(crate::ast::Value::F64(x), ty).map_err(|e| e.reason)
+/// Why a literal is no starting value of a slot's type
+/// ([`SlotLiteral::value_of`]).
+#[derive(Debug)]
+enum StartRefusal {
+    /// A number outside the type's range, in the form it was written.
+    /// The build refuses it as it refuses a default the write rule does
+    /// not admit: `AssemblyError::InputDefault` holding
+    /// `WriteError::OutOfRange`, in the same words
+    /// (`PolydatAssembler::refuse_input_default`).
+    OutOfRange(crate::kernel::RefusedValue),
+    /// Any other refusal, as text for the declaration's error.
+    Other(String),
 }
 
 /// Evaluate an `extern name: type = default` default expression to a
-/// value of the declared type, in its carrier ([`SlotLiteral::value_of`]).
+/// value of the declared type, in its carrier, by the rule of every
+/// starting value written as a literal ([`SlotLiteral::value_of`]).
 ///
 /// The default is a literal: an integer or a float literal, possibly
-/// negated, a string literal, or `true`/`false`. A string literal for a
-/// slot of a type other than `str` and `dyn` is converted to the
-/// declared type by `convert::to_port`, the boundary adapter catalog's
-/// conversion from `str`; this is what lets a host inject `name=value`
-/// text as a program transform (`transform::assign_values`) and leave
-/// typing to the program. A non-literal expression is refused: a
-/// computed starting value belongs in a binding.
-///
-/// The value is held to the declared type's range by the assembly, as
-/// every input's default is (`AssemblyError::InputDefault`), so `256`
-/// for a `u8` is refused at the build in the write rule's words.
+/// negated, a string literal, or `true`/`false`. A string literal is
+/// converted to the declared type by the catalog's adapter from `str`;
+/// this is what lets a host inject `name=value` text as a program
+/// transform (`transform::assign_values`) and leave typing to the
+/// program. A non-literal expression is refused: a computed starting
+/// value belongs in a binding.
 fn evaluate_default_expr(
     expr: &crate::dsl::ast::Expr,
     port_type: crate::ast::PortType,
-) -> Result<crate::ast::Value, String> {
-    use crate::ast::{PortType, Value};
+) -> Result<crate::ast::Value, StartRefusal> {
     let literal = SlotLiteral::of(expr).ok_or_else(|| {
-        format!("default expression must be a literal of type {port_type}; got {expr:?}")
+        StartRefusal::Other(format!(
+            "default expression must be a literal of type {port_type}; got {expr:?}"
+        ))
     })?;
-    match literal {
-        SlotLiteral::Str(s) if !matches!(port_type, PortType::Str | PortType::Dyn) => {
-            crate::convert::to_port(Value::Str(s.into()), port_type).map_err(|e| e.to_string())
-        }
-        _ => literal.value_of(port_type),
-    }
+    literal.value_of(port_type)
 }
 
 /// Try to fold a `shared X := <expr>` initializer without a type
@@ -1279,7 +1659,7 @@ fn evaluate_default_expr(
 /// default in the literal's own type: an integer literal a `u64`, a
 /// float literal an `f64`, a string a `str`, `true` and `false` a
 /// `bool`. Returns `None` for any other expression, a negated literal
-/// included (`-1` is `f64_sub(0.0, 1)`, an `f64`), which the declaring
+/// included (`-1` is `i64_neg(to_i64(1))`, an `i64`), which the declaring
 /// kernel's initialization evaluates and writes through the register.
 fn try_fold_shared_init(
     expr: &crate::dsl::ast::Expr,
@@ -1299,15 +1679,17 @@ fn try_fold_shared_init(
 /// Fold a `shared name: type := <literal>` initializer to a value of the
 /// annotated type (scope_model.md §"Type stability", polydat_grammar.md
 /// §5.2). The annotation pins the cell's type for life, and the literal
-/// is a value of it as an extern's default is
+/// is a value of it by the rule an extern's default follows
 /// ([`SlotLiteral::value_of`]): an integer literal, possibly negated, of
-/// every integer and float type, a float literal of every float type, a
-/// string of `str`, `true` and `false` of `bool`. Any other pairing is a
-/// compile error at the declaration, and a value outside a narrow type's
-/// range is refused at the build, as an input's default is. `None` where
+/// every integer and float type, a float literal of every float type,
+/// `true` and `false` of `bool`, and a string of `str` or, converted by
+/// the catalog, of any other type. A number outside the type's range is
+/// refused at the build as an input's default is ([`starting_value`]);
+/// any other pairing is a compile error at the declaration. `None` where
 /// `expr` is no literal: a computed initializer is the declaring
 /// kernel's to evaluate.
 fn fold_annotated_shared_init(
+    asm: &mut crate::compile::assembly::PolydatAssembler,
     name: &str,
     annotation: &str,
     expr: &crate::dsl::ast::Expr,
@@ -1318,18 +1700,212 @@ fn fold_annotated_shared_init(
             "shared binding '{name}': unknown type `{annotation}` in annotation"
         )));
     };
+    let start = literal.value_of(annotated);
     Some(
-        literal
-            .value_of(annotated)
-            .map(|value| (value, annotated))
-            .map_err(|e| {
-                format!(
-                    "shared binding '{name}: {annotation}': the initializer is not a value of \
-                     the annotated type: {e}. A cell keeps ONE type for life — make the \
-                     initializer match the annotation."
-                )
-            }),
+        starting_value(asm, name, annotated, start, |e| {
+            format!(
+                "shared binding '{name}: {annotation}': the initializer is not a value of \
+                 the annotated type: {e}. A cell keeps ONE type for life — make the \
+                 initializer match the annotation."
+            )
+        })
+        .map(|value| (value, annotated)),
     )
+}
+
+/// `start`, a literal's value for the input `name` of type `ty`, as the
+/// value the input starts with: the value, or the build's refusal of a
+/// number outside the type's range, recorded with the assembler
+/// (`PolydatAssembler::refuse_input_default`) so the build fails as it
+/// fails for a default the write rule does not admit
+/// (`AssemblyError::InputDefault` holding `WriteError::OutOfRange`).
+/// The input then starts with nothing, which no kernel is built with.
+/// Any other refusal is the declaration's compile error, as `context`
+/// words it.
+fn starting_value(
+    asm: &mut crate::compile::assembly::PolydatAssembler,
+    name: &str,
+    ty: crate::ast::PortType,
+    start: Result<crate::ast::Value, StartRefusal>,
+    context: impl FnOnce(String) -> String,
+) -> Result<crate::ast::Value, String> {
+    match start {
+        Ok(value) => Ok(value),
+        Err(StartRefusal::OutOfRange(given)) => {
+            asm.refuse_input_default(name, ty, given);
+            Ok(crate::ast::Value::None)
+        }
+        Err(StartRefusal::Other(e)) => Err(context(e)),
+    }
+}
+
+/// The `const` bindings of a scope's statements, by name, each the
+/// expression it is bound to (`Compiler::const_exprs`): a program's, or
+/// a module body's. A name any other statement of the scope also
+/// declares is left out: what it reads is not the const alone.
+pub(super) fn scope_consts(
+    statements: &[Statement],
+) -> std::collections::HashMap<String, crate::dsl::ast::Expr> {
+    let mut consts = std::collections::HashMap::new();
+    let mut declared = std::collections::HashMap::<&str, usize>::new();
+    for stmt in statements {
+        let names: Vec<&str> = match stmt {
+            Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
+            Statement::ExternPort(p) => vec![p.name.as_str()],
+            Statement::InputDecl(d) => vec![d.name.as_str()],
+            Statement::ModuleDef(m) => vec![m.name.as_str()],
+            Statement::Tile(t) => vec![t.name.as_str()],
+            _ => Vec::new(),
+        };
+        for name in names {
+            *declared.entry(name).or_default() += 1;
+        }
+        // A `const` takes no type annotation; the compiler refuses one.
+        if let Statement::Binding(b) = stmt
+            && b.modifier.is_const()
+            && b.type_annotation.is_none()
+            && let [name] = b.targets.as_slice()
+        {
+            consts.insert(name.clone(), b.value.clone());
+        }
+    }
+    consts.retain(|name, _| declared.get(name.as_str()) == Some(&1));
+    consts
+}
+
+/// The bindings and externs each statement of a scope reads before
+/// they are declared, for the scope to lower first (polydat_grammar.md
+/// §3): `ahead[i]` lists the indices of the later statements that must
+/// be lowered before statement `i`, each after the ones it reads in
+/// turn, and every index appears in at most one list. A binding's type
+/// is then known wherever it is read, as it is for one declared above
+/// its reader, so `y := !x` above `x := a > 1` reads `x` as the `bool`
+/// it is.
+///
+/// A binding that reads itself through others, `a := b + 1` with
+/// `b := a + 1`, has no order to be lowered in and is refused, naming
+/// each binding of the cycle in turn.
+pub(super) fn forward_reads(statements: &[Statement]) -> Result<Vec<Vec<usize>>, String> {
+    use std::collections::{HashMap, HashSet};
+    let mut declared: HashMap<&str, usize> = HashMap::new();
+    for (i, stmt) in statements.iter().enumerate() {
+        let names: Vec<&str> = match stmt {
+            Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
+            Statement::ExternPort(p) => vec![p.name.as_str()],
+            _ => Vec::new(),
+        };
+        for name in names {
+            declared.entry(name).or_insert(i);
+        }
+    }
+    // The statements each binding reads by name, its own excepted.
+    let reads: Vec<Vec<usize>> = statements
+        .iter()
+        .enumerate()
+        .map(|(i, stmt)| {
+            let Statement::Binding(b) = stmt else {
+                return Vec::new();
+            };
+            let mut names = HashSet::new();
+            super::validate::collect_references(&b.value, &mut names);
+            let mut read: Vec<usize> = names
+                .iter()
+                .filter_map(|n| declared.get(n.as_str()).copied())
+                .filter(|&j| j != i)
+                .collect();
+            read.sort_unstable();
+            read.dedup();
+            read
+        })
+        .collect();
+    let name_of = |i: usize| match &statements[i] {
+        Statement::Binding(b) => b.targets.join(", "),
+        Statement::ExternPort(p) => p.name.clone(),
+        _ => String::new(),
+    };
+    let is_shared = |i: usize| matches!(&statements[i], Statement::Binding(b) if b.modifier == BindingModifier::SHARED);
+    struct Walk<'a> {
+        reads: &'a [Vec<usize>],
+        name_of: &'a dyn Fn(usize) -> String,
+        is_shared: &'a dyn Fn(usize) -> bool,
+    }
+    fn visit(
+        k: usize,
+        walk: &Walk<'_>,
+        done: &mut [bool],
+        path: &mut Vec<usize>,
+        out: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        let Walk {
+            reads,
+            name_of,
+            is_shared,
+        } = walk;
+        path.push(k);
+        for &j in &reads[k] {
+            if done[j] {
+                continue;
+            }
+            if let Some(at) = path.iter().position(|&p| p == j) {
+                // A `shared` binding's readers read its cell, which
+                // its starting value does not reach: such a loop is
+                // no cycle of values, and is lowered as written.
+                if path[at..].iter().any(|&p| is_shared(p)) {
+                    continue;
+                }
+                let mut cycle: Vec<String> = path[at..]
+                    .iter()
+                    .map(|&p| format!("`{}`", name_of(p)))
+                    .collect();
+                cycle.push(format!("`{}`", name_of(j)));
+                return Err(format!(
+                    "a binding reads itself through others: {}. A binding is computed from \
+                     the values it reads, so none of these has a value to start from; \
+                     break the cycle by reading an input, an extern or a `shared` cell",
+                    cycle.join(" reads ")
+                ));
+            }
+            visit(j, walk, done, path, out)?;
+            done[j] = true;
+            out.push(j);
+        }
+        path.pop();
+        Ok(())
+    }
+    let walk = Walk {
+        reads: &reads,
+        name_of: &name_of,
+        is_shared: &is_shared,
+    };
+    let mut done = vec![false; statements.len()];
+    let mut ahead = vec![Vec::new(); statements.len()];
+    for i in 0..statements.len() {
+        if done[i] {
+            continue;
+        }
+        let mut path = Vec::new();
+        visit(i, &walk, &mut done, &mut path, &mut ahead[i])?;
+        done[i] = true;
+    }
+    Ok(ahead)
+}
+
+/// `statements` in the order [`forward_reads`] lowers them: each
+/// binding and extern read before its declaration moved to just before
+/// its first reader, every other statement where it stands. A module
+/// body is inlined in this order; its names are its own, under the
+/// module's prefix, so their order is not the program's.
+pub(super) fn in_read_order(statements: &[Statement]) -> Result<Vec<Statement>, String> {
+    let ahead = forward_reads(statements)?;
+    let early: HashSet<usize> = ahead.iter().flatten().copied().collect();
+    let mut ordered = Vec::with_capacity(statements.len());
+    for (i, stmt) in statements.iter().enumerate() {
+        ordered.extend(ahead[i].iter().map(|&j| statements[j].clone()));
+        if !early.contains(&i) {
+            ordered.push(stmt.clone());
+        }
+    }
+    Ok(ordered)
 }
 
 /// Extract an integer literal from a positional argument. Returns None
@@ -1463,6 +2039,15 @@ pub(super) struct Compiler {
     /// `for` body, a module image, a tile's projection body — so its
     /// build is not initialized: each kernel bound from it is.
     pub(crate) template: bool,
+    /// The `const` bindings of the scope being assembled, by name: the
+    /// expression each is bound to. What [`Self::constant_value`] reads
+    /// a name's value from. While a module body is inlined, its own
+    /// `const` bindings are here too, under the names the inlining
+    /// gives them.
+    pub(super) const_exprs: std::collections::HashMap<String, crate::dsl::ast::Expr>,
+    /// The `extern` names of the scope being assembled, so a refusal of
+    /// a constant that reads one can say what it reads.
+    pub(super) scope_externs: HashSet<String>,
 }
 
 /// Records a cursor whose `range(...)` bounds reference const
@@ -1731,7 +2316,83 @@ impl Compiler {
             ledger: crate::kernel::CompileLedger::new(),
             folds: crate::kernel::FoldRecord::once(),
             template: false,
+            const_exprs: std::collections::HashMap::new(),
+            scope_externs: HashSet::new(),
         }
+    }
+
+    /// The value `expr` has at compile time, when it has one: a number
+    /// literal's, and that of an expression of literals, library calls
+    /// and the scope's `const` bindings, folded as the build folds a
+    /// constant (`eval_const_expr`). `None` for an expression that reads
+    /// anything else, an input, an extern, a binding that is not a
+    /// `const` or a module, or that does not fold.
+    ///
+    /// A `const` whose value is known at compile time is what its
+    /// literal is: lowering asks this of a divisor, so `x / k` with
+    /// `const k := 7` is the division by the constant `x / 7` is, and
+    /// of an argument in a constant parameter, so `unfair_coin(cycle, p)`
+    /// with `const p := 0.9` is `unfair_coin(cycle, 0.9)`.
+    pub(super) fn constant_value(&self, expr: &crate::dsl::ast::Expr) -> Option<crate::ast::Value> {
+        use crate::dsl::ast::Expr;
+        let folded = self.with_consts_inlined(expr, 0)?;
+        match folded {
+            Expr::IntLit(v, _) => Some(crate::ast::Value::U64(v)),
+            Expr::FloatLit(x, _) => Some(crate::ast::Value::F64(x)),
+            // Alone, `true` and `false` are the bool literals; folded
+            // as a program of their own they would name an input.
+            Expr::Ident(name, _) if name == "true" => Some(crate::ast::Value::Bool(true)),
+            Expr::Ident(name, _) if name == "false" => Some(crate::ast::Value::Bool(false)),
+            other => eval_const_expr_for(&super::pprint::pp_expr(&other), &self.ledger).ok(),
+        }
+    }
+
+    /// `expr` with each name of a `const` binding replaced by the
+    /// expression it is bound to, at any depth; `None` where it reads a
+    /// name that is not one, a module, or a form with no value of its
+    /// own (a projection, a comprehension, interpolated text).
+    pub(super) fn with_consts_inlined(
+        &self,
+        expr: &crate::dsl::ast::Expr,
+        depth: usize,
+    ) -> Option<crate::dsl::ast::Expr> {
+        use crate::dsl::ast::{Arg, CallExpr, Expr};
+        // A chain of consts deeper than this is a cycle, or no constant
+        // a division is worth specializing for.
+        const DEPTH: usize = 32;
+        if depth > DEPTH {
+            return None;
+        }
+        let inline = |e: &Expr| self.with_consts_inlined(e, depth + 1);
+        Some(match expr {
+            Expr::IntLit(..) | Expr::FloatLit(..) => expr.clone(),
+            Expr::StringLit(s, _) if !s.contains('{') => expr.clone(),
+            Expr::Ident(name, _) if name == "true" || name == "false" => expr.clone(),
+            Expr::Ident(name, _) => inline(self.const_exprs.get(name)?)?,
+            Expr::Call(call)
+                if !self.has_known_module(&call.func)
+                    && super::registry::lookup(&call.func).is_some() =>
+            {
+                let args = call
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        Arg::Positional(e) => inline(e).map(Arg::Positional),
+                        Arg::Named(n, e) => inline(e).map(|e| Arg::Named(n.clone(), e)),
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Expr::Call(CallExpr {
+                    func: call.func.clone(),
+                    args,
+                    span: call.span,
+                })
+            }
+            Expr::BinOp(l, op, r) => Expr::BinOp(Box::new(inline(l)?), *op, Box::new(inline(r)?)),
+            Expr::UnaryNeg(e, span) => Expr::UnaryNeg(Box::new(inline(e)?), *span),
+            Expr::UnaryBitNot(e, span) => Expr::UnaryBitNot(Box::new(inline(e)?), *span),
+            Expr::Cast(e, ty, span) => Expr::Cast(Box::new(inline(e)?), *ty, *span),
+            _ => return None,
+        })
     }
 
     /// Process a source declaration: create input ports for projections,
@@ -2479,6 +3140,199 @@ impl Compiler {
         compile_file_on_engine(&mut compiler, &body.file, None, engine, None)
     }
 
+    /// Lower one statement of the parent program, the statement at
+    /// `index`, into `asm`: a binding, an extern, a cursor; a tile's
+    /// statement only records where it stands (`tiles`), its lowering
+    /// is `lower_due_tiles`'.
+    fn lower_statement(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        stmt: &Statement,
+        index: usize,
+        tiles: &mut super::tile_lower::TileOrder,
+    ) -> Result<(), String> {
+        match stmt {
+            Statement::InputDecl(_) => {}
+            Statement::Binding(b) => {
+                // `shared X := <expr>` compiles to an input slot +
+                // passthrough output, so the binder can wire a
+                // `SharedCell` for cross-scope mutability
+                // (scope_model.md §6). A literal
+                // is the slot's default; any other expression
+                // compiles as the output `__init_X`, which the
+                // declaring kernel's initialization evaluates once
+                // and writes through the register. Tuple-target
+                // shared bindings are rejected: a register holds
+                // one value.
+                if b.modifier == BindingModifier::SHARED {
+                    if b.targets.len() != 1 {
+                        return Err(format!(
+                            "shared binding must be single-target, not tuple unpack \
+                             ({}). Declare each target separately if a shared cell \
+                             is intended.",
+                            b.targets.join(", "),
+                        ));
+                    }
+                    let name = &b.targets[0];
+                    let folded = match b.type_annotation.as_deref() {
+                        Some(t) => {
+                            fold_annotated_shared_init(asm, name, t, &b.value).transpose()?
+                        }
+                        None => try_fold_shared_init(&b.value),
+                    };
+                    let (init_value, port_type) = match folded {
+                        Some(folded) => folded,
+                        None => {
+                            let source = format!("__init_{name}");
+                            self.compile_binding(asm, std::slice::from_ref(&source), &b.value)?;
+                            let Some(computed) = asm.output_type(&source) else {
+                                return Err(format!(
+                                    "internal error: the starting value of shared '{name}' \
+                                     was just compiled, so the assembler should carry its \
+                                     type"
+                                ));
+                            };
+                            let port_type = match b.type_annotation.as_ref() {
+                                None => computed,
+                                Some(t) => {
+                                    let annotated = crate::ast::PortType::from_keyword(t)
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "shared binding '{name}': unknown type \
+                                                 `{t}` in annotation"
+                                            )
+                                        })?;
+                                    if annotated != computed {
+                                        return Err(format!(
+                                            "shared binding '{name}: {t}': the starting \
+                                             value is {computed:?}, which doesn't match the \
+                                             annotated type. A cell keeps ONE type for \
+                                             life — convert the starting value to {t}."
+                                        ));
+                                    }
+                                    annotated
+                                }
+                            };
+                            asm.add_output(&source, WireRef::node(&source));
+                            // One reading, at initialization, as a
+                            // const takes it.
+                            asm.set_output_modifier(&source, BindingModifier::CONST);
+                            asm.mark_shared_start(name, &source);
+                            (crate::ast::Value::None, port_type)
+                        }
+                    };
+                    asm.add_input(
+                        name,
+                        init_value,
+                        port_type,
+                        crate::kernel::InputKind::ExternalWrite,
+                    );
+                    self.input_names.push(name.clone());
+                    let passthrough = Box::new(crate::library::identity::PortPassthrough::new(
+                        name, port_type,
+                    ));
+                    let passthrough_name = format!("__port_{name}");
+                    asm.add_node(&passthrough_name, passthrough, vec![WireRef::input(name)]);
+                    asm.add_output(name, WireRef::node(&passthrough_name));
+                    asm.set_output_modifier(name, BindingModifier::SHARED);
+                    return Ok(());
+                }
+                self.compile_binding(asm, &b.targets, &b.value)?;
+                // Every target that now names a node reports what it
+                // resolved to: a call, an operator, or a literal alike.
+                for target in &b.targets {
+                    if let Some(node_type) = asm.node_type_of(target) {
+                        self.pending_events
+                            .push(super::events::CompileEvent::BindingResolved {
+                                name: target.clone(),
+                                node_type,
+                            });
+                    }
+                }
+                if b.modifier != BindingModifier::NONE {
+                    for target in &b.targets {
+                        asm.set_output_modifier(target, b.modifier);
+                    }
+                }
+                // A const is marked, and the assembler decides how it
+                // is fixed: a value known at build folds there, and any
+                // other is captured when the kernel is initialized.
+                if b.modifier.is_const() {
+                    for target in &b.targets {
+                        asm.mark_const_output(target);
+                    }
+                }
+            }
+            Statement::ModuleDef(_) => {}
+            Statement::ExternPort(port) => {
+                // Mirror `compile()`: same kind classification —
+                // a default expression marks this as a capture
+                // port (dynamic); no default marks it as an
+                // iteration extern (effectively-const at
+                // scope-init time).
+                let port_type =
+                    crate::ast::PortType::from_keyword(port.typ.as_str()).ok_or_else(|| {
+                        format!(
+                            "extern '{}': unknown polydat type keyword '{}'. \
+                         Canonical keywords are emitted by PortType::to_keyword \
+                         (one per PortType variant).",
+                            port.name, port.typ,
+                        )
+                    })?;
+                let (default_value, kind) = match &port.default {
+                    Some(expr) => {
+                        let start = evaluate_default_expr(expr, port_type);
+                        let v = starting_value(asm, &port.name, port_type, start, |e| {
+                            format!("extern '{}' default: {e}", port.name)
+                        })?;
+                        (v, crate::kernel::InputKind::ExternalWrite)
+                    }
+                    None => (
+                        crate::ast::Value::None,
+                        crate::kernel::InputKind::IterationExtern,
+                    ),
+                };
+                asm.add_input(&port.name, default_value, port_type, kind);
+                if self.inferred_externs.contains(&port.name) {
+                    asm.set_input_origin(&port.name, crate::kernel::TypeOrigin::Inferred);
+                }
+                if self.cell_externs.contains(&port.name) {
+                    asm.set_cell_input(&port.name);
+                }
+                self.input_names.push(port.name.clone());
+                let passthrough = Box::new(crate::library::identity::PortPassthrough::new(
+                    &port.name, port_type,
+                ));
+                let passthrough_name = format!("__port_{}", port.name);
+                asm.add_node(
+                    &passthrough_name,
+                    passthrough,
+                    vec![crate::compile::assembly::WireRef::input(&port.name)],
+                );
+                asm.add_output(
+                    &port.name,
+                    crate::compile::assembly::WireRef::node(&passthrough_name),
+                );
+            }
+            Statement::Cursor(decl) => {
+                self.process_cursor(asm, decl)?;
+            }
+            Statement::Pragma { .. } => {}
+            Statement::For(f) => {
+                return Err(format!(
+                    "`for {}` at line {}, col {}: {}",
+                    f.source.to_text(),
+                    f.span.line,
+                    f.span.col,
+                    "a `for` traversal compiles through `compile_polydat` and runs through `PolydatKernel::traverse`; the assembler entry point builds one program and cannot carry a traversal (docs/design/for_traversal.md §5)"
+                ));
+            }
+            Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
+        }
+
+        Ok(())
+    }
+
     /// Assemble the parent program: inputs and their passthroughs,
     /// externs, bindings, cursors, tiles, and the output set. Every
     /// entry point builds its assembler here, so a kernel and an
@@ -2489,6 +3343,15 @@ impl Compiler {
         required_outputs: Option<&[String]>,
     ) -> Result<PolydatAssembler, String> {
         self.register_local_modules(file);
+        self.const_exprs = scope_consts(&file.statements);
+        self.scope_externs = file
+            .statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Statement::ExternPort(p) => Some(p.name.clone()),
+                _ => None,
+            })
+            .collect();
         // First pass: collect explicit `input` declarations, dedup by name.
         for stmt in &file.statements {
             if let Statement::InputDecl(d) = stmt
@@ -2588,6 +3451,14 @@ impl Compiler {
             |compiler: &mut Compiler, asm: &mut PolydatAssembler, tile: &super::ast::TileDef| {
                 compiler.compile_tile(asm, tile)
             };
+        // A statement that reads a binding or an extern declared below
+        // it has that declaration lowered first (`forward_reads`), so
+        // every read knows the type it reads; the names the early
+        // statement binds take its own place in the scope's order when
+        // the loop reaches it.
+        let ahead = forward_reads(&file.statements)?;
+        let mut lowered_ahead: std::collections::HashMap<usize, Vec<String>> =
+            std::collections::HashMap::new();
         for (index, stmt) in file.statements.iter().enumerate() {
             self.lower_due_tiles(
                 &mut asm,
@@ -2596,184 +3467,14 @@ impl Compiler {
                 index,
                 &mut lower_tile,
             )?;
-            match stmt {
-                Statement::InputDecl(_) => {}
-                Statement::Binding(b) => {
-                    // `shared X := <expr>` compiles to an input slot +
-                    // passthrough output, so the binder can wire a
-                    // `SharedCell` for cross-scope mutability
-                    // (scope_model.md §6). A literal
-                    // is the slot's default; any other expression
-                    // compiles as the output `__init_X`, which the
-                    // declaring kernel's initialization evaluates once
-                    // and writes through the register. Tuple-target
-                    // shared bindings are rejected: a register holds
-                    // one value.
-                    if b.modifier == BindingModifier::SHARED {
-                        if b.targets.len() != 1 {
-                            return Err(format!(
-                                "shared binding must be single-target, not tuple unpack \
-                                 ({}). Declare each target separately if a shared cell \
-                                 is intended.",
-                                b.targets.join(", "),
-                            ));
-                        }
-                        let name = &b.targets[0];
-                        let folded = match b.type_annotation.as_deref() {
-                            Some(t) => fold_annotated_shared_init(name, t, &b.value).transpose()?,
-                            None => try_fold_shared_init(&b.value),
-                        };
-                        let (init_value, port_type) = match folded {
-                            Some(folded) => folded,
-                            None => {
-                                let source = format!("__init_{name}");
-                                self.compile_binding(
-                                    &mut asm,
-                                    std::slice::from_ref(&source),
-                                    &b.value,
-                                )?;
-                                let Some(computed) = asm.output_type(&source) else {
-                                    return Err(format!(
-                                        "internal error: the starting value of shared '{name}' \
-                                         was just compiled, so the assembler should carry its \
-                                         type"
-                                    ));
-                                };
-                                let port_type = match b.type_annotation.as_ref() {
-                                    None => computed,
-                                    Some(t) => {
-                                        let annotated = crate::ast::PortType::from_keyword(t)
-                                            .ok_or_else(|| {
-                                                format!(
-                                                    "shared binding '{name}': unknown type \
-                                                     `{t}` in annotation"
-                                                )
-                                            })?;
-                                        if annotated != computed {
-                                            return Err(format!(
-                                                "shared binding '{name}: {t}': the starting \
-                                                 value is {computed:?}, which doesn't match the \
-                                                 annotated type. A cell keeps ONE type for \
-                                                 life — convert the starting value to {t}."
-                                            ));
-                                        }
-                                        annotated
-                                    }
-                                };
-                                asm.add_output(&source, WireRef::node(&source));
-                                // One reading, at initialization, as a
-                                // const takes it.
-                                asm.set_output_modifier(&source, BindingModifier::CONST);
-                                asm.mark_shared_start(name, &source);
-                                (crate::ast::Value::None, port_type)
-                            }
-                        };
-                        asm.add_input(
-                            name,
-                            init_value,
-                            port_type,
-                            crate::kernel::InputKind::ExternalWrite,
-                        );
-                        self.input_names.push(name.clone());
-                        let passthrough = Box::new(crate::library::identity::PortPassthrough::new(
-                            name, port_type,
-                        ));
-                        let passthrough_name = format!("__port_{name}");
-                        asm.add_node(&passthrough_name, passthrough, vec![WireRef::input(name)]);
-                        asm.add_output(name, WireRef::node(&passthrough_name));
-                        asm.set_output_modifier(name, BindingModifier::SHARED);
-                        continue;
-                    }
-                    self.compile_binding(&mut asm, &b.targets, &b.value)?;
-                    // Every target that now names a node reports what it
-                    // resolved to: a call, an operator, or a literal alike.
-                    for target in &b.targets {
-                        if let Some(node_type) = asm.node_type_of(target) {
-                            self.pending_events.push(
-                                super::events::CompileEvent::BindingResolved {
-                                    name: target.clone(),
-                                    node_type,
-                                },
-                            );
-                        }
-                    }
-                    if b.modifier != BindingModifier::NONE {
-                        for target in &b.targets {
-                            asm.set_output_modifier(target, b.modifier);
-                        }
-                    }
-                    // A const is marked, and the assembler decides how it
-                    // is fixed: a value known at build folds there, and any
-                    // other is captured when the kernel is initialized.
-                    if b.modifier.is_const() {
-                        for target in &b.targets {
-                            asm.mark_const_output(target);
-                        }
-                    }
-                }
-                Statement::ModuleDef(_) => {}
-                Statement::ExternPort(port) => {
-                    // Mirror `compile()`: same kind classification —
-                    // a default expression marks this as a capture
-                    // port (dynamic); no default marks it as an
-                    // iteration extern (effectively-const at
-                    // scope-init time).
-                    let port_type = crate::ast::PortType::from_keyword(port.typ.as_str())
-                        .ok_or_else(|| {
-                            format!(
-                                "extern '{}': unknown polydat type keyword '{}'. \
-                             Canonical keywords are emitted by PortType::to_keyword \
-                             (one per PortType variant).",
-                                port.name, port.typ,
-                            )
-                        })?;
-                    let (default_value, kind) = match &port.default {
-                        Some(expr) => {
-                            let v = evaluate_default_expr(expr, port_type)
-                                .map_err(|e| format!("extern '{}' default: {e}", port.name,))?;
-                            (v, crate::kernel::InputKind::ExternalWrite)
-                        }
-                        None => (
-                            crate::ast::Value::None,
-                            crate::kernel::InputKind::IterationExtern,
-                        ),
-                    };
-                    asm.add_input(&port.name, default_value, port_type, kind);
-                    if self.inferred_externs.contains(&port.name) {
-                        asm.set_input_origin(&port.name, crate::kernel::TypeOrigin::Inferred);
-                    }
-                    if self.cell_externs.contains(&port.name) {
-                        asm.set_cell_input(&port.name);
-                    }
-                    self.input_names.push(port.name.clone());
-                    let passthrough = Box::new(crate::library::identity::PortPassthrough::new(
-                        &port.name, port_type,
-                    ));
-                    let passthrough_name = format!("__port_{}", port.name);
-                    asm.add_node(
-                        &passthrough_name,
-                        passthrough,
-                        vec![crate::compile::assembly::WireRef::input(&port.name)],
-                    );
-                    asm.add_output(
-                        &port.name,
-                        crate::compile::assembly::WireRef::node(&passthrough_name),
-                    );
-                }
-                Statement::Cursor(decl) => {
-                    self.process_cursor(&mut asm, decl)?;
-                }
-                Statement::Pragma { .. } => {}
-                Statement::For(f) => {
-                    return Err(format!(
-                        "`for {}` at line {}, col {}: {}",
-                        f.source.to_text(),
-                        f.span.line,
-                        f.span.col,
-                        "a `for` traversal compiles through `compile_polydat` and runs through `PolydatKernel::traverse`; the assembler entry point builds one program and cannot carry a traversal (docs/design/for_traversal.md §5)"
-                    ));
-                }
-                Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
+            for &early in &ahead[index] {
+                let start = self.all_names.len();
+                self.lower_statement(&mut asm, &file.statements[early], early, &mut tiles)?;
+                lowered_ahead.insert(early, self.all_names[start..].to_vec());
+            }
+            match lowered_ahead.remove(&index) {
+                Some(names) => tiles.move_to_end(&mut self.all_names, &names),
+                None => self.lower_statement(&mut asm, stmt, index, &mut tiles)?,
             }
         }
         self.lower_due_tiles(

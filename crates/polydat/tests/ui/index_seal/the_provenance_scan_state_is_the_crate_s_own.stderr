@@ -1,0 +1,13 @@
+error[E0432]: unresolved import `polydat::kernel::ProvScanState`
+ --> tests/ui/index_seal/the_provenance_scan_state_is_the_crate_s_own.rs:9:5
+  |
+9 | use polydat::kernel::ProvScanState;
+  |     ^^^^^^^^^^^^^^^^^-------------
+  |                      |
+  |                      no `ProvScanState` in `kernel`
+
+error[E0599]: no method named `create_provscan_state` found for struct `Arc<PolydatProgram>` in the current scope
+  --> tests/ui/index_seal/the_provenance_scan_state_is_the_crate_s_own.rs:13:43
+   |
+13 |     let mut scan: ProvScanState = program.create_provscan_state();
+   |                                           ^^^^^^^^^^^^^^^^^^^^^ method not found in `Arc<PolydatProgram>`

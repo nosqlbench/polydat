@@ -93,6 +93,16 @@ pub(crate) struct ExternSlot {
 }
 
 impl ExternSlot {
+    /// The value the slot holds now: a cell-bound slot's is the cell's,
+    /// since the slot keeps only the copy its last refresh took, which a
+    /// pull makes; another slot's is its own register.
+    fn current(&self) -> Value {
+        match &self.cell {
+            Some(cell) => cell.snapshot().0,
+            None => self.value.clone(),
+        }
+    }
+
     /// Make `cell` the slot's register: writes are held to the cell's
     /// type from now on, or refused for a broadcast cell, and the next
     /// refresh takes its value.
@@ -1226,9 +1236,10 @@ impl Externs {
         self.reseed_cells();
     }
 
-    /// The current value of the extern `name`, if there is one.
+    /// The current value of the extern `name`, if there is one: the
+    /// cell's for a cell-bound extern, as by index ([`Self::value_at`]).
     pub(crate) fn value(&self, name: &str) -> Option<Value> {
-        self.by_name.get(name).map(|&i| self.slots[i].value.clone())
+        self.by_name.get(name).map(|&i| self.slots[i].current())
     }
 
     /// How many inputs are coordinates: the leading inputs with no
@@ -1251,12 +1262,7 @@ impl Externs {
 
     /// The current value of the extern at input `index`.
     pub(crate) fn value_at(&self, index: usize) -> Option<Value> {
-        // A cell-bound slot's value is the cell's; the slot holds the
-        // copy taken at the last refresh, which a pull makes.
-        self.slot_at(index).map(|s| match &s.cell {
-            Some(cell) => cell.snapshot().0,
-            None => s.value.clone(),
-        })
+        self.slot_at(index).map(ExternSlot::current)
     }
 
     /// The declared default of the extern at input `index`.

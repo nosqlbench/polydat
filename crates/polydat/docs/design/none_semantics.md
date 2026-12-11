@@ -242,9 +242,9 @@ have a value, and declare it
 
 | Node | `None` when |
 |---|---|
-| `vec_at_i8`, `vec_at_i16`, `vec_at_i32`, `vec_at_i64`, `vec_at_f16`, `vec_at_f32`, `vec_at_f64` | the index is past the end |
-| `vec_min_i32`, `vec_min_i64`, `vec_max_i32`, `vec_max_i64` | the list is empty |
-| `body_column_i32` | the body is not JSON or holds no rows, or a row's column is absent, `null`, or not an integer in the i32 range: the whole column is `None`, never a list short one entry |
+| `vec_at_i8`, `vec_at_i16`, `vec_at_i32`, `vec_at_i64`, `vec_at_f16`, `vec_at_f32`, `vec_at_f64`, `vec_at_str` | the index is past the end; an empty string at the index is a string, not `None` |
+| `vec_min_<t>`, `vec_max_<t>`, for every carrier `<t>` and `str` | the list is empty; over a float list, a NaN element is the answer, not `None` |
+| `body_column_i8`, `body_column_i16`, `body_column_i32`, `body_column_i64`, `body_column_f16`, `body_column_f32`, `body_column_f64`, `body_column_str` | the body is not JSON or holds no rows, or a row's column is absent, `null`, or not a value of the column's type (an integer in the carrier's range; a finite number within a float carrier's range, text naming none, such as `"NaN"`, being no number; a string): the whole column is `None`, never a list short one entry |
 | `json_field` | the object has no field of that name, or the input is not an object; a field holding `null` is `null` |
 | `str_to_json` | the text is not JSON; the text `null` is `null` |
 | `array_len` | the text is not a bracketed array; `[]` is `0` |
@@ -276,7 +276,7 @@ A `#[polydat_node]` whose body returns `Option` of a tuple answers
 marks every output of its step.
 
 A `None` input of these nodes is `None` by Rule 1. `json_text` and
-`body_column_i32` take a `Value` argument and still follow Rule 1
+the `body_column_<t>` nodes take a `Value` argument and still follow Rule 1
 (`#[polydat_node(propagates_none)]`): the text of a document that is not
 there is `None`, not the empty string, so `str_eq(json_text(doc), "")`
 is `None` for a document never set. The counts `vec_len_*`,
@@ -309,8 +309,14 @@ interval rounders (`round_floor` and its kin) answer `x` for an
 interval that is not positive, and `vec_cosine_f32` and
 `vec_cosine_f64` of a zero vector answer `0.0`, the catalog's stated
 convention for a vector with no direction. A division of two `u64`s by
-an integer literal is built as `div` or `mod` by the constant, which
-cannot answer `None` and pays no test.
+a divisor known at compile time to be a nonzero `u64` is built as `div`
+or `mod` by the constant, which cannot answer `None` and pays no test:
+an integer literal, `x / 7`, and as well a `const` whose value is known
+at compile time, `const k := 7` then `x / k`, or any expression of
+literals, library calls and such consts, `x % (k + 1)`, which the
+compiler folds as the build folds a constant. A `const` is what its
+literal is. One that reads an extern is not known until the kernel is
+initialized, and its division keeps the call as written.
 
 A call that has no answer for any input is refused when the program
 is built, where it answered a made-up value on every cycle: `min()` and
@@ -319,7 +325,11 @@ is built, where it answered a made-up value on every cycle: `min()` and
 no `size` or a `size` of 0, a `hash_range` with a `max` of 0 (the empty
 range `[0, 0)`), `div` and `mod` by the constant 0, and
 `u64_div`, `u64_mod`, `f64_div` and `f64_mod`, or the `/` and `%`
-operators, by the literal `0` or `0.0`.
+operators, by a divisor known at compile time to be zero: the literal
+`0` or `0.0` (`u64_div by the constant 0 has no answer for any input`),
+or a `const` or expression of consts whose value is
+(`u64_div by the constant `z`, which is 0, has no answer for any
+input`).
 
 A constant argument is not stood in for either. One whose literal is
 of another kind than its parameter's type is refused when the program

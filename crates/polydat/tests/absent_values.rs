@@ -9,13 +9,16 @@
 //!   function, the parameter, the type and the literal, on every engine
 //!   and by every route a constant reaches a node: a literal argument,
 //!   a module parameter, a host's own factory, and a direct
-//!   `build_node`. A `const` binding is not a literal and is refused
-//!   in a constant parameter. The one widening kept is an integer
-//!   literal an `f64` holds exactly.
+//!   `build_node`. A `const` whose value is known when the program is
+//!   built takes its literal's place in a constant parameter, and is
+//!   checked as that literal is; one that reads an extern, an input or
+//!   a module is refused, naming what it reads. The one widening kept
+//!   is an integer literal an `f64` holds exactly.
 //! - A refusal for a value outside a constraint keeps its own message,
 //!   and a constant of the wrong kind never reaches the constraint.
-//! - `json_text(None)` is `None`; `body_column_i32` of a missing or
-//!   non-JSON body, or of rows lacking the column, is `None`;
+//! - `json_text(None)` is `None`; `body_column_<t>` of a missing or
+//!   non-JSON body, or of rows lacking the column or holding a value
+//!   not of its type, is `None`, for every column type;
 //!   `vec_at_*` past the end and `vec_min_*`/`vec_max_*` of an empty
 //!   list are `None`, on every engine that keeps a `None` and in every
 //!   provenance mode, and pure native refuses the read.
@@ -116,9 +119,11 @@ fn a_string_where_an_f64_is_declared_is_refused() {
     );
     for engine in every_engine() {
         let ones = (0..64)
-            .filter(|&c| pull_at("c := unfair_coin(cycle, 0.9)\n", engine, c, "c") == Value::U64(1))
+            .filter(|&c| {
+                pull_at("c := unfair_coin(cycle, 0.9)\n", engine, c, "c") == Value::Bool(true)
+            })
             .count();
-        assert!(ones > 32, "{engine}: p = 0.9 gave {ones} ones in 64");
+        assert!(ones > 32, "{engine}: p = 0.9 gave {ones} trues in 64");
     }
 }
 
@@ -143,13 +148,16 @@ fn the_reported_wrong_kinds_are_refused() {
 
 /// Every constant type against every literal kind: what fits is built
 /// and reads what was written, what does not is refused naming the type.
+/// A `const` bound to the literal, directly or through another `const`,
+/// is the literal: it builds and reads the same, or is refused with the
+/// same message.
 #[test]
 fn every_constant_type_against_every_literal_kind() {
     // (program with `X` for the literal, literal, what the build does)
     // where `Ok(v)` is the output `o` at cycle 0.
     let cases: &[(&str, &str, Result<Value, &str>)] = &[
-        // u64: `n_of(cycle, n, 4)` with every n of 4 is always 1.
-        ("o := n_of(cycle, X, 4)\n", "4", Ok(Value::U64(1))),
+        // u64: `n_of(cycle, n, 4)` with every n of 4 is always true.
+        ("o := n_of(cycle, X, 4)\n", "4", Ok(Value::Bool(true))),
         (
             "o := n_of(cycle, X, 4)\n",
             "4.0",
@@ -165,11 +173,11 @@ fn every_constant_type_against_every_literal_kind() {
             "\"4\"",
             Err("n_of: n expects u64, got string \"4\""),
         ),
-        // f64: `unfair_coin(cycle, p)` with p = 1 is always 1, and the
-        // integer `1` widens exactly; 0.0 is always 0.
-        ("o := unfair_coin(cycle, X)\n", "1.0", Ok(Value::U64(1))),
-        ("o := unfair_coin(cycle, X)\n", "1", Ok(Value::U64(1))),
-        ("o := unfair_coin(cycle, X)\n", "0", Ok(Value::U64(0))),
+        // f64: `unfair_coin(cycle, p)` with p = 1 is always true, and
+        // the integer `1` widens exactly; 0.0 is always false.
+        ("o := unfair_coin(cycle, X)\n", "1.0", Ok(Value::Bool(true))),
+        ("o := unfair_coin(cycle, X)\n", "1", Ok(Value::Bool(true))),
+        ("o := unfair_coin(cycle, X)\n", "0", Ok(Value::Bool(false))),
         (
             "o := unfair_coin(cycle, X)\n",
             "\"1\"",
@@ -220,16 +228,24 @@ fn every_constant_type_against_every_literal_kind() {
         ),
     ];
     for (template, literal, want) in cases {
-        let source = template.replace('X', literal);
-        match want {
-            Ok(v) => {
-                let mut engines = every_engine();
-                engines.extend(pure_native());
-                for engine in engines {
-                    assert_eq!(&pull_at(&source, engine, 0, "o"), v, "{engine}: {source}");
+        for source in [
+            template.replace('X', literal),
+            format!("const k := {literal}\n{}", template.replace('X', "k")),
+            format!(
+                "const j := {literal}\nconst k := j\n{}",
+                template.replace('X', "k")
+            ),
+        ] {
+            match want {
+                Ok(v) => {
+                    let mut engines = every_engine();
+                    engines.extend(pure_native());
+                    for engine in engines {
+                        assert_eq!(&pull_at(&source, engine, 0, "o"), v, "{engine}: {source}");
+                    }
                 }
+                Err(msg) => refused_everywhere(&source, msg),
             }
-            Err(msg) => refused_everywhere(&source, msg),
         }
     }
 }
@@ -270,6 +286,8 @@ fn a_module_parameter_of_the_wrong_kind_is_refused() {
     // past that, the node's parameter checks it against the node's, so
     // a module that declares `p` a `str` cannot hand a string to an
     // `f64` parameter either.
+    // The output is declared `u64`, so the coin's `bool` reaches the
+    // caller as the number `1` (module_system.md §4).
     let typed = "coin(input: u64, p: f64) -> (c: u64) := {\n    c := unfair_coin(input, p)\n}\n";
     refused_everywhere(
         &format!("{typed}o := coin(cycle, \"0.9\")\n"),
@@ -289,14 +307,200 @@ fn a_module_parameter_of_the_wrong_kind_is_refused() {
     }
 }
 
-/// A `const` binding is a name, not a literal: a constant parameter
-/// refuses it, naming the parameter, rather than taking it as a wire
-/// the node has no port for.
+/// `source` and `literal` give the same `o` on every engine, pure
+/// native included, at every cycle in `0..64`.
+fn same_as_literal(source: &str, literal: &str) {
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        let mut a = compile_polydat_with(source, engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
+        let mut b = compile_polydat_with(literal, engine)
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{literal}"));
+        for cycle in 0..64 {
+            a.set_inputs(&[cycle]);
+            b.set_inputs(&[cycle]);
+            assert_eq!(
+                a.pull("o"),
+                b.pull("o"),
+                "{engine} at {cycle}: {source} against {literal}"
+            );
+        }
+    }
+}
+
+/// A constant parameter takes a `const` whose value is known when the
+/// program is built, or any expression of literals, library calls and
+/// such consts, as the literal of that value: the node is built and
+/// answers as it does for the literal, on every engine.
 #[test]
-fn a_const_binding_in_a_constant_parameter_is_refused() {
+fn a_known_const_in_a_constant_parameter_is_its_literal() {
+    for (source, literal) in [
+        (
+            "const p := 0.9\no := unfair_coin(cycle, p)\n",
+            "o := unfair_coin(cycle, 0.9)\n",
+        ),
+        (
+            "const p := 0.45 * 2.0\no := unfair_coin(cycle, p)\n",
+            "o := unfair_coin(cycle, 0.9)\n",
+        ),
+        (
+            "o := unfair_coin(cycle, 0.45 * 2.0)\n",
+            "o := unfair_coin(cycle, 0.9)\n",
+        ),
+        ("const k := 7\no := div(cycle, k)\n", "o := div(cycle, 7)\n"),
+        (
+            "const k := 3 + 4\no := mod(cycle, k)\n",
+            "o := mod(cycle, 7)\n",
+        ),
+        (
+            "const base := 5\nconst k := base * 2\no := hash_range(cycle, k)\n",
+            "o := hash_range(cycle, 10)\n",
+        ),
+        (
+            "const k := 5\no := shuffle(cycle, 7, k)\n",
+            "o := shuffle(cycle, 7, 5)\n",
+        ),
+        (
+            "const n := 2\nconst m := 3\no := n_of(cycle, n, m)\n",
+            "o := n_of(cycle, 2, 3)\n",
+        ),
+        (
+            "const pat := \"[0-9]+\"\ns := printf(\"{}\", cycle)\no := matches(s, pat)\n",
+            "s := printf(\"{}\", cycle)\no := matches(s, \"[0-9]+\")\n",
+        ),
+        (
+            "const lo := -5.0\nf := to_f64(cycle)\no := clamp_f64(f, lo, 9.0)\n",
+            "f := to_f64(cycle)\no := clamp_f64(f, -5.0, 9.0)\n",
+        ),
+    ] {
+        same_as_literal(source, literal);
+    }
+}
+
+/// A known const of zero is refused where the literal zero is, with the
+/// literal's message; so is a const of the wrong kind, and `true` where
+/// a number is declared.
+#[test]
+fn a_known_const_is_judged_as_its_literal() {
+    for (source, want) in [
+        (
+            "const z := 0\no := hash_range(cycle, z)\n",
+            "bad constant hash_range: max must be non-zero",
+        ),
+        (
+            "const z := 2 - 2\no := div(cycle, z)\n",
+            "bad constant div: divisor must be non-zero",
+        ),
+        (
+            "const z := 0\no := mod(cycle, z)\n",
+            "bad constant mod: modulus must be non-zero",
+        ),
+        (
+            "const z := 0\no := shuffle(cycle, 7, z)\n",
+            "bad constant shuffle: size must be at least 1",
+        ),
+        (
+            "const p := \"0.9\"\no := unfair_coin(cycle, p)\n",
+            "unfair_coin: p expects f64, got string \"0.9\"",
+        ),
+        (
+            "const n := 2.5\no := n_of(cycle, n, 3)\n",
+            "n_of: n expects u64, got float 2.5",
+        ),
+        (
+            "o := n_of(cycle, true, 3)\n",
+            "n_of: n expects u64, got bool true",
+        ),
+    ] {
+        refused_everywhere(source, want);
+    }
+    // `true` and `false` are a `bool` constant's values.
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        assert_eq!(
+            pull_at("o := const_bool(true)\n", engine, 0, "o"),
+            Value::Bool(true),
+            "{engine}"
+        );
+    }
+}
+
+/// A constant parameter refuses an expression whose value is not known
+/// when the program is built, naming what it reads and why: an extern,
+/// whose value is set when the kernel is initialized, an input, set per
+/// cycle, a binding that is not a `const`, and a module, directly or
+/// through the consts that read them.
+#[test]
+fn a_const_with_no_value_at_build_is_refused_naming_what_it_reads() {
+    let prefix = "unfair_coin: p expects f64, got `p`, which is not known when the program \
+                  is built: ";
+    for (source, why) in [
+        (
+            "extern e: f64 = 0.5\nconst p := e\no := unfair_coin(cycle, p)\n",
+            "it reads the extern `e` through the const `p`, whose value is set when the \
+             kernel is initialized",
+        ),
+        (
+            "extern e: f64 = 0.5\nconst q := f64_mul(e, 2.0)\nconst p := q\n\
+             o := unfair_coin(cycle, p)\n",
+            "it reads the extern `e` through the consts `p`, `q`, whose value is set when \
+             the kernel is initialized",
+        ),
+        (
+            "const p := to_f64(cycle)\no := unfair_coin(cycle, p)\n",
+            "it reads the input `cycle` through the const `p`, whose value is set per cycle",
+        ),
+        (
+            "half(x: f64) -> (y: f64) := {\n    y := f64_mul(x, 0.5)\n}\n\
+             const p := half(1.0)\no := unfair_coin(cycle, p)\n",
+            "it calls the module `half` through the const `p`, which is not folded when the \
+             program is built",
+        ),
+    ] {
+        refused_everywhere(source, &format!("{prefix}{why}"));
+    }
     refused_everywhere(
-        "const p := 0.9\nc := unfair_coin(cycle, p)\n",
-        "unfair_coin: p expects f64, got `p`, which is not a literal",
+        "extern e: f64 = 0.5\no := unfair_coin(cycle, e)\n",
+        "unfair_coin: p expects f64, got `e`, which is not known when the program is built: \
+         it reads the extern `e`, whose value is set when the kernel is initialized",
+    );
+    refused_everywhere(
+        "p := 0.9\no := unfair_coin(cycle, p)\n",
+        "unfair_coin: p expects f64, got `p`, which is not known when the program is built: \
+         it reads `p`, which is not a const",
+    );
+}
+
+/// A module passes a constant through its parameter: a literal, a
+/// `const` of the caller, and a `const` of the module's own body each
+/// reach the node as the literal of its value; a caller's const that
+/// reads an extern is refused as it is outside a module.
+#[test]
+fn a_module_passes_a_known_const_to_a_constant_parameter() {
+    let coin = "coin(input: u64, p: f64) -> (c: bool) := {\n    c := unfair_coin(input, p)\n}\n";
+    let literal = "o := unfair_coin(cycle, 0.9)\n";
+    same_as_literal(&format!("{coin}o := coin(cycle, 0.9)\n"), literal);
+    same_as_literal(
+        &format!("{coin}const k := 0.9\no := coin(cycle, k)\n"),
+        literal,
+    );
+    same_as_literal(
+        &format!("{coin}const j := 0.45\nconst k := j * 2.0\no := coin(cycle, k)\n"),
+        literal,
+    );
+    let own = "coin(input: u64) -> (c: bool) := {\n    const p := 0.9\n    \
+               c := unfair_coin(input, p)\n}\n";
+    same_as_literal(&format!("{own}o := coin(cycle)\n"), literal);
+    refused_everywhere(
+        &format!("{coin}const k := \"0.9\"\no := coin(cycle, k)\n"),
+        "unfair_coin: p expects f64, got string \"0.9\"",
+    );
+    refused_everywhere(
+        &format!("{coin}extern e: f64 = 0.5\nconst k := e\no := coin(cycle, k)\n"),
+        "unfair_coin: p expects f64, got `k`, which is not known when the program is built: \
+         it reads the extern `e` through the const `k`",
     );
 }
 
@@ -376,11 +580,11 @@ fn json_text_of_none_is_none() {
         k.set_input("doc", Value::Json(serde_json::json!([]).into()))
             .unwrap();
         assert_eq!(k.pull("t"), Value::Str("".into()), "{engine}");
-        assert_eq!(k.pull("e"), Value::U64(1), "{engine}");
+        assert_eq!(k.pull("e"), Value::Bool(true), "{engine}");
         k.set_input("doc", Value::Json(serde_json::json!({"a": 3}).into()))
             .unwrap();
         assert_eq!(k.pull("t"), Value::Str("3".into()), "{engine}");
-        assert_eq!(k.pull("e"), Value::U64(0), "{engine}");
+        assert_eq!(k.pull("e"), Value::Bool(false), "{engine}");
         k.set_input("doc", Value::None).unwrap();
         assert_eq!(k.pull("e"), Value::None, "{engine}: cleared again");
     }
@@ -417,11 +621,219 @@ fn a_missing_column_is_none_on_every_engine() {
         k.set_input("body", json(serde_json::json!([{"id": 4}, {"id": "9"}])))
             .unwrap();
         assert_eq!(k.pull("n"), Value::U64(2), "{engine}");
-        assert_eq!(k.pull("same"), Value::U64(1), "{engine}");
+        assert_eq!(k.pull("same"), Value::Bool(true), "{engine}");
         // An empty row set is a real empty column.
         k.set_input("body", json(serde_json::json!([]))).unwrap();
         assert_eq!(k.pull("n"), Value::U64(0), "{engine}");
-        assert_eq!(k.pull("same"), Value::U64(1), "{engine}");
+        assert_eq!(k.pull("same"), Value::Bool(true), "{engine}");
+    }
+}
+
+/// The column types of the `body_column_<t>` family: every vector
+/// carrier, and `str`.
+const COLUMN_TYPES: [&str; 8] = ["i8", "i16", "i32", "i64", "f16", "f32", "f64", "str"];
+
+/// The column `body_column_<t>` answers for `want`, the numbers or
+/// strings it holds, as the list of its carrier (`vec_str` for `str`),
+/// or `None`.
+fn column_value(t: &str, want: Option<&[serde_json::Value]>) -> Value {
+    use polydat::ast::SliceArc;
+    use polydat::half::f16;
+    let Some(items) = want else {
+        return Value::None;
+    };
+    let nums = || items.iter().map(|j| j.as_f64().expect("a number"));
+    match t {
+        "i8" => Value::VecI8(SliceArc::from_vec(nums().map(|x| x as i8).collect())),
+        "i16" => Value::VecI16(SliceArc::from_vec(nums().map(|x| x as i16).collect())),
+        "i32" => Value::VecI32(SliceArc::from_vec(nums().map(|x| x as i32).collect())),
+        "i64" => Value::VecI64(SliceArc::from_vec(nums().map(|x| x as i64).collect())),
+        "f16" => Value::VecF16(SliceArc::from_vec(nums().map(f16::from_f64).collect())),
+        "f32" => Value::VecF32(SliceArc::from_vec(nums().map(|x| x as f32).collect())),
+        "f64" => Value::VecF64(SliceArc::from_vec(nums().collect())),
+        "str" => Value::VecStr(SliceArc::from_vec(
+            items
+                .iter()
+                .map(|j| j.as_str().expect("a string").into())
+                .collect(),
+        )),
+        other => panic!("no column type {other}"),
+    }
+}
+
+/// A body, and the column `v` each of [`COLUMN_TYPES`] reads from it:
+/// `Some` of the values, or `None` where the column does not exist or
+/// holds a value that is not of the type.
+#[allow(clippy::type_complexity)]
+fn column_cases() -> Vec<(serde_json::Value, [Option<Vec<serde_json::Value>>; 8])> {
+    use serde_json::json;
+    let all = |v: serde_json::Value| -> Option<Vec<serde_json::Value>> {
+        Some(v.as_array().expect("an array").clone())
+    };
+    let numbers = |v: serde_json::Value, str_col: Option<Vec<serde_json::Value>>| {
+        let col = all(v);
+        [
+            col.clone(),
+            col.clone(),
+            col.clone(),
+            col.clone(),
+            col.clone(),
+            col.clone(),
+            col,
+            str_col,
+        ]
+    };
+    let only = |types: &[&str], v: serde_json::Value| {
+        COLUMN_TYPES.map(|t| types.contains(&t).then(|| all(v.clone())).flatten())
+    };
+    vec![
+        // Integers, one as an adapter's text, read by every number type.
+        (
+            json!([{"v": 1}, {"v": "-2"}]),
+            numbers(json!([1, -2]), None),
+        ),
+        // No rows: every type's column is empty.
+        (json!({"rows": []}), numbers(json!([]), all(json!([])))),
+        // Out of the narrow integer ranges.
+        (
+            json!([{"v": 200}]),
+            only(&["i16", "i32", "i64", "f16", "f32", "f64"], json!([200])),
+        ),
+        (
+            json!([{"v": 40000}]),
+            only(&["i32", "i64", "f16", "f32", "f64"], json!([40000])),
+        ),
+        (
+            json!([{"v": 3_000_000_000u64}]),
+            only(&["i64", "f32", "f64"], json!([3_000_000_000u64])),
+        ),
+        // A fraction is no integer; beyond f32 is no f16 or f32.
+        (
+            json!([{"v": 1.5}, {"v": "-0.25"}]),
+            only(&["f16", "f32", "f64"], json!([1.5, -0.25])),
+        ),
+        (json!([{"v": 1e300}]), only(&["f64"], json!([1e300]))),
+        // Text that names no finite number is a number of no type.
+        (json!([{"v": "NaN"}]), only(&["str"], json!(["NaN"]))),
+        (json!([{"v": "inf"}]), only(&["str"], json!(["inf"]))),
+        (
+            json!([{"v": "a"}, {"v": "b"}]),
+            only(&["str"], json!(["a", "b"])),
+        ),
+        // A single row at the top level.
+        (json!({"v": "x"}), only(&["str"], json!(["x"]))),
+        // A missing, `null` or boolean value, a mixed column, and a
+        // body of no row shape: no column of any type.
+        (json!([{"v": 1}, {"w": 2}]), only(&[], json!([]))),
+        (json!([{"v": null}]), only(&[], json!([]))),
+        (json!([{"v": true}]), only(&[], json!([]))),
+        (json!([{"v": "a"}, {"v": 1}]), only(&[], json!([]))),
+        (json!(5), only(&[], json!([]))),
+    ]
+}
+
+/// Every `body_column_<t>` reads its column as `body_column_i32` does:
+/// `None` for a body that never arrived, is of no row shape, or has a
+/// row whose value is missing or not of the type; a number out of the
+/// type's range, a fraction for an integer, and text naming no finite
+/// number are not of it. On every engine that keeps a `None`, in every
+/// provenance mode and with cones forced.
+#[test]
+fn every_body_column_is_none_for_a_value_not_of_its_type() {
+    let mut engines = engines_with_none();
+    if cfg!(feature = "jit") {
+        engines.push(Engine::Interpreter(polydat::JitMode::Force));
+    }
+    let cases = column_cases();
+    for (i, t) in COLUMN_TYPES.iter().enumerate() {
+        let source = format!("extern body: json\nc := body_column_{t}(body, \"v\")\n");
+        for &engine in &engines {
+            let mut k =
+                compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            assert_eq!(k.pull("c"), Value::None, "{engine} {t}: unset body");
+            for (body, want) in &cases {
+                k.set_input("body", Value::Json(body.clone().into()))
+                    .unwrap();
+                assert_eq!(
+                    k.pull("c"),
+                    column_value(t, want[i].as_deref()),
+                    "{engine} body_column_{t} of {body}"
+                );
+            }
+        }
+    }
+}
+
+/// A program reading every column type from a body built from text,
+/// which has a value when the program is built.
+fn every_column_source() -> String {
+    let mut source = String::from("extern s: str = \"[{\\\"v\\\": 1}]\"\nj := str_to_json(s)\n");
+    for t in COLUMN_TYPES {
+        source.push_str(&format!("c_{t} := body_column_{t}(j, \"v\")\n"));
+    }
+    source
+}
+
+/// Every `body_column_<t>` runs in native code, as `body_column_i32`
+/// does: its kit says when it answers `None`.
+#[test]
+fn every_body_column_runs_in_native_code() {
+    if !cfg!(feature = "jit") {
+        return;
+    }
+    let source = every_column_source();
+    for engine in [
+        Engine::Native(polydat::Provenance::Auto),
+        Engine::Native(polydat::Provenance::Raw),
+        Engine::Interpreter(polydat::JitMode::Force),
+    ] {
+        let k = compile_polydat_with(&source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let regions = k.regions();
+        for t in COLUMN_TYPES {
+            let name = format!("c_{t}");
+            let (_, region) = regions
+                .region_of_output(&name)
+                .unwrap_or_else(|| panic!("{engine}: no region for `{name}`"));
+            assert_eq!(
+                region.kind,
+                polydat::RegionKind::NativeSegment,
+                "{engine}: `{name}` is not in native code: {region:?}"
+            );
+            let node = region
+                .nodes
+                .iter()
+                .find(|node| node.names.contains(&name))
+                .unwrap_or_else(|| panic!("{engine}: the node of `{name}`"));
+            assert_eq!(node.not_native, None, "{engine}: `{name}`");
+        }
+    }
+}
+
+/// Pure native keeps no `None`: a column a body does not hold fails
+/// there by name, for every column type, and is read as on every
+/// engine when the body holds it.
+#[test]
+fn pure_native_refuses_a_missing_column_by_name() {
+    let Some(engine) = pure_native() else {
+        return;
+    };
+    for t in COLUMN_TYPES {
+        let source = format!(
+            "extern s: str = \"[]\"\nj := str_to_json(s)\nc := body_column_{t}(j, \"v\")\n"
+        );
+        let mut k = compile_polydat_with(&source, engine).unwrap();
+        assert_eq!(k.pull("c"), column_value(t, Some(&[])), "{t}: no rows");
+        k.set_input("s", Value::Str("[{\"w\": 1}]".into())).unwrap();
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("c")))
+            .expect_err("pure native cannot answer None");
+        let text = failure
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            text.contains(&format!("body_column_{t} answered None")),
+            "{text}"
+        );
     }
 }
 
@@ -781,9 +1193,9 @@ fn audited_answers(s: &str, spec: &str, w: &[f64], cycle: u64) -> Vec<Value> {
     };
     let (level, stable) = match w {
         [] => (Value::None, Value::None),
-        [a, b] if a == b => (Value::F64(*a), Value::U64(1)),
-        [1.0, 9.0] => (Value::F64(5.0), Value::U64(0)),
-        [2.0, 2.0, 2.0] => (Value::F64(2.0), Value::U64(1)),
+        [a, b] if a == b => (Value::F64(*a), Value::Bool(true)),
+        [1.0, 9.0] => (Value::F64(5.0), Value::Bool(false)),
+        [2.0, 2.0, 2.0] => (Value::F64(2.0), Value::Bool(true)),
         other => panic!("no answer for the window {other:?}"),
     };
     vec![
@@ -949,36 +1361,45 @@ fn a_constant_that_names_nothing_is_refused() {
 
 /// A float literal, an integer literal, a `shared` initializer and a
 /// `name=value` assignment outside an `f32`'s or `f16`'s finite range
-/// are refused when the program is built, naming the slot, the type
-/// and the value, on every engine: the narrowing rounds them to an
-/// infinity, which is not the number written. A finite literal that
-/// rounds to a finite value is that value.
+/// are refused when the program is built, on every engine, as every
+/// starting value out of its type's range is: the input's default
+/// refused with `WriteError::OutOfRange`, naming the slot, the type and
+/// the value as written. The narrowing would round them to an infinity,
+/// which is not the number written. A finite literal that rounds to a
+/// finite value is that value.
 #[test]
 fn a_narrow_float_literal_out_of_range_is_refused() {
+    let f32_range = "[-3.4028235e38, 3.4028235e38]";
+    let f16_range = "[-65504.0, 65504.0]";
+    let refused = |slot: &str, ty: &str, value: &str, range: &str| {
+        format!(
+            "an input's default: out of range writing to slot '{slot}', declared {ty}: \
+             value {value} out of {ty} range {range}"
+        )
+    };
     for (source, want) in [
         (
             "extern d: f32 = 1e300\no := d as f64\n",
-            "extern 'd' default: value 1e300 is outside the range of f32",
+            refused("d", "f32", "1e300", f32_range),
         ),
         (
             "extern d: f32 = -1e300\no := d as f64\n",
-            "extern 'd' default: value -1e300 is outside the range of f32",
+            refused("d", "f32", "-1e300", f32_range),
         ),
         (
             "extern h: f16 = 70000\no := h as f64\n",
-            "extern 'h' default: value 70000 is outside the range of f16",
+            refused("h", "f16", "70000", f16_range),
         ),
         (
             "extern h: f16 = 1e5\no := h as f64\n",
-            "extern 'h' default: value 100000.0 is outside the range of f16",
+            refused("h", "f16", "100000.0", f16_range),
         ),
         (
             "shared d: f32 := 1e300\no := d as f64\n",
-            "shared binding 'd: f32': the initializer is not a value of the annotated type: \
-             value 1e300 is outside the range of f32",
+            refused("d", "f32", "1e300", f32_range),
         ),
     ] {
-        refused_everywhere(source, want);
+        refused_everywhere(source, &want);
     }
     // In range, `0.1` is the nearest `f32`, and the largest finite
     // values are themselves.
@@ -1018,8 +1439,10 @@ fn a_narrow_float_assignment_out_of_range_is_refused() {
         match assigned("1e300", engine) {
             Ok(_) => panic!("{engine}: d=1e300 built"),
             Err(e) => assert!(
-                e.to_string()
-                    .contains("extern 'd' default: cannot convert str to f32: value 1e300 is outside the range of f32"),
+                e.to_string().contains(
+                    "an input's default: out of range writing to slot 'd', declared f32: \
+                               value 1e300 out of f32 range [-3.4028235e38, 3.4028235e38]"
+                ),
                 "{engine}: {e}"
             ),
         }
@@ -1037,17 +1460,31 @@ fn a_narrow_float_assignment_out_of_range_is_refused() {
 /// itself is refused by the slot.
 #[test]
 fn a_host_value_out_of_a_narrow_float_range_is_refused_by_to_port() {
-    use polydat::convert::to_port;
-    for (value, to) in [
-        (Value::F64(1e300), PortType::F32),
-        (Value::F64(-1e39), PortType::F32),
-        (Value::F64(1e5), PortType::F16),
-        (Value::Str("1e300".into()), PortType::F32),
+    use polydat::convert::{ConvertRefusal, to_port};
+    use polydat::kernel::RefusedValue;
+    for (value, to, given) in [
+        (Value::F64(1e300), PortType::F32, RefusedValue::Float(1e300)),
+        (Value::F64(-1e39), PortType::F32, RefusedValue::Float(-1e39)),
+        (Value::F64(1e5), PortType::F16, RefusedValue::Float(1e5)),
+        (
+            Value::Str("1e300".into()),
+            PortType::F32,
+            RefusedValue::Text("1e300".into()),
+        ),
     ] {
         let err = to_port(value.clone(), to).expect_err("out of range");
-        assert!(
-            err.reason.contains("is outside the range of"),
+        assert_eq!(
+            err.refusal,
+            ConvertRefusal::OutOfRange(given.clone()),
             "{value:?} to {to}: {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "out of range converting {} to {to}: {}",
+                value.port_type(),
+                given.reason(to)
+            )
         );
     }
     for (value, to) in [
@@ -1436,6 +1873,100 @@ fn a_call_with_no_answer_for_any_input_is_refused() {
             Value::U64(1),
             "{engine}"
         );
+    }
+}
+
+/// A divisor whose value is known at compile time is what its literal
+/// is, on every engine: a `const` bound to it, or any expression of
+/// literals, library calls and such consts, which the build folds. One
+/// that is zero is refused for `u64_div`, `u64_mod`, `f64_div` and
+/// `f64_mod` and the `/` and `%` operators, naming it; a nonzero `u64`
+/// one builds the node with a constant divisor, `div` or `mod`, which
+/// answers what the literal's does. A const whose value is not known at
+/// compile time, one that reads an extern, keeps the call as written.
+#[test]
+fn a_division_by_a_known_constant_is_a_division_by_its_literal() {
+    for (source, func, named) in [
+        ("const z := 0\no := cycle / z\n", "u64_div", "`z`"),
+        ("const z := 0\no := cycle % z\n", "u64_mod", "`z`"),
+        ("const z := 0\no := u64_div(cycle, z)\n", "u64_div", "`z`"),
+        ("const z := 0\no := u64_mod(cycle, z)\n", "u64_mod", "`z`"),
+        ("const z := 0.0\no := to_f64(cycle) / z\n", "f64_div", "`z`"),
+        (
+            "const z := 0.0\no := f64_mod(to_f64(cycle), z)\n",
+            "f64_mod",
+            "`z`",
+        ),
+        (
+            "const a := 3\nconst z := a - 3\no := cycle / z\n",
+            "u64_div",
+            "`z`",
+        ),
+        ("o := cycle / (2 - 2)\n", "u64_div", "`(2 - 2)`"),
+    ] {
+        refused_everywhere(
+            source,
+            &format!("{func} by the constant {named}, which is 0, has no answer for any input"),
+        );
+    }
+    let built_as = |k: &dyn polydat::Kernel, node: &str| -> String {
+        let regions = k.regions();
+        let (_, region) = regions
+            .region_of_output("o")
+            .unwrap_or_else(|| panic!("no region for `o`: {regions:?}"));
+        region
+            .nodes
+            .iter()
+            .find(|n| n.names.iter().any(|name| name == "o"))
+            .unwrap_or_else(|| panic!("the node of `o` ({node})"))
+            .function
+            .clone()
+    };
+    let mut engines = every_engine();
+    engines.extend(pure_native());
+    for engine in engines {
+        for (source, literal, node) in [
+            ("const k := 7\no := cycle / k\n", "o := cycle / 7\n", "div"),
+            ("const k := 7\no := cycle % k\n", "o := cycle % 7\n", "mod"),
+            (
+                "const k := 7\no := u64_div(cycle, k)\n",
+                "o := u64_div(cycle, 7)\n",
+                "div",
+            ),
+            (
+                "const k := 7\no := u64_mod(cycle, k)\n",
+                "o := u64_mod(cycle, 7)\n",
+                "mod",
+            ),
+            (
+                "const a := 3\nconst k := a + 4\no := cycle / k\n",
+                "o := cycle / 7\n",
+                "div",
+            ),
+            ("o := cycle / (3 + 4)\n", "o := cycle / 7\n", "div"),
+        ] {
+            let mut k =
+                compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let mut lit =
+                compile_polydat_with(literal, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+            assert_eq!(built_as(k.as_ref(), node), node, "{engine}: {source}");
+            assert_eq!(built_as(lit.as_ref(), node), node, "{engine}: {literal}");
+            for cycle in [0, 6, 7, 50, u64::MAX] {
+                k.set_inputs(&[cycle]);
+                lit.set_inputs(&[cycle]);
+                assert_eq!(k.pull("o"), lit.pull("o"), "{engine}: {source} at {cycle}");
+            }
+        }
+    }
+    // An extern can be written before initialization, so a const that
+    // reads one is not known when the program is built.
+    for engine in every_engine() {
+        let source = "extern n: u64 = 7\nconst k := n\no := cycle / k\n";
+        let mut k =
+            compile_polydat_with(source, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(built_as(k.as_ref(), "u64_div"), "u64_div", "{engine}");
+        k.set_inputs(&[50]);
+        assert_eq!(k.pull("o"), Value::U64(7), "{engine}");
     }
 }
 

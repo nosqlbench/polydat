@@ -305,6 +305,23 @@ mod tests {
         );
     }
 
+    /// A string list item that the comprehension text would read
+    /// differently written bare (`#` begins a comment in a program) is
+    /// printed quoted, so the program reads back to the same tree.
+    #[test]
+    fn round_trip_a_list_of_strings_a_program_reads_specially() {
+        for item in [
+            "a#", "x-y", "1a", "a;b", "a$b", "a.b", "a:b", "naïve", "k_1",
+        ] {
+            let src = format!("input cycle: u64\nfor k in [\"{item}\", \"b\"] {{\n  z := k\n}}\n");
+            let ast1 = parse(&src);
+            let printed = pp_file(&ast1);
+            let ast2 = parse(&printed);
+            assert_eq!(pp_file(&ast2), printed, "{item}: {printed}");
+            assert!(printed.contains(item), "{item} was lost: {printed}");
+        }
+    }
+
     #[test]
     fn round_trip_simple_const() {
         round_trip("const x := 42\n");

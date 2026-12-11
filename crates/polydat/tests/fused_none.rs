@@ -143,14 +143,10 @@ fn same(
     for name in outputs {
         let expected = want.pull(name);
         assert_eq!(got.pull(name), expected, "{engine}: `{name}` {when}");
-        let index = got
-            .output_index(name)
-            .unwrap_or_else(|| panic!("{engine}: no output `{name}`"));
-        assert_eq!(
-            got.pull_at(index),
-            expected,
-            "{engine}: `{name}` by index {when}"
-        );
+        let by_position = polydat::kernel::Accessor::bind(&mut *got, &[name])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            .read_at(0);
+        assert_eq!(by_position, expected, "{engine}: `{name}` by index {when}");
         values.push(expected);
     }
     values
@@ -303,10 +299,11 @@ fn a_member_that_fails_in_the_typed_evaluation_is_named() {
         k.set_inputs(&[1]);
         assert_ne!(k.pull("p"), Value::None, "{engine}: p with e set");
         k.set_input("e", Value::None).unwrap();
-        let index = k.output_index("p").unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if by_index {
-                k.pull_at(index)
+                polydat::kernel::Accessor::bind(k.as_mut(), &["p"])
+                    .unwrap()
+                    .read_at(0)
             } else {
                 k.pull("p")
             }

@@ -30,10 +30,10 @@ fn u64_add(a: u64, b: u64) -> u64 {
     a.wrapping_add(b)
 }
 
-/// `u64_eq(a, b)`: 1 when equal, as the library's `u64_eq`.
+/// `u64_eq(a, b)`: whether they are equal, as the library's `u64_eq`.
 #[crate::polydat_node(category = Comparison)]
-fn u64_eq(a: u64, b: u64) -> u64 {
-    if a == b { 1 } else { 0 }
+fn u64_eq(a: u64, b: u64) -> bool {
+    a == b
 }
 
 fn compile_regex(pattern: &str) -> Regex {
@@ -58,8 +58,8 @@ fn add(input: u64, addend: crate::derive_support::Const<u64>) -> u64 {
     input.wrapping_add(*addend)
 }
 
-/// `u64_gt(a, b)`: 1 when `a > b`, as the library's `u64_gt`.
+/// `u64_gt(a, b)`: whether `a > b`, as the library's `u64_gt`.
 #[crate::polydat_node(category = Comparison)]
-fn u64_gt(a: u64, b: u64) -> u64 {
-    if a > b { 1 } else { 0 }
+fn u64_gt(a: u64, b: u64) -> bool {
+    a > b
 }

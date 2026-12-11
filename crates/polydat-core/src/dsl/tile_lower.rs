@@ -360,6 +360,24 @@ impl TileOrder {
         self.marks.push((at, names));
     }
 
+    /// Move `moved`, the names a statement lowered ahead of its place
+    /// bound, from where they were bound to the end of `names`, where
+    /// the statement stands once the scope reaches it; each tile mark
+    /// past a moved name moves back with the names after it.
+    pub(super) fn move_to_end(&mut self, names: &mut Vec<String>, moved: &[String]) {
+        let at: Vec<usize> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| moved.contains(n))
+            .map(|(i, _)| i)
+            .collect();
+        for (_, mark) in &mut self.marks {
+            *mark -= at.iter().filter(|&&i| i < *mark).count();
+        }
+        names.retain(|n| !moved.contains(n));
+        names.extend(moved.iter().cloned());
+    }
+
     /// Move the names the tile at `at` bound, those from `start` on,
     /// to where the tile's statement stands among `names`.
     fn place(&mut self, at: usize, start: usize, names: &mut Vec<String>) {
@@ -770,7 +788,7 @@ impl TileLowering {
                 return PortType::from_keyword(t).unwrap_or(PortType::U64);
             }
         }
-        super::binding::infer_expr_type(expr, asm, &compiler.input_names)
+        super::binding::infer_expr_type(expr, asm, compiler)
     }
 
     /// The element type of a generator-call source. In a tile the

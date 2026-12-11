@@ -261,8 +261,11 @@ fn refusal(ty: PortType, value: &Value, out_of_range: bool) -> WriteError {
             slot: "t".into(),
             expected: ty,
             value: match value {
-                Value::U64(n) => i128::from(*n),
-                Value::I64(n) => i128::from(*n),
+                Value::U64(n) if matches!(ty, PortType::F32 | PortType::F16) => {
+                    polydat::kernel::RefusedValue::Bits(*n)
+                }
+                Value::U64(n) => polydat::kernel::RefusedValue::Integer(i128::from(*n)),
+                Value::I64(n) => polydat::kernel::RefusedValue::Integer(i128::from(*n)),
                 other => panic!("not a carrier: {other:?}"),
             },
         }
@@ -798,30 +801,4 @@ fn a_write_through_commits_into_a_narrow_cell() {
             }
         }
     }
-}
-
-/// The interpreter's raw state writes a slot's own register with no
-/// check, and a cell is not its own: a raw write of a value the cell's
-/// type refuses does not reach the cell.
-#[test]
-fn a_raw_state_write_does_not_reach_a_cell_past_its_type() {
-    let types = cell_types();
-    let narrow = types.iter().find(|c| c.ty == PortType::U8).expect("u8");
-    let mut k = build(&shared_of(narrow), Engine::Interpreter(JitMode::Off)).expect("builds");
-    let cell = k.shared_cells()[0].cell.clone();
-    let before = cell.snapshot();
-    let interpreter = k.as_interpreter_mut().expect("the interpreter");
-    let idx = interpreter.program().find_input("t").expect("t");
-    interpreter.state().set_input(idx, Value::U64(200));
-    assert_eq!(cell.snapshot(), (Value::U64(200), before.1 + 1));
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        interpreter.state().set_input(idx, Value::U64(256));
-    }));
-    let text = refused
-        .expect_err("a raw write past the cell's type")
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_default();
-    assert!(text.contains("256 exceeds u8::MAX"), "{text}");
-    assert_eq!(cell.snapshot(), (Value::U64(200), before.1 + 1));
 }

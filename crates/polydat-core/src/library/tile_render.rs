@@ -738,7 +738,7 @@ impl TileProgram {
                         if let Some(entry) = child.as_deref_mut()
                             && let Some(i) = entry.hole(*k, name)
                         {
-                            let v = entry.kernel.pull_at(i);
+                            let v = entry.kernel.pull_at(crate::kernel::SEAL, i);
                             encode_ref(ValueRef::from(&v), enc, out)
                         }
                     }
@@ -837,12 +837,15 @@ impl TileProgram {
                                 } = &mut *entry;
                                 kernel.set_inputs(&[index]);
                                 let elements = elements.get_or_insert_with(|| {
-                                    tuple.iter().map(|(n, _)| kernel.input_index(n)).collect()
+                                    tuple
+                                        .iter()
+                                        .map(|(n, _)| kernel.input_index(crate::kernel::SEAL, n))
+                                        .collect()
                                 });
                                 for (k, (name, v)) in tuple.iter().enumerate() {
                                     if let Some(i) = elements.get(k).copied().flatten() {
                                         kernel
-                                            .set_input_at(i, v.clone())
+                                            .set_input_at(crate::kernel::SEAL, i, v.clone())
                                             .unwrap_or_else(|e| fail(name, e));
                                     }
                                 }
@@ -850,7 +853,7 @@ impl TileProgram {
                                     child_spec
                                         .cascade
                                         .iter()
-                                        .map(|(n, _, _)| kernel.input_index(n))
+                                        .map(|(n, _, _)| kernel.input_index(crate::kernel::SEAL, n))
                                         .collect()
                                 });
                                 for (k, (name, input_idx, ty)) in
@@ -860,7 +863,11 @@ impl TileProgram {
                                         && let Some(v) = inputs.get(*input_idx)
                                     {
                                         kernel
-                                            .set_input_at(i, typed_for(&owned(*v), ty))
+                                            .set_input_at(
+                                                crate::kernel::SEAL,
+                                                i,
+                                                typed_for(&owned(*v), ty),
+                                            )
                                             .unwrap_or_else(|e| fail(name, e));
                                     }
                                 }
@@ -888,10 +895,14 @@ impl TileProgram {
         child: Option<&mut BodyEntry>,
     ) -> bool {
         match source {
-            RtSource::Wire(i) => truthy_of(inputs.get(*i).copied().unwrap_or(ValueRef::None)),
+            RtSource::Wire(i) => inputs
+                .get(*i)
+                .copied()
+                .unwrap_or(ValueRef::None)
+                .is_truthy(),
             RtSource::Child(name, k) => match child {
                 Some(entry) => match entry.hole(*k, name) {
-                    Some(i) => truthy_of(ValueRef::from(&entry.kernel.pull_at(i))),
+                    Some(i) => entry.kernel.pull_at(crate::kernel::SEAL, i).is_truthy(),
                     None => false,
                 },
                 None => false,
@@ -917,11 +928,19 @@ fn owned(v: ValueRef<'_>) -> Value {
 }
 
 /// A cascaded value as the body's extern expects it. Values arrive on
-/// the render node's inputs as they are, so this is the value itself;
-/// text is parsed only when a `Str` reaches a non-string extern.
+/// the render node's inputs as they are, so this is the value itself,
+/// but for two cases: text is parsed when a `Str` reaches a non-string
+/// extern, and an `f32` or `f16`, which the render node reads as the
+/// `f64` it holds, is the bit pattern of the narrow float again for an
+/// extern of the parent wire's narrow type, exactly, since the `f64`
+/// was widened from it.
 fn typed_for(v: &Value, ty: &str) -> Value {
     match (v, PortType::from_keyword(ty)) {
         (Value::Str(_), Some(t)) if t != PortType::Str => retype(v, ty),
+        (Value::F64(f), Some(PortType::F32)) => Value::U64(u64::from((*f as f32).to_bits())),
+        (Value::F64(f), Some(PortType::F16)) => {
+            Value::U64(u64::from(half::f16::from_f64(*f).to_bits()))
+        }
         _ => v.clone(),
     }
 }
@@ -1068,7 +1087,7 @@ impl BodyEntry {
             self.holes.resize(k + 1, None);
         }
         if self.holes[k].is_none() {
-            self.holes[k] = Some(self.kernel.output_index(name));
+            self.holes[k] = Some(self.kernel.output_index(crate::kernel::SEAL, name));
         }
         self.holes[k].flatten()
     }
@@ -1216,12 +1235,17 @@ pub fn encode<W: std::fmt::Write>(value: &Value, enc: &HoleEncoding, out: &mut W
 /// string hole is encoded from its producer's scratch in place.
 ///
 /// A `None` at a JSON value position writes `null`, raw or not, and
-/// anywhere else nothing, whatever the hole's declared type and format;
-/// every other value of a raw hole is written as its formatted text,
-/// unescaped.
+/// anywhere else nothing, whatever the hole's declared type and format.
+/// A float JSON has no number for (NaN, an infinity) writes `null` at a
+/// JSON value position, raw or not and under any format, unless the
+/// hole is declared `str` or `bool`, and a float list holding one
+/// writes `null` for that element ([`crate::ast::float_json`]); in a
+/// text position, inside a JSON string and under the `text` and `csv`
+/// encodings, it writes its text (`NaN`, `inf`, `-inf`). Every other
+/// value of a raw hole is written as its formatted text, unescaped.
 pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, out: &mut W) {
     if enc.cond {
-        out.put_char(if truthy_of(value) { '1' } else { '0' });
+        out.put_char(if value.is_truthy() { '1' } else { '0' });
         return;
     }
     let ty = enc.ty.as_deref();
@@ -1246,13 +1270,16 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
                 put_u64(n.unsigned_abs(), out);
                 return;
             }
+            // A float JSON has no number for is `null` at a JSON value
+            // position; the writer asks where the hole stands only for
+            // such a float, so a finite one costs what it did.
             (None, ValueRef::F64(f)) => {
-                let _ = float_text::write_shortest(f, out);
+                let _ = float_text::write_shortest_or_null(f, || at_json_value(enc), out);
                 return;
             }
             (Some(fmt), ValueRef::F64(_) | ValueRef::U64(_)) => {
                 if let (Some(prec), Some(f)) = (precision_of(fmt), as_f64(value)) {
-                    let _ = float_text::write_fixed(f, prec, out);
+                    let _ = float_text::write_fixed_or_null(f, prec, || at_json_value(enc), out);
                     return;
                 }
             }
@@ -1266,12 +1293,16 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
     // to `None`, so `${u | 05}` is not `00000` and `${u: bool}` is not
     // `false` for a `u` that has no value.
     if matches!(value, ValueRef::None) {
-        if enc.encoding == "json" && enc.position == HolePosition::Value {
+        if at_json_value(enc) {
             out.put("null");
         }
         return;
     }
-    let text = formatted_text(value, ty, enc.format.as_deref());
+    // A float JSON has no number for is `null` at a JSON value position
+    // and a float list holding one its JSON array with `null` there, raw
+    // or not: the text says so (`formatted_text`), which asks where the
+    // hole stands only for a float that is not finite or a float list.
+    let text = formatted_text(value, ty, enc.format.as_deref(), || at_json_value(enc));
     if enc.raw {
         out.put(&text);
         return;
@@ -1281,7 +1312,7 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
         ("json", HolePosition::Value) => {
             let kind = ty.unwrap_or_else(|| value.port_type().to_keyword());
             match (kind, value) {
-                ("bool", _) => out.put(if truthy_of(value) { "true" } else { "false" }),
+                ("bool", _) => out.put(if value.is_truthy() { "true" } else { "false" }),
                 ("json", ValueRef::Json(j)) => {
                     let _ = write!(out, "{j}");
                 }
@@ -1291,6 +1322,10 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
                     out.put_char('"');
                 }
                 (k, _) if is_numeric_keyword(k) => out.put(&text),
+                // A list's display form is its JSON array, a list of
+                // strings' a JSON array of JSON strings: written bare,
+                // as a number is, so a list stays a list.
+                (k, _) if is_list_keyword(k) => out.put(&text),
                 (_, ValueRef::Json(j)) => {
                     let _ = write!(out, "{j}");
                 }
@@ -1321,6 +1356,13 @@ pub fn encode_ref<W: std::fmt::Write>(value: ValueRef<'_>, enc: &HoleEncoding, o
     }
 }
 
+/// Whether a hole stands at a JSON value position: a `json` tile's
+/// hole outside a string, where a `None` and a float JSON has no number
+/// for write `null`.
+fn at_json_value(enc: &HoleEncoding) -> bool {
+    enc.position == HolePosition::Value && enc.encoding == "json"
+}
+
 /// The decimal digits of `n`, written without an allocation.
 fn put_u64<W: std::fmt::Write>(mut n: u64, out: &mut W) {
     if n == 0 {
@@ -1336,79 +1378,6 @@ fn put_u64<W: std::fmt::Write>(mut n: u64, out: &mut W) {
     }
     // SAFETY-free: the buffer holds ASCII digits only.
     out.put(std::str::from_utf8(&buf[i..]).expect("ascii digits"));
-}
-
-/// A value's truth (polytile.md §5.8): the one rule a tile branch's
-/// condition, a `cond` hole's `1` or `0`, a hole typed `bool`, and
-/// `ExprStub::is_true` are decided by, on every engine, since every
-/// engine renders through [`TileProgram::render_into`] and
-/// [`encode_ref`].
-///
-/// False are `None`, `false`, a zero number of any width (`0.0` and
-/// `-0.0` among them), the strings `""`, `"0"` and `"false"`, and an
-/// empty byte string, JSON array, JSON object or vector. A JSON value
-/// is read as the value it holds: `null` is false, and a JSON boolean,
-/// number or string is false where the same scalar is. Everything else
-/// is true, `NaN` among them.
-pub(crate) fn truthy_of(v: ValueRef<'_>) -> bool {
-    match v {
-        ValueRef::Bool(b) => b,
-        ValueRef::U64(n) => n != 0,
-        ValueRef::I64(n) => n != 0,
-        ValueRef::F64(f) => f != 0.0,
-        ValueRef::Str(s) => str_truth(s),
-        ValueRef::Bytes(b) => !b.is_empty(),
-        ValueRef::Json(j) => json_truth(j),
-        ValueRef::None => false,
-        ValueRef::Other(v) => match v {
-            Value::U128(b) | Value::I128(b) => b.0 != [0, 0],
-            Value::VecF32(x) => !x.is_empty(),
-            Value::VecI32(x) => !x.is_empty(),
-            Value::VecF64(x) => !x.is_empty(),
-            Value::VecI64(x) => !x.is_empty(),
-            Value::VecF16(x) => !x.is_empty(),
-            Value::VecI16(x) => !x.is_empty(),
-            Value::VecI8(x) => !x.is_empty(),
-            // The views above are taken for these kinds, so an `Other`
-            // never holds one; each answers as its view does.
-            Value::U64(_)
-            | Value::I64(_)
-            | Value::F64(_)
-            | Value::Bool(_)
-            | Value::Str(_)
-            | Value::Bytes(_)
-            | Value::Json(_)
-            | Value::None => truthy_of(ValueRef::from(v)),
-            // A carrier with no text form never reaches a tile
-            // (`tile_lower`'s `type_hole` refuses it); one that a host
-            // hands the node directly holds something, so it is true.
-            Value::Reg128(..) | Value::Ext(_) | Value::Handle(_) | Value::Dataset(_) => true,
-        },
-    }
-}
-
-/// A string's truth: false when empty, `"0"`, or `"false"`.
-fn str_truth(s: &str) -> bool {
-    !s.is_empty() && s != "0" && s != "false"
-}
-
-/// A JSON value's truth, read as the value it holds.
-fn json_truth(j: &serde_json::Value) -> bool {
-    match j {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(b) => *b,
-        serde_json::Value::Number(n) => match (n.as_u64(), n.as_i64(), n.as_f64()) {
-            (Some(u), _, _) => u != 0,
-            (_, Some(i), _) => i != 0,
-            (_, _, Some(f)) => f != 0.0,
-            // An arbitrary-precision number serde cannot read as any
-            // of the three is not zero, which all three can read.
-            _ => true,
-        },
-        serde_json::Value::String(s) => str_truth(s),
-        serde_json::Value::Array(a) => !a.is_empty(),
-        serde_json::Value::Object(o) => !o.is_empty(),
-    }
 }
 
 fn is_numeric_keyword(k: &str) -> bool {
@@ -1430,13 +1399,43 @@ fn is_numeric_keyword(k: &str) -> bool {
     )
 }
 
+/// Whether `k` names a list type: a vector lane or a list of strings.
+fn is_list_keyword(k: &str) -> bool {
+    // Every list keyword is `vec_<element>`; the prefix keeps the
+    // other kinds to one comparison.
+    k.starts_with("vec_")
+        && matches!(
+            PortType::from_keyword(k),
+            Some(
+                PortType::VecF32
+                    | PortType::VecF64
+                    | PortType::VecF16
+                    | PortType::VecI8
+                    | PortType::VecI16
+                    | PortType::VecI32
+                    | PortType::VecI64
+                    | PortType::VecStr
+            )
+        )
+}
+
 /// Display text for a value under an optional printf-style format:
 /// `.N` precision for floats, `0N` zero-padded width, `N` width, `>N`
 /// and `<N` alignment, `x`/`X` hex for integers.
+///
+/// Where `json_value` answers true, the hole stands at a JSON value
+/// position, and JSON has no NaN or infinity: a float that is one is
+/// `null`, which no format applies to, and a float list is its JSON
+/// array with `null` for such an element (`ast::float_json`), unless
+/// the hole is declared `str` (the text, which the encoding quotes) or
+/// `bool` (the truth). `json_value` is asked only for a float that is
+/// not finite and for a float list, so a hole of any other kind costs
+/// what it did.
 fn formatted_text<'a>(
     value: ValueRef<'a>,
     ty: Option<&str>,
     format: Option<&str>,
+    json_value: impl Fn() -> bool,
 ) -> std::borrow::Cow<'a, str> {
     use std::borrow::Cow;
     // A string with no format is borrowed as it is; everything else is
@@ -1444,11 +1443,19 @@ fn formatted_text<'a>(
     // it: a precision or a hex format writes the number once, itself.
     let base = |value: ValueRef<'a>| -> Cow<'a, str> {
         match (ty, value) {
-            (Some("bool"), v) => Cow::Owned(truthy_of(v).to_string()),
+            (Some("bool"), v) => Cow::Owned(v.is_truthy().to_string()),
             // Text quotes nothing: a JSON string in a text position is
             // its text, as a `str` hole is.
             (_, ValueRef::Json(serde_json::Value::String(s))) => Cow::Owned(s.clone()),
             (_, ValueRef::Json(j)) => Cow::Owned(j.to_string()),
+            (_, ValueRef::F64(f)) if !f.is_finite() && json_value() && !text_declared(ty) => {
+                Cow::Borrowed("null")
+            }
+            (_, ValueRef::Other(v @ (Value::VecF64(_) | Value::VecF32(_) | Value::VecF16(_))))
+                if json_value() && !text_declared(ty) =>
+            {
+                Cow::Owned(crate::ast::float_list_json_text(v))
+            }
             (_, v) => v.display(),
         }
     };
@@ -1458,6 +1465,9 @@ fn formatted_text<'a>(
     let fmt = fmt.trim();
     if let Some(prec) = precision_of(fmt) {
         if let Some(f) = as_f64(value) {
+            if !f.is_finite() {
+                return base(value);
+            }
             return Cow::Owned(float_text::fixed_string(f, prec));
         }
         return base(value);
@@ -1473,6 +1483,10 @@ fn formatted_text<'a>(
         return base(value);
     }
     let base = base(value);
+    // `null` is no number's text, and no width applies to it.
+    if matches!(value, ValueRef::F64(f) if !f.is_finite()) && base == "null" {
+        return base;
+    }
     if let Some(w) = fmt.strip_prefix('0').and_then(|w| w.parse::<usize>().ok()) {
         return Cow::Owned(format!("{base:0>w$}"));
     }
@@ -1486,6 +1500,12 @@ fn formatted_text<'a>(
         return Cow::Owned(format!("{base:>w$}"));
     }
     base
+}
+
+/// Whether a hole is declared a string, whose value is written as its
+/// text at any position.
+fn text_declared(ty: Option<&str>) -> bool {
+    matches!(ty, Some("str" | "string"))
 }
 
 fn as_f64(v: ValueRef<'_>) -> Option<f64> {
@@ -1850,6 +1870,66 @@ mod tests {
         assert_eq!(out, "null");
     }
 
+    /// A float JSON has no number for writes `null` at a JSON value
+    /// position, raw or not, under any format and any numeric declared
+    /// type, and a float list holding one writes `null` for it; `-0.0`
+    /// and a finite float write their text. A hole declared `str` there
+    /// writes the text as a JSON string, and a text position the text.
+    #[test]
+    fn a_non_finite_float_is_null_at_a_json_value_position() {
+        let render = |v: &Value, e: HoleEncoding| {
+            let mut out = String::new();
+            encode(v, &e, &mut out);
+            out
+        };
+        let value = |ty, format, raw| enc("json", HolePosition::Value, ty, format, raw);
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let v = Value::F64(f);
+            for ty in [None, Some("f64"), Some("f32"), Some("json")] {
+                for format in [None, Some(".2"), Some("05"), Some(">8")] {
+                    for raw in [false, true] {
+                        assert_eq!(
+                            render(&v, value(ty, format, raw)),
+                            "null",
+                            "{f} {ty:?} {format:?} raw={raw}"
+                        );
+                    }
+                }
+            }
+            let text = format!("{f:?}");
+            assert_eq!(
+                render(&v, value(Some("str"), None, false)),
+                format!("\"{text}\"")
+            );
+            assert_eq!(render(&v, value(Some("bool"), None, false)), "true");
+            let in_string = enc("json", HolePosition::InString, None, None, false);
+            assert_eq!(render(&v, in_string), text);
+            for encoding in ["text", "csv"] {
+                let e = enc(encoding, HolePosition::Value, None, None, false);
+                assert_eq!(render(&v, e), text, "{encoding}");
+            }
+        }
+        assert_eq!(render(&Value::F64(-0.0), value(None, None, false)), "-0.0");
+        assert_eq!(render(&Value::F64(1.5), value(None, None, false)), "1.5");
+        let list = |v: Vec<f64>| Value::VecF64(crate::ast::SliceArc::from_vec(v));
+        let mixed = list(vec![f64::NAN, -0.0, f64::INFINITY, 1.5, f64::NEG_INFINITY]);
+        assert_eq!(
+            render(&mixed, value(None, None, false)),
+            "[null,-0.0,null,1.5,null]"
+        );
+        assert_eq!(
+            render(&mixed, enc("text", HolePosition::Value, None, None, false)),
+            "[NaN,-0.0,inf,1.5,-inf]"
+        );
+        let narrow = Value::VecF32(crate::ast::SliceArc::from_vec(vec![f32::NAN, 0.1]));
+        assert_eq!(render(&narrow, value(None, None, false)), "[null,0.1]");
+        let half = Value::VecF16(crate::ast::SliceArc::from_vec(vec![
+            half::f16::INFINITY,
+            half::f16::from_f64(0.5),
+        ]));
+        assert_eq!(render(&half, value(None, None, false)), "[null,0.5]");
+    }
+
     /// A raw hole that reads `None` writes what an encoded one writes
     /// at its position (polytile.md §4.3): `null` at a JSON value
     /// position under any type and format, and nothing inside a JSON
@@ -2007,14 +2087,16 @@ mod tests {
             (Value::VecI32(SliceArc::from_vec(vec![0])), true),
             (Value::VecI64(SliceArc::from_vec(vec![])), false),
             (Value::VecI64(SliceArc::from_vec(vec![0])), true),
+            (Value::VecStr(SliceArc::from_vec(vec![])), false),
+            (Value::VecStr(SliceArc::from_vec(vec!["".into()])), true),
         ];
         let cond = HoleEncoding::from_spec("text|text|||c");
         let as_bool = HoleEncoding::from_spec("json|value|bool||");
         for (value, truth) in &cases {
-            assert_eq!(truthy_of(ValueRef::from(value)), *truth, "{value:?}");
+            assert_eq!(value.is_truthy(), *truth, "{value:?}");
             // An `Other` view of a kind that has a view of its own
             // answers as that view does.
-            assert_eq!(truthy_of(ValueRef::Other(value)), *truth, "{value:?}");
+            assert_eq!(ValueRef::Other(value).is_truthy(), *truth, "{value:?}");
             let mut out = String::new();
             encode(value, &cond, &mut out);
             assert_eq!(out, if *truth { "1" } else { "0" }, "{value:?}");
@@ -2063,18 +2145,24 @@ mod tests {
 
     #[test]
     fn formats_apply_before_encoding() {
-        assert_eq!(formatted_text(ValueRef::U64(5), None, Some("03")), "005");
-        assert_eq!(formatted_text(ValueRef::U64(255), None, Some("x")), "ff");
         assert_eq!(
-            formatted_text(ValueRef::Str("ab"), None, Some(">4")),
+            formatted_text(ValueRef::U64(5), None, Some("03"), || false),
+            "005"
+        );
+        assert_eq!(
+            formatted_text(ValueRef::U64(255), None, Some("x"), || false),
+            "ff"
+        );
+        assert_eq!(
+            formatted_text(ValueRef::Str("ab"), None, Some(">4"), || false),
             "  ab"
         );
         assert_eq!(
-            formatted_text(ValueRef::F64(0.295), None, Some(".2")),
+            formatted_text(ValueRef::F64(0.295), None, Some(".2"), || false),
             "0.29"
         );
         assert_eq!(
-            formatted_text(ValueRef::U64(7), None, Some(" .3 ")),
+            formatted_text(ValueRef::U64(7), None, Some(" .3 "), || false),
             "7.000"
         );
     }

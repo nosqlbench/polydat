@@ -1,16 +1,17 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Element and set operations over the integer vector carriers,
-//! element access over the float carriers, and elementwise equality
-//! over every vector carrier.
+//! Element, membership and set operations over every vector carrier and
+//! over a list of strings, and elementwise equality.
 //!
 //! The float vector nodes ([`super::vector_math`]) compute over
-//! embeddings; these read integer vectors as *lists*: how many
-//! elements, what is at an index, does a value appear, where, and how
-//! two lists compare as sets. A host holding a list of ordinals — the
-//! records matching a label, the queries matching a predicate — asks
-//! these the questions it would otherwise ask a counter.
+//! embeddings; these read a vector as a *list*: how many elements, what
+//! is at an index, which is the least and the greatest, does a value
+//! appear, where, how many are below a bound, and how two lists compare
+//! as sets. A host holding a list of ordinals — the records matching a
+//! label, the queries matching a predicate — asks these the questions
+//! it would otherwise ask a counter, and a host holding a row of stored
+//! distances asks them of a float list.
 //!
 //! That is the point of them. A rank ("how many matching records come
 //! before this one") and a cardinality ("how many match at all") look
@@ -22,14 +23,49 @@
 //! it was called ([Runtime Model](../../polydat/docs/design/runtime_model.md)
 //! §9.1, "No state across pulls").
 //!
-//! Each operation exists for `vec_i32` and `vec_i64`, since the carrier
-//! is part of the wire's type and polydat does not silently widen one
-//! to the other. `vec_len` and `vec_at` exist for every carrier, as
-//! `vec_eq` does: the integer elements come out as `i64` and the float
-//! ones as `f64`, both exactly. An index or a value that is out of range answers
-//! rather than panicking, because a miss is an ordinary result here:
-//! `vec_position` returns the length when the value is absent, which is
-//! "past the end" and the same convention `vec_len` bounds.
+//! Every family exists for every carrier, `<t>` one of `i8`, `i16`,
+//! `i32`, `i64`, `f16`, `f32` and `f64`: `vec_len_<t>`, `vec_at_<t>`,
+//! `vec_min_<t>`, `vec_max_<t>`, `vec_contains_<t>`, `vec_position_<t>`,
+//! `vec_count_below_<t>`, `vec_intersect_count_<t>`, `vec_set_eq_<t>`
+//! and `vec_eq_<t>`. The carrier is part of the wire's type and polydat
+//! does not silently convert one to another, so each family is one
+//! definition, `list_nodes!`, instantiated per carrier. An element
+//! reads as the carrier's wide scalar, exactly: an integer element as
+//! an `i64` and a float one as an `f64`, so the value a node is asked
+//! about (`x`) is of that type too.
+//!
+//! A question with a yes or no answer answers a `bool`:
+//! `vec_contains_<t>`, `vec_set_eq_<t>` and `vec_eq_<t>`, so each reads
+//! as written under `!`, `&&`, `||` and `if`. A count or a position is
+//! a `u64`: `vec_len_<t>`, `vec_position_<t>`, `vec_count_below_<t>`
+//! and `vec_intersect_count_<t>`.
+//!
+//! Integer elements compare as integers. Float elements compare as IEEE
+//! numbers, as `f64_eq` and `f64_lt` do: a NaN equals nothing, itself
+//! included, and is below nothing, and `-0.0` equals `0.0`. So a NaN is
+//! in no list (`vec_contains` is `false`, `vec_position` the length), counts
+//! in no intersection, and a list holding one is set-equal to no list,
+//! itself included. `vec_min` and `vec_max` order as IEEE 754-2019
+//! `minimum` and `maximum` do: a NaN element makes the answer that NaN,
+//! and `-0.0` is below `0.0`. `vec_eq` compares the lists element by
+//! element in the same way, so a list holding a NaN equals no list,
+//! itself included, and `[-0.0]` equals `[0.0]`.
+//!
+//! A list of strings (`vec_str`) has the same families, `<t>` = `str`:
+//! `vec_len_str`, `vec_at_str`, `vec_min_str`, `vec_max_str`,
+//! `vec_contains_str`, `vec_position_str`, `vec_count_below_str`,
+//! `vec_intersect_count_str`, `vec_set_eq_str` and `vec_eq_str`. An
+//! element reads as a `str`, shared with the list rather than copied,
+//! and the value asked about (`x`) is a `str`. Two strings are equal
+//! when their bytes are, and they order by their bytes, as Rust's `str`
+//! orders them: `"B"` is below `"a"`, and `"a"` below `"ab"`. There is
+//! no string equal to nothing, so every string is in a list holding it
+//! and a list is set-equal to itself.
+//!
+//! An index or a value that is out of range answers rather than
+//! panicking, because a miss is an ordinary result here: `vec_position`
+//! returns the length when the value is absent, which is "past the end"
+//! and the same convention `vec_len` bounds.
 //!
 //! A value that does not exist is `None`, never a number made up for
 //! it ([None Semantics](../../polydat/docs/design/none_semantics.md)):
@@ -38,285 +74,382 @@
 //! is a real `0`: `vec_len`, `vec_count_below` and
 //! `vec_intersect_count` answer it for an empty list.
 
-/// `vec_len_i32(v)` — how many elements the list holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_i32(v: &[i32]) -> u64 {
-    v.len() as u64
-}
+use polydat::half::f16;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-/// `vec_len_i64(v)` — how many elements the list holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_i64(v: &[i64]) -> u64 {
-    v.len() as u64
-}
-
-/// `vec_at_i32(v, i)` — the element at `i`, or `None` past the end.
+/// An element of a vector carrier, read as a list element.
 ///
-/// Out of range answers rather than failing: there is no element
-/// there, and `None` says so to whatever reads it, which a `0` would
-/// not, since `0` can be an element. A caller with a fallback in mind
-/// writes `default_or(vec_at_i32(v, i), d)`.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i32(v: &[i32], i: u64) -> Option<i64> {
-    v.get(usize::try_from(i).ok()?).copied().map(i64::from)
+/// Each carrier's element widens exactly to its [`ListElem::Wide`]
+/// scalar, and every list operation is written once over that scalar.
+trait ListElem: Copy {
+    /// The scalar the element reads as: `i64` for an integer carrier,
+    /// `f64` for a float one.
+    type Wide: WideScalar;
+
+    /// The element as its wide scalar, exactly.
+    fn wide(self) -> Self::Wide;
 }
 
-/// `vec_at_i64(v, i)` — the element at `i`, or `None` past the end.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i64(v: &[i64], i: u64) -> Option<i64> {
-    v.get(usize::try_from(i).ok()?).copied()
+/// The wide scalar a list element reads as, with the order and
+/// equality the list operations use.
+trait WideScalar: Copy + PartialOrd {
+    /// The lesser of two values; a NaN, if either is one, the first.
+    /// `-0.0` is below `0.0`.
+    fn least(self, other: Self) -> Self;
+
+    /// The greater of two values; a NaN, if either is one, the first.
+    /// `0.0` is above `-0.0`.
+    fn greatest(self, other: Self) -> Self;
+
+    /// A key two values share exactly when they are equal, or `None`
+    /// for a value equal to nothing (a NaN).
+    fn set_key(self) -> Option<u64>;
 }
 
-/// `vec_len_f32(v)` — how many elements the vector holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_f32(v: &[f32]) -> u64 {
-    v.len() as u64
-}
+impl WideScalar for i64 {
+    fn least(self, other: Self) -> Self {
+        self.min(other)
+    }
 
-/// `vec_len_f64(v)` — how many elements the vector holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_f64(v: &[f64]) -> u64 {
-    v.len() as u64
-}
+    fn greatest(self, other: Self) -> Self {
+        self.max(other)
+    }
 
-/// `vec_at_f32(v, i)` — the element at `i`, widened to f64, or `None`
-/// past the end.
-///
-/// A float vector read as a list rather than an embedding: a row of
-/// stored distances, one per neighbor, where the question is what one
-/// entry holds. Widening f32 to f64 is exact, so two elements that are
-/// equal as stored compare equal through `f64_eq`. Out of range answers
-/// `None` like the integer forms.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_f32(v: &[f32], i: u64) -> Option<f64> {
-    v.get(usize::try_from(i).ok()?).copied().map(f64::from)
-}
-
-/// `vec_at_f64(v, i)` — the element at `i`, or `None` past the end.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_f64(v: &[f64], i: u64) -> Option<f64> {
-    v.get(usize::try_from(i).ok()?).copied()
-}
-
-/// `vec_len_f16(v)` — how many elements the vector holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_f16(v: &[polydat::half::f16]) -> u64 {
-    v.len() as u64
-}
-
-/// `vec_at_f16(v, i)` — the element at `i`, widened to f64, or `None`
-/// past the end. Widening f16 to f64 is exact, as it is from f32.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_f16(v: &[polydat::half::f16], i: u64) -> Option<f64> {
-    v.get(usize::try_from(i).ok()?).copied().map(f64::from)
-}
-
-/// `vec_len_i8(v)` — how many elements the list holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_i8(v: &[i8]) -> u64 {
-    v.len() as u64
-}
-
-/// `vec_at_i8(v, i)` — the element at `i`, or `None` past the end.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i8(v: &[i8], i: u64) -> Option<i64> {
-    v.get(usize::try_from(i).ok()?).copied().map(i64::from)
-}
-
-/// `vec_len_i16(v)` — how many elements the list holds.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_len_i16(v: &[i16]) -> u64 {
-    v.len() as u64
-}
-
-/// `vec_at_i16(v, i)` — the element at `i`, or `None` past the end.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_at_i16(v: &[i16], i: u64) -> Option<i64> {
-    v.get(usize::try_from(i).ok()?).copied().map(i64::from)
-}
-
-/// `vec_max_i32(v)` — the largest element, or `None` for an empty
-/// list, which has no largest element.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_max_i32(v: &[i32]) -> Option<i64> {
-    v.iter().copied().max().map(i64::from)
-}
-
-/// `vec_max_i64(v)` — the largest element, or `None` for an empty list.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_max_i64(v: &[i64]) -> Option<i64> {
-    v.iter().copied().max()
-}
-
-/// `vec_min_i32(v)` — the smallest element, or `None` for an empty
-/// list, which has no smallest element.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_min_i32(v: &[i32]) -> Option<i64> {
-    v.iter().copied().min().map(i64::from)
-}
-
-/// `vec_min_i64(v)` — the smallest element, or `None` for an empty list.
-#[polydat::polydat_node(category = Arithmetic)]
-fn vec_min_i64(v: &[i64]) -> Option<i64> {
-    v.iter().copied().min()
-}
-
-/// `vec_contains_i32(v, x)` — `1` when `x` appears in the list, else `0`.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_contains_i32(v: &[i32], x: i64) -> u64 {
-    u64::from(i32::try_from(x).is_ok_and(|x| v.contains(&x)))
-}
-
-/// `vec_contains_i64(v, x)` — `1` when `x` appears in the list, else `0`.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_contains_i64(v: &[i64], x: i64) -> u64 {
-    u64::from(v.contains(&x))
-}
-
-/// `vec_position_i32(v, x)` — the index of the first `x`, or the list's
-/// length when it does not appear.
-///
-/// The length is "past the end", so a caller can branch on
-/// `pos == vec_len_i32(v)` without a second sentinel, and a rank over a
-/// sorted list of ordinals reads directly as the position.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_position_i32(v: &[i32], x: i64) -> u64 {
-    match i32::try_from(x) {
-        Ok(x) => v.iter().position(|e| *e == x).unwrap_or(v.len()) as u64,
-        Err(_) => v.len() as u64,
+    fn set_key(self) -> Option<u64> {
+        Some(self as u64)
     }
 }
 
-/// `vec_position_i64(v, x)` — the index of the first `x`, or the list's
-/// length when it does not appear.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_position_i64(v: &[i64], x: i64) -> u64 {
-    v.iter().position(|e| *e == x).unwrap_or(v.len()) as u64
+impl WideScalar for f64 {
+    fn least(self, other: Self) -> Self {
+        match (self.is_nan(), other.is_nan()) {
+            (true, _) => self,
+            (_, true) => other,
+            _ if self == other => {
+                // Equal values differ only in the sign of a zero.
+                if self.is_sign_negative() { self } else { other }
+            }
+            _ if self < other => self,
+            _ => other,
+        }
+    }
+
+    fn greatest(self, other: Self) -> Self {
+        match (self.is_nan(), other.is_nan()) {
+            (true, _) => self,
+            (_, true) => other,
+            _ if self == other => {
+                if self.is_sign_negative() {
+                    other
+                } else {
+                    self
+                }
+            }
+            _ if self > other => self,
+            _ => other,
+        }
+    }
+
+    fn set_key(self) -> Option<u64> {
+        if self.is_nan() {
+            None
+        } else if self == 0.0 {
+            Some(0.0f64.to_bits())
+        } else {
+            Some(self.to_bits())
+        }
+    }
 }
 
-/// `vec_count_below_i32(v, x)` — how many elements are less than `x`.
+/// An integer carrier's element: an `i64`, compared by value.
+macro_rules! int_elem {
+    ($($t:ident),+) => {$(
+        impl ListElem for $t {
+            type Wide = i64;
+            fn wide(self) -> i64 {
+                i64::from(self)
+            }
+        }
+    )+};
+}
+
+int_elem!(i8, i16, i32, i64);
+
+/// A float carrier's element: an `f64`, widened exactly.
+macro_rules! float_elem {
+    ($($t:ident),+) => {$(
+        impl ListElem for $t {
+            type Wide = f64;
+            fn wide(self) -> f64 {
+                f64::from(self)
+            }
+        }
+    )+};
+}
+
+float_elem!(f16, f32, f64);
+
+/// The element at `i`, or `None` past the end.
+fn at<T: ListElem>(v: &[T], i: u64) -> Option<T::Wide> {
+    v.get(usize::try_from(i).ok()?).copied().map(T::wide)
+}
+
+/// The least element, or `None` for an empty list.
+fn least<T: ListElem>(v: &[T]) -> Option<T::Wide> {
+    v.iter().map(|e| e.wide()).reduce(WideScalar::least)
+}
+
+/// The greatest element, or `None` for an empty list.
+fn greatest<T: ListElem>(v: &[T]) -> Option<T::Wide> {
+    v.iter().map(|e| e.wide()).reduce(WideScalar::greatest)
+}
+
+/// The index of the first element equal to `x`, if any.
+fn position_of<T: ListElem>(v: &[T], x: T::Wide) -> Option<usize> {
+    v.iter().position(|e| e.wide() == x)
+}
+
+/// How many elements are below `x`.
+fn count_below<T: ListElem>(v: &[T], x: T::Wide) -> u64 {
+    v.iter().filter(|e| e.wide() < x).count() as u64
+}
+
+/// The distinct values of a list as set keys, or `None` when it holds
+/// a value equal to nothing, which no set holds.
+fn value_set<T: ListElem>(v: &[T]) -> Option<BTreeSet<u64>> {
+    v.iter().map(|e| e.wide().set_key()).collect()
+}
+
+/// How many distinct values appear in both lists. A value equal to
+/// nothing appears in neither.
+fn intersect_count<T: ListElem>(a: &[T], b: &[T]) -> u64 {
+    let keys = |v: &[T]| -> BTreeSet<u64> { v.iter().filter_map(|e| e.wide().set_key()).collect() };
+    keys(a).intersection(&keys(b)).count() as u64
+}
+
+/// Whether every element of each list equals an element of the other.
+fn set_eq<T: ListElem>(a: &[T], b: &[T]) -> bool {
+    match (value_set(a), value_set(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// The list nodes of each carrier `$t`, whose elements read as `$wide`.
+/// Each family is defined here once; the invocation below names the
+/// carriers.
+macro_rules! list_nodes {
+    ($($t:ident => $wide:ident),+ $(,)?) => { paste::paste! { $(
+        #[doc = "`vec_len_" $t "(v)` — how many elements the list holds."]
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_len_ $t>](v: &[$t]) -> u64 {
+            v.len() as u64
+        }
+
+        #[doc = "`vec_at_" $t "(v, i)` — the element at `i`, as an `" $wide "`, or `None` past the end."]
+        ///
+        /// Out of range answers rather than failing: there is no element
+        /// there, and `None` says so to whatever reads it, which a `0`
+        /// would not, since `0` can be an element. A caller with a
+        /// fallback in mind writes `default_or(vec_at_<t>(v, i), d)`.
+        /// The element widens exactly, so two float elements equal as
+        /// stored compare equal through `f64_eq`.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_at_ $t>](v: &[$t], i: u64) -> Option<$wide> {
+            at(v, i)
+        }
+
+        #[doc = "`vec_min_" $t "(v)` — the smallest element, as an `" $wide "`, or `None` for an empty list, which has no smallest element."]
+        ///
+        /// Over a float list a NaN element is the answer, as IEEE
+        /// 754-2019 `minimum` answers it, and `-0.0` is below `0.0`.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_min_ $t>](v: &[$t]) -> Option<$wide> {
+            least(v)
+        }
+
+        #[doc = "`vec_max_" $t "(v)` — the largest element, as an `" $wide "`, or `None` for an empty list, which has no largest element."]
+        ///
+        /// Over a float list a NaN element is the answer, as IEEE
+        /// 754-2019 `maximum` answers it, and `0.0` is above `-0.0`.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_max_ $t>](v: &[$t]) -> Option<$wide> {
+            greatest(v)
+        }
+
+        #[doc = "`vec_contains_" $t "(v, x)` — `true` when an element equals `x`, else `false`."]
+        ///
+        /// A float element equals `x` as an IEEE number: a NaN equals
+        /// nothing, and `-0.0` equals `0.0`.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_contains_ $t>](v: &[$t], x: $wide) -> bool {
+            position_of(v, x).is_some()
+        }
+
+        #[doc = "`vec_position_" $t "(v, x)` — the index of the first element equal to `x`, or the list's length when none is."]
+        ///
+        /// The length is "past the end", so a caller can branch on
+        /// `pos == vec_len_<t>(v)` without a second sentinel, and a rank
+        /// over a sorted list of ordinals reads directly as the
+        /// position. A float element equals `x` as an IEEE number: a NaN
+        /// is never found, and `-0.0` is found where `0.0` is.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_position_ $t>](v: &[$t], x: $wide) -> u64 {
+            position_of(v, x).unwrap_or(v.len()) as u64
+        }
+
+        #[doc = "`vec_count_below_" $t "(v, x)` — how many elements are less than `x`."]
+        ///
+        /// The rank of a record among the matching ones, without
+        /// requiring the list to be sorted or the record to be in it,
+        /// which `vec_position_<t>` both do. A float NaN is below
+        /// nothing and nothing is below it, and `-0.0` is not below
+        /// `0.0`.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_count_below_ $t>](v: &[$t], x: $wide) -> u64 {
+            count_below(v, x)
+        }
+
+        #[doc = "`vec_intersect_count_" $t "(a, b)` — how many *distinct* values appear in both lists."]
+        ///
+        /// Distinct, because this answers "how much do these two sets
+        /// overlap", which a repeated value would otherwise inflate. A
+        /// caller wanting the multiset count writes the fold it means.
+        /// Float values are equal as IEEE numbers: `-0.0` and `0.0` are
+        /// one value, and a NaN is in neither list.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_intersect_count_ $t>](a: &[$t], b: &[$t]) -> u64 {
+            intersect_count(a, b)
+        }
+
+        #[doc = "`vec_set_eq_" $t "(a, b)` — `true` when both lists hold the same set of values, whatever their order or repetition."]
+        ///
+        /// Float values are equal as IEEE numbers: `-0.0` and `0.0` are
+        /// one value, and a NaN equals nothing, so a list holding one is
+        /// set-equal to no list, itself included.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_set_eq_ $t>](a: &[$t], b: &[$t]) -> bool {
+            set_eq(a, b)
+        }
+
+        #[doc = "`vec_eq_" $t "(a, b)` — `true` when both vectors have the same length and every element pair is equal, in order."]
+        ///
+        /// Order and repetition count, unlike `vec_set_eq_<t>`. An
+        /// integer element is compared by value and a float one as an
+        /// IEEE number, as `f64_eq` compares it: a NaN equals nothing,
+        /// so a list holding one equals no list, itself included, and
+        /// `-0.0` equals `0.0`. A length mismatch is `false`, never a
+        /// failure, and two empty lists are equal.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_eq_ $t>](a: &[$t], b: &[$t]) -> bool {
+            // Slice equality compares element by element with each
+            // carrier's `PartialEq`, which is IEEE equality for `f16`,
+            // `f32` and `f64` and value equality for the integers.
+            a == b
+        }
+    )+ } };
+}
+
+list_nodes! {
+    i8 => i64,
+    i16 => i64,
+    i32 => i64,
+    i64 => i64,
+    f16 => f64,
+    f32 => f64,
+    f64 => f64,
+}
+
+// ── A list of strings ───────────────────────────────────────────────
+
+/// The distinct strings of a list.
+fn str_set(v: &[Arc<str>]) -> BTreeSet<&str> {
+    v.iter().map(|e| &**e).collect()
+}
+
+/// `vec_len_str(v)` — how many strings the list holds.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_len_str(v: &[Arc<str>]) -> u64 {
+    v.len() as u64
+}
+
+/// `vec_at_str(v, i)` — the string at `i`, or `None` past the end.
 ///
-/// The rank of a record among the matching ones, without requiring the
-/// list to be sorted or the record to be in it, which
-/// `vec_position_i32` both do.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_count_below_i32(v: &[i32], x: i64) -> u64 {
-    v.iter().filter(|e| i64::from(**e) < x).count() as u64
+/// Out of range answers rather than failing, as `vec_at_<t>` does for
+/// every carrier: there is no string there, and `None` says so, which
+/// an empty string would not, since `""` can be an element. The string
+/// is shared with the list, not copied.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_at_str(v: &[Arc<str>], i: u64) -> Option<Arc<str>> {
+    v.get(usize::try_from(i).ok()?).cloned()
 }
 
-/// `vec_count_below_i64(v, x)` — how many elements are less than `x`.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_count_below_i64(v: &[i64], x: i64) -> u64 {
-    v.iter().filter(|e| **e < x).count() as u64
+/// `vec_min_str(v)` — the least string by byte order, or `None` for an
+/// empty list, which has no least string.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_min_str(v: &[Arc<str>]) -> Option<Arc<str>> {
+    v.iter().min().cloned()
 }
 
-/// `vec_intersect_count_i32(a, b)` — how many *distinct* values appear
+/// `vec_max_str(v)` — the greatest string by byte order, or `None` for
+/// an empty list, which has no greatest string.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_max_str(v: &[Arc<str>]) -> Option<Arc<str>> {
+    v.iter().max().cloned()
+}
+
+/// `vec_contains_str(v, x)` — `true` when a string of the list equals
+/// `x`, else `false`.
+#[polydat::polydat_node(category = Comparison)]
+fn vec_contains_str(v: &[Arc<str>], x: &str) -> bool {
+    v.iter().any(|e| &**e == x)
+}
+
+/// `vec_position_str(v, x)` — the index of the first string equal to
+/// `x`, or the list's length when none is.
+///
+/// The length is "past the end", as for every carrier, so a caller can
+/// branch on `pos == vec_len_str(v)` without a second sentinel.
+#[polydat::polydat_node(category = Comparison)]
+fn vec_position_str(v: &[Arc<str>], x: &str) -> u64 {
+    v.iter().position(|e| &**e == x).unwrap_or(v.len()) as u64
+}
+
+/// `vec_count_below_str(v, x)` — how many strings are below `x` in
+/// byte order.
+///
+/// The rank of a string among the list's, without requiring the list
+/// to be sorted or the string to be in it.
+#[polydat::polydat_node(category = Comparison)]
+fn vec_count_below_str(v: &[Arc<str>], x: &str) -> u64 {
+    v.iter().filter(|e| &***e < x).count() as u64
+}
+
+/// `vec_intersect_count_str(a, b)` — how many *distinct* strings appear
 /// in both lists.
 ///
 /// Distinct, because this answers "how much do these two sets overlap",
-/// which a repeated value would otherwise inflate. A caller wanting the
-/// multiset count writes the fold it means.
+/// which a repeated string would otherwise inflate.
 #[polydat::polydat_node(category = Comparison)]
-fn vec_intersect_count_i32(a: &[i32], b: &[i32]) -> u64 {
-    let set: std::collections::BTreeSet<i32> = b.iter().copied().collect();
-    let mine: std::collections::BTreeSet<i32> = a.iter().copied().collect();
-    mine.intersection(&set).count() as u64
+fn vec_intersect_count_str(a: &[Arc<str>], b: &[Arc<str>]) -> u64 {
+    str_set(a).intersection(&str_set(b)).count() as u64
 }
 
-/// `vec_intersect_count_i64(a, b)` — how many distinct values appear in
-/// both lists.
+/// `vec_set_eq_str(a, b)` — `true` when both lists hold the same set of
+/// strings, whatever their order or repetition.
 #[polydat::polydat_node(category = Comparison)]
-fn vec_intersect_count_i64(a: &[i64], b: &[i64]) -> u64 {
-    let set: std::collections::BTreeSet<i64> = b.iter().copied().collect();
-    let mine: std::collections::BTreeSet<i64> = a.iter().copied().collect();
-    mine.intersection(&set).count() as u64
+fn vec_set_eq_str(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
+    str_set(a) == str_set(b)
 }
 
-/// `vec_set_eq_i32(a, b)` — `1` when both lists hold the same set of
-/// values, whatever their order or repetition.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_set_eq_i32(a: &[i32], b: &[i32]) -> u64 {
-    let x: std::collections::BTreeSet<i32> = a.iter().copied().collect();
-    let y: std::collections::BTreeSet<i32> = b.iter().copied().collect();
-    u64::from(x == y)
-}
-
-/// `vec_set_eq_i64(a, b)` — `1` when both lists hold the same set of
-/// values, whatever their order or repetition.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_set_eq_i64(a: &[i64], b: &[i64]) -> u64 {
-    let x: std::collections::BTreeSet<i64> = a.iter().copied().collect();
-    let y: std::collections::BTreeSet<i64> = b.iter().copied().collect();
-    u64::from(x == y)
-}
-
-// ── Elementwise equality ────────────────────────────────────────────
-//
-// `vec_eq_<t>(a, b)` exists for every vector carrier. It answers
-// whether two vectors are the same value: the same length and every
-// element identical. A float element compares by its bits, so `-0.0`
-// and `0.0` differ and a NaN equals a NaN with the same bits; that is
-// the identity a host auditing a vector it wrote needs, where IEEE
-// equality would call a NaN unequal to itself. A length mismatch is
-// `false`, never a failure.
-
-/// Whether two slices have the same length and every element pair has
-/// the same key.
-fn same_by<T, K: PartialEq>(a: &[T], b: &[T], key: impl Fn(&T) -> K) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| key(x) == key(y))
-}
-
-/// `vec_eq_f16(a, b)` — `true` when both vectors have the same length
-/// and every element has the same bits.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_eq_f16(a: &[polydat::half::f16], b: &[polydat::half::f16]) -> bool {
-    same_by(a, b, |x| x.to_bits())
-}
-
-/// `vec_eq_f32(a, b)` — `true` when both vectors have the same length
-/// and every element has the same bits.
+/// `vec_eq_str(a, b)` — `true` when both lists have the same length and
+/// every pair of strings is equal, in order.
 ///
-/// `-0.0` and `0.0` differ, and a NaN equals a NaN with the same
-/// payload.
+/// Order and repetition count, unlike `vec_set_eq_str`. A length
+/// mismatch is `false`, never a failure, and two empty lists are equal.
 #[polydat::polydat_node(category = Comparison)]
-fn vec_eq_f32(a: &[f32], b: &[f32]) -> bool {
-    same_by(a, b, |x| x.to_bits())
-}
-
-/// `vec_eq_f64(a, b)` — `true` when both vectors have the same length
-/// and every element has the same bits.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_eq_f64(a: &[f64], b: &[f64]) -> bool {
-    same_by(a, b, |x| x.to_bits())
-}
-
-/// `vec_eq_i8(a, b)` — `true` when both vectors have the same length
-/// and equal elements.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_eq_i8(a: &[i8], b: &[i8]) -> bool {
-    a == b
-}
-
-/// `vec_eq_i16(a, b)` — `true` when both vectors have the same length
-/// and equal elements.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_eq_i16(a: &[i16], b: &[i16]) -> bool {
-    a == b
-}
-
-/// `vec_eq_i32(a, b)` — `true` when both vectors have the same length
-/// and equal elements, in order.
-///
-/// Order and repetition count, unlike `vec_set_eq_i32`.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_eq_i32(a: &[i32], b: &[i32]) -> bool {
-    a == b
-}
-
-/// `vec_eq_i64(a, b)` — `true` when both vectors have the same length
-/// and equal elements, in order.
-#[polydat::polydat_node(category = Comparison)]
-fn vec_eq_i64(a: &[i64], b: &[i64]) -> bool {
+fn vec_eq_str(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
     a == b
 }
 
@@ -381,6 +514,39 @@ fn str_to_vec_f32(s: &str) -> Vec<f32> {
                 panic!("str_to_vec_f32: element {x:?} is outside the f32 range");
             }
             narrowed
+        })
+        .collect()
+}
+
+/// `str_to_vec_str(s)` — a JSON array of strings as a `vec_str` wire:
+/// `["a", "b c"]`, a bracketed list of double-quoted strings, whose
+/// escapes are JSON's.
+///
+/// The text form every `str_to_vec_<t>` reads, with strings for
+/// elements, and the text a `vec_str` is written as (its display form
+/// and `__vec_str_to_str`), so a list written as text reads back as the
+/// same list. Fails by name on anything that is not a JSON array of
+/// strings, rather than skipping or stringifying an element: a number
+/// in a list of names is a mistake in the text, not a name.
+#[polydat::polydat_node(category = Conversions)]
+fn str_to_vec_str(s: &str) -> Vec<Arc<str>> {
+    parse_str_array("str_to_vec_str", s)
+}
+
+/// The shared parse of a list of strings: a JSON array of strings, or a
+/// failure naming the node, the text, and what was wrong with it.
+fn parse_str_array(node: &str, s: &str) -> Vec<Arc<str>> {
+    let raw = s.trim();
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("{node}: cannot parse {raw:?} as a JSON array: {e}"));
+    let arr = parsed
+        .as_array()
+        .unwrap_or_else(|| panic!("{node}: parsed JSON is not an array: {raw:?}"));
+    arr.iter()
+        .map(|j| {
+            j.as_str()
+                .map(Arc::from)
+                .unwrap_or_else(|| panic!("{node}: element {j} is not a string in {raw:?}"))
         })
         .collect()
 }

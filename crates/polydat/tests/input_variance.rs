@@ -582,13 +582,13 @@ fn a_converted_input_reports_one_type_by_name_and_by_index() {
             }
             // The reported type is not what a write is checked against.
             let converted = variance != InputVariance::Fixed;
-            let index = k.input_index("n").expect("n has an index");
             let by_name_write = k.set_input("n", Value::Str("5".into()));
             assert_eq!(by_name_write.is_ok(), converted, "{engine} {variance:?}");
             if converted {
                 assert_eq!(k.pull("out"), Value::U64(6), "{engine} {variance:?}");
             }
-            let by_index_write = k.set_input_at(index, Value::Str("7".into()));
+            let by_index_write = polydat::kernel::Assigner::bind(k.as_mut(), &[], &[], &["n"])
+                .and_then(|mut bound| bound.set_at(0, Value::Str("7".into())));
             assert_eq!(by_index_write.is_ok(), converted, "{engine} {variance:?}");
             if converted {
                 assert_eq!(k.pull("out"), Value::U64(8), "{engine} {variance:?}");

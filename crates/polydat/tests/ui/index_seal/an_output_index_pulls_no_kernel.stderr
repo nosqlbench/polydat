@@ -1,0 +1,15 @@
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+  --> tests/ui/index_seal/an_output_index_pulls_no_kernel.rs:14:15
+   |
+14 |     let _ = b.pull_at(y);
+   |               ^^^^^^^ - argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |         fn pull_at(&mut self, _: Seal, index: usize) -> Value;
+   |            ^^^^^^^
+help: provide the argument
+   |
+14 |     let _ = b.pull_at(/* Seal */, y);
+   |                       +++++++++++

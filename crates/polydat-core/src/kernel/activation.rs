@@ -389,6 +389,15 @@ impl PolydatKernel {
     }
 }
 
+/// A captured wire's value as a source or a predicate reads it
+/// ([`DeclaredValue::into_untyped`]): an `f32` or `f16`, carried as its
+/// bit pattern in `Value::U64`, is the `f64` holding the number, so
+/// `{w} > 1` compares and `where {w}` reads the truth of the number, not
+/// of its bits. Every other value is itself.
+fn number_held(value: Value, ty: crate::ast::PortType) -> Value {
+    crate::derive_support::DeclaredValue::new(value, ty).into_untyped()
+}
+
 /// The composed names a comprehension's sources and predicates read,
 /// each as the literal text around its placeholders: `{limit_{k}}` is
 /// `["limit_", ""]`, and `{t_{a}_{b}_vals}` is `["t_", "_", "_vals"]`.
@@ -506,8 +515,26 @@ pub fn open_traversal(
     // over the body's program, because a source reads the cascade and
     // the enclosing scope's wires and never the body's own constants.
     let base = crate::kernel::interp::NoScope::charged_to(traversal.program.ledger().clone());
+    // A layer's values are read as they are, so a cascaded `f32` or
+    // `f16` is read through the number it holds; the stream keeps the
+    // wire's own form, which the body's input of the same type takes.
+    let widened: Vec<(String, Value)>;
+    let cascade_read: &[(String, Value)] = if traversal
+        .cascade
+        .iter()
+        .any(|(_, ty)| matches!(ty, crate::ast::PortType::F32 | crate::ast::PortType::F16))
+    {
+        widened = cascade
+            .iter()
+            .zip(&traversal.cascade)
+            .map(|((name, value), (_, ty))| (name.clone(), number_held(value.clone(), *ty)))
+            .collect();
+        &widened
+    } else {
+        &cascade
+    };
     let cascaded = Layered {
-        prefix: &cascade,
+        prefix: cascade_read,
         inner: &base,
     };
     // The names the sources and predicates read and the comprehension
@@ -543,10 +570,13 @@ pub fn open_traversal(
     outer.sort();
     outer.dedup();
     for name in outer {
-        let value = if parent.output_type(&name).is_some() {
-            parent.pull(&name)
+        let value = if let Some(ty) = parent.output_type(&name) {
+            number_held(parent.pull(&name), ty)
         } else if let Some(value) = parent.input_value(&name) {
-            value
+            match parent.input_port_type(&name) {
+                Some(ty) => number_held(value, ty),
+                None => value,
+            }
         } else {
             continue;
         };

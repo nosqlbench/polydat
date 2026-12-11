@@ -116,14 +116,6 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
         // would otherwise fail unless someone happens to
         // export TEST.
         ("env", "input cycle: u64\nout := env(\"PATH\")".into()),
-        // body_column_i32 needs a Json input — the auto-generator
-        // wires `cycle` (u64) which trips the type adapter. Override
-        // with a row set whose `key` column holds an i32 at every
-        // cycle, so every engine reads a column rather than the `None`
-        // of a body with no rows, which pure native cannot carry.
-        ("body_column_i32",
-            "input cycle: u64\nk := mod(cycle, 1000)\n\
-             out := body_column_i32(json_array(json_with(\"key\", k)), \"key\")".into()),
         // The bracketed-array readers answer `None` for text that is
         // not an array, which pure native cannot carry; give them an
         // array whose element moves with the cycle.
@@ -174,82 +166,48 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := partition_at(q.partitions, u64_mod(cycle, 1))".into()),
         ("cursor_whole_partitions",
             "input cycle: u64\nextern n: u64 = 100\ncursor q = range(0, n)\nout := partition_at(q.partitions, u64_mod(cycle, 1))".into()),
+        // A signed operand, which no `u64` reaches by itself.
+        ("i64_not",
+            "input cycle: u64\nout := i64_not(to_i64(mod(cycle, 4)))".into()),
+        // The signed operator nodes, over a value below zero at some
+        // cycles, and a divisor that is never zero.
+        ("i64_add", signed_pair("i64_add")),
+        ("i64_sub", signed_pair("i64_sub")),
+        ("i64_mul", signed_pair("i64_mul")),
+        ("i64_div", signed_pair("i64_div")),
+        ("i64_mod", signed_pair("i64_mod")),
+        ("i64_and", signed_pair("i64_and")),
+        ("i64_or", signed_pair("i64_or")),
+        ("i64_xor", signed_pair("i64_xor")),
+        ("i64_eq", signed_pair("i64_eq")),
+        ("i64_ne", signed_pair("i64_ne")),
+        ("i64_lt", signed_pair("i64_lt")),
+        ("i64_gt", signed_pair("i64_gt")),
+        ("i64_le", signed_pair("i64_le")),
+        ("i64_ge", signed_pair("i64_ge")),
+        ("i64_neg",
+            "input cycle: u64\nout := i64_neg(to_i64(mod(cycle, 4)) - 2)".into()),
+        ("min_i64",
+            "input cycle: u64\nout := min_i64(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)))".into()),
+        ("max_i64",
+            "input cycle: u64\nout := max_i64(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)))".into()),
+        ("i64_shl",
+            "input cycle: u64\nout := i64_shl(to_i64(mod(cycle, 4)) - 2, mod(cycle, 3))".into()),
+        ("i64_shr",
+            "input cycle: u64\nout := i64_shr(to_i64(mod(cycle, 4)) - 2, mod(cycle, 3))".into()),
+        ("select_i64_on_u64",
+            "input cycle: u64\nout := select_i64_on_u64(mod(cycle, 2), to_i64(mod(cycle, 4)) - 2, to_i64(cycle))".into()),
+        ("select_i64_on_bool",
+            "input cycle: u64\nout := select_i64_on_bool(cycle > 1, to_i64(mod(cycle, 4)) - 2, to_i64(cycle))".into()),
         // Integer-list nodes need vec_i32/vec_i64 operands —
         // `str_to_vec_*` is the workload-callable constructor.
         ("str_to_vec_i32",
             "input cycle: u64\nout := str_to_vec_i32(\"[1, 2, 3]\")".into()),
         ("str_to_vec_i64",
             "input cycle: u64\nout := str_to_vec_i64(\"[1, 2, 3]\")".into()),
-        ("vec_len_i32",
-            "input cycle: u64\nout := vec_len_i32(str_to_vec_i32(\"[1, 2, 3]\"))".into()),
-        ("vec_len_i64",
-            "input cycle: u64\nout := vec_len_i64(str_to_vec_i64(\"[1, 2, 3]\"))".into()),
-        ("vec_at_i32",
-            "input cycle: u64\nout := vec_at_i32(str_to_vec_i32(\"[1, 2, 3]\"), 0)".into()),
-        ("vec_at_i64",
-            "input cycle: u64\nout := vec_at_i64(str_to_vec_i64(\"[1, 2, 3]\"), 0)".into()),
-        ("vec_len_f32",
-            "input cycle: u64\nout := vec_len_f32(hash_vec(cycle, 8))".into()),
-        ("vec_len_f64",
-            "input cycle: u64\nout := vec_len_f64(str_to_vec_f64(\"[1.5, 2.5]\"))".into()),
-        ("vec_at_f32",
-            "input cycle: u64\nout := vec_at_f32(hash_vec(cycle, 8), 3)".into()),
-        ("vec_at_f64",
-            "input cycle: u64\nout := vec_at_f64(str_to_vec_f64(\"[1.5, 2.5]\"), 1)".into()),
-        ("vec_len_f16",
-            "input cycle: u64\nout := vec_len_f16(__vec_f32_to_vec_f16(hash_vec(cycle, 8)))".into()),
-        ("vec_at_f16",
-            "input cycle: u64\nout := vec_at_f16(__vec_f32_to_vec_f16(hash_vec(cycle, 8)), 3)".into()),
-        ("vec_len_i8",
-            "input cycle: u64\nout := vec_len_i8(__vec_i32_to_vec_i8(str_to_vec_i32(\"[1, -2, 3]\")))".into()),
-        ("vec_at_i8",
-            "input cycle: u64\nout := vec_at_i8(__vec_i32_to_vec_i8(str_to_vec_i32(\"[1, -2, 3]\")), 1)".into()),
-        ("vec_len_i16",
-            "input cycle: u64\nout := vec_len_i16(__vec_i32_to_vec_i16(str_to_vec_i32(\"[1, -2, 3]\")))".into()),
-        ("vec_at_i16",
-            "input cycle: u64\nout := vec_at_i16(__vec_i32_to_vec_i16(str_to_vec_i32(\"[1, -2, 3]\")), 1)".into()),
-        ("vec_max_i32",
-            "input cycle: u64\nout := vec_max_i32(str_to_vec_i32(\"[1, 2, 3]\"))".into()),
-        ("vec_max_i64",
-            "input cycle: u64\nout := vec_max_i64(str_to_vec_i64(\"[1, 2, 3]\"))".into()),
-        ("vec_min_i32",
-            "input cycle: u64\nout := vec_min_i32(str_to_vec_i32(\"[1, 2, 3]\"))".into()),
-        ("vec_min_i64",
-            "input cycle: u64\nout := vec_min_i64(str_to_vec_i64(\"[1, 2, 3]\"))".into()),
-        ("vec_contains_i32",
-            "input cycle: u64\nout := vec_contains_i32(str_to_vec_i32(\"[1, 2, 3]\"), to_i64(2))".into()),
-        ("vec_contains_i64",
-            "input cycle: u64\nout := vec_contains_i64(str_to_vec_i64(\"[1, 2, 3]\"), to_i64(2))".into()),
-        ("vec_position_i32",
-            "input cycle: u64\nout := vec_position_i32(str_to_vec_i32(\"[1, 2, 3]\"), to_i64(2))".into()),
-        ("vec_position_i64",
-            "input cycle: u64\nout := vec_position_i64(str_to_vec_i64(\"[1, 2, 3]\"), to_i64(2))".into()),
-        ("vec_count_below_i32",
-            "input cycle: u64\nout := vec_count_below_i32(str_to_vec_i32(\"[1, 2, 3]\"), to_i64(2))".into()),
-        ("vec_count_below_i64",
-            "input cycle: u64\nout := vec_count_below_i64(str_to_vec_i64(\"[1, 2, 3]\"), to_i64(2))".into()),
-        ("vec_intersect_count_i32",
-            "input cycle: u64\nout := vec_intersect_count_i32(str_to_vec_i32(\"[1, 2]\"), str_to_vec_i32(\"[2, 3]\"))".into()),
-        ("vec_intersect_count_i64",
-            "input cycle: u64\nout := vec_intersect_count_i64(str_to_vec_i64(\"[1, 2]\"), str_to_vec_i64(\"[2, 3]\"))".into()),
-        ("vec_set_eq_i32",
-            "input cycle: u64\nout := vec_set_eq_i32(str_to_vec_i32(\"[1, 2]\"), str_to_vec_i32(\"[2, 1]\"))".into()),
-        ("vec_set_eq_i64",
-            "input cycle: u64\nout := vec_set_eq_i64(str_to_vec_i64(\"[1, 2]\"), str_to_vec_i64(\"[2, 1]\"))".into()),
-        ("vec_eq_i32",
-            "input cycle: u64\nout := vec_eq_i32(str_to_vec_i32(\"[1, 2]\"), str_to_vec_i32(\"[1, 2]\"))".into()),
-        ("vec_eq_i64",
-            "input cycle: u64\nout := vec_eq_i64(str_to_vec_i64(\"[1, 2]\"), str_to_vec_i64(\"[2, 1]\"))".into()),
-        ("vec_eq_i16",
-            "input cycle: u64\nout := vec_eq_i16(__vec_i32_to_vec_i16(str_to_vec_i32(\"[1, 2]\")), __vec_i32_to_vec_i16(str_to_vec_i32(\"[1, 2]\")))".into()),
-        ("vec_eq_i8",
-            "input cycle: u64\nout := vec_eq_i8(__vec_i32_to_vec_i8(str_to_vec_i32(\"[1, 2]\")), __vec_i32_to_vec_i8(str_to_vec_i32(\"[1, 2]\")))".into()),
-        ("vec_eq_f64",
-            "input cycle: u64\nout := vec_eq_f64(str_to_vec_f64(\"[1.5, -0.0]\"), str_to_vec_f64(\"[1.5, 0.0]\"))".into()),
-        ("vec_eq_f32",
-            "input cycle: u64\nout := vec_eq_f32(hash_vec(cycle, 8), hash_vec(cycle, 8))".into()),
-        ("vec_eq_f16",
-            "input cycle: u64\nout := vec_eq_f16(__vec_f32_to_vec_f16(hash_vec(cycle, 8)), __vec_f32_to_vec_f16(hash_vec(cycle + 1, 8)))".into()),
+        ("str_to_vec_str",
+            r#"input cycle: u64
+out := str_to_vec_str(printf("[\"a{}\", \"b\"]", cycle))"#.into()),
         // Vector-math nodes need vec_f32 operands — hash_vec is
         // the workload-callable synthetic generator.
         ("vec_add_f32",
@@ -341,6 +299,16 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := reg_shuffle_bytes(reg_splat_i8(cycle), 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)".into()),
     ].into_iter().collect();
 
+    // The list families and the column readers exist for every
+    // carrier, each family from one definition, and are covered the
+    // same way: every registered `vec_<family>_<t>` and
+    // `body_column_<t>` gets the program `family_program` writes.
+    for sig in polydat::dsl::registry::registry() {
+        if let Some(src) = family_program(sig.name) {
+            overrides.insert(sig.name, src);
+        }
+    }
+
     // File I/O nodes — use real fixture files
     overrides.insert(
         "csv_field",
@@ -422,6 +390,88 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
         "input cycle: u64\nout := tile_encode(cycle, \"json|value|u64||\")".into(),
     );
     overrides
+}
+
+/// The program of a two-operand signed node `name`: a left operand in
+/// `-2..2` that moves with the cycle, and a right one in `1..4`, which a
+/// quotient or remainder can divide by.
+fn signed_pair(name: &str) -> String {
+    format!("input cycle: u64\nout := {name}(to_i64(mod(cycle, 4)) - 2, to_i64(mod(cycle, 3)) + 1)")
+}
+
+/// The program of a node of the list families (`vector_set.rs`) or the
+/// column readers (`body_column_<t>`), or `None` for another node.
+///
+/// A list holds `[c, -2, 3]` with `c` moving with the cycle, so every
+/// engine computes the node per cycle, and the value asked about moves
+/// too; a list of strings holds the numbers' text
+/// ([`str_family_program`]). A list or a column is never empty, and an index is always in
+/// it, so no node answers `None`, which pure native cannot carry. A
+/// column's body is one row whose `key` holds a number in every type's
+/// range, or its text for `str`.
+fn family_program(name: &str) -> Option<String> {
+    let (family, t) = name.rsplit_once('_')?;
+    let float = match t {
+        "i8" | "i16" | "i32" | "i64" => false,
+        "f16" | "f32" | "f64" => true,
+        "str" if family == "body_column" => {
+            return Some(
+                "input cycle: u64\nk := format_u64(mod(cycle, 100), 10)\n\
+                 out := body_column_str(json_array(json_with(\"key\", k)), \"key\")"
+                    .into(),
+            );
+        }
+        "str" => return str_family_program(family),
+        _ => return None,
+    };
+    if family == "body_column" {
+        return Some(format!(
+            "input cycle: u64\nk := mod(cycle, 100)\n\
+             out := body_column_{t}(json_array(json_with(\"key\", k)), \"key\")"
+        ));
+    }
+    let call = match family {
+        "vec_len" | "vec_min" | "vec_max" => format!("{family}_{t}(a)"),
+        "vec_at" => format!("vec_at_{t}(a, 1)"),
+        "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_{t}(a, x)"),
+        "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_{t}(a, b)"),
+        _ => return None,
+    };
+    let parse = |text: &str| match t {
+        "i8" | "i16" => format!("__vec_i32_to_vec_{t}(str_to_vec_i32({text}))"),
+        "f16" => format!("__vec_f32_to_vec_f16(str_to_vec_f32({text}))"),
+        _ => format!("str_to_vec_{t}({text})"),
+    };
+    let x = if float { "to_f64" } else { "to_i64" };
+    Some(format!(
+        "input cycle: u64\n\
+         a := {}\n\
+         b := {}\n\
+         x := {x}(mod(cycle, 4))\n\
+         out := {call}",
+        parse("printf(\"[{}, -2, 3]\", mod(cycle, 100))"),
+        parse("\"[3, 1]\""),
+    ))
+}
+
+/// [`family_program`] for a list family over a list of strings: the
+/// lists and the string asked about hold the text of the numbers the
+/// numeric families' lists hold, `c` moving with the cycle.
+fn str_family_program(family: &str) -> Option<String> {
+    let call = match family {
+        "vec_len" | "vec_min" | "vec_max" => format!("{family}_str(a)"),
+        "vec_at" => "vec_at_str(a, 1)".to_string(),
+        "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_str(a, x)"),
+        "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_str(a, b)"),
+        _ => return None,
+    };
+    Some(format!(
+        r#"input cycle: u64
+a := str_to_vec_str(printf("[\"{{}}\", \"-2\", \"3\"]", mod(cycle, 100)))
+b := str_to_vec_str("[\"3\", \"1\"]")
+x := format_u64(mod(cycle, 4), 10)
+out := {call}"#
+    ))
 }
 
 /// Every registered public node with the program that exercises it:

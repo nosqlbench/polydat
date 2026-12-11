@@ -528,7 +528,9 @@ impl<K: HeldKernel> Assigner<K> {
     pub fn set(&mut self, values: impl IntoIterator<Item = Value>) -> Result<(), WriteError> {
         let mut written = 0;
         for (value, &ext) in values.into_iter().zip(&self.externs) {
-            self.kernel.kernel_mut().set_input_at(ext.index(), value)?;
+            self.kernel
+                .kernel_mut()
+                .set_input_at(crate::kernel::SEAL, ext.index(), value)?;
             written += 1;
         }
         assert_eq!(written, self.externs.len(), "one value per bound extern");
@@ -543,7 +545,9 @@ impl<K: HeldKernel> Assigner<K> {
     /// If `position` is past the bound externs.
     pub fn set_at(&mut self, position: usize, value: Value) -> Result<(), WriteError> {
         let index = self.externs[position].index();
-        self.kernel.kernel_mut().set_input_at(index, value)
+        self.kernel
+            .kernel_mut()
+            .set_input_at(crate::kernel::SEAL, index, value)
     }
 
     /// The bound `u64` coordinates, in order: what each is, not a way

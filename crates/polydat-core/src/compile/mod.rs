@@ -51,6 +51,8 @@ pub mod closures;
 pub mod cone;
 #[cfg(all(test, feature = "jit"))]
 mod cone_tests;
+#[cfg(test)]
+mod constant_read_tests;
 pub(crate) mod externs;
 pub(crate) mod fold;
 pub mod fusion;
@@ -79,52 +81,59 @@ pub mod simd_tier1;
 macro_rules! ref_readers {
     () => {
         /// Borrow a `vec_f32` output's current contents.
-        pub fn read_vec_f32(&self, slot: usize) -> &[f32] {
+        pub(crate) fn read_vec_f32(&self, slot: usize) -> &[f32] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::F32(v) => v,
                 other => panic!("slot {slot} is not f32-lane scratch: {other:?}"),
             }
         }
         /// Borrow a `vec_f64` output's current contents.
-        pub fn read_vec_f64(&self, slot: usize) -> &[f64] {
+        pub(crate) fn read_vec_f64(&self, slot: usize) -> &[f64] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::F64(v) => v,
                 other => panic!("slot {slot} is not f64-lane scratch: {other:?}"),
             }
         }
         /// Borrow a `vec_f16` output's current contents.
-        pub fn read_vec_f16(&self, slot: usize) -> &[half::f16] {
+        pub(crate) fn read_vec_f16(&self, slot: usize) -> &[half::f16] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::F16(v) => v,
                 other => panic!("slot {slot} is not f16-lane scratch: {other:?}"),
             }
         }
         /// Borrow a `vec_i8` output's current contents.
-        pub fn read_vec_i8(&self, slot: usize) -> &[i8] {
+        pub(crate) fn read_vec_i8(&self, slot: usize) -> &[i8] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::I8(v) => v,
                 other => panic!("slot {slot} is not i8-lane scratch: {other:?}"),
             }
         }
         /// Borrow a `vec_i16` output's current contents.
-        pub fn read_vec_i16(&self, slot: usize) -> &[i16] {
+        pub(crate) fn read_vec_i16(&self, slot: usize) -> &[i16] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::I16(v) => v,
                 other => panic!("slot {slot} is not i16-lane scratch: {other:?}"),
             }
         }
         /// Borrow a `vec_i32` output's current contents.
-        pub fn read_vec_i32(&self, slot: usize) -> &[i32] {
+        pub(crate) fn read_vec_i32(&self, slot: usize) -> &[i32] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::I32(v) => v,
                 other => panic!("slot {slot} is not i32-lane scratch: {other:?}"),
             }
         }
         /// Borrow a `vec_i64` output's current contents.
-        pub fn read_vec_i64(&self, slot: usize) -> &[i64] {
+        pub(crate) fn read_vec_i64(&self, slot: usize) -> &[i64] {
             match self.core.ref_entry(slot) {
                 crate::ast::ScratchBuf::I64(v) => v,
                 other => panic!("slot {slot} is not i64-lane scratch: {other:?}"),
+            }
+        }
+        /// Borrow a `vec_str` output's current contents.
+        pub(crate) fn read_vec_str(&self, slot: usize) -> &[std::sync::Arc<str>] {
+            match self.core.ref_entry(slot) {
+                crate::ast::ScratchBuf::VecStr(v) => v,
+                other => panic!("slot {slot} is not string-list scratch: {other:?}"),
             }
         }
     };
@@ -159,14 +168,14 @@ macro_rules! kernel_accessors {
         }
 
         /// The slot of a named output.
-        pub fn resolve_output(&self, name: &str) -> Option<usize> {
+        pub(crate) fn resolve_output(&self, name: &str) -> Option<usize> {
             self.core.output_map.get(name).copied()
         }
 
         /// Read an output by pre-resolved slot index. Panics on
         /// Ref2-colored slots (axiom S2) — use `read_vec_*`.
         #[inline]
-        pub fn get_slot(&self, slot: usize) -> u64 {
+        pub(crate) fn get_slot(&self, slot: usize) -> u64 {
             self.core.guard_ref_slot(slot);
             self.core.buffer[slot]
         }
@@ -421,8 +430,10 @@ macro_rules! kernel_accessors {
             self.write_extern(name, value)
         }
 
-        /// [`Self::set_input`] by input index.
-        pub fn set_input_at(
+        /// [`Self::set_input`] by input index: crate-private, since an
+        /// index of another program's kernel would name another input
+        /// here. A host writes by name or through an `Assigner`.
+        pub(crate) fn set_input_at(
             &mut self,
             index: usize,
             value: crate::ast::Value,
@@ -437,7 +448,7 @@ macro_rules! kernel_accessors {
         }
 
         /// [`Self::set_input_at`] as initialization writes it: a const's
-        /// slot is accepted (`Kernel::init_input_at`).
+        /// slot is accepted (`KernelInternals::init_input_at`).
         fn init_extern_at(
             &mut self,
             index: usize,
@@ -774,8 +785,8 @@ impl Drive {
 ///
 /// Every compiled engine lays its program out over one flat `u64` slot
 /// buffer (engines.md §6). That layout is an implementation detail, and
-/// this trait is where it is admitted: a slot index instead of an
-/// output name, a raw `u64` instead of a `Value`, a borrow into the
+/// this trait is where it is admitted: a raw `u64` instead of a
+/// `Value`, an evaluation that returns one word, a borrow into the
 /// scratch a by-reference output writes. The interpreter does not
 /// implement it and cannot — its buffers are typed `Value`s and it has
 /// no slot to name — which is the point: the shape of this trait *is*
@@ -788,6 +799,13 @@ impl Drive {
 /// a benchmark measuring a tier without the `Value` construction and
 /// the name lookup a `pull` pays, a diagnostic reporting on a slot.
 ///
+/// A slot is never in a host's hands. A slot number of one kernel names
+/// another word of another kernel's buffer, so the methods that take
+/// one are sealed, and a host reads slots through a [`SlotReader`]
+/// bound to this kernel, which resolves the outputs named on it and
+/// reads that kernel alone. The methods here take a name or the
+/// coordinates, which are the program's own contract.
+///
 /// It is a subtrait rather than a wider `Kernel`, so it is opt-in at
 /// the import: a caller who does not write `use SlotKernel` does not
 /// have these methods on their kernel at all. And it is reachable
@@ -796,16 +814,10 @@ impl Drive {
 /// which hands back a `Box<dyn SlotKernel>` that upcasts to
 /// `Box<dyn Kernel>` wherever the ordinary surface will do.
 pub trait SlotKernel: crate::kernel::Kernel {
-    /// The buffer slot a named output writes, resolved once so a
-    /// caller reading the same output every cycle pays no lookup.
-    fn resolve_output(&self, name: &str) -> Option<usize>;
-
-    /// The raw `u64` in `slot`, as it stands: no evaluation, no
-    /// decoding. Panics on a `Ref2` slot (axiom S2), which has no
-    /// scalar to read — use the `read_vec_*` borrows.
-    fn get_slot(&self, slot: usize) -> u64;
-
-    /// [`Self::get_slot`] by output name.
+    /// The raw `u64` a named output's slot holds, as it stands: no
+    /// evaluation, no decoding. Panics on a `Ref2` output (axiom S2),
+    /// which has no scalar to read — use a [`SlotReader`]'s
+    /// `vec_*_at` borrows.
     fn get(&self, name: &str) -> u64;
 
     /// A named output decoded by its port type, a `Ref2` output copied
@@ -814,23 +826,6 @@ pub trait SlotKernel: crate::kernel::Kernel {
     /// evaluates first.
     fn get_value(&self, name: &str) -> crate::ast::Value;
 
-    /// Set the coordinates, evaluate what `slot` needs, and return its
-    /// raw `u64`. The whole read in one call and one `u64`, which is
-    /// what a tier benchmark wants: `pull_at` gives the same value
-    /// through a `Value` it has to construct. `coords` is the flat
-    /// form [`Kernel::set_inputs`](crate::kernel::Kernel::set_inputs)
-    /// takes, written into the buffer's leading slots.
-    ///
-    /// The write is a put of each coordinate `coords` reaches, made now
-    /// (engines.md §3.5): the coordinates the `Kernel` trait put and no
-    /// read applied are applied first, and the trait's record of the
-    /// coordinates last put takes each value written, so a later pull
-    /// neither applies the value replaced nor reports it. In a mode with
-    /// the pull-side guard (engines.md §4.2) the slot is returned as it
-    /// stands when no input in its provenance changed since every step
-    /// last ran, a put through the trait and an extern write included.
-    fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64;
-
     /// Set the coordinates and run every step, the whole program in
     /// one call. [`Kernel::eval`](crate::kernel::Kernel::eval) is the
     /// same evaluation over coordinates already written with
@@ -838,26 +833,238 @@ pub trait SlotKernel: crate::kernel::Kernel {
     /// loop over a coordinate range wants. `coords` is the flat form
     /// `set_inputs` takes, written into the buffer's leading slots: a
     /// `u64` coordinate is one value and a register coordinate two,
-    /// its low limb then its high. The write is a put, as
-    /// [`Self::eval_for_slot`]'s is.
+    /// its low limb then its high.
+    ///
+    /// The write is a put of each coordinate `coords` reaches, made now
+    /// (engines.md §3.5): the coordinates the `Kernel` trait put and no
+    /// read applied are applied first, and the trait's record of the
+    /// coordinates last put takes each value written, so a later pull
+    /// neither applies the value replaced nor reports it.
     fn eval_at(&mut self, coords: &[u64]);
 
-    /// Borrow a `vec_f32` output's current contents. The borrow ties to
-    /// `&self`, so holding one across the next evaluation is a compile
-    /// error rather than a stale read (axiom S2).
-    fn read_vec_f32(&self, slot: usize) -> &[f32];
-    /// Borrow a `vec_f64` output's current contents.
-    fn read_vec_f64(&self, slot: usize) -> &[f64];
-    /// Borrow a `vec_f16` output's current contents.
-    fn read_vec_f16(&self, slot: usize) -> &[half::f16];
-    /// Borrow a `vec_i8` output's current contents.
-    fn read_vec_i8(&self, slot: usize) -> &[i8];
-    /// Borrow a `vec_i16` output's current contents.
-    fn read_vec_i16(&self, slot: usize) -> &[i16];
-    /// Borrow a `vec_i32` output's current contents.
-    fn read_vec_i32(&self, slot: usize) -> &[i32];
-    /// Borrow a `vec_i64` output's current contents.
-    fn read_vec_i64(&self, slot: usize) -> &[i64];
+    /// The buffer slot a named output writes. Sealed: what a
+    /// [`SlotReader`] resolves its outputs with.
+    fn resolve_output(&self, _: crate::kernel::Seal, name: &str) -> Option<usize>;
+
+    /// The raw `u64` in `slot`. Sealed; panics on a `Ref2` slot.
+    fn get_slot(&self, _: crate::kernel::Seal, slot: usize) -> u64;
+
+    /// [`Self::eval_at`], then the raw `u64` in `slot`, evaluating what
+    /// `slot` needs. In a mode with the pull-side guard (engines.md
+    /// §4.2) the slot is returned as it stands when no input in its
+    /// provenance changed since every step last ran, a put through the
+    /// trait and an extern write included. Sealed.
+    fn eval_for_slot(&mut self, _: crate::kernel::Seal, coords: &[u64], slot: usize) -> u64;
+
+    /// Borrow the `vec_f32` scratch of `slot`. Sealed.
+    fn read_vec_f32(&self, _: crate::kernel::Seal, slot: usize) -> &[f32];
+    /// Borrow the `vec_f64` scratch of `slot`. Sealed.
+    fn read_vec_f64(&self, _: crate::kernel::Seal, slot: usize) -> &[f64];
+    /// Borrow the `vec_f16` scratch of `slot`. Sealed.
+    fn read_vec_f16(&self, _: crate::kernel::Seal, slot: usize) -> &[half::f16];
+    /// Borrow the `vec_i8` scratch of `slot`. Sealed.
+    fn read_vec_i8(&self, _: crate::kernel::Seal, slot: usize) -> &[i8];
+    /// Borrow the `vec_i16` scratch of `slot`. Sealed.
+    fn read_vec_i16(&self, _: crate::kernel::Seal, slot: usize) -> &[i16];
+    /// Borrow the `vec_i32` scratch of `slot`. Sealed.
+    fn read_vec_i32(&self, _: crate::kernel::Seal, slot: usize) -> &[i32];
+    /// Borrow the `vec_i64` scratch of `slot`. Sealed.
+    fn read_vec_i64(&self, _: crate::kernel::Seal, slot: usize) -> &[i64];
+    /// Borrow the `vec_str` scratch of `slot`. Sealed.
+    fn read_vec_str(&self, _: crate::kernel::Seal, slot: usize) -> &[std::sync::Arc<str>];
+}
+
+/// A fixed set of one compiled kernel's outputs, bound to that kernel
+/// by their buffer slots: the slot surface ([`SlotKernel`]) a test or a
+/// benchmark reads raw words and scratch borrows through.
+///
+/// It holds the kernel (`&mut K`, where `K` is a concrete compiled
+/// kernel or `dyn SlotKernel`), resolves each output named on it when
+/// it is bound, and reads that kernel alone, so a slot of another
+/// program's kernel has no way in. Positions are the order the outputs
+/// were named in. While it lives the kernel is reached through it
+/// ([`Self::kernel`]).
+///
+/// The example names the crate it is in; through the `polydat` facade
+/// the path is `polydat::compile::SlotReader`.
+///
+/// ```
+/// use polydat_core::compile::SlotReader;
+///
+/// let asm = polydat_core::dsl::compile::compile_polydat_to_assembler(
+///     "input cycle: u64\ninput shard: u64\nlabel := \"{shard}/{cycle}\"\n",
+/// )?;
+/// let mut kernel = asm.compile_slots(polydat_core::Engine::Closures(
+///     polydat_core::Provenance::Raw,
+/// ))?;
+/// let mut reads = SlotReader::bind(kernel.as_mut(), &["cycle", "shard"])?;
+/// for cycle in 0..3u64 {
+///     reads.eval(&[cycle, 7]);
+///     assert_eq!(reads.word_at(0), cycle);
+///     assert_eq!(reads.word_at(1), 7);
+/// }
+/// // One output's cone, and its word, in one call.
+/// assert_eq!(reads.eval_for(&[9, 7], 0), 9);
+/// // A name the kernel does not bind is refused when the set is bound.
+/// assert!(SlotReader::bind(kernel.as_mut(), &["nope"]).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct SlotReader<'k, K: SlotKernel + ?Sized> {
+    kernel: &'k mut K,
+    slots: Vec<usize>,
+    types: Vec<crate::ast::PortType>,
+}
+
+impl<'k, K: SlotKernel + ?Sized> SlotReader<'k, K> {
+    /// Bind `kernel`'s outputs named, in the order given, which is the
+    /// order the readers' positions take. A name that is not an output
+    /// of the kernel is refused with
+    /// [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput),
+    /// which lists the kernel's outputs.
+    pub fn bind(kernel: &'k mut K, outputs: &[&str]) -> Result<Self, crate::kernel::ReadError> {
+        let mut slots = Vec::with_capacity(outputs.len());
+        let mut types = Vec::with_capacity(outputs.len());
+        for name in outputs {
+            let slot = kernel
+                .resolve_output(crate::kernel::SEAL, name)
+                .ok_or_else(|| crate::kernel::ReadError::UnknownOutput {
+                    name: (*name).to_string(),
+                    known: kernel.output_names(),
+                })?;
+            slots.push(slot);
+            types.push(
+                kernel
+                    .output_type(name)
+                    .unwrap_or(crate::ast::PortType::Dyn),
+            );
+        }
+        Ok(SlotReader {
+            kernel,
+            slots,
+            types,
+        })
+    }
+
+    /// [`SlotKernel::eval_at`]: put `coords` and run every step.
+    #[inline]
+    pub fn eval(&mut self, coords: &[u64]) {
+        self.kernel.eval_at(coords);
+    }
+
+    /// Put `coords`, evaluate what the output at `position` needs, and
+    /// return its raw word: the whole read in one call and one `u64`,
+    /// which is what a tier benchmark wants. The put is
+    /// [`SlotKernel::eval_at`]'s. In a mode with the pull-side guard
+    /// (engines.md §4.2) the word is returned as it stands when no
+    /// input in its provenance changed since every step last ran.
+    ///
+    /// # Panics
+    ///
+    /// If `position` is past the bound outputs, or the output is a
+    /// `Ref2` output (axiom S2).
+    #[inline]
+    pub fn eval_for(&mut self, coords: &[u64], position: usize) -> u64 {
+        let slot = self.slots[position];
+        self.kernel.eval_for_slot(crate::kernel::SEAL, coords, slot)
+    }
+
+    /// The raw word the output at `position` holds, as it stands: no
+    /// evaluation, no decoding.
+    ///
+    /// # Panics
+    ///
+    /// If `position` is past the bound outputs, or the output is a
+    /// `Ref2` output (axiom S2), which has no scalar to read.
+    #[inline]
+    pub fn word_at(&self, position: usize) -> u64 {
+        self.kernel
+            .get_slot(crate::kernel::SEAL, self.slots[position])
+    }
+
+    /// The 128-bit word a register output at `position` holds, as it
+    /// stands: its two slots, low limb first.
+    ///
+    /// # Panics
+    ///
+    /// If `position` is past the bound outputs, or the output is not of
+    /// a register type (`reg128` or a `reg_*` lane view).
+    pub fn register_at(&self, position: usize) -> crate::ast::Bits128 {
+        assert!(
+            crate::ast::RegLanes::of(self.types[position]).is_some(),
+            "output {position} is {:?}, not a register word",
+            self.types[position]
+        );
+        let slot = self.slots[position];
+        crate::ast::Bits128([
+            self.kernel.get_slot(crate::kernel::SEAL, slot),
+            self.kernel.get_slot(crate::kernel::SEAL, slot + 1),
+        ])
+    }
+
+    /// Borrow the `vec_f32` output at `position`'s current contents.
+    /// The borrow ties to `&self`, so holding one across the next
+    /// evaluation is a compile error rather than a stale read (axiom
+    /// S2).
+    ///
+    /// # Panics
+    ///
+    /// If the output is not a `vec_f32` output this kernel writes.
+    pub fn vec_f32_at(&self, position: usize) -> &[f32] {
+        self.kernel
+            .read_vec_f32(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_f64` output at `position`'s current contents.
+    pub fn vec_f64_at(&self, position: usize) -> &[f64] {
+        self.kernel
+            .read_vec_f64(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_f16` output at `position`'s current contents.
+    pub fn vec_f16_at(&self, position: usize) -> &[half::f16] {
+        self.kernel
+            .read_vec_f16(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_i8` output at `position`'s current contents.
+    pub fn vec_i8_at(&self, position: usize) -> &[i8] {
+        self.kernel
+            .read_vec_i8(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_i16` output at `position`'s current contents.
+    pub fn vec_i16_at(&self, position: usize) -> &[i16] {
+        self.kernel
+            .read_vec_i16(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_i32` output at `position`'s current contents.
+    pub fn vec_i32_at(&self, position: usize) -> &[i32] {
+        self.kernel
+            .read_vec_i32(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_i64` output at `position`'s current contents.
+    pub fn vec_i64_at(&self, position: usize) -> &[i64] {
+        self.kernel
+            .read_vec_i64(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_str` output at `position`'s current contents:
+    /// its strings, each shared with the step's scratch.
+    pub fn vec_str_at(&self, position: usize) -> &[std::sync::Arc<str>] {
+        self.kernel
+            .read_vec_str(crate::kernel::SEAL, self.slots[position])
+    }
+
+    /// How many outputs are bound.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether no output is bound.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// The kernel this reader is bound to, to drive between reads.
+    #[inline]
+    pub fn kernel(&mut self) -> &mut K {
+        self.kernel
+    }
 }
 
 /// [`SlotKernel`] for a compiled kernel, forwarding to the inherent
@@ -866,44 +1073,54 @@ pub trait SlotKernel: crate::kernel::Kernel {
 macro_rules! impl_slot_kernel {
     ($ty:ident) => {
         impl crate::compile::SlotKernel for $ty {
-            fn resolve_output(&self, name: &str) -> Option<usize> {
-                $ty::resolve_output(self, name)
-            }
-            fn get_slot(&self, slot: usize) -> u64 {
-                $ty::get_slot(self, slot)
-            }
             fn get(&self, name: &str) -> u64 {
                 $ty::get(self, name)
             }
             fn get_value(&self, name: &str) -> crate::ast::Value {
                 $ty::get_value(self, name)
             }
-            fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
-                $ty::eval_for_slot(self, coords, slot)
-            }
             fn eval_at(&mut self, coords: &[u64]) {
                 $ty::eval(self, coords)
             }
-            fn read_vec_f32(&self, slot: usize) -> &[f32] {
+            fn resolve_output(&self, _: crate::kernel::Seal, name: &str) -> Option<usize> {
+                $ty::resolve_output(self, name)
+            }
+            #[inline]
+            fn get_slot(&self, _: crate::kernel::Seal, slot: usize) -> u64 {
+                $ty::get_slot(self, slot)
+            }
+            #[inline]
+            fn eval_for_slot(
+                &mut self,
+                _: crate::kernel::Seal,
+                coords: &[u64],
+                slot: usize,
+            ) -> u64 {
+                $ty::eval_for_slot(self, coords, slot)
+            }
+            fn read_vec_f32(&self, _: crate::kernel::Seal, slot: usize) -> &[f32] {
                 $ty::read_vec_f32(self, slot)
             }
-            fn read_vec_f64(&self, slot: usize) -> &[f64] {
+            fn read_vec_f64(&self, _: crate::kernel::Seal, slot: usize) -> &[f64] {
                 $ty::read_vec_f64(self, slot)
             }
-            fn read_vec_f16(&self, slot: usize) -> &[half::f16] {
+            fn read_vec_f16(&self, _: crate::kernel::Seal, slot: usize) -> &[half::f16] {
                 $ty::read_vec_f16(self, slot)
             }
-            fn read_vec_i8(&self, slot: usize) -> &[i8] {
+            fn read_vec_i8(&self, _: crate::kernel::Seal, slot: usize) -> &[i8] {
                 $ty::read_vec_i8(self, slot)
             }
-            fn read_vec_i16(&self, slot: usize) -> &[i16] {
+            fn read_vec_i16(&self, _: crate::kernel::Seal, slot: usize) -> &[i16] {
                 $ty::read_vec_i16(self, slot)
             }
-            fn read_vec_i32(&self, slot: usize) -> &[i32] {
+            fn read_vec_i32(&self, _: crate::kernel::Seal, slot: usize) -> &[i32] {
                 $ty::read_vec_i32(self, slot)
             }
-            fn read_vec_i64(&self, slot: usize) -> &[i64] {
+            fn read_vec_i64(&self, _: crate::kernel::Seal, slot: usize) -> &[i64] {
                 $ty::read_vec_i64(self, slot)
+            }
+            fn read_vec_str(&self, _: crate::kernel::Seal, slot: usize) -> &[std::sync::Arc<str>] {
+                $ty::read_vec_str(self, slot)
             }
         }
     };
@@ -939,13 +1156,6 @@ macro_rules! impl_kernel_trait {
             }
             fn const_inits(&self) -> &[crate::kernel::ConstInit] {
                 self.core.externs.const_inits()
-            }
-            fn init_input_at(
-                &mut self,
-                index: usize,
-                value: crate::ast::Value,
-            ) -> Result<(), crate::kernel::WriteError> {
-                $ty::init_extern_at(self, index, value)
             }
             fn set_cursor(
                 &mut self,
@@ -996,7 +1206,7 @@ macro_rules! impl_kernel_trait {
                         .input_names()
                         .iter()
                         .position(|n| n == name)?;
-                    crate::kernel::Kernel::input_value_at(self, i)
+                    crate::kernel::KernelInternals::input_value_at(self, crate::kernel::SEAL, i)
                 })
             }
             fn traversals(&self) -> &[crate::dsl::traversal::Traversal] {
@@ -1007,30 +1217,6 @@ macro_rules! impl_kernel_trait {
             }
             fn regions(&self) -> crate::EngineRegions {
                 self.core.externs.regions()
-            }
-            fn input_index(&self, name: &str) -> Option<usize> {
-                self.core
-                    .externs
-                    .input_names()
-                    .iter()
-                    .position(|n| n == name)
-            }
-            fn set_input_at(
-                &mut self,
-                index: usize,
-                value: crate::ast::Value,
-            ) -> Result<(), crate::kernel::WriteError> {
-                $ty::set_input_at(self, index, value)
-            }
-            fn output_index(&self, name: &str) -> Option<usize> {
-                self.core
-                    .externs
-                    .output_names()
-                    .iter()
-                    .position(|n| n == name)
-            }
-            fn pull_at(&mut self, index: usize) -> crate::ast::Value {
-                self.pull_value_at(index)
             }
             fn traverse(
                 &mut self,
@@ -1110,27 +1296,6 @@ macro_rules! impl_kernel_trait {
             fn coord_count(&self) -> usize {
                 self.core.externs.coordinate_count()
             }
-            fn input_value_at(&self, index: usize) -> Option<crate::ast::Value> {
-                if index < self.core.externs.coordinate_count() {
-                    // A coordinate's words: pending where the host put
-                    // them and no read has applied them, the buffer's
-                    // otherwise.
-                    return self.core.externs.coordinate_value(index, |slot| {
-                        let pending = self.core.drive.coords.get(slot).copied();
-                        pending.unwrap_or(self.core.buffer[slot])
-                    });
-                }
-                self.core.externs.value_at(index)
-            }
-            fn input_default_at(&self, index: usize) -> Option<crate::ast::Value> {
-                if index < self.core.externs.coordinate_count() {
-                    return self.core.externs.coordinate_value(index, |_| 0);
-                }
-                self.core.externs.default_at(index)
-            }
-            fn input_is_cell_bound(&self, index: usize) -> bool {
-                self.core.externs.is_cell_bound_at(index)
-            }
             /// A put of each extern's default, whatever the extern holds:
             /// no value is compared with the default, so the reset marks
             /// what `set_input(default)` marks. A const's slot is left as
@@ -1149,7 +1314,7 @@ macro_rules! impl_kernel_trait {
                     };
                     // The typed write, so what depends on the input is
                     // marked as any write marks it.
-                    if let Err(e) = crate::kernel::Kernel::set_input_at(self, index, default) {
+                    if let Err(e) = $ty::set_input_at(self, index, default) {
                         unreachable!("a default is held to its slot's type at assembly: {e}");
                     }
                 }
@@ -1231,6 +1396,69 @@ macro_rules! impl_kernel_trait {
         }
 
         impl crate::kernel::KernelInternals for $ty {
+            fn input_index(&self, _: crate::kernel::Seal, name: &str) -> Option<usize> {
+                self.core
+                    .externs
+                    .input_names()
+                    .iter()
+                    .position(|n| n == name)
+            }
+            fn output_index(&self, _: crate::kernel::Seal, name: &str) -> Option<usize> {
+                self.core
+                    .externs
+                    .output_names()
+                    .iter()
+                    .position(|n| n == name)
+            }
+            fn set_input_at(
+                &mut self,
+                _: crate::kernel::Seal,
+                index: usize,
+                value: crate::ast::Value,
+            ) -> Result<(), crate::kernel::WriteError> {
+                $ty::set_input_at(self, index, value)
+            }
+            fn init_input_at(
+                &mut self,
+                _: crate::kernel::Seal,
+                index: usize,
+                value: crate::ast::Value,
+            ) -> Result<(), crate::kernel::WriteError> {
+                $ty::init_extern_at(self, index, value)
+            }
+            #[inline]
+            fn pull_at(&mut self, _: crate::kernel::Seal, index: usize) -> crate::ast::Value {
+                self.pull_value_at(index)
+            }
+            fn input_value_at(
+                &self,
+                _: crate::kernel::Seal,
+                index: usize,
+            ) -> Option<crate::ast::Value> {
+                if index < self.core.externs.coordinate_count() {
+                    // A coordinate's words: pending where the host put
+                    // them and no read has applied them, the buffer's
+                    // otherwise.
+                    return self.core.externs.coordinate_value(index, |slot| {
+                        let pending = self.core.drive.coords.get(slot).copied();
+                        pending.unwrap_or(self.core.buffer[slot])
+                    });
+                }
+                self.core.externs.value_at(index)
+            }
+            fn input_default_at(
+                &self,
+                _: crate::kernel::Seal,
+                index: usize,
+            ) -> Option<crate::ast::Value> {
+                if index < self.core.externs.coordinate_count() {
+                    return self.core.externs.coordinate_value(index, |_| 0);
+                }
+                self.core.externs.default_at(index)
+            }
+            fn input_is_cell_bound_at(&self, _: crate::kernel::Seal, index: usize) -> bool {
+                self.core.externs.is_cell_bound_at(index)
+            }
             fn plan_put(
                 &self,
                 _: crate::kernel::Seal,
@@ -1354,7 +1582,11 @@ macro_rules! impl_kernel_trait {
                     .iter()
                     .find(|c| c.name == name)
                 {
-                    return crate::kernel::Kernel::input_value_at(self, c.slot_index);
+                    return crate::kernel::KernelInternals::input_value_at(
+                        self,
+                        crate::kernel::SEAL,
+                        c.slot_index,
+                    );
                 }
                 let slot = *self.core.output_map.get(name)?;
                 let ty = *self.core.output_types.get(name)?;
@@ -2066,6 +2298,24 @@ impl Invalidation {
             input_dependents,
             cones,
         }
+    }
+
+    /// The plan with the compile-constant steps `constants` (sorted)
+    /// out of every cone. The build folds such a step and seeds its
+    /// slots, and no run runs it again, so a pull of an output it
+    /// reaches has nothing of it to test or run: a constant output's
+    /// cone is empty, and a read of it runs no step and needs no
+    /// failure guard, whatever the constant's type or the node that
+    /// made it. No input reaches a constant step, so no input's
+    /// dependents hold one.
+    pub(crate) fn without_constants(mut self, constants: &[usize]) -> Self {
+        if constants.is_empty() {
+            return self;
+        }
+        for cone in self.cones.values_mut() {
+            cone.retain(|i| constants.binary_search(i).is_err());
+        }
+        self
     }
 }
 

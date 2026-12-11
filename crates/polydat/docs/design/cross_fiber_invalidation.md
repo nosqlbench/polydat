@@ -372,8 +372,8 @@ check:
   publishes a value already established to be of the
   cell's type, and a second check per cycle would buy
   nothing:
-  - the interpreter's typed write (`set_input`,
-    `set_input_at`, the binder's writes) to a cell-bound
+  - the interpreter's typed write (`set_input`, an
+    `Assigner`'s, the binder's writes) to a cell-bound
     slot, which has just passed `WriteError::check`
     against the cell's type, and then records the revision
     the publication returned as seen, as a compiled

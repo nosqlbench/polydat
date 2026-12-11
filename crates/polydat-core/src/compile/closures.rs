@@ -700,7 +700,7 @@ fn build_core(
         all_ran: false,
         clean: vec![false; step_count],
         use_clean,
-        plan: std::sync::Arc::new(plan),
+        plan: std::sync::Arc::new(plan.without_constants(&constants)),
         slot_step: slot_step.into(),
         sites: attribution,
         cur_step: 0,
@@ -898,7 +898,7 @@ impl CompiledKernelRaw {
 
     /// Eval + return a specific slot. No cone guard — always evaluates.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.eval(coords);
         self.core.buffer[slot]
@@ -972,7 +972,7 @@ impl CompiledKernelPush {
 
     /// Eval + return a specific slot. No cone guard — always enters eval loop.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.eval(coords);
         self.core.buffer[slot]
@@ -1078,7 +1078,7 @@ impl CompiledKernelPull {
     /// since every step last ran, the slot is current and nothing
     /// runs. Otherwise run ALL steps (no per-node skip).
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.put_slot_coords(coords);
         if !self.force_run
@@ -1189,7 +1189,7 @@ impl CompiledKernelPushPull {
 
     /// Cone guard + push-side skip: the full optimization.
     #[inline]
-    pub fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
+    pub(crate) fn eval_for_slot(&mut self, coords: &[u64], slot: usize) -> u64 {
         self.core.guard_ref_slot(slot);
         self.put_slot_coords(coords);
         if !self.force_run

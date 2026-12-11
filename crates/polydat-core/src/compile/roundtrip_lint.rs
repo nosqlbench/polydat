@@ -16,8 +16,8 @@
 //! **Classification is derived from the adapter catalogs themselves**
 //! ([`boundary_adapter`] enumerated over the closed `PortType`
 //! surface), so the conversion-node registry cannot drift from the
-//! catalog. Formatting combinators (`printf`, `str_concat`,
-//! `select_str`) and `identity` are *carriers*: walks pass through
+//! catalog. Formatting combinators (`printf`, `str_concat`, both
+//! forms of `select_str`) and `identity` are *carriers*: walks pass through
 //! them to find the typed value that entered the text domain.
 //!
 //! **Sanctioned intermediaries are exempt**: a restore FROM `Json` is
@@ -71,7 +71,7 @@ impl RoundTripFinding {
 /// types carry no adapters and are excluded). Adding a variant here is
 /// only ever a lint-coverage improvement — omission under-lints, never
 /// mis-lints, because classification still comes from the catalog.
-const LINTABLE_TYPES: [PortType; 26] = [
+const LINTABLE_TYPES: [PortType; 27] = [
     PortType::U64,
     PortType::F64,
     PortType::U32,
@@ -98,6 +98,7 @@ const LINTABLE_TYPES: [PortType; 26] = [
     PortType::VecF16,
     PortType::VecI16,
     PortType::VecI8,
+    PortType::VecStr,
 ];
 
 /// Conversion-node registry: node meta-name → (from, to), enumerated
@@ -129,7 +130,10 @@ fn conversion_registry() -> &'static HashMap<String, (PortType, PortType)> {
 /// (formatters) — the walk continues into their inputs to find the
 /// native value that entered the modulated domain.
 fn is_carrier(name: &str) -> bool {
-    matches!(name, "printf" | "str_concat" | "select_str" | "identity")
+    matches!(
+        name,
+        "printf" | "str_concat" | "select_str_on_u64" | "select_str_on_bool" | "identity"
+    )
 }
 
 /// Run the lint over a resolved DAG (topologically sorted nodes +

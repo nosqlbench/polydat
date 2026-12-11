@@ -4,7 +4,9 @@
 //! Cross-engine semantic gate for the graph used by `engine_ladder` benchmark.
 
 use polydat::JitMode;
+use polydat::SlotReader;
 use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::kernel::Accessor;
 
 const GRAPH: &str = include_str!("../examples/engine_ladder.polydat");
 const OUTPUTS: [&str; 4] = ["account_id", "shard", "payload_class", "event_token"];
@@ -14,8 +16,8 @@ fn engine_ladder_has_identical_results_at_each_level() {
     let mut p1_asm = compile_polydat_to_assembler(GRAPH).expect("assemble P1 graph");
     p1_asm.set_jit_mode(JitMode::Off);
     let mut p1 = p1_asm.compile().expect("compile P1 graph");
-    let p1_outputs =
-        OUTPUTS.map(|name| p1.program().output_index(name).expect("resolve P1 output"));
+    let mut p1 =
+        Accessor::bind(&mut p1 as &mut dyn polydat::Kernel, &OUTPUTS).expect("resolve P1 output");
 
     let mut p2 = match compile_polydat_to_assembler(GRAPH)
         .expect("assemble P2 graph")
@@ -24,7 +26,7 @@ fn engine_ladder_has_identical_results_at_each_level() {
         Ok(kernel) => kernel,
         Err(_) => panic!("engine-ladder graph must be entirely P2-compatible"),
     };
-    let p2_outputs = OUTPUTS.map(|name| p2.resolve_output(name).expect("resolve P2 output"));
+    let mut p2 = SlotReader::bind(p2.as_mut(), &OUTPUTS).expect("resolve P2 output");
 
     #[cfg(feature = "jit")]
     let mut p3 = compile_polydat_to_assembler(GRAPH)
@@ -32,17 +34,14 @@ fn engine_ladder_has_identical_results_at_each_level() {
         .compile_slots(polydat::Engine::Native(polydat::Provenance::Raw))
         .expect("engine-ladder graph must be entirely P3-compatible");
     #[cfg(feature = "jit")]
-    let p3_outputs = OUTPUTS.map(|name| p3.resolve_output(name).expect("resolve P3 output"));
+    let mut p3 = SlotReader::bind(p3.as_mut(), &OUTPUTS).expect("resolve P3 output");
     #[cfg(feature = "jit")]
     let mut pure = compile_polydat_to_assembler(GRAPH)
         .expect("assemble pure native graph")
         .compile_slots(polydat::Engine::PureNative(polydat::Provenance::Raw))
         .expect("engine-ladder graph must lower entirely to native code");
     #[cfg(feature = "jit")]
-    let pure_outputs = OUTPUTS.map(|name| {
-        pure.resolve_output(name)
-            .expect("resolve pure native output")
-    });
+    let mut pure = SlotReader::bind(pure.as_mut(), &OUTPUTS).expect("resolve pure native output");
 
     let cases = [
         [0, 0, 0],
@@ -53,20 +52,20 @@ fn engine_ladder_has_identical_results_at_each_level() {
     ];
 
     for inputs in cases {
-        p1.set_inputs(&inputs);
-        let p1_values = p1_outputs.map(|output| p1.pull_ref_at(output).as_u64());
+        p1.kernel().set_inputs(&inputs);
+        let p1_values: [u64; 4] = std::array::from_fn(|position| p1.read_at(position).as_u64());
 
-        p2.eval_at(&inputs);
-        let p2_values = p2_outputs.map(|output| p2.get_slot(output));
+        p2.eval(&inputs);
+        let p2_values: [u64; 4] = std::array::from_fn(|position| p2.word_at(position));
         assert_eq!(p2_values, p1_values, "P2 differs for inputs {inputs:?}");
 
         #[cfg(feature = "jit")]
         {
-            p3.eval_at(&inputs);
-            let p3_values = p3_outputs.map(|output| p3.get_slot(output));
+            p3.eval(&inputs);
+            let p3_values: [u64; 4] = std::array::from_fn(|position| p3.word_at(position));
             assert_eq!(p3_values, p1_values, "P3 differs for inputs {inputs:?}");
-            pure.eval_at(&inputs);
-            let pure_values = pure_outputs.map(|output| pure.get_slot(output));
+            pure.eval(&inputs);
+            let pure_values: [u64; 4] = std::array::from_fn(|position| pure.word_at(position));
             assert_eq!(
                 pure_values, p1_values,
                 "pure native code differs for inputs {inputs:?}"

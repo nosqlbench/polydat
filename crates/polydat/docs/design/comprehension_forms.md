@@ -190,7 +190,8 @@ A clause's `source` is resolved into a **bound sequence** — the
 ordered `Vec<Value>` the clause iterates, binding `name` to each
 element — by `iteration::comprehension::eval::evaluate_spec(spec_text,
 &dyn Lookup)` against a `Lookup` view of the enclosing scope (a
-`PolydatKernel` or a `Layered` prefix over it). The only structural
+`PolydatKernel` or a `Layered` prefix over it), which reads a name as
+its declared type reads it (§9.6, "One scope resolution"). The only structural
 operation resolution performs is **peeling exactly one level**:
 
 - A *sequence form* (`[…]` list, `a..b` range, a generator, a
@@ -224,6 +225,7 @@ iteration scalar, wrap as a singleton.
 | `Value` | interior |
 |---|---|
 | `VecF32` / `VecF64` / `VecF16` / `VecI8` / `VecI16` / `VecI32` / `VecI64` (native vectors) | the element values (numeric) |
+| `VecStr` (a list of strings) | the strings, each a `Str` shared with the list |
 | `Reg128` with a lane-typed view (`I8x16` … `F64x2`) | the lane values (numeric) |
 | `Json` that is an array | the element values (each a `Json` value) |
 | `Ext` exposing a `PartitionList` ([Cursor Partitions](cursor_partitions.md)) | the partition entries |
@@ -415,6 +417,23 @@ it stands:
   as a call argument (`regex_match({size}, "^1m$")`, §10.9.1). A `str`
   bound to `30m` is the string `30m` in each; it is not written into
   the source and read back as the number 0.03.
+
+  In a predicate's expression the operand is bound to its value and
+  never written into the expression's text
+  (`kernel::interp::bind_operands`, `dsl::compile::eval_bound_expr_for`).
+  So every value reaches a call as itself, including those no literal
+  of the language spells: `where f64_add({x}, 0.5) > 2` adds to an
+  infinity, a NaN or `-0.0` as it is, whether `x` is an `f64` or an
+  `f32` (read as the `f64` holding its number, §9.6), and a string
+  holding quotes or braces, an `i64`, a `bool`, JSON, a vector, a
+  `vec_str` and bytes each arrive unchanged. A `u64`, an `f64` and a
+  string are known when the expression is built, as the literal each
+  exactly is, so one may stand in a constant parameter
+  (`regex_match("abc", {pattern})`, a pattern holding braces
+  included). Any other value, and a string holding a brace anywhere
+  but a constant parameter, is an input of the expression, written
+  before it is evaluated; a constant parameter refuses such a value as
+  it refuses any value not known when the program is built.
 - **Anything else substitutes text.** A placeholder that is part of a
   larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
   string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's
@@ -2294,7 +2313,18 @@ sections above:
 - **One scope resolution.** A source or predicate resolves names
   through the kernel lookup (`kernel::interp`) and nowhere else, and
   a child scope over a tuple is built by the traversal activation
-  protocol ([The `for` Construct](for_traversal.md) §3.2).
+  protocol ([The `for` Construct](for_traversal.md) §3.2). A scope
+  answers a name with its value and the type its wire declares
+  (`Lookup::lookup_declared`, a `DeclaredValue`), and a source or
+  predicate reads it as that type reads it (`<dyn Lookup>::lookup`): an
+  `f32` or `f16`, carried as its bit pattern, is the `f64` holding its
+  number, as for every untyped reader ([Type System](type_system.md)
+  §2.3). So `where {w} > 1` compares the number an `f32` `w` holds,
+  and `where {w}` reads the truth of the number, whichever scope it is
+  read in: a traversal the kernel opens, `KernelLookup` over a kernel
+  of any engine, the interpreter kernel, or a scope a host implements,
+  which declares each value's type (or `dyn`, for a value known by its
+  variant).
 
 `EvaluatedSource` distinguishes source values from source
 indexability: `IndexFn` is a runtime query over the evaluated source,
@@ -2624,8 +2654,8 @@ yields floats; any other source's kind is unknown). A predicate is
 total when:
 
 - every `{name}` has a known kind;
-- `&&`, `||`, and `!` apply to operands with a truth value (a
-  boolean or a number, never a string);
+- `&&`, `||`, and `!` apply to total operands, every value having a
+  truth (§10.9.1);
 - an ordering comparison (`< <= > >=`) compares numbers with
   numbers, strings with strings, or booleans with booleans, while
   `==`, `!=`, and `in` compare anything;
@@ -3430,8 +3460,16 @@ same way (`predicate::CompiledPredicate`), per tuple:
 - **Connectives.** `&&` and `||` evaluate their operands left to
   right and stop at the first that decides the result, and at an
   operand that is None, which makes them None; `!` negates.
-  A value's truth is a boolean's own, or a number's being non-zero;
-  a string has none, and using one as a truth value is an error.
+  A value's truth, where a connective or the predicate as a whole
+  reads one, is the language's one truth rule
+  ([polydat_grammar.md](polydat_grammar.md) §7.2), the rule of a tile
+  branch and of `if(…)`, `&&` and `||` in a statement: `false`, a zero
+  number of any width, `""`, `"0"`, `"false"`, and an empty byte
+  string, JSON array, JSON object or vector are false, a JSON value is
+  read as the value it holds (`null` is false), and every other value
+  is true. An element and an expression are read as the whole value
+  they are, so `where {s}` reads a string and `where {v}` a vector; a
+  comparison stays a comparison, so `{s} == "0"` compares.
 - **Comparisons.** Values compare as scalars. Integers and floats
   compare numerically with each other, strings with strings (ordered
   comparisons included), and booleans with booleans. A value is never

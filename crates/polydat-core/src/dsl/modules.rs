@@ -34,12 +34,17 @@ pub(super) struct ResolvedModule {
     pub(super) input_types: Vec<Option<String>>,
     /// Output binding names (from formal signature or last binding).
     pub(super) outputs: Vec<String>,
-    /// Output types (from formal signature; empty if inferred).
-    /// Reserved for future strict-mode type checking of downstream consumers.
-    #[allow(dead_code)]
+    /// Output types, from a formal signature; `None` for an output
+    /// declared with no type (a compatibility module's), which keeps the
+    /// type its body answers. A declared type is the module's contract:
+    /// the body's answer reaches the caller as it
+    /// ([`Compiler::try_inline_module`], module_system.md §4).
     pub(super) output_types: Vec<Option<String>>,
     /// Whether this module has a formal typed signature.
     pub(super) is_formal: bool,
+    /// The line of the module's definition in the source that defines
+    /// it, for a formal module; `None` for a compatibility module.
+    pub(super) line: Option<usize>,
     /// The module's AST statements.
     pub(super) statements: Vec<Statement>,
 }
@@ -198,8 +203,13 @@ impl Compiler {
         let module_inputs = module.inputs.clone();
         let module_input_types = module.input_types.clone();
         let module_outputs = module.outputs.clone();
+        let module_output_types = module.output_types.clone();
+        let module_line = module.line;
         let module_is_formal = module.is_formal;
-        let module_stmts = module.statements.clone();
+        // A body binding that reads one declared below it reads it
+        // lowered first, as the program's own bindings do.
+        let module_stmts = super::compile::in_read_order(&module.statements)
+            .map_err(|e| format!("module '{func_name}': {e}"))?;
 
         // Module inlining is the *flatten* combinator
         // (module_system.md §5): the module's `Statement`s splice into
@@ -326,6 +336,24 @@ impl Compiler {
         // Generate a unique prefix for this module inlining
         let prefix = format!("__{func_name}_{}_", self.anon_counter);
         self.anon_counter += 1;
+
+        // The module's own `const` bindings, under the names the
+        // inlining gives them and reading the caller's arguments, so a
+        // constant parameter or a divisor in the body that names one
+        // takes its value when that is known at build, as a `const` of
+        // the program does (`Compiler::constant_value`). The caller's
+        // consts stay as they are: an argument naming one is the
+        // caller's const. The body's names are unique to this inlining,
+        // and are dropped once it is done.
+        let host_consts = self.const_exprs.clone();
+        for (name, bound) in super::compile::scope_consts(&module_stmts) {
+            if module_inputs.contains(&name) {
+                continue;
+            }
+            let rewritten = self.rewrite_module_expr(&bound, &prefix, &module_inputs, &arg_map);
+            self.const_exprs
+                .insert(format!("{prefix}{name}"), rewritten);
+        }
 
         // Inline each statement from the module, rewriting names, under
         // the module's pragma scope.
@@ -501,6 +529,7 @@ impl Compiler {
         // The target nodes below are the host's bindings.
         asm.set_scope_strict_values(host_mark);
         self.pragmas = host_pragmas;
+        self.const_exprs = host_consts;
 
         // Wire module outputs to caller's targets via identity nodes.
         // This makes the target name available as both a wire source
@@ -512,10 +541,12 @@ impl Compiler {
                 .unwrap_or_else(|| func_name.to_string());
             let prefixed = format!("{prefix}{output_name}");
             // Create a passthrough node named after the target, wired
-            // from the module's prefixed output. This makes `target`
-            // available as a node name for downstream wiring.
-            // Use PortPassthrough which accepts any port type (f64, u64, Str).
-            let out_type = self.output_type_of(asm, &prefixed).ok_or_else(|| {
+            // from the module's prefixed output, of the output's
+            // declared type ([`declared_output_type`]): the assembler
+            // widens a body's answer of a narrower type to it. This
+            // makes `target` available as a node name for downstream
+            // wiring.
+            let body_type = self.output_type_of(asm, &prefixed).ok_or_else(|| {
                 format!(
                     "module '{func_name}': declared output '{output_name}' \
                      resolves to internal node '{prefixed}' but that node \
@@ -523,6 +554,9 @@ impl Compiler {
                      produce the declared output."
                 )
             })?;
+            let declared = module_output_types.get(i).cloned().flatten();
+            let out_type =
+                declared_output_type(func_name, module_line, &output_name, declared, body_type)?;
             asm.add_node(
                 target,
                 Box::new(crate::library::identity::PortPassthrough::new(
@@ -540,6 +574,58 @@ impl Compiler {
             });
         Ok(true)
     }
+}
+
+/// The type a module's output `output` reaches its caller as, where the
+/// module declares it `declared` (its type keyword) and its body answers
+/// `body` (module_system.md §4):
+///
+/// - the declared type, when the body answers it, or a type the
+///   declared one holds every value of, through the catalog's exact
+///   widening (`bool` or `u8` to `u64`, `u32` to `i64`, `f32` to `f64`,
+///   …), which the assembler inserts between the body's wire and the
+///   output;
+/// - the body's type, for an output declared with no type;
+/// - refused, naming the module, its line, the output and both types,
+///   for any other answer: one the declared type does not hold every
+///   value of (an `f64` for a `u64`, a `u64` for an `f64` above `2^53`,
+///   an `i64` for a `u64`), or one no number widens to (a `str` for a
+///   `u64`, a `u64` for a `str`).
+fn declared_output_type(
+    module: &str,
+    line: Option<usize>,
+    output: &str,
+    declared: Option<String>,
+    body: crate::ast::PortType,
+) -> Result<crate::ast::PortType, String> {
+    let Some(keyword) = declared else {
+        return Ok(body);
+    };
+    let at = line.map(|l| format!(" (line {l})")).unwrap_or_default();
+    let Some(declared) = crate::ast::PortType::from_keyword(&keyword) else {
+        return Err(format!(
+            "module '{module}'{at}: output '{output}' is declared `{keyword}`, which is not \
+             a type"
+        ));
+    };
+    let widens = declared == body
+        || (body
+            .numeric_domain()
+            .zip(declared.numeric_domain())
+            .is_some_and(|(b, d)| b.fits_in(d))
+            && crate::compile::assembly::auto_adapter(body, declared).is_some());
+    if widens {
+        return Ok(declared);
+    }
+    Err(format!(
+        "module '{module}'{at}: output '{output}' is declared {} but its body answers {}, \
+         which {} does not hold every value of. Declare the output {}, or convert the \
+         answer in the body",
+        declared.to_keyword(),
+        body.to_keyword(),
+        declared.to_keyword(),
+        body.to_keyword(),
+    ))
 }
 
 /// Parsed `.polydat` files by path, with the modification time they
@@ -1040,8 +1126,20 @@ impl Compiler {
             outputs: mdef.outputs.iter().map(|o| o.name.clone()).collect(),
             output_types: mdef.outputs.iter().map(|o| Some(o.typ.clone())).collect(),
             is_formal: true,
+            line: Some(mdef.span.line),
             statements: mdef.body.clone(),
         }
+    }
+
+    /// The type a call to the known module `name` answers, for type
+    /// inference: its first output's declared type. `None` for a module
+    /// this compile does not know, and for an output declared with no
+    /// type, a compatibility module's, which keeps the type its body
+    /// answers once it is inlined.
+    pub(super) fn module_output_type(&self, name: &str) -> Option<crate::ast::PortType> {
+        let module = self.module_cache.get(name)?;
+        let declared = module.output_types.first()?.as_deref()?;
+        crate::ast::PortType::from_keyword(declared)
     }
 
     /// Whether `name` is a module this compile already knows: defined in
@@ -1066,20 +1164,7 @@ impl Compiler {
             if let Statement::ModuleDef(mdef) = stmt
                 && mdef.name == target_name
             {
-                let inputs: Vec<String> = mdef.params.iter().map(|p| p.name.clone()).collect();
-                let input_types: Vec<Option<String>> =
-                    mdef.params.iter().map(|p| Some(p.typ.clone())).collect();
-                let outputs: Vec<String> = mdef.outputs.iter().map(|o| o.name.clone()).collect();
-                let output_types: Vec<Option<String>> =
-                    mdef.outputs.iter().map(|o| Some(o.typ.clone())).collect();
-                return Ok(ResolvedModule {
-                    inputs,
-                    input_types,
-                    outputs,
-                    output_types,
-                    is_formal: true,
-                    statements: mdef.body.clone(),
-                });
+                return Ok(Self::resolved_from_def(mdef));
             }
         }
 
@@ -1192,6 +1277,7 @@ impl Compiler {
             outputs: vec![target_name.to_string()],
             output_types: vec![None],
             is_formal: false,
+            line: None,
             statements: extracted,
         })
     }

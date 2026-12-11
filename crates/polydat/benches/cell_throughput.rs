@@ -43,9 +43,10 @@ use std::time::Instant;
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
+use polydat::Kernel;
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::{PolydatAssembler, WireRef};
-use polydat::kernel::{PolydatKernel, SharedCell, SharedCellInner};
+use polydat::kernel::{InputKind, PolydatKernel, SharedCell, SharedCellInner};
 use polydat::library::arithmetic::Sum;
 
 // =================================================================
@@ -77,18 +78,29 @@ fn cell_in_scope(intent_word: Arc<AtomicU64>, bit: u8, initial: Value) -> Shared
     )
 }
 
-/// Build a kernel with `n_inputs` cell-attachable input
+/// Build a kernel with `n_inputs` cell-attachable `u64` extern
 /// slots (named `in0`…`in{n-1}`) feeding a single
 /// `Sum` node whose output is "out". The caller
 /// attaches cells to whichever slots they want to
-/// exercise.
+/// exercise, with [`attach`].
 fn build_n_input_kernel(n_inputs: usize) -> PolydatKernel {
     let input_names: Vec<String> = (0..n_inputs).map(|i| format!("in{i}")).collect();
-    let mut asm = PolydatAssembler::new(input_names.clone());
+    let mut asm = PolydatAssembler::new(Vec::new());
+    for name in &input_names {
+        asm.add_input(name, Value::U64(0), PortType::U64, InputKind::ExternalWrite);
+    }
     let refs: Vec<WireRef> = input_names.iter().map(WireRef::input).collect();
     asm.add_node("sum", Box::new(Sum::new(n_inputs)), refs);
     asm.add_output("out", WireRef::node("sum"));
     asm.compile().unwrap()
+}
+
+/// Bind input `in{i}` to `cell`, as a binder binds a child's input to
+/// its parent's register.
+fn attach(kernel: &mut PolydatKernel, i: usize, cell: SharedCell) {
+    let bound = Kernel::bind_input_cell(kernel, &format!("in{i}"), cell)
+        .expect("a u64 cell for a u64 input");
+    assert!(bound, "in{i} is an input");
 }
 
 /// Warm up a kernel so its cone metadata is built and
@@ -204,7 +216,7 @@ fn bench_pull_clean_one_scope(c: &mut Criterion) {
         let intent = Arc::new(AtomicU64::new(0));
         for i in 0..n_cells {
             let cell = cell_in_scope(intent.clone(), i as u8, Value::U64(i as u64));
-            kernel.state().attach_shared_cell(i, cell);
+            attach(&mut kernel, i, cell);
         }
         warm_up(&mut kernel);
         group.bench_with_input(BenchmarkId::from_parameter(n_cells), &n_cells, |b, _| {
@@ -232,7 +244,7 @@ fn bench_pull_dirty_one_cell(c: &mut Criterion) {
         let mut cells: Vec<SharedCell> = Vec::with_capacity(n_cells);
         for i in 0..n_cells {
             let cell = cell_in_scope(intent.clone(), i as u8, Value::U64(i as u64));
-            kernel.state().attach_shared_cell(i, cell.clone());
+            attach(&mut kernel, i, cell.clone());
             cells.push(cell);
         }
         warm_up(&mut kernel);
@@ -265,7 +277,7 @@ fn bench_pull_clean_multi_scope(c: &mut Criterion) {
         for i in 0..n_scopes {
             let intent = Arc::new(AtomicU64::new(0));
             let cell = cell_in_scope(intent, 0, Value::U64(i as u64));
-            kernel.state().attach_shared_cell(i, cell);
+            attach(&mut kernel, i, cell);
         }
         warm_up(&mut kernel);
         group.bench_with_input(BenchmarkId::from_parameter(n_scopes), &n_scopes, |b, _| {
@@ -302,7 +314,7 @@ fn bench_pull_clean_wide_spill(c: &mut Criterion) {
             let word_idx = i / 64;
             let bit = (i % 64) as u8;
             let cell = cell_in_scope(words[word_idx].clone(), bit, Value::U64(i as u64));
-            kernel.state().attach_shared_cell(i, cell);
+            attach(&mut kernel, i, cell);
         }
         warm_up(&mut kernel);
         group.bench_with_input(BenchmarkId::from_parameter(n_cells), &n_cells, |b, _| {

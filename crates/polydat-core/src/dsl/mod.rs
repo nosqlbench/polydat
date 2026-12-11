@@ -35,6 +35,7 @@ pub mod stub;
 /// Re-exported for external crates that register Polydat nodes via `register_nodes!`.
 pub use factory::ConstArg;
 mod binding;
+pub(crate) mod family;
 mod modules;
 
 pub use compile::{

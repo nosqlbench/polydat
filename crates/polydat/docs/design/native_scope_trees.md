@@ -42,9 +42,9 @@ in it.
 
 ![A scope tree: a params root kernel; a workload scope and a phase scope below it, each bound with bind_under or instantiate_under; per-fiber kernels created from the phase kernel with fork; per-op and iteration children bound under a fiber kernel with instantiate_under or bind_under](../diagrams/native_scope_trees-scope-tree.png)
 
-The surface covers the concrete-API uses of a scope-tree host: a
-per-cycle path of raw `PolydatState` operations by
-pre-resolved index, scope synthesis that reads program structure at load,
+The surface covers what a scope-tree host does on the interpreter's
+concrete API: per-cycle reads and writes by a position resolved once,
+which it makes through a binding, scope synthesis that reads program structure at load,
 and adapters that name `Arc<PolydatKernel>`.
 
 ## 2. What stays on the program
@@ -63,42 +63,51 @@ instantiates the latter. This specification adds no surface for it.
 
 ## 3. The per-cycle surface
 
-Each row maps an interpreter raw-state operation to the `Kernel` method
+Each row maps an interpreter raw-state operation to the `Kernel` surface
 that replaces it; all four engines implement every method in the table.
-Index arguments are positions in `input_names` or `output_names`, resolved
-once by the host.
+The raw state is crate-private, and so is every read or write by a bare
+position: a position resolved on a kernel of one program names another
+input on a kernel of another (engines.md §3.5, "An index is its kernel's,
+by type"). The per-cycle positional surface is a binding's: an `Assigner`
+or an `Accessor` bound once by name, whose positions are the host's own
+order of the names it bound, and which reaches only the kernel it holds.
 
 | Interpreter raw operation | `Kernel` surface | What it does |
 |---|---|---|
-| `pull_by_index` | `pull_at` | |
-| `read_input_value(idx)` | `input_value_at(idx)` | returns the value input `idx` holds now (`None` past the end); `input_value(name)` is the by-name form |
-| raw `set_input(idx, v)` | `set_input_at` | typed; a value that must be converted is converted first (input_variance.md §6) |
-| `set_inputs` on coordinates | `set_inputs` | `set_input_at` refuses a coordinate |
+| `pull_by_index` | `Accessor::read_at`, `Assigner::read_at` | pulls the bound output at a position in the binding; `pull_into` reads the whole bound set as one read |
+| `read_input_value(idx)` | `input_value(name)` | returns the value the input holds now, a cell-bound input's cell's; `None` for a name that is not an input |
+| raw `set_input(idx, v)` | `Assigner::set_at`, `set_input(name, v)` | typed; a value that must be converted is converted first (input_variance.md §6) |
+| `set_inputs` on coordinates | `set_inputs`, `Assigner::put`, `put_at` | an extern binding refuses a coordinate |
 | `coord_count` | `coord_count()` | returns how many inputs are coordinates (they come first in `input_names`); also derivable from `input_names` and `externs` |
-| `input_default_by_idx` | `input_default_at(idx)` | returns the value input `idx` starts with: an extern's declared default, `U64(0)` for a coordinate; `None` past the end |
-| `reset_inputs_from(coord_count)` | `reset_inputs()` | puts every non-coordinate input's default, whatever the input holds, compared with nothing, so it marks dependents not current as `set_input(default)` does; leaves cell-bound slots untouched, and a const's slot too, fixed until `init` (the raw state's `reset_inputs_from` resets a const's slot with the rest) |
-| `shared_cell(idx).is_none()` | `input_is_cell_bound(idx)` | returns whether input `idx` is bound to a shared cell |
+| `input_default_by_idx` | `input_default(name)` | returns the value the input starts with: an extern's declared default, `U64(0)` for a coordinate; `None` for a name that is not an input |
+| `reset_inputs_from(coord_count)` | `reset_inputs()` | puts every non-coordinate input's default, whatever the input holds, compared with nothing, so it marks dependents not current as `set_input(default)` does; leaves cell-bound slots untouched, and a const's slot too, fixed until `init` |
+| `shared_cell(idx).is_none()` | `input_is_cell_bound(name)` | returns whether the input is bound to a shared cell |
 | `node_buffer` for const capture; `cell_scope_snapshot`; `for_iteration(k, k, &[])` as a scratch copy | `fork() -> Box<dyn Kernel>` | see §4 |
 | `advance_broadcasts` | `publish_broadcasts()` | pulls every output a descendant asked a broadcast cell for, so descendants read current values |
 | `commit_write_throughs` | `commit_write_throughs()` | pulls each synthetic `__write_<name>` output and writes it through the parent's shared cell (Rule 2 write-through) |
-| `PullPlan` sealed by `Arc<PolydatProgram>` identity | `program_id() -> ProgramId`, on `Kernel` and on `KernelProgram` | see below |
+| `PullPlan` sealed by `Arc<PolydatProgram>` identity | an `Accessor` or `Assigner` holding the kernel; `program_id() -> ProgramId`, on `Kernel` and on `KernelProgram` | see below |
 | settle pulse: raw `set_input` on `cycle` to advance the generation | `set_inputs` then `invalidate_all` | |
 
-**Identity, not a program handle.** A compiled kernel's program is the
-kernel itself (`into_program` wraps it), so a borrowing
+**A binding, not a sealed plan.** A host's plan of pre-resolved positions
+is a binding: an `Accessor` or `Assigner` holds its kernel and the
+positions it resolved there, so its plan is applied to that kernel and no
+other, by type, with nothing compared per cycle. A binding reaches a fork
+of its kernel with `fork()`, which carries what was resolved. A host that
+caches bindings per program keys the cache on the identity:
+`program_id()` is equal for every kernel created from one program, for
+every fork, and for the `KernelProgram` itself, and it differs between any
+two programs, including one source compiled twice. A compiled kernel's
+program is the kernel itself (`into_program` wraps it), so a borrowing
 `program() -> Arc<dyn KernelProgram>` would clone the kernel on every call
-and could not serve as an identity. A host seals a plan against the
-identity instead: `program_id()` is equal for every kernel created from one
-program, for every fork, and for the `KernelProgram` itself, and it differs
-between any two programs, including one source compiled twice.
-`ScopeModule::program_on(engine)` returns the same `Arc` on every call, so a
-host seals once per module and engine, on
-`module.program_on(engine)?.program_id()`.
+and could not serve as an identity. `ScopeModule::program_on(engine)`
+returns the same `Arc` on every call, so a host keys once per module and
+engine, on `module.program_on(engine)?.program_id()`.
 
 **Positions agree.** A module's analysis program (`module.program()`)
 and its kernel on each of the four engines list inputs and outputs in the
-same order, so an index a host resolves on one is valid on the others
-(`a_module_s_program_and_its_kernels_agree_on_positions`).
+same order (`a_module_s_program_and_its_kernels_agree_on_positions`), so
+the program describes each kernel's layout. A position is still used
+only through a binding on the kernel it is applied to.
 
 ## 4. `fork`
 
@@ -168,7 +177,8 @@ four engines. An iteration binding the child refuses is returned as
 `KernelError::Write`.
 
 `propagate_inputs(parent, child)` writes each of the parent's inputs that has
-a value into the child's input of the same name with `set_input_at`. It
+a value into the child's input of the same name, by the typed write of
+`set_input`, resolved on the child. It
 skips the child's coordinates, which a host positions with `set_inputs`, and
 the child's cell-bound inputs, because writing one would publish into a
 register the scope shares. A value the child's declared input refuses is
@@ -202,8 +212,8 @@ a computed output pulls it.
 ## 7. Performance contract
 
 The per-cycle path is the purpose of this surface, so the surface is held to
-these costs: `input_value_at`, `set_input_at`, `pull_at`, `reset_inputs`,
-and `input_is_cell_bound` allocate nothing and do no name lookup;
+these costs: a binding's `set_at`, `put`, `put_at`, `read_at` and
+`pull_into`, and `reset_inputs`, allocate nothing and do no name lookup;
 `publish_broadcasts` does nothing on a kernel with no broadcast cells; and
 `fork` allocates the new state and nothing per cycle afterwards. The cone
 spectrum suite and the engine ladder measure the native engines this path

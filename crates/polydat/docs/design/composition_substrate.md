@@ -190,7 +190,7 @@ declared externs.
 writes, and each one invalidates exactly its own dependents
 ([runtime_model.md](runtime_model.md) R4). `set_inputs` writes
 exactly the slots whose `InputKind` is `Coordinate`;
-`set_input` and `set_input_at` write one named extern;
+`set_input`, and an `Assigner`'s `set_at`, write one named extern;
 `set_cursor` writes one cursor's `Ext` slot and its six scalar
 projections. Every slot not written, including externs from the
 outer scope and effectively-const bindings, keeps its
@@ -227,8 +227,8 @@ existence and contract of the external-write surface. Cross-tier
 writes, in which an inner-scope writer writes an outer scope's
 `shared` wire, are governed by S5's SharedCell write-through.**
 
-The typed-write entry points are `Kernel::set_input` and
-`set_input_at`, on all four engines (interpreter, closure
+The typed-write entry points are `Kernel::set_input` and an
+`Assigner`'s `set` and `set_at`, on all four engines (interpreter, closure
 tier, native, and pure native). The write rule is that the
 value must satisfy the slot's declared `PortType` or be `None`,
 which clears the slot to unset; nothing converts a value at the

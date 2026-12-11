@@ -21,9 +21,9 @@
 
 use polydat::ast::{PortType, Value};
 use polydat::compile::assembly::boundary_adapter;
-use polydat::convert::to_port;
+use polydat::convert::{ConvertRefusal, to_port};
 use polydat::dsl::compile::{CompileOptions, InputVariance, compile_polydat_kernel_with_options};
-use polydat::kernel::{WriteError, bind_under, propagate_inputs};
+use polydat::kernel::{RefusedValue, WriteError, bind_under, propagate_inputs};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
 /// The interpreter with cones off: every node runs its own body.
@@ -246,14 +246,15 @@ fn carried(value: &Value, wide: PortType) -> Value {
     }
 }
 
-/// The number a refusal holds for `value`: what a slot whose widest
+/// The value a refusal holds for `value`: the number a slot whose widest
 /// type is `wide` reads in the carrier, `u64` storage of a signed type
-/// by its bits.
-fn number(value: &Value, wide: PortType) -> i128 {
+/// by its bits, and a narrow float's bit pattern as that.
+fn number(value: &Value, wide: PortType) -> RefusedValue {
     match (value, wide) {
-        (Value::U64(bits), PortType::I64) => i128::from(*bits as i64),
-        (Value::U64(n), _) => i128::from(*n),
-        (Value::I64(n), _) => i128::from(*n),
+        (Value::U64(bits), PortType::I64) => RefusedValue::Integer(i128::from(*bits as i64)),
+        (Value::U64(bits), PortType::F64) => RefusedValue::Bits(*bits),
+        (Value::U64(n), _) => RefusedValue::Integer(i128::from(*n)),
+        (Value::I64(n), _) => RefusedValue::Integer(i128::from(*n)),
         other => panic!("not an integer carrier: {other:?}"),
     }
 }
@@ -271,11 +272,11 @@ fn a_write_to_a_narrow_input_takes_its_range_and_refuses_the_rest() {
             let Some(mut k) = build(&src, engine, None) else {
                 continue;
             };
-            let index = k.input_index("d").expect("an input");
             for by_index in [false, true] {
                 let write = |k: &mut dyn Kernel, v: Value| {
                     if by_index {
-                        k.set_input_at(index, v)
+                        polydat::kernel::Assigner::bind(k, &[], &[], &["d"])
+                            .and_then(|mut bound| bound.set_at(0, v))
                     } else {
                         k.set_input("d", v)
                     }
@@ -394,7 +395,7 @@ fn a_converter_refuses_a_carrier_that_does_not_fit_its_readers() {
                     let failure = pull(k.as_mut())
                         .expect_err(&format!("{about}: a value out of range was read"));
                     let expected = format!(
-                        "input 'd': cannot convert {} to {}: {reason}",
+                        "input 'd': out of range converting {} to {}: {reason}",
                         written.port_type(),
                         narrow.ty
                     );
@@ -436,7 +437,13 @@ fn to_port_refuses_a_carrier_out_of_range_in_the_adapter_s_words() {
         for (value, reason) in &narrow.refused {
             let err = to_port(value.clone(), narrow.ty)
                 .expect_err(&format!("{value:?} fits {}", narrow.ty));
-            assert_eq!(&err.reason, reason, "{value:?} to {}", narrow.ty);
+            assert_eq!(&err.reason(), reason, "{value:?} to {}", narrow.ty);
+            assert_eq!(
+                err.refusal,
+                ConvertRefusal::OutOfRange(number(value, narrow.wide)),
+                "{value:?} to {}",
+                narrow.ty
+            );
             assert_eq!(
                 (err.from, err.to),
                 (value.port_type(), narrow.ty),
@@ -499,7 +506,7 @@ fn a_binder_copy_into_a_narrow_input_is_held_to_its_range() {
     let out_of_range = WriteError::OutOfRange {
         slot: "limit".into(),
         expected: PortType::U8,
-        value: 256,
+        value: RefusedValue::Integer(256),
     };
     for parent_engine in pairing_engines() {
         for child_engine in pairing_engines() {
@@ -539,6 +546,137 @@ fn a_binder_copy_into_a_narrow_input_is_held_to_its_range() {
                     Value::U64(255),
                     "{pair}: after the refusal"
                 );
+            }
+        }
+    }
+}
+
+/// A binder's copy into an inferred input converts a parent's value of
+/// another type by the catalog, as `convert::to_port` does, and a number
+/// the conversion refuses for its range is `WriteError::OutOfRange`,
+/// holding the value as the parent holds it: an `i64` past a `u8`, and
+/// an `f64` an `f32` rounds to an infinity. One that fits is copied. By
+/// `bind_under` and by `propagate_inputs`, on every engine pair.
+#[test]
+fn a_binder_conversion_into_an_inferred_input_is_held_to_its_range() {
+    let cases = [
+        (
+            "u8",
+            "__u8_to_u64(d)",
+            "extern d: i64 = ",
+            ("255", Value::U64(255)),
+            ("300", RefusedValue::Integer(300)),
+        ),
+        (
+            "f32",
+            "__f32_to_f64(d)",
+            "extern d: f64 = ",
+            ("1.5", Value::F64(1.5)),
+            ("1e300", RefusedValue::Float(1e300)),
+        ),
+    ];
+    for (ty, read, parent_decl, (fits, read_back), (past, refused)) in cases {
+        let declared = PortType::from_keyword(ty).expect("a type");
+        let child_src = format!("extern d: {ty}\nout := {read}\n");
+        let child = |engine: Engine| {
+            let options = CompileOptions {
+                engine,
+                inferred_externs: vec!["d".to_string()],
+                ..CompileOptions::default()
+            };
+            compile_polydat_kernel_with_options(&child_src, &options, None)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"))
+        };
+        let parent = |engine: Engine, value: &str| {
+            build(&format!("{parent_decl}{value}\n"), engine, None)
+                .unwrap_or_else(|| panic!("{engine} builds"))
+        };
+        let out_of_range = WriteError::OutOfRange {
+            slot: "d".into(),
+            expected: declared,
+            value: refused.clone(),
+        };
+        for parent_engine in pairing_engines() {
+            for child_engine in pairing_engines() {
+                let pair = format!("{parent_engine} → {child_engine}, `d: {ty}`");
+                let in_range = parent(parent_engine, fits);
+                let mut bound =
+                    bind_under(in_range.as_ref(), child(child_engine).into_program(), &[])
+                        .unwrap_or_else(|e| panic!("{pair}: {e}"));
+                assert_eq!(bound.pull("out"), read_back, "{pair}");
+
+                let past_range = parent(parent_engine, past);
+                match bind_under(past_range.as_ref(), child(child_engine).into_program(), &[]) {
+                    Err(KernelError::Write(e)) => assert_eq!(e, out_of_range, "{pair}"),
+                    Err(e) => panic!("{pair}: {e}"),
+                    Ok(_) => panic!("{pair}: {past} was copied into a {ty} input"),
+                }
+                let mut own = child(child_engine);
+                propagate_inputs(in_range.as_ref(), own.as_mut())
+                    .unwrap_or_else(|e| panic!("{pair}: {e}"));
+                assert_eq!(
+                    propagate_inputs(past_range.as_ref(), own.as_mut()),
+                    Err(out_of_range.clone()),
+                    "{pair}"
+                );
+                assert_eq!(own.pull("out"), read_back, "{pair}: after the refusal");
+            }
+        }
+    }
+}
+
+/// A converter refuses a number its readers' type cannot hold in the
+/// form it was written, as `convert::to_port` does: an `f64` an `f32`
+/// rounds to an infinity, an `i64` past a `u8`, and text spelling
+/// either, each in the range refusal's words, on every engine.
+#[test]
+fn a_converter_refuses_a_number_out_of_range_in_the_form_written() {
+    let cases = [
+        (
+            PortType::F32,
+            "__f32_to_f64(d)",
+            vec![
+                (Value::F64(1e300), RefusedValue::Float(1e300)),
+                (
+                    Value::Str("-1e39".into()),
+                    RefusedValue::Text("-1e39".into()),
+                ),
+            ],
+        ),
+        (
+            PortType::U8,
+            "__u8_to_u64(d)",
+            vec![
+                (Value::I64(300), RefusedValue::Integer(300)),
+                (Value::I64(-1), RefusedValue::Integer(-1)),
+                (Value::Str("256".into()), RefusedValue::Text("256".into())),
+            ],
+        ),
+    ];
+    for (ty, read, written) in cases {
+        let src = format!("input cycle: u64\nextern d: dyn\nout := {read}\n");
+        for engine in engines() {
+            let Some(mut k) = build(&src, engine, None) else {
+                continue;
+            };
+            for (value, given) in &written {
+                let about = format!("{engine}: `d` read as {ty}, written {value:?}");
+                let want = to_port(value.clone(), ty).expect_err("out of range");
+                assert_eq!(
+                    want.refusal,
+                    ConvertRefusal::OutOfRange(given.clone()),
+                    "{about}"
+                );
+                k.set_input("d", value.clone())
+                    .unwrap_or_else(|e| panic!("{about}: {e}"));
+                let failure = pull(k.as_mut()).expect_err(&about);
+                let expected = format!(
+                    "input 'd': out of range converting {} to {ty}: {}",
+                    value.port_type(),
+                    given.reason(ty)
+                );
+                assert!(failure.contains(&expected), "{about}: {failure}");
+                assert_eq!(want.to_string(), expected["input 'd': ".len()..], "{about}");
             }
         }
     }

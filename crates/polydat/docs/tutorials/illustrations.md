@@ -201,14 +201,14 @@ let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
     n := mod(hash(cycle), 1000)             // u64
     p := unit_interval(hash(cycle))         // f64 in [0.0, 1.0)
     label := number_to_words(n)             // Str
-    is_big := u64_gt(n, 500)                // u64 (0 or 1)
+    is_big := u64_gt(n, 500)                // bool
 "#).unwrap();
 
 kernel.set_inputs(&[42]);
 match kernel.pull("n")      { Value::U64(_) => {}, _ => unreachable!() }
 match kernel.pull("p")      { Value::F64(_) => {}, _ => unreachable!() }
 match kernel.pull("label")  { Value::Str(_) => {}, _ => unreachable!() }
-match kernel.pull("is_big") { Value::U64(_) => {}, _ => unreachable!() }
+match kernel.pull("is_big") { Value::Bool(_) => {}, _ => unreachable!() }
 ```
 
 Connecting incompatible port types — e.g., feeding the u64 result of
@@ -218,10 +218,10 @@ native code generation: each Cranelift function signature follows the
 port types, so a type mistake cannot reach the generated native code.
 
 Note: polydat's comparison family (`u64_gt`, `u64_lt`, `f64_eq`, …)
-returns `u64` (0 or 1) rather than `Bool`. The `Bool` variant of
-`Value` exists and is used by `regex_match`, `random_bool`, `const_bool`,
-and a few others, but most comparison-driven workloads stay in u64 for
-fast-path math.
+returns a `Bool`, as `&&`, `||` and `regex_match` do. A `Bool` is
+carried as the word `0` or `1`, so it costs what a `u64` would in native
+code, and it widens to any number exactly where one is wanted:
+`(n > 500) + 1` is a `u64`.
 
 See [`examples/type_safety.rs`](../../examples/type_safety.rs).
 
@@ -654,7 +654,8 @@ let mut kernel = polydat::dsl::compile_polydat_kernel(r#"
     // Multi-arg, mixed-type composition.
     word := str_upper(number_to_words(mod(cycle, 10)))
 
-    // Inline conditional via select_u64(cond, then, else).
+    // Inline conditional via select_u64(cond, then, else): a `bool`
+    // condition builds its `select_u64_on_bool` form.
     bucket := select_u64(u64_lt(user_id, 500000), 0, 1)
 "#).unwrap();
 ```

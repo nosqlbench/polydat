@@ -168,13 +168,13 @@ pub struct SourceSchema {
     /// `range(start, end)` cursor; the `Extending*` variants declare a
     /// runtime-extending cursor under a wall-clock, count, or
     /// predicate policy. A host picks [`ExtendingRangeSourceFactory`]
-    /// for those, and `cursor_over_partitions` treats them as
+    /// for those, and `cursor_over_partitions_on` treats them as
     /// open-extent when it resolves an `over` clause.
     pub cursor_kind: CursorKind,
     /// Name of the kernel output that carries the
     /// partition-narrowing source (the `over <expr>` clause on
     /// the cursor declaration, cursor_partitions.md §7.2).
-    /// `cursor_over_partitions` pulls it and
+    /// `cursor_over_partitions_on` pulls it and
     /// resolves it through `cursor_partition::resolve_over` into the
     /// full partition list: a spec string or a `PartitionSpec`
     /// resolves against the cursor's extent, a `Partition` or a
@@ -188,7 +188,7 @@ pub struct SourceSchema {
     /// The partitions the `over` clause denotes, resolved by the
     /// compiler when the clause is a literal spec and the extent is
     /// known at build (engines.md §3.5). A host reads them
-    /// without evaluating anything; `cursor_over_partitions` returns
+    /// without evaluating anything; `cursor_over_partitions_on` returns
     /// them without a pull. `None` when the clause or the extent is
     /// only known at run time, or the cursor has no `over` clause.
     pub partitions: Option<Vec<crate::iteration::cursor_partition::Partition>>,
@@ -858,8 +858,12 @@ impl DataSource for ExtendingRangeSource {
 struct CursorTarget {
     /// The DataSource reader that provides values for this cursor.
     reader: Box<dyn DataSource>,
-    /// The Polydat input index where the cursor's ordinal is injected.
+    /// The Polydat input index of the cursor's ordinal, in the program
+    /// the cursors were found in: what an ordinal lease reports.
     input_index: usize,
+    /// The name of the cursor's ordinal input (`{source}__ordinal`):
+    /// what [`Cursors::bind`] binds on a kernel.
+    ordinal: String,
     /// Source name (for diagnostics).
     source_name: String,
     /// Stable process-independent identity used in ordinal packet stamps.
@@ -1024,6 +1028,7 @@ impl Cursors {
                     targets.push(CursorTarget {
                         reader: factory.create_reader(),
                         input_index: idx,
+                        ordinal: input_name.clone(),
                         source_name: source_name.to_string(),
                         stream_id,
                     });
@@ -1087,7 +1092,7 @@ impl Cursors {
     /// cursor is exhausted (no more data).
     ///
     /// After advancing, the new ordinals are written into a kernel with
-    /// [`Self::inject_into`], and the field projections are in
+    /// [`Self::inject`], and the field projections are in
     /// [`Self::last_items`].
     pub fn advance(&mut self) -> bool {
         for (i, target) in self.targets.iter_mut().enumerate() {
@@ -1102,23 +1107,44 @@ impl Cursors {
         true
     }
 
-    /// Write the current cursor ordinals into `kernel`, a kernel of the
-    /// program these cursors were found in, on any engine.
+    /// The targeted cursors' ordinal inputs on `kernel`, bound once, in
+    /// target order: the binding [`Self::inject`] writes the ordinals
+    /// through, on any engine. `kernel` is borrowed or owned, as for any
+    /// [`Assigner`](crate::kernel::Assigner), and is reached through the
+    /// binding to pull between injections.
     ///
-    /// Each cursor's ordinal is set at its input index through the typed
-    /// write ([`Kernel::set_input_at`](crate::kernel::Kernel::set_input_at)),
+    /// Each ordinal is resolved by its name on `kernel` itself, so the
+    /// binding writes only that kernel's inputs, whichever program the
+    /// cursors were found in. A kernel with no input of an ordinal's name
+    /// is [`WriteError::UnknownWire`](crate::kernel::WriteError::UnknownWire).
+    pub fn bind<K: crate::kernel::HeldKernel>(
+        &self,
+        kernel: K,
+    ) -> Result<crate::kernel::Assigner<K>, crate::kernel::WriteError> {
+        let names: Vec<&str> = self.targets.iter().map(|t| t.ordinal.as_str()).collect();
+        crate::kernel::Assigner::bind(kernel, &[], &[], &names)
+    }
+
+    /// Write the current cursor ordinals through `binding`, made by
+    /// [`Self::bind`] on these cursors.
+    ///
+    /// Each cursor's ordinal is set through the typed write (the one
+    /// rule of [`Kernel::set_input`](crate::kernel::Kernel::set_input)),
     /// so a slot that refuses a `u64` returns the write's error, with the
     /// ordinals before it written. Field projections are not written
     /// here; a host reads them from [`Self::last_items`].
-    pub fn inject_into(
+    ///
+    /// # Panics
+    ///
+    /// If `binding` binds fewer externs than these cursors target: it
+    /// was not made by [`Self::bind`] on them.
+    pub fn inject<K: crate::kernel::HeldKernel>(
         &self,
-        kernel: &mut dyn crate::kernel::Kernel,
+        binding: &mut crate::kernel::Assigner<K>,
     ) -> Result<(), crate::kernel::WriteError> {
-        for (i, target) in self.targets.iter().enumerate() {
-            if let Some(ref item) = self.last_items[i] {
-                kernel.set_input_at(target.input_index, crate::ast::Value::U64(item.ordinal))?;
-                // Field projections (e.g. base__vector) are the host's to
-                // write from `last_items()`; only the ordinal lands here.
+        for (position, item) in self.last_items.iter().enumerate() {
+            if let Some(item) = item {
+                binding.set_at(position, crate::ast::Value::U64(item.ordinal))?;
             }
         }
         Ok(())

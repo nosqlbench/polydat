@@ -374,7 +374,7 @@ fn a_const_cycle_and_a_failing_const_are_errors() {
 /// pull or after one, on every engine (native_scope_trees.md §6).
 #[test]
 fn lookup_answers_for_fixed_values_and_not_for_computed_outputs() {
-    use polydat::kernel::interp::{KernelLookup, Lookup};
+    use polydat::kernel::interp::KernelLookup;
     let src = "input cycle: u64\nextern n: u64 = 5\nfolded := 42\nconst c := n + 1\ncyc_dep := hash(cycle)\n";
     for engine in every_engine() {
         let mut k = compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));

@@ -65,7 +65,10 @@ use crate::ast::Value;
 /// just a list of phases — no comprehension at that level).
 #[derive(Clone, Debug, Default)]
 pub struct ScopeCoord {
-    /// The coordinates, in declaration order.
+    /// The coordinates, in declaration order, each the value its
+    /// declared type reads as, known by its variant: an `f32` or `f16`
+    /// coordinate is the `f64` holding its number, never its bit
+    /// pattern (type_system.md §2.3).
     pub vars: IndexMap<String, Value>,
 }
 

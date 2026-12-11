@@ -288,28 +288,14 @@ vec_int_to_json!(i64 i64, i16 i16, i8 i8);
 
 #[crate::polydat_node(category = Conversions)]
 fn __vec_f64_to_json(elems: &[f64]) -> Arc<serde_json::Value> {
-    let arr: Vec<serde_json::Value> = elems
-        .iter()
-        .map(|&v| {
-            serde_json::Value::Number(
-                serde_json::Number::from_f64(v)
-                    .unwrap_or_else(|| panic!("__vec_f64_to_json: non-finite element {v}")),
-            )
-        })
-        .collect();
+    let arr: Vec<serde_json::Value> = elems.iter().map(|&v| crate::ast::float_json(v)).collect();
     Arc::new(serde_json::Value::Array(arr))
 }
 #[crate::polydat_node(category = Conversions)]
 fn __vec_f16_to_json(elems: &[half::f16]) -> Arc<serde_json::Value> {
     let arr: Vec<serde_json::Value> = elems
         .iter()
-        .map(|&v| {
-            let f = v.to_f64();
-            serde_json::Value::Number(
-                serde_json::Number::from_f64(f)
-                    .unwrap_or_else(|| panic!("__vec_f16_to_json: non-finite element {f}")),
-            )
-        })
+        .map(|&v| crate::ast::float_json(v.to_f64()))
         .collect();
     Arc::new(serde_json::Value::Array(arr))
 }
@@ -333,28 +319,14 @@ vec_int_to_str!(i64 i64, i16 i16, i8 i8);
 
 #[crate::polydat_node(category = Conversions)]
 fn __vec_f64_to_str(elems: &[f64]) -> String {
-    let arr: Vec<serde_json::Value> = elems
-        .iter()
-        .map(|&v| {
-            serde_json::Value::Number(
-                serde_json::Number::from_f64(v)
-                    .unwrap_or_else(|| panic!("__vec_f64_to_str: non-finite element {v}")),
-            )
-        })
-        .collect();
+    let arr: Vec<serde_json::Value> = elems.iter().map(|&v| crate::ast::float_json(v)).collect();
     serde_json::Value::Array(arr).to_string()
 }
 #[crate::polydat_node(category = Conversions)]
 fn __vec_f16_to_str(elems: &[half::f16]) -> String {
     let arr: Vec<serde_json::Value> = elems
         .iter()
-        .map(|&v| {
-            let f = v.to_f64();
-            serde_json::Value::Number(
-                serde_json::Number::from_f64(f)
-                    .unwrap_or_else(|| panic!("__vec_f16_to_str: non-finite element {f}")),
-            )
-        })
+        .map(|&v| crate::ast::float_json(v.to_f64()))
         .collect();
     serde_json::Value::Array(arr).to_string()
 }

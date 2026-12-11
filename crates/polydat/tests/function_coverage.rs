@@ -91,6 +91,15 @@ fn eval_u64(k: &mut DiffKernel, cycle: u64) -> u64 {
     k.pull("out").as_u64()
 }
 
+/// The truth value of `out` at `cycle`, which must be a `bool`.
+fn eval_bool(k: &mut DiffKernel, cycle: u64) -> bool {
+    k.set_inputs(&[cycle]);
+    match k.pull("out") {
+        Value::Bool(b) => b,
+        other => panic!("expected a bool, got {other:?}"),
+    }
+}
+
 fn eval_f64(k: &mut DiffKernel, cycle: u64) -> f64 {
     k.set_inputs(&[cycle]);
     k.pull("out").as_f64()
@@ -464,9 +473,7 @@ fn fair_coin_distribution() {
     let mut ones = 0u64;
     let n = 10_000u64;
     for cycle in 0..n {
-        let v = eval_u64(&mut k, cycle);
-        assert!(v <= 1, "fair_coin produced {v}");
-        ones += v;
+        ones += u64::from(eval_bool(&mut k, cycle));
     }
     let pct = (ones as f64) / (n as f64) * 100.0;
     assert!(
@@ -481,7 +488,7 @@ fn unfair_coin_biased() {
     let mut ones = 0u64;
     let n = 10_000u64;
     for cycle in 0..n {
-        ones += eval_u64(&mut k, cycle);
+        ones += u64::from(eval_bool(&mut k, cycle));
     }
     let pct = (ones as f64) / (n as f64) * 100.0;
     assert!(
@@ -510,11 +517,11 @@ fn select_conditional() {
 #[test]
 fn n_of_exact() {
     let mut k = polydat("out := n_of(cycle, 3, 10)");
-    // Over each window of 10, exactly 3 should be 1
+    // Over each window of 10, exactly 3 should be true
     for window in 0..100 {
         let mut count = 0u64;
         for i in 0..10 {
-            count += eval_u64(&mut k, window * 10 + i);
+            count += u64::from(eval_bool(&mut k, window * 10 + i));
         }
         assert_eq!(count, 3, "window {window}: expected 3, got {count}");
     }
@@ -1704,7 +1711,7 @@ fn infix_bitwise_not() {
 
 #[test]
 fn infix_unary_neg() {
-    // -expr desugars to f64_sub(0.0, expr); inline to_f64 so types match
+    // -expr over a float desugars to f64_neg(expr)
     let mut k = polydat("out := -to_f64(cycle)");
     assert_eq!(eval_f64(&mut k, 5), -5.0);
 }
@@ -1750,7 +1757,7 @@ fn f64_mul_by_zero() {
 
 #[test]
 fn f64_add_negative() {
-    // -3.0 desugars through UnaryNeg to f64_sub(0.0, 3.0) producing a const -3.0 wire
+    // -3.0 desugars through UnaryNeg to f64_neg(3.0), folded to a const -3.0 wire
     let mut k = polydat("a := 5.0\nb := -3.0\nout := f64_add(a, b)");
     assert_eq!(eval_f64(&mut k, 0), 2.0);
 }

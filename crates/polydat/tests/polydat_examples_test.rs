@@ -217,7 +217,7 @@ fn weighted_selection_compiles() {
     let mut heads = 0u64;
     for cycle in 0..1000 {
         kernel.set_inputs(&[cycle]);
-        if kernel.pull_ref("coin").as_u64() == 1 {
+        if kernel.pull_ref("coin").as_bool() {
             heads += 1;
         }
         let color = kernel.pull_ref("color").to_display_string();

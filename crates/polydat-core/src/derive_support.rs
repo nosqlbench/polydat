@@ -481,6 +481,7 @@ impl_wire_vec!(i64, VecI64, VecI64);
 impl_wire_vec!(half::f16, VecF16, VecF16);
 impl_wire_vec!(i16, VecI16, VecI16);
 impl_wire_vec!(i8, VecI8, VecI8);
+impl_wire_vec!(Arc<str>, VecStr, VecStr);
 
 // ── Combinators ────────────────────────────────────────────────
 
@@ -782,6 +783,48 @@ impl<T> std::ops::DerefMut for Const<T> {
     }
 }
 
+/// A variadic run of signed or float wires, as a `#[polydat_node]` body
+/// reads it: `values: Variadic<'_, i64>` declares one `i64` port per
+/// argument, `Variadic<'_, f64>` one `f64` port, and the body sees the
+/// values read, in order, as a slice (`Deref<Target = [T]>`). The
+/// wrapper is the spelling, since `&[i64]` and `&[f64]` are the
+/// `vec_i64` and `vec_f64` vector wires; a run of `u64` wires is
+/// `&[u64]`.
+///
+/// On a compiled engine the slice is the step's slot words, read as
+/// the element in place ([`words_as_i64`], [`words_as_f64`]), as a
+/// `&[u64]` run is the words themselves: the node's `compiled_u64`
+/// closure and its slot kit build no list per call, at any arity.
+pub struct Variadic<'a, T>(pub &'a [T]);
+
+impl<T> std::ops::Deref for Variadic<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.0
+    }
+}
+
+/// Slot words read as the `i64`s they carry, in place: a compiled
+/// step's run of `i64` wires handed to a `Variadic<'_, i64>` body with
+/// no copy. An `i64` wire's slot holds the integer's two's-complement
+/// word.
+#[inline(always)]
+pub fn words_as_i64(words: &[u64]) -> &[i64] {
+    // SAFETY: `i64` has the size and alignment of `u64`, and every
+    // bit pattern is a valid `i64`; the slice borrows `words`.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<i64>(), words.len()) }
+}
+
+/// Slot words read as the `f64`s they carry, in place: a compiled
+/// step's run of `f64` wires handed to a `Variadic<'_, f64>` body with
+/// no copy. An `f64` wire's slot holds the float's bits.
+#[inline(always)]
+pub fn words_as_f64(words: &[u64]) -> &[f64] {
+    // SAFETY: `f64` has the size and alignment of `u64`, and every
+    // bit pattern is a valid `f64`; the slice borrows `words`.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<f64>(), words.len()) }
+}
+
 /// A polymorphic wire argument read together with the port type the
 /// node was built with for it, for a `#[polydat_node]` body that has
 /// to know what type its value is.
@@ -809,6 +852,11 @@ impl<T> std::ops::DerefMut for Const<T> {
 ///     input.port_type().to_string()
 /// }
 /// ```
+///
+/// It is also what a scope answers for a name
+/// ([`Lookup::lookup_declared`](crate::kernel::interp::Lookup::lookup_declared)):
+/// the value as the wire carries it, with the wire's declared type, so
+/// a reader decodes it by that type ([`Self::into_untyped`]).
 #[derive(Clone)]
 pub struct DeclaredValue {
     value: Value,
@@ -860,6 +908,23 @@ impl DeclaredValue {
     /// value as [`Value::to_display_string`] writes it.
     pub fn to_display_string(&self) -> String {
         self.value.to_display_string_as(self.declared)
+    }
+
+    /// The value as an untyped reader reads it (type_system.md §2.3):
+    /// an `f32` or `f16`, carried as its bit pattern in `Value::U64`, is
+    /// the `f64` holding its number, the catalog's exact widening
+    /// (`F32ToF64`, `F16ToF64`), and every other value is itself. This
+    /// is what a scope's name reads as in a comprehension's source or
+    /// predicate ([`Lookup`](crate::kernel::interp::Lookup)): `{w} > 1`
+    /// compares the number an `f32` `w` holds, not its bits.
+    pub fn into_untyped(self) -> Value {
+        match (self.declared, self.value) {
+            (PortType::F32, Value::U64(bits)) => Value::F64(f64::from(f32::from_bits(bits as u32))),
+            (PortType::F16, Value::U64(bits)) => {
+                Value::F64(half::f16::from_bits(bits as u16).to_f64())
+            }
+            (_, value) => value,
+        }
     }
 }
 
@@ -1229,6 +1294,11 @@ mod tests {
             PortType::VecF16 => Value::VecF16(SliceArc::from_vec(vec![half::f16::from_f32(0.5)])),
             PortType::VecI16 => Value::VecI16(SliceArc::from_vec(vec![-300i16, 300])),
             PortType::VecI8 => Value::VecI8(SliceArc::from_vec(vec![-8i8, 8])),
+            PortType::VecStr => Value::VecStr(SliceArc::from_vec(vec![
+                "a".into(),
+                "é\"b".into(),
+                "".into(),
+            ])),
             // A `Dyn` port carries a value of any type, as written.
             PortType::Dyn => Value::Str("any".into()),
             PortType::Forms | PortType::Fragment | PortType::AdmittedRows => {

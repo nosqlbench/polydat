@@ -1,0 +1,63 @@
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+  --> tests/ui/index_seal/a_slot_reads_no_kernel.rs:19:15
+   |
+19 |     let y = a.resolve_output("y").unwrap();
+   |               ^^^^^^^^^^^^^^ --- argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/compile/mod.rs
+   |
+   |     fn resolve_output(&self, _: crate::kernel::Seal, name: &str) -> Option<usize>;
+   |        ^^^^^^^^^^^^^^
+help: provide the argument
+   |
+19 |     let y = a.resolve_output(/* Seal */, "y").unwrap();
+   |                              +++++++++++
+
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+  --> tests/ui/index_seal/a_slot_reads_no_kernel.rs:20:15
+   |
+20 |     let _ = b.get_slot(y);
+   |               ^^^^^^^^ - argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/compile/mod.rs
+   |
+   |     fn get_slot(&self, _: crate::kernel::Seal, slot: usize) -> u64;
+   |        ^^^^^^^^
+help: provide the argument
+   |
+20 |     let _ = b.get_slot(/* Seal */, y);
+   |                        +++++++++++
+
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/index_seal/a_slot_reads_no_kernel.rs:21:15
+   |
+21 |     let _ = b.eval_for_slot(&[1, 2], y);
+   |               ^^^^^^^^^^^^^ ------- argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/compile/mod.rs
+   |
+   |     fn eval_for_slot(&mut self, _: crate::kernel::Seal, coords: &[u64], slot: usize) -> u64;
+   |        ^^^^^^^^^^^^^
+help: provide the argument
+   |
+21 |     let _ = b.eval_for_slot(/* Seal */, &[1, 2], y);
+   |                             +++++++++++
+
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+  --> tests/ui/index_seal/a_slot_reads_no_kernel.rs:22:15
+   |
+22 |     let _ = b.read_vec_f32(y);
+   |               ^^^^^^^^^^^^ - argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/compile/mod.rs
+   |
+   |     fn read_vec_f32(&self, _: crate::kernel::Seal, slot: usize) -> &[f32];
+   |        ^^^^^^^^^^^^
+help: provide the argument
+   |
+22 |     let _ = b.read_vec_f32(/* Seal */, y);
+   |                            +++++++++++

@@ -1616,6 +1616,7 @@ dependencies = [
  "data-encoding",
  "inventory",
  "md-5",
+ "paste",
  "polydat-core",
  "polydat-derive",
  "regex",

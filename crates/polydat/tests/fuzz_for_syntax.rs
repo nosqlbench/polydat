@@ -388,8 +388,18 @@ const UNION: usize = 5;
 const INDEXED: &[usize] = &[0, 1, 2, 5, 6, 9, 18, 19, 20, 22];
 
 /// `where` shapes: none, one comparison, two joined by `&&`, two by
-/// `||`, and a comparison against a wire of the enclosing scope.
-const PREDICATES: &[&str] = &["none", "cmp", "&&", "||", "against an outer wire"];
+/// `||`, a comparison against a wire of the enclosing scope, and a bare
+/// operand, an element or that wire alone or negated, read for its truth
+/// by the language's one rule (polydat_grammar.md §7.2) whatever its
+/// kind: a word, a number, a token typed `dyn`, a partition.
+const PREDICATES: &[&str] = &[
+    "none",
+    "cmp",
+    "&&",
+    "||",
+    "against an outer wire",
+    "a bare operand",
+];
 
 /// How the trailing modifiers chain. `w` is a `where` and `o` an
 /// `order`; a bracketed part is present when the `where` or `order`
@@ -1137,11 +1147,31 @@ impl Gen {
         }
     }
 
+    /// `{name}` or `!{name}` over one of `elems`, of any kind, or over
+    /// the wire `fzcap` of the enclosing scope where there is none: a
+    /// value read for its truth alone.
+    fn bare_operand(&mut self, elems: &[Elem]) -> String {
+        let name = if elems.is_empty() {
+            self.needs |= NEED_CAP;
+            "fzcap".to_string()
+        } else {
+            elems[self.rng.range(elems.len())].name.clone()
+        };
+        if self.rng.coin(50) {
+            format!("!{{{name}}}")
+        } else {
+            format!("{{{name}}}")
+        }
+    }
+
     /// The predicate of shape `shape` (an index into [`PREDICATES`],
     /// not 0) over `elems`.
     fn predicate(&mut self, shape: usize, elems: &[Elem]) -> String {
         if shape == 4 {
             return self.outer_comparison(elems);
+        }
+        if shape == 5 {
+            return self.bare_operand(elems);
         }
         let first = self.comparison(elems);
         match shape {
@@ -1184,7 +1214,7 @@ impl Gen {
                 } else if !self.rng.coin(40) {
                     1
                 } else {
-                    2 + self.rng.range(3)
+                    2 + self.rng.range(PREDICATES.len() - 2)
                 }
             }
         };

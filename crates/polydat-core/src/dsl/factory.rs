@@ -329,8 +329,8 @@ impl BuildContext {
 /// constraints are checked, then the factory's
 /// [`validate`](crate::dsl::factories::NodeFactory::validate), then its
 /// [`build`](crate::dsl::factories::NodeFactory::build). An overloaded
-/// `func` builds the form `wire_types` resolve it to
-/// ([`registry::resolve_call`]).
+/// `func` builds the form `wire_types` resolve it to, and is refused
+/// where the types have none ([`registry::resolve_call`]).
 pub fn build_node(
     ctx: &BuildContext,
     func: &str,
@@ -338,7 +338,7 @@ pub fn build_node(
     wire_types: &[crate::ast::PortType],
     consts: &[ConstArg],
 ) -> Result<Box<dyn PolydatNode>, String> {
-    let func = registry::resolve_call(func, wire_types);
+    let func = registry::resolve_call(func, wire_types)?;
     for factory in registry::factories() {
         // The signatures say which factory owns `func`; validation runs
         // before construction, so a constructor never sees a constant

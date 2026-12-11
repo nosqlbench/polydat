@@ -31,9 +31,10 @@
 //! - **Filter predicates evaluate against per-tuple scopes.**
 //!   A [`CompiledPredicate`] parses the predicate once and tests
 //!   each tuple: its boolean structure over the tuple's values
-//!   directly, and any richer sub-expression interpolated against
-//!   a `Layered` view of the scope and evaluated as a Polydat
-//!   expression, charged to the scope's ledger.
+//!   directly, and any richer sub-expression evaluated as a Polydat
+//!   expression over a `Layered` view of the scope, each whole
+//!   operand bound to the value it reads rather than written into
+//!   the text, charged to the scope's ledger.
 //!
 //! All three rest on the kernel's own primitives; this evaluator
 //! is the algebra-typed entry point to them.

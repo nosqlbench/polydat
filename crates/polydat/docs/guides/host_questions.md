@@ -73,12 +73,17 @@ construction. It does not exist yet.
 
 Its constants, and nothing computed per cycle. `Kernel::externs()`
 lists a child's externs with their declared types, and
-`input_value` says which of them hold a value:
+`input_value` says which of them hold a value. Under a parent that has
+computed nothing yet:
 
 ```text
 buckets: u64 holds: 16
 slot: u64 holds: nothing yet
 ```
+
+A child bound under a parent that has already pulled `slot` reads that
+pull, which the parent's cell holds, on every engine: the value of
+whichever cycle the parent last computed, not a fact of the scope.
 
 ## What if a host needs, at construction, a fact about a per-cycle value?
 

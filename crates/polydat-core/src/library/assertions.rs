@@ -85,6 +85,7 @@ impl AssertType {
             PortType::VecF16 => "assert_vec_f16",
             PortType::VecI16 => "assert_vec_i16",
             PortType::VecI8 => "assert_vec_i8",
+            PortType::VecStr => "assert_vec_str",
             PortType::Forms => "assert_forms",
             PortType::Fragment => "assert_fragment",
             PortType::AdmittedRows => "assert_admitted_rows",

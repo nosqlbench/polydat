@@ -113,9 +113,12 @@ Only two things are outside that rule:
 The compiled engines' implementation detail is exposed through a
 **subtrait**, not through hidden methods on `Kernel`. The three compiled
 engines lay a program out over one flat `u64` slot buffer (§6), and
-`SlotKernel: Kernel` exposes that layout: a slot index instead of an output
-name, a raw `u64` instead of a `Value`, and an evaluation that returns one
-word. `PolydatAssembler::compile_slots(engine)` returns a
+`SlotKernel: Kernel` exposes that layout: a raw `u64` instead of a `Value`,
+an evaluation that returns one word, and a borrow of a by-reference
+output's scratch. A slot itself is never in a host's hands: a `SlotReader`
+bound to the kernel resolves the outputs named on it to their slots and
+reads that kernel alone (§3.5, "An index is its kernel's, by type").
+`PolydatAssembler::compile_slots(engine)` returns a
 `Box<dyn SlotKernel>`, so a benchmark measuring a tier or a test asserting on
 the slot layout uses the extended surface without naming a kernel type, and
 the same box upcasts to `Box<dyn Kernel>` wherever the ordinary surface is
@@ -393,9 +396,15 @@ R1):
     the step would have, a by-reference value into a scratch entry the
     state owns (`compile::fold`), and a `None` into the `None` mask, which
     the kernel keeps for its life. A constant step is current for good and
-    is skipped in every provenance mode, as a current side channel is.
+    is skipped in every provenance mode, as a current side channel is. No
+    output's cone holds it (`Invalidation::without_constants`), so a read
+    of an output it reaches neither tests it nor counts it among the steps
+    that can fail: a read of a constant output runs no step and no failure
+    guard, whatever the constant's type and its node.
   - Pure native writes the slots the same way. A constant step is a fusion
-    unit of its own that no run list holds, so native code never runs it.
+    unit of its own that no run list holds, so native code never runs it,
+    and the code holds none of its instructions: a constant whose node
+    calls a helper does not put the program's code under the catch.
     It keeps no `None`: a constant whose value is `None` is refused at
     build (`KernelError::Refused`, naming the node), when a step a run runs
     reads it or the host can read it as an output, as a `None` a kit
@@ -737,8 +746,8 @@ The `Kernel` trait has the same meaning on all four engines:
   on `extern big: i64` reads back as `I64(-1)` on all four. Every door
   that writes an input holds the value so, by the same function: this
   write, a cursor's, a binder's copy, a write-through commit, and an
-  input's default at the build. `set_input_at` is the same write by
-  index. A const's slot is refused, on the trait and on a compiled
+  input's default at the build. An `Assigner`'s `set` and `set_at` are the
+  same write, to the externs it bound. A const's slot is refused, on the trait and on a compiled
   kernel's own `set_input` alike. An input whose type
   may vary is converted by a node in the program, placed at assembly and
   only when the host asks ([input_variance.md](input_variance.md)); the
@@ -759,8 +768,16 @@ The `Kernel` trait has the same meaning on all four engines:
   `Value::U64` and a register coordinate as one `Value::Reg128` under its
   declared lanes; on the compiled engines the flat form is the leading
   slots of the buffer, one per `u64` coordinate and two per register word
-  (§6, `Imm2`). `input_value_at` reports the same value on all four: a
+  (§6, `Imm2`). `input_value` reports the same value on all four: a
   `U64`, or the `Reg128` of the two limbs under the declared lanes.
+  `set_inputs` is positional, and is the one positional write the trait
+  keeps: its positions are the coordinates of this kernel's own program,
+  in declaration order, and nothing in it was resolved on another kernel,
+  so it is the program's contract and not an index a host carries
+  between kernels. A list ordered for another program writes wrong
+  values, as a value written under a wrong name would, but reaches only
+  this kernel's coordinates, whose types it cannot violate: a `u64`
+  coordinate holds any `u64`, and a register word any two limbs.
 - A coordinate is put alone through an `Assigner` bound to it: `put_at`
   takes a bound `u64` coordinate's position with a `u64`, and
   `put_register_at` a bound register coordinate's with a `Bits128`, both
@@ -797,6 +814,38 @@ The `Kernel` trait has the same meaning on all four engines:
   `fork()`, which forks the kernel and carries the references and plans to
   the fork, since a fork is of the same program by construction; a kernel
   the program creates is bound by name, which resolves on it.
+- **An index is its kernel's, by type.** A position among a kernel's
+  inputs or outputs is a number any kernel would take, and one resolved on
+  a kernel of one program names another input or output on a kernel of
+  another, often one of the same type, where a write is not even refused.
+  So no public method of a kernel takes one. The trait reads and writes an
+  input by name (`set_input`, `input_value`, `input_default`,
+  `input_is_cell_bound`) and reads an output by name (`pull`); a host that
+  wants no lookup per cycle binds the names once, in an `Assigner`
+  (`set_at`, `put_at`, `put_register_at`, `read_at`) or an `Accessor`
+  (`read_at`, `pull_into`), whose positions are the host's own order of
+  the names it bound and reach only the kernel the binding holds. A
+  reference's `index()` describes its input or output, and nothing public
+  takes it back. The reads and writes by position that the bindings, the
+  binder, the traversals and `init` use are the kernel's sealed hooks,
+  each taking the seal the plans take, so a host cannot call them
+  (`tests/ui/index_seal`). A compiled kernel's buffer slots are kept the
+  same way: the `SlotKernel` methods that resolve or take a slot are
+  sealed, and a test or a benchmark reads raw words and scratch borrows
+  through a `SlotReader` bound to the kernel (`word_at`, `register_at`,
+  `eval_for`, `vec_f32_at` and the other lanes). A binding costs nothing
+  per cycle over a bare index: it holds the indices the kernel resolved and
+  calls the hook a bare index called. The interpreter's evaluation state,
+  which writes a slot's register by a bare index without the typed write
+  rule, is crate-private (`PolydatKernel::state`, `state_ref`,
+  `PolydatProgram::create_state`): a host writes an interpreter kernel
+  through the trait, as any other. The provenance-scan state, which
+  invalidates by scanning every node's provenance mask where the
+  interpreter follows its dependent lists, exists only in
+  `polydat-core`'s test build, as what the dependent lists are measured
+  against (`provscan_tests::invalidation_strategies`): it holds no
+  program, so its read took one, which could be another kernel's, and a
+  host has nothing to gain from it that a kernel does not give.
 
   The alternatives were weighed and left: a branded lifetime (a brand
   `'id` made in a closure scope, as `ghost-cell` does) keeps the bare
@@ -838,7 +887,7 @@ The `Kernel` trait has the same meaning on all four engines:
   volatile step included. A cell another holder published to is taken as a
   pull takes it: a compiled engine refreshes its cells once, before any step
   of the read runs, and the interpreter reads a cell where it reaches a node
-  that reads it. Reading the same outputs with one `pull` or `pull_at`
+  that reads it. Reading the same outputs with one `pull` or `read_at`
   each is one read per output, so a volatile step two of them share runs
   once for each. An output outside the set is not evaluated. A node that
   fails in the cone of any output of the set fails the read with the
@@ -859,8 +908,8 @@ The `Kernel` trait has the same meaning on all four engines:
   | Closure tier, native | each output's slot and type; the union of the outputs' cones as one step order, each step once; whether a step of it can fail, with and without a `None` in the kernel | begins the round or the read once, walks the one order under one failure guard (or none, when no step of it can fail), and decodes each slot |
   | Pure native | each output's slot and type; the union of the outputs' fusion-unit cones as one unit list; the inputs those units read | begins the read once, checks the unset-extern count once, enters the program's function once with the list, and decodes each slot |
 
-  The pull-side guard of §4.2 belongs to the slot surface's
-  `eval_for_slot`; `pull`, `pull_at` and a read of a set do not consult it,
+  The pull-side guard of §4.2 belongs to the slot surface's `eval_for` (a
+  `SlotReader`'s); `pull`, `read_at` and a read of a set do not consult it,
   so a plan holds no provenance mask.
 - An `Assigner` carries a set of outputs beside its inputs when given one
   (`Assigner::bind(…)?.reading(&[names])?`), with the same `pull_into` and
@@ -868,16 +917,17 @@ The `Kernel` trait has the same meaning on all four engines:
   through one object. An `Accessor` and an `Assigner` each hold the kernel
   exclusively, so the two are not alive at once over one kernel; the set and
   its plan are a value either can carry, and neither needs a check at use.
-- A compiled kernel's slot surface (`SlotKernel`: `eval_at`,
-  `eval_for_slot`, `get_value`) and the trait drive one kernel by one
+- A compiled kernel's slot surface (`SlotKernel`'s `eval_at` and
+  `get_value`, a `SlotReader`'s `eval` and `eval_for`) and the trait drive
+  one kernel by one
   rule. A coordinate the slot surface writes is a put of that coordinate,
   made at once: the coordinates an `Assigner` put and no read has applied are
   applied first, since the write begins a read, and the record of the
   coordinates last put together takes the value written, so the trait
   neither applies the value it replaced again nor reports it
-  (`input_value_at`). After `set_inputs(&[1, 2])` and `eval_at(&[7])`,
+  (`input_value`). After `set_inputs(&[1, 2])` and `eval_at(&[7])`,
   coordinate 0 holds 7 and coordinate 1 holds 2, whatever is written or
-  read next. The guard of `eval_for_slot` (§4.2) counts every put since
+  read next. The guard of `eval_for` (§4.2) counts every put since
   every step last ran, however it was made: a put through an `Assigner`, an
   extern written, or a slot surface put of a coordinate the slot reads
   makes the next guarded read evaluate. `get_value` reads what the slot
@@ -943,7 +993,11 @@ The `Kernel` trait has the same meaning on all four engines:
   native segment, why (`NotNative`); and, by name, the region that produces
   each output. A node is named by the function it calls and by the names
   the program gave its outputs, and the nodes the compiler adds (a constant,
-  an input's port, a type adapter) are listed with the rest. The counts by
+  an input's port, a type adapter) are listed with the rest. A free widening
+  ([type_system.md](type_system.md) §6.1), such as a comparison's `bool`
+  read by a `u64` port, is no node, so no region lists it: its reader reads
+  the producer's slot, or on the interpreter its `Value` in the port's
+  carrier, and `explain`'s `types` phase reports it. The counts by
   kind are `plan`'s. The interpreter's regions are its program's nodes, a
   cone being a native segment of the nodes it fused; the closures engine's
   are one closure step per node; the native engine's are its segments and
@@ -1010,7 +1064,7 @@ clean flag for each compiled step. `set_inputs` marks the dependent steps of
 every coordinate it writes dirty, with no comparison against the value
 replaced, and the kernel applies the coordinates once per `set_inputs`: a
 write of something else, or an `eval` with nothing written, puts none of
-them. A write of the slot surface (`eval_at`, `eval_for_slot`) is a put of
+them. A write of the slot surface (`eval_at`, a `SlotReader`'s `eval_for`) is a put of
 each coordinate it writes, marked the same way (§3.5). A reset
 (`reset_inputs`) is a put of each extern's default, also compared with
 nothing. Evaluation skips clean steps inside an otherwise-entered cone. The
@@ -1028,7 +1082,7 @@ explicit-write semantics, and spares the comparison.
 Every compiled kernel with a pull-side guard (the `Pull` and `PushPull` modes,
 on the closure tier, P3, and pure native alike) stores an exact `ProvMask` for every output slot and a multi-word
 changed-input mask, both from one computation (`compile::slot_provenance`).
-The guard belongs to the slot surface's `eval_for_slot` (§3.5). The mask
+The guard belongs to the slot surface's `eval_for` (§3.5). The mask
 holds the coordinates the slot surface put since every step last ran, and
 a flag beside it holds that something the mask does not name changed since:
 an extern or a cell's value, a coordinate an `Assigner` put, a volatile
@@ -1043,7 +1097,7 @@ until the outputs it reaches have been read. The mask grows a word per
 sixty-four input slots, so a program's input count is not bounded by the
 guard.
 
-The trait's reads (`pull`, `pull_at`, a read of a set) do not consult the
+The trait's reads (`pull`, a binding's `read_at`, a read of a set) do not consult the
 guard, so the puts of an `Assigner` keep no mask: such a put raises the
 flag, one store, and its per-cycle path maintains no changed-input mask.
 
@@ -1186,6 +1240,13 @@ slots:
   that domain the step calls the node's own kit, so the node alone
   decides what happens there, including the edge behaviour of its own rule.
 - `f16` and the 128-bit types are always slot calls.
+
+A widening whose carrier word is the same in both types (`bool` to any
+integer, `u8` to `u64`, `u32` to `i64`) is no conversion at all where the
+assembler wires it: the reader reads the producer's slot
+([type_system.md](type_system.md) §6.1). A node of the conversion appears
+only where a program names one, as `x as u64` does, and then runs as a
+slot copy on the closure tier and a load and store in native code.
 
 A lowering must also never execute an instruction that traps in hardware.
 A node's failure is a panic, which the engine catches and attributes

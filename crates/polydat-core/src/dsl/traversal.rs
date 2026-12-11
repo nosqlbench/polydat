@@ -486,8 +486,8 @@ pub fn element_types(
 
 /// The type of each value a source yields when the source is a
 /// reference to a wire of type `ty` (comprehension_forms.md §3.1.2): a
-/// scalar is itself, a float vector's lanes are `f64`, and an integer
-/// vector's are `i64`. A `json` wire yields the elements of an array,
+/// scalar is itself, a float vector's lanes are `f64`, an integer
+/// vector's are `i64`, and a list of strings' elements are `str`. A `json` wire yields the elements of an array,
 /// each a `json` value, or the value whole, so its element is `json`.
 /// A string yields its tokens, each typed as it is read, a number as a
 /// number and a word as a string, so its element is `dyn`
@@ -509,6 +509,7 @@ pub fn reference_element(ty: PortType) -> Option<PortType> {
         PortType::VecI8 | PortType::VecI16 | PortType::VecI32 | PortType::VecI64 => {
             Some(PortType::I64)
         }
+        PortType::VecStr => Some(PortType::Str),
         PortType::Str => Some(PortType::Dyn),
         _ => None,
     }

@@ -529,9 +529,9 @@ fn cursor_projection_wires_into_downstream_nodes() {
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
     // Set the source projection input (r__ordinal) to 21
-    if let Some(idx) = kernel.program().find_input("r__ordinal") {
-        kernel.state().set_input(idx, Value::U64(21));
-    }
+    kernel
+        .set_input("r__ordinal", Value::U64(21))
+        .expect("the cursor's ordinal is a u64 extern");
     kernel.set_inputs(&[0]); // cycle = 0
     let doubled = kernel.pull_ref("doubled").as_u64();
     assert_eq!(doubled, 42); // 21 + 21
@@ -574,9 +574,9 @@ fn cursor_projection_feeds_function_call() {
         id := hash(r.ordinal)
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    if let Some(idx) = kernel.program().find_input("r__ordinal") {
-        kernel.state().set_input(idx, Value::U64(42));
-    }
+    kernel
+        .set_input("r__ordinal", Value::U64(42))
+        .expect("the cursor's ordinal is a u64 extern");
     kernel.set_inputs(&[0]);
     let id = kernel.pull_ref("id").as_u64();
     // hash(42) should produce a deterministic non-zero value

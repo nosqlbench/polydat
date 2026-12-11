@@ -23,7 +23,6 @@ use crate::kernel::Kernel;
 
 /// A name as a scope resolves it in `kernel`, whatever its engine.
 fn lookup(kernel: &dyn Kernel, name: &str) -> Option<Value> {
-    use crate::kernel::interp::Lookup as _;
     crate::kernel::interp::KernelLookup::new(kernel).lookup(name)
 }
 

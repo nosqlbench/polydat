@@ -23,10 +23,11 @@
 //! `OneOfWeighted` rides the `#[poly_const]` setup pattern, parsing
 //! the spec once into a cached `WeightedTable`.
 
-use polydat::ast::Value;
 #[cfg(test)]
-use polydat::ast::{PolydatNode, PortType};
+use polydat::ast::PolydatNode;
+use polydat::ast::{PortType, Value};
 use polydat::derive_support::PolydatSetup;
+use polydat::dsl::registry::{Overload, OverloadForm};
 
 /// Convert a u64 hash to a value in the unit interval [0.0, 1.0).
 ///
@@ -40,34 +41,39 @@ fn hash_to_unit(v: u64) -> f64 {
 // FairCoin: 50/50 binary outcome from a hashed input.
 // ---------------------------------------------------------------------------
 
-/// Fair coin flip: returns 0 or 1 with 50/50 probability.
+/// Fair coin flip: `true` or `false` with 50/50 probability.
 ///
-/// Signature: `fair_coin(input: u64) -> u64`
+/// Signature: `fair_coin(input: u64) -> bool`
 ///
-/// Equivalent to `mod(hash(input), 2)`. Use when you need a simple
-/// binary decision with equal weight — for example, choosing between
-/// two data centers or two code paths during workload modeling.
+/// `true` exactly where `mod(hash(input), 2)` is `1`. Use when you need
+/// a simple binary decision with equal weight — for example, choosing
+/// between two data centers or two code paths during workload
+/// modeling. The answer is a truth value: it reads as written under
+/// `!`, `&&`, `||`, `if` and `select`, and as `1` or `0` where a number
+/// is wanted, through the catalog's exact widening (`sum` over coins
+/// counts them).
 ///
 /// Deterministic: the same input always produces the same output.
 ///
 /// JIT level: P3 (`JitOp::FairCoin`, inlined SplitMix + mask).
 #[polydat::polydat_node(category = Probability)]
-fn fair_coin(input: u64) -> u64 {
+fn fair_coin(input: u64) -> bool {
     let h = crate::hash::splitmix64_u64(input);
-    h & 1
+    h & 1 == 1
 }
 
 // ---------------------------------------------------------------------------
 // UnfairCoin: biased binary outcome from a hashed input.
 // ---------------------------------------------------------------------------
 
-/// Unfair coin flip: returns 1 with probability `p`, else 0.
+/// Unfair coin flip: `true` with probability `p`, else `false`.
 ///
-/// Signature: `unfair_coin(input: u64, p: f64) -> u64`
+/// Signature: `unfair_coin(input: u64, p: f64) -> bool`
 ///
 /// The `p` parameter is an init-time constant in [0.0, 1.0]. The input
 /// is hashed to a unit interval and compared against `p`: if the hashed
-/// value is less than `p`, the output is 1; otherwise 0.
+/// value is less than `p`, the output is `true`; otherwise `false`. The
+/// answer is a truth value, as `fair_coin`'s is.
 ///
 /// Use for modeling probabilistic events: error injection rates,
 /// cache miss ratios, slow-path probability. Compose with `select()`
@@ -85,28 +91,35 @@ fn fair_coin(input: u64) -> u64 {
 ///
 /// JIT level: P3 (`JitOp::UnfairCoinConst`).
 #[polydat::polydat_node(category = Probability)]
-fn unfair_coin(input: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] p: Const<f64>) -> u64 {
+fn unfair_coin(input: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] p: Const<f64>) -> bool {
     // The range is declared, so the factory refuses a bad `p` when the
     // node is built and names the parameter, as `chance` does. A panic
     // here would fire only on engines that run this body and not on
     // one that lowers past it, so the same program would answer garbage
     // through a cone and be refused elsewhere.
     let h = crate::hash::splitmix64_u64(input);
-    let unit = hash_to_unit(h);
-    if unit < *p { 1 } else { 0 }
+    hash_to_unit(h) < *p
 }
 
 // ---------------------------------------------------------------------------
 // Select: 3-way conditional selection between two u64 values.
 // ---------------------------------------------------------------------------
 
-/// Binary conditional selection: returns `if_true` when `cond != 0`, else `if_false`.
+/// `select(cond, if_true, if_false)` over an unsigned integer condition:
+/// `if_true` when `cond != 0`, else `if_false`. The first form of
+/// `select`.
 ///
 /// Signature: `select(cond: u64, if_true: u64, if_false: u64) -> u64`
 ///
+/// `select` is a name overloaded on its condition's type
+/// (polydat_grammar.md §18.1): this form takes an unsigned integer, and
+/// `select_on_bool` a `bool`, such as `unfair_coin`'s, `n_of`'s or a
+/// comparison's. A call builds the form its condition reaches as
+/// written, so neither condition is converted first.
+///
 /// Three wire inputs. All inputs are always evaluated (no short-circuit)
 /// because Polydat is a DAG, not a control flow graph. Use to pick between
-/// two pre-computed alternatives based on a boolean signal:
+/// two pre-computed alternatives based on a signal:
 ///
 /// ```polydat
 /// latency := select(is_slow, slow_latency, fast_latency)
@@ -117,8 +130,33 @@ fn unfair_coin(input: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] p: Con
 ///
 /// JIT level: P3 (`JitOp::SelectU64`, a native conditional select).
 #[polydat::polydat_node(category = Probability)]
-fn select(cond: u64, if_true: u64, if_false: u64) -> u64 {
+fn select_on_u64(cond: u64, if_true: u64, if_false: u64) -> u64 {
     if cond != 0 { if_true } else { if_false }
+}
+
+/// `select(cond, if_true, if_false)` over a `bool` condition: `if_true`
+/// when `cond` is true, else `if_false`.
+///
+/// Signature: `select(cond: bool, if_true: u64, if_false: u64) -> u64`
+///
+/// The form of `select` a `bool` condition builds: `unfair_coin`,
+/// `n_of`, `fair_coin` and a comparison reach it as written.
+///
+/// JIT level: P3 (`JitOp::SelectU64`, a native conditional select: a
+/// `bool` is carried as the word `0` or `1`).
+#[polydat::polydat_node(category = Probability)]
+fn select_on_bool(cond: bool, if_true: u64, if_false: u64) -> u64 {
+    if cond { if_true } else { if_false }
+}
+
+polydat::inventory::submit! {
+    Overload::new(
+        "select",
+        &[
+            OverloadForm::new(&[PortType::U64, PortType::U64, PortType::U64], "select_on_u64"),
+            OverloadForm::new(&[PortType::Bool, PortType::U64, PortType::U64], "select_on_bool"),
+        ],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -159,11 +197,12 @@ fn chance(input: u64, #[constraint(RangeF64 { min: 0.0, max: 1.0 })] p: Const<f6
 
 /// N-of-M deterministic fractional selection.
 ///
-/// Signature: `n_of(input: u64, n: u64, m: u64) -> u64`
+/// Signature: `n_of(input: u64, n: u64, m: u64) -> bool`
 ///
-/// Returns 1 for exactly `n` out of every `m` consecutive inputs, 0
+/// `true` for exactly `n` out of every `m` consecutive inputs, `false`
 /// otherwise. Which specific inputs are selected within each window
 /// is determined by hashing, so the pattern is not simply "first n".
+/// The answer is a truth value, as `fair_coin`'s is.
 ///
 /// This differs from `unfair_coin(input, n/m)`: unfair_coin is
 /// probabilistic (each input independently has probability n/m),
@@ -196,7 +235,7 @@ fn n_of(
     input: u64,
     n: Const<u64>,
     #[constraint(RangeU64 { min: 1, max: 65536 })] m: Const<u64>,
-) -> u64 {
+) -> bool {
     // Both rules are declared and both are checked when the node is
     // built: `m` non-zero by the per-parameter constraint above, and
     // `n <= m` by `n_of_validate`, which a per-parameter constraint
@@ -204,10 +243,10 @@ fn n_of(
     //
     // A panic here would fire on the interpreter and the closure tier
     // and not at all on the native tier, where the body is never run,
-    // so `n_of(cycle, 9, 3)` would return 1 there rather than fail. A
+    // so `n_of(cycle, 9, 3)` would answer `true` there rather than fail. A
     // rule a body states is only as reliable as the body's chance of
     // running.
-    n_of_m_eval(input, *n, *m)
+    n_of_m_eval(input, *n, *m) == 1
 }
 
 /// `n_of`'s relation between its two constants. Node-level because no
@@ -467,15 +506,15 @@ mod tests {
     // --- FairCoin ---
 
     #[test]
-    fn fair_coin_returns_0_or_1() {
+    fn fair_coin_returns_a_bool() {
         let node = FairCoin::new();
         let mut out = [Value::None];
         for i in 0..100u64 {
             node.eval(&[Value::U64(i)], &mut out);
-            let v = out[0].as_u64();
             assert!(
-                v == 0 || v == 1,
-                "fair_coin({i}) returned {v}, expected 0 or 1"
+                matches!(out[0], Value::Bool(_)),
+                "fair_coin({i}) returned {:?}, expected a bool",
+                out[0]
             );
         }
     }
@@ -487,7 +526,7 @@ mod tests {
         let mut out2 = [Value::None];
         node.eval(&[Value::U64(42)], &mut out1);
         node.eval(&[Value::U64(42)], &mut out2);
-        assert_eq!(out1[0].as_u64(), out2[0].as_u64());
+        assert_eq!(out1[0].as_bool(), out2[0].as_bool());
     }
 
     #[test]
@@ -498,7 +537,7 @@ mod tests {
         let n = 10_000u64;
         for i in 0..n {
             node.eval(&[Value::U64(i)], &mut out);
-            ones += out[0].as_u64();
+            ones += u64::from(out[0].as_bool());
         }
         // Expect roughly 50%, allow 45-55% range
         let ratio = ones as f64 / n as f64;
@@ -517,38 +556,38 @@ mod tests {
         compiled(&inputs, &mut outputs);
         assert!(outputs[0] == 0 || outputs[0] == 1);
 
-        // Should match eval
+        // Should match eval: a `bool` is carried as the word 0 or 1.
         let mut eval_out = [Value::None];
         node.eval(&[Value::U64(42)], &mut eval_out);
-        assert_eq!(outputs[0], eval_out[0].as_u64());
+        assert_eq!(outputs[0], u64::from(eval_out[0].as_bool()));
     }
 
     // --- UnfairCoin ---
 
     #[test]
-    fn unfair_coin_always_0_when_p_is_0() {
+    fn unfair_coin_always_false_when_p_is_0() {
         let node = UnfairCoin::new(0.0);
         let mut out = [Value::None];
         for i in 0..100u64 {
             node.eval(&[Value::U64(i)], &mut out);
             assert_eq!(
-                out[0].as_u64(),
-                0,
-                "unfair_coin(p=0.0) should always return 0"
+                out[0],
+                Value::Bool(false),
+                "unfair_coin(p=0.0) should always return false"
             );
         }
     }
 
     #[test]
-    fn unfair_coin_always_1_when_p_is_1() {
+    fn unfair_coin_always_true_when_p_is_1() {
         let node = UnfairCoin::new(1.0);
         let mut out = [Value::None];
         for i in 0..100u64 {
             node.eval(&[Value::U64(i)], &mut out);
             assert_eq!(
-                out[0].as_u64(),
-                1,
-                "unfair_coin(p=1.0) should always return 1"
+                out[0],
+                Value::Bool(true),
+                "unfair_coin(p=1.0) should always return true"
             );
         }
     }
@@ -561,7 +600,7 @@ mod tests {
         let n = 10_000u64;
         for i in 0..n {
             node.eval(&[Value::U64(i)], &mut out);
-            ones += out[0].as_u64();
+            ones += u64::from(out[0].as_bool());
         }
         let ratio = ones as f64 / n as f64;
         assert!(
@@ -581,7 +620,7 @@ mod tests {
 
         let mut eval_out = [Value::None];
         node.eval(&[Value::U64(42)], &mut eval_out);
-        assert_eq!(outputs[0], eval_out[0].as_u64());
+        assert_eq!(outputs[0], u64::from(eval_out[0].as_bool()));
     }
 
     /// The declared `RangeF64` is refused where the node is built, so
@@ -601,7 +640,7 @@ mod tests {
 
     #[test]
     fn select_true_branch() {
-        let node = Select::new();
+        let node = SelectOnU64::new();
         let mut out = [Value::None];
         node.eval(&[Value::U64(1), Value::U64(100), Value::U64(200)], &mut out);
         assert_eq!(out[0].as_u64(), 100);
@@ -609,7 +648,7 @@ mod tests {
 
     #[test]
     fn select_false_branch() {
-        let node = Select::new();
+        let node = SelectOnU64::new();
         let mut out = [Value::None];
         node.eval(&[Value::U64(0), Value::U64(100), Value::U64(200)], &mut out);
         assert_eq!(out[0].as_u64(), 200);
@@ -617,7 +656,7 @@ mod tests {
 
     #[test]
     fn select_nonzero_is_true() {
-        let node = Select::new();
+        let node = SelectOnU64::new();
         let mut out = [Value::None];
         // Any nonzero value is truthy
         node.eval(&[Value::U64(999), Value::U64(10), Value::U64(20)], &mut out);
@@ -626,7 +665,7 @@ mod tests {
 
     #[test]
     fn select_compiled_u64() {
-        let node = Select::new();
+        let node = SelectOnU64::new();
         let compiled = node.compiled_u64().expect("should have compiled_u64");
         let mut outputs = [0u64];
 
@@ -635,6 +674,37 @@ mod tests {
 
         compiled(&[0, 100, 200], &mut outputs);
         assert_eq!(outputs[0], 200);
+    }
+
+    /// The `bool` form picks by the condition's truth.
+    #[test]
+    fn select_on_bool_picks_by_its_condition() {
+        let node = SelectOnBool::new();
+        let mut out = [Value::None];
+        node.eval(
+            &[Value::Bool(true), Value::U64(100), Value::U64(200)],
+            &mut out,
+        );
+        assert_eq!(out[0].as_u64(), 100);
+        node.eval(
+            &[Value::Bool(false), Value::U64(100), Value::U64(200)],
+            &mut out,
+        );
+        assert_eq!(out[0].as_u64(), 200);
+    }
+
+    /// `select` builds the form its condition reaches as written: an
+    /// unsigned integer the `_on_u64` form, a `bool` (a coin, `n_of`, a
+    /// comparison) the `_on_bool` form, with no conversion between.
+    #[test]
+    fn select_resolves_by_its_condition() {
+        use polydat::dsl::registry::resolve_call;
+        let u = PortType::U64;
+        assert_eq!(resolve_call("select", &[u, u, u]), Ok("select_on_u64"));
+        assert_eq!(
+            resolve_call("select", &[PortType::Bool, u, u]),
+            Ok("select_on_bool")
+        );
     }
 
     // --- Chance ---
@@ -703,7 +773,7 @@ mod tests {
             for pos in 0..10u64 {
                 let input = window * 10 + pos;
                 node.eval(&[Value::U64(input)], &mut out);
-                count += out[0].as_u64();
+                count += u64::from(out[0].as_bool());
             }
             assert_eq!(
                 count, 3,
@@ -718,7 +788,11 @@ mod tests {
         let mut out = [Value::None];
         for i in 0..20u64 {
             node.eval(&[Value::U64(i)], &mut out);
-            assert_eq!(out[0].as_u64(), 1, "n_of(5, 5) should always return 1");
+            assert_eq!(
+                out[0],
+                Value::Bool(true),
+                "n_of(5, 5) should always be true"
+            );
         }
     }
 
@@ -728,7 +802,11 @@ mod tests {
         let mut out = [Value::None];
         for i in 0..20u64 {
             node.eval(&[Value::U64(i)], &mut out);
-            assert_eq!(out[0].as_u64(), 0, "n_of(0, 5) should always return 0");
+            assert_eq!(
+                out[0],
+                Value::Bool(false),
+                "n_of(0, 5) should always be false"
+            );
         }
     }
 
@@ -740,7 +818,7 @@ mod tests {
         for i in 0..50u64 {
             node.eval(&[Value::U64(i)], &mut out1);
             node.eval(&[Value::U64(i)], &mut out2);
-            assert_eq!(out1[0].as_u64(), out2[0].as_u64());
+            assert_eq!(out1[0].as_bool(), out2[0].as_bool());
         }
     }
 
@@ -759,7 +837,7 @@ mod tests {
 
             assert_eq!(
                 c_out[0],
-                e_out[0].as_u64(),
+                u64::from(e_out[0].as_bool()),
                 "compiled/eval mismatch at input {i}"
             );
         }
@@ -780,7 +858,7 @@ mod tests {
             for pos in 0..10u64 {
                 let input = window * 10 + pos;
                 node.eval(&[Value::U64(input)], &mut out);
-                if out[0].as_u64() == 1 {
+                if out[0].as_bool() {
                     selected_positions.push(pos);
                 }
             }
@@ -1128,13 +1206,11 @@ mod tests {
         );
         asm.add_output("greeting", WireRef::node("greeting"));
 
-        let kernel = asm.compile().unwrap();
-        let program = kernel.into_program();
-        let mut state = program.create_state();
+        let mut kernel = asm.compile().unwrap();
 
         // Before any capture: input is None → should get fallback
-        state.set_inputs(&[0]);
-        let val = state.pull(&program, "greeting");
+        kernel.set_inputs(&[0]);
+        let val = kernel.pull_ref("greeting");
         assert_eq!(
             val.to_display_string(),
             "anonymous",
@@ -1143,9 +1219,10 @@ mod tests {
         );
 
         // Set the capture input
-        let input_idx = program.find_input("captured_name").unwrap();
-        state.set_input(input_idx, Value::Str("alice".into()));
-        let val = state.pull(&program, "greeting");
+        kernel
+            .set_input("captured_name", Value::Str("alice".into()))
+            .expect("a str extern");
+        let val = kernel.pull_ref("greeting");
         assert_eq!(
             val.to_display_string(),
             "alice",
@@ -1154,8 +1231,8 @@ mod tests {
         );
 
         // Reset captures → back to None → fallback again
-        state.reset_inputs_from(program.coord_count());
-        let val = state.pull(&program, "greeting");
+        polydat::Kernel::reset_inputs(&mut kernel);
+        let val = kernel.pull_ref("greeting");
         assert_eq!(
             val.to_display_string(),
             "anonymous",

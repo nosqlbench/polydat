@@ -1,60 +1,120 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Comparison and selection nodes.
+//! Comparison, logic and selection nodes.
 //!
-//! Two families:
+//! - **Comparison** (`u64_eq`, `u64_lt`, `i64_lt`, `f64_lt`, `str_eq`,
+//!   …): two-input nodes that answer a `bool`. The DSL's `==`, `!=`,
+//!   `<`, `>`, `<=`, `>=` infix operators desugar to these, the `str_*`,
+//!   `f64_*`, `i64_*` or `u64_*` form by the operands' types
+//!   (polydat_grammar.md §6.2, §7). A `bool` is carried as the word `0` or
+//!   `1`, so native code compares exactly as it would for an integer
+//!   answer, and a `bool` reaches a number's port through the catalog's
+//!   exact widening (type_system.md §1.4).
 //!
-//! - **Comparison** (`u64_eq`, `u64_lt`, `f64_lt`, …): two-input
-//!   nodes that produce a u64 truth value (0 or 1). The DSL's
-//!   `==`, `!=`, `<`, `>`, `<=`, `>=` infix operators desugar to
-//!   these — type-aware dispatch in `compile_binding` picks the
-//!   `u64_*` or `f64_*` variant based on operand types.
+//! - **Truth** (`truth`): a value of any type read by the language's
+//!   one truth rule (polydat_grammar.md §7.2), as a `bool`. `if`, `&&`,
+//!   `||` and `!` read an operand that is not an integer, a `bool` or a
+//!   float through it.
 //!
-//! - **Selection** (`select_u64`, `select_f64`): three-input nodes
-//!   that pick between two operand values based on a u64 condition
-//!   (any nonzero → first arg, zero → second). Used to desugar
-//!   `if(cond, a, b)` once the compiler knows the result type.
-//!   Both branches always evaluate — no short-circuit. JIT level:
-//!   P3 (`JitOp::SelectU64` / `SelectF64`, a native conditional
-//!   select).
+//! - **Logic** (`bool_and`, `bool_or`, `bool_xor`, `bool_eq`,
+//!   `bool_not`): the logical operators over `bool`s. `&&`, `||`, and
+//!   `!` over a `bool` desugar to them, as do `&`, `|`, `^`, `==` and
+//!   `!=` between two `bool`s. Native code runs each as the one
+//!   integer instruction it is on the words `0` and `1`.
 //!
-//! Output of every comparison node is u64 so downstream code can
-//! mix them with bitwise operators (`a < b & c < d`) without
-//! widening, and pass them as the `cond` input to `select_*`.
+//! - **Selection** (`select_u64`, `select_i64`, `select_f64`,
+//!   `select_str`, `select_bool`): three input nodes that pick between
+//!   two values by a condition, the desugaring of `if(cond, a, b)` once
+//!   the compiler knows the result type; `select_i64` when the branches
+//!   are signed integers, `select_bool` when both branches are
+//!   `bool`s, so `if(c, x > 1, y > 2)` is a `bool`. Each name is overloaded on its condition's type: the form
+//!   `*_on_u64` takes an unsigned integer and picks `a` when it is not
+//!   zero, the form `*_on_bool` takes a `bool`; a call builds the form
+//!   its condition's type reaches without an adapter, so a comparison
+//!   and an integer both reach their form as written. Both branches
+//!   always evaluate — no short-circuit. JIT level: P3
+//!   (`JitOp::SelectU64` / `SelectF64`, a native conditional select)
+//!   for the `u64`, `i64`, `bool` and `f64` forms; a `bool` branch is
+//!   the word `0` or `1`, and an `i64` one its two's complement word, so
+//!   the `bool` and `i64` forms are the `u64` select.
+
+use polydat::ast::PortType;
+use polydat::dsl::registry::{Overload, OverloadForm};
 
 // ---------------------------------------------------------------------------
 // Comparison nodes
 // ---------------------------------------------------------------------------
 
 #[polydat::polydat_node(category = Comparison)]
-fn u64_eq(a: u64, b: u64) -> u64 {
-    if a == b { 1 } else { 0 }
+fn u64_eq(a: u64, b: u64) -> bool {
+    a == b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn u64_ne(a: u64, b: u64) -> u64 {
-    if a != b { 1 } else { 0 }
+fn u64_ne(a: u64, b: u64) -> bool {
+    a != b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn u64_lt(a: u64, b: u64) -> u64 {
-    if a < b { 1 } else { 0 }
+fn u64_lt(a: u64, b: u64) -> bool {
+    a < b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn u64_gt(a: u64, b: u64) -> u64 {
-    if a > b { 1 } else { 0 }
+fn u64_gt(a: u64, b: u64) -> bool {
+    a > b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn u64_le(a: u64, b: u64) -> u64 {
-    if a <= b { 1 } else { 0 }
+fn u64_le(a: u64, b: u64) -> bool {
+    a <= b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn u64_ge(a: u64, b: u64) -> u64 {
-    if a >= b { 1 } else { 0 }
+fn u64_ge(a: u64, b: u64) -> bool {
+    a >= b
+}
+
+// The signed comparisons: the operators over signed integers, and over
+// a signed integer beside an unsigned one of at most 32 bits or a
+// `bool`, which `i64` holds (polydat_grammar.md §7). Native code
+// compares the words with the signed condition codes.
+
+/// `a == b` over two signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn i64_eq(a: i64, b: i64) -> bool {
+    a == b
+}
+
+/// `a != b` over two signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn i64_ne(a: i64, b: i64) -> bool {
+    a != b
+}
+
+/// `a < b` over two signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn i64_lt(a: i64, b: i64) -> bool {
+    a < b
+}
+
+/// `a > b` over two signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn i64_gt(a: i64, b: i64) -> bool {
+    a > b
+}
+
+/// `a <= b` over two signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn i64_le(a: i64, b: i64) -> bool {
+    a <= b
+}
+
+/// `a >= b` over two signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn i64_ge(a: i64, b: i64) -> bool {
+    a >= b
 }
 
 // f64 comparisons follow IEEE 754 — NaN compares unequal to
@@ -62,43 +122,122 @@ fn u64_ge(a: u64, b: u64) -> u64 {
 // use `a != a`.
 
 #[polydat::polydat_node(category = Comparison)]
-fn f64_eq(a: f64, b: f64) -> u64 {
-    if a == b { 1 } else { 0 }
+fn f64_eq(a: f64, b: f64) -> bool {
+    a == b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn f64_ne(a: f64, b: f64) -> u64 {
-    if a != b { 1 } else { 0 }
+fn f64_ne(a: f64, b: f64) -> bool {
+    a != b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn f64_lt(a: f64, b: f64) -> u64 {
-    if a < b { 1 } else { 0 }
+fn f64_lt(a: f64, b: f64) -> bool {
+    a < b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn f64_gt(a: f64, b: f64) -> u64 {
-    if a > b { 1 } else { 0 }
+fn f64_gt(a: f64, b: f64) -> bool {
+    a > b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn f64_le(a: f64, b: f64) -> u64 {
-    if a <= b { 1 } else { 0 }
+fn f64_le(a: f64, b: f64) -> bool {
+    a <= b
 }
 
 #[polydat::polydat_node(category = Comparison)]
-fn f64_ge(a: f64, b: f64) -> u64 {
-    if a >= b { 1 } else { 0 }
+fn f64_ge(a: f64, b: f64) -> bool {
+    a >= b
 }
 
 // ---------------------------------------------------------------------------
 // Selection nodes (the desugar target for `if(cond, a, b)`)
 // ---------------------------------------------------------------------------
 
-/// Pick between two u64 inputs based on a u64 condition.
+/// `select_u64(cond, a, b)` over an unsigned integer condition: `a`
+/// when `cond` is not zero, else `b`. The first form of `select_u64`.
 #[polydat::polydat_node(category = Comparison)]
-fn select_u64(cond: u64, a: u64, b: u64) -> u64 {
+fn select_u64_on_u64(cond: u64, a: u64, b: u64) -> u64 {
     if cond != 0 { a } else { b }
+}
+
+/// `select_u64(cond, a, b)` over a `bool` condition: `a` when `cond`
+/// is true, else `b`.
+#[polydat::polydat_node(category = Comparison)]
+fn select_u64_on_bool(cond: bool, a: u64, b: u64) -> u64 {
+    if cond { a } else { b }
+}
+
+/// `select_bool(cond, a, b)` over an unsigned integer condition: `a`
+/// when `cond` is not zero, else `b`. The first form of `select_bool`,
+/// the select `if` builds when both branches are `bool`s.
+#[polydat::polydat_node(category = Comparison)]
+fn select_bool_on_u64(cond: u64, a: bool, b: bool) -> bool {
+    if cond != 0 { a } else { b }
+}
+
+/// `select_bool(cond, a, b)` over a `bool` condition: `a` when `cond`
+/// is true, else `b`.
+#[polydat::polydat_node(category = Comparison)]
+fn select_bool_on_bool(cond: bool, a: bool, b: bool) -> bool {
+    if cond { a } else { b }
+}
+
+/// `truth(value)` — the truth of a value of any type, as a `bool`, by
+/// the language's one rule (polydat_grammar.md §7.2): `false`, a zero
+/// number of any width (`-0.0` among them), `""`, `"0"`, `"false"`,
+/// and an empty byte string, JSON array, JSON object or vector are
+/// `false`; a JSON value is read as the value it holds (`null` is
+/// `false`); every other value is `true`, `NaN` among them. A narrow
+/// float is read as the number it holds, by the type its wire declares.
+/// `None` is `None` (Rule 1).
+///
+/// `if(…)`, `&&`, `||` and `!` read an operand that is not an integer,
+/// a `bool` or a float through this node; those they read in native
+/// code.
+#[polydat::polydat_node(category = Comparison, propagates_none)]
+fn truth(value: polydat::derive_support::DeclaredValue) -> bool {
+    value.value().is_truthy_as(value.declared_type())
+}
+
+// ---------------------------------------------------------------------------
+// Logic over bools
+// ---------------------------------------------------------------------------
+
+/// `a && b` over two `bool`s. `&&` reads each operand for its truth
+/// and combines the two here; `&` between two `bool`s is this too.
+#[polydat::polydat_node(category = Comparison)]
+fn bool_and(a: bool, b: bool) -> bool {
+    a && b
+}
+
+/// `a || b` over two `bool`s. `||` reads each operand for its truth
+/// and combines the two here; `|` between two `bool`s is this too.
+#[polydat::polydat_node(category = Comparison)]
+fn bool_or(a: bool, b: bool) -> bool {
+    a || b
+}
+
+/// `a ^ b` over two `bool`s: true when exactly one is. `^` and `!=`
+/// between two `bool`s are this.
+#[polydat::polydat_node(category = Comparison)]
+fn bool_xor(a: bool, b: bool) -> bool {
+    a ^ b
+}
+
+/// `a == b` over two `bool`s.
+#[polydat::polydat_node(category = Comparison)]
+fn bool_eq(a: bool, b: bool) -> bool {
+    a == b
+}
+
+/// `!a` over a `bool`: logical negation. `!` over a `bool` operand is
+/// this, and `!` over a value that is not a number reads its truth
+/// first (polydat_grammar.md §6.3).
+#[polydat::polydat_node(category = Comparison)]
+fn bool_not(a: bool) -> bool {
+    !a
 }
 
 // ---------------------------------------------------------------------------
@@ -111,35 +250,94 @@ fn select_u64(cond: u64, a: u64, b: u64) -> u64 {
 // in `binding.rs` picks `str_eq` / `str_ne` over the u64 / f64
 // variants when either operand has `PortType::Str`.
 
-/// Equality of two String wires. Returns 1 if equal else 0.
+/// Equality of two String wires.
 ///
-/// Signature: `str_eq(a: str, b: str) -> (u64)`
+/// Signature: `str_eq(a: str, b: str) -> (bool)`
 #[polydat::polydat_node(category = Comparison)]
-fn str_eq(a: &str, b: &str) -> u64 {
-    if a == b { 1 } else { 0 }
+fn str_eq(a: &str, b: &str) -> bool {
+    a == b
 }
 
 /// Inequality of two String wires.
 ///
-/// Signature: `str_ne(a: str, b: str) -> (u64)`
+/// Signature: `str_ne(a: str, b: str) -> (bool)`
 #[polydat::polydat_node(category = Comparison)]
-fn str_ne(a: &str, b: &str) -> u64 {
-    if a != b { 1 } else { 0 }
+fn str_ne(a: &str, b: &str) -> bool {
+    a != b
 }
 
-/// Pick between two f64 inputs based on a u64 condition.
+/// `select_i64(cond, a, b)` over an unsigned integer condition: `a`
+/// when `cond` is not zero, else `b`. The first form of `select_i64`,
+/// the select `if` builds when its branches are signed integers.
+#[polydat::polydat_node(category = Comparison)]
+fn select_i64_on_u64(cond: u64, a: i64, b: i64) -> i64 {
+    if cond != 0 { a } else { b }
+}
+
+/// `select_i64(cond, a, b)` over a `bool` condition: `a` when `cond`
+/// is true, else `b`.
+#[polydat::polydat_node(category = Comparison)]
+fn select_i64_on_bool(cond: bool, a: i64, b: i64) -> i64 {
+    if cond { a } else { b }
+}
+
+/// `select_f64(cond, a, b)` over an unsigned integer condition: `a`
+/// when `cond` is not zero, else `b`. The first form of `select_f64`.
 /// f64s travel as raw u64 bit patterns through the compiled buffer.
 #[polydat::polydat_node(category = Comparison)]
-fn select_f64(cond: u64, a: f64, b: f64) -> f64 {
+fn select_f64_on_u64(cond: u64, a: f64, b: f64) -> f64 {
     if cond != 0 { a } else { b }
 }
 
-/// Pick between two String inputs based on a u64 condition.
-/// Any nonzero `cond` → `a`; zero → `b`.
+/// `select_f64(cond, a, b)` over a `bool` condition: `a` when `cond`
+/// is true, else `b`.
 #[polydat::polydat_node(category = Comparison)]
-fn select_str(cond: u64, a: String, b: String) -> String {
+fn select_f64_on_bool(cond: bool, a: f64, b: f64) -> f64 {
+    if cond { a } else { b }
+}
+
+/// `select_str(cond, a, b)` over an unsigned integer condition: `a`
+/// when `cond` is not zero, else `b`. The first form of `select_str`.
+#[polydat::polydat_node(category = Comparison)]
+fn select_str_on_u64(cond: u64, a: String, b: String) -> String {
     if cond != 0 { a } else { b }
 }
+
+/// `select_str(cond, a, b)` over a `bool` condition: `a` when `cond`
+/// is true, else `b`.
+#[polydat::polydat_node(category = Comparison)]
+fn select_str_on_bool(cond: bool, a: String, b: String) -> String {
+    if cond { a } else { b }
+}
+
+/// The overload `name` of a form over an unsigned integer condition,
+/// the first, and a form over a `bool` condition, each with branches of
+/// type `branch`.
+macro_rules! select_overload {
+    ($name:literal: $branch:ident => $on_u64:literal, $on_bool:literal) => {
+        polydat::inventory::submit! {
+            Overload::new(
+                $name,
+                &[
+                    OverloadForm::new(
+                        &[PortType::U64, PortType::$branch, PortType::$branch],
+                        $on_u64,
+                    ),
+                    OverloadForm::new(
+                        &[PortType::Bool, PortType::$branch, PortType::$branch],
+                        $on_bool,
+                    ),
+                ],
+            )
+        }
+    };
+}
+
+select_overload!("select_u64": U64 => "select_u64_on_u64", "select_u64_on_bool");
+select_overload!("select_i64": I64 => "select_i64_on_u64", "select_i64_on_bool");
+select_overload!("select_f64": F64 =>"select_f64_on_u64", "select_f64_on_bool");
+select_overload!("select_str": Str => "select_str_on_u64", "select_str_on_bool");
+select_overload!("select_bool": Bool => "select_bool_on_u64", "select_bool_on_bool");
 
 #[cfg(test)]
 mod tests {
@@ -147,86 +345,51 @@ mod tests {
     use polydat::ast::{PolydatNode, Value};
 
     fn run(node: &dyn PolydatNode, ins: Vec<Value>) -> Value {
-        let mut outs = vec![Value::U64(0)];
+        let mut outs = vec![Value::Bool(false)];
         node.eval(&ins, &mut outs);
         outs.into_iter().next().unwrap()
     }
 
     #[test]
     fn u64_lt_gt_eq_basics() {
-        assert_eq!(
-            run(&U64Lt::new(), vec![Value::U64(1), Value::U64(2)]).as_u64(),
-            1
-        );
-        assert_eq!(
-            run(&U64Lt::new(), vec![Value::U64(2), Value::U64(2)]).as_u64(),
-            0
-        );
-        assert_eq!(
-            run(&U64Gt::new(), vec![Value::U64(3), Value::U64(2)]).as_u64(),
-            1
-        );
-        assert_eq!(
-            run(&U64Eq::new(), vec![Value::U64(5), Value::U64(5)]).as_u64(),
-            1
-        );
-        assert_eq!(
-            run(&U64Ne::new(), vec![Value::U64(5), Value::U64(5)]).as_u64(),
-            0
-        );
-        assert_eq!(
-            run(&U64Le::new(), vec![Value::U64(2), Value::U64(2)]).as_u64(),
-            1
-        );
-        assert_eq!(
-            run(&U64Ge::new(), vec![Value::U64(2), Value::U64(2)]).as_u64(),
-            1
-        );
+        let u = Value::U64;
+        assert!(run(&U64Lt::new(), vec![u(1), u(2)]).as_bool());
+        assert!(!run(&U64Lt::new(), vec![u(2), u(2)]).as_bool());
+        assert!(run(&U64Gt::new(), vec![u(3), u(2)]).as_bool());
+        assert!(run(&U64Eq::new(), vec![u(5), u(5)]).as_bool());
+        assert!(!run(&U64Ne::new(), vec![u(5), u(5)]).as_bool());
+        assert!(run(&U64Le::new(), vec![u(2), u(2)]).as_bool());
+        assert!(run(&U64Ge::new(), vec![u(2), u(2)]).as_bool());
     }
 
     #[test]
     fn f64_comparisons_basics() {
-        assert_eq!(
-            run(&F64Lt::new(), vec![Value::F64(0.1), Value::F64(0.2)]).as_u64(),
-            1
-        );
-        assert_eq!(
-            run(&F64Gt::new(), vec![Value::F64(0.2), Value::F64(0.1)]).as_u64(),
-            1
-        );
-        assert_eq!(
-            run(&F64Eq::new(), vec![Value::F64(0.1), Value::F64(0.1)]).as_u64(),
-            1
-        );
-        // NaN: f64_eq of NaN with itself is 0 (IEEE 754).
-        assert_eq!(
-            run(
-                &F64Eq::new(),
-                vec![Value::F64(f64::NAN), Value::F64(f64::NAN)]
-            )
-            .as_u64(),
-            0
-        );
+        let f = Value::F64;
+        assert!(run(&F64Lt::new(), vec![f(0.1), f(0.2)]).as_bool());
+        assert!(run(&F64Gt::new(), vec![f(0.2), f(0.1)]).as_bool());
+        assert!(run(&F64Eq::new(), vec![f(0.1), f(0.1)]).as_bool());
+        // NaN: f64_eq of NaN with itself is false (IEEE 754).
+        assert!(!run(&F64Eq::new(), vec![f(f64::NAN), f(f64::NAN)]).as_bool());
     }
 
     #[test]
     fn select_u64_picks_by_cond() {
         let mut outs = vec![Value::U64(0)];
-        SelectU64::new().eval(&[Value::U64(1), Value::U64(10), Value::U64(20)], &mut outs);
+        SelectU64OnU64::new().eval(&[Value::U64(1), Value::U64(10), Value::U64(20)], &mut outs);
         assert_eq!(outs[0].as_u64(), 10);
-        SelectU64::new().eval(&[Value::U64(0), Value::U64(10), Value::U64(20)], &mut outs);
+        SelectU64OnU64::new().eval(&[Value::U64(0), Value::U64(10), Value::U64(20)], &mut outs);
         assert_eq!(outs[0].as_u64(), 20);
     }
 
     #[test]
     fn select_f64_picks_by_cond() {
         let mut outs = vec![Value::F64(0.0)];
-        SelectF64::new().eval(
+        SelectF64OnU64::new().eval(
             &[Value::U64(1), Value::F64(0.5), Value::F64(1.05)],
             &mut outs,
         );
         assert_eq!(outs[0].as_f64(), 0.5);
-        SelectF64::new().eval(
+        SelectF64OnU64::new().eval(
             &[Value::U64(0), Value::F64(0.5), Value::F64(1.05)],
             &mut outs,
         );
@@ -235,30 +398,30 @@ mod tests {
 
     #[test]
     fn str_eq_ne_basics() {
-        let mut out = vec![Value::U64(0)];
+        let mut out = vec![Value::Bool(false)];
         StrEq::new().eval(
             &[Value::Str("LATENCY".into()), Value::Str("LATENCY".into())],
             &mut out,
         );
-        assert_eq!(out[0].as_u64(), 1);
+        assert!(out[0].as_bool());
         StrEq::new().eval(
             &[Value::Str("LATENCY".into()), Value::Str("RECALL".into())],
             &mut out,
         );
-        assert_eq!(out[0].as_u64(), 0);
+        assert!(!out[0].as_bool());
         StrNe::new().eval(
             &[Value::Str("LATENCY".into()), Value::Str("RECALL".into())],
             &mut out,
         );
-        assert_eq!(out[0].as_u64(), 1);
+        assert!(out[0].as_bool());
         StrNe::new().eval(&[Value::Str("a".into()), Value::Str("a".into())], &mut out);
-        assert_eq!(out[0].as_u64(), 0);
+        assert!(!out[0].as_bool());
     }
 
     #[test]
     fn select_str_picks_by_cond() {
         let mut out = vec![Value::Str(String::new().into())];
-        SelectStr::default().eval(
+        SelectStrOnU64::default().eval(
             &[
                 Value::U64(1),
                 Value::Str("yes".into()),
@@ -267,7 +430,7 @@ mod tests {
             &mut out,
         );
         assert_eq!(out[0].as_str(), "yes");
-        SelectStr::default().eval(
+        SelectStrOnU64::default().eval(
             &[
                 Value::U64(0),
                 Value::Str("yes".into()),
@@ -276,5 +439,95 @@ mod tests {
             &mut out,
         );
         assert_eq!(out[0].as_str(), "no");
+    }
+
+    #[test]
+    fn the_bool_forms_select_by_a_bool() {
+        let mut outs = vec![Value::U64(0)];
+        SelectU64OnBool::new().eval(
+            &[Value::Bool(true), Value::U64(10), Value::U64(20)],
+            &mut outs,
+        );
+        assert_eq!(outs[0].as_u64(), 10);
+        SelectU64OnBool::new().eval(
+            &[Value::Bool(false), Value::U64(10), Value::U64(20)],
+            &mut outs,
+        );
+        assert_eq!(outs[0].as_u64(), 20);
+        let mut outs = vec![Value::F64(0.0)];
+        SelectF64OnBool::new().eval(
+            &[Value::Bool(false), Value::F64(0.5), Value::F64(1.5)],
+            &mut outs,
+        );
+        assert_eq!(outs[0].as_f64(), 1.5);
+        let mut outs = vec![Value::Str(String::new().into())];
+        SelectStrOnBool::default().eval(
+            &[
+                Value::Bool(true),
+                Value::Str("yes".into()),
+                Value::Str("no".into()),
+            ],
+            &mut outs,
+        );
+        assert_eq!(outs[0].as_str(), "yes");
+    }
+
+    /// `select_bool` picks between two `bool`s, over either condition,
+    /// and answers a `bool`.
+    #[test]
+    fn select_bool_picks_a_bool() {
+        let b = Value::Bool;
+        for (cond_u64, cond_bool) in [(0u64, false), (1, true), (7, true)] {
+            for (x, y) in [(false, true), (true, false)] {
+                let want = if cond_bool { x } else { y };
+                let mut outs = vec![Value::None];
+                SelectBoolOnU64::new().eval(&[Value::U64(cond_u64), b(x), b(y)], &mut outs);
+                assert_eq!(outs[0], b(want));
+                SelectBoolOnBool::new().eval(&[b(cond_bool), b(x), b(y)], &mut outs);
+                assert_eq!(outs[0], b(want));
+            }
+        }
+    }
+
+    #[test]
+    fn the_logic_nodes_are_their_operators() {
+        let b = Value::Bool;
+        for x in [false, true] {
+            assert_eq!(run(&BoolNot::new(), vec![b(x)]).as_bool(), !x);
+            for y in [false, true] {
+                let ins = || vec![b(x), b(y)];
+                assert_eq!(run(&BoolAnd::new(), ins()).as_bool(), x && y);
+                assert_eq!(run(&BoolOr::new(), ins()).as_bool(), x || y);
+                assert_eq!(run(&BoolXor::new(), ins()).as_bool(), x ^ y);
+                assert_eq!(run(&BoolEq::new(), ins()).as_bool(), x == y);
+            }
+        }
+    }
+
+    /// Each overloaded select builds the form its condition's type
+    /// reaches as written: an unsigned integer the `_on_u64` form, a
+    /// `bool` the `_on_bool` form.
+    #[test]
+    fn a_select_resolves_by_its_condition() {
+        use polydat::dsl::registry::resolve_call;
+        for (name, branch) in [
+            ("select_u64", PortType::U64),
+            ("select_f64", PortType::F64),
+            ("select_str", PortType::Str),
+            ("select_bool", PortType::Bool),
+        ] {
+            assert_eq!(
+                resolve_call(name, &[PortType::U64, branch, branch]).as_deref(),
+                Ok(format!("{name}_on_u64").as_str())
+            );
+            assert_eq!(
+                resolve_call(name, &[PortType::U32, branch, branch]).as_deref(),
+                Ok(format!("{name}_on_u64").as_str())
+            );
+            assert_eq!(
+                resolve_call(name, &[PortType::Bool, branch, branch]).as_deref(),
+                Ok(format!("{name}_on_bool").as_str())
+            );
+        }
     }
 }

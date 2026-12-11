@@ -60,6 +60,21 @@ fn reference_seal() {
     t.compile_fail("tests/ui/reference_seal/*.rs");
 }
 
+/// The index seal (engines.md §3.5): a position among a kernel's inputs
+/// or outputs, and a compiled kernel's buffer slot, are the kernel's
+/// own. No public method of a kernel takes one: the indexed reads and
+/// writes are hooks only the crate can call, a host reaches positions
+/// through a binding that holds the kernel (`Assigner`, `Accessor`,
+/// `SlotReader`), and the interpreter's raw state, and the
+/// provenance-scan state it is measured against, are crate-private. So
+/// an index from a kernel of one program cannot be used on a kernel of
+/// another. Seven compiles, so this one runs by default.
+#[test]
+fn index_seal() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("tests/ui/index_seal/*.rs");
+}
+
 /// The comprehension seal (comprehension_forms.md §9.6): an evaluator
 /// and the IR compiler take a validated tree, a `Validated` is built
 /// only by `validate`, and an `ir::Program` only by the compiler. Each

@@ -328,20 +328,103 @@ fn product(values: &[u64]) -> u64 {
     values.iter().fold(1u64, |a, b| a.wrapping_mul(*b))
 }
 
-/// The least of one or more `u64` inputs. The least of no values does
-/// not exist, so `min()` is refused when the program is built
+/// The least of one or more `u64` inputs: the form of `min` over
+/// unsigned integers and `bool`s. The least of no values does not
+/// exist, so `min()` is refused when the program is built
 /// (`variadic_min = 1`).
 #[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
-fn min(values: &[u64]) -> u64 {
+fn min_u64(values: &[u64]) -> u64 {
     values.iter().copied().fold(u64::MAX, std::cmp::min)
 }
 
-/// The greatest of one or more `u64` inputs. The greatest of no values
-/// does not exist, so `max()` is refused when the program is built
+/// The greatest of one or more `u64` inputs: the form of `max` over
+/// unsigned integers and `bool`s. The greatest of no values does not
+/// exist, so `max()` is refused when the program is built
 /// (`variadic_min = 1`).
 #[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
-fn max(values: &[u64]) -> u64 {
+fn max_u64(values: &[u64]) -> u64 {
     values.iter().copied().fold(0u64, std::cmp::max)
+}
+
+/// The least of one or more `i64` inputs: the form of `min` over signed
+/// integers, beside unsigned ones `i64` holds (polydat_grammar.md §6.2).
+#[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
+fn min_i64(values: polydat::derive_support::Variadic<'_, i64>) -> i64 {
+    values.iter().copied().fold(i64::MAX, std::cmp::min)
+}
+
+/// The greatest of one or more `i64` inputs: the form of `max` over
+/// signed integers, beside unsigned ones `i64` holds.
+#[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
+fn max_i64(values: polydat::derive_support::Variadic<'_, i64>) -> i64 {
+    values.iter().copied().fold(i64::MIN, std::cmp::max)
+}
+
+/// The least of two floats by IEEE 754 `minimum`: a NaN when either is
+/// one, and `-0.0` below `0.0`. Native code's `fmin` is the same
+/// operation.
+fn f64_minimum(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The greatest of two floats by IEEE 754 `maximum`: a NaN when either
+/// is one, and `0.0` above `-0.0`. Native code's `fmax` is the same
+/// operation.
+fn f64_maximum(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a > b || (a == b && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The least of one or more `f64` inputs: the form of `min` beside a
+/// float. A NaN input makes the answer NaN, and `-0.0` is below `0.0`,
+/// as `vec_min_f64` orders its elements.
+#[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
+fn min_f64(values: polydat::derive_support::Variadic<'_, f64>) -> f64 {
+    values.iter().copied().fold(f64::INFINITY, f64_minimum)
+}
+
+/// The greatest of one or more `f64` inputs: the form of `max` beside a
+/// float. A NaN input makes the answer NaN, and `0.0` is above `-0.0`.
+#[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
+fn max_f64(values: polydat::derive_support::Variadic<'_, f64>) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64_maximum)
+}
+
+// `min` and `max` are names overloaded on their arguments' family, each
+// form taking every argument as its one wire type
+// (`Overload::variadic`). A program's call builds the form of its
+// arguments' family (polydat_grammar.md §6.2); a host's call by name
+// resolves among the forms by the wires' types.
+polydat::inventory::submit! {
+    polydat::dsl::registry::Overload::variadic(
+        "min",
+        &[
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::U64], "min_u64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::I64], "min_i64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::F64], "min_f64"),
+        ],
+    )
+}
+polydat::inventory::submit! {
+    polydat::dsl::registry::Overload::variadic(
+        "max",
+        &[
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::U64], "max_u64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::I64], "max_i64"),
+            polydat::dsl::registry::OverloadForm::new(&[polydat::ast::PortType::F64], "max_f64"),
+        ],
+    )
 }
 
 /// Interleave the bits of two u64 values into one (Morton code).
@@ -484,20 +567,48 @@ mod tests {
     fn min_variadic() {
         // A call with no inputs is refused when it is built
         // (`variadic_min = 1`); one or more answer the fold.
-        let node = Min::new(3);
+        let node = MinU64::new(3);
         let mut out = [Value::None];
         node.eval(&[Value::U64(50), Value::U64(10), Value::U64(30)], &mut out);
         assert_eq!(out[0].as_u64(), 10);
+        let node = MinI64::new(3);
+        node.eval(&[Value::I64(50), Value::I64(-10), Value::I64(30)], &mut out);
+        assert_eq!(out[0], Value::I64(-10));
+        let node = MinF64::new(3);
+        node.eval(
+            &[Value::F64(0.0), Value::F64(-0.0), Value::F64(3.0)],
+            &mut out,
+        );
+        assert!(out[0].as_f64().is_sign_negative());
+        node.eval(
+            &[Value::F64(1.0), Value::F64(f64::NAN), Value::F64(3.0)],
+            &mut out,
+        );
+        assert!(out[0].as_f64().is_nan());
     }
 
     #[test]
     fn max_variadic() {
         // A call with no inputs is refused when it is built
         // (`variadic_min = 1`); one or more answer the fold.
-        let node = Max::new(3);
+        let node = MaxU64::new(3);
         let mut out = [Value::None];
         node.eval(&[Value::U64(50), Value::U64(10), Value::U64(30)], &mut out);
         assert_eq!(out[0].as_u64(), 50);
+        let node = MaxI64::new(3);
+        node.eval(
+            &[Value::I64(-50), Value::I64(-10), Value::I64(-30)],
+            &mut out,
+        );
+        assert_eq!(out[0], Value::I64(-10));
+        let node = MaxF64::new(3);
+        node.eval(
+            &[Value::F64(-0.0), Value::F64(0.0), Value::F64(-3.0)],
+            &mut out,
+        );
+        assert!(out[0].as_f64().is_sign_positive());
+        node.eval(&[Value::F64(1.0), Value::F64(f64::NAN)], &mut out);
+        assert!(out[0].as_f64().is_nan());
     }
 
     // --- Slot model consistency ---

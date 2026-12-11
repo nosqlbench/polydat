@@ -128,10 +128,17 @@ them (S1):
 |---|---:|---|---|
 | `Imm1` | 1 | scalars | Immediate data; never an address. |
 | `Imm2` | 2 | `U128/I128`, `Reg128` views | Two immediate limbs; never an address. |
-| `Ref2` | 2 | all `Vec*` types, `Str`, `Bytes`, `Json`, `Ext`, `Handle`, `Forms`, `Fragment`, `AdmittedRows`, `Dyn` | Engine-internal `(ptr, len)` with a proven owner. |
+| `Ref2` | 2 | all `Vec*` types (`VecStr` among them), `Str`, `Bytes`, `Json`, `Ext`, `Handle`, `Forms`, `Fragment`, `AdmittedRows`, `Dyn` | Engine-internal `(ptr, len)` with a proven owner. |
 
 For a string or byte string the pair is the bytes: `ptr` to the first
-byte, `len` the byte count, the same view a `&str` or `&[u8]` is. For
+byte, `len` the byte count, the same view a `&str` or `&[u8]` is. For a
+list of strings (`VecStr`) the pair is its elements, as for every
+vector: `ptr` to the first `Arc<str>`, `len` the element count, the
+view a `&[Arc<str>]` is. Its scratch entry (`ScratchElem::VecStr`) holds
+the strings themselves, shared: a step that fills it, a copy step and a
+boundary decode clone each element's `Arc`, so no string's bytes are
+copied, and the entry keeps every string it names alive until the step
+runs again. For
 a JSON, extension, or handle value the pair is a one-element slice of
 `Value`: `ptr` to the `Value`, `len` one. A `len` of zero on such a
 slot is the empty string, the empty byte string, or `None`, which is
@@ -140,7 +147,7 @@ mask.
 
 `PortType::scratch_elem()` names the scratch entry a producer of each
 `Ref2` type owns (§3): `Str`, `Bytes`, or `Value` beside the seven
-vector element types. Generated native code treats a pair as it treats
+vector element types and `VecStr`. Generated native code treats a pair as it treats
 a vector's: it loads and stores the two slots and passes them to a
 helper; it never dereferences one (S7 belongs to the helper) and never
 compares two pairs for the equality of what they name.
@@ -213,13 +220,13 @@ port's type:
 | Direction | scalar | `Ref2` kind |
 |---|---|---|
 | `Value` → slots | the bits | the pair into the value (`borrow_pair`); valid while the value is |
-| slots → `Value` | the bits | copied out (`decode_pair`): a fresh `Arc<str>`, `Arc<[u8]>`, `SliceArc`, or a clone of the `Value` |
+| slots → `Value` | the bits | copied out (`decode_pair`): a fresh `Arc<str>`, `Arc<[u8]>`, `SliceArc` (of the shared `Arc<str>` elements for a `VecStr`), or a clone of the `Value` |
 
 The outbound copy is required by the host contract: a value read from
 any of the four engines belongs to the reader and stays valid for as long as the
 reader holds it, whatever the kernel does next. The interpreter never
 holds a pair, and no public API returns a borrow into a state's
-buffers. Raw readers (`get`, `get_slot`) refuse a `Ref2` slot (S2), as
+buffers. Raw readers (`get`, a `SlotReader`'s `word_at`) refuse a `Ref2` slot (S2), as
 they do for vectors.
 
 Inside a cone every wire is exactly its port's type; there is no
@@ -240,13 +247,15 @@ step's scratch entries, which the kernel passes in, and publishes
 their pairs. The kit's rules are these:
 
 - **Eligibility.** Every argument is an immediate of one or two slots,
-  a typed vector slice, a `&str` or owned string, a `&[u8]` or owned
+  a typed vector slice (a `&[Arc<str>]` for a list of strings among
+  them), a `&str` or owned string, a `&[u8]` or owned
   byte string, a JSON port (`&serde_json::Value` or
   `Arc<serde_json::Value>`), an `Ext<T>` port, a polymorphic `Value`
   port, a variadic (a split variadic included), an `Option<T>` over an
   immediate, a `Config<T>` over an immediate or an owned string or byte
   string, a handle, a const, a const list, or a setup; and
-  the return is an immediate, a vector, a string, a byte string, a JSON
+  the return is an immediate, a vector (a `Vec<Arc<str>>` for a list
+  of strings among them), a string, a byte string, a JSON
   value, an `Ext<T>`, a polymorphic value, a handle, a `SliceArc<T>`,
   or a tuple of these. A handle is an `Arc<T>` on a `Handle` port, or
   any other wire type whose port is `Handle`: the kit reads it from its

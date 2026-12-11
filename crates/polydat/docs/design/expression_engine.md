@@ -289,14 +289,25 @@ placeholder that had no value, or `Err(EmbeddingError::Parse)` for
 text that did not stabilise.
 
 `Lookup` (`kernel::interp::Lookup`) is the trait interpolation reads
-values through. It has two methods: `lookup`, which returns the value
-bound to a name, and `ledger`, which returns the compile ledger that
-any compilation triggered by the lookup (a comprehension source or
-predicate) is charged to. Four public types implement it: the
+values through. It has two methods: `lookup_declared`, which returns
+the value bound to a name as its wire carries it, with the type the
+wire declares (a `derive_support::DeclaredValue`), and `ledger`, which
+returns the compile ledger that any compilation triggered by the
+lookup (a comprehension source or predicate) is charged to. Every
+reader reads a name through `<dyn Lookup>::lookup`, which decodes the
+value by its declared type as an untyped reader does
+([Type System](type_system.md) §2.3): an `f32` or `f16`, carried as its
+bit pattern, is the `f64` holding its number, so `"{x}"` of an `f32`
+1.5 interpolates `1.5` and `{x} > 1` compares the number. The
+interpreter kernel's own `lookup` and `KernelLookup::lookup` are the
+same read. A host's own scope declares each value's type, or `Dyn` for
+a value known by its variant. Four public types implement it: the
 interpreter kernel itself; `KernelLookup`, which wraps a kernel of any
 of the four engines (the interpreter, the closure tier, native, and
-pure native); `Layered`, which places a tuple's bindings in front of
-another lookup and forwards both methods to it; and `NoScope`, the
+pure native), declaring each value with the type of the input or
+output that answered; `Layered`, which places a tuple's bindings in
+front of another lookup, each a value known by its variant, and
+forwards both methods to it; and `NoScope`, the
 empty scope, in which every name is unbound. The typed kernel-bound
 surfaces, `eval_kernel_bound_typed::<T>(text, &dyn Lookup)` and its
 `_strict` variant (§5.3), perform interpolation followed by the typed

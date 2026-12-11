@@ -54,11 +54,8 @@ fn materialize_wiring_from_outer_wires_constants() {
     let inner = inner
         .as_interpreter_mut()
         .expect("the interpreter's kernel");
-
-    let dim_idx = inner.program().find_input("dim").unwrap();
-    let count_idx = inner.program().find_input("count").unwrap();
-    assert_eq!(inner.state().get_input(dim_idx).as_u64(), 128);
-    assert_eq!(inner.state().get_input(count_idx).as_u64(), 1000);
+    assert_eq!(inner.get_input("dim").unwrap().as_u64(), 128);
+    assert_eq!(inner.get_input("count").unwrap().as_u64(), 1000);
 }
 
 #[test]
@@ -94,8 +91,7 @@ fn materialize_wiring_from_outer_only_matches_by_name() {
         .expect("the interpreter's kernel");
 
     // 'offset' should still be at its default (None for extern)
-    let idx = inner.program().find_input("offset").unwrap();
-    assert!(matches!(inner.state().get_input(idx), Value::None));
+    assert!(matches!(inner.get_input("offset").unwrap(), Value::None));
 }
 
 #[test]
@@ -373,13 +369,12 @@ fn extern_wired_into_hash() {
         result := hash(seed)
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("seed").unwrap();
 
-    kernel.state().set_input(idx, Value::U64(42));
+    kernel.set_input("seed", Value::U64(42)).unwrap();
     kernel.set_inputs(&[0]);
     let v1 = kernel.pull_ref("result").as_u64();
 
-    kernel.state().set_input(idx, Value::U64(99));
+    kernel.set_input("seed", Value::U64(99)).unwrap();
     kernel.set_inputs(&[0]);
     let v2 = kernel.pull_ref("result").as_u64();
 
@@ -394,9 +389,8 @@ fn extern_in_binary_expression() {
         result := cycle * multiplier
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("multiplier").unwrap();
 
-    kernel.state().set_input(idx, Value::U64(7));
+    kernel.set_input("multiplier", Value::U64(7)).unwrap();
     kernel.set_inputs(&[6]);
     assert_eq!(kernel.pull_ref("result").as_u64(), 42);
 }
@@ -410,9 +404,8 @@ fn extern_in_function_chain() {
         result := mod(h, 100)
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("base").unwrap();
 
-    kernel.state().set_input(idx, Value::U64(42));
+    kernel.set_input("base", Value::U64(42)).unwrap();
     kernel.set_inputs(&[0]);
     let v = kernel.pull_ref("result").as_u64();
     assert!(v < 100);
@@ -426,13 +419,12 @@ fn extern_and_coordinate_mixed() {
         result := hash(cycle) + offset
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("offset").unwrap();
 
-    kernel.state().set_input(idx, Value::U64(1000));
+    kernel.set_input("offset", Value::U64(1000)).unwrap();
     kernel.set_inputs(&[42]);
     let v1 = kernel.pull_ref("result").as_u64();
 
-    kernel.state().set_input(idx, Value::U64(2000));
+    kernel.set_input("offset", Value::U64(2000)).unwrap();
     kernel.set_inputs(&[42]);
     let v2 = kernel.pull_ref("result").as_u64();
 
@@ -529,11 +521,8 @@ fn scope_pipeline_with_shared_and_final() {
     let inner = inner
         .as_interpreter_mut()
         .expect("the interpreter's kernel");
-
-    let eb_idx = inner.program().find_input("error_budget").unwrap();
-    let md_idx = inner.program().find_input("max_dim").unwrap();
-    assert_eq!(inner.state().get_input(eb_idx).as_u64(), 100);
-    assert_eq!(inner.state().get_input(md_idx).as_u64(), 256);
+    assert_eq!(inner.get_input("error_budget").unwrap().as_u64(), 100);
+    assert_eq!(inner.get_input("max_dim").unwrap().as_u64(), 256);
 }
 
 // =========================================================================
@@ -594,14 +583,6 @@ fn inner_reads_uniform_across_shared_and_nonshared() {
     // path. If `shared` were affecting read access, find_input
     // might return None for one or different indices for
     // semantically-equivalent slots.
-    let sx_idx = inner
-        .program()
-        .find_input("shared_x")
-        .expect("shared_x must resolve through find_input regardless of `shared` marker");
-    let py_idx = inner
-        .program()
-        .find_input("plain_y")
-        .expect("plain_y must resolve through find_input the same way");
 
     // Both reads go through the same EngineCore::read_input
     // primitive. The shared wire has a cell installed; the
@@ -609,12 +590,12 @@ fn inner_reads_uniform_across_shared_and_nonshared() {
     // primitive transparently handles both — observable
     // behavior must be identical.
     assert_eq!(
-        inner.state().get_input(sx_idx).as_u64(),
+        inner.get_input("shared_x").unwrap().as_u64(),
         1,
         "inner read of `shared` wire must return outer's value uniformly"
     );
     assert_eq!(
-        inner.state().get_input(py_idx).as_u64(),
+        inner.get_input("plain_y").unwrap().as_u64(),
         2,
         "inner read of non-shared wire must return outer's value uniformly"
     );
@@ -916,11 +897,9 @@ fn extern_default_type_mismatch_float_for_u64_rejected() {
 
 #[test]
 fn extern_default_negative_for_u64_rejected_with_clear_message() {
-    // u64 can't represent negative numbers. Negative-literal
-    // defaults parse as `UnaryNeg(IntLit)` — not a recognized
-    // literal shape — so the compiler should reject with the
-    // same "literal required" message as other non-literal
-    // expressions.
+    // u64 can't represent negative numbers: `-5` is a number outside
+    // its range, refused as every starting value out of range is,
+    // naming the slot, the type and the literal.
     let err = compile_polydat_interpreter(
         r#"
         input cycle: u64
@@ -929,7 +908,10 @@ fn extern_default_negative_for_u64_rejected_with_clear_message() {
     )
     .expect_err("negative literal default for u64 must error");
     assert!(
-        err.to_string().contains("extern 'n' default"),
+        err.to_string().contains(
+            "an input's default: out of range writing to slot 'n', declared u64: \
+             value -5 out of u64 range [0, 18446744073709551615]"
+        ),
         "error: {err}"
     );
 }
@@ -1034,8 +1016,7 @@ fn shared_inner_write_propagates_to_outer_via_cell() {
     assert_eq!(inner.lookup("counter").unwrap().as_u64(), 5);
 
     // Inner writes through the shared cell.
-    let inner_idx = inner.program().find_input("counter").unwrap();
-    inner.state().set_input(inner_idx, Value::U64(42));
+    inner.set_input("counter", Value::U64(42)).unwrap();
 
     // Outer's `lookup` is cell-aware — sees inner's write
     // intrinsically, no refresh step needed.
@@ -1088,8 +1069,7 @@ fn shared_two_inners_see_each_others_writes_via_cell() {
     assert_eq!(b.lookup("budget").unwrap().as_u64(), 100);
 
     // A decrements through the shared cell.
-    let a_idx = a.program().find_input("budget").unwrap();
-    a.state().set_input(a_idx, Value::U64(99));
+    a.set_input("budget", Value::U64(99)).unwrap();
 
     // B's `lookup` sees A's write intrinsically — no refresh
     // step. The cell is shared between all kernels bound from
@@ -1147,13 +1127,10 @@ fn shared_last_write_wins_under_concurrent_writers() {
         .unwrap();
     let b = b.as_interpreter_mut().expect("the interpreter's kernel");
 
-    let a_idx = a.program().find_input("status").unwrap();
-    let b_idx = b.program().find_input("status").unwrap();
-
-    a.state().set_input(a_idx, Value::Str("from-a".into()));
-    b.state().set_input(b_idx, Value::Str("from-b".into()));
-    a.state()
-        .set_input(a_idx, Value::Str("from-a-again".into()));
+    a.set_input("status", Value::Str("from-a".into())).unwrap();
+    b.set_input("status", Value::Str("from-b".into())).unwrap();
+    a.set_input("status", Value::Str("from-a-again".into()))
+        .unwrap();
 
     // Both kernels see the most recent write through cell-aware
     // `lookup` — no refresh step.
@@ -1484,7 +1461,7 @@ fn cross_kernel_cell_write_invalidates_full_memoized_chain() {
     // Establish the memoized pre-write evaluation on the reader.
     assert_eq!(
         reader.pull_ref("ready"),
-        &Value::U64(0),
+        &Value::Bool(false),
         "pre-write predicate"
     );
 
@@ -1497,13 +1474,13 @@ fn cross_kernel_cell_write_invalidates_full_memoized_chain() {
     // comparison/AND chain, not just at the root.
     assert_eq!(
         reader.pull_ref("ready"),
-        &Value::U64(1),
+        &Value::Bool(true),
         "first post-write pull reads the fresh cell through the full chain"
     );
     // And stay fresh (the dirty signal must not be half-consumed).
     assert_eq!(
         reader.pull_ref("ready"),
-        &Value::U64(1),
+        &Value::Bool(true),
         "second post-write pull"
     );
 
@@ -1513,7 +1490,7 @@ fn cross_kernel_cell_write_invalidates_full_memoized_chain() {
         .expect("cell-bound write");
     assert_eq!(
         reader.pull_ref("ready"),
-        &Value::U64(0),
+        &Value::Bool(false),
         "revert propagates"
     );
 }

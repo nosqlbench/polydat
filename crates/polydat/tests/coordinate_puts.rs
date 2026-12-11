@@ -103,23 +103,18 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
 
         drive.put_at(1, 20);
         assert_eq!(
-            drive.kernel().input_value_at(1),
-            Some(Value::U64(20)),
-            "{engine}"
-        );
-        assert_eq!(
             drive.kernel().input_value("b"),
             Some(Value::U64(20)),
             "{engine}"
         );
         assert_eq!(ran(drive.kernel()), ["zb"], "{engine}: b put alone");
         assert_eq!(
-            drive.kernel().input_value_at(0),
+            drive.kernel().input_value("a"),
             Some(Value::U64(1)),
             "{engine}"
         );
         assert_eq!(
-            drive.kernel().input_value_at(2),
+            drive.kernel().input_value("c"),
             Some(Value::U64(3)),
             "{engine}"
         );
@@ -145,7 +140,7 @@ fn a_coordinate_put_alone_changes_only_what_reads_it() {
         drive.put_at(0, 11);
         drive.put_at(0, 12);
         assert_eq!(
-            drive.kernel().input_value_at(0),
+            drive.kernel().input_value("a"),
             Some(Value::U64(12)),
             "{engine}"
         );

@@ -19,14 +19,16 @@
 /// samples.
 ///
 /// Signature: `is_stable(samples: vec_f64, margin: f64, min_samples:
-/// u64) -> (stable_value: f64, stable: u64)`
+/// u64) -> (stable_value: f64, stable: bool)`
 ///
 /// - `stable_value` is the median of `samples`: a central estimate that
 ///   one outlier, such as a trailing empty-window sample, barely moves.
-/// - `stable` is `1` when the window holds at least `min_samples`
+/// - `stable` is `true` when the window holds at least `min_samples`
 ///   samples and their standard deviation is within
 ///   `margin · max(|median|, 1)`, a relative band with an absolute
-///   floor so a level near zero still settles; otherwise `0`.
+///   floor so a level near zero still settles; otherwise `false`. It
+///   is a truth value, so it reads as written under `!`, `&&` and
+///   `if`.
 ///
 /// An empty window has no median, so both outputs are `None` for it
 /// (none_semantics.md, "Nodes that answer None"): a check over the level
@@ -50,14 +52,14 @@ fn is_stable(
     #[poly_default(8u64)]
     #[constraint(MinU64(2))]
     min_samples: polydat::derive_support::Const<u64>,
-) -> Option<(f64, u64)> {
+) -> Option<(f64, bool)> {
     let n = samples.len();
     if n == 0 {
         return None;
     }
     let median = median_of(samples);
     if n < (*min_samples) as usize {
-        return Some((median, 0));
+        return Some((median, false));
     }
     let mean = samples.iter().sum::<f64>() / n as f64;
     let var = samples
@@ -69,8 +71,7 @@ fn is_stable(
         .sum::<f64>()
         / n as f64;
     let threshold = (*margin) * median.abs().max(1.0);
-    let stable = if var.sqrt() <= threshold { 1 } else { 0 };
-    Some((median, stable))
+    Some((median, var.sqrt() <= threshold))
 }
 
 /// The median by selection rather than a full sort: linear in the
@@ -98,10 +99,10 @@ mod tests {
         Value::VecF64(SliceArc::from_vec(v.to_vec()))
     }
 
-    fn eval(node: &IsStable, samples: &[f64]) -> (f64, u64) {
+    fn eval(node: &IsStable, samples: &[f64]) -> (f64, bool) {
         let mut out = [Value::None, Value::None];
         node.eval(&[window(samples)], &mut out);
-        (out[0].as_f64(), out[1].as_u64())
+        (out[0].as_f64(), out[1].as_bool())
     }
 
     /// A window that holds a ramp is not steady; once the host's window
@@ -110,9 +111,9 @@ mod tests {
     fn settles_on_a_steady_window_and_reports_the_level() {
         let node = IsStable::new(0.05, 4);
         let (_, stable) = eval(&node, &[0.0, 1.0, 3.0, 4.5, 5.0, 5.0, 5.0, 5.0]);
-        assert_eq!(stable, 0, "a window with the ramp in it is not steady");
+        assert!(!stable, "a window with the ramp in it is not steady");
         let (level, stable) = eval(&node, &[5.0; 8]);
-        assert_eq!(stable, 1, "a steady window is stable");
+        assert!(stable, "a steady window is stable");
         assert!(
             (level - 5.0).abs() < 1e-9,
             "the level is the steady value, got {level}"
@@ -129,16 +130,16 @@ mod tests {
             (level - 5.0).abs() < 1e-9,
             "the median absorbs one outlier, got {level}"
         );
-        assert_eq!(stable, 0, "one outlier breaks strict steady state");
+        assert!(!stable, "one outlier breaks strict steady state");
     }
 
     /// Below `min_samples` the signal is never stable, however clean.
     #[test]
     fn reports_unstable_until_min_samples() {
         let node = IsStable::new(0.05, 4);
-        assert_eq!(eval(&node, &[5.0]).1, 0);
-        assert_eq!(eval(&node, &[5.0; 3]).1, 0);
-        assert_eq!(eval(&node, &[5.0; 4]).1, 1);
+        assert!(!eval(&node, &[5.0]).1);
+        assert!(!eval(&node, &[5.0; 3]).1);
+        assert!(eval(&node, &[5.0; 4]).1);
     }
 
     /// A level near zero still settles, thanks to the absolute floor.
@@ -146,7 +147,7 @@ mod tests {
     fn a_near_zero_level_still_settles() {
         let node = IsStable::new(0.05, 4);
         let (level, stable) = eval(&node, &[0.0; 8]);
-        assert_eq!(stable, 1);
+        assert!(stable);
         assert!(level.abs() < 1e-9);
     }
 
@@ -155,7 +156,7 @@ mod tests {
     #[test]
     fn empty_and_even_windows() {
         let node = IsStable::new(0.05, 2);
-        let mut out = [Value::F64(1.0), Value::U64(1)];
+        let mut out = [Value::F64(1.0), Value::Bool(true)];
         node.eval(&[window(&[])], &mut out);
         assert!(
             matches!(out, [Value::None, Value::None]),
@@ -175,8 +176,8 @@ mod tests {
         .expect("compile");
         k.set_input("samples", window(&[5.0; 8]))
             .expect("write the window");
-        assert_eq!(k.pull("stable").as_u64(), 1);
+        assert_eq!(k.pull("stable"), Value::Bool(true));
         assert!((k.pull("stable_value").as_f64() - 5.0).abs() < 1e-9);
-        assert_eq!(k.pull("stable").as_u64(), 1);
+        assert_eq!(k.pull("stable"), Value::Bool(true));
     }
 }

@@ -47,7 +47,8 @@
 
 use std::collections::HashMap;
 
-use crate::ast::Value;
+use crate::ast::{PortType, Value};
+use crate::derive_support::DeclaredValue;
 use crate::iteration::comprehension::eval_source::NoneRead;
 use crate::kernel::interp::Lookup;
 use crate::kernel::interp::interpolate_with_lookup;
@@ -645,7 +646,7 @@ pub fn pre_evaluate_clause(
     // (comprehension_forms.md §3.1.4).
     if is_single_bare_ident(spec_text) {
         let name = spec_text.trim();
-        if let Some(value) = scope.lookup(name) {
+        if let Some(value) = (&scope as &dyn Lookup).lookup(name) {
             return Ok(peel_or_wrap(value));
         }
         return Err(format!(
@@ -762,16 +763,18 @@ impl SynthesisScope<'_> {
     }
 }
 
+/// A probe and a workload param are values known by their variant, so
+/// each is declared `Dyn`; the parent kernel's names come with the
+/// types the kernel declares for them.
 impl Lookup for SynthesisScope<'_> {
-    fn lookup(&self, name: &str) -> Option<Value> {
+    fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
+        let text = |text: &String| DeclaredValue::new(Self::text_value(text), PortType::Dyn);
         if let Some(probe) = self.probes.get(name) {
-            return Some(Self::text_value(probe));
+            return Some(text(probe));
         }
-        self.parent_kernel.lookup(name).or_else(|| {
-            self.workload_params
-                .get(name)
-                .map(|param| Self::text_value(param))
-        })
+        self.parent_kernel
+            .lookup_declared(name)
+            .or_else(|| self.workload_params.get(name).map(text))
     }
 
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {

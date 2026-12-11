@@ -24,6 +24,7 @@ use crate::library::format::*;
 use crate::library::identity::*;
 
 use super::compile::Compiler;
+use super::family::{Family, family, held_by_i64, is_float, is_signed_word, is_unsigned_word};
 use crate::dsl::lexer::Span;
 
 /// Does the string literal contain at least one `{...}` placeholder
@@ -60,8 +61,9 @@ fn string_lit_has_real_placeholder(s: &str) -> bool {
     false
 }
 
-/// Whether `expr` is a literal a constant parameter takes: a number,
-/// possibly negated, or a string.
+/// Whether `expr` is a literal as a constant parameter reads it: a
+/// number, possibly negated, or a string. Any other expression there
+/// is replaced by the literal of its value ([`Compiler::known_constant`]).
 fn is_const_literal(expr: &Expr) -> bool {
     match expr {
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::StringLit(..) => true,
@@ -70,52 +72,222 @@ fn is_const_literal(expr: &Expr) -> bool {
     }
 }
 
-/// `func` (`u64_div`, `u64_mod`, `f64_div` or `f64_mod`) of `dividend`
-/// by `divisor`, as the call of the node with a constant divisor when
-/// `divisor` is a nonzero integer literal: `u64_div(x, 7)` and `x / 7`
-/// are `div(x, 7)`, and `u64_mod(x, 7)` and `x % 7` are `mod(x, 7)`.
-/// Those cannot answer `None`, so a division by a constant pays no test
-/// for a zero it never has (none_semantics.md, "Nodes that answer
-/// None"). A literal zero divisor, `0` or `0.0`, has no quotient or
-/// remainder for any dividend, and is refused. `None` for any other
-/// call, which is built as written.
-fn constant_divisor_call(
-    func: &str,
-    dividend: &Expr,
-    divisor: &Expr,
-    span: Span,
-) -> Result<Option<Expr>, String> {
-    let (constant, what) = match func {
-        "u64_div" => (Some("div"), "quotient"),
-        "u64_mod" => (Some("mod"), "remainder"),
-        "f64_div" => (None, "quotient"),
-        "f64_mod" => (None, "remainder"),
-        _ => return Ok(None),
-    };
-    let (zero, lit_span) = match divisor {
-        Expr::IntLit(v, s) => (*v == 0, *s),
-        Expr::FloatLit(v, s) => (*v == 0.0, *s),
-        _ => return Ok(None),
-    };
-    if zero {
-        let at = if lit_span.line == 0 { span } else { lit_span };
-        return Err(format!(
-            "line {}, col {}: {func} by the constant 0 has no answer for any input: a \
-             {what} by zero does not exist",
-            at.line, at.col,
-        ));
+impl Compiler {
+    /// The literal a constant parameter of `func` takes for `expr`, an
+    /// argument that is not one: the literal of the value `expr` has
+    /// when the program is built ([`Self::constant_value`]), a `const`
+    /// binding's or that of any expression of literals, library calls
+    /// and such consts. The factory then checks it by kind and
+    /// constraint exactly as it checks that literal written in the call.
+    ///
+    /// An `i64` below zero is the negated literal, which a constant
+    /// parameter reads as a float as it reads `-4`; a `bool` is `1` or
+    /// `0` for a `bool` parameter, and refused for any other, as is a
+    /// value no literal writes (a vector, JSON, bytes, `None`). An
+    /// expression with no value at build is refused, saying what it
+    /// reads that has none ([`Self::unknown_constant_reason`]).
+    fn known_constant(
+        &self,
+        func: &str,
+        param: &str,
+        slot: SlotType,
+        expr: &Expr,
+        at: Span,
+    ) -> Result<Expr, String> {
+        use crate::ast::Value;
+        if let Some(inlined) = self.with_consts_inlined(expr, 0)
+            && is_const_literal(&inlined)
+        {
+            return Ok(inlined);
+        }
+        let shown = super::pprint::pp_expr(expr);
+        let Some(value) = self.constant_value(expr) else {
+            return Err(format!(
+                "line {}, col {}: {func}: {param} expects {}, got `{shown}`, which is not known \
+                 when the program is built: {}; a constant parameter takes a literal, or a \
+                 const whose value is known when the program is built",
+                at.line,
+                at.col,
+                slot.type_name(),
+                self.unknown_constant_reason(expr),
+            ));
+        };
+        Ok(match value {
+            Value::U64(v) => Expr::IntLit(v, at),
+            Value::I64(v) if v >= 0 => Expr::IntLit(v.unsigned_abs(), at),
+            Value::I64(v) => Expr::UnaryNeg(Box::new(Expr::IntLit(v.unsigned_abs(), at)), at),
+            Value::F64(x) => Expr::FloatLit(x, at),
+            Value::Str(text) => Expr::StringLit(text.to_string(), at),
+            Value::Bool(b) if slot == SlotType::ConstBool => Expr::IntLit(u64::from(b), at),
+            Value::Bool(b) => {
+                return Err(format!(
+                    "bad constant {func}: {param} expects {}, got bool {b} (`{shown}`)",
+                    slot.type_name()
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "bad constant {func}: {param} expects {}, got {} (`{shown}`)",
+                    slot.type_name(),
+                    other.type_name()
+                ));
+            }
+        })
     }
-    let (Some(constant), Expr::IntLit(..)) = (constant, divisor) else {
-        return Ok(None);
-    };
-    Ok(Some(Expr::Call(CallExpr {
-        func: constant.to_string(),
-        args: vec![
-            Arg::Positional(dividend.clone()),
-            Arg::Positional(divisor.clone()),
-        ],
-        span,
-    })))
+
+    /// What `expr`, an argument with no value when the program is
+    /// built, reads that has none: an input, an extern, a binding that
+    /// is not a `const`, or a module, naming it and the `const`
+    /// bindings it was reached through.
+    fn unknown_constant_reason(&self, expr: &Expr) -> String {
+        let mut via = Vec::new();
+        self.unknown_read(expr, &mut via, 0)
+            .unwrap_or_else(|| "it does not fold to a value".to_string())
+    }
+
+    /// The first read of [`Self::unknown_constant_reason`] in `expr`,
+    /// with `via` the `const` names that led to it.
+    fn unknown_read(&self, expr: &Expr, via: &mut Vec<String>, depth: usize) -> Option<String> {
+        // As deep as `with_consts_inlined` follows a chain of consts.
+        const DEPTH: usize = 32;
+        if depth > DEPTH {
+            return Some("it reads a chain of consts too deep to follow".to_string());
+        }
+        let through = |via: &[String]| match via {
+            [] => String::new(),
+            [one] => format!(" through the const `{one}`"),
+            many => format!(
+                " through the consts {}",
+                many.iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        match expr {
+            Expr::IntLit(..) | Expr::FloatLit(..) => None,
+            Expr::StringLit(text, _) if !text.contains('{') => None,
+            Expr::StringLit(..) => Some(format!(
+                "it interpolates text{}, which is built per cycle",
+                through(via)
+            )),
+            Expr::Ident(name, _) if name == "true" || name == "false" => None,
+            Expr::Ident(name, _) => {
+                if let Some(bound) = self.const_exprs.get(name) {
+                    via.push(name.clone());
+                    let found = self.unknown_read(bound, via, depth + 1);
+                    via.pop();
+                    found
+                } else if self.scope_externs.contains(name) {
+                    Some(format!(
+                        "it reads the extern `{name}`{}, whose value is set when the kernel \
+                         is initialized",
+                        through(via)
+                    ))
+                } else if self.input_names.contains(name) {
+                    Some(format!(
+                        "it reads the input `{name}`{}, whose value is set per cycle",
+                        through(via)
+                    ))
+                } else {
+                    Some(format!(
+                        "it reads `{name}`{}, which is not a const",
+                        through(via)
+                    ))
+                }
+            }
+            Expr::Call(call) if self.has_known_module(&call.func) => Some(format!(
+                "it calls the module `{}`{}, which is not folded when the program is built",
+                call.func,
+                through(via)
+            )),
+            Expr::Call(call) if registry::lookup(&call.func).is_none() => Some(format!(
+                "it calls `{}`{}, which is not a library node",
+                call.func,
+                through(via)
+            )),
+            Expr::Call(call) => call.args.iter().find_map(|arg| match arg {
+                Arg::Positional(e) | Arg::Named(_, e) => self.unknown_read(e, via, depth),
+            }),
+            Expr::BinOp(l, _, r) => self
+                .unknown_read(l, via, depth)
+                .or_else(|| self.unknown_read(r, via, depth)),
+            Expr::UnaryNeg(e, _) | Expr::UnaryBitNot(e, _) | Expr::Cast(e, _, _) => {
+                self.unknown_read(e, via, depth)
+            }
+            other => Some(format!(
+                "it reads `{}`{}, which has no value of its own when the program is built",
+                super::pprint::pp_expr(other),
+                through(via)
+            )),
+        }
+    }
+
+    /// `func` (`u64_div`, `u64_mod`, `i64_div`, `i64_mod`, `f64_div` or
+    /// `f64_mod`) of `dividend` by `divisor`, as the call of the node with a constant
+    /// divisor when the divisor's value is known at compile time
+    /// ([`Self::constant_value`]) and is a nonzero `u64`: `u64_div(x, 7)`
+    /// and `x / 7` are `div(x, 7)`, `u64_mod(x, 7)` and `x % 7` are
+    /// `mod(x, 7)`, and so is a division by a `const` bound to `7`, or to
+    /// any expression that folds to it. Those cannot answer `None`, so a
+    /// division by a constant pays no test for a zero it never has
+    /// (none_semantics.md, "Nodes that answer None").
+    ///
+    /// A divisor known to be zero, the literal `0` or `0.0` or a `const`
+    /// whose value is, has no quotient or remainder for any dividend, and
+    /// is refused for all six. `None` for any other call, which is built
+    /// as written.
+    fn constant_divisor_call(
+        &self,
+        func: &str,
+        dividend: &Expr,
+        divisor: &Expr,
+        span: Span,
+    ) -> Result<Option<Expr>, String> {
+        use crate::ast::Value;
+        let (constant, what) = match func {
+            "u64_div" => (Some("div"), "quotient"),
+            "u64_mod" => (Some("mod"), "remainder"),
+            "i64_div" | "f64_div" => (None, "quotient"),
+            "i64_mod" | "f64_mod" => (None, "remainder"),
+            _ => return Ok(None),
+        };
+        let Some(value) = self.constant_value(divisor) else {
+            return Ok(None);
+        };
+        let zero = match value {
+            Value::U64(v) => v == 0,
+            Value::I64(v) => v == 0,
+            Value::F64(v) => v == 0.0,
+            _ => false,
+        };
+        if zero {
+            let at = match expr_span(divisor) {
+                Span { line: 0, .. } => span,
+                s => s,
+            };
+            let named = match divisor {
+                Expr::IntLit(..) | Expr::FloatLit(..) => "0".to_string(),
+                other => format!("`{}`, which is 0,", super::pprint::pp_expr(other)),
+            };
+            return Err(format!(
+                "line {}, col {}: {func} by the constant {named} has no answer for any \
+                 input: a {what} by zero does not exist",
+                at.line, at.col,
+            ));
+        }
+        let (Some(constant), Value::U64(v)) = (constant, value) else {
+            return Ok(None);
+        };
+        Ok(Some(Expr::Call(CallExpr {
+            func: constant.to_string(),
+            args: vec![
+                Arg::Positional(dividend.clone()),
+                Arg::Positional(Expr::IntLit(v, expr_span(divisor))),
+            ],
+            span,
+        })))
+    }
 }
 
 /// The source span of an expression, for diagnostics. `BinOp`
@@ -172,16 +344,80 @@ fn render_list_literal(elems: &[Expr]) -> String {
     elems.iter().map(elem).collect::<Vec<_>>().join(", ")
 }
 
-/// Wrap an expression in a `to_f64(expr)` call. Used by the
-/// `if(cond, a, b)` desugar to widen a u64 branch when the other
-/// branch is f64.
-fn wrap_to_f64(inner: Expr) -> Expr {
-    let span = expr_span(&inner);
-    Expr::Call(crate::dsl::ast::CallExpr {
-        func: "to_f64".into(),
-        args: vec![Arg::Positional(inner)],
-        span,
-    })
+/// The type of an operator's answer over a [`Family`] whose integer
+/// forms answer a number: `u64`, `i64` or `f64`. An `Unmixable` pair is
+/// typed `i64`, the type it has when its `u64` is a constant, and is
+/// refused when it is built otherwise; a 128-bit operand is typed as
+/// itself, and refused.
+fn number_type(family: Family) -> PortType {
+    match family {
+        Family::Unsigned => PortType::U64,
+        Family::Signed | Family::Unmixable { .. } => PortType::I64,
+        Family::Float | Family::Other => PortType::F64,
+        Family::Wide(t) => t,
+    }
+}
+
+/// The type of `&`, `|`, `^`, `<<` or `>>` over a [`Family`] (other than
+/// two `bool`s, which are the logic nodes): `u64` over unsigned
+/// integers, `i64` over signed ones, and `u64` over a float or a value
+/// with no number, whose wire the assembler then refuses at the `u64`
+/// port, never reinterpreting a float's bits.
+fn bitwise_type(family: Family) -> PortType {
+    match family {
+        Family::Signed | Family::Unmixable { .. } => PortType::I64,
+        Family::Wide(t) => t,
+        Family::Unsigned | Family::Float | Family::Other => PortType::U64,
+    }
+}
+
+/// The type of `if(c, a, b)` over branches of types `a` and `b`
+/// (polydat_grammar.md §7): `str` when either is, `bool` when both are,
+/// and otherwise the family's number, `f64` beside a float, `u64` over
+/// unsigned integers and `bool`s, `i64` over signed ones; `u64` beside
+/// a value with no number, which the assembler converts or refuses.
+fn if_select_type(a: PortType, b: PortType) -> PortType {
+    if a == PortType::Str || b == PortType::Str {
+        return PortType::Str;
+    }
+    if a == PortType::Bool && b == PortType::Bool {
+        return PortType::Bool;
+    }
+    match family(a, b) {
+        Family::Other => PortType::U64,
+        f => number_type(f),
+    }
+}
+
+/// The type `-x` has for an operand of type `ty` (polydat_grammar.md
+/// §6.3): `f64` for a float, and for a value with no number, whose
+/// wire the `f64` node's port converts or refuses; the 128-bit type
+/// itself, which is refused; and `i64` for every integer and `bool`,
+/// a `u64` among them, which is a constant `i64` holds or is refused.
+fn neg_type(ty: PortType) -> PortType {
+    if matches!(ty, PortType::U128 | PortType::I128) {
+        ty
+    } else if is_float(ty) || ty.numeric_domain().is_none() {
+        PortType::F64
+    } else {
+        PortType::I64
+    }
+}
+
+/// The type `!x` has for an operand of type `ty` (polydat_grammar.md
+/// §6.3): a `u64` for an unsigned integer, an `i64` for a signed one,
+/// both bitwise; a `bool` for every other type, whose `!` is the
+/// negation of its truth. A 128-bit integer has no `!`, and is
+/// answered here as a `bool` only so that inference goes on; its
+/// lowering refuses it.
+fn not_type(ty: PortType) -> PortType {
+    if is_unsigned_word(ty) {
+        PortType::U64
+    } else if is_signed_word(ty) {
+        PortType::I64
+    } else {
+        PortType::Bool
+    }
 }
 
 /// Flatten an `+`-tree of Str operands into a single sequence.
@@ -204,17 +440,31 @@ fn flatten_str_add(expr: &Expr, out: &mut Vec<Expr>) {
 ///
 /// Uses heuristics to infer the output port type (u64, f64, str, a
 /// cast's target, `Ext` for a `for` producer, a registered function's
-/// `output_port`). This drives type-aware operator dispatch: when both
-/// operands of an arithmetic operator are u64, the compiler selects
-/// the u64 variant (e.g. `u64_mul`) instead of the f64 variant
-/// (`f64_mul`).
+/// `output_port`). This drives type-aware operator dispatch: an
+/// operator takes the form of its operands' [`Family`], `u64_mul` over
+/// unsigned integers and `bool`s, `i64_mul` over signed integers,
+/// `f64_mul` beside a float (polydat_grammar.md §6.2), and the type
+/// inferred for it is that form's answer.
 ///
-/// Unknown cases default to `PortType::U64`.
+/// A name a binding reads is typed by its declaration, which the
+/// compiler lowers before any reader (`compile::forward_reads`); a call
+/// whose function the registry does not type, and a name no statement
+/// declares, which the assembler refuses later, answer `PortType::U64`.
+///
+/// A call is typed as the lowering builds it: `if(…)` as the library's
+/// select, whatever the program names a module; any other name the
+/// program's own module takes ([`Compiler::has_known_module`]) as the
+/// module's declared output (an untyped output, a compatibility
+/// module's, as `u64`), so a module `min` or `sin` is typed as itself
+/// and not as the library node of its name; and otherwise by the
+/// registry, a variadic overload such as `min` by its arguments'
+/// family ([`registry::Overload::variadic`]).
 pub(super) fn infer_expr_type(
     expr: &Expr,
     asm: &PolydatAssembler,
-    input_names: &[String],
+    compiler: &Compiler,
 ) -> PortType {
+    let input_names = &compiler.input_names;
     match expr {
         Expr::IntLit(_, _) => PortType::U64,
         Expr::FloatLit(_, _) => PortType::F64,
@@ -234,6 +484,44 @@ pub(super) fn infer_expr_type(
             }
             // Check if it's a known binding — look up output type from assembler.
             asm.output_type(name).unwrap_or(PortType::U64)
+        }
+        // `if(c, a, b)` has the type of the select it lowers to
+        // ([`if_select_type`]).
+        Expr::Call(call) if call.func == "if" && call.args.len() == 3 => {
+            let branch = |i: usize| match &call.args[i] {
+                Arg::Positional(e) | Arg::Named(_, e) => infer_expr_type(e, asm, compiler),
+            };
+            if_select_type(branch(1), branch(2))
+        }
+        // A module the program names takes the call before the
+        // registry does, as the lowering gives it the call.
+        Expr::Call(call) if compiler.has_known_module(&call.func) => compiler
+            .module_output_type(&call.func)
+            .unwrap_or(PortType::U64),
+        // A variadic overload (`min`, `max`) has the type of its
+        // arguments' family's form, the form the lowering builds; a
+        // `u64` beside a signed integer is the `i64` form, which it is
+        // when the `u64` is a constant `i64` holds, and is refused when
+        // it is built otherwise.
+        Expr::Call(call)
+            if !call.args.is_empty()
+                && crate::dsl::registry::overload(&call.func).is_some_and(|o| o.variadic) =>
+        {
+            let types: Vec<PortType> = call
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    Arg::Positional(e) | Arg::Named(_, e) => infer_expr_type(e, asm, compiler),
+                })
+                .collect();
+            let family = match Family::of(&types) {
+                Family::Unmixable { .. } => Family::Signed,
+                f => f,
+            };
+            let overload = crate::dsl::registry::overload(&call.func).expect("matched above");
+            crate::dsl::registry::lookup(overload.family_form(family))
+                .and_then(|sig| sig.output_port)
+                .unwrap_or_else(|| number_type(family))
         }
         Expr::Call(call) => {
             // The registry is the source of truth: macro-registered
@@ -256,11 +544,13 @@ pub(super) fn infer_expr_type(
                         .filter(|(i, _)| params.get(*i).is_none_or(|p| p.slot_type.is_wire()))
                         .map(|(_, arg)| match arg {
                             Arg::Positional(e) | Arg::Named(_, e) => {
-                                infer_expr_type(e, asm, input_names)
+                                infer_expr_type(e, asm, compiler)
                             }
                         })
                         .collect();
-                    overload.resolve(&wire_types)
+                    overload
+                        .resolve(&wire_types)
+                        .unwrap_or(overload.forms[0].func)
                 }
                 None => call.func.as_str(),
             };
@@ -302,41 +592,50 @@ pub(super) fn infer_expr_type(
         }
         Expr::BinOp(lhs, op, rhs) => {
             match op {
-                BinOpKind::BitAnd
-                | BinOpKind::BitOr
-                | BinOpKind::BitXor
-                | BinOpKind::Shl
-                | BinOpKind::Shr => PortType::U64,
+                // `&`, `|` and `^` between two `bool`s are the logic
+                // nodes, a `bool`; over other integers the `u64` or
+                // the `i64` nodes by their family, and the `u64` nodes
+                // over anything else, which the assembler refuses.
+                BinOpKind::BitAnd | BinOpKind::BitOr | BinOpKind::BitXor => {
+                    let lt = infer_expr_type(lhs, asm, compiler);
+                    let rt = infer_expr_type(rhs, asm, compiler);
+                    if lt == PortType::Bool && rt == PortType::Bool {
+                        PortType::Bool
+                    } else {
+                        bitwise_type(family(lt, rt))
+                    }
+                }
+                // A shift has the family of the value it shifts.
+                BinOpKind::Shl | BinOpKind::Shr => {
+                    let lt = infer_expr_type(lhs, asm, compiler);
+                    bitwise_type(family(lt, PortType::U64))
+                }
                 BinOpKind::Pow => PortType::F64,
-                // Comparison operators always produce a u64 truth
-                // value (0 or 1) regardless of operand types — the
-                // type-aware desugar in compile_binding picks the
-                // right input variant.
+                // A comparison is a `bool` whatever its operands' types
+                // (polydat_grammar.md §7); the desugar in
+                // compile_binding picks the node by those types.
                 BinOpKind::Eq
                 | BinOpKind::Ne
                 | BinOpKind::Lt
                 | BinOpKind::Gt
                 | BinOpKind::Le
-                | BinOpKind::Ge => PortType::U64,
-                // Logical `&&` / `||` produce a u64 truthiness (0/1),
-                // like comparisons (polydat_grammar.md §7).
-                BinOpKind::And | BinOpKind::Or => PortType::U64,
+                | BinOpKind::Ge => PortType::Bool,
+                // Logical `&&` / `||` are a `bool`, like comparisons.
+                BinOpKind::And | BinOpKind::Or => PortType::Bool,
                 _ => {
-                    let lt = infer_expr_type(lhs, asm, input_names);
-                    let rt = infer_expr_type(rhs, asm, input_names);
+                    let lt = infer_expr_type(lhs, asm, compiler);
+                    let rt = infer_expr_type(rhs, asm, compiler);
                     if matches!(op, BinOpKind::Add) && (lt == PortType::Str || rt == PortType::Str)
                     {
                         PortType::Str
-                    } else if lt == PortType::F64 || rt == PortType::F64 {
-                        PortType::F64
                     } else {
-                        PortType::U64
+                        number_type(family(lt, rt))
                     }
                 }
             }
         }
-        Expr::UnaryNeg(_, _) => PortType::F64,
-        Expr::UnaryBitNot(_, _) => PortType::U64,
+        Expr::UnaryNeg(inner, _) => neg_type(infer_expr_type(inner, asm, compiler)),
+        Expr::UnaryBitNot(inner, _) => not_type(infer_expr_type(inner, asm, compiler)),
         Expr::ArrayLit(_, _) => PortType::U64,
         Expr::FieldAccess { source, field, .. } => {
             // Treat as an identifier reference — check assembler for output type.
@@ -393,24 +692,29 @@ impl Compiler {
     ) -> Result<(), String> {
         match value {
             Expr::Call(call) => {
-                // A quotient or remainder by a literal divisor is the
-                // node with a constant divisor, which cannot answer
-                // `None`.
+                // A quotient or remainder by a divisor known at compile
+                // time is the node with a constant divisor, which cannot
+                // answer `None`.
                 if !self.has_known_module(&call.func)
                     && let [Arg::Positional(dividend), Arg::Positional(divisor)] =
                         call.args.as_slice()
                     && let Some(specialized) =
-                        constant_divisor_call(&call.func, dividend, divisor, call.span)?
+                        self.constant_divisor_call(&call.func, dividend, divisor, call.span)?
                 {
                     return self.compile_binding_inner(asm, targets, &specialized);
                 }
                 // `if(cond, a, b)` is a compiler intrinsic — desugar
-                // to `select_u64(cond, a, b)` or `select_f64(cond, a, b)`
-                // based on the inferred types of the two branches.
-                // Mismatched branch types are widened: any u64 branch
-                // is wrapped in `to_f64(...)` when the other branch is
-                // f64. Both branches always evaluate (no short-circuit);
-                // see polydat_grammar.md §7.1 for the rationale.
+                // to `select_u64`, `select_f64`, `select_str` or
+                // `select_bool` by the inferred types of the two
+                // branches. Mismatched branch types are widened: a u64
+                // branch goes through `to_f64` when the other branch is
+                // f64, and a `bool` branch reaches a number's select
+                // through the catalog's exact widening when the other
+                // branch is a number. Both branches always
+                // evaluate (no short-circuit); see polydat_grammar.md
+                // §7.1 for the rationale. The select is the library's
+                // node whatever the program names a module, so an
+                // author's module cannot take an `if`'s place.
                 if call.func == "if" {
                     if call.args.len() != 3 {
                         return Err(format!(
@@ -419,53 +723,81 @@ impl Compiler {
                             call.args.len()
                         ));
                     }
-                    let cond_arg = call.args[0].clone();
-                    let a_expr = match &call.args[1] {
-                        Arg::Positional(e) => e.clone(),
-                        Arg::Named(_, e) => e.clone(),
+                    let arg = |i: usize| match &call.args[i] {
+                        Arg::Positional(e) | Arg::Named(_, e) => e,
                     };
-                    let b_expr = match &call.args[2] {
-                        Arg::Positional(e) => e.clone(),
-                        Arg::Named(_, e) => e.clone(),
-                    };
-                    let a_type = infer_expr_type(&a_expr, asm, &self.input_names);
-                    let b_type = infer_expr_type(&b_expr, asm, &self.input_names);
-                    // Branch-type priority: Str > F64 > U64. When
-                    // either branch is Str, route through select_str
-                    // (the other branch auto-converts to Str at wire
-                    // resolution per PortType's "any → Str" rule).
-                    // Otherwise the existing F64/U64 widening path
-                    // applies.
-                    let str_path = a_type == PortType::Str || b_type == PortType::Str;
-                    let f64_path =
-                        !str_path && (a_type == PortType::F64 || b_type == PortType::F64);
-                    let widened_a = if f64_path && a_type == PortType::U64 {
-                        wrap_to_f64(a_expr.clone())
+                    // The condition reads by the one truth rule
+                    // (polydat_grammar.md §7.2): an unsigned integer
+                    // or a `bool` goes to the select as written, and
+                    // the select's overload takes the form for it.
+                    let cond_type = infer_expr_type(arg(0), asm, self);
+                    let cond = self.compile_truth(asm, arg(0), cond_type, false)?;
+                    let a_type = infer_expr_type(arg(1), asm, self);
+                    let b_type = infer_expr_type(arg(2), asm, self);
+                    // The select is the one of the branches' type
+                    // ([`if_select_type`]): `str` when either branch is
+                    // (the other converts to text at wire resolution),
+                    // `bool` when both are, so `if(c, x > 1, y > 2)` is a
+                    // truth value, and otherwise the number of the
+                    // branches' family, as an arithmetic operator's:
+                    // `f64` beside a float, `u64` over unsigned integers
+                    // and `bool`s, `i64` over signed integers.
+                    let select_type = if_select_type(a_type, b_type);
+                    let family = if matches!(select_type, PortType::Str | PortType::Bool) {
+                        Family::Other
                     } else {
-                        a_expr
+                        self.family_of(arg(1), arg(2), a_type, b_type)
                     };
-                    let widened_b = if f64_path && b_type == PortType::U64 {
-                        wrap_to_f64(b_expr.clone())
-                    } else {
-                        b_expr
+                    let shown = || super::pprint::pp_expr(value);
+                    self.refuse_family(family, &shown, call.span)?;
+                    let a = self.family_operand(asm, arg(1), a_type, family)?;
+                    let b = self.family_operand(asm, arg(2), b_type, family)?;
+                    let func_name = match (select_type, family) {
+                        (PortType::Str, _) => "select_str",
+                        (PortType::Bool, _) => "select_bool",
+                        (_, Family::Float) => "select_f64",
+                        (_, Family::Signed) => "select_i64",
+                        _ => "select_u64",
                     };
-                    let func_name = if str_path {
-                        "select_str"
-                    } else if f64_path {
-                        "select_f64"
-                    } else {
-                        "select_u64"
-                    };
-                    let new_call = crate::dsl::ast::CallExpr {
-                        func: func_name.into(),
-                        args: vec![
-                            cond_arg,
-                            Arg::Positional(widened_a),
-                            Arg::Positional(widened_b),
-                        ],
-                        span: call.span,
-                    };
-                    return self.compile_binding(asm, targets, &Expr::Call(new_call));
+                    self.add_builtin(asm, &targets[0], func_name, vec![cond, a, b])?;
+                    return Ok(());
+                }
+
+                // `min` and `max` build the form of their arguments'
+                // family, as an operator does (polydat_grammar.md §6.2):
+                // `min_u64` over unsigned integers and `bool`s, `min_i64`
+                // over integers `i64` holds with one signed, `min_f64`
+                // beside a float; a `u64` beside a signed integer that
+                // is not a constant `i64` holds, and a 128-bit integer,
+                // are refused. A module the program names `min` is its.
+                if let Some(overload) = registry::overload(&call.func).filter(|o| o.variadic)
+                    && !self.has_known_module(&call.func)
+                {
+                    if call.args.is_empty() {
+                        return Err(format!(
+                            "'{}' takes at least 1 argument, and got 0",
+                            call.func
+                        ));
+                    }
+                    let operands: Vec<(&Expr, PortType)> = call
+                        .args
+                        .iter()
+                        .map(|arg| {
+                            let e = match arg {
+                                Arg::Positional(e) | Arg::Named(_, e) => e,
+                            };
+                            (e, infer_expr_type(e, asm, self))
+                        })
+                        .collect();
+                    let family = self.family_of_all(&operands);
+                    let shown = || super::pprint::pp_expr(value);
+                    self.refuse_family(family, &shown, call.span)?;
+                    let form = overload.family_form(family);
+                    let mut wires = Vec::with_capacity(operands.len());
+                    for (e, ty) in operands {
+                        wires.push(self.family_operand(asm, e, ty, family)?);
+                    }
+                    return self.add_builtin(asm, &targets[0], form, wires);
                 }
 
                 let node_name = if targets.len() == 1 {
@@ -529,33 +861,37 @@ impl Compiler {
                     let wants_wire = expected_slot.map(|s| s.is_wire()).unwrap_or(variadic_wires);
 
                     // A constant parameter takes a literal, which the
-                    // factory checks against the parameter's type. A
-                    // name or an expression there would become a wire
-                    // the node has no port for, so it is refused here,
-                    // naming the parameter. A module the program
+                    // factory checks against the parameter's type, or
+                    // an expression whose value is known when the
+                    // program is built, a `const` above all, which
+                    // takes the place of its literal. Any other
+                    // expression would become a wire the node has no
+                    // port for, so it is refused here, naming the
+                    // parameter and what it reads. A module the program
                     // defines under the name is not the library node,
                     // and its parameters are its own.
-                    if let (Some(slot), Some(s)) = (expected_slot, sig)
+                    let known;
+                    let expr = if let (Some(slot), Some(s)) = (expected_slot, sig)
                         && slot.is_const()
                         && !is_const_literal(expr)
                         && !matches!(expr, Expr::ArrayLit(..) | Expr::For(_))
                         && !self.has_known_module(&call.func)
                     {
-                        let span = match expr_span(expr) {
+                        let at = match expr_span(expr) {
                             Span { line: 0, .. } => call.span,
                             s => s,
                         };
-                        return Err(format!(
-                            "line {}, col {}: {}: {} expects {}, got `{}`, which is not a \
-                             literal; a constant parameter takes a literal written in the call",
-                            span.line,
-                            span.col,
-                            call.func,
+                        known = self.known_constant(
+                            &call.func,
                             s.params[param_cursor].name,
-                            slot.type_name(),
-                            super::pprint::pp_expr(expr),
-                        ));
-                    }
+                            slot,
+                            expr,
+                            at,
+                        )?;
+                        &known
+                    } else {
+                        expr
+                    };
 
                     match expr {
                         Expr::Ident(id, _) => {
@@ -901,12 +1237,10 @@ impl Compiler {
                 self.all_names.push(name.clone());
             }
             Expr::BinOp(lhs, op, rhs) => {
-                // Desugar infix arithmetic to the equivalent function call node.
-                // Type-aware dispatch: infer operand types and select the
-                // appropriate u64 or f64 variant. When one operand is u64 and
-                // the other is f64, the u64 operand is auto-widened via to_f64.
-                let lhs_type = infer_expr_type(lhs, asm, &self.input_names);
-                let rhs_type = infer_expr_type(rhs, asm, &self.input_names);
+                // Desugar an infix operator to the library node of its
+                // operands' types (polydat_grammar.md §6.2, §7).
+                let lhs_type = infer_expr_type(lhs, asm, self);
+                let rhs_type = infer_expr_type(rhs, asm, self);
 
                 // Str + anything → str_concat. Either side being Str
                 // routes the `+` operator to the variadic concat node.
@@ -940,187 +1274,134 @@ impl Compiler {
                     return Ok(());
                 }
 
-                // Eager logical `&&` / `||` (polydat_grammar.md §7). Normalise
-                // each operand to truthiness (`x != 0` → 0/1), then
-                // bitwise-combine: the bitwise and/or of two truthiness
-                // values is the logical and/or. Both operands evaluate
-                // (eager; short-circuit is a deferred optimisation).
+                // Eager logical `&&` / `||` (polydat_grammar.md §7). Each
+                // operand is read for its truth, a `bool`, by the one
+                // truth rule (§7.2, [`Self::compile_truth`]), and the two
+                // are combined by `bool_and` / `bool_or`. Both operands
+                // evaluate (eager; short-circuit is a deferred
+                // optimisation).
                 if matches!(op, BinOpKind::And | BinOpKind::Or) {
-                    let lhs_truthy = Expr::BinOp(
-                        lhs.clone(),
-                        BinOpKind::Ne,
-                        Box::new(Expr::IntLit(0, expr_span(lhs))),
-                    );
-                    let rhs_truthy = Expr::BinOp(
-                        rhs.clone(),
-                        BinOpKind::Ne,
-                        Box::new(Expr::IntLit(0, expr_span(rhs))),
-                    );
-                    let wa = self.compile_binop_operand(asm, &lhs_truthy)?;
-                    let wb = self.compile_binop_operand(asm, &rhs_truthy)?;
+                    let wa = self.compile_truth(asm, lhs, lhs_type, true)?;
+                    let wb = self.compile_truth(asm, rhs, rhs_type, true)?;
                     let func = if matches!(op, BinOpKind::And) {
-                        "u64_and"
+                        "bool_and"
                     } else {
-                        "u64_or"
+                        "bool_or"
                     };
-                    let node = build_node(
-                        &self.build_context(),
-                        func,
-                        &[wa.clone(), wb.clone()],
-                        &[PortType::U64, PortType::U64],
-                        &[],
-                    )?;
-                    let name = &targets[0];
-                    asm.add_node(name, node, vec![wa, wb]);
-                    self.all_names.push(name.clone());
-                    return Ok(());
+                    return self.add_builtin(asm, &targets[0], func, vec![wa, wb]);
                 }
 
-                let (func_name, need_widen_lhs, need_widen_rhs) = match op {
-                    BinOpKind::Add
-                    | BinOpKind::Sub
-                    | BinOpKind::Mul
-                    | BinOpKind::Div
-                    | BinOpKind::Mod => {
-                        if lhs_type == PortType::U64 && rhs_type == PortType::U64 {
-                            if let Some(specialized) = constant_divisor_call(
-                                match op {
-                                    BinOpKind::Div => "u64_div",
-                                    BinOpKind::Mod => "u64_mod",
-                                    _ => "",
-                                },
-                                lhs,
-                                rhs,
-                                expr_span(rhs),
-                            )? {
-                                return self.compile_binding_inner(asm, targets, &specialized);
-                            }
-                            let name = match op {
-                                BinOpKind::Add => "u64_add",
-                                BinOpKind::Sub => "u64_sub",
-                                BinOpKind::Mul => "u64_mul",
-                                BinOpKind::Div => "u64_div",
-                                BinOpKind::Mod => "u64_mod",
-                                other => unreachable!(
-                                    "arithmetic dispatch reached with non-arithmetic \
-                                     BinOpKind {other:?}; the enclosing match only \
-                                     admits Add/Sub/Mul/Div/Mod"
-                                ),
-                            };
-                            (name, false, false)
-                        } else {
-                            // A literal zero divisor is refused; any other
-                            // is built as written.
-                            constant_divisor_call(
-                                match op {
-                                    BinOpKind::Div => "f64_div",
-                                    BinOpKind::Mod => "f64_mod",
-                                    _ => "",
-                                },
-                                lhs,
-                                rhs,
-                                expr_span(rhs),
-                            )?;
-                            let name = match op {
-                                BinOpKind::Add => "f64_add",
-                                BinOpKind::Sub => "f64_sub",
-                                BinOpKind::Mul => "f64_mul",
-                                BinOpKind::Div => "f64_div",
-                                BinOpKind::Mod => "f64_mod",
-                                other => unreachable!(
-                                    "arithmetic dispatch reached with non-arithmetic \
-                                     BinOpKind {other:?}; the enclosing match only \
-                                     admits Add/Sub/Mul/Div/Mod"
-                                ),
-                            };
-                            (name, lhs_type == PortType::U64, rhs_type == PortType::U64)
-                        }
+                // Between two `bool`s, `&`, `|`, `^`, `==` and `!=` are
+                // the logic nodes, which answer a `bool` and run as the
+                // same integer instruction the `u64` node would.
+                if lhs_type == PortType::Bool && rhs_type == PortType::Bool {
+                    let func = match op {
+                        BinOpKind::BitAnd => Some("bool_and"),
+                        BinOpKind::BitOr => Some("bool_or"),
+                        BinOpKind::BitXor | BinOpKind::Ne => Some("bool_xor"),
+                        BinOpKind::Eq => Some("bool_eq"),
+                        _ => None,
+                    };
+                    if let Some(func) = func {
+                        let wa = self.compile_binop_operand(asm, lhs)?;
+                        let wb = self.compile_binop_operand(asm, rhs)?;
+                        return self.add_builtin(asm, &targets[0], func, vec![wa, wb]);
                     }
-                    BinOpKind::Pow => ("pow", lhs_type == PortType::U64, rhs_type == PortType::U64),
-                    BinOpKind::BitAnd => ("u64_and", false, false),
-                    BinOpKind::BitOr => ("u64_or", false, false),
-                    BinOpKind::BitXor => ("u64_xor", false, false),
-                    BinOpKind::Shl => ("u64_shl", false, false),
-                    BinOpKind::Shr => ("u64_shr", false, false),
-                    // Comparison: pick u64 or f64 input variant. If
-                    // either operand is f64 we widen the u64 side via
-                    // ToF64 so both inputs share a type and the
-                    // f64-suffixed comparison node fires.
+                }
+
+                // Every other operator takes the form of its operands'
+                // family (polydat_grammar.md §6.2, [`Family`]): the
+                // `u64_*` node over unsigned integers and `bool`s, the
+                // `i64_*` node over signed integers, the `f64_*` node
+                // beside a float. A `bool` is the number `0` or `1`
+                // (type_system.md §1.4), and every integer operand
+                // reaches its node's port through the catalog's exact
+                // widening, a copy of its word; a `u64` beside a float
+                // is widened by the operator's own `to_f64`, and a `u64`
+                // constant beside a signed integer by `to_i64`. A shift
+                // is of the family of the value it shifts, by an
+                // unsigned count.
+                let shown = || super::pprint::pp_expr(value);
+                let at = match expr_span(lhs) {
+                    Span { line: 0, .. } => expr_span(rhs),
+                    s => s,
+                };
+                let family = match op {
+                    BinOpKind::Shl | BinOpKind::Shr => match family(lhs_type, PortType::U64) {
+                        Family::Unmixable { .. } => Family::Signed,
+                        Family::Float | Family::Other => Family::Unsigned,
+                        f => f,
+                    },
+                    BinOpKind::Pow => Family::Float,
+                    _ => self.family_of(lhs, rhs, lhs_type, rhs_type),
+                };
+                self.refuse_family(family, &shown, at)?;
+                let form = |unsigned: &'static str, signed: &'static str, float: &'static str| {
+                    match family {
+                        Family::Signed => signed,
+                        Family::Float => float,
+                        _ => unsigned,
+                    }
+                };
+                // Arithmetic over a value with no number is the `f64`
+                // form, whose port converts the wire through the catalog
+                // or refuses it.
+                let arith = |unsigned: &'static str, signed: &'static str, float: &'static str| {
+                    match family {
+                        Family::Other => float,
+                        _ => form(unsigned, signed, float),
+                    }
+                };
+                let func_name = match op {
+                    BinOpKind::Add => arith("u64_add", "i64_add", "f64_add"),
+                    BinOpKind::Sub => arith("u64_sub", "i64_sub", "f64_sub"),
+                    BinOpKind::Mul => arith("u64_mul", "i64_mul", "f64_mul"),
+                    BinOpKind::Div => arith("u64_div", "i64_div", "f64_div"),
+                    BinOpKind::Mod => arith("u64_mod", "i64_mod", "f64_mod"),
+                    BinOpKind::Pow => "pow",
+                    // A float or a value with no number goes to the
+                    // `u64` node, whose port refuses its wire by both
+                    // types: never a reinterpretation of a float's bits.
+                    BinOpKind::BitAnd => form("u64_and", "i64_and", "u64_and"),
+                    BinOpKind::BitOr => form("u64_or", "i64_or", "u64_or"),
+                    BinOpKind::BitXor => form("u64_xor", "i64_xor", "u64_xor"),
+                    BinOpKind::Shl => form("u64_shl", "i64_shl", "u64_shl"),
+                    BinOpKind::Shr => form("u64_shr", "i64_shr", "u64_shr"),
                     BinOpKind::Eq
                     | BinOpKind::Ne
                     | BinOpKind::Lt
                     | BinOpKind::Gt
                     | BinOpKind::Le
                     | BinOpKind::Ge => {
-                        // Three operand-type families: Str takes
-                        // priority (str_eq / str_ne are the only
-                        // ordered ops we support on Str so far —
-                        // <, >, <=, >= on Str fall through to the
-                        // u64 path which will surface a type
-                        // mismatch). f64 wins over u64 when either
-                        // side is f64 (with widening). u64 is the
-                        // default.
+                        // A string beside any operand compares as text;
+                        // only `==` and `!=` are defined on strings.
                         let str_path = lhs_type == PortType::Str || rhs_type == PortType::Str;
-                        let f64_path =
-                            !str_path && (lhs_type == PortType::F64 || rhs_type == PortType::F64);
-                        let prefix = if str_path {
-                            "str"
-                        } else if f64_path {
-                            "f64"
-                        } else {
-                            "u64"
-                        };
-                        let (suffix, symbol) = match op {
-                            BinOpKind::Eq => ("eq", "=="),
-                            BinOpKind::Ne => ("ne", "!="),
-                            BinOpKind::Lt => ("lt", "<"),
-                            BinOpKind::Gt => ("gt", ">"),
-                            BinOpKind::Le => ("le", "<="),
-                            BinOpKind::Ge => ("ge", ">="),
+                        let (u, i, f, s, symbol) = match op {
+                            BinOpKind::Eq => ("u64_eq", "i64_eq", "f64_eq", Some("str_eq"), "=="),
+                            BinOpKind::Ne => ("u64_ne", "i64_ne", "f64_ne", Some("str_ne"), "!="),
+                            BinOpKind::Lt => ("u64_lt", "i64_lt", "f64_lt", None, "<"),
+                            BinOpKind::Gt => ("u64_gt", "i64_gt", "f64_gt", None, ">"),
+                            BinOpKind::Le => ("u64_le", "i64_le", "f64_le", None, "<="),
+                            BinOpKind::Ge => ("u64_ge", "i64_ge", "f64_ge", None, ">="),
                             other => unreachable!(
                                 "comparison dispatch reached with non-comparison \
                                  BinOpKind {other:?}; the enclosing match only \
                                  admits Eq/Ne/Lt/Gt/Le/Ge"
                             ),
                         };
-                        let name: &'static str = match (prefix, suffix) {
-                            ("u64", "eq") => "u64_eq",
-                            ("u64", "ne") => "u64_ne",
-                            ("u64", "lt") => "u64_lt",
-                            ("u64", "gt") => "u64_gt",
-                            ("u64", "le") => "u64_le",
-                            ("u64", "ge") => "u64_ge",
-                            ("f64", "eq") => "f64_eq",
-                            ("f64", "ne") => "f64_ne",
-                            ("f64", "lt") => "f64_lt",
-                            ("f64", "gt") => "f64_gt",
-                            ("f64", "le") => "f64_le",
-                            ("f64", "ge") => "f64_ge",
-                            ("str", "eq") => "str_eq",
-                            ("str", "ne") => "str_ne",
-                            ("str", _) => {
+                        if str_path {
+                            let Some(s) = s else {
                                 return Err(format!(
                                     "comparison operator `{symbol}` is not supported for \
-                                 `str` operands; only `==` and `!=` are defined on \
-                                 strings. Compare string values for equality, or \
-                                 convert to a numeric type for ordering comparisons.",
+                                     `str` operands; only `==` and `!=` are defined on \
+                                     strings. Compare string values for equality, or \
+                                     convert to a numeric type for ordering comparisons.",
                                 ));
-                            }
-                            (other_prefix, other_suffix) => unreachable!(
-                                "comparison node-name dispatch fell through for \
-                                 (prefix={other_prefix:?}, suffix={other_suffix:?}); \
-                                 prefix is one of u64/f64/str and suffix one of \
-                                 eq/ne/lt/gt/le/ge by construction"
-                            ),
-                        };
-                        // Widen u64→f64 only on the f64 path. The
-                        // str path takes both sides as Str via
-                        // automatic conversion at wire-resolution
-                        // time (any type → Str is implicit per
-                        // PortType doc).
-                        let widen_lhs = f64_path && lhs_type == PortType::U64;
-                        let widen_rhs = f64_path && rhs_type == PortType::U64;
-                        (name, widen_lhs, widen_rhs)
+                            };
+                            s
+                        } else {
+                            form(u, i, f)
+                        }
                     }
                     BinOpKind::And | BinOpKind::Or => unreachable!(
                         "logical And/Or are desugared by the early-return \
@@ -1129,96 +1410,117 @@ impl Compiler {
                     ),
                 };
 
-                // Compile each operand. Simple identifiers and literals
-                // are resolved directly as wire references to avoid
-                // inserting Identity nodes that lose type information.
-                let lhs_ref = self.compile_binop_operand(asm, lhs)?;
-                let rhs_ref = self.compile_binop_operand(asm, rhs)?;
+                // A quotient or remainder by a divisor known at compile
+                // time: a `u64` one by a nonzero constant is the node
+                // with a constant divisor, which cannot answer `None`,
+                // and one by zero is refused in every family.
+                if let Some(specialized) = self.constant_divisor_call(func_name, lhs, rhs, at)? {
+                    return self.compile_binding_inner(asm, targets, &specialized);
+                }
 
-                // Insert to_f64 widening adapters where needed.
-                let lhs_final = if need_widen_lhs {
-                    let adapted = self.anon_name();
-                    asm.add_node(
-                        &adapted,
-                        Box::new(crate::library::convert::ToF64::new()),
-                        vec![lhs_ref],
-                    );
-                    WireRef::node(&adapted)
-                } else {
-                    lhs_ref
+                // Each operand reaches the node in the node's own family:
+                // a `u64` is widened by `to_f64` for an `f64` node and by
+                // `to_i64` for an `i64` one. A string comparison converts
+                // its operands at wire resolution, and a `u64` node takes
+                // its operands as they are, the assembler refusing a
+                // float's wire.
+                let operand_family = match func_name.split('_').next() {
+                    Some("i64") => Family::Signed,
+                    Some("f64" | "pow") => Family::Float,
+                    Some("u64") => Family::Unsigned,
+                    _ => Family::Other,
                 };
-                let rhs_final = if need_widen_rhs {
-                    let adapted = self.anon_name();
-                    asm.add_node(
-                        &adapted,
-                        Box::new(crate::library::convert::ToF64::new()),
-                        vec![rhs_ref],
-                    );
-                    WireRef::node(&adapted)
-                } else {
-                    rhs_ref
+                let lhs_final = self.family_operand(asm, lhs, lhs_type, operand_family)?;
+                let rhs_final = match op {
+                    // The count of a shift is a `u64` in either family.
+                    BinOpKind::Shl | BinOpKind::Shr => self.compile_binop_operand(asm, rhs)?,
+                    _ => self.family_operand(asm, rhs, rhs_type, operand_family)?,
                 };
-
-                let wire_refs = vec![lhs_final, rhs_final];
-                let wire_types: Vec<PortType> = wire_refs
-                    .iter()
-                    .map(|w| asm.wire_type(w).unwrap_or(PortType::U64))
-                    .collect();
-                let node = build_node(
-                    &self.build_context(),
-                    func_name,
-                    &wire_refs,
-                    &wire_types,
-                    &[],
-                )?;
-                let name = &targets[0];
-                asm.add_node(name, node, wire_refs);
-                self.all_names.push(name.clone());
+                self.add_builtin(asm, &targets[0], func_name, vec![lhs_final, rhs_final])?;
             }
-            Expr::UnaryNeg(inner, _) => {
-                // Desugar `-x` to `f64_sub(0.0, x)`.
-                let zero_name = self.anon_name();
-                asm.add_node(&zero_name, Box::new(ConstF64::new(0.0)), vec![]);
-
-                let inner_name = self.anon_name();
-                self.compile_binding(asm, std::slice::from_ref(&inner_name), inner)?;
-
-                let wire_refs = vec![WireRef::node(&zero_name), WireRef::node(&inner_name)];
-                let wire_types: Vec<PortType> = wire_refs
-                    .iter()
-                    .map(|w| asm.wire_type(w).unwrap_or(PortType::U64))
-                    .collect();
-                let node = build_node(
-                    &self.build_context(),
-                    "f64_sub",
-                    &wire_refs,
-                    &wire_types,
-                    &[],
-                )?;
-                let name = &targets[0];
-                asm.add_node(name, node, wire_refs);
-                self.all_names.push(name.clone());
+            Expr::UnaryNeg(inner, span) => {
+                // `-x` by the operand's family (polydat_grammar.md
+                // §6.3): `i64_neg` over an integer `i64` holds (a signed
+                // one, an unsigned one of at most 32 bits, a `bool`, or
+                // a `u64` constant `i64` holds, through `to_i64`);
+                // refused over any other `u64` and over a 128-bit
+                // integer; `f64_neg` over a float and a value with no
+                // number.
+                let ty = infer_expr_type(inner, asm, self);
+                if neg_type(ty) == PortType::I64 {
+                    let family = if held_by_i64(ty) || self.constant_fits_i64(inner) {
+                        Family::Signed
+                    } else {
+                        return Err(format!(
+                            "line {}, col {}: `{}` negates `{}`, a u64, and no integer type \
+                             holds the negation of every u64. Convert it: `to_i64(x)` reads \
+                             a `u64` as an `i64` and fails above `i64::MAX`; `x as f64` \
+                             computes in `f64`.",
+                            span.line,
+                            span.col,
+                            super::pprint::pp_expr(value),
+                            super::pprint::pp_expr(inner),
+                        ));
+                    };
+                    let wire = self.family_operand(asm, inner, ty, family)?;
+                    return self.add_builtin(asm, &targets[0], "i64_neg", vec![wire]);
+                }
+                if neg_type(ty) != PortType::F64 {
+                    let shown = || super::pprint::pp_expr(value);
+                    return self.refuse_family(Family::Wide(ty), &shown, *span);
+                }
+                // A float, or a value with no number, whose wire the
+                // `f64` port converts or refuses: `f64_neg`, which flips
+                // the sign bit, so `-0.0` is `-0.0` and a NaN's sign
+                // flips; a narrow float reaches it through its widening.
+                let wire = self.compile_binop_operand(asm, inner)?;
+                self.add_builtin(asm, &targets[0], "f64_neg", vec![wire])?;
             }
-            Expr::UnaryBitNot(inner, _) => {
-                // Desugar `!x` to `u64_not(x)`.
-                let inner_name = self.anon_name();
-                self.compile_binding(asm, std::slice::from_ref(&inner_name), inner)?;
-
-                let wire_refs = vec![WireRef::node(&inner_name)];
-                let wire_types: Vec<PortType> = wire_refs
-                    .iter()
-                    .map(|w| asm.wire_type(w).unwrap_or(PortType::U64))
-                    .collect();
-                let node = build_node(
-                    &self.build_context(),
-                    "u64_not",
-                    &wire_refs,
-                    &wire_types,
-                    &[],
-                )?;
+            Expr::UnaryBitNot(inner, span) => {
+                // `!x` by the operand's type (polydat_grammar.md §6.3):
+                // bitwise NOT over an integer, `u64_not` over an
+                // unsigned one and `i64_not` over a signed one; logical
+                // negation, `bool_not`, over a `bool`; and over any
+                // other type the negation of its truth: `x == 0.0` over
+                // a float, `bool_not(truth(x))` over the rest.
+                let ty = infer_expr_type(inner, asm, self);
                 let name = &targets[0];
-                asm.add_node(name, node, wire_refs);
-                self.all_names.push(name.clone());
+                if is_unsigned_word(ty) || is_signed_word(ty) || ty == PortType::Bool {
+                    let func = if ty == PortType::Bool {
+                        "bool_not"
+                    } else if is_unsigned_word(ty) {
+                        "u64_not"
+                    } else {
+                        "i64_not"
+                    };
+                    let wire = self.compile_binop_operand(asm, inner)?;
+                    return self.add_builtin(asm, name, func, vec![wire]);
+                }
+                if matches!(ty, PortType::U128 | PortType::I128) {
+                    return Err(format!(
+                        "line {}, col {}: `!` over a {} has no node: a 128-bit integer \
+                         has no bitwise NOT. Compare it, `x == 0`, for the negation \
+                         of its truth.",
+                        span.line,
+                        span.col,
+                        ty.to_keyword()
+                    ));
+                }
+                if matches!(ty, PortType::F64 | PortType::F32 | PortType::F16) {
+                    let operand = if ty == PortType::F64 {
+                        (**inner).clone()
+                    } else {
+                        Expr::Cast(inner.clone(), PortType::F64, *span)
+                    };
+                    let is_zero = Expr::BinOp(
+                        Box::new(operand),
+                        BinOpKind::Eq,
+                        Box::new(Expr::FloatLit(0.0, *span)),
+                    );
+                    return self.compile_binding_inner(asm, targets, &is_zero);
+                }
+                let truth = self.compile_truth(asm, inner, ty, true)?;
+                return self.add_builtin(asm, name, "bool_not", vec![truth]);
             }
             Expr::FieldAccess {
                 source,
@@ -1276,7 +1578,7 @@ impl Compiler {
                 // fusion adapter (type_system.md §3), or error if no valid fusion
                 // exists.
                 use crate::ast::PortType as PT;
-                let from = infer_expr_type(inner, asm, &self.input_names);
+                let from = infer_expr_type(inner, asm, self);
                 let inner_wire = self.compile_binop_operand(asm, inner)?;
                 let name = &targets[0];
                 let node: Box<dyn crate::ast::PolydatNode> = if from == *target {
@@ -1319,6 +1621,177 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    /// Add the library node `func` as `name`, over `wires`, as an
+    /// operator's or an intrinsic's lowering builds it: through the
+    /// registry by its name (an overloaded name builds the form the
+    /// wires' types resolve it to), never through a module the program
+    /// defines under the name. So a program or module that defines its
+    /// own `truth`, `bool_and` or `select_u64` does not change what
+    /// `if`, `&&`, `||` or `!` mean.
+    fn add_builtin(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        name: &str,
+        func: &str,
+        wires: Vec<WireRef>,
+    ) -> Result<(), String> {
+        let wire_types: Vec<PortType> = wires
+            .iter()
+            .map(|w| asm.wire_type(w).unwrap_or(PortType::U64))
+            .collect();
+        let node = build_node(&self.build_context(), func, &wires, &wire_types, &[])?;
+        asm.add_node(name, node, wires);
+        self.all_names.push(name.to_string());
+        Ok(())
+    }
+
+    /// The wire `wire`, a `u64`, widened to `f64` by `to_f64`: the
+    /// widening an operator or `if` inserts for its own `u64` operand
+    /// beside an `f64` one.
+    fn widen_to_f64(&mut self, asm: &mut PolydatAssembler, wire: WireRef) -> WireRef {
+        let adapted = self.anon_name();
+        asm.add_node(
+            &adapted,
+            Box::new(crate::library::convert::ToF64::new()),
+            vec![wire],
+        );
+        WireRef::node(&adapted)
+    }
+
+    /// The [`Family`] of an operator over `lhs` and `rhs`, of types
+    /// `lhs_type` and `rhs_type`: [`family`] of the two types, except
+    /// that a `u64` beside a signed integer is [`Family::Signed`] when
+    /// its value is known when the program is built
+    /// ([`Self::constant_value`]) and `i64` holds it, so `a - 1` and
+    /// `a * k`, with `const k := 3`, are `i64` arithmetic over an `i64`
+    /// `a`.
+    fn family_of(&self, lhs: &Expr, rhs: &Expr, lhs_type: PortType, rhs_type: PortType) -> Family {
+        self.family_of_all(&[(lhs, lhs_type), (rhs, rhs_type)])
+    }
+
+    /// [`Self::family_of`] over any number of operands, each with its
+    /// type: [`family_all`] of the types, [`Family::Signed`] where every
+    /// `u64` beside a signed integer is a constant `i64` holds.
+    fn family_of_all(&self, operands: &[(&Expr, PortType)]) -> Family {
+        let types: Vec<PortType> = operands.iter().map(|(_, t)| *t).collect();
+        let found = Family::of(&types);
+        if !matches!(found, Family::Unmixable { .. }) {
+            return found;
+        }
+        let constants = operands
+            .iter()
+            .filter(|(_, t)| !held_by_i64(*t))
+            .all(|(e, _)| self.constant_fits_i64(e));
+        if constants { Family::Signed } else { found }
+    }
+
+    /// Whether `expr` has a `u64` value when the program is built
+    /// ([`Self::constant_value`]) that `i64` holds: a literal, or a
+    /// `const`, that a signed operation reads as that `i64`.
+    fn constant_fits_i64(&self, expr: &Expr) -> bool {
+        matches!(
+            self.constant_value(expr),
+            Some(crate::ast::Value::U64(v)) if i64::try_from(v).is_ok()
+        )
+    }
+
+    /// Refuse an operator over a [`Family`] that has no node, naming the
+    /// expression (`shown`) and both types: a 128-bit operand, which no
+    /// operator takes, and a `u64` beside a signed integer, which no
+    /// integer type holds both of. `Ok` for every other family.
+    fn refuse_family(
+        &self,
+        family: Family,
+        shown: &dyn Fn() -> String,
+        at: Span,
+    ) -> Result<(), String> {
+        match family.refusal(&shown()) {
+            Some(why) => Err(format!("line {}, col {}: {why}", at.line, at.col)),
+            None => Ok(()),
+        }
+    }
+
+    /// The wire of `expr`, an operand of type `ty`, as it reaches a node
+    /// of `family`: a `u64` widened by `to_f64` for a [`Family::Float`]
+    /// node and by `to_i64` for a [`Family::Signed`] one (a constant that
+    /// `i64` holds, [`Self::family_of`], which the build folds), and any
+    /// other operand as it is, the assembler inserting the catalog's
+    /// exact widening where its type is not the port's.
+    fn family_operand(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        expr: &Expr,
+        ty: PortType,
+        family: Family,
+    ) -> Result<WireRef, String> {
+        let wire = self.compile_binop_operand(asm, expr)?;
+        Ok(match (family, ty) {
+            (Family::Float, PortType::U64) => self.widen_to_f64(asm, wire),
+            (Family::Signed, PortType::U64) => {
+                let anon = self.anon_name();
+                self.add_builtin(asm, &anon, "to_i64", vec![wire])?;
+                WireRef::node(anon)
+            }
+            _ => wire,
+        })
+    }
+
+    /// The wire of `expr`, an operand of type `ty`, read for its truth by
+    /// `if(…)`, `&&`, `||` and `!`: the language's one truth rule
+    /// (polydat_grammar.md §7.2, [`crate::ast::ValueRef::is_truthy`]).
+    ///
+    /// - A `bool` is read as written.
+    /// - An unsigned integer is read as written when `normalise` is
+    ///   false (`if`'s condition, which the select's `_on_u64` form tests
+    ///   against zero), else as `x != 0`, a `bool`.
+    /// - An `f64` is `x != 0.0` (`f64_ne`, native), so `-0.0` is false
+    ///   and `NaN` true; an `f32` or `f16` is widened to `f64` first.
+    /// - Every other type (a signed or 128-bit integer, a string, bytes,
+    ///   JSON, a vector, and the rest) is the library's `truth(x)`, the
+    ///   node that reads any value by the rule and answers a `bool`,
+    ///   built by [`Self::add_builtin`] so that no module the program
+    ///   names `truth` takes its place.
+    ///
+    /// A `None` operand makes each form `None` (Rule 1). Every form but
+    /// an unsigned integer read as written is a `bool`.
+    fn compile_truth(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        expr: &Expr,
+        ty: PortType,
+        normalise: bool,
+    ) -> Result<WireRef, String> {
+        let span = expr_span(expr);
+        let not_zero =
+            |e: Expr, zero: Expr| Expr::BinOp(Box::new(e), BinOpKind::Ne, Box::new(zero));
+        match ty {
+            PortType::Bool => self.compile_binop_operand(asm, expr),
+            t if is_unsigned_word(t) => {
+                if normalise {
+                    self.compile_binop_operand(asm, &not_zero(expr.clone(), Expr::IntLit(0, span)))
+                } else {
+                    self.compile_binop_operand(asm, expr)
+                }
+            }
+            PortType::F64 => {
+                self.compile_binop_operand(asm, &not_zero(expr.clone(), Expr::FloatLit(0.0, span)))
+            }
+            PortType::F32 | PortType::F16 => self.compile_binop_operand(
+                asm,
+                &not_zero(
+                    Expr::Cast(Box::new(expr.clone()), PortType::F64, span),
+                    Expr::FloatLit(0.0, span),
+                ),
+            ),
+            _ => {
+                let operand = self.compile_binop_operand(asm, expr)?;
+                let anon = self.anon_name();
+                self.add_builtin(asm, &anon, "truth", vec![operand])?;
+                Ok(WireRef::node(anon))
+            }
+        }
     }
 
     /// Compile a BinOp operand, returning a `WireRef` without creating

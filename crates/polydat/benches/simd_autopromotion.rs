@@ -90,7 +90,7 @@ fn bench_scalar_p3(
     burst: usize,
 ) {
     let mut kernel = compile_raw(&scalar_graph_source(depth));
-    let output_slot = kernel.resolve_output("out").unwrap();
+    let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
     let mut ordinal = 0u64;
     let mut output = vec![0i32; burst];
 
@@ -98,8 +98,8 @@ fn bench_scalar_p3(
     group.bench_with_input(BenchmarkId::new("scalar_p3", burst), &burst, |b, _| {
         b.iter(|| {
             for value in &mut output {
-                kernel.eval_at(&[ordinal, FACTOR, ADDEND]);
-                *value = kernel.get_slot(output_slot) as u32 as i32;
+                kernel.eval(&[ordinal, FACTOR, ADDEND]);
+                *value = kernel.word_at(0) as u32 as i32;
                 ordinal = ordinal.wrapping_add(1);
             }
             black_box(&output);
@@ -113,15 +113,11 @@ fn bench_offset_simd_p3(
     burst: usize,
 ) {
     let mut kernel = compile_raw(&vector_graph_source(depth));
-    let output_slot = kernel.resolve_output("out").unwrap();
+    let mut kernel = polydat::SlotReader::bind(kernel.as_mut(), &["out"]).unwrap();
     let vector = move |lanes: [i32; 4]| {
         let input = Bits128::from_lanes_i32(lanes);
-        kernel.eval_at(&[input.0[0], input.0[1], FACTOR, ADDEND]);
-        Bits128([
-            kernel.get_slot(output_slot),
-            kernel.get_slot(output_slot + 1),
-        ])
-        .lanes_i32()
+        kernel.eval(&[input.0[0], input.0[1], FACTOR, ADDEND]);
+        kernel.register_at(0).lanes_i32()
     };
     let scalar = move |value| scalar_oracle(depth, value);
     let mut stream = OrdinalI32x4Stream::new(

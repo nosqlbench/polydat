@@ -70,7 +70,10 @@ pub fn bind_under(
 /// slot's type, and the type of the parent's value: a declared input of
 /// another type, and an inferred one the catalog cannot convert the
 /// value into, whether it has no adapter for the pair or the adapter
-/// fails on this value.
+/// fails on this value. A number outside the range of the input's type
+/// is [`WriteError::OutOfRange`], in the form the parent holds it: a
+/// carrier past a narrow type's range, and a value the conversion into
+/// an inferred input refuses for its range (`convert::to_port`).
 pub(crate) fn copy_from_parent(
     child: &mut dyn Kernel,
     index: usize,
@@ -87,14 +90,38 @@ pub(crate) fn copy_from_parent(
         other => other,
     };
     if child.input_type_origin(name) != Some(crate::kernel::TypeOrigin::Inferred) {
-        return child.set_input_at(index, value).map_err(from_parent);
+        return child
+            .set_input_at(crate::kernel::SEAL, index, value)
+            .map_err(from_parent);
     }
     // The slot is asked first, so a `Dyn` slot gets the value as
     // written, and the type a refusal names is the slot's own.
-    match child.set_input_at(index, value.clone()) {
+    match child.set_input_at(crate::kernel::SEAL, index, value.clone()) {
         Err(WriteError::TypeMismatch { slot, expected, .. }) => {
+            // The conversion a host makes with `to_port`, so a number
+            // outside the slot's range is refused as one, in the form
+            // the parent holds it.
+            let refusal = match crate::convert::to_port(value.clone(), expected) {
+                Ok(converted) => {
+                    return child
+                        .set_input_at(crate::kernel::SEAL, index, converted)
+                        .map_err(from_parent);
+                }
+                Err(e) => e.refusal,
+            };
+            if let crate::convert::ConvertRefusal::OutOfRange(given) = refusal {
+                return Err(WriteError::OutOfRange {
+                    slot,
+                    expected,
+                    value: given,
+                });
+            }
+            // The catalog's own account of any other refusal, which logs
+            // what the author can do about a pair it has no adapter for.
             match crate::kernel::state::adapt_boundary_value(name, expected, value) {
-                Ok(converted) => child.set_input_at(index, converted).map_err(from_parent),
+                Ok(converted) => child
+                    .set_input_at(crate::kernel::SEAL, index, converted)
+                    .map_err(from_parent),
                 Err(_) => Err(WriteError::FromParent {
                     slot,
                     expected,
@@ -119,19 +146,21 @@ pub(crate) fn copy_from_parent(
 pub fn propagate_inputs(parent: &dyn Kernel, child: &mut dyn Kernel) -> Result<(), WriteError> {
     let child_coords = child.coord_count();
     for (index, name) in parent.input_names().iter().enumerate() {
-        let Some(value) = parent.input_value_at(index) else {
+        let Some(value) = parent.input_value_at(crate::kernel::SEAL, index) else {
             continue;
         };
         if matches!(value, Value::None) {
             continue;
         }
-        let Some(child_index) = child.input_index(name) else {
+        let Some(child_index) = child.input_index(crate::kernel::SEAL, name) else {
             continue;
         };
         // A coordinate is positioned with `set_inputs`; a cell-bound slot
         // reads its cell, and writing it would publish into a register
         // the whole scope shares.
-        if child_index < child_coords || child.input_is_cell_bound(child_index) {
+        if child_index < child_coords
+            || child.input_is_cell_bound_at(crate::kernel::SEAL, child_index)
+        {
             continue;
         }
         copy_from_parent(child, child_index, name, value)?;

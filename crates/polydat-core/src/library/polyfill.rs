@@ -442,6 +442,27 @@ fn __str_to_vec_i32(input: &str) -> Vec<i32> {
         .collect()
 }
 
+/// A JSON array of strings as a list of strings: the text a `vec_str`
+/// is written as (`__vec_str_to_str`), read back. Panics, naming the
+/// text, on anything that is not a JSON array of strings: a number in a
+/// list of names is a mistake in the text, not a name.
+#[crate::polydat_node(category = Conversions)]
+fn __str_to_vec_str(input: &str) -> Vec<Arc<str>> {
+    let raw = input.trim();
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("__str_to_vec_str: cannot parse {raw:?} as JSON array: {e}"));
+    let arr = parsed
+        .as_array()
+        .unwrap_or_else(|| panic!("__str_to_vec_str: parsed JSON is not an array: {raw:?}"));
+    arr.iter()
+        .map(|j| {
+            j.as_str().map(Arc::from).unwrap_or_else(|| {
+                panic!("__str_to_vec_str: element {j} is not a string in {raw:?}")
+            })
+        })
+        .collect()
+}
+
 // =================================================================
 // 4. Bytes ↔ {numerics, Bool, Str, Json, Vec}
 // =================================================================
@@ -640,18 +661,12 @@ fn __i32_to_json(n: i32) -> Arc<serde_json::Value> {
 
 #[crate::polydat_node(category = Conversions)]
 fn __f64_to_json(f: f64) -> Arc<serde_json::Value> {
-    let n = serde_json::Number::from_f64(f).unwrap_or_else(|| {
-        panic!("__f64_to_json: non-finite f64 {f} not representable as JSON number")
-    });
-    Arc::new(serde_json::Value::Number(n))
+    Arc::new(crate::ast::float_json(f))
 }
 
 #[crate::polydat_node(category = Conversions)]
 fn __f32_to_json(f: f32) -> Arc<serde_json::Value> {
-    let n = serde_json::Number::from_f64(f as f64).unwrap_or_else(|| {
-        panic!("__f32_to_json: non-finite f32 {f} not representable as JSON number")
-    });
-    Arc::new(serde_json::Value::Number(n))
+    Arc::new(crate::ast::float_json(f64::from(f)))
 }
 
 #[crate::polydat_node(category = Conversions)]
@@ -763,6 +778,22 @@ fn __json_to_vec_i32(j: &serde_json::Value) -> Vec<i32> {
         .collect()
 }
 
+/// A JSON array of strings as a list of strings. Panics on a value
+/// that is not an array, and on an element that is not a string.
+#[crate::polydat_node(category = Conversions)]
+fn __json_to_vec_str(j: &serde_json::Value) -> Vec<Arc<str>> {
+    let arr = j
+        .as_array()
+        .unwrap_or_else(|| panic!("__json_to_vec_str: JSON value {j} is not an array"));
+    arr.iter()
+        .map(|x| {
+            x.as_str()
+                .map(Arc::from)
+                .unwrap_or_else(|| panic!("__json_to_vec_str: element {x} is not a string"))
+        })
+        .collect()
+}
+
 // =================================================================
 // 6. Vec → {Str, Bytes, Json}, Vec ↔ Vec
 // =================================================================
@@ -778,12 +809,7 @@ fn __json_to_vec_i32(j: &serde_json::Value) -> Vec<i32> {
 fn __vec_f32_to_str(elems: &[f32]) -> String {
     let arr: Vec<serde_json::Value> = elems
         .iter()
-        .map(|&f| {
-            serde_json::Value::Number(
-                serde_json::Number::from_f64(f as f64)
-                    .unwrap_or_else(|| panic!("__vec_f32_to_str: non-finite element {f}")),
-            )
-        })
+        .map(|&f| crate::ast::float_json(f64::from(f)))
         .collect();
     serde_json::Value::Array(arr).to_string()
 }
@@ -795,6 +821,21 @@ fn __vec_i32_to_str(elems: &[i32]) -> String {
         .map(|&n| serde_json::Value::Number(serde_json::Number::from(n)))
         .collect();
     serde_json::Value::Array(arr).to_string()
+}
+
+/// A list of strings as the compact text of its JSON array, each
+/// element a JSON string: `["a","b"]`, which `__str_to_vec_str` reads
+/// back. Total: every string has a JSON form.
+#[crate::polydat_node(category = Conversions)]
+fn __vec_str_to_str(elems: &[Arc<str>]) -> String {
+    crate::ast::vec_str_json_text(elems)
+}
+
+/// A list of strings as a JSON array of JSON strings. Total: every
+/// string has a JSON form.
+#[crate::polydat_node(category = Conversions)]
+fn __vec_str_to_json(elems: &[Arc<str>]) -> Arc<serde_json::Value> {
+    Arc::new(crate::ast::vec_str_json(elems))
 }
 
 #[crate::polydat_node(category = Conversions)]
@@ -819,12 +860,7 @@ fn __vec_i32_to_bytes(elems: &[i32]) -> Vec<u8> {
 fn __vec_f32_to_json(elems: &[f32]) -> Arc<serde_json::Value> {
     let arr: Vec<serde_json::Value> = elems
         .iter()
-        .map(|&f| {
-            serde_json::Value::Number(
-                serde_json::Number::from_f64(f as f64)
-                    .unwrap_or_else(|| panic!("__vec_f32_to_json: non-finite element {f}")),
-            )
-        })
+        .map(|&f| crate::ast::float_json(f64::from(f)))
         .collect();
     Arc::new(serde_json::Value::Array(arr))
 }
@@ -1214,9 +1250,48 @@ mod tests {
         }
     }
 
+    /// JSON has no NaN or infinity: a float converted to JSON is `null`
+    /// for one, a number for any other, `-0.0` among them, and a float
+    /// list converted to JSON or to its JSON text holds `null` there.
     #[test]
-    fn float_to_json_non_finite_panics() {
-        check_panics(&F64ToJson::new(), Value::F64(f64::NAN), "non-finite");
+    fn a_non_finite_float_is_json_null() {
+        let json_of = |node: &dyn PolydatNode, v: Value| {
+            let mut out = [Value::None];
+            node.eval(&[v], &mut out);
+            match &out[0] {
+                Value::Json(j) => (**j).clone(),
+                other => panic!("expected Json, got {other:?}"),
+            }
+        };
+        let null = serde_json::Value::Null;
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(json_of(&F64ToJson::new(), Value::F64(f)), null);
+            let narrow = Value::U64(u64::from((f as f32).to_bits()));
+            assert_eq!(json_of(&F32ToJson::new(), narrow), null);
+        }
+        assert_eq!(
+            json_of(&F64ToJson::new(), Value::F64(-0.0)).to_string(),
+            "-0.0"
+        );
+        assert_eq!(
+            json_of(&F64ToJson::new(), Value::F64(1.5)).to_string(),
+            "1.5"
+        );
+        let list = Value::VecF32(SliceArc::from_vec(vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            1.5,
+        ]));
+        let expected = "[null,null,null,-0.0,1.5]";
+        assert_eq!(
+            json_of(&VecF32ToJson::new(), list.clone()).to_string(),
+            expected
+        );
+        let mut out = [Value::None];
+        VecF32ToStr::new().eval(&[list], &mut out);
+        assert_eq!(out[0], Value::Str(expected.into()));
     }
 
     // -----------------------------------------------------------

@@ -199,16 +199,19 @@ impl ScopedExpr {
     /// [`WriteError::CoordinateSlot`](crate::kernel::WriteError) for a
     /// coordinate, [`WriteError::TypeMismatch`](crate::kernel::WriteError)
     /// for a value that does not convert to the wire's type,
-    /// [`WriteError::OutOfRange`](crate::kernel::WriteError) for a
-    /// carrier of the wire's type outside its range, and
+    /// [`WriteError::OutOfRange`](crate::kernel::WriteError) for a number
+    /// outside its range, in the form it was given (a carrier of the
+    /// wire's type, an `f64` the wire's `f32` rounds to an infinity, a
+    /// text spelling a number past a `u8`), and
     /// [`WriteError::ConstSlot`](crate::kernel::WriteError) for a const.
     pub fn set(
         &mut self,
         name: &str,
         value: Value,
     ) -> Result<&mut Self, crate::kernel::WriteError> {
+        use crate::convert::ConvertRefusal;
         use crate::kernel::WriteError;
-        let Some(idx) = self.kernel.input_index(name) else {
+        let Some(idx) = self.kernel.input_index(crate::kernel::SEAL, name) else {
             return Err(WriteError::UnknownWire {
                 key: name.to_string(),
                 known: self.kernel.input_names(),
@@ -220,24 +223,21 @@ impl ScopedExpr {
             });
         }
         let value = match self.kernel.input_port_type(name) {
-            Some(ty) => {
-                // A stored form of the type that does not fit it is the
-                // write's own refusal, naming the value; the conversion
-                // refuses it too, and would report it as a type.
-                WriteError::check(name, ty, &value).or_else(|e| match e {
-                    WriteError::OutOfRange { .. } => Err(e),
-                    _ => Ok(()),
-                })?;
-                let got = value.port_type();
-                crate::convert::to_port(value, ty).map_err(|_| WriteError::TypeMismatch {
+            Some(ty) => crate::convert::to_port(value, ty).map_err(|e| match e.refusal {
+                ConvertRefusal::OutOfRange(value) => WriteError::OutOfRange {
                     slot: name.to_string(),
                     expected: ty,
-                    got,
-                })?
-            }
+                    value,
+                },
+                ConvertRefusal::Failed(_) => WriteError::TypeMismatch {
+                    slot: name.to_string(),
+                    expected: ty,
+                    got: e.from,
+                },
+            })?,
             None => value,
         };
-        self.kernel.set_input_at(idx, value)?;
+        self.kernel.set_input_at(crate::kernel::SEAL, idx, value)?;
         Ok(self)
     }
 
@@ -252,15 +252,21 @@ impl ScopedExpr {
         self.kernel.pull(&self.output)
     }
 
-    /// Evaluate as a truth value, by the one rule a tile's branch is
-    /// decided by (polytile.md §5.8): `None`, `false`, a zero number of
-    /// any width, `""`, `"0"`, `"false"`, and an empty byte string,
-    /// JSON array, JSON object or vector are false; a JSON value is read
-    /// as the value it holds; everything else is true. Comparisons and
-    /// `&&` / `||` yield `U64` `0` or `1`, which this reads directly.
+    /// Evaluate as a truth value, by the language's one truth rule
+    /// ([`crate::ast::ValueRef::is_truthy`], polydat_grammar.md §7.2),
+    /// the rule `if(…)`, `&&`, `||`, a tile's branch and a predicate
+    /// decide by: `None`, `false`, a zero number of any width, `""`,
+    /// `"0"`, `"false"`, and an empty byte string, JSON array, JSON
+    /// object or vector are false; a JSON value is read as the value it
+    /// holds; everything else is true. Comparisons and `&&` / `||`
+    /// yield `U64` `0` or `1`, which this reads directly. The value is
+    /// read by the output's declared type, so an `f32` `-0.0` is false.
     pub fn is_true(&mut self) -> bool {
         let value = self.eval();
-        crate::library::tile_render::truthy_of(crate::ast::ValueRef::from(&value))
+        match self.kernel.output_type(&self.output) {
+            Some(declared) => value.is_truthy_as(declared),
+            None => value.is_truthy(),
+        }
     }
 }
 
@@ -271,7 +277,7 @@ mod tests {
 
     #[test]
     fn parse_stub_builds_typed_volatile_binding() {
-        // A predicate parsed at the boundary, coerced to u64 truthiness,
+        // A predicate parsed at the boundary, its `bool` cast to a u64,
         // marked volatile — the stop-condition stub shape.
         let stmt = ExprStub::parse("__pred", "op_count > 50")
             .expect("parse")

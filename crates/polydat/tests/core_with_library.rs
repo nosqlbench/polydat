@@ -85,8 +85,11 @@ mod dsl_compile_tests {
         // Lossless: u64 → String, the display round-trip.
         let v: String = eval_kernel_bound_typed_strict("{k} * 2", &kernel).unwrap();
         assert_eq!(v, "20");
+        // A comparison is a `bool` itself: no conversion to judge.
+        let v: bool = eval_kernel_bound_typed_strict("{k} > 5", &kernel).unwrap();
+        assert!(v);
         // Lossy: u64 → bool — strict rejects.
-        let result: Result<bool, _> = eval_kernel_bound_typed_strict("{k} > 5", &kernel);
+        let result: Result<bool, _> = eval_kernel_bound_typed_strict("{k} * 2", &kernel);
         assert!(matches!(result, Err(EmbeddingError::TypeMismatch { .. })));
         // Lossy too: u64's 64 magnitude bits do not fit f64's 53-bit
         // significand, so strict refuses the widening rather than
@@ -741,45 +744,81 @@ mod dsl_compile_tests {
     /// "true" iff non-zero — which raw bitwise would get wrong).
     #[test]
     fn logical_and_or_eval_precedence_and_truthiness() {
-        let eval = |src: &str| -> u64 {
+        let eval = |src: &str| -> Value {
             compile_polydat_interpreter(src)
                 .unwrap_or_else(|e| panic!("compile `{src}`: {e}"))
                 .pull_ref("out")
-                .as_u64()
+                .clone()
         };
         // Basic && / ||.
-        assert_eq!(eval("out := 60 > 50 && 20 > 10"), 1, "both true");
-        assert_eq!(eval("out := 40 > 50 && 20 > 10"), 0, "first false");
-        assert_eq!(eval("out := 40 > 50 || 20 > 10"), 1, "second true");
-        assert_eq!(eval("out := 40 > 50 || 5 > 10"), 0, "neither");
+        assert_eq!(
+            eval("out := 60 > 50 && 20 > 10"),
+            Value::Bool(true),
+            "both true"
+        );
+        assert_eq!(
+            eval("out := 40 > 50 && 20 > 10"),
+            Value::Bool(false),
+            "first false"
+        );
+        assert_eq!(
+            eval("out := 40 > 50 || 20 > 10"),
+            Value::Bool(true),
+            "second true"
+        );
+        assert_eq!(
+            eval("out := 40 > 50 || 5 > 10"),
+            Value::Bool(false),
+            "neither"
+        );
         // Precedence: && sits below comparison, || below && —
         // `1>0 && 0>1 || 5>0` == `((1>0)&&(0>1)) || (5>0)` == `(1&&0)||1` == 1.
         assert_eq!(
             eval("out := 1 > 0 && 0 > 1 || 5 > 0"),
-            1,
+            Value::Bool(true),
             "|| binds looser than &&, both below comparison"
         );
         // Truthiness: 6 && 1 → both non-zero → 1. Raw bitwise 6 & 1 = 0,
         // so this proves the `!= 0` normalisation, not a bitwise and.
         assert_eq!(
             eval("out := 6 && 1"),
-            1,
-            "non-zero && non-zero → 1 (not bitwise)"
+            Value::Bool(true),
+            "non-zero && non-zero → true (not bitwise)"
         );
-        assert_eq!(eval("out := 6 && 0"), 0, "non-zero && zero → 0");
-        assert_eq!(eval("out := 0 || 0"), 0, "zero || zero → 0");
-        assert_eq!(eval("out := 0 || 7"), 1, "zero || non-zero → 1");
+        assert_eq!(
+            eval("out := 6 && 0"),
+            Value::Bool(false),
+            "non-zero && zero → false"
+        );
+        assert_eq!(
+            eval("out := 0 || 0"),
+            Value::Bool(false),
+            "zero || zero → false"
+        );
+        assert_eq!(
+            eval("out := 0 || 7"),
+            Value::Bool(true),
+            "zero || non-zero → true"
+        );
         // Parentheses override precedence (already supported; locked here).
-        assert_eq!(eval("out := (1 + 2) * 3"), 9, "parens: add before mul");
-        assert_eq!(eval("out := 1 + 2 * 3"), 7, "no parens: mul binds tighter");
+        assert_eq!(
+            eval("out := (1 + 2) * 3"),
+            Value::U64(9),
+            "parens: add before mul"
+        );
+        assert_eq!(
+            eval("out := 1 + 2 * 3"),
+            Value::U64(7),
+            "no parens: mul binds tighter"
+        );
         assert_eq!(
             eval("out := 1 > 0 || 0 > 1 && 0 > 1"),
-            1,
+            Value::Bool(true),
             "no parens: && tighter → 1 || (0 && 0) = 1"
         );
         assert_eq!(
             eval("out := (1 > 0 || 0 > 1) && 0 > 1"),
-            0,
+            Value::Bool(false),
             "parens group the ||: (1 || 0) && 0 = 0"
         );
     }
@@ -853,13 +892,22 @@ mod compile_cone_tests {
         asm.compile().expect("compile")
     }
 
+    /// Write `x`, the program's one coordinate or an extern, as a host
+    /// writes it: a coordinate with `set_inputs`, an extern by name.
+    fn put_x(k: &mut polydat::kernel::PolydatKernel, x: u64) {
+        if polydat::Kernel::coordinate(k, "x").is_ok() {
+            k.set_inputs(&[x]);
+        } else {
+            k.set_input("x", Value::U64(x)).expect("x takes a u64");
+        }
+    }
+
     /// Pull `output` for each x in `xs`, returning the values.
     fn sweep(src: &str, mode: JitMode, output: &str, xs: &[u64]) -> Vec<Value> {
         let mut k = compile(src, mode);
-        let idx = k.program().find_input("x").expect("input x");
         xs.iter()
             .map(|&x| {
-                k.state().set_input(idx, Value::U64(x));
+                put_x(&mut k, x);
                 k.pull_ref(output).clone()
             })
             .collect()
@@ -876,8 +924,7 @@ mod compile_cone_tests {
     /// attribution; it never obscures the original message.
     fn capture_violation(src: &str, mode: JitMode, x: u64) -> String {
         let mut k = compile(src, mode);
-        let idx = k.program().find_input("x").expect("input x");
-        k.state().set_input(idx, Value::U64(x));
+        put_x(&mut k, x);
         let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             k.pull_ref("checked");
         }))
@@ -1944,80 +1991,6 @@ mod library_context_tests {
     }
 }
 
-mod kernel_engines_panic_enrichment_tests {
-    #![allow(unused_imports, dead_code)]
-    use polydat::JitMode;
-    use polydat::ast::*;
-    use polydat::dsl::ast::*;
-    use polydat::dsl::compile::*;
-    use polydat::dsl::registry::*;
-    use polydat::iteration::source::{Cursors, DataSourceFactory, RangeSourceFactory};
-    use polydat::kernel::*;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    #[test]
-    fn type_mismatch_panic_carries_node_and_output_context() {
-        // Declare the input as u64, then write a Str into the
-        // slot — `mul`'s u64 path will panic on `as_u64()`.
-        // The enricher must wrap the message with the node
-        // name + output name + program context.
-        let options = CompileOptions {
-            context: "test_workload".into(),
-            ..CompileOptions::default()
-        };
-        let mut k = compile_polydat_interpreter_with_options(
-            "extern x: u64\n\
-             doubled := mul(x, 2)\n",
-            &options,
-            None,
-        )
-        .expect("compile");
-        let idx = k.program().find_input("x").unwrap();
-        k.state()
-            .set_input(idx, polydat::ast::Value::Str("oops".into()));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            k.pull_ref("doubled");
-        }));
-        let err = result.expect_err("pull should panic on type mismatch");
-        let msg = err
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| err.downcast_ref::<&'static str>().map(|s| (*s).to_string()))
-            .expect("panic payload should be a String");
-        assert!(
-            msg.contains("expected U64"),
-            "missing original panic body in: {msg}"
-        );
-        assert!(
-            msg.contains("`mul`"),
-            "missing node name in enriched message: {msg}"
-        );
-        assert!(
-            msg.contains("doubled"),
-            "missing output binding in enriched message: {msg}"
-        );
-        assert!(
-            msg.contains("test_workload"),
-            "missing program context in enriched message: {msg}"
-        );
-        assert!(
-            msg.contains("\"oops\""),
-            "missing input snapshot in enriched message: {msg}"
-        );
-        // The suppression hook must have captured the ORIGINAL
-        // panic site (Value::as_u64 in ast.rs) — not the
-        // re-raise site in engines.rs.
-        assert!(
-            msg.contains("panicked at") && msg.contains("ast.rs"),
-            "missing original panic location in enriched message: {msg}"
-        );
-        // Surface the full enriched message in `cargo test --
-        // --nocapture` runs so the format is easy to eyeball.
-        eprintln!("== enriched message ==\n{msg}\n======================");
-    }
-}
-
 #[cfg(feature = "jit")]
 mod iteration_simd_ordinal_tests {
     #![allow(unused_imports, dead_code)]
@@ -2050,12 +2023,11 @@ out := reg_add_i32(n0, addend_v)
         let mut jit = asm
             .compile_slots(polydat::Engine::PureNative(polydat::Provenance::Raw))
             .expect("i32x4 graph must lower");
-        let output_slot = jit.resolve_output("out").unwrap();
-
         let vector = move |lanes: [i32; 4]| {
             let input = Bits128::from_lanes_i32(lanes);
-            jit.eval_at(&[input.0[0], input.0[1], 3, 17]);
-            Bits128([jit.get_slot(output_slot), jit.get_slot(output_slot + 1)]).lanes_i32()
+            let mut out = polydat::SlotReader::bind(jit.as_mut(), &["out"]).unwrap();
+            out.eval(&[input.0[0], input.0[1], 3, 17]);
+            out.register_at(0).lanes_i32()
         };
         let scalar = |x: i32| x.wrapping_mul(3).wrapping_add(17);
         let mut batch = OrdinalI32x4Stream::new(
@@ -2097,8 +2069,7 @@ mod iteration_cursor_partition_over_tests {
         let src = "input cycle: u64\ncursor q = range(0, 100) over \"*/4\"\nn := cardinality(q.cursor)\ns := q.cursor.start_ordinal";
         let mut k = polydat::dsl::compile_polydat_interpreter(src).unwrap();
         let program = k.program().clone();
-        let parts =
-            cursor_over_partitions(&program, k.state(), &program.cursor_schemas()[0]).unwrap();
+        let parts = cursor_over_partitions_on(&mut k, &program.cursor_schemas()[0]).unwrap();
         assert_eq!(parts.len(), 4);
         k.set_cursor("q", &parts[2]).expect("q is a cursor");
         k.set_inputs(&[0]);
@@ -2150,9 +2121,9 @@ mod dsl_stub_tests {
 }
 
 /// The cursor advancer's item-at-a-time path: `advance` reads one item
-/// from each targeted cursor and `inject_into` lands its ordinal at the
-/// cursor's input index through the typed write, so the program
-/// computes over it.
+/// from each targeted cursor and `inject` lands its ordinal in the
+/// cursor's ordinal input, bound by name on the kernel, through the
+/// typed write, so the program computes over it.
 #[test]
 fn the_cursor_advancer_injects_each_ordinal_into_the_state() {
     use polydat::iteration::source::{Cursors, DataSourceFactory, RangeSourceFactory};
@@ -2169,9 +2140,14 @@ fn the_cursor_advancer_injects_each_ordinal_into_the_state() {
     let mut cursors = Cursors::for_fields(k.program(), &["out"], &factories);
     assert_eq!(cursors.target_count(), 1);
     let mut seen = Vec::new();
+    let mut ordinals = cursors
+        .bind(&mut k as &mut dyn polydat::Kernel)
+        .expect("the kernel declares the ordinal")
+        .reading(&["out"])
+        .expect("`out` is an output");
     while cursors.advance() {
-        cursors.inject_into(&mut k).expect("the ordinal is a u64");
-        seen.push(k.pull_ref("out").as_u64());
+        cursors.inject(&mut ordinals).expect("the ordinal is a u64");
+        seen.push(ordinals.read_at(0).as_u64());
     }
     assert_eq!(seen, vec![21, 24, 27]);
     assert_eq!(cursors.consumed(), 3);

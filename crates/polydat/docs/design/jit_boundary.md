@@ -532,10 +532,10 @@ description for everything except Ref data. *Chokepoint:
 `PortType::slot_color()`; `slot_width()` derives from it.*
 
 **S2 — Pointer containment.** A Ref pair is meaningful only
-inside the engine's gather→op→scatter path. Raw readers (`get`,
-`get_slot`, `eval_for_slot`) PANIC on Ref-colored slots; external
-access goes through borrow-checked scratch accessors
-(`read_vec_f32(&self, slot) -> &[f32]`, lifetime tied to `&self`
+inside the engine's gather→op→scatter path. Raw readers (`get`, a
+`SlotReader`'s `word_at` and `eval_for`) PANIC on Ref-colored slots;
+external access goes through borrow-checked scratch accessors (a
+`SlotReader`'s `vec_f32_at(&self, position) -> &[f32]`, lifetime tied to `&self`
 so holding a slice across the next `eval(&mut self)` is a compile
 error) or owned copy-out.
 

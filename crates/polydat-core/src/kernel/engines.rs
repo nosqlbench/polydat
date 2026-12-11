@@ -1,9 +1,10 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Polydat evaluation engines: EngineCore (shared eval loop) and the two
-//! P1 engine types — PolydatState (dependent-list) and ProvScanState
-//! (provenance-scan).
+//! Polydat evaluation engines: EngineCore (shared eval loop) and
+//! PolydatState, the interpreter's dependent-list state. The test build
+//! adds ProvScanState, the provenance-scan alternative the dependent
+//! lists are measured against.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -487,7 +488,8 @@ impl SharedCellInner {
 /// The failure of a raw state write ([`PolydatState::set_input`]) of
 /// `value` to input `idx`, bound to `cell`, which refuses it: a
 /// broadcast cell, or one whose type does not admit the value. A panic
-/// carrying the typed write's error.
+/// carrying the typed write's error. Compiled where the raw write is.
+#[cfg(any(test, feature = "jit"))]
 #[cold]
 #[inline(never)]
 fn refuse_raw_write(idx: usize, cell: &SharedCellInner, value: &Value) -> ! {
@@ -516,11 +518,27 @@ pub(crate) fn admit_by(
     writes: Option<PortType>,
     value: Value,
 ) -> Result<Value, WriteError> {
-    let judged = match writes {
+    judge_by(writes, value).map_err(|value| refuse_write(slot, writes, value))
+}
+
+/// [`admit_by`]'s judgement without its error: the value as a slot that
+/// writes by `writes` holds it, or the value back when the slot refuses
+/// it, for [`refuse_write`] to say why.
+///
+/// A per-cycle writer that returns `Result<(), WriteError>` matches on
+/// this and returns `refuse_write`'s error from its refusal branch, so
+/// the value it takes is never held in a `Result<Value, WriteError>`.
+/// That type's `Ok` holds the `Value` at offset 8, behind a word
+/// discriminant it shares with the tag of
+/// [`RefusedValue`](crate::kernel::RefusedValue), and a write that
+/// takes the value out of one copies the 40-byte value once more on the
+/// way to the slot.
+#[inline(always)]
+fn judge_by(writes: Option<PortType>, value: Value) -> Result<Value, Value> {
+    match writes {
         Some(ty) => value.stored_as(ty),
         None => Err(value),
-    };
-    judged.map_err(|value| refuse_write(slot, writes, value))
+    }
 }
 
 /// The error of [`admit_by`] for a value it refuses: read-only for a
@@ -901,7 +919,7 @@ fn held_as(value: Value, slot: PortType) -> Value {
 /// Shared evaluation state for all Polydat engines. Contains the node
 /// output buffers, input values, and the eval loop.
 /// Engine types wrap this and provide their own invalidation strategy.
-pub struct EngineCore {
+pub(crate) struct EngineCore {
     /// Per-node output value buffers, reused across evaluations.
     pub(crate) buffers: Vec<Vec<Value>>,
     /// Per-node: true = cached output is valid, false = needs eval.
@@ -1527,9 +1545,14 @@ impl EngineCore {
 /// are dirtied. O(affected_nodes) per input change.
 /// This is the interpreter's state, the default of its three; the
 /// default engine for engine-less entry points is the compiled P3 engine.
-pub struct PolydatState {
+///
+/// Crate-private, with every way to reach it: its writes are raw (a
+/// slot's register by a bare input index, with no type check), so a
+/// host writes an interpreter kernel through the `Kernel` trait, which
+/// holds every write to the slot's type.
+pub(crate) struct PolydatState {
     /// Shared evaluation core (buffers, clean flags, inputs).
-    pub core: EngineCore,
+    pub(crate) core: EngineCore,
     /// Per-input dependent node lists for O(affected) invalidation.
     input_dependents: Vec<Vec<usize>>,
     /// Indices of non-deterministic nodes (zero-provenance, no declared inputs).
@@ -1615,7 +1638,7 @@ impl PolydatState {
     /// `Value::Reg128` under its declared lane view. Each coordinate
     /// written is a change, with no comparison of values. Values past
     /// the coordinates are not written: an extern is set by name.
-    pub fn set_inputs(&mut self, coords: &[u64]) {
+    pub(crate) fn set_inputs(&mut self, coords: &[u64]) {
         self.write_coordinates(coords);
     }
 
@@ -1766,9 +1789,9 @@ impl PolydatState {
     ///
     /// Dependents-marking is the dependent-list invalidation
     /// strategy carried by `PolydatState`; it's the write-side
-    /// half of the engine's dirty-tracking. Other engines
-    /// (`ProvScanState`) implement different
-    /// strategies — see their own `set_inputs` impls.
+    /// half of the engine's dirty-tracking. The test build's
+    /// `ProvScanState` implements a different strategy, the one this
+    /// is measured against; see its `set_inputs`.
     ///
     /// This is the raw write: a slot's own register takes any value,
     /// with no type check, and the typed write is
@@ -1783,7 +1806,13 @@ impl PolydatState {
     /// to a parent's broadcast cell, which only the parent writes: a raw
     /// write has no error to return, and the cell keeps its type and
     /// its writer.
-    pub fn set_input(&mut self, idx: usize, value: Value) {
+    ///
+    /// Compiled where a caller is: the tier-1 SIMD kernel's broadcast
+    /// write, which checks the value's type itself and writes a
+    /// coordinate as well as an extern, and the crate's own tests of the
+    /// raw state.
+    #[cfg(any(test, feature = "jit"))]
+    pub(crate) fn set_input(&mut self, idx: usize, value: Value) {
         if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
             // Cell-bound slot: the cell is the register. We do
             // NOT mirror the value into `inputs[idx]`; that
@@ -1830,8 +1859,15 @@ impl PolydatState {
         declared: Option<PortType>,
         value: Value,
     ) -> Result<(), WriteError> {
+        // Each refusal returns from its branch: the value a write takes
+        // goes on as the `Value` it is, never through a
+        // `Result<Value, WriteError>` (see `judge_by`).
         if let Some(cell) = self.core.shared_cells.get(idx).and_then(|c| c.as_ref()) {
-            let value = admit_by(name, cell.writes(), value)?;
+            let writes = cell.writes();
+            let value = match judge_by(writes, value) {
+                Ok(value) => value,
+                Err(value) => return Err(refuse_write(name, writes, value)),
+            };
             // Unchecked: checked against this cell's type just above.
             let revision = cell.publish_established(value);
             // Its own write, which it does not take again as another
@@ -1839,7 +1875,10 @@ impl PolydatState {
             self.core.note_seen(idx, revision);
         } else {
             let value = match declared {
-                Some(declared) => WriteError::admit(name, declared, value)?,
+                Some(ty) => match value.stored_as(ty) {
+                    Ok(value) => value,
+                    Err(value) => return Err(refuse_write(name, declared, value)),
+                },
                 None => value,
             };
             self.core.inputs[idx] = value;
@@ -1956,13 +1995,13 @@ impl PolydatState {
     /// Single-register read: cell-bound slots return the cell's
     /// current value; non-cell slots return the local register.
     /// One canonical value per slot, no stale snapshot.
-    pub fn get_input(&self, idx: usize) -> Value {
+    pub(crate) fn get_input(&self, idx: usize) -> Value {
         self.core.read_input(idx)
     }
 
     /// Alias for [`Self::get_input`] under a more explicit name.
     /// Both read the cell when one is attached.
-    pub fn read_input_value(&self, idx: usize) -> Value {
+    pub(crate) fn read_input_value(&self, idx: usize) -> Value {
         self.core.read_input(idx)
     }
 
@@ -1987,7 +2026,7 @@ impl PolydatState {
     /// [`Kernel::bind_input_cell`](crate::kernel::Kernel::bind_input_cell).
     /// A write to the slot is held to the cell's type whichever attach
     /// bound it ([`Self::set_input`]).
-    pub fn attach_shared_cell(&mut self, idx: usize, cell: SharedCell) {
+    pub(crate) fn attach_shared_cell(&mut self, idx: usize, cell: SharedCell) {
         if idx >= self.core.shared_cells.len() {
             self.core.shared_cells.resize(idx + 1, None);
         }
@@ -2009,30 +2048,8 @@ impl PolydatState {
     /// Returns the `SharedCell` attached to an input slot, if any.
     /// Used by `materialize_wiring_from_outer` to share an existing cell with
     /// inner kernels.
-    pub fn shared_cell(&self, idx: usize) -> Option<SharedCell> {
+    pub(crate) fn shared_cell(&self, idx: usize) -> Option<SharedCell> {
         self.core.shared_cells.get(idx).and_then(|c| c.clone())
-    }
-
-    /// Reset a range of inputs to their defaults: a put of each default,
-    /// whatever the input holds, so every dependent is not current, as a
-    /// write of the default makes it. No value is compared with the
-    /// default (runtime_model.md, Terms, "Change"). `from_idx` is
-    /// typically `coord_count` (skip coordinates, reset only capture
-    /// inputs).
-    ///
-    /// This is the raw reset, over every slot in the range, a const's
-    /// included. [`Kernel::reset_inputs`](crate::kernel::Kernel::reset_inputs)
-    /// is the kernel's, which leaves a const's slot as it is until
-    /// `init`, as every engine does.
-    ///
-    /// Cell-bound slots are skipped: the cell is cross-kernel
-    /// shared state with its own lifecycle (managed by the
-    /// owning ancestor scope), and a stanza-local reset must
-    /// not clobber other kernels' views.
-    pub fn reset_inputs_from(&mut self, from_idx: usize) {
-        for i in from_idx..self.core.inputs.len() {
-            self.put_default(i);
-        }
     }
 
     /// Put input `idx`'s default, whatever the input holds, and mark its
@@ -2050,13 +2067,13 @@ impl PolydatState {
     /// Mark every node dirty and leave the inputs as they are: every
     /// node reruns at the next pull, as if the cycle had moved. What
     /// `Kernel::invalidate_all` means on every engine; a host that
-    /// wants the inputs back at their defaults calls
-    /// [`Self::reset_inputs_from`] as well.
+    /// wants the externs back at their defaults calls
+    /// `Kernel::reset_inputs` as well.
     ///
     /// A compile-constant node stays current: it was folded when the
     /// program was built, has no input to have been written, and runs
     /// in no kernel again (engines.md §3.1).
-    pub fn invalidate_all(&mut self) {
+    pub(crate) fn invalidate_all(&mut self) {
         self.core.node_clean.fill(false);
         for &node in self.constant_nodes.iter() {
             self.core.node_clean[node] = true;
@@ -2064,23 +2081,14 @@ impl PolydatState {
     }
 
     /// Pull a named output variate from the program: one read.
-    pub fn pull(&mut self, program: &PolydatProgram, output_name: &str) -> &Value {
+    pub(crate) fn pull(&mut self, program: &PolydatProgram, output_name: &str) -> &Value {
         self.rearm_volatile();
         self.core.pull(program, output_name)
     }
 
-    /// Read a node's output buffer slot: the value the node's last
-    /// evaluation left there, or `None` for a node that has not run.
-    pub fn node_buffer(&self, node_idx: usize, port_idx: usize) -> Option<&Value> {
-        self.core
-            .buffers
-            .get(node_idx)
-            .and_then(|ports| ports.get(port_idx))
-    }
-
     /// Pull an output by index (declaration order). Only evaluates
     /// the computation cone for this specific output.
-    pub fn pull_by_index(&mut self, program: &PolydatProgram, output_idx: usize) -> &Value {
+    pub(crate) fn pull_by_index(&mut self, program: &PolydatProgram, output_idx: usize) -> &Value {
         self.rearm_volatile();
         let (node_idx, port_idx) = program.resolve_output_by_index(output_idx);
         self.core.eval_node(program, node_idx);
@@ -2149,9 +2157,17 @@ impl PolydatState {
 /// On `set_inputs()`, scans ALL nodes and checks each node's
 /// provenance bitmask against the changed-inputs mask.
 /// O(all_nodes) per input change regardless of how many changed.
-pub struct ProvScanState {
+///
+/// It exists only in the crate's test build, as the alternative the
+/// interpreter's dependent lists ([`PolydatState`]) are measured
+/// against (`provscan_tests::invalidation_strategies`). It is no
+/// kernel: it holds no program of its own, so [`Self::pull`] takes
+/// the one it was made from, and it has none of a kernel's typed
+/// writes.
+#[cfg(test)]
+pub(crate) struct ProvScanState {
     /// Shared evaluation core.
-    pub core: EngineCore,
+    pub(crate) core: EngineCore,
     input_provenance: Vec<crate::kernel::ProvMask>,
     /// Indices of non-deterministic nodes.
     nondeterministic_nodes: Vec<usize>,
@@ -2164,6 +2180,7 @@ pub struct ProvScanState {
     coordinates: usize,
 }
 
+#[cfg(test)]
 impl ProvScanState {
     /// Construct a ProvScanState from its component parts: `coordinates`
     /// is how many of the inputs are coordinates.
@@ -2184,10 +2201,10 @@ impl ProvScanState {
     }
 
     /// Put the leading coordinates from their flat form, as
-    /// [`PolydatState::set_inputs`] does, and invalidate the nodes any
+    /// the interpreter kernel's `set_inputs` does, and invalidate the nodes any
     /// of them reaches. Volatile nodes are re-armed by the read, not
     /// here. Values past the coordinates are not written.
-    pub fn set_inputs(&mut self, coords: &[u64]) {
+    pub(crate) fn set_inputs(&mut self, coords: &[u64]) {
         let mut mask = crate::kernel::ProvMask::empty();
         // The write is the signal: the mask takes every coordinate
         // written, whatever its value.
@@ -2214,12 +2231,160 @@ impl ProvScanState {
     }
 
     /// Pull a named output variate from the program: one read, which
-    /// re-arms every volatile node first.
-    pub fn pull(&mut self, program: &PolydatProgram, output_name: &str) -> &Value {
+    /// re-arms every volatile node first. `program` is the one the
+    /// state was made from.
+    pub(crate) fn pull(&mut self, program: &PolydatProgram, output_name: &str) -> &Value {
         for &idx in &self.nondeterministic_nodes {
             self.core.node_clean[idx] = false;
         }
         self.core.pull(program, output_name)
+    }
+}
+
+#[cfg(test)]
+mod provscan_tests {
+    use super::*;
+    use crate::dsl::compile::compile_polydat_interpreter;
+    use crate::kernel::Kernel;
+
+    /// Every order of one register coordinate among two `u64` ones.
+    const ORDERS: [[&str; 3]; 3] = [
+        ["packet", "a", "b"],
+        ["a", "packet", "b"],
+        ["a", "b", "packet"],
+    ];
+
+    const OUTPUTS: [&str; 4] = ["za", "zb", "pk", "lanes"];
+
+    /// The three declarations in one order, an extern after them, and
+    /// outputs that read each coordinate.
+    fn source(order: [&str; 3]) -> String {
+        let declarations: String = order
+            .iter()
+            .map(|name| match *name {
+                "packet" => "input packet: reg_i32x4\n".to_string(),
+                other => format!("input {other}: u64\n"),
+            })
+            .collect();
+        format!(
+            "{declarations}extern e: u64 = 7\n\
+             za := hash(a)\n\
+             zb := u64_add(b, e)\n\
+             pk := packet\n\
+             lanes := __reg_view_i64x2(packet)\n"
+        )
+    }
+
+    /// The coordinates' flat form for `order`: one value for a `u64`
+    /// coordinate, the word's low limb then its high for the register.
+    fn flat(order: [&str; 3], a: u64, b: u64, packet: Bits128) -> Vec<u64> {
+        let mut coords = Vec::new();
+        for name in order {
+            match name {
+                "a" => coords.push(a),
+                "b" => coords.push(b),
+                _ => coords.extend(packet.0),
+            }
+        }
+        coords
+    }
+
+    /// The provenance-scan state takes the same flat form as the
+    /// interpreter kernel, register coordinates included, and reads the
+    /// same values from it after each write.
+    #[test]
+    fn the_provenance_scan_state_takes_the_flat_form() {
+        let words = [
+            Bits128([0x0000_0002_0000_0001, 0xffff_fffc_0000_0003]),
+            Bits128([0x8000_0000_7fff_ffff, 0x0123_4567_89ab_cdef]),
+        ];
+        for order in ORDERS {
+            let mut kernel = compile_polydat_interpreter(&source(order)).expect("builds");
+            let program = kernel.program().clone();
+            let mut scan = program.create_provscan_state();
+            for (i, word) in (0u64..).zip(words) {
+                let coords = flat(order, 5 + i, 6 - i, word);
+                Kernel::set_inputs(&mut kernel, &coords);
+                scan.set_inputs(&coords);
+                for name in OUTPUTS {
+                    assert_eq!(
+                        scan.pull(&program, name),
+                        &Kernel::pull(&mut kernel, name),
+                        "{order:?} write {i}: {name}"
+                    );
+                }
+                assert_eq!(
+                    scan.pull(&program, "pk"),
+                    &Value::Reg128(word, RegLanes::I32x4),
+                    "{order:?} write {i}"
+                );
+                assert_eq!(
+                    scan.pull(&program, "zb"),
+                    &Value::U64(6 - i + 7),
+                    "{order:?} write {i}"
+                );
+            }
+        }
+    }
+
+    /// The provenance-scan state writes the coordinates of a flat list
+    /// and no further, as the interpreter kernel does: a value past them
+    /// would land in an extern.
+    #[test]
+    fn the_provenance_scan_state_writes_only_coordinates() {
+        let source = "input a: u64\nextern e: u64 = 7\nout := e\n";
+        let mut kernel = compile_polydat_interpreter(source).expect("builds");
+        Kernel::set_inputs(&mut kernel, &[1, 2]);
+        assert_eq!(Kernel::pull(&mut kernel, "out"), Value::U64(7));
+        let program = kernel.program().clone();
+        let mut scan = program.create_provscan_state();
+        scan.set_inputs(&[1, 2]);
+        assert_eq!(scan.pull(&program, "out"), &Value::U64(7));
+    }
+
+    /// The two invalidation strategies, measured on a chain of `depth`
+    /// nodes that all read the coordinate: the interpreter kernel's
+    /// dependent lists, which visit the nodes a write reaches, and the
+    /// provenance scan, which visits every node. A measurement, not a
+    /// check of speed; run it in release:
+    /// `cargo test -p polydat-core --release -- --ignored invalidation_strategies --nocapture`.
+    /// Both must read the same values.
+    #[test]
+    #[ignore = "a measurement; run with --ignored --nocapture, in release"]
+    fn invalidation_strategies() {
+        const CYCLES: u64 = 200_000;
+        for depth in [5usize, 20, 50] {
+            let mut source = String::from("input cycle: u64\nh0 := hash(cycle)\n");
+            for i in 1..depth {
+                source.push_str(&format!("h{i} := mul(h{}, 3)\n", i - 1));
+            }
+            source.push_str(&format!("out := h{}\n", depth - 1));
+            let mut kernel = compile_polydat_interpreter(&source).expect("builds");
+            let program = kernel.program().clone();
+            let mut scan = program.create_provscan_state();
+
+            let start = std::time::Instant::now();
+            let mut dependent = 0u64;
+            for cycle in 0..CYCLES {
+                Kernel::set_inputs(&mut kernel, &[cycle]);
+                dependent = dependent.wrapping_add(kernel.pull_ref("out").as_u64());
+            }
+            let dependent_ns = start.elapsed().as_nanos() as f64 / CYCLES as f64;
+
+            let start = std::time::Instant::now();
+            let mut scanned = 0u64;
+            for cycle in 0..CYCLES {
+                scan.set_inputs(&[cycle]);
+                scanned = scanned.wrapping_add(scan.pull(&program, "out").as_u64());
+            }
+            let scan_ns = start.elapsed().as_nanos() as f64 / CYCLES as f64;
+
+            assert_eq!(std::hint::black_box(dependent), scanned, "depth {depth}");
+            println!(
+                "depth {depth:>3}: dependent list {dependent_ns:>8.1} ns/cycle, \
+                 provenance scan {scan_ns:>8.1} ns/cycle"
+            );
+        }
     }
 }
 
@@ -2266,7 +2431,7 @@ mod cell_tests {
             Err(WriteError::OutOfRange {
                 slot: "c".into(),
                 expected: PortType::U8,
-                value: 256,
+                value: crate::kernel::RefusedValue::Integer(256),
             })
         );
         assert_eq!(
@@ -2291,8 +2456,29 @@ mod cell_tests {
             Err(NewCellError::Initial(WriteError::OutOfRange {
                 slot: "c".into(),
                 expected: PortType::U8,
-                value: 256,
+                value: crate::kernel::RefusedValue::Integer(256),
             }))
+        );
+        // A narrow float cell holds its bit pattern: a `u64` wider than
+        // one is out of the type's range, and an `f64` is no stored form
+        // of it at all.
+        let narrow_float = SharedCellInner::new("f", PortType::F32, Value::U64(0), word.clone(), 4)
+            .expect("0 is an f32's bit pattern");
+        assert_eq!(
+            narrow_float.publish("f", Value::U64(1 << 32)),
+            Err(WriteError::OutOfRange {
+                slot: "f".into(),
+                expected: PortType::F32,
+                value: crate::kernel::RefusedValue::Bits(1 << 32),
+            })
+        );
+        assert_eq!(
+            narrow_float.publish("f", Value::F64(1e300)),
+            Err(WriteError::TypeMismatch {
+                slot: "f".into(),
+                expected: PortType::F32,
+                got: PortType::F64,
+            })
         );
         // A bit is a position in a 64-bit word.
         assert_eq!(

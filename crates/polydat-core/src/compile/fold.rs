@@ -117,20 +117,20 @@ impl FoldSites {
                 self.sites[node].as_mut().expect("a site").values = Some(recorded);
                 continue;
             }
-            let inputs: Vec<Value> = site
-                .wiring
-                .iter()
-                .map(|source| match source {
+            // Each input as the node reads it: a free widening's wire as
+            // its port's type (`assembly::read_type`).
+            let inputs: Vec<Value> = crate::compile::assembly::read_values(
+                nodes[node].as_ref(),
+                site.wiring.iter().map(|source| match source {
                     WireSource::NodeOutput(upstream, port) => self.sites[*upstream]
                         .as_ref()
-                        .and_then(|s| s.values.as_ref())
-                        .map(|values| values[*port].clone())
+                        .and_then(|s| Some((s.values.as_ref()?[*port].clone(), s.ports[*port].1)))
                         .expect("a compile-constant node reads compile-constant nodes alone"),
                     WireSource::Input(_) => {
                         unreachable!("a compile-constant node reads no input")
                     }
-                })
-                .collect();
+                }),
+            );
             let values = evaluate(
                 nodes[node].as_ref(),
                 node,
@@ -290,7 +290,7 @@ fn place(
 }
 
 /// An empty scratch entry of the kind that holds `value`: typed storage
-/// for a string, a byte string or a vector, and a `Value` entry for
+/// for a string, a byte string, a vector or a list of strings, and a `Value` entry for
 /// every other by-reference value.
 fn entry_for(value: &Value) -> ScratchBuf {
     match value {
@@ -303,6 +303,7 @@ fn entry_for(value: &Value) -> ScratchBuf {
         Value::VecI16(_) => ScratchBuf::I16(Vec::new()),
         Value::VecI32(_) => ScratchBuf::I32(Vec::new()),
         Value::VecI64(_) => ScratchBuf::I64(Vec::new()),
+        Value::VecStr(_) => ScratchBuf::VecStr(Vec::new()),
         _ => ScratchBuf::Value(Vec::new()),
     }
 }
@@ -328,6 +329,7 @@ pub(crate) fn fits(ty: PortType, value: &Value) -> bool {
             | (PortType::VecI16, Value::VecI16(_))
             | (PortType::VecI32, Value::VecI32(_))
             | (PortType::VecI64, Value::VecI64(_))
+            | (PortType::VecStr, Value::VecStr(_))
             | (PortType::Json, Value::Json(_))
             | (PortType::Ext, Value::Ext(_))
             | (PortType::Handle, Value::Handle(_))
@@ -408,7 +410,8 @@ pub(crate) fn limbs_of(ty: PortType, value: &Value) -> Option<[u64; 2]> {
 
 /// Whether the scratch entry `buf`, which backs a by-reference port of
 /// type `ty`, holds `value`: a string entry a `Value::Str`, a vector
-/// entry a vector of its element type, and a `Value` entry, which backs
+/// entry a vector of its element type, a list-of-strings entry a
+/// `Value::VecStr`, and a `Value` entry, which backs
 /// the types with no typed storage of their own, a value of the port's
 /// type (`Json`, `Ext`, `Handle`, a dataset value of the port's kind, or
 /// any value for `Dyn`).
@@ -423,7 +426,8 @@ pub(crate) fn scratch_holds(buf: &ScratchBuf, ty: PortType, value: &Value) -> bo
         | (ScratchBuf::I8(_), Value::VecI8(_))
         | (ScratchBuf::I16(_), Value::VecI16(_))
         | (ScratchBuf::I32(_), Value::VecI32(_))
-        | (ScratchBuf::I64(_), Value::VecI64(_)) => true,
+        | (ScratchBuf::I64(_), Value::VecI64(_))
+        | (ScratchBuf::VecStr(_), Value::VecStr(_)) => true,
         (ScratchBuf::Value(_), value) => match ty {
             PortType::Json => matches!(value, Value::Json(_)),
             PortType::Ext => matches!(value, Value::Ext(_)),

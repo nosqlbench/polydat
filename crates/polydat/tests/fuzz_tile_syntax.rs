@@ -289,19 +289,29 @@ const REFUSALS: &[(bool, &str, &str)] = &[
     (false, "nowhere", "unknown wire"),
     (false, "nofn(cycle)", "unknown function"),
 ];
-/// The conditions a branch draws: a comparison, and a wire of each kind
-/// [`PREAMBLE`] declares, empty or zero and not, so every engine is
-/// held to one truth for each (polytile.md §5.8): an empty string, JSON
-/// array, JSON object, byte string or vector, and a zero number, are
-/// false, and the same kinds holding something are true.
+/// The conditions a branch draws: a comparison, an extern with no value,
+/// and a wire of each kind [`PREAMBLE`] declares, empty or zero and
+/// not, so every engine is held to the language's one truth rule for
+/// each (polydat_grammar.md §7.2, polytile.md §5.8): an empty string,
+/// `"0"` and `"false"`, an empty JSON array, JSON object, byte string
+/// or vector, JSON `null` and a JSON zero or `"0"`, a zero number of
+/// each width (`-0.0` and an `f32` `-0.0` among them), and `false`, are
+/// false, and the same kinds holding something, and `NaN`, are true.
+/// [`truth_sweep_failures`] holds `if(…)`, `&&`, `||`, `!` and a
+/// `where` predicate to the branch over each.
 const CONDITIONS: &[&str] = &[
-    "x > 1", "cond_es", "cond_s", "cond_ej", "cond_j", "cond_eo", "cond_o", "cond_eb", "cond_b",
-    "cond_ev", "cond_v", "cond_zi", "cond_zf",
+    "x > 1", "unset", "cond_es", "cond_s", "cond_s0", "cond_sf", "cond_ej", "cond_j", "cond_eo",
+    "cond_o", "cond_jn", "cond_jz", "cond_js", "cond_jt", "cond_eb", "cond_b", "cond_ev", "cond_v",
+    "cond_zu", "cond_u", "cond_zi", "cond_i", "cond_zf", "cond_nz", "cond_f", "cond_nan",
+    "cond_zw", "cond_w", "cond_bf", "cond_bt",
 ];
 /// The conditions of [`CONDITIONS`] that are true on every cycle: what a
 /// branch with no `else` at a JSON value position draws, since a false
 /// one there writes no value and leaves the document without one.
-const TRUE_CONDITIONS: &[&str] = &["cond_s", "cond_j", "cond_o", "cond_b", "cond_v"];
+const TRUE_CONDITIONS: &[&str] = &[
+    "cond_s", "cond_j", "cond_o", "cond_jt", "cond_b", "cond_v", "cond_u", "cond_i", "cond_f",
+    "cond_nan", "cond_w", "cond_bt",
+];
 /// The deepest directive nesting the generator emits.
 const MAX_DEPTH: usize = 2;
 /// Directives that nest: a projection and a branch.
@@ -850,7 +860,23 @@ const PREAMBLE: &str = "input cycle: u64\n\
     cond_ev := xxhash3_vec(cycle, 0)\n\
     cond_v := xxhash3_vec(cycle, 2)\n\
     cond_zi := to_i64(cycle * 0)\n\
-    cond_zf := to_f64(cycle) * 0.0\n";
+    cond_zf := to_f64(cycle) * 0.0\n\
+    cond_s0 := \"0\"\n\
+    cond_sf := \"false\"\n\
+    cond_jn := str_to_json(\"null\")\n\
+    cond_jz := str_to_json(\"0\")\n\
+    cond_js := str_to_json(\"\\\"0\\\"\")\n\
+    cond_jt := str_to_json(\"0.5\")\n\
+    cond_zu := cycle * 0\n\
+    cond_u := cycle + 1\n\
+    cond_i := to_i64(cycle + 1)\n\
+    cond_nz := to_f64(cycle) * -1.0 * 0.0\n\
+    cond_f := to_f64(cycle) + 0.5\n\
+    cond_nan := sqrt(0.0 - to_f64(cycle) - 1.0)\n\
+    cond_zw := __f64_to_f32(cond_nz)\n\
+    cond_w := __f64_to_f32(cond_f)\n\
+    cond_bf := __u64_to_bool(cycle * 0)\n\
+    cond_bt := __u64_to_bool(cycle + 1)\n";
 
 /// The wires every generated program declares after its tile, which
 /// the tile reads wherever they stand (polytile.md §5.3): `x`, and
@@ -862,7 +888,9 @@ const FOLLOWING: &str = "x := hash(cycle)\na_3 := cycle + 1\n";
 const DECLARED: &[&str] = &[
     "cycle", "unset", "unset_s", "words", "limit", "a", "b", "a_3", "s", "temp_c", "k", "sweep",
     "x", "cond_es", "cond_s", "cond_ej", "cond_j", "cond_eo", "cond_o", "cond_eb", "cond_b",
-    "cond_ev", "cond_v", "cond_zi", "cond_zf",
+    "cond_ev", "cond_v", "cond_zi", "cond_zf", "cond_s0", "cond_sf", "cond_jn", "cond_jz",
+    "cond_js", "cond_jt", "cond_zu", "cond_u", "cond_i", "cond_nz", "cond_f", "cond_nan",
+    "cond_zw", "cond_w", "cond_bf", "cond_bt",
 ];
 
 fn parse(src: &str) -> Result<PolydatFile, String> {
@@ -1938,6 +1966,138 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
             .push("refusal: the hole refused by its message");
     }
     checked
+}
+
+/// Every engine in every provenance mode, the interpreter with its
+/// cones off, automatic and forced.
+fn every_engine() -> Vec<polydat::Engine> {
+    use polydat::{Engine, JitMode, Provenance};
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for mode in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ] {
+        all.push(Engine::Closures(mode));
+        if cfg!(feature = "jit") {
+            all.push(Engine::Native(mode));
+            all.push(Engine::PureNative(mode));
+        }
+    }
+    all
+}
+
+/// The truth sweep over one condition of [`CONDITIONS`]: a tile branch
+/// on it, and `if(cond, 1, 0)`, `cond && 1` and `cond || 0` in holes of
+/// the same tile, over [`PREAMBLE`], beside a `for` statement whose
+/// `where` predicate reads it from the scope, on every engine in every
+/// provenance mode at cycles 0 to 2. Each must read the value by the
+/// one truth rule (polydat_grammar.md §7.2): it writes the branch's `1`
+/// or `0`, and the `for` keeps its one tuple exactly when the branch is
+/// true. For a `None` condition, which the branch reads as false, the
+/// holes write nothing, since `if`, `&&` and `||` are `None` (Rule 1),
+/// and the predicate keeps no tuple. A condition of
+/// [`TRUE_CONDITIONS`] is true on every cycle, and every other but the
+/// comparison false.
+fn truth_sweep_failures(cond: &str) -> Vec<String> {
+    use polydat::KernelError;
+    let predicate = if cond == "x > 1" {
+        "{x} > 1".to_string()
+    } else {
+        format!("{{{cond}}}")
+    };
+    // `!` negates the truth of every kind but an integer, whose `!` is
+    // bitwise (polydat_grammar.md §6.3): an integer's negated truth is
+    // that of its `||`, a `bool`.
+    let negated = if ["cond_zu", "cond_u", "cond_zi", "cond_i", "unset"].contains(&cond) {
+        format!("!({cond} || 0)")
+    } else {
+        format!("!({cond})")
+    };
+    let source = format!(
+        "{PREAMBLE}tv_if := if({cond}, 1, 0)\n\
+         tv_and := {cond} && 1\n\
+         tv_or := {cond} || 0\n\
+         tv_not := {negated}\n\
+         tile t := \"@if {cond} {{1}} @else {{0}}|${{tv_if}}|${{tv_and}}|${{tv_or}}|${{tv_not}}\"\n\
+         for k in 1..2 where {predicate} {{\n  kept := k\n}}\n{FOLLOWING}"
+    );
+    let mut failures = Vec::new();
+    for engine in every_engine() {
+        let mut k = match polydat::dsl::compile_polydat_with(&source, engine) {
+            Ok(k) => k,
+            Err(KernelError::Refused { .. }) => continue,
+            Err(e) => {
+                failures.push(format!("`{cond}` on {engine}: compile: {e}\n{source}"));
+                continue;
+            }
+        };
+        for cycle in 0..3u64 {
+            let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                k.set_inputs(&[cycle]);
+                let tile = k.pull("t").to_display_string();
+                let index = k.traversals().len() - 1;
+                let mut stream = k.traverse(index).expect("the `for` opens");
+                let mut kept = 0;
+                while let Some(mut activation) = stream.advance().expect("the `for` advances") {
+                    activation.for_each_cycle(|_, _| kept += 1);
+                }
+                format!("{tile}|{}", "1".repeat(kept))
+            }));
+            let got = match rendered {
+                Ok(got) => got,
+                // Pure native carries no `None` and refuses its read.
+                Err(p) if panic_text(&p).contains("cannot carry a `None`") => continue,
+                Err(p) => {
+                    failures.push(format!(
+                        "`{cond}` on {engine} at cycle {cycle} panicked: {}",
+                        panic_text(&p)
+                    ));
+                    continue;
+                }
+            };
+            let branch = got.split('|').next().unwrap_or_default();
+            let want = match (cond, branch) {
+                ("unset", _) => "0|||||".to_string(),
+                (_, "1") => "1|1|true|true|false|1".to_string(),
+                _ => "0|0|false|false|true|".to_string(),
+            };
+            let truth = match cond {
+                "x > 1" => None,
+                "unset" => Some(false),
+                c => Some(TRUE_CONDITIONS.contains(&c)),
+            };
+            if got != want || truth.is_some_and(|t| (branch == "1") != t) {
+                failures.push(format!(
+                    "`{cond}` on {engine} at cycle {cycle}: the tile, `if`, `&&`, `||`, `!` \
+                     and `where` read {got:?}, where the one truth rule reads {want:?}{}",
+                    truth.map_or(String::new(), |t| format!(
+                        " with the branch {}",
+                        u8::from(t)
+                    ))
+                ));
+            }
+        }
+    }
+    failures
+}
+
+/// The truth sweep (polydat_grammar.md §7.2) over every condition a
+/// branch draws, so the generator's conditions hold a tile branch,
+/// `if(…)`, `&&`, `||`, `!` and a `where` predicate to one rule.
+#[test]
+fn every_condition_reads_by_one_truth_rule_on_every_surface() {
+    let mut failures = Vec::new();
+    for cond in CONDITIONS {
+        failures.extend(truth_sweep_failures(cond));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
 #[test]

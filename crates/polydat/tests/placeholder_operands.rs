@@ -424,3 +424,277 @@ fn a_placeholder_source_renders_as_written() {
         assert_eq!(parse(&rendered).to_text().as_deref(), Some(source));
     }
 }
+
+/// Every engine in every provenance mode, for the predicate operand
+/// tests: a mode an engine does not have is refused at the build, and
+/// [`build_on`] skips it.
+fn every_engine() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for mode in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+        Provenance::Auto,
+    ] {
+        all.push(Engine::Closures(mode));
+        if cfg!(feature = "jit") {
+            all.push(Engine::Native(mode));
+            all.push(Engine::PureNative(mode));
+        }
+    }
+    all
+}
+
+/// `src` on `engine`, or `None` for a mode the engine does not have.
+fn build_on(src: &str, engine: Engine) -> Option<Box<dyn polydat::Kernel>> {
+    let options = polydat::dsl::compile::CompileOptions {
+        engine,
+        ..polydat::dsl::compile::CompileOptions::default()
+    };
+    match polydat::dsl::compile::compile_polydat_kernel_with_options(src, &options, None) {
+        Ok(k) => Some(k),
+        Err(polydat::KernelError::Refused { .. })
+            if !matches!(
+                engine,
+                Engine::Interpreter(_)
+                    | Engine::Closures(Provenance::Raw)
+                    | Engine::Native(Provenance::Raw)
+                    | Engine::PureNative(Provenance::Raw)
+            ) =>
+        {
+            None
+        }
+        Err(e) => panic!("{engine}: {e}\n{src}"),
+    }
+}
+
+/// How many tuples of `k in 1, 2` pass `predicate` over the scope `v` of
+/// type `ty` holding `value` (written by the host as its type carries
+/// it) and the string `want`, on `engine`: through the kernel's own
+/// traversal of `for k in 1, 2 where <predicate>`, and through a host's
+/// evaluation of the same comprehension over the kernel
+/// (`KernelLookup`), which must agree. `None` for a mode the engine does
+/// not have.
+fn kept_on(engine: Engine, ty: &str, value: &Value, want: &str, predicate: &str) -> Option<usize> {
+    let src = format!(
+        "input cycle: u64\nextern v: {ty}\nextern want: str\n\
+         for k in 1, 2 where {predicate} {{\n    o := k\n}}\n"
+    );
+    let mut k = build_on(&src, engine)?;
+    k.set_input("v", value.clone())
+        .unwrap_or_else(|e| panic!("{engine}: {ty} {value:?}: {e}"));
+    k.set_input("want", text(want))
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    let tag = format!("{engine}: {ty} {value:?}: where {predicate}");
+    let mut stream = k.traverse(0).unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let mut traversed = 0;
+    while stream
+        .advance()
+        .unwrap_or_else(|e| panic!("{tag}: {e}"))
+        .is_some()
+    {
+        traversed += 1;
+    }
+    let ast = valid(&parse(&format!("k in 1, 2 where {predicate}")));
+    let scope = KernelLookup::new(k.as_ref());
+    let evaluated = evaluate_indexed(&ast, &scope)
+        .unwrap_or_else(|e| panic!("{tag}: {e}"))
+        .to_vec()
+        .len();
+    assert_eq!(traversed, evaluated, "{tag}: traversal and host evaluation");
+    Some(traversed)
+}
+
+/// A whole operand of a predicate's call reaches the call as the value
+/// it reads, of every kind, on every engine in every provenance mode:
+/// an infinity, a negative infinity, a NaN and `-0.0` of an `f64` and of
+/// an `f32` (read as the `f64` holding its number), a string holding
+/// quotes, backslashes or braces, an `i64`, JSON, vectors, a `vec_str`,
+/// and bytes. `debug_repr` writes the value it receives, which is
+/// compared with the value's own `Debug` form. Most of these have no
+/// literal an expression's text could hold.
+#[test]
+fn every_value_kind_reaches_a_predicate_call_as_itself() {
+    use polydat::ast::SliceArc;
+    use std::sync::Arc;
+    let f32_bits = |x: f32| Value::U64(u64::from(x.to_bits()));
+    let json = || {
+        Value::Json(Arc::new(
+            serde_json::json!({"a": [1, "x\"y", null], "b": {"c": -0.5}}),
+        ))
+    };
+    let vec_str = || {
+        Value::VecStr(SliceArc::from_vec(vec![
+            Arc::from("a"),
+            Arc::from("b\"{c}"),
+        ]))
+    };
+    let bytes = || Value::Bytes(Arc::from(&[0u8, 34, 123, 255][..]));
+    // The type, the value the host writes, and the value a reader of
+    // the scope reads.
+    let cases: Vec<(&str, Value, Value)> = vec![
+        ("f64", Value::F64(f64::INFINITY), Value::F64(f64::INFINITY)),
+        (
+            "f64",
+            Value::F64(f64::NEG_INFINITY),
+            Value::F64(f64::NEG_INFINITY),
+        ),
+        ("f64", Value::F64(f64::NAN), Value::F64(f64::NAN)),
+        ("f64", Value::F64(-0.0), Value::F64(-0.0)),
+        ("f64", Value::F64(1.0e300), Value::F64(1.0e300)),
+        ("f32", f32_bits(f32::INFINITY), Value::F64(f64::INFINITY)),
+        (
+            "f32",
+            f32_bits(f32::NEG_INFINITY),
+            Value::F64(f64::NEG_INFINITY),
+        ),
+        ("f32", f32_bits(f32::NAN), Value::F64(f64::NAN)),
+        ("f32", f32_bits(-0.0), Value::F64(-0.0)),
+        ("str", text("a\"b'c\\d"), text("a\"b'c\\d")),
+        ("str", text("x{y}\"z"), text("x{y}\"z")),
+        ("str", text("{k}"), text("{k}")),
+        ("i64", Value::I64(-5), Value::I64(-5)),
+        ("u64", Value::U64(u64::MAX), Value::U64(u64::MAX)),
+        ("bool", Value::Bool(false), Value::Bool(false)),
+        ("json", json(), json()),
+        (
+            "vec_f32",
+            Value::VecF32(SliceArc::from_vec(vec![1.5, -0.0, f32::INFINITY])),
+            Value::VecF32(SliceArc::from_vec(vec![1.5, -0.0, f32::INFINITY])),
+        ),
+        (
+            "vec_f64",
+            Value::VecF64(SliceArc::from_vec(vec![f64::NAN, -2.25])),
+            Value::VecF64(SliceArc::from_vec(vec![f64::NAN, -2.25])),
+        ),
+        ("vec_str", vec_str(), vec_str()),
+        ("bytes", bytes(), bytes()),
+    ];
+    for (ty, value, read) in &cases {
+        let want = format!("{read:?}");
+        for predicate in [
+            "debug_repr({v}) == {want}",
+            "str_eq(debug_repr({v}), {want})",
+        ] {
+            for engine in every_engine() {
+                if let Some(kept) = kept_on(engine, ty, value, &want, predicate) {
+                    assert_eq!(kept, 2, "{engine}: {ty} {value:?} where {predicate}");
+                }
+            }
+        }
+    }
+}
+
+/// One predicate evaluated over tuples whose operands change, and back,
+/// reads each tuple's own values: an operand bound as an input of the
+/// expression is written for every evaluation, whatever it held, so a
+/// value the expression was evaluated over before is read again, and
+/// one it was never evaluated over is read for the first time.
+#[test]
+fn a_predicate_reads_each_tuple_s_operands_in_turn() {
+    use polydat::iteration::comprehension::predicate::CompiledPredicate;
+    use polydat::kernel::interp::NoScope;
+    let predicate = CompiledPredicate::new("debug_repr({v}) == {want}");
+    let scope = NoScope::new();
+    let values = [
+        Value::I64(-5),
+        Value::I64(-6),
+        Value::I64(-5),
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::I64(i64::MIN),
+        Value::U64(3),
+        Value::U64(4),
+        Value::U64(3),
+    ];
+    for (i, value) in values.iter().enumerate() {
+        let want = format!("{value:?}");
+        let other = format!("{:?}", values[(i + 1) % values.len()]);
+        for (want, kept) in [(want.clone(), true), (other.clone(), want == other)] {
+            let tuple = vec![
+                ("v".to_string(), value.clone()),
+                ("want".to_string(), text(&want)),
+            ];
+            assert_eq!(
+                predicate.keeps(&tuple, &scope).unwrap(),
+                kept,
+                "{value:?} against {want}"
+            );
+        }
+    }
+}
+
+/// The call of the report, `f64_add({v}, 0.5) > 2` over an infinity,
+/// builds and keeps every tuple on every engine, of an `f64` and of an
+/// `f32`; over a negative infinity it keeps none, and over a NaN no
+/// ordering holds.
+#[test]
+fn a_call_over_a_non_finite_scope_value_builds_and_evaluates() {
+    let f32_bits = |x: f32| Value::U64(u64::from(x.to_bits()));
+    for (ty, inf, neg_inf, nan) in [
+        (
+            "f64",
+            Value::F64(f64::INFINITY),
+            Value::F64(f64::NEG_INFINITY),
+            Value::F64(f64::NAN),
+        ),
+        (
+            "f32",
+            f32_bits(f32::INFINITY),
+            f32_bits(f32::NEG_INFINITY),
+            f32_bits(f32::NAN),
+        ),
+    ] {
+        for engine in every_engine() {
+            let kept = |value: &Value, predicate: &str| kept_on(engine, ty, value, "", predicate);
+            let Some(n) = kept(&inf, "f64_add({v}, 0.5) > 2") else {
+                continue;
+            };
+            assert_eq!(n, 2, "{engine}: {ty} inf");
+            for (value, predicate, expected) in [
+                (&neg_inf, "f64_add({v}, 0.5) > 2", 0),
+                (&neg_inf, "f64_add({v}, 0.5) < 0", 2),
+                (&nan, "f64_add({v}, 0.5) > 2", 0),
+                (&nan, "f64_add({v}, 0.5) <= 2", 0),
+            ] {
+                assert_eq!(
+                    kept(value, predicate),
+                    Some(expected),
+                    "{engine}: {ty} {value:?} where {predicate}"
+                );
+            }
+        }
+    }
+}
+
+/// A string operand is known when the program is built, so it stands in
+/// a constant parameter as the literal it is: the pattern of
+/// `regex_match`, holding a quote, a backslash or a brace, is the
+/// pattern the scope holds, and the input, a string the scope holds
+/// too, is read whole as the wire argument it is. A string the pattern
+/// does not match keeps nothing.
+#[test]
+fn a_string_operand_is_a_constant_argument_as_it_is() {
+    for (pattern, input, kept) in [
+        ("^a\"b$", "a\"b", 2),
+        ("^a\\{b\\}$", "a{b}", 2),
+        ("^a\\d{2}$", "a12", 2),
+        ("^a\\d{2}$", "a1", 0),
+        ("^\\{k\\}$", "{k}", 2),
+        ("^\\{k\\}$", "k", 0),
+    ] {
+        for engine in every_engine() {
+            let predicate = "regex_match({want}, {v})";
+            let Some(n) = kept_on(engine, "str", &text(pattern), input, predicate) else {
+                continue;
+            };
+            assert_eq!(n, kept, "{engine}: {pattern} over {input}");
+        }
+    }
+}

@@ -158,7 +158,6 @@ fn a_converter_hands_its_readers_their_carrier_on_every_engine() {
                 Err(KernelError::Refused { .. }) => continue,
                 Err(e) => panic!("{engine}: {e}\n{}", case.src),
             };
-            let index = got.output_index("out").expect("`out` is an output");
             for (written, expected) in &case.writes {
                 let about = format!("{engine}: `d` written {written:?}\n{}", case.src);
                 for k in [&mut want, &mut got] {
@@ -167,7 +166,10 @@ fn a_converter_hands_its_readers_their_carrier_on_every_engine() {
                 }
                 assert_eq!(&want.pull("out"), expected, "the reference, {about}");
                 assert_eq!(&got.pull("out"), expected, "{about}");
-                assert_eq!(&got.pull_at(index), expected, "by index, {about}");
+                let by_position = polydat::kernel::Accessor::bind(got.as_mut(), &["out"])
+                    .expect("`out` is an output")
+                    .read_at(0);
+                assert_eq!(&by_position, expected, "by index, {about}");
             }
             if !matches!(engine, Engine::PureNative(_)) {
                 got.set_input("d", Value::None).unwrap();

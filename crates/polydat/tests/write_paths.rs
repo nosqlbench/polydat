@@ -8,7 +8,7 @@
 //! binder that refuses a copy.
 
 use polydat::ast::{Bits128, RegLanes, Value};
-use polydat::compile::SlotKernel;
+use polydat::compile::{SlotKernel, SlotReader};
 use polydat::dsl::compile::{
     CompileOptions, InputVariance, compile_polydat_to_assembler, compile_polydat_with,
     compile_polydat_with_engine,
@@ -74,20 +74,16 @@ const TWO: &str = "input a: u64\ninput b: u64\nextern e: u64 = 0\n\
 fn a_trait_put_between_slot_reads_is_seen() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
-        let ya = k.resolve_output("ya").expect("ya");
-        assert_eq!(k.eval_for_slot(&[1, 2], ya), 101, "{engine}");
+        let mut ya = SlotReader::bind(k.as_mut(), &["ya"]).expect("ya");
+        assert_eq!(ya.eval_for(&[1, 2], 0), 101, "{engine}");
         let mut drive =
-            polydat::kernel::Assigner::bind(k.as_mut() as &mut dyn Kernel, &["a"], &[], &[])
+            polydat::kernel::Assigner::bind(ya.kernel() as &mut dyn Kernel, &["a"], &[], &[])
                 .expect("a");
         drive.put_at(0, 5);
         drop(drive);
-        assert_eq!(k.eval_for_slot(&[], ya), 105, "{engine}: the put is seen");
-        k.set_inputs(&[6, 2]);
-        assert_eq!(
-            k.eval_for_slot(&[], ya),
-            106,
-            "{engine}: set_inputs is seen"
-        );
+        assert_eq!(ya.eval_for(&[], 0), 105, "{engine}: the put is seen");
+        ya.kernel().set_inputs(&[6, 2]);
+        assert_eq!(ya.eval_for(&[], 0), 106, "{engine}: set_inputs is seen");
     }
 }
 
@@ -97,11 +93,10 @@ fn a_trait_put_between_slot_reads_is_seen() {
 fn a_slot_put_is_counted_until_what_reads_it_is_read() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
-        let ya = k.resolve_output("ya").expect("ya");
-        let za = k.resolve_output("za").expect("za");
-        k.eval_at(&[1, 2]);
-        assert_eq!(k.eval_for_slot(&[5], ya), 105, "{engine}");
-        assert_eq!(k.eval_for_slot(&[], za), 10, "{engine}: za reads the put a");
+        let mut reads = SlotReader::bind(k.as_mut(), &["ya", "za"]).expect("ya, za");
+        reads.eval(&[1, 2]);
+        assert_eq!(reads.eval_for(&[5], 0), 105, "{engine}");
+        assert_eq!(reads.eval_for(&[], 1), 10, "{engine}: za reads the put a");
     }
 }
 
@@ -114,14 +109,15 @@ fn a_slot_write_supersedes_a_pending_put() {
         let mut k = slots(TWO, engine);
         k.set_inputs(&[1, 2]);
         k.eval_at(&[7]);
-        assert_eq!(k.input_value_at(0), Some(Value::U64(7)), "{engine}");
-        assert_eq!(k.input_value_at(1), Some(Value::U64(2)), "{engine}");
+        assert_eq!(k.input_value("a"), Some(Value::U64(7)), "{engine}");
+        assert_eq!(k.input_value("b"), Some(Value::U64(2)), "{engine}");
         k.set_input("e", Value::U64(3)).expect("e");
         assert_eq!(k.pull("ya"), Value::U64(107), "{engine}: a stays 7");
         assert_eq!(k.pull("yb"), Value::U64(1002), "{engine}: b was put");
         assert_eq!(k.pull("ye"), Value::U64(10), "{engine}");
-        let ya = k.resolve_output("ya").expect("ya");
-        assert_eq!(k.eval_for_slot(&[8], ya), 108, "{engine}");
+        let mut ya = SlotReader::bind(k.as_mut(), &["ya"]).expect("ya");
+        assert_eq!(ya.eval_for(&[8], 0), 108, "{engine}");
+        drop(ya);
         assert_eq!(k.input_value("a"), Some(Value::U64(8)), "{engine}");
         k.set_input("e", Value::U64(4)).expect("e");
         assert_eq!(k.pull("ya"), Value::U64(108), "{engine}: a stays 8");
@@ -134,9 +130,10 @@ fn a_slot_write_supersedes_a_pending_put() {
 fn a_guarded_slot_read_leaves_its_put_for_the_trait() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
-        let ya = k.resolve_output("ya").expect("ya");
         k.eval_at(&[1, 2]);
-        assert_eq!(k.eval_for_slot(&[1, 9], ya), 101, "{engine}");
+        let mut ya = SlotReader::bind(k.as_mut(), &["ya"]).expect("ya");
+        assert_eq!(ya.eval_for(&[1, 9], 0), 101, "{engine}");
+        drop(ya);
         assert_eq!(k.pull("yb"), Value::U64(1009), "{engine}");
         assert_eq!(k.get_value("yb"), Value::U64(1009), "{engine}");
     }
@@ -147,11 +144,11 @@ fn a_guarded_slot_read_leaves_its_put_for_the_trait() {
 fn the_first_slot_read_evaluates() {
     for engine in compiled() {
         let mut k = slots(TWO, engine);
-        let ye = k.resolve_output("ye").expect("ye");
-        k.set_input("e", Value::U64(40)).expect("e");
-        assert_eq!(k.eval_for_slot(&[2], ye), 42, "{engine}");
-        k.set_input("e", Value::U64(50)).expect("e");
-        assert_eq!(k.eval_for_slot(&[], ye), 52, "{engine}");
+        let mut ye = SlotReader::bind(k.as_mut(), &["ye"]).expect("ye");
+        ye.kernel().set_input("e", Value::U64(40)).expect("e");
+        assert_eq!(ye.eval_for(&[2], 0), 42, "{engine}");
+        ye.kernel().set_input("e", Value::U64(50)).expect("e");
+        assert_eq!(ye.eval_for(&[], 0), 52, "{engine}");
     }
 }
 
@@ -300,22 +297,21 @@ fn set_cursor_needs_a_declared_cursor() {
     }
 }
 
-// ── Raw interpreter state clips at the coordinates (W7b) ──────────
+// ── The interpreter clips at the coordinates (W7b) ────────────────
 
-/// The interpreter's raw state writes the coordinates of a flat list
-/// and no further: a value past them would land in an extern.
+/// The interpreter's kernel writes the coordinates of a flat list and
+/// no further: a value past them would land in an extern. A list longer
+/// than the coordinates takes the interpreter's state's own write of the
+/// flat form. (`polydat-core`'s own tests hold the provenance-scan state
+/// it is measured against to the same.)
 #[test]
 fn raw_state_writes_only_coordinates() {
     let source = "input a: u64\nextern e: u64 = 7\nout := e\n";
     let mut k = polydat::dsl::compile_polydat_interpreter(source).expect("builds");
-    k.state().set_inputs(&[1, 2]);
+    k.set_inputs(&[1, 2]);
     assert_eq!(Kernel::input_value(&k, "a"), Some(Value::U64(1)));
     assert_eq!(Kernel::input_value(&k, "e"), Some(Value::U64(7)));
     assert_eq!(k.pull_ref("out"), &Value::U64(7));
-    let program = k.program().clone();
-    let mut scan = program.create_provscan_state();
-    scan.set_inputs(&[1, 2]);
-    assert_eq!(scan.pull(&program, "out"), &Value::U64(7));
 }
 
 // ── A const's fallback reads through its input's converter (W7f) ──

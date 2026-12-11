@@ -199,8 +199,8 @@ fn strict_refuses_implicit_coercions_on_every_engine() {
 /// The extended API is a subtrait, not a hidden corner of the core one.
 ///
 /// `compile_slots` hands back a `Box<dyn SlotKernel>`, so a caller
-/// reaches the slot surface — a buffer slot, a raw `u64`, an evaluation
-/// that returns one — without naming a kernel type, and the same box
+/// reaches the slot surface — an output bound by its buffer slot, a raw
+/// `u64`, an evaluation that returns one — without naming a kernel type, and the same box
 /// upcasts to `Box<dyn Kernel>` wherever the ordinary surface will do.
 /// The interpreter is refused rather than half-answered: it holds typed
 /// `Value` buffers and has no slot to name.
@@ -235,10 +235,11 @@ fn the_slot_surface_is_a_subtrait_reachable_without_a_kernel_type() {
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
         };
-        // The extended surface: a slot, then an evaluation that returns
-        // the raw word rather than a `Value`.
-        let slot = SlotKernel::resolve_output(k.as_ref(), "k").expect("a named output");
-        let raw = k.eval_for_slot(&[5], slot);
+        // The extended surface: an output bound by its slot, then an
+        // evaluation that returns the raw word rather than a `Value`.
+        let raw = polydat::SlotReader::bind(k.as_mut(), &["k"])
+            .expect("a named output")
+            .eval_for(&[5], 0);
         assert_eq!(raw, SlotKernel::get(k.as_ref(), "k"));
 
         // And the core surface, on the same box, because the extended

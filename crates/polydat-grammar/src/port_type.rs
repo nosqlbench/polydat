@@ -147,6 +147,11 @@ pub enum PortType {
     /// Typed `i8` vector slice (`Arc<[i8]>`). Completes the
     /// cranelift lane family; CQL `vector<tinyint, N>`.
     VecI8,
+    /// A list of strings (`Arc<[Arc<str>]>`): the list carrier for
+    /// text, beside the seven numeric lanes. Each element is a shared
+    /// `str`, so copying the list or one element is a reference-count
+    /// increment.
+    VecStr,
     /// The forms of a dataset facet's records, fixed when a program is
     /// built: the inventory a [`PortType::Fragment`] wire's values
     /// index. For a predicate facet, every distinct predicate form with
@@ -291,6 +296,7 @@ impl PortType {
         PortType::VecF16,
         PortType::VecI16,
         PortType::VecI8,
+        PortType::VecStr,
         PortType::Forms,
         PortType::Fragment,
         PortType::AdmittedRows,
@@ -337,6 +343,7 @@ impl PortType {
             | PortType::VecF16
             | PortType::VecI16
             | PortType::VecI8
+            | PortType::VecStr
             | PortType::Forms
             | PortType::Fragment
             | PortType::AdmittedRows
@@ -396,6 +403,7 @@ impl PortType {
             | Self::VecF16
             | Self::VecI16
             | Self::VecI8
+            | Self::VecStr
             | Self::Forms
             | Self::Fragment
             | Self::AdmittedRows
@@ -451,6 +459,7 @@ impl PortType {
             Self::VecF16 => "vec_f16",
             Self::VecI16 => "vec_i16",
             Self::VecI8 => "vec_i8",
+            Self::VecStr => "vec_str",
             Self::Forms => "forms",
             Self::Fragment => "fragment",
             Self::AdmittedRows => "admitted_rows",
@@ -506,6 +515,7 @@ impl PortType {
             "vec_f16" => Some(Self::VecF16),
             "vec_i16" => Some(Self::VecI16),
             "vec_i8" => Some(Self::VecI8),
+            "vec_str" => Some(Self::VecStr),
             "forms" => Some(Self::Forms),
             "fragment" => Some(Self::Fragment),
             "admitted_rows" => Some(Self::AdmittedRows),

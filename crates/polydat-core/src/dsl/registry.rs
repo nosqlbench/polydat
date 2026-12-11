@@ -186,6 +186,10 @@ pub struct Overload {
     pub name: &'static str,
     /// The forms the name resolves to, the default first.
     pub forms: &'static [OverloadForm],
+    /// Whether the forms are variadic: each form's one wire type is the
+    /// type of every wire a call passes, however many
+    /// ([`Overload::variadic`]).
+    pub variadic: bool,
 }
 
 /// One form of an [`Overload`]: the registered function a call builds
@@ -211,33 +215,91 @@ impl Overload {
     /// The overloaded name `name` of `forms`, the default first. A
     /// node module submits it with `inventory::submit!`.
     pub const fn new(name: &'static str, forms: &'static [OverloadForm]) -> Self {
-        Self { name, forms }
+        Self {
+            name,
+            forms,
+            variadic: false,
+        }
     }
 
-    /// The function a call whose wires have `wire_types` builds.
+    /// The overloaded name `name` of variadic `forms`, the default
+    /// first: each form lists one wire type, which every wire of a call
+    /// takes, as `min` does over `min_u64`, `min_i64` and `min_f64`.
     ///
-    /// Among the forms every wire reaches, by its own type or through
-    /// a lossless adapter ([`auto_adapter`]), the one agreeing with the
-    /// most of the wire types, the earliest among equals. So
-    /// `vec_dot(a_f64, b_f32)` builds the f64 form and widens `b`,
-    /// rather than narrowing `a`. When no form is reachable so, the
-    /// form agreeing with the most wire types, the earliest among
-    /// equals, and the assembler names the operand it cannot connect.
+    /// A variadic name resolves by its wires' family, the rule an
+    /// operator follows (polydat_grammar.md §6.2): the form typed
+    /// `u64` over unsigned integers and `bool`s, `i64` over integers
+    /// `i64` holds with one signed, `f64` beside a float. A `u64`
+    /// beside a signed integer, and a 128-bit integer, are refused
+    /// ([`Self::resolve`]). A program's call and a host's call by name
+    /// read the same rule, so they build the same form and refuse the
+    /// same types in the same words; a program's lowering also reads a
+    /// constant `u64` that `i64` holds as signed, which a host's wire
+    /// types cannot say.
+    pub const fn variadic(name: &'static str, forms: &'static [OverloadForm]) -> Self {
+        Self {
+            name,
+            forms,
+            variadic: true,
+        }
+    }
+
+    /// The type form `form` declares for each of `count` wires: its
+    /// wires in order, or its one type for every wire when the forms
+    /// are variadic.
+    fn declared<'f>(
+        &self,
+        form: &'f OverloadForm,
+        count: usize,
+    ) -> Box<dyn Iterator<Item = &'f crate::ast::PortType> + 'f> {
+        if self.variadic {
+            Box::new(form.wires.iter().cycle().take(count))
+        } else {
+            Box::new(form.wires.iter())
+        }
+    }
+
+    /// The function a call whose wires have `wire_types` builds, or
+    /// why the call has none.
+    ///
+    /// A variadic name ([`Self::variadic`]) builds the form of its
+    /// wires' family (polydat_grammar.md §6.2), and refuses a `u64`
+    /// beside a signed integer and a 128-bit integer with the words a
+    /// program's call is refused with: `min(u64, i64)` is refused, as
+    /// `min(a, b)` over a `u64` and an `i64` is.
+    ///
+    /// Any other name builds, among the forms every wire reaches, by
+    /// its own type or through a lossless adapter ([`auto_adapter`]),
+    /// the one agreeing with the most of the wire types, the earliest
+    /// among equals. So `vec_dot(a_f64, b_f32)` builds the f64 form and
+    /// widens `b`, rather than narrowing `a`. When no form is reachable
+    /// so, the form agreeing with the most wire types, the earliest
+    /// among equals, and the assembler names the operand it cannot
+    /// connect.
     ///
     /// [`auto_adapter`]: crate::compile::assembly::auto_adapter
-    pub fn resolve(&self, wire_types: &[crate::ast::PortType]) -> &'static str {
+    pub fn resolve(&self, wire_types: &[crate::ast::PortType]) -> Result<&'static str, String> {
+        if self.variadic {
+            let family = crate::dsl::family::Family::of(wire_types);
+            if let Some(why) = family.refusal(&self.shown(wire_types)) {
+                return Err(why);
+            }
+            return Ok(self.family_form(family));
+        }
+        let count = wire_types.len();
         let agreement = |form: &OverloadForm| {
-            form.wires
-                .iter()
+            self.declared(form, count)
                 .zip(wire_types)
                 .filter(|(declared, given)| declared == given)
                 .count()
         };
         let reachable = |form: &OverloadForm| {
-            form.wires.iter().zip(wire_types).all(|(declared, given)| {
-                declared == given
-                    || crate::compile::assembly::auto_adapter(*given, *declared).is_some()
-            })
+            self.declared(form, count)
+                .zip(wire_types)
+                .all(|(declared, given)| {
+                    declared == given
+                        || crate::compile::assembly::auto_adapter(*given, *declared).is_some()
+                })
         };
         let best_of = |forms: &mut dyn Iterator<Item = &'static OverloadForm>| {
             let mut best: Option<&'static OverloadForm> = None;
@@ -248,9 +310,30 @@ impl Overload {
             }
             best
         };
-        best_of(&mut self.forms.iter().filter(|f| reachable(f)))
+        Ok(best_of(&mut self.forms.iter().filter(|f| reachable(f)))
             .or_else(|| best_of(&mut self.forms.iter()))
-            .map_or(self.forms[0].func, |form| form.func)
+            .map_or(self.forms[0].func, |form| form.func))
+    }
+
+    /// The form of a variadic name for `family`: the one whose wire type
+    /// is the family's (`Family::form_type`), `u64` for a family with
+    /// no number of its own, whose wires the assembler converts or
+    /// refuses at the form's ports; the first form when no form has
+    /// that type. A refused family is refused before this is asked.
+    pub(crate) fn family_form(&self, family: crate::dsl::family::Family) -> &'static str {
+        let ty = family.form_type();
+        self.forms
+            .iter()
+            .find(|form| form.wires.first() == Some(&ty))
+            .unwrap_or(&self.forms[0])
+            .func
+    }
+
+    /// The call as a refusal shows it: the name over its wires' types,
+    /// `min(u64, i64)`.
+    fn shown(&self, wire_types: &[crate::ast::PortType]) -> String {
+        let types: Vec<&str> = wire_types.iter().map(|t| t.to_keyword()).collect();
+        format!("{}({})", self.name, types.join(", "))
     }
 
     /// The signature of the first form, which a call to the name is
@@ -283,9 +366,16 @@ pub fn overload(name: &str) -> Option<&'static Overload> {
 
 /// The function a call to `name` with wires of `wire_types` builds:
 /// the resolved form when `name` is an [`Overload`], `name` itself
-/// otherwise.
-pub fn resolve_call<'a>(name: &'a str, wire_types: &[crate::ast::PortType]) -> &'a str {
-    overload(name).map_or(name, |o| o.resolve(wire_types))
+/// otherwise; or why an overloaded name has no form for the types
+/// ([`Overload::resolve`]).
+pub fn resolve_call<'a>(
+    name: &'a str,
+    wire_types: &[crate::ast::PortType],
+) -> Result<&'a str, String> {
+    match overload(name) {
+        Some(o) => o.resolve(wire_types),
+        None => Ok(name),
+    }
 }
 
 /// Every overloaded name, grouped by its [`Overload::category`] in
@@ -381,8 +471,9 @@ pub enum FuncCategory {
     /// Integer arithmetic with constant parameters.
     Arithmetic,
     /// Comparison and selection: ==, !=, <, >, <=, >=, if(...).
-    /// Comparison nodes return u64 truth values (0 or 1); select
-    /// nodes pick between two operand values based on a u64 cond.
+    /// Comparison and logic nodes answer a `bool`; select nodes pick
+    /// between two operand values by a `bool` or an unsigned integer
+    /// condition.
     Comparison,
     /// Variadic N-ary operations (sum, product, min, max).
     Variadic,

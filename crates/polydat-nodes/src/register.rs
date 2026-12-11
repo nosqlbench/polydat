@@ -424,7 +424,9 @@ mod tests {
         for cycle in [0u64, 5, 0xFFFF, 0x1_0005] {
             k1.set_inputs(&[cycle]);
             let want = k1.pull("out").as_i64();
-            let got = p2.eval_for_slot(&[cycle], p2.resolve_output("out").unwrap());
+            let got = polydat::SlotReader::bind(p2.as_mut(), &["out"])
+                .unwrap()
+                .eval_for(&[cycle], 0);
             assert_eq!(got as i64, want, "cycle={cycle}");
         }
     }
@@ -454,9 +456,9 @@ mod tests {
                 polydat_core::Provenance::Raw,
             ))
             .expect("u128 nodes are P2-eligible");
+        let mut back = polydat::SlotReader::bind(p2.as_mut(), &["back"]).unwrap();
         for v in [0u64, 1, u64::MAX] {
-            let slot = p2.resolve_output("back").unwrap();
-            assert_eq!(p2.eval_for_slot(&[v], slot), v, "u128 round trip of {v}");
+            assert_eq!(back.eval_for(&[v], 0), v, "u128 round trip of {v}");
         }
     }
 
@@ -502,9 +504,9 @@ mod tests {
                         polydat_core::Provenance::Raw,
                     )) {
                         Ok(mut p3) => {
-                            let slot = p3.resolve_output("out").unwrap();
-                            p3.eval_at(&[cycle]);
-                            let got = Bits128([p3.get_slot(slot), p3.get_slot(slot + 1)]);
+                            let mut out = polydat::SlotReader::bind(p3.as_mut(), &["out"]).unwrap();
+                            out.eval(&[cycle]);
+                            let got = out.register_at(0);
                             assert_eq!(got, want, "P3 reg_{op}_{fam} mismatch at cycle={cycle}");
                         }
                         Err(e) => {
@@ -518,9 +520,9 @@ mod tests {
                                     polydat_core::Provenance::PushPull,
                                 ))
                                 .unwrap();
-                            let slot = hy.resolve_output("out").unwrap();
-                            hy.eval_at(&[cycle]);
-                            let got = Bits128([hy.get_slot(slot), hy.get_slot(slot + 1)]);
+                            let mut out = polydat::SlotReader::bind(hy.as_mut(), &["out"]).unwrap();
+                            out.eval(&[cycle]);
+                            let got = out.register_at(0);
                             assert_eq!(
                                 got, want,
                                 "hybrid reg_{op}_{fam} mismatch at cycle={cycle}"

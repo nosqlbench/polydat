@@ -146,6 +146,10 @@ fn producers() -> Vec<TypeRecipe> {
             produce: "to_json(cycle)",
             src: Json,
         },
+        TypeRecipe {
+            produce: r#"str_to_vec_str(printf("[\"{}\", \"b\"]", cycle))"#,
+            src: VecStr,
+        },
     ]
 }
 
@@ -165,6 +169,10 @@ fn consumers() -> Vec<SinkRecipe> {
         SinkRecipe {
             consume_tmpl: "json_to_str({})",
             dst: Json,
+        },
+        SinkRecipe {
+            consume_tmpl: "vec_len_str({})",
+            dst: VecStr,
         },
     ]
 }

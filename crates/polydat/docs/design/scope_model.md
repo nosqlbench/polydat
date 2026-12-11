@@ -422,7 +422,10 @@ realizations are in
 ## 7. Scope coordinates
 
 A `ScopeCoord` is the ordered name/value map of iteration externs owned by one
-scope, excluding names merely inherited from a parent. A scope-coordinate path
+scope, excluding names merely inherited from a parent. Each value is read as
+its declared type reads it, so an `f32` or `f16` coordinate is the `f64`
+holding its number, not its bit pattern ([Type System](type_system.md) §2.3),
+and `format_scope_coordinate_path` writes `w=1.5`. A scope-coordinate path
 is leaf-first:
 
 ```text

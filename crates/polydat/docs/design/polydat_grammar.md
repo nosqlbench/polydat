@@ -1,7 +1,7 @@
 ---
 type: specification
 title: The Polydat Grammar
-timestamp: 2026-09-25
+timestamp: 2026-12-11
 description: "The normative surface language: lexical rules, productions, operators, type inference, casts, modules, and the G-axioms."
 tags: [language]
 ---
@@ -158,7 +158,7 @@ intrinsic.
 ```text
 +  -  *  /  %  **          arithmetic ( ** = power )
 &  |  ^  <<  >>            bitwise / shift
-&&  ||  !                  logical and/or (eager), bitwise NOT
+&&  ||  !                  logical and/or (eager), NOT by type (§6.3)
 ==  !=  <  >  <=  >=       comparison
 :=                         binding
 =                          only after `extern …: T` and `cursor …`
@@ -284,8 +284,9 @@ empty := []
 ### 2.6 `true` and `false`
 
 `true` and `false` are **plain identifiers**, not a distinct boolean
-literal token. Comparison and logical operators yield a `u64` `0`/`1`,
-not a separate bool value at the wire level (§[7](#sec-comparison)).
+literal token. A `bool` value comes from a comparison or a logical
+operator (§[7](#sec-comparison)), which yields one, and shows as `true`
+or `false` wherever it is written out: JSON, CSV, a tile, text.
 
 ---
 
@@ -311,6 +312,15 @@ bounded id. Its projection is byte-for-byte the same as the source (no `BinOp`, 
 float to canonicalize). It is verified end-to-end — built both from this
 source and from a hand-constructed AST — in
 [the programmatic guide](polydat_grammar_programmatic.md#p-minimal).
+
+A binding may read a binding or an extern declared below it. The
+compiler lowers the declaration first, so the reader knows the type it
+reads exactly as it would above it: `y := !x` above `x := a > 1` is the
+logical negation of a `bool`, and `n := s && 1` above `s := "on"` reads
+a string's truth. The outputs keep the order they are written in.
+Bindings that read each other in a cycle (`a := b + 1`, `b := a + 1`)
+have no value to start from, and are refused when the program is built,
+naming each binding of the cycle.
 
 <a id="sec-destructuring"></a>
 ### 3.1 Tuple-destructuring bindings  **[↔ programmatic]**
@@ -498,10 +508,17 @@ shared total: f64 := 0          # a float cell, initialised from an integer lite
 shared level: u8 := 255         # a u8 cell
 shared delta: i64 := -1         # an i64 cell
 shared status: str := "init"
-shared small: u8 := 256         # REJECTED at the build: 256 exceeds u8::MAX
+shared limit: u64 := "5"        # text converted by the catalog, as a default's is: 5
+shared small: u8 := 256         # REJECTED at the build: value 256 exceeds u8::MAX (255)
+shared ratio: f32 := 1e300      # REJECTED at the build: value 1e300 out of f32 range [...]
 const scale: f64 := 1           # REJECTED: annotation only on `shared`
 shared count: u64 := 1.5        # REJECTED: initializer does not match the annotation
 ```
+
+A literal initializer is a value of the annotated type by the rule of
+an extern's default (§12): one rule for a starting value written as a
+literal, text included, so a `shared` cell and an extern take the same
+literals and refuse the same ones in the same words.
 
 ---
 
@@ -513,9 +530,13 @@ expression and a two-hundred-line kernel (G-axiom **G6**). The non-sugar
 constructors are: identifier, integer literal, float literal, string
 literal, array literal, call, field access, the `as` cast
 (§[10](#sec-casts)), and the `for` expression (§[16](#sec-for)). Three
-**sugar** forms — binary operator, unary negation (`-`), and bitwise NOT
-(`!`) — desugar to calls, as does the block form of `if`
-(§[7.1](#sec-if-block)).
+**sugar** forms — binary operator, unary negation (`-`), and `!`, which
+is bitwise NOT or logical negation by its operand's type
+(§[6.3](#sec-unary)) — desugar to calls, as does the block form of `if`
+(§[7.1](#sec-if-block)). The library node each one builds is the
+library's whatever the program names a module: a module called
+`truth`, `bool_and` or `select_u64` does not change what `if`, `&&`,
+`||` or `!` mean.
 
 <a id="sec-precedence"></a>
 ### 6.1 Precedence and associativity
@@ -535,7 +556,7 @@ Loosest to tightest; all left-associative except `**`:
 * / %
 **                     (RIGHT-associative)
 postfix  as <type>     (binds to the operand it follows; chains left-to-right)
-unary - !              (tightest; - = arithmetic negate; ! = bitwise NOT)
+unary - !              (tightest; - = arithmetic negate; ! = NOT by type, §6.3)
 ```
 
 So `a > b && c > d` parses as `(a > b) && (c > d)`; `a + b < c * d` as
@@ -545,14 +566,70 @@ as `2 ** (3 ** 2)` (right-associative).
 <a id="sec-arithmetic"></a>
 ### 6.2 Arithmetic
 
-`+ - * / %` choose `u64_*` when **both** operands are `u64`, otherwise
-the `f64_*` form with the `u64` side widened by an inserted `to_f64`
-adapter. `+` with a `str` operand on either side is concatenation
-(`str_concat`), and a chain of them is one call. `**` is always `pow` (`f64`). Bitwise/shift operators
-(`& | ^ << >>`) and prefix `!` are `u64` unconditionally: they desugar
-to the `u64_*` node whatever the operand type, so an `f64` operand is
-wired to a `u64` port and the wire fails to resolve — a compile error
-naming both types, never a silent reinterpretation of the float's bits.
+An operator computes in the **family** of its two operands' types, and
+lowers to that family's node:
+
+| Operands | Family | `+ - * / %` | `& \| ^` | Comparisons |
+|---|---|---|---|---|
+| unsigned integers (`u64`, `u32`, `u16`, `u8`) and `bool`s, in any mix | `u64` | `u64_add` … `u64_mod` | `u64_and`, `u64_or`, `u64_xor` | `u64_eq` … `u64_ge` |
+| integers `i64` holds (`i64` … `i8`, `u32` … `u8`, `bool`), one of them signed | `i64` | `i64_add` … `i64_mod` | `i64_and`, `i64_or`, `i64_xor` | `i64_eq` … `i64_ge` |
+| a float (`f64`, `f32`, `f16`) beside any number | `f64` | `f64_add` … `f64_mod` | refused | `f64_eq` … `f64_ge` |
+| a `u64` beside a signed integer | none | refused | refused | refused |
+| a 128-bit integer (`u128`, `i128`) beside anything | none | refused | refused | refused |
+
+Every unsigned integer kind is carried as the same word, and every
+signed one as the same two's complement word (type_system.md §1.1), so
+an operand reaches its node's port through the catalog's exact widening,
+a copy of the word, and the node runs natively: `d + cycle` with
+`extern d: u8 = 5` is the `u64` `5`, `a + b` over an `i64` and a `u32`
+is an `i64`. A `bool` operand is the number `0` or `1` (type_system.md
+§1.4), so `count := (x > 1) + (y > 1)` counts. A `u64` beside a float is
+widened by an inserted `to_f64`; any other integer beside a float
+through the catalog's widening to `f64`. `+` with a `str` operand on
+either side is concatenation (`str_concat`), and a chain of them is one
+call. `**` is always `pow` (`f64`).
+
+No integer type holds every value of both a `u64` and a signed integer,
+so an operator over the two is refused when the program is built,
+naming the expression and both types: `a + cycle` over an `i64` `a` is
+`` `(a + cycle)` is over a u64 and an i64, and no integer type holds
+every value of both ``. The exception is a `u64` whose value is known when the
+program is built and that `i64` holds, a literal or a `const`: it is
+that `i64`, so `a - 1` and `a * k` (`const k := 3`) are `i64` arithmetic.
+Convert the other kind explicitly: `to_i64(x)` (which fails above
+`i64::MAX`), or `x as f64`. A 128-bit integer has no operator node, and
+is refused the same way.
+
+The `i64` forms wrap as the `u64` ones do. `i64_div` and `i64_mod` round
+toward zero, the remainder taking the dividend's sign, and answer `None`
+for a zero divisor and for `i64::MIN` by `-1`, whose quotient `i64` does
+not hold (none_semantics.md, "Nodes that answer None").
+
+The bitwise operators (`& | ^`) between two `bool`s are the logic nodes
+`bool_and`, `bool_or` and `bool_xor`, a `bool`. Over a float they
+desugar to the `u64` node, so the float is wired to a `u64` port and the
+wire fails to resolve — a compile error naming both types, never a
+silent reinterpretation of the float's bits. A shift (`<< >>`) is of the
+family of the value it shifts, by an unsigned count: `u64_shl` and
+`u64_shr` (logical) over an unsigned integer or a `bool`, `i64_shl` and
+`i64_shr` (arithmetic, so `-8 >> 1` is `-4`) over a signed one. Prefix
+`-` and `!` are decided by their operand's type (§[6.3](#sec-unary)).
+
+The library's `min` and `max` take one or more arguments and choose
+their form by the family of all of them, as an operator does: `min_u64`
+over unsigned integers and `bool`s, `min_i64` over integers `i64` holds
+with one of them signed (a `u64` constant `i64` holds among them),
+`min_f64` beside a float, and the same for `max`. So `min(a, b, c)` over
+`i64`s is an `i64` and `max(f, n)` over an `f32` and a `u8` an `f64`. A
+`u64` beside a signed integer and a 128-bit integer are refused as for
+an operator, and `min()` and `max()`, the least and greatest of no
+values, are refused. `min_f64` and `max_f64` are IEEE 754 `minimum` and
+`maximum`: a NaN argument makes the answer NaN, and `-0.0` is below
+`0.0`. Each form runs in native code. A host's call of `min` or `max` by
+name (`build_node`, `registry::resolve_call`) follows the same rule over
+its wires' types and is refused in the same words; only a program's call
+can read a `u64` constant as signed. A module the program defines named
+`min` or `max` takes its calls, and is typed as it declares its output.
 
 Widening is the only implicit numeric conversion. An adapter the
 assembler inserts between a wire and a port of another type is logged
@@ -578,29 +655,89 @@ decimal value `255` — the projector emits a canonical integer.)
 <a id="sec-unary"></a>
 ### 6.3 Unary `-` and `!`
 
-`-x` desugars to `f64_sub(0.0, x)`; `!x` desugars to bitwise NOT
-(`u64_not`), **not** logical negation.
+`-x` follows the families of §[6.2](#sec-arithmetic), by the type of
+`x` as the compiler infers it:
+
+| Operand | `-x` is | Result |
+|---|---|---|
+| a signed integer (`i64` … `i8`), an unsigned one of at most 32 bits (`u32`, `u16`, `u8`), or a `bool` | `i64_neg(x)`, the operand widened exactly | `i64` |
+| a `u64` whose value is known when the program is built and `i64` holds: an integer literal, a `const` | `i64_neg(to_i64(x))`, folded when the program is built | `i64` |
+| any other `u64` | refused when the program is built, naming the operand: no integer type holds the negation of every `u64` | |
+| a float (`f64`, `f32`, `f16`), and a value with no number, whose wire the port converts or refuses | `f64_neg(x)`, its sign bit flipped (native `fneg`), a narrow float widened to `f64` first; folded when the program is built over a literal | `f64` |
+| a 128-bit integer | refused when the program is built | |
+
+So `-5` is the `i64` `-5`, and `a + -1` over an `i64` `a` is `i64`
+arithmetic. `i64_neg` wraps as `i64_sub` does: the negation of
+`i64::MIN`, which `i64` does not hold, is `i64::MIN`. `cycle + -1` is a
+`u64` beside a signed integer, and is refused (§[6.2](#sec-arithmetic));
+write `cycle - 1`. A float's negation flips its sign and nothing else:
+`-0.0` is `-0.0`, the negation of a `0.0` wire is `-0.0`, a NaN's sign
+flips, `-inf` is the negative infinity, and `-4.0` is the literal `-4.0`,
+folded when the program is built. A negated literal in a constant parameter, or in a
+call's wire argument, is the literal the parameter reads (`lerp(u,
+-10.0, 10.0)`, `pow(x, -2)`), as before.
+
+`!x` is decided by the type of `x`, as the compiler infers it, through
+names too:
+
+| Operand | `!x` is | Result |
+|---|---|---|
+| `bool` | logical negation, `bool_not(x)` | `bool` |
+| an unsigned integer (`u64`, `u32`, `u16`, `u8`) | bitwise NOT, `u64_not(x)` | `u64` |
+| a signed integer (`i64`, `i32`, `i16`, `i8`) | bitwise NOT, `i64_not(x)` | `i64` |
+| a float (`f64`, `f32`, `f16`) | the negation of its truth, `x == 0.0` | `bool` |
+| any other type (`str`, `bytes`, `json`, a vector, …) | the negation of its truth, `bool_not(truth(x))` | `bool` |
+| a 128-bit integer | refused when the program is built | |
+
+A comparison is a `bool`, so `!(x > 1)` is true exactly when `x > 1` is
+false, and `flag := x > 1` then `!flag` is the same. An integer keeps the bitwise
+NOT it always had, and an integer read for its truth is written
+`x == 0`. A float's `!` follows the truth rule (§[7.2](#sec-truth)):
+`!0.0` and `!-0.0` are true, `!NaN` false. A `None` operand makes `!x`
+`None` (none_semantics.md Rule 1).
 
 ```polydat
 delta := -100.0
 bits := !0
 ```
 
-`delta` projects as `(-100.0)` and `bits` as `(!0)`.
+`delta` projects as `(-100.0)` and `bits` as `(!0)`, the `u64`
+`18446744073709551615`.
 
 ---
 
 <a id="sec-comparison"></a>
 ## 7. Comparisons and logical operators
 
-Comparison operators (`== != < > <= >=`) select `str_*`/`f64_*`/`u64_*`
-by operand family (string beats float beats u64) and produce a `u64`
-`0`/`1`. Ordered comparisons (`< > <= >=`) on **strings are a compile
-error**; only `==`/`!=` are defined for strings.
+Comparison operators (`== != < > <= >=`) select `str_*` when either
+operand is a string, and otherwise the `f64_*`, `i64_*` or `u64_*` form
+of the operands' family (§[6.2](#sec-arithmetic)), so an `i64` beside a
+`u32` compares as signed integers and a `u64` beside a signed integer is
+refused; each produces a `bool`;
+`==` and `!=` between two `bool`s are `bool_eq` and `bool_xor`. Ordered
+comparisons (`< > <= >=`) on **strings are a compile error**; only
+`==`/`!=` are defined for strings. A `bool` is carried as the word `0`
+or `1`, so native code compares exactly as it did when a comparison
+answered a `u64`, and a `bool` is a number wherever one is wanted,
+through the catalog's exact widening (type_system.md §1.4):
+`(x > 1) + (y > 1)`, `u64_add(x > 1, 1)` and `mod(cycle, 2) == 0` passed
+to a `u64` parameter are `0` or `1`. Written out, in JSON, CSV, a tile,
+`printf`, an interpolation or `type_of`, it is `true` or `false`, and
+its type is `bool`. Every library node whose answer is a truth value
+answers a `bool` the same way, `vec_contains_<t>`, `vec_set_eq_<t>`,
+`vec_eq_<t>`, `regex_match`, `fair_coin`, `unfair_coin`, `n_of` and
+`is_stable`'s `stable` among them
+([library_catalog.md](library_catalog.md), "Truth-valued nodes answer
+`bool`"), so `!vec_contains_i32(v, x)` is the logical negation and
+`if(vec_contains_str(s, k), a, b)` reads it as written.
 
 The logical operators `&&` and `||` are **eager** (no short-circuit —
-both sides always evaluate): each operand is reduced to truthiness
-(`x != 0`) and combined with `u64_and`/`u64_or`.
+both sides always evaluate): each operand is reduced to its truth, a
+`bool`, by the one truth rule (§[7.2](#sec-truth)), and the two are
+combined with `bool_and`/`bool_or`, so the result is a `bool`. An
+operand of any type has a truth, so `name && count` tests a string and
+a number. Either operand `None` makes the result `None`
+(none_semantics.md Rule 1).
 
 ```polydat compile
 input cycle: u64
@@ -614,11 +751,30 @@ flag := (x == 0) || big
 `((x > 100) && (x < 1000000))`; `flag` as `((x == 0) || big)`.
 
 The built-in `if(cond, a, b)` is a compiler intrinsic (a closed
-parse-time form, G-axiom **G6.i**) lowering to `select_u64/f64/str`;
-like the logical operators it evaluates **both** branches. The branch
-type is chosen by priority `Str` > `f64` > `u64`: when one branch is
-`u64` and the other `f64`, the `u64` branch is widened through `to_f64`.
-The condition is `u64`; any nonzero value selects `a`, zero selects `b`.
+parse-time form, G-axiom **G6.i**) lowering to
+`select_u64/i64/f64/str/bool`, each a name overloaded on its condition's
+type: the `_on_bool` form for a `bool` condition, the `_on_u64` form
+for an unsigned integer one, so each reaches its form as written. Like
+the logical operators it evaluates **both** branches. The select is
+`select_str` when either branch is a string, `select_bool` when both
+are `bool`s, so `if(c, x > 1, y > 2)` is a truth value, and otherwise
+the select of the branches' family, as an arithmetic operator's
+(§[6.2](#sec-arithmetic)): `select_f64` beside a float, a `u64` branch
+widened through `to_f64`; `select_u64` over unsigned integers and
+`bool`s, each reaching it through the exact widening; `select_i64` over
+signed integers, beside unsigned ones `i64` holds. Branches of a `u64`
+and a signed integer, or of a 128-bit integer, are refused, as the
+operators over them are. Native code runs `select_bool` and
+`select_i64` as the `u64` select, a `bool` being the word `0` or `1`
+and an `i64` its two's complement word.
+
+The library's `select(cond, if_true, if_false)`, which a program calls
+by name, is overloaded on its condition the same way: `select_on_u64`
+for an unsigned integer condition and `select_on_bool` for a `bool`,
+such as `unfair_coin`'s, so neither is converted before it is read.
+The condition is a value of any type, read for its truth by the one
+rule (§[7.2](#sec-truth)): a true one selects `a`, a false one `b`, and
+a `None` one makes the result `None`.
 
 ```polydat compile
 input cycle: u64
@@ -673,6 +829,56 @@ Two rules follow from Polydat being a dataflow language:
 > form: `out := if((n > 0), 100, 7)`. The round-trip is idempotent from
 > there.
 
+<a id="sec-truth"></a>
+### 7.2 Truth
+
+One rule decides a value's truth everywhere the language reads one:
+the condition of `if(…)` and of the block form, the operands of `&&`
+and `||`, a tile branch and the `cond` encoding
+([polytile.md](polytile.md) §5.8), a tile hole declared `bool`, the
+operands of a comprehension predicate's `&&`, `||` and `!` and the
+predicate itself (§[16.2](#sec-for-sources)), and `ScopedExpr::is_true`. It is
+the same on every engine.
+
+| Value | False when |
+|---|---|
+| `None` | always |
+| `bool` | `false` |
+| a number of any width, signed or not | it is zero (`0.0` and `-0.0` among them; `NaN` is true) |
+| `str` | it is `""`, `"0"` or `"false"` |
+| `bytes` | it is empty |
+| a vector of any element type | it is empty |
+| `json` | it is `null`, or the boolean, number or string it holds is false by the rows above, or it is an empty array or object |
+
+Every other value is true: a non-empty array, object, byte string or
+vector is true whatever it holds, so `[0]` and `{"k": null}` are true.
+
+What a `None` does depends on the reader. `if`, `&&` and `||` are
+nodes, and a `None` operand makes their result `None` (none_semantics.md
+Rule 1); a tile branch takes its else-arm, and a predicate keeps no
+tuple. A comparison is not a truth: `s == "0"` compares, and `s` alone
+reads the rule.
+
+`&&`, `||` and `if` read a `bool` operand in native code as written, an
+unsigned integer as written by `if` and as `x != 0` by `&&` and `||`,
+and a float as `x != 0.0`; an operand of any other type through the
+node `truth(x)`, which answers a `bool` by the rule and may be called
+directly. Each reading is a `bool` but an unsigned integer `if` reads
+as written.
+
+```polydat compile
+input cycle: u64
+name := "on"
+count := mod(cycle, 3)
+labelled := if(name, 1, 0)
+both := name && count
+```
+
+Unary `!` in a statement negates a truth over every operand but an
+integer, whose `!` is its bitwise NOT (§[6.3](#sec-unary)): `!s` of a
+`str` is true for `""`, `"0"` and `"false"`, and `!x` of a `u64` is
+`u64_not(x)`. A predicate's `!` negates a truth (§[16.2](#sec-for-sources)).
+
 ---
 
 <a id="sec-calls"></a>
@@ -705,6 +911,38 @@ same graph. The promoted node is compile-constant, so constant folding
 removes it at compile time and the literal adds no per-cycle work.
 Promotion is one of the closed set of parse-time intrinsics
 (§[18](#sec-gaxioms), G6.i) — a library cannot add another.
+
+A node's **constant parameter** (`div`'s divisor, `hash_range`'s `max`,
+`unfair_coin`'s `p`, any `Const<T>` parameter) is not a wire: its value
+is baked into the node when the program is built. It takes a literal,
+or any expression whose value is known when the program is built: a
+`const` bound to a literal, or an expression of literals, library calls
+and such consts. That expression is replaced by the literal of its
+value, and is checked by kind and constraint exactly as the literal
+written in the call is ([type_system.md](type_system.md) §2.2.1), so
+these build the same node:
+
+```polydat compile
+input cycle: u64
+const p := 0.9
+const buckets := 5 * 2
+a := unfair_coin(cycle, p)
+b := unfair_coin(cycle, 0.9)
+h := hash_range(cycle, buckets)
+```
+
+A const of zero where the parameter refuses zero is refused as the
+literal `0` is (`bad constant hash_range: max must be non-zero`), and a
+const of another kind as that literal is (`unfair_coin: p expects f64,
+got string "0.9"`). An expression whose value is not known when the
+program is built is refused, naming what it reads: an extern, whose
+value is set when the kernel is initialized, an input, set per cycle, a
+binding that is not a `const`, or a module, directly or through the
+consts that read it (``unfair_coin: p expects f64, got `p`, which is not
+known when the program is built: it reads the extern `e` through the
+const `p`, …``). A module passes a constant parameter through: the
+caller's literal, the caller's known const, or a known const of the
+module's own body, each reaches the node as its literal.
 
 ---
 
@@ -909,17 +1147,24 @@ the type's carrier ([Type System](type_system.md) §1, §2.1):
 - a float literal, possibly negated, for `f16`, `f32` and `f64`, an
   `f32` or `f16` default being the `f64` converted as
   `convert::to_port` converts one;
-- a string literal for `str`, and `true` or `false` for `bool`;
+- a string literal for `str`, and, converted by the catalog's adapter
+  from `str` (`convert::to_port`), for every other type: `"5"` for a
+  `u64` is `5`;
+- `true` or `false` for `bool`;
 - for a `dyn` extern, the literal in its own type: a non-negative
   integer as a `u64`, a float as an `f64`, a string, a boolean.
 
-A float literal is no default of an integer type, and a number no
-carrier of the type holds is refused at compile (`-1` for any unsigned
-type, `9223372036854775808` for `i64`). A default is held to the
-declared type by the rule of every typed write
-([Input Variance](input_variance.md) §6): a literal outside a narrow
-type's range is refused at the build with `WriteError::OutOfRange`'s
-words, as a host's write of the same value is.
+This is the one rule of a starting value written as a literal: a
+typed `shared` initializer (§5.2) follows it too. A float literal is no
+default of an integer type, and text that spells no value of the type
+is refused at compile in the adapter's words. A number outside the
+declared type's range is refused at the build the same way whatever
+form it is written in, an integer, a float or text, and whatever the
+type: `AssemblyError::InputDefault` holding `WriteError::OutOfRange`,
+naming the slot, the type and the number as written, in the words a
+host's write of an out-of-range value gets
+([Type System](type_system.md) §4, "One refusal for a number out of
+range").
 
 ```polydat compile
 input cycle: u64
@@ -933,7 +1178,9 @@ extern low: i8 = -128
 ```text
 extern level: u8 = 256      # REJECTED at the build: value 256 exceeds u8::MAX (255)
 extern low: i8 = -129       # REJECTED at the build: value -129 out of i8 range [-128, 127]
-extern level: u8 = -1       # REJECTED: value -1 is outside the range of u8
+extern level: u8 = -1       # REJECTED at the build: value -1 out of u8 range [0, 255]
+extern level: u8 = "256"    # REJECTED at the build: value 256 exceeds u8::MAX (255)
+extern ratio: f32 = 1e300   # REJECTED at the build: value 1e300 out of f32 range [...]
 extern count: u64 = 1.5     # REJECTED: a float literal is not a value of type u64
 ```
 
@@ -943,8 +1190,11 @@ text the extern's default, as a string literal, and a string literal
 default of a type other than `str` and `dyn` is converted to the
 declared type by the catalog's adapter from `str`
 (`convert::to_port`): `d=255` for `extern d: u8` is the `u8` 255, and
-`d=256` is refused at compile with the adapter's words ("cannot convert
-str to u8: … number too large to fit in target type").
+`d=256` is refused at the build as the literal `256` is ("an input's
+default: out of range writing to slot 'd', declared u8: value 256
+exceeds u8::MAX (255)"). Text the type does not take at all is refused
+at compile with the adapter's words (`d=soon`: "cannot convert str to
+u8: … invalid digit found in string").
 
 ---
 
@@ -968,6 +1218,14 @@ sine_wave(input: u64, period: u64) -> (value: f64) := {
 The body uses `input` (a soft keyword) as a parameter name and type-aware
 infix that resolves to `f64` once operands are `f64`. The paired builder
 is in the [programmatic guide](polydat_grammar_programmatic.md#p-module).
+
+An output's declared type is the module's contract: the body's answer
+reaches the caller as that type, through the catalog's exact widening
+where the body answers a type the declared one holds every value of (a
+comparison's `bool` for `-> (c: u64)`, a `u8` for `u64`), and is refused
+when the program is built otherwise (an `f64` for `u64`, a `str` for
+`u64`), naming the module, its line, the output and both types
+([module_system.md](module_system.md) §4).
 
 > **Projection note.** Module bodies project with four-space-indented
 > statements inside `{ … }`, and inner binops are parenthesized while
@@ -1145,6 +1403,7 @@ json
 ext
 handle
 vec_f32 vec_i32 vec_f64 vec_i64 vec_f16 vec_i16 vec_i8
+vec_str
 forms fragment admitted_rows
 ```
 
@@ -1304,8 +1563,12 @@ A predicate evaluates per tuple, and three of its rules differ from the
 statement language's operators of §[7](#sec-comparison). `&&` and `||`
 evaluate their operands left to right and stop at the operand that
 decides the result, so `{n} != 0 && {total} / {n} > 2` never evaluates
-the division when `{n}` is zero. `!` negates a truth value (a boolean,
-or a number that is true when non-zero) rather than inverting bits.
+the division when `{n}` is zero. `!` negates a truth rather than
+inverting bits. The operands of `&&`, `||` and `!`, and the predicate
+as a whole, are read for their truth by the one rule of §[7.2](#sec-truth)
+whatever their kind, so `where {region}` keeps a tuple whose `region`
+is a non-empty string other than `"0"` and `"false"`, as `@if region`
+in a tile and `if(region, …)` in a statement would.
 Values compare as scalars: numbers with numbers, strings with strings
 (ordered comparisons included), booleans with booleans; a value is
 never equal to a value of another kind, so `{name} != 2` holds for a
@@ -1650,7 +1913,7 @@ T-ArrayLit:   e_1 … e_n literals           ⊢  [e_1, …, e_n]  :  Str
 Polydat does not distinguish signed from unsigned at the literal tier;
 an integer literal is `U64`, and signed values arrive through explicit
 conversion nodes. There is no boolean literal rule: `true` and `false`
-are ordinary identifiers and comparisons yield a `u64` `0`/`1`
+are ordinary identifiers and comparisons yield a `bool`
 (§[2.6](#sec-bool)).
 
 `T-ArrayLit` differs from the other literal rules. A list literal binds to a
@@ -1687,24 +1950,68 @@ T-Call:        func declared (p_1: T_1, …, p_k: T_k) -> (out: U)
                ⊢  func(args)  :  U
 
 T-Call-OverloadResolve:
-               func an overload of forms S_1 … S_m; R the forms every
-               argument reaches, by its own type or a lossless adapter;
-               S_i the earliest form of R (of all forms, when R is
-               empty) agreeing with the most argument types by position
+               func an overload of forms S_1 … S_m, not variadic; R the
+               forms every argument reaches, by its own type or a
+               lossless adapter; S_i the earliest form of R (of all
+               forms, when R is empty) agreeing with the most argument
+               types by position
                ⊢  func(args)  :  U_i
+               (a variadic overload, min and max, by T-MinMax, for a
+                program's call and a host's call by name alike)
 
-T-BinOp:       a : U64, b : U64   ⊢  a + b  ≡  u64_add(a, b)  :  U64
-               a : F64, b : F64   ⊢  a + b  ≡  f64_add(a, b)  :  F64
+T-BinOp:       a : Str or b : Str ⊢  a + b  ≡  str_concat(a, b)  :  Str
+               a, b : U64…U8, Bool
+                                  ⊢  a + b  ≡  u64_add(a, b)  :  U64
+                                     (each reaches the port widened;
+                                      a Bool is 0 or 1)
+               a, b : I64…I8, U32…U8, Bool; a or b signed
+                                  ⊢  a + b  ≡  i64_add(a, b)  :  I64
+               a : I64…I8, b : U64, b's value known at build ≤ i64::MAX
+                                  ⊢  a + b  ≡  i64_add(a, to_i64(b)) : I64
                a : U64, b : F64   ⊢  a + b  ≡  f64_add(to_f64(a), b) : F64
-               a : Str or b : Str ⊢  a + b  ≡  str_concat(a, b)  :  Str
+               a or b : F64, F32, F16
+                                  ⊢  a + b  ≡  f64_add(a, b)  :  F64
+               a : U64, b : I64…I8 (b's value not known at build),
+               or a or b : U128, I128
+                                  ⊢  compile error
+               (likewise − * / % with the _sub _mul _div _mod forms;
+                & | ^ with _and _or _xor, Bool & Bool ≡ bool_and…,
+                no f64 form; << >> by a's family alone)
+
+T-Cmp:         a ⊙ b, ⊙ ∈ {== != < > <= >=}
+                                  ⊢  a ⊙ b  :  Bool
+                                     (str_⊙ beside a Str, else the
+                                      u64_⊙, i64_⊙ or f64_⊙ of T-BinOp's
+                                      family, refused where it is)
+
+T-If:          if(c, a, b)        ⊢  select_T(c, a, b)  :  T
+                                     (T = Str beside a Str, Bool for
+                                      two Bools, else T-BinOp's family)
+T-Logic:       a && b, a || b     ⊢  bool_and/bool_or(truth a, truth b) : Bool
+T-Neg:         a : I64…I8, U32…U8, Bool
+                                  ⊢  -a  ≡  i64_neg(a)  :  I64
+               a : U64, a's value known at build ≤ i64::MAX
+                                  ⊢  -a  ≡  i64_neg(to_i64(a))  :  I64
+               a : F64, F32, F16  ⊢  -a  ≡  f64_neg(a)  :  F64
+               a : U64 (value not known at build), U128, I128
+                                  ⊢  compile error
+T-MinMax:      min(a_1, …, a_n), n ≥ 1
+                                  ⊢  min_T(a_1, …, a_n)  :  T
+                                     (T of T-BinOp's family over all
+                                      a_i; likewise max)
+T-Not:         a : Bool           ⊢  !a  ≡  bool_not(a)  :  Bool
+               a : U64…U8         ⊢  !a  ≡  u64_not(a)  :  U64
+               a : I64…I8         ⊢  !a  ≡  i64_not(a)  :  I64
+               a : F64, F32, F16  ⊢  !a  ≡  (a == 0.0)  :  Bool
+               a : any other type ⊢  !a  ≡  bool_not(truth(a))  :  Bool
 
 T-FieldAccess: source declared with type S, S projecting "field" : T
                ⊢  source.field  :  T
 ```
 
-The operator rules depend on overload resolution: `add` exists as both
-`u64_add` and `f64_add`, and the desugar picks by operand type
-(§[6.2](#sec-arithmetic)). A cross-type operator causes an adapter from
+The operator rules depend on overload resolution: `add` exists as
+`u64_add`, `i64_add` and `f64_add`, and the desugar picks by the
+operands' family (§[6.2](#sec-arithmetic)). A cross-type operator causes an adapter from
 the catalog to be inserted. A call to an overloaded name resolves the
 same way, against the forms a node module registers for it
 (`dsl::registry::Overload`): `vec_dot` over two `vec_f64` wires builds
@@ -1914,6 +2221,12 @@ The parser/compiler reject, with diagnostics:
   (§[10](#sec-casts)) — narrowing requires an explicit rounding node.
 - Ordered comparison (`< > <= >=`) on strings
   (§[7](#sec-comparison)).
+- An operator, an `if`, a `min` or a `max` over a `u64` and a signed
+  integer whose `u64` is not a constant `i64` holds, and over a 128-bit
+  integer (§[6.2](#sec-arithmetic)); `-x` over such a `u64` or a 128-bit
+  integer (§[6.3](#sec-unary)).
+- A module whose body answers an output in a type its declared type
+  does not hold every value of (§[13](#sec-modules)).
 - An `if` block without `else`, or with anything but `{` or `if` after
   `else` (§[7.1](#sec-if-block)).
 - A `for` statement whose `{` is not on the comprehension's line; a bare
@@ -2035,7 +2348,7 @@ bin_op         ::= "+" | "-" | "*" | "/" | "%" | "**"
                 |  "&&" | "||"
 
 unary_expr     ::= "-" expr                   (* arithmetic negate *)
-                |  "!" expr                   (* bitwise NOT *)
+                |  "!" expr                   (* NOT by the operand's type, §6.3 *)
 
 string_literal ::= ("\"" | "'") ( char | "{" expr "}" | "{{" | "}}" )* (matching quote)
 array_literal  ::= "[" (expr ("," expr)*)? "]"

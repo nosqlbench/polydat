@@ -438,17 +438,24 @@ fn read_source(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-/// The output indices of `names` on `kernel`, resolved once so the
-/// run pulls by index (runtime_model.md §6).
-fn resolve_pulls(kernel: &dyn Kernel, names: &[String]) -> Vec<usize> {
-    names
-        .iter()
-        .map(|n| {
-            kernel
-                .output_index(n)
-                .unwrap_or_else(|| panic!("the program has no output named `{n}`"))
-        })
-        .collect()
+/// The outputs `names` of `kernel`, bound once so the run reads each by
+/// its position in the binding, with no lookup per pull
+/// (runtime_model.md §6).
+fn bind_pulls<'k>(
+    kernel: &'k mut dyn Kernel,
+    names: &[String],
+) -> polydat::kernel::Accessor<&'k mut dyn Kernel> {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    polydat::kernel::Accessor::bind(kernel, &names).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// One cycle of the run: advance the coordinates, then pull each bound
+/// output, each its own read, in the order bound.
+fn run_cycle(pulls: &mut polydat::kernel::Accessor<&mut dyn Kernel>, coords: &[u64]) {
+    drive_cycle(pulls.kernel(), coords);
+    for position in 0..pulls.len() {
+        pulls.read_at(position);
+    }
 }
 
 /// Advance the coordinates to `coords`, one value per coordinate input.
@@ -787,8 +794,8 @@ fn run(args: RunArgs) -> Result<(), String> {
             .root
             .clone()
             .create_kernel()
-            .output_index("__emit")
-            .ok_or("emit transform did not produce __emit")?;
+            .output("__emit")
+            .map_err(|_| "emit transform did not produce __emit")?;
         vec!["__emit".to_string()]
     } else {
         selected.to_vec()
@@ -822,14 +829,11 @@ fn run(args: RunArgs) -> Result<(), String> {
     if args.warmup > 0 {
         let mut kernel = compiled.root.clone().create_kernel();
         plan.apply(kernel.as_mut(), 0)?;
-        let pulls = resolve_pulls(kernel.as_ref(), &pull_names);
+        let mut pulls = bind_pulls(kernel.as_mut(), &pull_names);
         let mut coords = vec![0u64; coord_slots];
         for c in 0..args.warmup {
             coords.fill(start_cycle.wrapping_add(c));
-            drive_cycle(kernel.as_mut(), &coords);
-            for &i in &pulls {
-                kernel.pull_at(i);
-            }
+            run_cycle(&mut pulls, &coords);
         }
         emit::take_rows();
     }
@@ -857,8 +861,8 @@ fn run(args: RunArgs) -> Result<(), String> {
                 let mut kernel = root.create_kernel();
                 plan.apply(kernel.as_mut(), fiber)
                     .expect("the plan names cursors the program declares");
-                // The outputs resolved once per fiber: no lookup per pull.
-                let pulls = resolve_pulls(kernel.as_ref(), pull_names);
+                // The outputs bound once per fiber: no lookup per pull.
+                let mut pulls = bind_pulls(kernel.as_mut(), pull_names);
                 let mut coords = vec![0u64; coord_slots];
                 let mut busy = Duration::ZERO;
                 // Shared mode: fibers claim chunks of one cycle range.
@@ -887,10 +891,7 @@ fn run(args: RunArgs) -> Result<(), String> {
                     let t = Instant::now();
                     for i in 0..n {
                         coords.fill(lo.wrapping_add(i));
-                        drive_cycle(kernel.as_mut(), &coords);
-                        for &idx in &pulls {
-                            kernel.pull_at(idx);
-                        }
+                        run_cycle(&mut pulls, &coords);
                     }
                     busy += t.elapsed();
                     if emitting {

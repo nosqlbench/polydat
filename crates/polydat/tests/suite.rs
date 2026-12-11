@@ -35,6 +35,8 @@ mod binary_perf;
 mod binary_run;
 #[path = "body_carrier.rs"]
 mod body_carrier;
+#[path = "bool_operators.rs"]
+mod bool_operators;
 #[path = "broadcast_cells.rs"]
 mod broadcast_cells;
 #[path = "compile_determinism.rs"]
@@ -75,6 +77,8 @@ mod equivalence_harness;
 mod examples_test;
 #[path = "failure_parity.rs"]
 mod failure_parity;
+#[path = "float_json.rs"]
+mod float_json;
 #[path = "float_text.rs"]
 mod float_text;
 #[path = "for_compile.rs"]
@@ -93,6 +97,8 @@ mod for_runtime;
 mod for_sampling;
 #[path = "for_syntax.rs"]
 mod for_syntax;
+#[path = "free_widening.rs"]
+mod free_widening;
 #[path = "function_coverage.rs"]
 mod function_coverage;
 #[path = "fused_none.rs"]
@@ -129,6 +135,8 @@ mod lint_pragmas;
 mod literal_defaults;
 #[path = "local_modules.rs"]
 mod local_modules;
+#[path = "module_outputs.rs"]
+mod module_outputs;
 #[path = "narrow_float_readers.rs"]
 mod narrow_float_readers;
 #[path = "narrow_inputs.rs"]
@@ -137,6 +145,8 @@ mod narrow_inputs;
 mod nodes_reference;
 #[path = "none_source_reads.rs"]
 mod none_source_reads;
+#[path = "operator_families.rs"]
+mod operator_families;
 #[path = "optimizer_worked_examples.rs"]
 mod optimizer_worked_examples;
 #[path = "output_reads.rs"]
@@ -177,6 +187,8 @@ mod source_tests;
 mod spec_section_11_worked_examples;
 #[path = "spec_surface_parity.rs"]
 mod spec_surface_parity;
+#[path = "string_lists.rs"]
+mod string_lists;
 #[path = "surfaces_independence.rs"]
 mod surfaces_independence;
 #[path = "tier_concurrency_bench.rs"]
@@ -199,6 +211,8 @@ mod tile_syntax;
 mod tile_truth;
 #[path = "tile_typing.rs"]
 mod tile_typing;
+#[path = "truth_valued_nodes.rs"]
+mod truth_valued_nodes;
 #[path = "typed_cells.rs"]
 mod typed_cells;
 #[path = "ui.rs"]

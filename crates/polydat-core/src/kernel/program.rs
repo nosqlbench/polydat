@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::engines::{EngineCore, PolydatState, ProvScanState};
+#[cfg(test)]
+use super::engines::ProvScanState;
+use super::engines::{EngineCore, PolydatState};
 use super::{InputDef, WireSource};
 use crate::ast::{PolydatNode, PortType, Value};
 use crate::dsl::ast::{PolydatFile, Statement};
@@ -350,15 +352,17 @@ pub(crate) fn dataset_sources_of(
             if !matches!(node.purity(), crate::ast::Purity::Pure) {
                 return None;
             }
-            let mut inputs = Vec::with_capacity(wiring[i].len());
+            let mut wires = Vec::with_capacity(wiring[i].len());
             for source in &wiring[i] {
                 match source {
                     WireSource::NodeOutput(j, port) => {
-                        inputs.push(constant(*j, nodes, wiring, memo)?.get(*port)?.clone());
+                        let value = constant(*j, nodes, wiring, memo)?.get(*port)?.clone();
+                        wires.push((value, nodes[*j].meta().outs.get(*port)?.typ));
                     }
                     WireSource::Input(_) => return None,
                 }
             }
+            let inputs = crate::compile::assembly::read_values(node.as_ref(), wires);
             let mut outputs = vec![Value::None; node.meta().outs.len()];
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 node.eval(&inputs, &mut outputs);
@@ -614,6 +618,17 @@ impl PolydatProgram {
     ) -> Self {
         ledger.record();
         let inventory = Self::compute_node_inventory(&nodes, &wiring);
+        // A node that reads a wire through a free widening whose `Value`
+        // carrier changes reads it through `WidenedReads`; every other
+        // node is as built (type_system.md §6.1).
+        let widened_reads = crate::compile::assembly::widened_reads_of(&nodes, &wiring, |i| {
+            input_defs.get(i).map(|d| d.port_type)
+        });
+        let nodes: Vec<Box<dyn PolydatNode>> = nodes
+            .into_iter()
+            .zip(widened_reads)
+            .map(|(node, widened)| super::widened::WidenedReads::wrap(node, widened))
+            .collect();
         let input_dependents =
             Self::compute_dependents(&inventory.input_provenance, input_defs.len());
         let output_list = Self::build_output_list(&output_order, &output_map);
@@ -1334,47 +1349,15 @@ impl PolydatProgram {
     /// Create a new evaluation state for this program.
     ///
     /// The state starts with every compile-constant node current and
-    /// holding the value the build folded for it.
-    pub fn create_state(&self) -> PolydatState {
-        let (buffers, node_clean) = self.initial_buffers();
-
-        let inputs: Vec<Value> = self.input_defs.iter().map(|d| d.default.clone()).collect();
-        let input_defaults = inputs.clone();
-
-        let max_inputs = self.wiring.iter().map(|w| w.len()).max().unwrap_or(0);
-
+    /// holding the value the build folded for it. Crate-private, as the
+    /// raw state is: a host creates a kernel of the program
+    /// ([`KernelProgram::create_kernel`](crate::kernel::KernelProgram::create_kernel)).
+    pub(crate) fn create_state(&self) -> PolydatState {
+        let core = self.build_engine_core();
         // Nondeterminism contagion (R1.v's intrinsic-volatility
         // carve-out): precomputed by the ONE inventory walker at
         // construction — see `compute_node_inventory`.
         let nondeterministic_nodes: Vec<usize> = self.nondet_nodes.clone();
-
-        let input_count = inputs.len();
-        let core = EngineCore {
-            buffers,
-            node_clean,
-            inputs,
-            input_defaults,
-            input_types: self.input_defs.iter().map(|d| d.port_type).collect(),
-            shared_cells: vec![None; input_count],
-            // Broadcast cells allocated by `seed_output_cells`
-            // (called from kernel constructors;
-            // cross_fiber_invalidation.md §3.1). Start with an
-            // empty Vec — the seed pass sizes it to match output
-            // count.
-            output_cells: Vec::new(),
-            output_asked: Box::default(),
-            output_ask: std::sync::Mutex::new(()),
-            broadcasting: std::sync::atomic::AtomicBool::new(false),
-            input_scratch: vec![Value::None; max_inputs],
-            node_scratch: self.node_scratch(),
-            // Per-scope intent-dirty vector + bit allocator
-            // (cross_fiber_invalidation.md §3.1).
-            scope_intent_words: Vec::new(),
-            next_cell_bit: 0,
-            last_seen: vec![0; input_count],
-            cell_cones: Vec::new(),
-        };
-
         PolydatState::from_parts(
             core,
             self.input_dependents.clone(),
@@ -1385,8 +1368,10 @@ impl PolydatProgram {
         )
     }
 
-    /// Create the provenance-scan engine state (for benchmarking).
-    pub fn create_provscan_state(&self) -> ProvScanState {
+    /// Create the provenance-scan engine state, which the test build
+    /// measures the interpreter's dependent lists against.
+    #[cfg(test)]
+    pub(crate) fn create_provscan_state(&self) -> ProvScanState {
         let core = self.build_engine_core();
         // Nondeterminism contagion (R1.v's intrinsic-volatility
         // carve-out): precomputed by the ONE inventory walker at
@@ -2267,18 +2252,20 @@ impl PolydatProgram {
     /// extern takes the type of its input slot, which for a converted
     /// input is the `Dyn` its converter reads and not the type the
     /// input reports; a wire from another node takes its producing
-    /// port's. What a builder passes a node's kit, and what deciding
-    /// the node's tier needs.
+    /// port's; and a wire that reaches its port through a free widening
+    /// takes the port's, the type the node reads it as
+    /// (type_system.md §6.1). What a builder passes a node's kit, and
+    /// what deciding the node's tier needs.
     pub fn node_wire_types(&self, idx: usize) -> Vec<crate::ast::PortType> {
-        self.wiring[idx]
-            .iter()
-            .map(|src| match src {
+        crate::compile::assembly::read_types_of(
+            self.nodes[idx].as_ref(),
+            self.wiring[idx].iter().map(|src| match src {
                 super::WireSource::Input(i) => self
                     .input_slot_type_by_idx(*i)
                     .unwrap_or(crate::ast::PortType::U64),
                 super::WireSource::NodeOutput(j, p) => self.nodes[*j].meta().outs[*p].typ,
-            })
-            .collect()
+            }),
+        )
     }
 
     /// Probe the compile level of a node by index.

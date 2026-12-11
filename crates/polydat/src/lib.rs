@@ -83,9 +83,9 @@
 pub use polydat_core::{
     Const, Engine, EnginePlan, EngineRegions, JitMode, Kernel, KernelError, KernelProgram,
     NotNative, ProgramId, Provenance, Region, RegionKind, RegionNode, ResourceAccessor,
-    ResourceScope, ScopeJoinError, SlotKernel, ast, audit, binder, compile, convert, dataset_value,
-    derive_support, dsl, half, inventory, iteration, kernel, numeric, polydat_node, resource,
-    set_panic_reporting_downstream, tile, viz,
+    ResourceScope, ScopeJoinError, SlotKernel, SlotReader, ast, audit, binder, compile, convert,
+    dataset_value, derive_support, dsl, half, inventory, iteration, kernel, numeric, polydat_node,
+    resource, set_panic_reporting_downstream, tile, viz,
 };
 
 /// The node library: the nodes the compiler keeps

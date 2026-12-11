@@ -193,7 +193,7 @@ Every hole was typed before the tile compiled: a declared type wins, otherwise t
                wire f64; expects any JSON value (f64)
                -> json number, format .2
   doc          ${if alert}
-               wire u64; expects a truth value (u64)
+               wire bool; expects a truth value (bool)
                -> truth value as 1 or 0
   load         ${doc!}
                wire str; expects text (str)

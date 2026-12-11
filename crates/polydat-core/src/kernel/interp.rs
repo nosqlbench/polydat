@@ -19,8 +19,8 @@
 //!   from. Used by callers that compose their own lookup over
 //!   the kernel plus workload params plus synthesis-time
 //!   probes.
-//! - [`interpolate_operands`] — for an expression: a placeholder
-//!   that is a whole operand reads its value with its type, and
+//! - [`bind_operands`] — for an expression: a placeholder that is
+//!   a whole operand is bound to its value, with its type, and
 //!   every other placeholder substitutes text.
 //! - [`whole_placeholder`] — whether a text is one placeholder
 //!   and nothing else.
@@ -47,7 +47,8 @@
 
 use std::collections::HashSet;
 
-use crate::ast::Value;
+use crate::ast::{PortType, Value};
+use crate::derive_support::DeclaredValue;
 use crate::kernel::PolydatKernel;
 
 /// Name resolution for comprehension sources and predicates: what a
@@ -55,18 +56,41 @@ use crate::kernel::PolydatKernel;
 /// kernel is one; a [`Layered`] view puts a tuple's bindings in front of
 /// another, so opening a traversal needs no kernel of the engine that
 /// opens it (engines.md §3.6).
+///
+/// A scope answers a name with its value as the wire carries it and the
+/// type the wire declares ([`DeclaredValue`]), because a value's variant
+/// does not always say its type: an `f32` or `f16` rides as its bit
+/// pattern in `Value::U64`. A source or a predicate reads the name
+/// through `<dyn Lookup>::lookup`, the one read of a scope's names,
+/// which decodes the value by that type as an untyped
+/// reader does (type_system.md §2.3): an `f32` or `f16` is the `f64`
+/// holding its number, so `{w} > 1` compares the number and not its
+/// bits, whichever scope answers. A scope whose values are known by
+/// their variant (a host's own parameters, a tuple's elements) declares
+/// them [`PortType::Dyn`].
 pub trait Lookup {
-    /// The value `name` denotes here, if any.
-    fn lookup(&self, name: &str) -> Option<Value>;
+    /// The value `name` denotes here, as its wire carries it, with the
+    /// type the wire declares; `None` when the name resolves to nothing.
+    fn lookup_declared(&self, name: &str) -> Option<DeclaredValue>;
 
     /// The compile ledger of the program tree this scope belongs to:
     /// what a source or predicate that has to compile is charged to.
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger>;
 }
 
+impl dyn Lookup + '_ {
+    /// The value `name` denotes here, read as its declared type reads it
+    /// ([`DeclaredValue::into_untyped`]): an `f32` or `f16` is the `f64`
+    /// holding its number, and every other value is itself. This is the
+    /// read every source and predicate makes of a scope.
+    pub fn lookup(&self, name: &str) -> Option<Value> {
+        self.lookup_declared(name).map(DeclaredValue::into_untyped)
+    }
+}
+
 impl Lookup for PolydatKernel {
-    fn lookup(&self, name: &str) -> Option<Value> {
-        PolydatKernel::lookup(self, name)
+    fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
+        PolydatKernel::lookup_declared(self, name)
     }
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
         self.program().ledger()
@@ -92,6 +116,15 @@ impl<'a> KernelLookup<'a> {
     pub fn new(kernel: &'a dyn crate::kernel::Kernel) -> Self {
         KernelLookup(kernel)
     }
+
+    /// The value `name` denotes in the kernel, read as its declared type
+    /// reads it, as a source or a predicate reads it: the read of
+    /// `<dyn Lookup>::lookup`, so an `f32` or `f16` is the `f64`
+    /// holding its number. [`Lookup::lookup_declared`] gives the value
+    /// as the wire carries it.
+    pub fn lookup(&self, name: &str) -> Option<Value> {
+        (self as &dyn Lookup).lookup(name)
+    }
 }
 
 impl Lookup for KernelLookup<'_> {
@@ -109,28 +142,35 @@ impl Lookup for KernelLookup<'_> {
     /// value from the scope above. So the const's own value comes
     /// first, and the slot answers only while that value is `None`: the
     /// two-tier read of a conditional shadow.
-    fn lookup(&self, name: &str) -> Option<Value> {
+    ///
+    /// The value is declared with the type of the output or input that
+    /// answered: an output's for a folded value, an input's (the type
+    /// its readers see) for the value the kernel holds.
+    fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
+        let as_output =
+            |v: Value| DeclaredValue::new(v, self.0.output_type(name).unwrap_or(PortType::Dyn));
         if self.0.output_modifier(name) == crate::dsl::ast::BindingModifier::CONST
             && let Some(v) = self.0.folded_value(crate::kernel::SEAL, name)
             && !matches!(v, Value::None)
         {
-            return Some(v);
+            return Some(as_output(v));
         }
         if let Some(v) = self.0.input_value(name)
             && !matches!(v, Value::None)
         {
-            return Some(v);
+            let declared = self.0.input_port_type(name).unwrap_or(PortType::Dyn);
+            return Some(DeclaredValue::new(v, declared));
         }
         if let Some(v) = self.0.folded_value(crate::kernel::SEAL, name)
             && !matches!(v, Value::None)
         {
-            return Some(v);
+            return Some(as_output(v));
         }
         // `a.b` lowers to the wire `a__b`, so a text reference like
         // `{q.cursor.idx}` resolves through the same flattening the
         // compiler applies.
         if name.contains('.') {
-            return self.lookup(&name.replace('.', "__"));
+            return self.lookup_declared(&name.replace('.', "__"));
         }
         None
     }
@@ -168,7 +208,7 @@ impl Default for NoScope {
 }
 
 impl Lookup for NoScope {
-    fn lookup(&self, _name: &str) -> Option<Value> {
+    fn lookup_declared(&self, _name: &str) -> Option<DeclaredValue> {
         None
     }
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
@@ -178,19 +218,32 @@ impl Lookup for NoScope {
 
 /// Bindings in front of another lookup: a tuple's elements over the
 /// scope they were drawn in.
+///
+/// A binding's value is known by its variant: a tuple's element is a
+/// value of its own type, and a wire of an enclosing scope bound here
+/// is the value as it reads (an `f32` already the `f64` holding its
+/// number). So each is declared [`PortType::Dyn`]. Every binding
+/// polydat puts here is decoded first: a traversal's cascade and the
+/// wires it captures are read by their declared types when it opens, a
+/// tile's generator values arrive widened by the graph's adapter
+/// (type_system.md §2.3), and a tuple's elements are values a source
+/// yielded, read through [`Lookup`]. A host that holds a value as a
+/// wire carries it, with its type, answers through its own [`Lookup`]
+/// instead, declaring the type.
 pub struct Layered<'a> {
-    /// The bindings consulted first, in order.
+    /// The bindings consulted first, in order, each a value known by
+    /// its variant.
     pub prefix: &'a [(String, Value)],
     /// Where every other name resolves.
     pub inner: &'a dyn Lookup,
 }
 
 impl Lookup for Layered<'_> {
-    fn lookup(&self, name: &str) -> Option<Value> {
+    fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
         if let Some((_, v)) = self.prefix.iter().find(|(n, _)| n == name) {
-            return Some(v.clone());
+            return Some(DeclaredValue::new(v.clone(), PortType::Dyn));
         }
-        self.inner.lookup(name)
+        self.inner.lookup_declared(name)
     }
     fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
         self.inner.ledger()
@@ -338,30 +391,55 @@ pub(crate) fn is_name_path(body: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }
 
-/// Interpolate an expression's placeholders, reading each placeholder
-/// that is a whole operand as the value its name is bound to
+/// An expression whose whole operands are bound to values rather than
+/// written into its text ([`bind_operands`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundOperands {
+    /// The expression, with each whole operand that reads a value
+    /// replaced by the name it is bound to, and every other placeholder
+    /// substituted as text.
+    pub text: String,
+    /// Each bound operand's name in [`Self::text`], in order, with the
+    /// value it reads. Every name begins with [`OPERAND_PREFIX`].
+    pub operands: Vec<(String, Value)>,
+}
+
+/// The prefix of the names [`bind_operands`] binds operands to:
+/// `__operand_0`, `__operand_1`, and so on.
+pub const OPERAND_PREFIX: &str = "__operand_";
+
+/// Bind an expression's placeholders, reading each placeholder that is
+/// a whole operand as the value its name is bound to
 /// (comprehension_forms.md §3.1.5).
 ///
 /// A placeholder is a whole operand when it stands outside a quoted
 /// string and no character of a larger token touches it: in
 /// `f({size}, 1)` and `{n} + 1` it is one, and in `x_{size}`,
 /// `{a}.{b}` and `"{size}"` it is not. A whole operand whose name
-/// (composed from its leaves first, for `{a_{b}}`) is bound is written
-/// as a literal the language reads back as that value: a string is
-/// quoted, and every other value is written as it displays. Every
-/// other placeholder substitutes text, as [`interpolate_with_lookup`]
-/// does, and a whole operand whose name is not bound is left to that
-/// rule, so an unresolved name is reported the same way.
-pub fn interpolate_operands<F>(text: &str, lookup: F) -> Result<String, String>
+/// (composed from its leaves first, for `{a_{b}}`) is bound is replaced
+/// by a name of its own, `__operand_<i>`, bound to the value, so the
+/// value reaches the expression as it is and never as text: an
+/// infinity, a NaN, `-0.0`, a string holding quotes or braces, JSON, a
+/// vector and bytes alike
+/// ([`eval_bound_expr_for`](crate::dsl::compile::eval_bound_expr_for)
+/// evaluates the result). Every other placeholder substitutes text, as
+/// [`interpolate_with_lookup`] does, and a whole operand whose name is
+/// not bound is left to that rule, so an unresolved name is reported
+/// the same way.
+pub fn bind_operands<F>(text: &str, lookup: F) -> Result<BoundOperands, String>
 where
     F: Fn(&str) -> Option<Value>,
 {
     let as_text = |name: &str| lookup(name).map(|v| v.to_display_string());
     let spans = operand_spans(text);
     if spans.is_empty() {
-        return interpolate_with_lookup(text, as_text);
+        return Ok(BoundOperands {
+            text: interpolate_with_lookup(text, as_text)?,
+            operands: Vec::new(),
+        });
     }
     let mut out = String::with_capacity(text.len());
+    let mut operands = Vec::new();
     let mut at = 0;
     // A piece that fails is reported as the whole text's failure, which
     // names the text the author wrote.
@@ -369,55 +447,52 @@ where
         Err(message) => message,
         Ok(_) => format!("interpolation: '{text}' could not be read"),
     };
+    // A piece with no brace and no backslash has nothing to substitute
+    // or unescape, and is itself.
+    let plain = |piece: &str| !piece.contains(['{', '}', '\\']);
+    let push_piece = |out: &mut String, piece: &str| -> Result<(), String> {
+        if plain(piece) {
+            out.push_str(piece);
+        } else {
+            out.push_str(&interpolate_with_lookup(piece, as_text).map_err(|_| whole_text_error())?);
+        }
+        Ok(())
+    };
     for span in spans {
-        out.push_str(
-            &interpolate_with_lookup(&text[at..span.start], as_text)
-                .map_err(|_| whole_text_error())?,
-        );
+        push_piece(&mut out, &text[at..span.start])?;
         let placeholder = &text[span.clone()];
         let body = &placeholder[1..placeholder.len() - 1];
-        let value = interpolate_with_lookup(body, as_text)
-            .ok()
-            .filter(|name| is_name_path(name.trim()))
-            .and_then(|name| lookup(name.trim()));
+        let value = if plain(body) {
+            is_name_path(body.trim())
+                .then(|| lookup(body.trim()))
+                .flatten()
+        } else {
+            interpolate_with_lookup(body, as_text)
+                .ok()
+                .filter(|name| is_name_path(name.trim()))
+                .and_then(|name| lookup(name.trim()))
+        };
         match value {
-            Some(value) => out.push_str(&operand_literal(&value)),
+            Some(value) => {
+                let name = format!("{OPERAND_PREFIX}{}", operands.len());
+                out.push_str(&name);
+                operands.push((name, value));
+            }
             None => out.push_str(
                 &interpolate_with_lookup(placeholder, as_text).map_err(|_| whole_text_error())?,
             ),
         }
         at = span.end;
     }
-    out.push_str(&interpolate_with_lookup(&text[at..], as_text).map_err(|_| whole_text_error())?);
-    Ok(out)
-}
-
-/// `value` as a literal of the language that reads back as `value`: a
-/// string quoted, with its quotes, backslashes and braces escaped, and
-/// any other value as it displays.
-fn operand_literal(value: &Value) -> String {
-    let Value::Str(s) = value else {
-        return value.to_display_string();
-    };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '{' => out.push_str("{{"),
-            '}' => out.push_str("}}"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
+    push_piece(&mut out, &text[at..])?;
+    Ok(BoundOperands {
+        text: out,
+        operands,
+    })
 }
 
 /// The byte ranges of the placeholders of `text` that are whole
-/// operands ([`interpolate_operands`]), in order.
+/// operands ([`bind_operands`]), in order.
 fn operand_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     // A character that makes a placeholder beside it part of a larger
     // token: a name or number, a path, another placeholder, a quote.
@@ -717,46 +792,62 @@ mod tests {
     }
 
     #[test]
-    fn operands_read_values_and_everything_else_substitutes_text() {
-        use super::{Value, interpolate_operands};
+    fn operands_are_bound_and_everything_else_substitutes_text() {
+        use super::{Value, bind_operands};
+        let size = Value::Str("1m".into());
+        let quoted = Value::Str("a\"b\\c{d}".into());
         let lookup = |name: &str| match name {
             "size" => Some(Value::Str("1m".into())),
             "n" => Some(Value::U64(2)),
-            "f" => Some(Value::F64(3.0)),
+            "f" => Some(Value::F64(f64::NEG_INFINITY)),
             "quoted" => Some(Value::Str("a\"b\\c{d}".into())),
             "lt_1m" => Some(Value::Str("30m".into())),
             _ => None,
         };
-        for (text, expected) in [
-            // A whole operand: a string is quoted, a number is itself.
-            ("f({size}, 1)", "f(\"1m\", 1)"),
-            ("f( {size} )", "f( \"1m\" )"),
-            ("{size}", "\"1m\""),
-            ("u64_add({n}, 1)", "u64_add(2, 1)"),
-            ("{n} + {f}", "2 + 3.0"),
-            ("-{n}", "-2"),
-            ("f({lt_{size}})", "f(\"30m\")"),
-            ("f({quoted})", "f(\"a\\\"b\\\\c{{d}}\")"),
+        let op = |i: usize, v: &Value| (format!("__operand_{i}"), v.clone());
+        for (text, expected, operands) in [
+            // A whole operand is a name bound to the value it reads.
+            ("f({size}, 1)", "f(__operand_0, 1)", vec![op(0, &size)]),
+            ("f( {size} )", "f( __operand_0 )", vec![op(0, &size)]),
+            ("{size}", "__operand_0", vec![op(0, &size)]),
+            (
+                "{n} + {f}",
+                "__operand_0 + __operand_1",
+                vec![op(0, &Value::U64(2)), op(1, &Value::F64(f64::NEG_INFINITY))],
+            ),
+            ("-{n}", "-__operand_0", vec![op(0, &Value::U64(2))]),
+            (
+                "f({lt_{size}})",
+                "f(__operand_0)",
+                vec![op(0, &Value::Str("30m".into()))],
+            ),
+            ("f({quoted})", "f(__operand_0)", vec![op(0, &quoted)]),
             // Part of a larger token, or inside quotes: text.
-            ("x_{size}", "x_1m"),
-            ("{size}_x", "1m_x"),
-            ("{n}.{n}", "2.2"),
-            ("{n}k", "2k"),
-            ("{size}{n}", "1m2"),
-            ("f(\"{size}\", '{size}')", "f(\"1m\", '1m')"),
-            ("f(\"a {size} b\", {size})", "f(\"a 1m b\", \"1m\")"),
+            ("x_{size}", "x_1m", vec![]),
+            ("{size}_x", "1m_x", vec![]),
+            ("{n}.{n}", "2.2", vec![]),
+            ("{n}k", "2k", vec![]),
+            ("{size}{n}", "1m2", vec![]),
+            ("f(\"{size}\", '{size}')", "f(\"1m\", '1m')", vec![]),
+            (
+                "f(\"a {size} b\", {size})",
+                "f(\"a 1m b\", __operand_0)",
+                vec![op(0, &size)],
+            ),
             // No placeholder, and an escaped brace.
-            ("f(1)", "f(1)"),
-            ("f(\\{size\\})", "f({size})"),
+            ("f(1)", "f(1)", vec![]),
+            ("f(\\{size\\})", "f({size})", vec![]),
         ] {
-            assert_eq!(
-                interpolate_operands(text, lookup).as_deref(),
-                Ok(expected),
-                "{text}"
-            );
+            let bound = bind_operands(text, lookup).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(bound.text, expected, "{text}");
+            assert_eq!(bound.operands.len(), operands.len(), "{text}");
+            for ((name, value), (want_name, want)) in bound.operands.iter().zip(&operands) {
+                assert_eq!(name, want_name, "{text}");
+                assert_eq!(format!("{value:?}"), format!("{want:?}"), "{text}: {name}");
+            }
         }
         // An unbound whole operand is reported as the text rule does.
-        let err = interpolate_operands("f({nope}, {size})", lookup).unwrap_err();
+        let err = bind_operands("f({nope}, {size})", lookup).unwrap_err();
         assert!(
             err.starts_with(
                 "interpolation: unresolved placeholder '{nope}' in 'f({nope}, {size})'"

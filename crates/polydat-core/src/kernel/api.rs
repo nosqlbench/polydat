@@ -20,7 +20,7 @@
 //! one evaluation state. It implements [`Kernel`] and keeps three
 //! traits of its own, for the interpreter alone:
 //!
-//! - [`Dataflow`], the raw read of an input wire by index or name.
+//! - [`Dataflow`], the raw read of an input wire by name.
 //! - [`Metadata`], structural queries the program answers directly.
 //! - [`Construction`], the subcontext protocol: a root from source
 //!   matter, a subscope built against this kernel with new matter.
@@ -35,8 +35,9 @@
 use crate::ast::{PortType, Value};
 use crate::kernel::{SharedCell, SharedCellEntry};
 
-/// Error returned by [`Kernel::set_input`] and [`Kernel::set_input_at`]
-/// when the typed-write contract at the composition-substrate boundary
+/// Error returned by [`Kernel::set_input`] and the other typed writes
+/// (an [`Assigner`](crate::kernel::Assigner)'s, a binder's) when the
+/// typed-write contract at the composition-substrate boundary
 /// cannot be satisfied.
 ///
 /// Per composition_substrate.md axiom S4, "T1 + T2 ensure
@@ -79,26 +80,30 @@ pub enum WriteError {
         got: PortType,
     },
 
-    /// The value is a stored form of the slot's declared type and does
-    /// not fit it: a `u64` or `i64` carrier outside the range of a
-    /// narrower integer type, or a `u64` that is not a bit pattern of
-    /// an `f32` or `f16` (type_system.md §4). A narrow slot never holds
-    /// such a value, so every reader of the slot reads the same number
-    /// on every engine.
+    /// The value is a number outside the range of the slot's declared
+    /// type (type_system.md §4), whichever door it came through: a host
+    /// write or a binder's copy of a `u64` or `i64` carrier outside a
+    /// narrower integer type, or of a `u64` that is no bit pattern of an
+    /// `f32` or `f16`; a cell's publication; a starting value written as
+    /// a literal (`extern d: u8 = 256`, `shared d: f32 := 1e300`) or as
+    /// text (`polydat run f.pd d=256`); and a binder's conversion into
+    /// an inferred input. A slot never holds such a value, so every
+    /// reader of the slot reads the same number on every engine.
+    ///
+    /// A value of another type is [`Self::TypeMismatch`] whatever its
+    /// magnitude: an `f64` is no stored form of an `f32` slot, so
+    /// `F64(1e300)` written to one is refused for its type, and
+    /// [`convert::to_port`](crate::convert::to_port) refuses it for its
+    /// range.
     OutOfRange {
         /// The slot written.
         slot: String,
         /// Its declared type.
         expected: PortType,
-        /// The value refused, as the number the slot's type reads in
-        /// the carrier: the `i64` for a signed type, with `u64` storage
-        /// read by its bits, and the `u64` for an unsigned type and for
-        /// a narrow float's bit pattern.
-        ///
-        /// It is the number and not the `Value`, so that this error,
-        /// which every write returns a `Result` of, holds nothing to
-        /// drop but its strings.
-        value: i128,
+        /// The value refused, in the form it was given
+        /// ([`RefusedValue`]): an integer, a float, a narrow float's bit
+        /// pattern, or text.
+        value: RefusedValue,
     },
 
     /// The slot is a coordinate, which is put with
@@ -223,7 +228,7 @@ impl WriteError {
             WriteError::OutOfRange {
                 slot: slot.to_string(),
                 expected: declared,
-                value: value.carried_number(declared),
+                value: RefusedValue::of_carrier(value, declared),
             }
         } else {
             WriteError::TypeMismatch {
@@ -331,7 +336,7 @@ impl std::fmt::Display for WriteError {
                 expected,
                 value,
             } => {
-                let reason = Value::range_reason(*expected, *value);
+                let reason = value.reason(*expected);
                 write!(
                     f,
                     "out of range writing to slot '{slot}', declared {expected}: {reason}"
@@ -408,8 +413,8 @@ impl std::fmt::Display for WriteError {
                     f,
                     "type mismatch writing to slot '{slot}': expected {expected:?}, got {got:?} (no auto-adapter available)"
                 )?;
-                // A vector of any lane type written to a numeric or
-                // `bool` slot is intentionally excluded from the
+                // A vector of any lane type, or a list of strings,
+                // written to a numeric or `bool` slot is intentionally excluded from the
                 // polyfill matrix (type_system.md §3): there is no
                 // single natural collection-to-scalar convention.
                 // Point the author at the explicit helpers rather
@@ -424,6 +429,7 @@ impl std::fmt::Display for WriteError {
                         | PortType::VecF16
                         | PortType::VecI16
                         | PortType::VecI8
+                        | PortType::VecStr
                 );
                 if vector && expected.numeric_domain().is_some() {
                     write!(
@@ -441,6 +447,240 @@ impl std::fmt::Display for WriteError {
 }
 
 impl std::error::Error for WriteError {}
+
+/// A number refused because it is outside the range of the type it was
+/// given for ([`WriteError::OutOfRange`],
+/// [`ConvertRefusal::OutOfRange`](crate::convert::ConvertRefusal::OutOfRange)),
+/// in the form it was given, so the refusal names what the writer wrote.
+///
+/// [`Self::reason`] is the one text of a range refusal, which every door
+/// a value enters a slot through reports in: a host write, a binder's
+/// copy, a cell's publication, a starting value written as a literal or
+/// as text, and a converter.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefusedValue {
+    /// An integer: an integer literal, an integer carrier as the slot's
+    /// type reads it (`u64` storage of a signed type read by its bits,
+    /// as the `i64` with those bits), or a `u128` up to `i128::MAX`.
+    Integer(i128),
+    /// A `u128` above `i128::MAX`, which no type but `u128` holds.
+    WideInteger(u128),
+    /// A float: a float literal, an `f64` carrier, or an integer
+    /// literal written for a float type, as the `f64` it is.
+    Float(f64),
+    /// A `u64` written as the bit pattern of an `f32` or `f16`, above
+    /// `u32::MAX` or `u16::MAX`: no bit pattern of the type.
+    Bits(u64),
+    /// Text that spells a number, as written: a string literal default,
+    /// or a `name=value` assignment.
+    Text(String),
+}
+
+impl std::fmt::Display for RefusedValue {
+    /// The number as it was given.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RefusedValue::Integer(n) => write!(f, "{n}"),
+            RefusedValue::WideInteger(n) => write!(f, "{n}"),
+            RefusedValue::Float(x) => write!(f, "{x:?}"),
+            RefusedValue::Bits(n) => write!(f, "{n}"),
+            RefusedValue::Text(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// A number, as [`RefusedValue::outside`] compares it with a range.
+enum Number {
+    Integer(i128),
+    WideInteger(u128),
+    Float(f64),
+    /// An integer spelled in text past every 128-bit type's range.
+    Beyond,
+}
+
+impl RefusedValue {
+    /// Why this value does not fit `ty`: the one text of a range
+    /// refusal, in the words of the catalog's narrowing adapters.
+    ///
+    /// - An unsigned integer type: `value 256 exceeds u8::MAX (255)`
+    ///   for a value above it, and `value -1 out of u8 range [0, 255]`
+    ///   for a negative one.
+    /// - A signed integer type: `value -129 out of i8 range [-128, 127]`.
+    /// - A float type: `value 1e300 out of f32 range [-3.4028235e38,
+    ///   3.4028235e38]`.
+    /// - A narrow float's bit pattern: `value 4294967296 is not an f32
+    ///   bit pattern: it exceeds u32::MAX (4294967295)`.
+    pub fn reason(&self, ty: PortType) -> String {
+        let keyword = ty.to_keyword();
+        if let (RefusedValue::Bits(_), PortType::F32 | PortType::F16) = (self, ty) {
+            let (bits, max) = if ty == PortType::F32 {
+                ("u32", u64::from(u32::MAX))
+            } else {
+                ("u16", u64::from(u16::MAX))
+            };
+            return format!(
+                "value {self} is not an {keyword} bit pattern: it exceeds {bits}::MAX ({max})"
+            );
+        }
+        if let Some((min, max)) = integer_range(ty) {
+            return if min == 0 && !self.is_negative() {
+                format!("value {self} exceeds {keyword}::MAX ({max})")
+            } else {
+                format!("value {self} out of {keyword} range [{min}, {max}]")
+            };
+        }
+        let max = match ty {
+            PortType::F16 => format!("{:?}", half::f16::MAX.to_f32()),
+            PortType::F32 => format!("{:?}", f32::MAX),
+            PortType::F64 => format!("{:?}", f64::MAX),
+            _ => return format!("value {self} does not fit {keyword}"),
+        };
+        format!("value {self} out of {keyword} range [-{max}, {max}]")
+    }
+
+    /// Whether the number is below zero.
+    fn is_negative(&self) -> bool {
+        match self {
+            RefusedValue::Integer(n) => *n < 0,
+            RefusedValue::Float(x) => *x < 0.0,
+            RefusedValue::Text(s) => s.trim_start().starts_with('-'),
+            RefusedValue::WideInteger(_) | RefusedValue::Bits(_) => false,
+        }
+    }
+
+    /// The refusal of `value`, a stored form of `ty` that does not fit it
+    /// (`Value::fits_range`): the number the slot's type reads in the
+    /// carrier, the `i64` for a signed type with `u64` storage read by
+    /// its bits, or a narrow float's bit pattern.
+    pub(crate) fn of_carrier(value: &Value, ty: PortType) -> RefusedValue {
+        match value {
+            Value::U64(n) if matches!(ty, PortType::F32 | PortType::F16) => RefusedValue::Bits(*n),
+            Value::U64(n)
+                if matches!(
+                    ty,
+                    PortType::I8 | PortType::I16 | PortType::I32 | PortType::I64
+                ) =>
+            {
+                RefusedValue::Integer(i128::from(*n as i64))
+            }
+            other => RefusedValue::given(other)
+                .unwrap_or_else(|| RefusedValue::Text(other.to_display_string())),
+        }
+    }
+
+    /// `value` as it was given, when it is a number: an integer carrier,
+    /// an `f64`, or text. `None` for every other value.
+    pub(crate) fn given(value: &Value) -> Option<RefusedValue> {
+        Some(match value {
+            Value::U64(n) => RefusedValue::Integer(i128::from(*n)),
+            Value::I64(n) => RefusedValue::Integer(i128::from(*n)),
+            Value::I128(b) => RefusedValue::Integer(b.as_i128()),
+            Value::U128(b) => match i128::try_from(b.as_u128()) {
+                Ok(n) => RefusedValue::Integer(n),
+                Err(_) => RefusedValue::WideInteger(b.as_u128()),
+            },
+            Value::F64(x) => RefusedValue::Float(*x),
+            Value::Str(s) => RefusedValue::Text(s.to_string()),
+            _ => return None,
+        })
+    }
+
+    /// The refusal of `value`, a number given for a slot of type `ty`,
+    /// when it lies outside the type's range; `None` when it lies
+    /// inside it, when it is no number (text that spells none, `NaN`),
+    /// and for a type with no range.
+    ///
+    /// - An integer type's range is exact.
+    /// - A float is outside an integer type's range past its bounds.
+    /// - A finite number is outside a float type's range when the type
+    ///   rounds it to an infinity; an infinity is a value of every
+    ///   float type.
+    ///
+    /// Text is read as the number it spells: an integer, possibly
+    /// signed, or a float.
+    pub(crate) fn outside(value: &Value, ty: PortType) -> Option<RefusedValue> {
+        let number = match value {
+            Value::U64(n) => Number::Integer(i128::from(*n)),
+            Value::I64(n) => Number::Integer(i128::from(*n)),
+            Value::I128(b) => Number::Integer(b.as_i128()),
+            Value::U128(b) => match i128::try_from(b.as_u128()) {
+                Ok(n) => Number::Integer(n),
+                Err(_) => Number::WideInteger(b.as_u128()),
+            },
+            Value::F64(x) => Number::Float(*x),
+            Value::Str(s) => spelled_number(s)?,
+            _ => return None,
+        };
+        number_outside(&number, ty)
+            .then(|| Self::given(value))
+            .flatten()
+    }
+}
+
+/// The bounds of an integer type: its least value and its greatest.
+fn integer_range(ty: PortType) -> Option<(i128, u128)> {
+    Some(match ty {
+        PortType::U8 => (0, u128::from(u8::MAX)),
+        PortType::U16 => (0, u128::from(u16::MAX)),
+        PortType::U32 => (0, u128::from(u32::MAX)),
+        PortType::U64 => (0, u128::from(u64::MAX)),
+        PortType::U128 => (0, u128::MAX),
+        PortType::I8 => (i128::from(i8::MIN), i8::MAX as u128),
+        PortType::I16 => (i128::from(i16::MIN), i16::MAX as u128),
+        PortType::I32 => (i128::from(i32::MIN), i32::MAX as u128),
+        PortType::I64 => (i128::from(i64::MIN), i64::MAX as u128),
+        PortType::I128 => (i128::MIN, i128::MAX as u128),
+        _ => return None,
+    })
+}
+
+/// Whether `number` lies outside the range of `ty`, by
+/// [`RefusedValue::outside`]'s rule.
+fn number_outside(number: &Number, ty: PortType) -> bool {
+    if let Some((min, max)) = integer_range(ty) {
+        return match *number {
+            Number::Integer(n) => n < min || (n >= 0 && n as u128 > max),
+            Number::WideInteger(n) => n > max,
+            // Past the greatest value means at or past the next integer:
+            // `max as f64` is exact for every bound but `u64::MAX` and
+            // `i64::MAX`, which round up to that next integer.
+            Number::Float(x) => x < min as f64 || x >= max as f64 + 1.0,
+            Number::Beyond => true,
+        };
+    }
+    let x = match *number {
+        Number::Integer(n) => n as f64,
+        Number::WideInteger(n) => n as f64,
+        Number::Float(x) => x,
+        Number::Beyond => return false,
+    };
+    x.is_finite()
+        && match ty {
+            PortType::F32 => (x as f32).is_infinite(),
+            PortType::F16 => half::f16::from_f64(x).is_infinite(),
+            _ => false,
+        }
+}
+
+/// The number text spells: an integer, possibly signed, or a float.
+/// `None` for text that spells no number.
+fn spelled_number(text: &str) -> Option<Number> {
+    let t = text.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = t.parse::<i128>() {
+            return Some(Number::Integer(n));
+        }
+        if let Ok(n) = t.strip_prefix('+').unwrap_or(t).parse::<u128>() {
+            return Some(Number::WideInteger(n));
+        }
+        return Some(Number::Beyond);
+    }
+    t.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .map(Number::Float)
+}
 
 /// Why a traversal did not open ([`Kernel::traverse`]).
 #[non_exhaustive]
@@ -633,17 +873,15 @@ impl From<WriteThroughError> for String {
     }
 }
 
-/// A wire reference — either a pre-resolved index (fast path)
-/// or a name (resolved against the context's input map).
+/// A wire reference: the input's name, as `&str`, `String` or
+/// `&String`, resolved against the context's input map.
 ///
-/// Lets `get_wire` accept either form so callers can hold an index
-/// when they have one and a name when they don't, without needing two
-/// distinct method names.
+/// A bare index is not a wire key: a position from another program's
+/// kernel would name another input here, and nothing public of a
+/// kernel takes one (engines.md §3.5).
 ///
-/// Sealed: only the in-crate impls (`usize`, `&str`, `String`)
-/// are valid wire keys. External implementors are not
-/// permitted because the resolution semantics are tied to the
-/// context's input layout.
+/// Sealed: only the in-crate impls are valid wire keys, because the
+/// resolution is tied to the context's input layout.
 pub trait WireKey: sealed::Sealed {
     /// Resolve to a wire index in `metadata`. Returns `None`
     /// when the key doesn't match a wire on this context.
@@ -652,17 +890,9 @@ pub trait WireKey: sealed::Sealed {
 
 mod sealed {
     pub trait Sealed {}
-    impl Sealed for usize {}
     impl Sealed for &str {}
     impl Sealed for String {}
     impl Sealed for &String {}
-}
-
-impl WireKey for usize {
-    #[inline]
-    fn resolve<M: Metadata + ?Sized>(self, _: &M) -> Option<usize> {
-        Some(self)
-    }
 }
 
 impl WireKey for &str {
@@ -724,24 +954,14 @@ pub trait Metadata {
     fn output_port_type(&self, name: &str) -> Option<PortType>;
 }
 
-/// The interpreter kernel's raw read of its input wires, by index or
-/// by name. Writes go through [`Kernel::set_input`] and
-/// [`Kernel::set_input_at`], which refuse a value of another type.
-/// Interpreter-only.
+/// The interpreter kernel's raw read of its input wires, by name.
+/// Writes go through [`Kernel::set_input`], which refuses a value of
+/// another type. Interpreter-only.
 pub trait Dataflow: Metadata {
-    /// Read the current value of wire `idx`. Out-of-range
-    /// behaviour returns the slot's default `Value::None` (the
-    /// read path is non-fallible; type information is structural
-    /// and reads cannot fail typewise).
-    fn get_wire_idx(&self, idx: usize) -> Value;
-
-    /// Read the current value of a wire identified by `key`
-    /// (index or name). Returns `None` when the wire is not
-    /// found.
-    #[inline]
-    fn get_wire<W: WireKey>(&self, key: W) -> Option<Value> {
-        key.resolve(self).map(|idx| self.get_wire_idx(idx))
-    }
+    /// Read the current value of the wire `key` names: a cell-bound
+    /// wire's cell, and the wire's own register otherwise. `None` when
+    /// the kernel has no input of that name.
+    fn get_wire<W: WireKey>(&self, key: W) -> Option<Value>;
 }
 
 /// Construction interface — the two sanctioned construction
@@ -789,7 +1009,7 @@ pub trait Construction: Sized {
 /// without knowing which one it has.
 ///
 /// The interpreter kernel and the compiled kernels also keep their
-/// inherent methods (raw slot readers, `eval(&[u64])`, `engine_counts`)
+/// inherent methods (`eval(&[u64])`, `engine_counts`)
 /// as engine-specific extras; where a name is shared, the inherent
 /// method is the one a call on the concrete type reaches, and the
 /// trait's is reached through `dyn Kernel` or `Kernel::pull(&mut k, …)`.
@@ -1010,45 +1230,6 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// or a coordinate; `None` for a name that is not an input.
     fn input_value(&self, name: &str) -> Option<Value>;
 
-    /// The index of a named input among [`Self::input_names`], the
-    /// coordinates first: what [`Self::set_input_at`] takes.
-    fn input_index(&self, name: &str) -> Option<usize> {
-        self.input_names().iter().position(|n| n == name)
-    }
-
-    /// [`Self::set_input`] by index, for a host that binds the same
-    /// inputs every cycle: the name is resolved once, with
-    /// [`Self::input_index`], and no lookup runs per write.
-    fn set_input_at(&mut self, index: usize, value: Value) -> Result<(), WriteError> {
-        let name =
-            self.input_names()
-                .get(index)
-                .cloned()
-                .ok_or_else(|| WriteError::UnknownWire {
-                    key: format!("wire[{index}]"),
-                    known: self.input_names(),
-                })?;
-        self.set_input(&name, value)
-    }
-
-    /// The index of a named output among [`Self::output_names`]: what
-    /// [`Self::pull_at`] takes.
-    fn output_index(&self, name: &str) -> Option<usize> {
-        self.output_names().iter().position(|n| n == name)
-    }
-
-    /// [`Self::pull`] by index, for a host that reads the same outputs
-    /// every cycle: the name is resolved once, with
-    /// [`Self::output_index`], and no lookup runs per pull.
-    fn pull_at(&mut self, index: usize) -> Value {
-        let name = self
-            .output_names()
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| panic!("no output at index {index}"));
-        self.pull(&name)
-    }
-
     /// The output named, described: its index and the type the kernel
     /// reports for it ([`Self::output_type`]). The reference reads
     /// nothing by itself; a host reads outputs through an
@@ -1059,7 +1240,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// [`ReadError::UnknownOutput`](crate::kernel::ReadError::UnknownOutput),
     /// which lists the kernel's outputs.
     fn output(&self, name: &str) -> Result<crate::kernel::OutputRef, crate::kernel::ReadError> {
-        match self.output_index(name) {
+        match self.output_index(internals::SEAL, name) {
             Some(index) => Ok(crate::kernel::OutputRef::at(
                 index,
                 self.output_type(name).unwrap_or(PortType::Dyn),
@@ -1075,11 +1256,6 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// [`Self::init`] evaluates them: a const that reads another comes
     /// after it.
     fn const_inits(&self) -> &[crate::kernel::ConstInit];
-
-    /// Write an input as part of initialization. It is
-    /// [`Self::set_input_at`] except that a const's slot is accepted,
-    /// which is how [`Self::init`] stores each const's value.
-    fn init_input_at(&mut self, index: usize, value: Value) -> Result<(), WriteError>;
 
     /// Initialize the kernel: evaluate every `const` binding once, in
     /// dependency order, and store its value for the rest of the
@@ -1128,12 +1304,13 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
             }) {
                 continue;
             }
-            let own =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pull_at(source)))
-                    .map_err(|payload| crate::KernelError::ConstInit {
-                        name: self.const_inits()[i].name.clone(),
-                        reason: crate::kernel::panic_message(&payload),
-                    })?;
+            let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.pull_at(internals::SEAL, source)
+            }))
+            .map_err(|payload| crate::KernelError::ConstInit {
+                name: self.const_inits()[i].name.clone(),
+                reason: crate::kernel::panic_message(&payload),
+            })?;
             let value = match (own, fallback) {
                 (Value::None, Some(f)) => const_fallback(self, i, f)?,
                 (v, _) => v,
@@ -1163,7 +1340,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
                 cell.seed_established(value);
                 continue;
             }
-            self.init_input_at(slot, value)
+            self.init_input_at(internals::SEAL, slot, value)
                 .map_err(crate::KernelError::Write)?;
         }
         Ok(())
@@ -1395,9 +1572,12 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     // ── The per-cycle scope-tree surface (native_scope_trees.md §3) ──
     //
-    // Index arguments are positions in `input_names`, coordinates
-    // first, resolved once by the host. None of these allocates or
-    // looks a name up.
+    // An input is named here, as everywhere on this trait: no public
+    // method of a kernel takes a bare position, which a host could
+    // carry from another program's kernel. Positional access is a
+    // binding's ([`Assigner`](crate::kernel::Assigner),
+    // [`Accessor`](crate::kernel::Accessor)), whose positions are the
+    // host's own order of the names it bound.
 
     /// How many of the inputs are coordinates: they come first in
     /// `input_names`, and `set_inputs` writes them. A register
@@ -1405,22 +1585,23 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// flat form ([`Self::coord_slots`]).
     fn coord_count(&self) -> usize;
 
-    /// The value input `index` holds now: a coordinate's pending or
-    /// current value, an extern's current value. A `u64` coordinate's
-    /// is a `Value::U64`, and a register coordinate's is a
-    /// `Value::Reg128` of its two limbs under the lane view it was
-    /// declared with. `None` past the end.
-    fn input_value_at(&self, index: usize) -> Option<Value>;
-
-    /// The value input `index` starts with: an extern's declared
+    /// The value the named input starts with: an extern's declared
     /// default, `U64(0)` for a `u64` coordinate, and the zero word
     /// under its declared lane view for a register coordinate. `None`
-    /// past the end.
-    fn input_default_at(&self, index: usize) -> Option<Value>;
+    /// for a name that is not an input. [`Self::input_value`] is the
+    /// value it holds now.
+    fn input_default(&self, name: &str) -> Option<Value> {
+        let index = self.input_index(internals::SEAL, name)?;
+        self.input_default_at(internals::SEAL, index)
+    }
 
-    /// Whether input `index` is bound to a shared cell, so that its
-    /// value is the cell's and a reset leaves it alone.
-    fn input_is_cell_bound(&self, index: usize) -> bool;
+    /// Whether the named input is bound to a shared cell, so that its
+    /// value is the cell's and [`Self::reset_inputs`] leaves it alone.
+    /// `false` for a name that is not an input.
+    fn input_is_cell_bound(&self, name: &str) -> bool {
+        self.input_index(internals::SEAL, name)
+            .is_some_and(|index| self.input_is_cell_bound_at(internals::SEAL, index))
+    }
 
     /// Every extern not bound to a cell back at its default: a put of
     /// the default, whatever the extern holds, so whatever reads it is
@@ -1465,7 +1646,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     /// The interpreter's kernel, when this is one: what a caller that
     /// needs the interpreter's own extras ([`Metadata`], [`Dataflow`],
-    /// its program and state) reaches them through. `None` on a
+    /// its program) reaches them through. `None` on a
     /// compiled engine.
     fn as_interpreter(&self) -> Option<&crate::kernel::PolydatKernel> {
         None
@@ -1501,7 +1682,9 @@ fn const_fallback<K: Kernel + ?Sized>(
     index: usize,
     input: usize,
 ) -> Result<Value, crate::KernelError> {
-    let held = kernel.input_value_at(input).unwrap_or(Value::None);
+    let held = kernel
+        .input_value_at(internals::SEAL, input)
+        .unwrap_or(Value::None);
     if matches!(held, Value::None) {
         return Ok(held);
     }
@@ -1604,6 +1787,70 @@ pub(crate) mod internals {
     pub(crate) const SEAL: Seal = Seal(());
 
     pub trait KernelInternals {
+        /// The position of the named input among the kernel's input
+        /// names, the coordinates first: what the indexed methods below
+        /// take. Positions are this kernel's own; a binding resolves
+        /// them on the kernel it holds.
+        fn input_index(&self, _: Seal, name: &str) -> Option<usize>;
+
+        /// The position of the named output among the kernel's output
+        /// names: what [`Self::pull_at`] takes.
+        fn output_index(&self, _: Seal, name: &str) -> Option<usize>;
+
+        /// The typed write of
+        /// [`Kernel::set_input`](crate::kernel::Kernel::set_input), by
+        /// the input's position: what an
+        /// [`Assigner`](crate::kernel::Assigner) sets a bound extern
+        /// through, and the binder copies a parent's value through. A
+        /// coordinate is refused (`WriteError::CoordinateSlot`), as by
+        /// name, and so is a position past the inputs
+        /// (`WriteError::UnknownWire`).
+        fn set_input_at(
+            &mut self,
+            _: Seal,
+            index: usize,
+            value: Value,
+        ) -> Result<(), crate::kernel::WriteError>;
+
+        /// [`Self::set_input_at`] as part of initialization: a const's
+        /// slot is accepted, which is how
+        /// [`Kernel::init`](crate::kernel::Kernel::init) stores each
+        /// const's value.
+        fn init_input_at(
+            &mut self,
+            _: Seal,
+            index: usize,
+            value: Value,
+        ) -> Result<(), crate::kernel::WriteError>;
+
+        /// [`Kernel::pull`](crate::kernel::Kernel::pull) of the output
+        /// at `index`: what an [`Accessor`](crate::kernel::Accessor)
+        /// reads one bound output through, and
+        /// [`Kernel::init`](crate::kernel::Kernel::init) evaluates a
+        /// const's source by.
+        ///
+        /// # Panics
+        ///
+        /// When `index` is past the outputs.
+        fn pull_at(&mut self, _: Seal, index: usize) -> Value;
+
+        /// The value input `index` holds now: a coordinate's pending or
+        /// current value, an extern's current value. A `u64`
+        /// coordinate's is a `Value::U64`, and a register coordinate's
+        /// is a `Value::Reg128` of its two limbs under the lane view it
+        /// was declared with. `None` past the end.
+        fn input_value_at(&self, _: Seal, index: usize) -> Option<Value>;
+
+        /// The value input `index` starts with
+        /// ([`Kernel::input_default`](crate::kernel::Kernel::input_default)
+        /// by position). `None` past the end.
+        fn input_default_at(&self, _: Seal, index: usize) -> Option<Value>;
+
+        /// Whether input `index` is bound to a shared cell
+        /// ([`Kernel::input_is_cell_bound`](crate::kernel::Kernel::input_is_cell_bound)
+        /// by position).
+        fn input_is_cell_bound_at(&self, _: Seal, index: usize) -> bool;
+
         /// What this kernel's engine works out once for putting
         /// `coordinates` together: the union of what they invalidate,
         /// in the engine's own unit

@@ -109,10 +109,12 @@ fn literal_list_text(values: &[LiteralValue]) -> Option<String> {
 }
 
 /// Whether a value reads back from a bare list: a number or a boolean
-/// always does, and a string does when it carries no whitespace, no
-/// `..`, none of the characters the bare form refuses, and does not
-/// read back as a number
-/// or a boolean instead.
+/// always does, and a string does when it is a word, a letter or `_`
+/// then letters, digits and `_` (Unicode letters among them), and is
+/// not `true` or `false`, which would read back as a boolean. Every
+/// other string is quoted, which always reads back: a character the
+/// bare form gives a meaning to (`#` begins a comment, `..` a range,
+/// an operator or a bracket an expression) can then never be met.
 fn bare_value_is_unambiguous(v: &LiteralValue) -> bool {
     match v {
         LiteralValue::Int(_)
@@ -120,18 +122,12 @@ fn bare_value_is_unambiguous(v: &LiteralValue) -> bool {
         | LiteralValue::Float(_)
         | LiteralValue::Bool(_) => true,
         LiteralValue::String(s) => {
-            // No whitespace, so no keyword (` where `, ` order `,
-            // ` in `, ` on `) can stand in it, and no `..`, which
-            // would read as a range.
-            !s.is_empty()
-                && !s.contains(char::is_whitespace)
-                && !s.contains("..")
-                && !s.contains([
-                    '(', ')', '[', ']', '{', '}', '\'', '"', '+', '*', '/', '%', '=', '<', '>',
-                    '!', '&', '|', '~', '^', '?', ',', '\n',
-                ])
-                && s.parse::<i64>().is_err()
-                && s.parse::<f64>().is_err()
+            // A word holds no whitespace, so no keyword (` where `,
+            // ` order `, ` in `, ` on `) can stand in it, and starts
+            // with no digit, so it cannot read back as a number.
+            let mut chars = s.chars();
+            chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                && chars.all(|c| c.is_alphanumeric() || c == '_')
                 && !s.eq_ignore_ascii_case("true")
                 && !s.eq_ignore_ascii_case("false")
         }
@@ -400,6 +396,11 @@ mod tests {
             "é ü ß",
             "for x",
             " on ",
+            "a#",
+            "x-y",
+            "1a",
+            "a;b",
+            "a.b",
         ];
         for s in strings {
             let source = Source::Literal {

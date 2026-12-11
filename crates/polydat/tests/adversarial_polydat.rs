@@ -456,13 +456,16 @@ fn extern_usable_as_wire_argument() {
         result := hash(offset)
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("offset").unwrap();
-    kernel.state().set_input(idx, polydat::ast::Value::U64(100));
+    kernel
+        .set_input("offset", polydat::ast::Value::U64(100))
+        .unwrap();
     kernel.set_inputs(&[42]);
     let v1 = kernel.pull_ref("result").as_u64();
 
     // Different extern value should produce different hash
-    kernel.state().set_input(idx, polydat::ast::Value::U64(200));
+    kernel
+        .set_input("offset", polydat::ast::Value::U64(200))
+        .unwrap();
     kernel.set_inputs(&[42]);
     let v2 = kernel.pull_ref("result").as_u64();
     assert_ne!(v1, v2, "different extern values should hash differently");
@@ -476,8 +479,9 @@ fn extern_in_arithmetic_expression() {
         result := cycle * scale
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("scale").unwrap();
-    kernel.state().set_input(idx, polydat::ast::Value::U64(10));
+    kernel
+        .set_input("scale", polydat::ast::Value::U64(10))
+        .unwrap();
     kernel.set_inputs(&[5]);
     let v = kernel.pull_ref("result").as_u64();
     assert_eq!(v, 50);
@@ -491,8 +495,9 @@ fn extern_input_usable_as_output() {
         extern dim: u64
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
-    let idx = kernel.program().find_input("dim").unwrap();
-    kernel.state().set_input(idx, polydat::ast::Value::U64(128));
+    kernel
+        .set_input("dim", polydat::ast::Value::U64(128))
+        .unwrap();
     kernel.set_inputs(&[0]);
     // The passthrough output should reflect the input value
     let val = kernel.pull_ref("dim").as_u64();
@@ -552,8 +557,7 @@ fn materialize_wiring_from_outer_copies_constants() {
         .unwrap();
 
     // Verify the extern input was populated from outer scope
-    let idx = inner.input_index("dim").unwrap();
-    let val = inner.input_value_at(idx).unwrap();
+    let val = inner.input_value("dim").unwrap();
     assert_eq!(val.as_u64(), 128);
 
     // The passthrough output also reflects the bound value
@@ -883,8 +887,8 @@ fn string_eq_compiles_and_evaluates() {
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
     kernel.set_inputs(&[0]);
-    assert_eq!(kernel.pull_ref("eq").as_u64(), 1);
-    assert_eq!(kernel.pull_ref("ne").as_u64(), 0);
+    assert!(kernel.pull_ref("eq").as_bool());
+    assert!(!kernel.pull_ref("ne").as_bool());
 }
 
 /// `!=` between two String wires desugars to `str_ne`.
@@ -898,8 +902,8 @@ fn string_ne_compiles_and_evaluates() {
     "#;
     let mut kernel = compile_polydat_interpreter(src).unwrap();
     kernel.set_inputs(&[0]);
-    assert_eq!(kernel.pull_ref("ne").as_u64(), 1);
-    assert_eq!(kernel.pull_ref("eq").as_u64(), 0);
+    assert!(kernel.pull_ref("ne").as_bool());
+    assert!(!kernel.pull_ref("eq").as_bool());
 }
 
 /// `if(cond, str_a, str_b)` with String branches desugars to

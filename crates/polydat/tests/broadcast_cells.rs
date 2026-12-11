@@ -55,7 +55,7 @@ const CHILD: &str = "input cycle: u64\nextern total: u64\nnext := u64_add(total,
 
 /// The value of the child's input `total`, as the child holds it.
 fn total_of(child: &dyn Kernel) -> Option<Value> {
-    child.input_value_at(child.input_index("total").expect("declared"))
+    child.input_value("total")
 }
 
 /// Children bound at once from many threads under one parent shared in
@@ -250,13 +250,13 @@ fn a_child_cannot_write_its_parent_s_output() {
                 }),
                 "{pair}"
             );
-            let at = a.input_index("total").expect("declared");
             assert!(
                 matches!(
-                    a.set_input_at(at, Value::U64(99)),
+                    polydat::kernel::Assigner::bind(a.as_mut(), &[], &[], &["total"])
+                        .and_then(|mut bound| bound.set_at(0, Value::U64(99))),
                     Err(WriteError::ReadOnly { .. })
                 ),
-                "{pair}: by index"
+                "{pair}: through a binding"
             );
             b.set_inputs(&[0]);
             assert_eq!(b.pull("next"), Value::U64(25), "{pair}: the sibling");

@@ -713,12 +713,18 @@ fn a_variadic_with_no_wires_is_its_identity_on_every_engine() {
         )
         .map(|s| s.name)
         .collect();
-    for name in ["min", "max"] {
+    // Every form of the overloaded `min` and `max` declares its minimum,
+    // and the overloaded names are refused the same way below.
+    for name in [
+        "min_u64", "max_u64", "min_i64", "max_i64", "min_f64", "max_f64",
+    ] {
         assert!(
             at_least_one.contains(&name),
             "`{name}` declares no minimum of wires: {at_least_one:?}"
         );
     }
+    let mut at_least_one = at_least_one;
+    at_least_one.extend(["min", "max"]);
 
     let mut engines = vec![
         Engine::Interpreter(JitMode::Off),

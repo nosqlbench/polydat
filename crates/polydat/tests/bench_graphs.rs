@@ -227,13 +227,11 @@ mod tests {
     }
 
     fn compile_and_eval(src: &str) {
-        let k = polydat::dsl::compile::compile_polydat_interpreter(src).unwrap();
-        let p = k.into_program();
-        let mut state = p.create_state();
+        let mut k = polydat::dsl::compile::compile_polydat_interpreter(src).unwrap();
         // Evaluate at a few different inputs
         for cycle in [0u64, 1, 42, 999] {
-            state.set_inputs(&[cycle]);
-            let v = state.pull(&p, "out");
+            k.set_inputs(&[cycle]);
+            let v = k.pull_ref("out");
             assert!(
                 !matches!(v, polydat::ast::Value::None),
                 "output should not be None at cycle={cycle}"

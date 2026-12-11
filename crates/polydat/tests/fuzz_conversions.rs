@@ -105,9 +105,39 @@ fn table() -> Vec<Conversion> {
 /// step that is not a conversion, a seed.
 #[derive(Clone, Debug)]
 struct Step {
+    /// The node called on the previous value, or, for a seed written
+    /// over it, the expression with `$prev` where that value goes.
     node: String,
     /// Whether the node is a conversion of the table, and not a seed.
     converts: bool,
+}
+
+impl Step {
+    /// The call of this step on the value `prev` names.
+    fn call(&self, prev: &str) -> String {
+        if self.node.contains("$prev") {
+            self.node.replace("$prev", prev)
+        } else {
+            format!("{}({prev})", self.node)
+        }
+    }
+}
+
+/// The seeds of the types the table reaches from `u64` only through text
+/// that no number is: a list of strings parses from a JSON array of
+/// strings, which neither the text nor the JSON of a number is, so the
+/// table's path from `u64` makes no value of one. Its chain starts from
+/// an array written around the number's text instead, with an empty
+/// string and one that needs escaping beside it, and the conversions out
+/// of it are fuzzed from there.
+fn text_seeds() -> Vec<(PortType, Step)> {
+    vec![(
+        PortType::VecStr,
+        Step {
+            node: r#"str_to_vec_str(printf("[\"{}\", \"\", \"q\\\"é\"]", $prev))"#.into(),
+            converts: false,
+        },
+    )]
 }
 
 impl From<&Conversion> for Step {
@@ -147,13 +177,18 @@ fn seed_for(ty: PortType) -> Option<Step> {
 
 /// The shortest chain from `u64` to each type the table reaches, which
 /// is how a program makes a value of that type out of `cycle`. Breadth
-/// first, in table order, so the chain is stable. A type no conversion
+/// first, in table order, so the chain is stable. A type whose values
+/// are text no number is starts from its seed ([`text_seeds`]). A type no conversion
 /// reaches is started from a seed ([`seed_for`]) and the search goes on
 /// from there, so the conversions out of it are fuzzed too.
 fn paths_from_u64(table: &[Conversion]) -> HashMap<PortType, Vec<Step>> {
     let mut paths: HashMap<PortType, Vec<Step>> = HashMap::new();
     paths.insert(PortType::U64, Vec::new());
     let mut queue = VecDeque::from([PortType::U64]);
+    for (ty, seed) in text_seeds() {
+        paths.insert(ty, vec![seed]);
+        queue.push_back(ty);
+    }
     grow(table, &mut paths, &mut queue);
     for &ty in PortType::ALL {
         if !paths.contains_key(&ty)
@@ -191,7 +226,7 @@ fn program(chain: &[Step]) -> String {
     let mut src = String::from("input cycle: u64\n");
     let mut prev = "cycle".to_string();
     for (i, c) in chain.iter().enumerate() {
-        src.push_str(&format!("v{i} := {}({prev})\n", c.node));
+        src.push_str(&format!("v{i} := {}\n", c.call(&prev)));
         prev = format!("v{i}");
     }
     src
@@ -402,7 +437,7 @@ fn through_an_input(
     let mut src = format!("input cycle: u64\nextern d: {declared}\n");
     let mut prev = "d".to_string();
     for (i, step) in chain.iter().enumerate() {
-        src.push_str(&format!("w{i} := {}({prev})\n", step.node));
+        src.push_str(&format!("w{i} := {}\n", step.call(&prev)));
         prev = format!("w{i}");
     }
     let names: Vec<String> = (0..chain.len()).map(|i| format!("w{i}")).collect();

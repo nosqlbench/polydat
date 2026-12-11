@@ -304,7 +304,6 @@ fn a_hybrid_kernels_string_output_is_owned_by_its_step() {
         .unwrap()
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
-    let n = hy.resolve_output("n").unwrap();
     let mut p1 = kernel(src, JitMode::Off);
     let want: Vec<u64> = (1..500u64)
         .map(|c| {
@@ -314,8 +313,9 @@ fn a_hybrid_kernels_string_output_is_owned_by_its_step() {
         .collect();
     let mut kept = None;
     for c in 1..500u64 {
-        hy.eval_at(&[c]);
-        assert_eq!(hy.get_slot(n), want[(c - 1) as usize]);
+        let mut n = polydat::SlotReader::bind(hy.as_mut(), &["n"]).unwrap();
+        n.eval(&[c]);
+        assert_eq!(n.word_at(0), want[(c - 1) as usize]);
         let s = hy.get_value("s");
         assert_eq!(s.as_str(), want[(c - 1) as usize].to_string());
         if c == 100 {

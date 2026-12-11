@@ -7,8 +7,8 @@
 //!
 //! - scalars ride as their slot bits, one slot or two;
 //! - every `Ref2` kind rides as a `(ptr, len)` pair (jit_boundary.md,
-//!   axioms S1–S10): a typed vector, a string, or a byte string as a
-//!   slice of its elements, and a JSON, extension, or handle value as
+//!   axioms S1–S10): a typed vector, a list of strings, a string, or a
+//!   byte string as a slice of its elements, and a JSON, extension, or handle value as
 //!   a one-element slice holding the `Value`.
 //!
 //! Entering the compiled tier, a `Value` is borrowed: the pair points
@@ -38,6 +38,7 @@ pub(crate) fn borrow_pair(v: &Value) -> Option<(u64, u64)> {
         Value::VecI16(v) => slice_pair(v.as_slice()),
         Value::VecI32(v) => slice_pair(v.as_slice()),
         Value::VecI64(v) => slice_pair(v.as_slice()),
+        Value::VecStr(v) => slice_pair(v.as_slice()),
         _ => return None,
     })
 }
@@ -140,6 +141,11 @@ pub(crate) unsafe fn decode_pair(ty: PortType, ptr: u64, len: u64) -> Value {
             )),
             PortType::VecI64 => Value::VecI64(SliceArc::from_vec(
                 std::slice::from_raw_parts(p as *const i64, n).to_vec(),
+            )),
+            // The elements are shared strings: the copy clones each
+            // `Arc<str>`, and no string is copied.
+            PortType::VecStr => Value::VecStr(SliceArc::from_vec(
+                std::slice::from_raw_parts(p as *const std::sync::Arc<str>, n).to_vec(),
             )),
             other => panic!("{other:?} is not a Ref2-colored port type"),
         }

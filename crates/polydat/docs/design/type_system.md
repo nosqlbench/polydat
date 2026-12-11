@@ -76,6 +76,7 @@ exists for the pair (§6.1).
 | `Handle`  | type-erased Arc  | `Value::Handle(Arc<dyn Any + Send + Sync>)` | Datasets, prepared stmts |
 | `VecF32`/`VecF64`/`VecF16` | float lanes | `Value::Vec*(SliceArc<T>)` | Typed slices; native CQL vector binding |
 | `VecI8`/`VecI16`/`VecI32`/`VecI64` | int lanes | `Value::Vec*(SliceArc<T>)` | Complete cranelift lane family (alignment §4) |
+| `VecStr`  | list of strings | `Value::VecStr(SliceArc<Arc<str>>)` | The list carrier for text (§1.7.1); keyword `vec_str` |
 | `Forms`/`Fragment`/`AdmittedRows` | dataset values | `Value::Dataset(DatasetValue)` | What a vector dataset publishes, as `vectordata`'s types (§1.8); keywords `forms`, `fragment`, `admitted_rows` |
 | `Dyn`     | any type         | the value as it is | An input whose type may vary; a converter in front of its readers applies the catalog ([input_variance.md](input_variance.md)) |
 
@@ -104,7 +105,7 @@ stores them:
   16-byte word with a `RegLanes` view tag; reg→reg retags are free
   bitcasts and the arithmetic ops JIT to native SIMD.
 - **Arc-backed handles** (`Str`, `Bytes`, `Json`, the `Vec*` lane
-  family, `Handle`, and the boxed `Ext`) — cloning one is a single
+  family, `VecStr`, `Handle`, and the boxed `Ext`) — cloning one is a single
   atomic reference-count increment, and consumer fibers share one
   allocation.
 
@@ -217,15 +218,33 @@ of an `F16`, and is refused as out of range.
   integer fits the target's exact-int window (`u8`/`i8` → `f16`,
   `u8`/`u16`/`i8`/`i16` → `f32`), else class B. Float → int is
   always explicit/boundary (rounding + NaN/Inf are user choices).
+- **As JSON** — a float is its JSON number, and NaN, `inf` and `-inf`,
+  which JSON has no number for, are `null` in every JSON output (§3.4).
+  A text or CSV encoding writes their text, `NaN`, `inf`, `-inf`.
 
 ### 1.4 Boolean — `Bool`
 
 A distinct `Value::Bool(bool)` variant (not bit-stuffed) used by
-conditional ops, selection nodes, and flag computation. `Bool`
+conditional ops, selection nodes, and flag computation. Every
+comparison (`== != < > <= >=` over every type, and the `u64_*`,
+`f64_*`, `str_*` and `bool_*` nodes they lower to), `&&`, `||`, `!`
+over anything but an integer, and `truth(x)` produce a `Bool`
+([polydat_grammar.md](polydat_grammar.md) §6.3, §7). `Bool`
 widens to **every** numeric width as `1`/`0` (class A) and every
 numeric reduces to `Bool` by a nonzero test (class A) — both
 directions are total, so the matrix row/column for `Bool` is
-almost entirely `A`.
+almost entirely `A`. So a comparison is a number wherever a number is
+wanted: `(x > 1) + (y > 1)` is a `u64` count, its operands widened.
+
+- **Native code** — a `Bool` occupies one slot holding the word `0`
+  or `1`, the bits a comparison wrote when it answered a `u64`, so a
+  comparison, `&&`, `||` and `if` run the same instructions. The
+  widening to an integer of any width is the same word in the target's
+  carrier, so it is no step at all: the reader reads the comparison's
+  slot (§6.1).
+- **Shown** — as `true` or `false` in JSON (a JSON boolean), CSV, a
+  tile hole, `printf`, a string interpolation and `str` concatenation,
+  and `type_of` names it `bool`.
 
 ### 1.5 SIMD register plane — `Reg128` + lane views
 
@@ -295,8 +314,9 @@ increment with no allocation:
   byte buffers are `Bytes`, not a `Vec` lane (§3.1).
 - **`Json`** — `Arc<serde_json::Value>`. Structured capture and
   result-body projection share the tree by Arc; consumers that need
-  an owned tree deep-clone at the use site. Non-finite floats make
-  `f64`/`f32`/`VecF32 → Json` class B (`serde_json` rejects them).
+  an owned tree deep-clone at the use site. A non-finite float is
+  JSON `null` (§3.4), which does not read back as the float, so
+  `f64`/`f32`/`VecF32 → Json` are class B.
 
 ### 1.7 Typed vector lanes — `VecF32`/`VecF64`/`VecF16`, `VecI8`/`VecI16`/`VecI32`/`VecI64`
 
@@ -321,6 +341,39 @@ the lane family alongside the register plane (alignment §4).
   serialises to / parses from `Bytes` / `Json` / `Str` (§3). Only
   `Vec → scalar` is deliberately absent, because no reduction is
   canonical (§3.3).
+
+### 1.7.1 A list of strings — `VecStr`
+
+`VecStr` (keyword `vec_str`) is the list carrier for text, the eighth
+list type beside the seven numeric lanes: a column of names a result
+body holds (`body_column_str`), the labels a host matches against, a
+list a workload writes as text. It is `Value::VecStr(SliceArc<Arc<str>>)`,
+the same typed-slice handle as the lanes, whose elements are shared
+strings: cloning the list is one atomic increment, and reading an
+element out of it (`vec_at_str`, a `for` over it) is another, with no
+string copied.
+
+- **Lists like the lanes** — the list families (`vec_len_str`,
+  `vec_at_str`, `vec_min_str`, `vec_max_str`, `vec_contains_str`,
+  `vec_position_str`, `vec_count_below_str`, `vec_intersect_count_str`,
+  `vec_set_eq_str`, `vec_eq_str`) are the lanes' families over
+  strings, ordered by their bytes, and the `None` rules are theirs: an
+  element past the end is `None` ([none_semantics.md](none_semantics.md)).
+- **Text and JSON** — its display form and its conversion to `Str`
+  are the compact JSON array of its strings (`["a","b \"c\""]`), its
+  JSON a JSON array of JSON strings; both are total, class A.
+  `Str → VecStr` and `Json → VecStr` read a JSON array of strings and
+  fail by name on anything else, class B. `str_to_vec_str` is the
+  first of these under a name a program calls, as `str_to_vec_i32` is
+  for its lane.
+- **Not a number lane** — a list of strings converts to no numeric
+  lane and from none, and has no byte layout: an element is text, and
+  reading a number out of text is a parse a program writes per element
+  where it means one (§3.3).
+- **Compiled slots** — a `Ref2` pair like every list, `(ptr, len)` over
+  the elements, which are `Arc<str>`s
+  ([Compiled By-Reference Slots](compiled_handles.md) §2). Not a narrow
+  type: it has its own variant and no range to hold a value to.
 
 ### 1.8 Type-erased — `Ext` / `Handle`
 
@@ -422,6 +475,7 @@ pub enum Value {
     VecF32(SliceArc<f32>), VecF64(SliceArc<f64>), VecF16(SliceArc<half::f16>),
     VecI8(SliceArc<i8>), VecI16(SliceArc<i16>),
     VecI32(SliceArc<i32>), VecI64(SliceArc<i64>),
+    VecStr(SliceArc<Arc<str>>),        // a list of strings, each shared (§1.7.1)
     None,                              // sentinel for absent / uninit
 }
 ```
@@ -462,7 +516,7 @@ Three helper types back the multi-`PortType` variants:
   readings (`I8x16` … `F64x2`). Changing the tag is a free bitcast
   (§1.5); the bytes never move.
 - **`SliceArc<T>`** — the typed-slice handle behind every `Vec*`
-  lane. Holds `(owner: Arc<dyn Any>, ptr, len)` so it supports both
+  lane and behind `VecStr`, whose `T` is `Arc<str>`. Holds `(owner: Arc<dyn Any>, ptr, len)` so it supports both
   an owned `Arc<[T]>` and a zero-copy borrow into an mmap'd owner;
   clone is one atomic increment (§1.7).
 
@@ -499,6 +553,20 @@ validation"). This is not the adapter catalog of §3, which converts
 wires: a constant is baked into the node, and the node is built from
 the value the program wrote or not at all.
 
+A constant argument need not be written as a literal. A `const`
+binding, or any expression of literals, library calls and such consts,
+whose value is known when the program is built fills the parameter as
+the literal of that value does: `const p := 0.9` then
+`unfair_coin(cycle, p)` is `unfair_coin(cycle, 0.9)`, and `const p :=
+"0.9"` is refused as the literal `"0.9"` is. A known value of `i64`
+below zero is its negated literal, which an `f64` parameter takes as
+`-4` is taken; a `bool` is `1` or `0` for a `bool` parameter and of the
+wrong kind for any other; a value no literal writes (a vector, JSON,
+bytes) is of the wrong kind for every parameter. An expression whose
+value is not known when the program is built (it reads an extern, an
+input, a binding that is not a `const`, or a module) is refused, naming
+what it reads.
+
 ### 2.3 Untyped readers of a narrow float
 
 Most ports read a value under their declared type, and a node reading
@@ -517,6 +585,8 @@ is never one (below):
 | `exactly_one_value` | the value |
 | A tile (`tile_render`) and `tile_encode` | each hole |
 | `emit_row`, the row the `polydat` binary emits for `--emit` | each value |
+| A comprehension's source or predicate, and `{name}` interpolation over a scope (`<dyn Lookup>::lookup`) | each name of the scope it reads |
+| A kernel's scope coordinates (`scope_coordinates`, `format_scope_coordinate_path`) | each coordinate the scope owns |
 
 Every type but two reads correctly by its variant: a narrow integer is
 the number in `Value::U64` or `Value::I64`, a register word carries its
@@ -532,7 +602,21 @@ is the same on every engine: the adapter is in the graph each engine
 receives (§6.1), and native code runs it natively. So an `f32` reads
 as the `f64` of its number would: `"{x}"` is `"1.5"`, `to_json(x)` is
 `1.5`, a tile hole writes `1.5` under any encoding, and an infinity or
-`NaN` is written as an `f64`'s is.
+`NaN` is written as an `f64`'s is: its text in a text position and
+`null` in JSON (§3.4).
+
+A scope's names are read outside the graph, by a comprehension's
+source or predicate, so no adapter stands in front of them. A scope
+answers a name with the value as the wire carries it and the type the
+wire declares (`Lookup::lookup_declared`, a `DeclaredValue`), and the
+read decodes it by that type with the same exact widening
+(`DeclaredValue::into_untyped`): `where {x} > 1` compares the number,
+through a traversal the kernel opens and through any `Lookup` a host
+evaluates in alike. A kernel's scope coordinates are read the same way
+when the kernel takes them: each holds the value alone, so an `f32`
+coordinate is the `f64` of its number in `ScopeCoord::vars` and in the
+path `format_scope_coordinate_path` writes (`(w=1.5)`, not
+`(w=1069547520)`).
 
 A passthrough is not an untyped reader. `v := x`, `identity(x)`,
 `inspect(x)` and the other nodes whose `Value` return carries their
@@ -621,31 +705,32 @@ catalog's own property test enforces both the
 widening invariant and total coverage.
 
 ```
-from╲to  u8  i8 u16 i16 f16 u32 i32 f32 u64 i64 f64 u12 i12  bl str  by  js  vF  vI  vD  vL  vH  vS  v8
-u8        ─   B   A   A   A   A   A   A   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-i8        B   ─   B   A   A   B   A   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-u16       B   B   ─   B   B   A   A   A   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-i16       B   B   B   ─   B   B   A   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-f16       B   B   B   B   ─   B   B   A   B   B   A   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·
-u32       B   B   B   B   B   ─   B   B   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-i32       B   B   B   B   B   B   ─   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-f32       B   B   B   B   B   B   B   ─   B   B   A   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·
-u64       B   B   B   B   B   B   B   B   ─   B   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-i64       B   B   B   B   B   B   B   B   B   ─   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-f64       B   B   B   B   B   B   B   B   B   B   ─   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·
-u12       B   B   B   B   B   B   B   B   B   B   A   ─   B   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-i12       B   B   B   B   B   B   B   B   B   B   A   B   ─   A   A   A   A   ·   ·   ·   ·   ·   ·   ·
-bl        A   A   A   A   A   A   A   A   A   A   A   A   A   ─   A   A   A   ·   ·   ·   ·   ·   ·   ·
-str       B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   B
-by        B   B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B
-js        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   B   ─   B   B   B   B   B   B   B
-vF        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   ─   B   A   B   B   B   B
-vI        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   ─   A   A   B   B   B
-vD        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   B   B   ─   B   B   B   B
-vL        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   B   B   A   ─   B   B   B
-vH        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   A   B   A   B   ─   B   B
-vS        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   B   ─   B
-v8        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   A   A   ─
+from╲to  u8  i8 u16 i16 f16 u32 i32 f32 u64 i64 f64 u12 i12  bl str  by  js  vF  vI  vD  vL  vH  vS  v8  vT
+u8        ─   B   A   A   A   A   A   A   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i8        B   ─   B   A   A   B   A   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+u16       B   B   ─   B   B   A   A   A   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i16       B   B   B   ─   B   B   A   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+f16       B   B   B   B   ─   B   B   A   B   B   A   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
+u32       B   B   B   B   B   ─   B   B   A   A   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i32       B   B   B   B   B   B   ─   A   B   A   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+f32       B   B   B   B   B   B   B   ─   B   B   A   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
+u64       B   B   B   B   B   B   B   B   ─   B   A   A   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i64       B   B   B   B   B   B   B   B   B   ─   A   B   A   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+f64       B   B   B   B   B   B   B   B   B   B   ─   B   B   A   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
+u12       B   B   B   B   B   B   B   B   B   B   A   ─   B   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+i12       B   B   B   B   B   B   B   B   B   B   A   B   ─   A   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+bl        A   A   A   A   A   A   A   A   A   A   A   A   A   ─   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
+str       B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   B   B
+by        B   B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   ·
+js        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   B   ─   B   B   B   B   B   B   B   B
+vF        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   ─   B   A   B   B   B   B   ·
+vI        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   ─   A   A   B   B   B   ·
+vD        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   B   B   ─   B   B   B   B   ·
+vL        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   B   B   A   ─   B   B   B   ·
+vH        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   A   B   A   B   ─   B   B   ·
+vS        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   B   ─   B   ·
+v8        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   A   A   ─   ·
+vT        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   ·   A   ·   ·   ·   ·   ·   ·   ·   ─
 
   A = always-defined (auto_adapter: intra-graph + boundary)
   B = boundary_adapter only — keeps intra-graph strict: can panic on
@@ -656,15 +741,18 @@ v8        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   
       rounds per lane; none can fail, so all three are A. What makes a
       pair B is that some input has no answer — a float that does not
       fit an integer, a string that does not parse.
-  · = no adapter (only scalar↔vector, intentionally — see §3.3)
+  · = no adapter (scalar↔vector, and a list of strings to or from
+      anything but str and json, intentionally — see §3.3)
   ─ = identity (no adapter needed)
   abbrev: u12=U128 i12=I128 bl=Bool by=Bytes js=Json
           vF=VecF32 vI=VecI32 vD=VecF64 vL=VecI64 vH=VecF16 vS=VecI16 v8=VecI8
+          vT=VecStr
 ```
 
 The grid is **complete**: every meaningful pair has an adapter, and
-the only `·` cells are **scalar ↔ vector**, which are deliberately
-undefined (§3.3). Two type groups have no row or column in the grid:
+the only `·` cells are **scalar ↔ vector** and **a list of strings ↔
+anything but `Str` and `Json`**, which are deliberately undefined
+(§3.3). Two type groups have no row or column in the grid:
 
 - **Register views** (`Reg128`, `RegI8x16` … `RegF64x2`) — any
   reg→reg pair is class A via a zero-cost `__reg_view_*` retag; reg ↔
@@ -722,8 +810,12 @@ computed from the two types' numeric domains and is what the
   are in this class because every integer element is
   representable. `F64/F32/F16→Json` and the float
   lanes `VecF32/VecF64/VecF16→Json` are class B
-  because non-finite floats are not representable in
-  standard JSON.
+  because standard JSON has no number for a non-finite
+  float, which they write as `null` (§3.4): the JSON
+  does not read back as the float.
+- **`VecStr → Str` / `Json`** — the compact JSON array of the
+  strings, and that array as a JSON value. Every string has a JSON
+  form, so both are total.
 - **Widening lane casts** — every element-wise
   widening (`VecI8`→any lane,
   `VecI16→VecI32/VecI64/VecF32/VecF64`,
@@ -753,8 +845,8 @@ parses text, which a wire inside a graph never does implicitly
   `{f16,f32,f64}→{U128,I128}` cast.
 - **Str → X parsers** — every scalar numeric
   (`Str→{Bool, U8…I128, F16…F64}`) plus
-  `Str→{Bytes, Json}` and `Str→` every `Vec*` lane. Trim +
-  parse; panic on unparseable, except `Str→Json`, which wraps
+  `Str→{Bytes, Json}`, `Str→` every `Vec*` lane and `Str→VecStr`
+  (a JSON array of strings). Trim + parse; panic on unparseable, except `Str→Json`, which wraps
   malformed text as a structured error value (§3.2). Workload-param flow
   (YAML interpolation, comma-split iter-values)
   lives here.
@@ -766,16 +858,17 @@ parses text, which a wire inside a graph never does implicitly
   of `sizeof(element)`; panic on wrong length.
 - **Json → X extractors** — shape-checked into every
   scalar numeric (narrow + 128-bit), `Bool`,
-  `Bytes`, and every `Vec*` lane. `Json::Number`
+  `Bytes`, every `Vec*` lane, and `VecStr`. `Json::Number`
   expected for numerics, `Json::Bool` for Bool,
-  `Json::Array` for Vec, `Json::String` (hex) for
+  `Json::Array` for Vec (of strings for `VecStr`), `Json::String` (hex) for
   Bytes. Panic on mismatch.
 - **Every float scalar / lane → `Json` / `Str`**
   (`F64/F32/F16→Json`, `VecF32/VecF64/VecF16→Json`,
   `VecF32/VecF64/VecF16→Str`) — class B because a
-  non-finite value can appear and
-  `serde_json::Number::from_f64` rejects it; the
-  adapter panics with a useful diagnostic.
+  non-finite value can appear, and JSON has no number
+  for it: each writes it as `null` (§3.4), never
+  panics, and its JSON does not read back as the
+  value.
 - **Every float lane → integer lane** — round each
   element; panic on non-finite or out-of-range.
 
@@ -790,8 +883,15 @@ parses text, which a wire inside a graph never does implicitly
   boundary rejects a vector of any lane type written to a
   numeric or `Bool` slot, `WriteError::TypeMismatch`
   appends a hint that the reduction is the author's
-  choice (§3.3); no other mismatch, a vector written to
-  another vector included, carries it.
+  choice (§3.3), and does for a list of strings too; no
+  other mismatch, a list written to another list
+  included, carries it.
+- **`VecStr` ↔ everything but `Str` and `Json`** — a
+  list of strings is not a number lane: no element
+  converts to a number without a parse the author
+  writes, and a list of strings has no byte layout
+  to serialize to or decode from. The scalars are
+  excluded for the scalar ↔ vector reason above.
 - **`Ext` / `Handle`** — never in the auto-adapter
   catalog. `Ext` exposes typed access via
   `ReflectedValue::try_as_str` etc. at consume
@@ -868,18 +968,53 @@ cannot diverge from the catalog unnoticed. Three properties hold:
   element-wise (widening lanes class A, narrowing/`float→int`
   class B), and each serialises to / parses from `Bytes` / `Json` /
   `Str`.
+- **A list of strings to and from its text** — `VecStr` converts to
+  `Str` and `Json` (class A) and from them (class B), and to and from
+  nothing else.
 
 The bulk of these (~130 trivial transforms) are macro-generated in
 `library/polyfill_complete.rs`; the hand-written cores stay in
 `convert.rs` / `polyfill*.rs`.
 
-The **only** `·` cells are **scalar ↔ vector**, and that is a
+The **only** `·` cells are **scalar ↔ vector** and **`VecStr` ↔
+everything but `Str` and `Json`**. The second is the shape of text: a
+string is no number, so no element of a list of strings converts to a
+lane's element without a parse the author writes and names, and a list
+of strings has no byte layout. The first is a
 deliberate exclusion, not a gap: a scalar has no canonical
 vector length, and a vector no canonical scalar reduction. The
 library provides no scalar reduction node; an author writes the
 reduction node they mean (or uses `vec_dot` / `vec_norm` where
 those are the reduction wanted), and `TypeMismatch` on a rejected
 `vec → scalar` pair tells the author the choice is theirs.
+
+<a id="float-as-json"></a>
+### 3.4 A float as JSON
+
+JSON has no NaN or infinity. A float is written to JSON as its number,
+and NaN, `inf` and `-inf` as `null`, in every JSON output, through one
+function, `ast::float_json`, whose text form a tile writes through
+(`float_text::write_json`):
+
+- `Value::to_json_value` of an `F64`, of every float list
+  (`VecF64`, `VecF32`, `VecF16`) element by element, and of a float
+  register lane view;
+- the boundary adapters `F64/F32/F16→Json`, `VecF64/VecF32/VecF16→Json`
+  and `VecF64/VecF32/VecF16→Str` (the JSON array text), which wrote
+  nothing and panicked for a non-finite float through 0.14.0;
+- the JSON nodes that wrap a value (`to_json`, `json_with`,
+  `json_array`), which take it through `Value::to_json_value`;
+- a JSONL row: `emit_row("jsonl", …)` and `polydat run --emit jsonl`;
+- a tile hole at a JSON value position (polytile.md §4.3), bare, raw
+  and under any format, and a float list there element by element.
+
+The value is unchanged; only its JSON spelling is `null`, which does not
+read back as the float (an `f64` port reading that JSON finds no
+number). `-0.0` has a JSON number and is written `-0.0`. A text
+encoding writes a float's own text, where `NaN`, `inf` and `-inf` are a
+fine spelling: a tile hole inside a JSON string or under the `text` or
+`csv` encoding, a CSV, `map` or text row, `printf`, an interpolation,
+and the `Str` display of a float (`"{x}"`).
 
 ---
 
@@ -905,7 +1040,7 @@ a useful diagnostic is what the host expects.
 
 A typed write into an input slot is decided by two tests, applied
 together by every such write on every engine (`WriteError::check`):
-a host's `set_input` and `set_input_at`, a binder's copy, an input's
+a host's `set_input` and an `Assigner`'s `set_at`, a binder's copy, an input's
 default at the build. A shared cell has a type as a slot has, and the
 same two tests decide what enters one: the value a host makes a cell
 with, a host's publication (`SharedCellInner::publish`), a kernel's
@@ -949,6 +1084,43 @@ of range writing to slot 'd', declared u8: value 256 exceeds u8::MAX
 ([input_variance.md](input_variance.md) §5). This is what
 keeps the carrier invariant of §1.1 for values that come from outside
 the graph.
+
+#### One refusal for a number out of range
+
+A number outside its type's range is refused the same way at every
+door a value enters a slot through, whatever form it was given in: the
+value is held as a `RefusedValue`, an integer (`Integer`, or
+`WideInteger` for a `u128` past `i128::MAX`), a float (`Float`), a
+narrow float's bit pattern (`Bits`) or text that spells a number
+(`Text`), as it was written, and `RefusedValue::reason` gives the one
+text of the refusal:
+
+| Type | Text |
+| --- | --- |
+| unsigned integer, a value above it | `value 256 exceeds u8::MAX (255)` |
+| unsigned integer, a negative value | `value -1 out of u8 range [0, 255]` |
+| signed integer | `value -129 out of i8 range [-128, 127]` |
+| float | `value 1e300 out of f32 range [-3.4028235e38, 3.4028235e38]` |
+| narrow float, a bit pattern | `value 4294967296 is not an f32 bit pattern: it exceeds u32::MAX (4294967295)` |
+
+A float is outside a float type's range when the type rounds it to an
+infinity; an infinity is a value of every float type, and a finite
+number that rounds to a finite one is that value. A float is outside an
+integer type's range from the first integer past its bounds.
+
+The doors, and what each refuses with:
+
+| Door | Refused with |
+| --- | --- |
+| a host's write (`set_input`, an `Assigner`), a binder's copy, a cell's publication, a write-through | `WriteError::OutOfRange`, the carrier as the slot's type reads it |
+| a starting value written as a literal: an `extern` default, a `shared` initializer, a `name=value` assignment | `AssemblyError::InputDefault` holding `WriteError::OutOfRange`, the literal or the text as written: `extern d: u8 = 256`, `extern d: f32 = 1e300` and `polydat run f.pd d=256` all read "an input's default: out of range writing to slot 'd', declared …" |
+| a binder's conversion into an inferred input, `ScopedExpr::set` | `WriteError::OutOfRange`, the value as the parent or host gave it |
+| `convert::to_port`, and an input's converter | `ConvertRefusal::OutOfRange`, the value as given: "out of range converting f64 to f32: value 1e300 out of f32 range […]", and a converter's pull fails with that text after `input 'd': ` |
+
+A value that is no stored form of the slot's type is a type mismatch
+whatever its magnitude: `F64(1e300)` written to an `f32` slot is
+`WriteError::TypeMismatch`, as `F64(1.5)` is, and `to_port` is where
+its range is judged.
 
 A cell's values reach a slot bound to it with no test at all, at each
 write another holder makes, so the two tests are applied once, by
@@ -1022,10 +1194,38 @@ parse, compares the producer's output `PortType` to
 the consumer's input `PortType`, and:
 
 - Equal types → wire it through, no adapter.
-- Mismatch with a catalog entry → insert the adapter
+- Mismatch with a catalog entry that is a *free widening* → wire it
+  through, no adapter, and record `TypeWidening` in the compile log.
+  A free widening is one between two integer or `bool` types whose
+  carrier word is the same for every value of the source
+  (`assembly::is_word_widening`): `bool` to any integer, an unsigned
+  integer to a wider integer of either sign (`u8` → `u64`,
+  `u32` → `i64`), a signed one to a wider signed one. The consumer
+  reads the producer's output as a value of its own port's type
+  (`assembly::read_type`): every compiled engine reads the producer's
+  slot, whose word is already the widened value, and the interpreter
+  gives the node the gathered `Value` in the port type's carrier
+  (`Value::Bool(true)` read by a `u64` port is `Value::U64(1)`, a
+  `u32`'s `Value::U64(n)` read by an `i64` port is `Value::I64(n)`),
+  as the catalog's node would have answered. The interpreter's program
+  holds each node that reads such a wire inside a wrapper
+  (`kernel::widened::WidenedReads`) that converts those inputs and is
+  the node in every other respect, so a node that reads none, and a
+  program with none, is evaluated as before; a widening between two
+  types of one carrier (`u8` to `u64`) needs no conversion and no
+  wrapper. So the widening costs
+  nothing on any engine: no closure step, no instruction in native
+  code, no node evaluation on the interpreter. A `None` producer is
+  read as `None`; the consumer's provenance is the producer's, so a
+  change upstream re-runs it in every provenance mode; and `explain`
+  reports the widening (`TypeWidening`) while its `engines` phase and
+  `Kernel::regions` list no node for it. A widening that is not
+  word-for-word, such as `bool` → `f64`, keeps its node.
+- Any other mismatch with a catalog entry → insert the adapter
   node inline, rewriting the wire to route
   `producer → adapter → consumer`, and record
-  `TypeAdapterInserted` in the compile log.
+  `TypeWidening` for a lossless numeric widening and
+  `TypeAdapterInserted` for any other in the compile log.
 - Mismatch with no catalog entry → fail construction
   with `AssemblyError::TypeMismatch` carrying both
   port types and the offending wire path.
@@ -1035,8 +1235,9 @@ the consumer's input `PortType`, and:
 
 This pass runs once, before any engine is built, so the resolved graph
 that each of the four engines (the interpreter, the closure tier,
-native, and pure native) receives has no remaining mismatches, and
-the inserted adapters are the same on all four. Strict mode's refusal
+native, and pure native) receives has no remaining mismatches other
+than its free widenings, and the inserted adapters are the same on
+all four. Strict mode's refusal
 of an implicit coercion is one check at the same insertion point (the
 assembler's `strict` flag), and its error names the explicit
 conversion to write, so strict mode behaves identically on all four

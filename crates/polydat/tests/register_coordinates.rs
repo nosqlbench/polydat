@@ -191,12 +191,12 @@ fn a_register_coordinate_is_one_coordinate_of_two_slots() {
             assert_eq!(k.input_port_type("a"), Some(PortType::U64), "{about}");
             let zero = Value::Reg128(Bits128([0, 0]), RegLanes::I32x4);
             assert_eq!(
-                k.input_default_at(index),
+                k.input_default("packet"),
                 Some(zero.clone()),
                 "{about}: the default"
             );
             assert_eq!(
-                k.input_value_at(index),
+                k.input_value("packet"),
                 Some(zero.clone()),
                 "{about}: before any write"
             );
@@ -223,10 +223,10 @@ fn a_register_coordinate_is_one_coordinate_of_two_slots() {
 
             k.set_inputs(&flat(order, 5, 6, WORD_1));
             let word = Value::Reg128(WORD_1, RegLanes::I32x4);
-            assert_eq!(k.input_value_at(index), Some(word.clone()), "{about}");
+            assert_eq!(k.input_value("packet"), Some(word.clone()), "{about}");
             assert_eq!(k.input_value("packet"), Some(word.clone()), "{about}");
             k.pull("lo");
-            assert_eq!(k.input_value_at(index), Some(word), "{about}: after a read");
+            assert_eq!(k.input_value("packet"), Some(word), "{about}: after a read");
             assert_eq!(k.input_value("a"), Some(Value::U64(5)), "{about}");
             assert_eq!(k.input_value("b"), Some(Value::U64(6)), "{about}");
             let _ = polydat::library::emit::take_rows();
@@ -464,8 +464,10 @@ fn a_reference_of_the_wrong_kind_is_an_error() {
                 "{engine}: {value:?}"
             );
             assert_eq!(
-                k.set_input_at(1, value),
-                Err(WriteError::CoordinateSlot {
+                Assigner::bind(k.as_mut(), &[], &[], &["packet"])
+                    .and_then(|mut bound| bound.set_at(0, value))
+                    .err(),
+                Some(WriteError::CoordinateSlot {
                     slot: "packet".into()
                 }),
                 "{engine}"
@@ -503,7 +505,6 @@ fn a_reference_of_the_wrong_kind_is_an_error() {
 #[test]
 fn a_short_flat_list_writes_the_leading_slots() {
     for order in ORDERS {
-        let index = order.iter().position(|n| *n == "packet").unwrap();
         for engine in engines() {
             let about = format!("{engine} {order:?}");
             let mut k = build(&source(order), engine);
@@ -522,7 +523,7 @@ fn a_short_flat_list_writes_the_leading_slots() {
                 k.set_inputs(&next[..len]);
                 let (a, b, word) = unflat(order, &held);
                 assert_eq!(
-                    k.input_value_at(index),
+                    k.input_value("packet"),
                     Some(Value::Reg128(word, RegLanes::I32x4)),
                     "{about}: the word after {len} values"
                 );
@@ -694,7 +695,7 @@ fn every_register_type_is_a_coordinate_under_its_own_view() {
             assert_eq!(word.lanes(), lanes, "{about}");
             assert_eq!(word.port_type(), lanes.port_type(), "{about}");
             assert_eq!(
-                k.input_default_at(1),
+                k.input_default("word"),
                 Some(Value::Reg128(Bits128([0, 0]), lanes)),
                 "{about}"
             );
@@ -720,7 +721,7 @@ fn every_register_type_is_a_coordinate_under_its_own_view() {
                 "{about}: the typed put"
             );
             assert_eq!(
-                k.input_value_at(1),
+                k.input_value("word"),
                 Some(Value::Reg128(WORD_2, lanes)),
                 "{about}"
             );
@@ -782,27 +783,6 @@ fn a_binding_carries_to_a_fork_and_a_created_kernel_is_bound_by_name() {
             reference(order, 0, 0, WORD_2),
             "{about}: a new kernel, put"
         );
-    }
-}
-
-/// The interpreter's provenance-scan state takes the same flat form
-/// as its default state.
-#[test]
-fn the_provenance_scan_state_takes_the_flat_form() {
-    for order in ORDERS {
-        let text = source(order);
-        let k = polydat::dsl::compile_polydat_interpreter(&text).expect("builds");
-        let program = k.program().clone();
-        let mut state = program.create_provscan_state();
-        state.set_inputs(&flat(order, 5, 6, WORD_1));
-        for (name, want) in expected_registers(6, WORD_1) {
-            assert_eq!(state.pull(&program, name), &want, "{order:?}: {name}");
-        }
-        state.set_inputs(&flat(order, 5, 3, WORD_2));
-        for (name, want) in expected_registers(3, WORD_2) {
-            assert_eq!(state.pull(&program, name), &want, "{order:?}: {name}");
-        }
-        let _ = polydat::library::emit::take_rows();
     }
 }
 

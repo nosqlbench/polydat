@@ -12,13 +12,15 @@
 //! - an integer literal, possibly negated, for every integer type
 //!   (`u8`..`u64`, `i8`..`i64`, `u128`, `i128`) and every float type;
 //! - a float literal, possibly negated, for every float type;
-//! - text, for an assignment, converted by the catalog's `str` adapter.
+//! - a string literal, for a default and an initializer alike, and the
+//!   text of an assignment, converted by the catalog's `str` adapter.
 //!
-//! The value is held to the type by the one typed-write rule: a carrier
-//! outside a narrow type's range is refused at the build with
-//! `WriteError::OutOfRange`'s words, and a number no carrier of the type
-//! holds, or a literal of another kind, is refused at compile. The same
-//! on every engine, in every provenance mode.
+//! A number outside the type's range is refused at the build the same
+//! way whichever form it was written in: the input's default refused
+//! with `WriteError::OutOfRange`, naming the slot, the type and the
+//! value as written. A literal of another kind, and text that spells no
+//! value of the type, is refused at compile. The same on every engine,
+//! in every provenance mode.
 
 use polydat::ast::{Bits128, PortType, Value};
 use polydat::dsl::compile::{
@@ -110,7 +112,11 @@ fn literal_cases() -> Vec<Case> {
                 past,
                 out_of_range(ty, &format!("value {past} exceeds {ty}::MAX ({max_n})")),
             ),
-            refused(ty, "-1", format!("value -1 is outside the range of {ty}")),
+            refused(
+                ty,
+                "-1",
+                out_of_range(ty, &format!("value -1 out of {ty} range [0, {max_n}]")),
+            ),
             refused(
                 ty,
                 "1.5",
@@ -144,7 +150,14 @@ fn literal_cases() -> Vec<Case> {
     cases.extend([
         holds(P::U64, "0", Value::U64(0)),
         holds(P::U64, "18446744073709551615", Value::U64(u64::MAX)),
-        refused(P::U64, "-1", "value -1 is outside the range of u64".into()),
+        refused(
+            P::U64,
+            "-1",
+            out_of_range(
+                P::U64,
+                "value -1 out of u64 range [0, 18446744073709551615]",
+            ),
+        ),
         refused(
             P::U64,
             "1.5",
@@ -165,12 +178,20 @@ fn literal_cases() -> Vec<Case> {
         refused(
             P::I64,
             "9223372036854775808",
-            "value 9223372036854775808 is outside the range of i64".into(),
+            out_of_range(
+                P::I64,
+                "value 9223372036854775808 out of i64 range \
+                 [-9223372036854775808, 9223372036854775807]",
+            ),
         ),
         refused(
             P::I64,
             "-9223372036854775809",
-            "value -9223372036854775809 is outside the range of i64".into(),
+            out_of_range(
+                P::I64,
+                "value -9223372036854775809 out of i64 range \
+                 [-9223372036854775808, 9223372036854775807]",
+            ),
         ),
         holds(
             P::U128,
@@ -180,7 +201,10 @@ fn literal_cases() -> Vec<Case> {
         refused(
             P::U128,
             "-1",
-            "value -1 is outside the range of u128".into(),
+            out_of_range(
+                P::U128,
+                "value -1 out of u128 range [0, 340282366920938463463374607431768211455]",
+            ),
         ),
         holds(
             P::I128,
@@ -197,6 +221,66 @@ fn literal_cases() -> Vec<Case> {
         holds(P::F32, "-2", f32_bits(-2.0)),
         holds(P::F16, "0.5", f16_bits(0.5)),
         holds(P::F16, "-4", f16_bits(-4.0)),
+        refused(
+            P::F32,
+            "1e300",
+            out_of_range(
+                P::F32,
+                "value 1e300 out of f32 range [-3.4028235e38, 3.4028235e38]",
+            ),
+        ),
+        refused(
+            P::F32,
+            "-1e39",
+            out_of_range(
+                P::F32,
+                "value -1e39 out of f32 range [-3.4028235e38, 3.4028235e38]",
+            ),
+        ),
+        refused(
+            P::F16,
+            "70000",
+            out_of_range(P::F16, "value 70000 out of f16 range [-65504.0, 65504.0]"),
+        ),
+        // A string literal is converted by the catalog's `str` adapter,
+        // for a default and an initializer alike, and a number it spells
+        // past the type's range is refused as the literal is.
+        holds(P::U8, "\"7\"", Value::U64(7)),
+        refused(
+            P::U8,
+            "\"256\"",
+            out_of_range(P::U8, "value 256 exceeds u8::MAX (255)"),
+        ),
+        refused(
+            P::U8,
+            "\"-1\"",
+            out_of_range(P::U8, "value -1 out of u8 range [0, 255]"),
+        ),
+        refused(P::U8, "\"soon\"", "cannot convert str to u8".into()),
+        refused(P::U8, "\"1.5\"", "cannot convert str to u8".into()),
+        holds(P::U64, "\"5\"", Value::U64(5)),
+        holds(P::I16, "\"-300\"", Value::I64(-300)),
+        refused(
+            P::I8,
+            "\"128\"",
+            out_of_range(P::I8, "value 128 out of i8 range [-128, 127]"),
+        ),
+        holds(
+            P::U128,
+            "\"340282366920938463463374607431768211455\"",
+            Value::U128(Bits128::from_u128(u128::MAX)),
+        ),
+        holds(P::F64, "\"2.5\"", Value::F64(2.5)),
+        holds(P::F32, "\"1.25\"", f32_bits(1.25)),
+        refused(
+            P::F32,
+            "\"1e300\"",
+            out_of_range(
+                P::F32,
+                "value 1e300 out of f32 range [-3.4028235e38, 3.4028235e38]",
+            ),
+        ),
+        holds(P::Bool, "\"true\"", Value::Bool(true)),
         holds(P::Bool, "true", Value::Bool(true)),
         holds(P::Str, "\"x\"", Value::Str("x".into())),
         refused(
@@ -335,19 +419,48 @@ fn build_assigned(src: &str, assignments: &[(&str, &str)], engine: Engine) -> Bu
 
 /// A `name=value` assignment to an extern or an input of every scalar
 /// type converts the text to the declared type by the catalog's `str`
-/// adapter, on every engine, and a text the type does not take is
-/// refused at compile in the adapter's words.
+/// adapter, on every engine. Text that spells a number past the type's
+/// range is refused as the same number written as a literal is, and
+/// text the type does not take is refused at compile in the adapter's
+/// words.
 #[test]
 fn an_assignment_gives_a_slot_of_every_scalar_type_its_value() {
     use PortType as P;
     let cases = [
         holds(P::U8, "255", Value::U64(255)),
-        refused(P::U8, "256", "cannot convert str to u8".into()),
+        refused(
+            P::U8,
+            "256",
+            out_of_range(P::U8, "value 256 exceeds u8::MAX (255)"),
+        ),
+        refused(
+            P::U8,
+            "-1",
+            out_of_range(P::U8, "value -1 out of u8 range [0, 255]"),
+        ),
+        refused(
+            P::U8,
+            "300.5",
+            out_of_range(P::U8, "value 300.5 exceeds u8::MAX (255)"),
+        ),
+        refused(P::U8, "1.5", "cannot convert str to u8".into()),
         holds(P::U16, "65535", Value::U64(65535)),
         holds(P::U32, "4294967295", Value::U64(u64::from(u32::MAX))),
         holds(P::U64, "18446744073709551615", Value::U64(u64::MAX)),
+        refused(
+            P::U64,
+            "18446744073709551616",
+            out_of_range(
+                P::U64,
+                "value 18446744073709551616 exceeds u64::MAX (18446744073709551615)",
+            ),
+        ),
         holds(P::I8, "-128", Value::I64(-128)),
-        refused(P::I8, "-129", "cannot convert str to i8".into()),
+        refused(
+            P::I8,
+            "-129",
+            out_of_range(P::I8, "value -129 out of i8 range [-128, 127]"),
+        ),
         holds(P::I16, "-300", Value::I64(-300)),
         holds(P::I32, "-2147483648", Value::I64(i64::from(i32::MIN))),
         holds(P::I64, "-1", Value::I64(-1)),
@@ -363,7 +476,34 @@ fn an_assignment_gives_a_slot_of_every_scalar_type_its_value() {
         ),
         holds(P::F64, "2.5", Value::F64(2.5)),
         holds(P::F32, "1.25", f32_bits(1.25)),
+        refused(
+            P::F32,
+            "1e300",
+            out_of_range(
+                P::F32,
+                "value 1e300 out of f32 range [-3.4028235e38, 3.4028235e38]",
+            ),
+        ),
         holds(P::F16, "0.5", f16_bits(0.5)),
+        refused(
+            P::U128,
+            "340282366920938463463374607431768211456",
+            out_of_range(
+                P::U128,
+                "value 340282366920938463463374607431768211456 exceeds u128::MAX \
+                 (340282366920938463463374607431768211455)",
+            ),
+        ),
+        refused(
+            P::I128,
+            "-170141183460469231731687303715884105729",
+            out_of_range(
+                P::I128,
+                "value -170141183460469231731687303715884105729 out of i128 range \
+                 [-170141183460469231731687303715884105728, \
+                 170141183460469231731687303715884105727]",
+            ),
+        ),
         holds(P::Bool, "true", Value::Bool(true)),
         holds(P::Str, "run-1", Value::Str("run-1".into())),
         refused(P::U8, "soon", "cannot convert str to u8".into()),
@@ -380,7 +520,8 @@ fn an_assignment_gives_a_slot_of_every_scalar_type_its_value() {
 }
 
 /// The binary takes `name=value` for a narrow extern, on every engine,
-/// and refuses a value past the type's range.
+/// and refuses a value past the type's range as it refuses the same
+/// number written as the default.
 #[cfg(feature = "cli")]
 #[test]
 fn the_binary_assigns_a_narrow_extern() {
@@ -388,11 +529,17 @@ fn the_binary_assigns_a_narrow_extern() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("narrow.pd");
     std::fs::write(&path, "input cycle: u64\nextern d: u8\nout := \"{d}\"\n").unwrap();
-    let run = |engine: &str, assignment: &str| {
+    let float_path = dir.join("narrow_float.pd");
+    std::fs::write(
+        &float_path,
+        "input cycle: u64\nextern d: f32\nout := d as f64\n",
+    )
+    .unwrap();
+    let run_file = |file: &std::path::Path, engine: &str, assignment: &str| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_polydat"))
             .args([
                 "run",
-                path.to_str().unwrap(),
+                file.to_str().unwrap(),
                 "--cycles",
                 "1",
                 "--emit",
@@ -409,6 +556,7 @@ fn the_binary_assigns_a_narrow_extern() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
+    let run = |engine: &str, assignment: &str| run_file(&path, engine, assignment);
     let mut engines = vec!["interpreter", "closures"];
     if cfg!(feature = "jit") {
         engines.extend(["native", "pure-native"]);
@@ -420,7 +568,22 @@ fn the_binary_assigns_a_narrow_extern() {
         let (ok, _, stderr) = run(engine, "d=256");
         assert!(!ok, "{engine}: 256 was assigned to a u8");
         assert!(
-            stderr.contains("cannot convert str to u8"),
+            stderr.contains(&out_of_range(
+                PortType::U8,
+                "value 256 exceeds u8::MAX (255)"
+            )),
+            "{engine}: {stderr}"
+        );
+        let (ok, stdout, stderr) = run_file(&float_path, engine, "d=1.5");
+        assert!(ok, "{engine}: {stderr}");
+        assert!(stdout.contains("\"out\":1.5"), "{engine}: {stdout}");
+        let (ok, _, stderr) = run_file(&float_path, engine, "d=1e300");
+        assert!(!ok, "{engine}: 1e300 was assigned to an f32");
+        assert!(
+            stderr.contains(&out_of_range(
+                PortType::F32,
+                "value 1e300 out of f32 range [-3.4028235e38, 3.4028235e38]"
+            )),
             "{engine}: {stderr}"
         );
     }

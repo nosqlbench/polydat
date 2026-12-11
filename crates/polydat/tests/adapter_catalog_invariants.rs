@@ -131,6 +131,7 @@ const MATRIX_TYPES: &[(PortType, &str)] = &[
     (PortType::VecF16, "vH"),
     (PortType::VecI16, "vS"),
     (PortType::VecI8, "v8"),
+    (PortType::VecStr, "vT"),
 ];
 
 /// Scalars (incl. `Bool`) and vectors never inter-convert: a
@@ -153,12 +154,20 @@ fn is_vector(p: PortType) -> bool {
             | PortType::VecI8
     )
 }
+/// A list of strings converts to and from its text and its JSON, and
+/// to nothing else: a scalar is no list, a string has no number to
+/// convert to a numeric lane's element, and a list of strings has no
+/// byte layout (type_system.md §3.3).
 fn is_meaningful(from: PortType, to: PortType) -> bool {
     if from == to {
         return false;
     }
     if (is_scalar(from) && is_vector(to)) || (is_vector(from) && is_scalar(to)) {
         return false;
+    }
+    if from == PortType::VecStr || to == PortType::VecStr {
+        let other = if from == PortType::VecStr { to } else { from };
+        return matches!(other, PortType::Str | PortType::Json);
     }
     true
 }

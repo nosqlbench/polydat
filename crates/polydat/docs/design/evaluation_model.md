@@ -93,8 +93,11 @@ Kernel (per thread, mutable, private)
 ```
 
 On the interpreter, the `PolydatProgram` is created once at
-compilation and shared through an `Arc`, and a `PolydatState`
-is created per thread with `program.create_state()`.
+compilation and shared through an `Arc`, and a kernel is created
+per thread with `create_kernel`, each with a `PolydatState` of its
+own. The state is crate-private: its writes are raw (by a bare
+input index, without the typed write rule), so a host reaches it
+only through the `Kernel` trait.
 
 ---
 
@@ -279,7 +282,7 @@ For each ConstInit c in the kernel's const_inits(), in order
   2. If the value is None and c.fallback names an input, take
      that input's value instead (the conditional shadow).
   3. Write the value to c.slot (__const_<name>, or the register's
-     own input) through init_input_at.
+     own input) through the kernel's sealed init_input_at.
 ```
 
 Initialization pulls only each record's source. The const's own
@@ -402,10 +405,10 @@ ways ([None Semantics](none_semantics.md), Rule 1;
 
 ### Writing a const slot
 
-Only initialization writes a const slot. `set_input` or
-`set_input_at` naming `__const_<name>` is refused with
-`WriteError::ConstSlot` on all four engines; `init_input_at` is
-the write initialization uses.
+Only initialization writes a const slot. `set_input` naming
+`__const_<name>`, and an `Assigner` writing it, are refused with
+`WriteError::ConstSlot` on all four engines; the kernel's sealed
+`init_input_at` is the write initialization uses.
 
 ### Conditional shadow and strict mode
 
@@ -501,7 +504,8 @@ it is a compile error, on all four engines.
 
 The library's `is_stable` node is pure: it takes a window of
 samples (`vec_f64`), a margin, and a minimum sample count, and
-returns the settled value and whether the window is stable. The
+returns the settled value and whether the window is stable, a
+`bool`. The
 host keeps the window, for example as a JSON array it converts
 with `str_to_vec_f64`.
 
@@ -530,8 +534,8 @@ executor only passes `[cycle]`.
 
 An `extern name: type = default` declaration produces an
 `InputDef` with `InputKind::ExternalWrite`. External producers
-write these inputs through `Kernel::set_input` (by name) or
-`Kernel::set_input_at` (by input index), on all four engines
+write these inputs through `Kernel::set_input` (by name) or an
+`Assigner` bound to them (by position in the binding), on all four engines
 (interpreter, closure tier, native, and pure native). A write
 never converts a value. The write accepts a value that
 satisfies the input's declared type, or `None`, which clears
@@ -557,9 +561,7 @@ External-write inputs keep their values across `set_inputs()`
 calls, which write only the leading coordinate-input prefix. A
 host resets the non-coordinate inputs to their declared
 defaults at a scope boundary with `Kernel::reset_inputs`, on any
-engine, or on the interpreter's raw state with
-`PolydatState::reset_inputs_from`, normally passing
-`program.coord_count()`. A reset is a put of each default, compared
+engine. A reset is a put of each default, compared
 with nothing, so what reads an input is not current after it whatever
 the input held. Cell-bound inputs are skipped, because
 their lifecycle is controlled by the scope that owns the shared

@@ -280,10 +280,15 @@ fn the_vector_names_read_f32_and_widened_operands_as_before() {
             .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
         for cycle in [0u64, 7, 1234] {
             k.set_inputs(&[cycle]);
-            for name in ["same_dot", "same_l2", "same_cos", "same_dist"] {
-                assert_eq!(k.pull(name).as_u64(), 1, "{engine} {name} at cycle {cycle}");
-            }
-            for name in ["same_add", "same_scale", "same_norm"] {
+            for name in [
+                "same_dot",
+                "same_l2",
+                "same_cos",
+                "same_dist",
+                "same_add",
+                "same_scale",
+                "same_norm",
+            ] {
                 assert!(k.pull(name).as_bool(), "{engine} {name} at cycle {cycle}");
             }
             assert_eq!(k.pull("ints").as_f64(), 11.0, "{engine}");

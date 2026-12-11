@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Module System
-timestamp: 2026-09-25
+timestamp: 2026-12-11
 description: File-backed module discovery, typed module interfaces, call resolution, and graph inlining.
 tags: [language, compiler]
 ---
@@ -123,6 +123,30 @@ caller's `Str` wire satisfies a parameter declared `str`. A name that is
 not a type keyword is refused where it is written, and a retired
 spelling such as `String` is refused with the keyword to write.
 
+An output's declared type is the module's contract with its caller, who
+reads the output as that type whatever the body computes it with:
+
+- a body that answers the declared type gives it as it is;
+- a body that answers a type the declared one holds every value of
+  gives it through the catalog's exact widening
+  ([type_system.md](type_system.md) §1.1, §1.4): `bool` to any integer
+  or float, `u8` to `u64`, `u32` to `i64`, `i16` to `f32`, `f32` to
+  `f64`, and the rest of that family. So
+  `is_big(x: u64) -> (c: u64) := { c := x > 3 }` answers the `u64` `0`
+  or `1`, not the comparison's `bool`;
+- a body that answers any other type is refused when the program is
+  built, naming the module, its line, the output and both types:
+  ``module 'half' (line 3): output 'c' is declared u64 but its body
+  answers f64, which u64 does not hold every value of``. That covers a
+  narrowing (an `f64` for `u64`, an `i64` for `u64`), a widening that
+  rounds (a `u64` for `f64`, above 2^53), and a conversion that is not
+  a widening (a `str` for `u64`, a `u64` for `str`). Declare the output
+  as the body's type, or convert in the body with the node that says
+  how (`round_to_u64`, `format_u64`, …).
+
+An output declared with no type, a compatibility module's (§3), keeps
+the type its body answers.
+
 When the compilation entry point's `strict` flag is true:
 
 - graph inputs require explicit declarations;
@@ -147,9 +171,12 @@ compiler:
 1. allocates a unique prefix for internal binding names;
 2. maps module parameters to caller expressions;
 3. rewrites and compiles body bindings in source order;
-4. verifies that every declared output was produced; and
-5. installs typed passthrough nodes from the internal outputs to the
-   caller's target names.
+4. verifies that every declared output was produced, of a type its
+   declared type holds (§4); and
+5. installs passthrough nodes of each output's declared type (the
+   body's type for an untyped output) from the internal outputs to the
+   caller's target names, the assembler inserting the exact widening
+   between a body's answer and a wider declared type.
 
 Input declarations are satisfied by the caller and are not copied into the
 host graph. Nested module definitions, extern declarations, and cursor
@@ -168,7 +195,10 @@ module boundary remains.
 2. Every generated internal name is unique to one call site.
 3. Formal parameter and output order is stable and controls positional
    mapping.
-4. A formal output that is not produced by the body is a compile error.
+4. A formal output that is not produced by the body is a compile error,
+   and so is one the body produces in a type its declared type does not
+   hold every value of. A caller reads every typed output as its
+   declared type.
 5. Module resolution and inlining complete before program assembly; runtime
    evaluation never performs filesystem lookup.
 6. Caching, invalidation, purity, and execution-tier behavior are

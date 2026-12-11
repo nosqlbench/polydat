@@ -106,10 +106,13 @@ fn set_refuses_what_set_input_refuses() {
 }
 
 /// `set` on a narrow wire takes a carrier that fits the wire's type and
-/// refuses one that does not with the write's own error, which holds
-/// the value, as `set_input` does (input_variance.md §6).
+/// refuses a number that does not with the write's own error, which
+/// holds the value in the form it was given, as `set_input` does
+/// (input_variance.md §6): a carrier, and text that converts to a
+/// number past the range.
 #[test]
 fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
+    use polydat::kernel::RefusedValue;
     for engine in every_engine() {
         let parent = parent(engine);
         let mut matter = GraphMatter::new();
@@ -130,22 +133,73 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
             Some(WriteError::OutOfRange {
                 slot: "small".into(),
                 expected: PortType::U8,
-                value: 256,
+                value: RefusedValue::Integer(256),
             }),
             "{engine}"
         );
-        assert!(
-            matches!(
-                scoped.set("small", Value::Str("256".into())),
-                Err(WriteError::TypeMismatch {
-                    expected: PortType::U8,
-                    got: PortType::Str,
-                    ..
-                })
-            ),
-            "{engine}: text past the range does not convert"
+        assert_eq!(
+            scoped.set("small", Value::Str("256".into())).err(),
+            Some(WriteError::OutOfRange {
+                slot: "small".into(),
+                expected: PortType::U8,
+                value: RefusedValue::Text("256".into()),
+            }),
+            "{engine}: text past the range"
+        );
+        assert_eq!(
+            scoped.set("small", Value::F64(300.0)).err(),
+            Some(WriteError::OutOfRange {
+                slot: "small".into(),
+                expected: PortType::U8,
+                value: RefusedValue::Float(300.0),
+            }),
+            "{engine}: a float past the range"
         );
         assert_eq!(scoped.eval(), Value::U64(7), "{engine}: after the refusals");
+    }
+}
+
+/// `set` on an `f32` wire converts an `f64`, and refuses one the type
+/// rounds to an infinity as a number outside its range, as the `f64`
+/// was given, and so text that spells one.
+#[test]
+fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
+    use polydat::kernel::RefusedValue;
+    for engine in every_engine() {
+        let parent = parent(engine);
+        let mut matter = GraphMatter::new();
+        matter.extern_wire_typed("small", PortType::F32).bind(
+            ExprStub::parse("__wide", "__f32_to_f64(small)")
+                .expect("parse")
+                .returning::<f64>(),
+        );
+        let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        scoped.set("small", Value::F64(1.5)).unwrap();
+        assert_eq!(scoped.eval(), Value::F64(1.5), "{engine}");
+        for (given, refused) in [
+            (Value::F64(1e300), RefusedValue::Float(1e300)),
+            (
+                Value::Str("-1e39".into()),
+                RefusedValue::Text("-1e39".into()),
+            ),
+        ] {
+            let err = scoped.set("small", given.clone()).err();
+            assert_eq!(
+                err,
+                Some(WriteError::OutOfRange {
+                    slot: "small".into(),
+                    expected: PortType::F32,
+                    value: refused,
+                }),
+                "{engine}: {given:?}"
+            );
+        }
+        assert_eq!(
+            scoped.eval(),
+            Value::F64(1.5),
+            "{engine}: after the refusals"
+        );
     }
 }
 

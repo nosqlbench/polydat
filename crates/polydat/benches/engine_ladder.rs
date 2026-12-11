@@ -10,9 +10,9 @@
 use std::time::Duration;
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
-use polydat::JitMode;
 use polydat::compile::assembly::PolydatAssembler;
 use polydat::dsl::compile::compile_polydat_to_assembler;
+use polydat::{JitMode, SlotReader};
 
 const GRAPH: &str = include_str!("../examples/engine_ladder.polydat");
 const OUTPUTS: [&str; 4] = ["account_id", "shard", "payload_class", "event_token"];
@@ -33,17 +33,15 @@ fn bench_engine_ladder(c: &mut Criterion) {
     let mut p1_asm = assembler();
     p1_asm.set_jit_mode(JitMode::Off);
     let mut p1 = p1_asm.compile().expect("P1 compilation must succeed");
-    let p1_outputs = OUTPUTS.map(|name| {
-        p1.program()
-            .output_index(name)
-            .expect("P1 output must resolve")
-    });
+    let mut p1 = polydat::kernel::Accessor::bind(&mut p1 as &mut dyn polydat::Kernel, &OUTPUTS)
+        .expect("P1 output must resolve");
     group.bench_function("p1_interpreter", |b| {
         let mut cycle = 1u64;
         b.iter(|| {
-            p1.set_inputs(&[cycle, TENANT_SEED, OPERATION_SEED]);
-            for &output in &p1_outputs {
-                black_box(p1.pull_ref_at(output).as_u64());
+            p1.kernel()
+                .set_inputs(&[cycle, TENANT_SEED, OPERATION_SEED]);
+            for position in 0..OUTPUTS.len() {
+                black_box(p1.read_at(position).as_u64());
             }
             cycle = cycle.wrapping_add(1);
         });
@@ -68,25 +66,26 @@ fn bench_engine_ladder(c: &mut Criterion) {
     macro_rules! tier {
         ($name:literal, $typed:expr, $boxed:expr) => {
             let mut typed = $typed;
-            let slots = OUTPUTS.map(|n| typed.resolve_output(n).expect("output must resolve"));
+            let mut typed = SlotReader::bind(&mut typed, &OUTPUTS).expect("output must resolve");
             group.bench_function($name, |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
                     typed.eval(&[cycle, TENANT_SEED, OPERATION_SEED]);
-                    for &slot in &slots {
-                        black_box(typed.get_slot(slot));
+                    for position in 0..OUTPUTS.len() {
+                        black_box(typed.word_at(position));
                     }
                     cycle = cycle.wrapping_add(1);
                 });
             });
             let mut boxed = $boxed;
-            let slots = OUTPUTS.map(|n| boxed.resolve_output(n).expect("output must resolve"));
+            let mut boxed =
+                SlotReader::bind(boxed.as_mut(), &OUTPUTS).expect("output must resolve");
             group.bench_function(concat!($name, "_dyn"), |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
-                    boxed.eval_at(&[cycle, TENANT_SEED, OPERATION_SEED]);
-                    for &slot in &slots {
-                        black_box(boxed.get_slot(slot));
+                    boxed.eval(&[cycle, TENANT_SEED, OPERATION_SEED]);
+                    for position in 0..OUTPUTS.len() {
+                        black_box(boxed.word_at(position));
                     }
                     cycle = cycle.wrapping_add(1);
                 });
@@ -164,14 +163,13 @@ fn bench_conversions(c: &mut Criterion) {
     macro_rules! rung {
         ($name:literal, $kernel:expr) => {
             let mut k = $kernel;
-            let slots =
-                CONVERSION_OUTPUTS.map(|n| k.resolve_output(n).expect("output must resolve"));
+            let mut k = SlotReader::bind(&mut k, &CONVERSION_OUTPUTS).expect("output must resolve");
             group.bench_function($name, |b| {
                 let mut cycle = 1u64;
                 b.iter(|| {
                     k.eval(&[cycle]);
-                    for &slot in &slots {
-                        black_box(k.get_slot(slot));
+                    for position in 0..CONVERSION_OUTPUTS.len() {
+                        black_box(k.word_at(position));
                     }
                     cycle = cycle.wrapping_add(1);
                 });

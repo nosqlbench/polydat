@@ -211,8 +211,7 @@ fn comprehension_sources_see_the_parents_current_values() {
         vec![50, 50]
     );
     // A different extern value changes the slices without recompiling.
-    let idx = k.program().find_input("total").unwrap();
-    k.state().set_input(idx, Value::U64(20));
+    k.set_input("total", Value::U64(20)).unwrap();
     let rows = trace(&mut k, 0, &["n"]);
     assert_eq!(
         rows.iter().map(|r| r.3.as_u64()).collect::<Vec<_>>(),

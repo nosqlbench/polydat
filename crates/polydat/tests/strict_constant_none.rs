@@ -178,12 +178,11 @@ fn assert_outputs(k: &mut dyn Kernel, engine: Engine, expected: &[(&str, Value)]
         k.set_inputs(&[cycle]);
         for (name, want) in expected {
             assert_eq!(&k.pull(name), want, "{engine}: `{name}` at cycle {cycle}");
-            let index = k
-                .output_index(name)
-                .unwrap_or_else(|| panic!("{engine}: no output `{name}`"));
+            let by_position = polydat::kernel::Accessor::bind(&mut *k, &[name])
+                .unwrap_or_else(|e| panic!("{engine}: {e}"))
+                .read_at(0);
             assert_eq!(
-                &k.pull_at(index),
-                want,
+                &by_position, want,
                 "{engine}: `{name}` by index at cycle {cycle}"
             );
         }

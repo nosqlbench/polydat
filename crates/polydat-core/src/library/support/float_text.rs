@@ -63,11 +63,22 @@ const MAX_FAST_PRECISION: usize = POW10.len() - 1;
 
 /// Write `f` exactly as `format!("{f:?}")` does.
 pub fn write_shortest<W: fmt::Write>(f: f64, out: &mut W) -> fmt::Result {
-    if f.is_nan() {
-        return out.write_str("NaN");
-    }
-    if f.is_infinite() {
-        return out.write_str(if f.is_sign_negative() { "-inf" } else { "inf" });
+    write_shortest_or_null(f, || false, out)
+}
+
+/// [`write_shortest`], but `null` for a float JSON has no number for
+/// (NaN, an infinity) when `json` answers true, as [`write_json`]
+/// writes it. `json` is asked only for such a float, so a finite one
+/// costs what it costs [`write_shortest`]: a tile hole passes whether it
+/// stands at a JSON value position, which it reads only then.
+#[inline]
+pub fn write_shortest_or_null<W: fmt::Write>(
+    f: f64,
+    json: impl FnOnce() -> bool,
+    out: &mut W,
+) -> fmt::Result {
+    if !f.is_finite() {
+        return write_non_finite(f, json(), out);
     }
     let mut buf = ryu::Buffer::new();
     let text = buf.format_finite(f);
@@ -167,11 +178,21 @@ pub fn shortest_is_fast(f: f64) -> bool {
 
 /// Write `f` exactly as `format!("{f:.prec$}")` does.
 pub fn write_fixed<W: fmt::Write>(f: f64, prec: usize, out: &mut W) -> fmt::Result {
-    if f.is_nan() {
-        return out.write_str("NaN");
-    }
-    if f.is_infinite() {
-        return out.write_str(if f.is_sign_negative() { "-inf" } else { "inf" });
+    write_fixed_or_null(f, prec, || false, out)
+}
+
+/// [`write_fixed`], but `null` for a float JSON has no number for when
+/// `json` answers true, as [`write_shortest_or_null`] is to
+/// [`write_shortest`]: a precision never applies to `null`.
+#[inline]
+pub fn write_fixed_or_null<W: fmt::Write>(
+    f: f64,
+    prec: usize,
+    json: impl FnOnce() -> bool,
+    out: &mut W,
+) -> fmt::Result {
+    if !f.is_finite() {
+        return write_non_finite(f, json(), out);
     }
     let Some(q) = fixed_scaled(f, prec) else {
         return write!(out, "{f:.prec$}");
@@ -267,6 +288,38 @@ fn layout_fixed(negative: bool, q: u128, prec: usize, buf: &mut [u8; 48]) -> usi
         buf[i] = b'-';
     }
     i
+}
+
+/// The text of a float that is not finite: `null` as JSON
+/// ([`write_json`]), and otherwise as `format!` writes it under any
+/// precision, `NaN`, `inf` or `-inf`. Out of the line of a finite
+/// float's writing.
+#[cold]
+#[inline(never)]
+fn write_non_finite<W: fmt::Write>(f: f64, json: bool, out: &mut W) -> fmt::Result {
+    if json {
+        return write_json(f, out);
+    }
+    out.write_str(if f.is_nan() {
+        "NaN"
+    } else if f.is_sign_negative() {
+        "-inf"
+    } else {
+        "inf"
+    })
+}
+
+/// Write `f` as JSON text: `null` where [`crate::ast::float_json`]
+/// answers `null` (NaN and the infinities, which JSON has no number
+/// for), and otherwise the text [`write_shortest`] writes, `-0.0`
+/// among it. A tile hole at a JSON value position writes a float
+/// through this, under any format.
+pub fn write_json<W: fmt::Write>(f: f64, out: &mut W) -> fmt::Result {
+    if crate::ast::float_json(f).is_null() {
+        out.write_str("null")
+    } else {
+        write_shortest(f, out)
+    }
 }
 
 /// [`write_shortest`] into a new `String`.

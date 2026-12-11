@@ -100,7 +100,117 @@ fn jsonl_rows_carry_typed_values() {
     assert_eq!(second["cycle"], 1);
     assert_eq!(second["f"], 0.5);
     assert_eq!(second["s"], "x1");
-    assert_eq!(second["b"], 1);
+    assert_eq!(second["b"], true);
+}
+
+/// A JSONL row is JSON whatever the floats in it: NaN and the
+/// infinities, which JSON has no number for, are `null`, alone, in a
+/// list, in a JSON value built from them and in a JSON tile, and `-0.0`
+/// and a finite float are their numbers, on every engine
+/// (type_system.md §3.4).
+#[test]
+fn a_negated_zero_is_emitted_as_negative_zero_on_every_engine() {
+    let path = write_temp(
+        "negated-zero",
+        "input cycle: u64\nextern x: f64 = 0.0\nz := -0.0\nn := -x\nf := -4.0\n",
+    );
+    let mut engines = vec!["interpreter", "closures"];
+    if cfg!(feature = "jit") {
+        engines.extend(["native", "pure-native"]);
+    }
+    for engine in engines {
+        let (ok, stdout, stderr) = run_binary(&[
+            "run",
+            path.to_str().unwrap(),
+            "--cycles",
+            "1",
+            "--emit",
+            "jsonl",
+            "--outputs",
+            "z,n,f",
+            "--engine",
+            engine,
+            "-q",
+        ]);
+        assert!(ok, "{engine}: {stderr}");
+        let rows = rows(&stdout);
+        assert_eq!(
+            rows,
+            vec![r#"{"z":-0.0,"n":-0.0,"f":-4.0}"#.to_string()],
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn a_jsonl_row_writes_a_non_finite_float_as_null() {
+    let path = write_temp(
+        "jsonl-floats",
+        "input cycle: u64\nextern x: f64\n\
+         v := vec_scale_f64(str_to_vec_f64(\"[1.0, -1.0, 2.0]\"), x)\n\
+         j := to_json(x)\n\
+         tile t : json := {\"x\": ${x}, \"v\": ${v}}\n",
+    );
+    let number = |f: f64| {
+        serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+    };
+    let mut engines = vec!["interpreter", "closures"];
+    if cfg!(feature = "jit") {
+        engines.extend(["native", "pure-native"]);
+    }
+    for (spelled, x) in [
+        ("nan", f64::NAN),
+        ("inf", f64::INFINITY),
+        ("-inf", f64::NEG_INFINITY),
+        ("-0.0", -0.0),
+        ("1.5", 1.5),
+    ] {
+        let list: Vec<serde_json::Value> = [1.0, -1.0, 2.0].iter().map(|e| number(e * x)).collect();
+        for engine in &engines {
+            let assign = format!("x={spelled}");
+            let (ok, stdout, stderr) = run_binary(&[
+                "run",
+                path.to_str().unwrap(),
+                &assign,
+                "--cycles",
+                "1",
+                "--emit",
+                "jsonl",
+                "--outputs",
+                "x,v,j,t",
+                "--engine",
+                engine,
+                "-q",
+            ]);
+            assert!(ok, "{engine} x={spelled}: {stderr}");
+            let rows = rows(&stdout);
+            assert_eq!(rows.len(), 1, "{engine} x={spelled}: {stdout}");
+            let row: serde_json::Value = serde_json::from_str(&rows[0])
+                .unwrap_or_else(|e| panic!("{engine} x={spelled}: not JSON: {e}: {}", rows[0]));
+            let at = |what: &str| format!("{engine} x={spelled}: {what} in {}", rows[0]);
+            assert_eq!(row["x"], number(x), "{}", at("x"));
+            assert_eq!(
+                row["v"],
+                serde_json::Value::Array(list.clone()),
+                "{}",
+                at("v")
+            );
+            assert_eq!(row["j"], number(x), "{}", at("j"));
+            let tile = row["t"].as_str().unwrap_or_else(|| panic!("{}", at("t")));
+            let doc: serde_json::Value = serde_json::from_str(tile)
+                .unwrap_or_else(|e| panic!("{}: the tile is not JSON: {e}", at("t")));
+            assert_eq!(doc["x"], number(x), "{}", at("the tile's x"));
+            assert_eq!(
+                doc["v"],
+                serde_json::Value::Array(list.clone()),
+                "{}",
+                at("the tile's v")
+            );
+            if x == 0.0 {
+                assert!(rows[0].contains("\"x\":-0.0"), "{}", at("-0.0's sign"));
+            }
+        }
+    }
 }
 
 #[test]

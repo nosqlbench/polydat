@@ -606,10 +606,7 @@ fn __i16_to_json(n: i16) -> Arc<serde_json::Value> {
 
 #[crate::polydat_node(category = Conversions)]
 fn __f16_to_json(f: half::f16) -> Arc<serde_json::Value> {
-    let n = serde_json::Number::from_f64(f.to_f64()).unwrap_or_else(|| {
-        panic!("__f16_to_json: non-finite f16 {f} not representable as JSON number")
-    });
-    Arc::new(serde_json::Value::Number(n))
+    Arc::new(crate::ast::float_json(f.to_f64()))
 }
 
 #[crate::polydat_node(category = Conversions)]

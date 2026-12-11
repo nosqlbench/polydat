@@ -790,6 +790,8 @@ impl JitOp {
         match self {
             JitOp::U64Div2
             | JitOp::U64Mod2
+            | JitOp::I64Div2
+            | JitOp::I64Mod2
             | JitOp::F64Div
             | JitOp::F64Mod
             | JitOp::CheckedAdd
@@ -1371,7 +1373,16 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
         },
         // The named selects are native only between one-slot
         // immediates; any other shape takes the node's kit below.
-        "select" | "select_u64" if wire_types.iter().skip(1).any(|t| t.slot_width() != 1) => {
+        "select_on_u64"
+        | "select_on_bool"
+        | "select_u64_on_u64"
+        | "select_u64_on_bool"
+        | "select_i64_on_u64"
+        | "select_i64_on_bool"
+        | "select_bool_on_u64"
+        | "select_bool_on_bool"
+            if wire_types.iter().skip(1).any(|t| t.slot_width() != 1) =>
+        {
             JitOp::Fallback
         }
         _ if wire_types.iter().any(is_ref) || meta.outs.iter().any(|o| is_ref(&o.typ)) => {
@@ -1503,6 +1514,20 @@ pub enum JitOp {
     U64Shr,
     /// output = !`input[0]`  (unary bitwise NOT)
     U64Not,
+    /// output = `input[0]` / `input[1]` over the signed words (`sdiv`);
+    /// `None` if the divisor is 0, or the dividend `i64::MIN` and the
+    /// divisor `-1`
+    I64Div2,
+    /// output = `input[0]` % `input[1]` over the signed words (`srem`);
+    /// `None` where [`JitOp::I64Div2`] is
+    I64Mod2,
+    /// output = `input[0]` >> `input[1]` over a signed word  (arithmetic)
+    I64Shr,
+    /// output = -`input[0]` over a signed word  (wrapping)
+    I64Neg,
+    /// output = `input[0]` ^ 1: the logical negation of a `bool`, whose
+    /// word is `0` or `1`
+    BoolNot,
 
     // --- Inline binary f64 arithmetic (no extern call) ---
     /// output = input as f64 (integer to float conversion, not bit reinterpret)
@@ -1512,6 +1537,9 @@ pub enum JitOp {
     F64Add,
     /// output = f64(a) - f64(b)
     F64Sub,
+    /// output = -f64(a): the sign bit flipped (`fneg`), so `-0.0` of
+    /// `0.0` and a NaN's sign flipped
+    F64Neg,
     /// output = f64(a) * f64(b)
     F64Mul,
     /// output = f64(a) / f64(b) (0 if b==0)
@@ -1724,6 +1752,16 @@ pub enum JitOp {
     VariadicMin,
     /// Variadic maximum across all inputs (unsigned)
     VariadicMax,
+    /// Variadic minimum across all inputs (signed words)
+    VariadicMinI64,
+    /// Variadic maximum across all inputs (signed words)
+    VariadicMaxI64,
+    /// Variadic minimum across all inputs (f64, `fmin`: NaN-propagating,
+    /// `-0.0` below `0.0`)
+    VariadicMinF64,
+    /// Variadic maximum across all inputs (f64, `fmax`: NaN-propagating,
+    /// `0.0` above `-0.0`)
+    VariadicMaxF64,
     /// Checked unsigned addition: `output[0]` = a.checked_add(b); `None` past `u64::MAX`
     CheckedAdd,
     /// Checked unsigned subtraction: `output[0]` = a.checked_sub(b); `None` below zero
@@ -1961,7 +1999,31 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         "u64_xor" => JitOp::U64Xor,
         "u64_shl" => JitOp::U64Shl,
         "u64_shr" => JitOp::U64Shr,
-        "u64_not" => JitOp::U64Not,
+        // An `i64` is carried as its two's complement word, whose NOT
+        // is the word's.
+        "u64_not" | "i64_not" => JitOp::U64Not,
+        // On two's complement words the wrapping sum, difference and
+        // product, the bitwise operations and the left shift are the
+        // unsigned instructions; the quotient, the remainder and the
+        // right shift have signed ones of their own.
+        "i64_add" => JitOp::U64Add2,
+        "i64_sub" => JitOp::U64Sub2,
+        "i64_mul" => JitOp::U64Mul2,
+        "i64_div" => JitOp::I64Div2,
+        "i64_mod" => JitOp::I64Mod2,
+        "i64_and" => JitOp::U64And,
+        "i64_or" => JitOp::U64Or,
+        "i64_xor" => JitOp::U64Xor,
+        "i64_shl" => JitOp::U64Shl,
+        "i64_shr" => JitOp::I64Shr,
+        "i64_neg" => JitOp::I64Neg,
+        // The logic over `bool`s: on the words `0` and `1` each is the
+        // integer instruction of the same name.
+        "bool_and" => JitOp::U64And,
+        "bool_or" => JitOp::U64Or,
+        "bool_xor" => JitOp::U64Xor,
+        "bool_eq" => JitOp::U64Cmp(ir::condcodes::IntCC::Equal),
+        "bool_not" => JitOp::BoolNot,
 
         // ── Register plane (type_system_alignment.md §3, native tier of §7) ──
         "reg_add_i8" => JitOp::RegBinOp(0, 0),
@@ -2009,6 +2071,7 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
 
         "f64_add" => JitOp::F64Add,
         "f64_sub" => JitOp::F64Sub,
+        "f64_neg" => JitOp::F64Neg,
         "f64_mul" => JitOp::F64Mul,
         "f64_div" => JitOp::F64Div,
         "f64_mod" => JitOp::F64Mod,
@@ -2020,14 +2083,30 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         "u64_le" => JitOp::U64Cmp(ir::condcodes::IntCC::UnsignedLessThanOrEqual),
         "u64_gt" => JitOp::U64Cmp(ir::condcodes::IntCC::UnsignedGreaterThan),
         "u64_ge" => JitOp::U64Cmp(ir::condcodes::IntCC::UnsignedGreaterThanOrEqual),
+        "i64_eq" => JitOp::U64Cmp(ir::condcodes::IntCC::Equal),
+        "i64_ne" => JitOp::U64Cmp(ir::condcodes::IntCC::NotEqual),
+        "i64_lt" => JitOp::U64Cmp(ir::condcodes::IntCC::SignedLessThan),
+        "i64_le" => JitOp::U64Cmp(ir::condcodes::IntCC::SignedLessThanOrEqual),
+        "i64_gt" => JitOp::U64Cmp(ir::condcodes::IntCC::SignedGreaterThan),
+        "i64_ge" => JitOp::U64Cmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual),
         "f64_eq" => JitOp::F64Cmp(ir::condcodes::FloatCC::Equal),
         "f64_ne" => JitOp::F64Cmp(ir::condcodes::FloatCC::NotEqual),
         "f64_lt" => JitOp::F64Cmp(ir::condcodes::FloatCC::LessThan),
         "f64_le" => JitOp::F64Cmp(ir::condcodes::FloatCC::LessThanOrEqual),
         "f64_gt" => JitOp::F64Cmp(ir::condcodes::FloatCC::GreaterThan),
         "f64_ge" => JitOp::F64Cmp(ir::condcodes::FloatCC::GreaterThanOrEqual),
-        "select_u64" | "select" => JitOp::SelectU64,
-        "select_f64" => JitOp::SelectF64,
+        // A `bool` condition is the word `0` or `1`, so both forms of
+        // each select test it against zero alike, and a `bool` or an
+        // `i64` branch is a word as a `u64` one is.
+        "select_u64_on_u64"
+        | "select_u64_on_bool"
+        | "select_i64_on_u64"
+        | "select_i64_on_bool"
+        | "select_bool_on_u64"
+        | "select_bool_on_bool"
+        | "select_on_u64"
+        | "select_on_bool" => JitOp::SelectU64,
+        "select_f64_on_u64" | "select_f64_on_bool" => JitOp::SelectF64,
 
         // ── Wire Arithmetic & Multiples ──────────────────────────
         "div_wire" => JitOp::U64DivWire,
@@ -2041,8 +2120,12 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         // ── Variadics ────────────────────────────────────────────
         "sum" => JitOp::VariadicSum,
         "product" => JitOp::VariadicProduct,
-        "min" => JitOp::VariadicMin,
-        "max" => JitOp::VariadicMax,
+        "min_u64" => JitOp::VariadicMin,
+        "max_u64" => JitOp::VariadicMax,
+        "min_i64" => JitOp::VariadicMinI64,
+        "max_i64" => JitOp::VariadicMaxI64,
+        "min_f64" => JitOp::VariadicMinF64,
+        "max_f64" => JitOp::VariadicMaxF64,
 
         // ── PRNG & Probability ───────────────────────────────────
         "blend" => {
@@ -2379,6 +2462,28 @@ fn units_alone(alone: &[bool], constant: &[bool]) -> (Vec<bool>, Vec<bool>) {
     )
 }
 
+/// The units of `plan` as the code holds them: a compile-constant
+/// step's unit is empty. The build folds such a step and seeds its
+/// slots (`JitCore::fold_constants`), and no run list holds its unit
+/// (`ConePlan`), so its code would never run; left out, it neither
+/// makes the code fallible nor ties a kit to it, and a read of a
+/// constant output runs no catch it cannot need.
+fn units_run(plan: &crate::compile::fusion_units::UnitPlan, constant: &[bool]) -> Vec<Vec<usize>> {
+    plan.units
+        .iter()
+        .map(|members| {
+            if members
+                .iter()
+                .all(|&s| constant.get(s).copied().unwrap_or(false))
+            {
+                Vec::new()
+            } else {
+                members.clone()
+            }
+        })
+        .collect()
+}
+
 /// Per input slot, the units that read it, directly or not, from the
 /// same per-step lists.
 fn unit_dependents(
@@ -2427,7 +2532,8 @@ pub(crate) fn compile_jit_raw_with(
         &volatile,
         &externs.unset_read_slots(),
     );
-    let (_, entry, code) = compile_jit_impl(&steps, Some(&plan.units), Some(total_slots))?;
+    let emitted = units_run(&plan, &constant);
+    let (_, entry, code) = compile_jit_impl(&steps, Some(&emitted), Some(total_slots))?;
     let cones = super::kernels::ConePlan::new(
         &steps,
         total_slots,
@@ -2495,7 +2601,8 @@ pub(crate) fn compile_jit_push_pull(
         &volatile,
         &externs.unset_read_slots(),
     );
-    let (_, entry, code) = compile_jit_impl(&steps, Some(&plan.units), Some(total_slots))?;
+    let emitted = units_run(&plan, &constant);
+    let (_, entry, code) = compile_jit_impl(&steps, Some(&emitted), Some(total_slots))?;
     let step_outs: Vec<&[usize]> = steps.iter().map(|(_, _, o)| o.as_slice()).collect();
     let slot_provenance =
         crate::compile::slot_provenance(coord_count, buffer_len, &step_outs, &input_dependents);
@@ -3128,7 +3235,9 @@ fn compile_jit_module(
         // Whether a step's dedicated operation may answer `None` and
         // leave the code there; the dispatched form then says where it
         // left, as the straight form always does.
-        let leaves = steps.iter().any(|(op, _, _)| op.leaves_on_none());
+        // Over the steps the code holds: a dispatched unit may be
+        // empty (`units_run`).
+        let leaves = held_steps(steps, dispatch).any(|(op, _, _)| op.leaves_on_none());
         if dispatch.is_some() {
             sig.params.push(AbiParam::new(types::I64)); // unit list ptr
             sig.params.push(AbiParam::new(types::I64)); // unit count
@@ -3846,6 +3955,46 @@ fn compile_jit_module(
                             let result = builder.ins().bnot(a);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
+                        JitOp::I64Div2 | JitOp::I64Mod2 => {
+                            // A zero divisor, and `i64::MIN` by `-1`, whose
+                            // quotient is past `i64::MAX`, have no answer:
+                            // `None`, tested before `sdiv` and `srem`, which
+                            // trap on both.
+                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
+                            let is_zero = builder.ins().icmp_imm(ir::condcodes::IntCC::Equal, b, 0);
+                            let is_min =
+                                builder
+                                    .ins()
+                                    .icmp_imm(ir::condcodes::IntCC::Equal, a, i64::MIN);
+                            let is_neg_one =
+                                builder.ins().icmp_imm(ir::condcodes::IntCC::Equal, b, -1);
+                            let overflows = builder.ins().band(is_min, is_neg_one);
+                            let no_answer = builder.ins().bor(is_zero, overflows);
+                            exit_on_none(&mut builder, no_answer, step_idx);
+                            let result = if matches!(jit_op, JitOp::I64Div2) {
+                                builder.ins().sdiv(a, b)
+                            } else {
+                                builder.ins().srem(a, b)
+                            };
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
+                        }
+                        JitOp::I64Shr => {
+                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
+                            let result = builder.ins().sshr(a, b);
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
+                        }
+                        JitOp::I64Neg => {
+                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let result = builder.ins().ineg(a);
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
+                        }
+                        JitOp::BoolNot => {
+                            let a = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let result = builder.ins().bxor_imm(a, 1);
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], result);
+                        }
 
                         // Inline binary f64 arithmetic — pure Cranelift, no extern call
                         JitOp::F64Add => {
@@ -3858,6 +4007,11 @@ fn compile_jit_module(
                             let a = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
                             let b = load_slot_f64(&mut builder, buffer_ptr, input_slots[1]);
                             let result = builder.ins().fsub(a, b);
+                            store_slot_f64(&mut builder, buffer_ptr, output_slots[0], result);
+                        }
+                        JitOp::F64Neg => {
+                            let a = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
+                            let result = builder.ins().fneg(a);
                             store_slot_f64(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::F64Mul => {
@@ -4357,6 +4511,48 @@ fn compile_jit_module(
                                 store_slot(&mut builder, buffer_ptr, output_slots[0], acc);
                             }
                         }
+                        JitOp::VariadicMinI64 | JitOp::VariadicMaxI64 => {
+                            // The signed fold over the words; no inputs
+                            // (a host's node only) is the fold's start,
+                            // as the body's.
+                            let (cc, start) = if matches!(jit_op, JitOp::VariadicMinI64) {
+                                (ir::condcodes::IntCC::SignedLessThan, i64::MAX)
+                            } else {
+                                (ir::condcodes::IntCC::SignedGreaterThan, i64::MIN)
+                            };
+                            let mut acc = match input_slots.first() {
+                                Some(&slot) => load_slot(&mut builder, buffer_ptr, slot),
+                                None => builder.ins().iconst(types::I64, start),
+                            };
+                            for &slot in input_slots.iter().skip(1) {
+                                let v = load_slot(&mut builder, buffer_ptr, slot);
+                                let cmp = builder.ins().icmp(cc, v, acc);
+                                acc = builder.ins().select(cmp, v, acc);
+                            }
+                            store_slot(&mut builder, buffer_ptr, output_slots[0], acc);
+                        }
+                        JitOp::VariadicMinF64 | JitOp::VariadicMaxF64 => {
+                            // `fmin` / `fmax` are IEEE 754 `minimum` /
+                            // `maximum`, as the body's fold is.
+                            let min = matches!(jit_op, JitOp::VariadicMinF64);
+                            let mut acc = match input_slots.first() {
+                                Some(&slot) => load_slot_f64(&mut builder, buffer_ptr, slot),
+                                None => builder.ins().f64const(if min {
+                                    f64::INFINITY
+                                } else {
+                                    f64::NEG_INFINITY
+                                }),
+                            };
+                            for &slot in input_slots.iter().skip(1) {
+                                let v = load_slot_f64(&mut builder, buffer_ptr, slot);
+                                acc = if min {
+                                    builder.ins().fmin(acc, v)
+                                } else {
+                                    builder.ins().fmax(acc, v)
+                                };
+                            }
+                            store_slot_f64(&mut builder, buffer_ptr, output_slots[0], acc);
+                        }
 
                         JitOp::CeilToMultiple | JitOp::MultiplesAtLeast => {
                             // A multiple of zero covers nothing: the answer is
@@ -4724,7 +4920,7 @@ fn compile_jit_module(
     // The kits the code calls, kept alive beside it.
     let kits: Vec<SlotKitRef> = functions
         .iter()
-        .flat_map(|(steps, _)| steps.iter())
+        .flat_map(|&(steps, dispatch)| held_steps(steps, dispatch))
         .filter_map(|(op, _, _)| op.slot_kit().cloned())
         .collect();
     let any_fallible = defined.iter().any(|&(_, f)| f);
@@ -4733,10 +4929,22 @@ fn compile_jit_module(
     // aside is the one way it stops before its end without failing.
     let leaves = functions
         .iter()
-        .flat_map(|(steps, _)| steps.iter())
+        .flat_map(|&(steps, dispatch)| held_steps(steps, dispatch))
         .any(|(op, _, _)| op.leaves_on_none());
     let code = super::kernels::JitCode::new(module, kits, any_fallible, leaves);
     Ok((entries, code))
+}
+
+/// The steps a function's code holds: every step of `steps` in the
+/// straight form, and the members of the units in the dispatched one.
+fn held_steps<'a>(
+    steps: &'a [(JitOp, Vec<usize>, Vec<usize>)],
+    dispatch: Option<&'a [Vec<usize>]>,
+) -> Box<dyn Iterator<Item = &'a (JitOp, Vec<usize>, Vec<usize>)> + 'a> {
+    match dispatch {
+        Some(units) => Box::new(units.iter().flatten().map(move |&i| &steps[i])),
+        None => Box::new(steps.iter()),
+    }
 }
 
 // ── Buffer slot helpers ────────────────────────────────────
@@ -5273,6 +5481,48 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "{}", missing.join("\n"));
+    }
+
+    /// The pure native code holds no compile-constant step
+    /// (`units_run`): the build folds it, and no run runs it. So a
+    /// program whose one helper call is a constant's runs its code bare,
+    /// with no catch, as one with no helper call does; the same step
+    /// run per cycle puts the code under the catch.
+    #[test]
+    fn a_constant_step_leaves_the_code_bare() {
+        let build = |constant: bool| {
+            let steps = vec![
+                (JitOp::Hash, vec![0], vec![1]),
+                (JitOp::Identity, vec![0], vec![2]),
+            ];
+            let mut output_map = HashMap::new();
+            output_map.insert("h".into(), 1);
+            output_map.insert("out".into(), 2);
+            compile_jit_raw_with(
+                1,
+                3,
+                steps,
+                output_map,
+                Vec::new(),
+                Vec::new(),
+                crate::compile::externs::Externs::coordinates_only(1),
+                super::super::kernels::ScratchPlan::default(),
+                Vec::new(),
+                vec![false, false],
+                vec![constant, false],
+            )
+            .unwrap()
+        };
+        let folded = build(true);
+        assert!(matches!(
+            folded.core.run,
+            super::super::kernels::NativeRun::Bare
+        ));
+        let per_cycle = build(false);
+        assert!(matches!(
+            per_cycle.core.run,
+            super::super::kernels::NativeRun::Caught
+        ));
     }
 
     #[test]

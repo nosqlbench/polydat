@@ -65,6 +65,12 @@ pub fn header(format: EmitFormat, names: &[&str]) -> Option<String> {
 }
 
 /// Render one row without touching the buffer.
+///
+/// A `jsonl` row is a JSON object of each value's JSON projection
+/// (`Value::to_json_value`), where a float JSON has no number for (NaN,
+/// `inf`, `-inf`) is `null`, alone or in a list (`ast::float_json`). A
+/// `map`, `csv` or `text` row writes each value's text, where such a
+/// float is `NaN`, `inf` or `-inf`.
 pub fn render_row(format: EmitFormat, names: &[&str], values: &[Value]) -> String {
     match format {
         EmitFormat::Text => values
@@ -169,6 +175,32 @@ mod tests {
         assert_eq!(
             render_row(EmitFormat::Jsonl, &["a", "b"], &vals),
             r#"{"a":7,"b":1.5}"#
+        );
+    }
+
+    /// A `jsonl` row writes a float JSON has no number for as `null`,
+    /// alone and in a list, and `-0.0` as its number; the text formats
+    /// write the float's text.
+    #[test]
+    fn a_jsonl_row_writes_a_non_finite_float_as_null() {
+        let list = Value::VecF32(polydat::ast::SliceArc::from_vec(vec![f32::NAN, -0.0, 2.5]));
+        let vals = [
+            Value::F64(f64::NAN),
+            Value::F64(f64::INFINITY),
+            Value::F64(f64::NEG_INFINITY),
+            Value::F64(-0.0),
+            list,
+        ];
+        let names = ["n", "p", "m", "z", "v"];
+        let row = render_row(EmitFormat::Jsonl, &names, &vals);
+        assert_eq!(
+            row,
+            r#"{"n":null,"p":null,"m":null,"z":-0.0,"v":[null,-0.0,2.5]}"#
+        );
+        serde_json::from_str::<serde_json::Value>(&row).expect("a JSONL row is JSON");
+        assert_eq!(
+            render_row(EmitFormat::Csv, &names[..4], &vals[..4]),
+            "NaN,inf,-inf,-0.0"
         );
     }
 

@@ -52,8 +52,8 @@ impl Metadata for PolydatKernel {
 
 impl Dataflow for PolydatKernel {
     #[inline]
-    fn get_wire_idx(&self, idx: usize) -> Value {
-        self.state_ref().get_input(idx)
+    fn get_wire<W: crate::kernel::WireKey>(&self, key: W) -> Option<Value> {
+        key.resolve(self).map(|idx| self.state_ref().get_input(idx))
     }
 }
 
@@ -217,31 +217,8 @@ impl crate::kernel::Kernel for PolydatKernel {
         let idx = self.program().find_input(name)?;
         Some(self.state_ref().get_input(idx))
     }
-    fn input_index(&self, name: &str) -> Option<usize> {
-        self.program().find_input(name)
-    }
-    fn set_input_at(
-        &mut self,
-        index: usize,
-        value: Value,
-    ) -> Result<(), crate::kernel::WriteError> {
-        PolydatKernel::set_input_at(self, index, value)
-    }
-    fn output_index(&self, name: &str) -> Option<usize> {
-        self.program().output_index(name)
-    }
     fn const_inits(&self) -> &[crate::kernel::ConstInit] {
         self.program().const_inits()
-    }
-    fn init_input_at(
-        &mut self,
-        index: usize,
-        value: Value,
-    ) -> Result<(), crate::kernel::WriteError> {
-        PolydatKernel::init_input_at(self, index, value)
-    }
-    fn pull_at(&mut self, index: usize) -> Value {
-        PolydatKernel::pull_ref_at(self, index).clone()
     }
     fn traversals(&self) -> &[crate::dsl::traversal::Traversal] {
         self.program().traversals()
@@ -383,16 +360,6 @@ impl crate::kernel::Kernel for PolydatKernel {
     fn coord_count(&self) -> usize {
         self.program().coord_count()
     }
-    fn input_value_at(&self, index: usize) -> Option<Value> {
-        (index < self.state_ref().core.inputs.len())
-            .then(|| self.state_ref().read_input_value(index))
-    }
-    fn input_default_at(&self, index: usize) -> Option<Value> {
-        self.program().input_default_by_idx(index).cloned()
-    }
-    fn input_is_cell_bound(&self, index: usize) -> bool {
-        self.state_ref().shared_cell(index).is_some()
-    }
     /// A put of each extern's default, whatever the extern holds, as on
     /// every engine; a const's slot is fixed until `init` and is left as
     /// it is, and so is a slot bound to a cell.
@@ -428,6 +395,41 @@ impl crate::kernel::Kernel for PolydatKernel {
 }
 
 impl crate::kernel::KernelInternals for PolydatKernel {
+    fn input_index(&self, _: crate::kernel::Seal, name: &str) -> Option<usize> {
+        self.program().find_input(name)
+    }
+    fn output_index(&self, _: crate::kernel::Seal, name: &str) -> Option<usize> {
+        self.program().output_index(name)
+    }
+    fn set_input_at(
+        &mut self,
+        _: crate::kernel::Seal,
+        index: usize,
+        value: Value,
+    ) -> Result<(), crate::kernel::WriteError> {
+        PolydatKernel::set_input_at(self, index, value)
+    }
+    fn init_input_at(
+        &mut self,
+        _: crate::kernel::Seal,
+        index: usize,
+        value: Value,
+    ) -> Result<(), crate::kernel::WriteError> {
+        PolydatKernel::init_input_at(self, index, value)
+    }
+    fn pull_at(&mut self, _: crate::kernel::Seal, index: usize) -> Value {
+        PolydatKernel::pull_ref_at(self, index).clone()
+    }
+    fn input_value_at(&self, _: crate::kernel::Seal, index: usize) -> Option<Value> {
+        (index < self.state_ref().core.inputs.len())
+            .then(|| self.state_ref().read_input_value(index))
+    }
+    fn input_default_at(&self, _: crate::kernel::Seal, index: usize) -> Option<Value> {
+        self.program().input_default_by_idx(index).cloned()
+    }
+    fn input_is_cell_bound_at(&self, _: crate::kernel::Seal, index: usize) -> bool {
+        self.state_ref().shared_cell(index).is_some()
+    }
     fn plan_put(
         &self,
         _: crate::kernel::Seal,
@@ -560,13 +562,12 @@ mod tests {
     use super::*;
     use crate::dsl::compile::compile_polydat_interpreter;
 
-    /// Indexed wire access reads what the coordinates were set to.
+    /// A coordinate's wire reads what the coordinates were set to.
     #[test]
-    fn dataflow_indexed_get() {
+    fn dataflow_coordinate_get() {
         let mut k = compile_polydat_interpreter("input cycle: u64\nconst x := 7\n").unwrap();
-        // cycle is index 0
         k.set_inputs(&[42]);
-        assert_eq!(k.get_wire(0_usize), Some(Value::U64(42)));
+        assert_eq!(k.get_wire("cycle"), Some(Value::U64(42)));
     }
 
     /// Named wire access resolves through metadata.

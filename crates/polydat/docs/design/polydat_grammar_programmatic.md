@@ -517,12 +517,15 @@ compiled once; each evaluation afterwards is a pull.
   `TypeMismatch` for a value that does not convert to the input's type.
 - `eval()` pulls the output and returns its value.
 - `is_true()` pulls the output and reads it as a truth value by the
-  rule a tile's branch is decided by ([polytile.md](polytile.md) §5.8):
+  language's one truth rule ([polydat_grammar.md](polydat_grammar.md)
+  §7.2), the rule `if(…)`, `&&`, `||`, a predicate and a tile's branch
+  ([polytile.md](polytile.md) §5.8) are decided by, reading an `f32`
+  or `f16` output as the number it holds:
   `None`, `false`, a zero number of any width, `""`, `"0"`, `"false"`,
   and an empty byte string, JSON array, JSON object or vector are false,
   a JSON value is read as the value it holds, and every other value is
-  true. Comparisons and `&&`/`||` produce `u64` `0` or `1`, which this
-  reads directly.
+  true. Comparisons and `&&`/`||` produce a `bool`, which this reads
+  directly.
 - `kernel()` is the subscope's kernel, for a host that writes a batch of
   inputs through the `Kernel` trait.
 

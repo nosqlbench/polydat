@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Library Catalog
-timestamp: 2026-09-28
+timestamp: 2026-12-11
 description: What a node is, the authoring contract, cost classes, and why the node registry is open.
 tags: [library]
 ---
@@ -153,6 +153,32 @@ values through the same typed slot ABI.
 
 ## Node design notes
 
+### Truth-valued nodes answer `bool`
+
+A node whose answer is yes or no answers a `bool`, as a comparison
+does: `vec_contains_<t>`, `vec_set_eq_<t>` and `vec_eq_<t>` for every
+carrier and `str`, `regex_match` and `pattern_match`, `truth`,
+`admitted_rows_contain`, `coin_flip`, `random_bool`, `fair_coin`,
+`unfair_coin`, `n_of`, and `is_stable`'s `stable` output. A `bool` is
+carried as the word `0` or `1`, so native code runs each as it ran an
+integer answer, and it reads as written wherever a truth is read:
+`!vec_contains_i32(v, x)` is the logical negation (`bool_not`), `&&`
+and `||` combine it with no reading of its truth first, `if(…)` and
+the library's `select` take it as their condition in their `bool` form,
+and `if(c, a, b)` over two of them is a `bool` (`select_bool`). Where a
+number is wanted it is `1` or `0`, through the catalog's exact widening
+([Type System](type_system.md) §1.4): `vec_contains_i32(v, x) + 1`,
+`sum` over coins. Written out it is `true` or `false`.
+
+A count or a position is an integer, not a truth value, even where it
+is often `0` or `1`: `vec_len_<t>`, `vec_position_<t>`,
+`vec_count_below_<t>`, `vec_intersect_count_<t>`, `array_len`,
+`emit_row`'s count. A node that asserts a condition and passes its
+input through (`is_positive`, `in_range`, `is_one_of`, `matches`,
+`required`) answers its input, not the outcome of the check, and
+`chance` answers an `f64` `0.0` or `1.0` by design. A new node whose
+answer is yes or no returns `bool` from its `#[polydat_node]` body.
+
 ### Branched dispatch and structured-body assertions
 
 `pick` and `exactly_one_value` back the runtime-feature-detection
@@ -259,28 +285,91 @@ the JSON representation.
 
 ### Vector identity and facet ordinal lists
 
-`vec_eq_<t>(a, b)` exists for every vector carrier: `vec_eq_f16`,
-`vec_eq_f32`, `vec_eq_f64`, `vec_eq_i8`, `vec_eq_i16`, `vec_eq_i32`,
-and `vec_eq_i64`. Each returns a `bool` that is `true` when the two
-vectors have the same length and every element pair is identical. A
-float element is compared by its bits, so `-0.0` and `0.0` differ and a
-NaN equals a NaN with the same bits and differs from a NaN with another
-payload; an integer element is compared by value. A length mismatch is
-`false`, and two empty vectors are equal. Order and repetition count,
+`vec_eq_<t>(a, b)` exists for every vector carrier and for a list of
+strings: `vec_eq_f16`, `vec_eq_f32`, `vec_eq_f64`, `vec_eq_i8`,
+`vec_eq_i16`, `vec_eq_i32`, `vec_eq_i64` and `vec_eq_str`. Each returns a `bool` that is `true` when the two
+vectors have the same length and every element pair is equal. A float
+element is compared as an IEEE number, as `f64_eq` compares it, so
+`-0.0` equals `0.0` and a NaN equals nothing, so a vector holding one
+equals no vector, itself included; an integer element is compared by
+value. A length mismatch is `false`, and two empty vectors are equal. Order and repetition count,
 which distinguishes `vec_eq_i32` from `vec_set_eq_i32`. None of them has
 a native lowering: each runs its kit on the closure tier and from native
 code.
 
-`vec_len_<t>(v)` and `vec_at_<t>(v, i)` exist for every vector carrier,
-as `vec_eq_<t>` does. They read a vector as a list: how many elements,
-and what one holds. An integer element comes out as an `i64` and a
-float one as an `f64`, both exactly, so two float elements equal as
-stored compare equal through `f64_eq`, which is how a ground-truth
-audit tests two stored neighbor distances for a tie. Past the end the
-element is `0`, or `0.0` for a float carrier. `str_to_vec_f32(s)` puts
+Every list family exists for every vector carrier, as `vec_eq_<t>`
+does, `<t>` one of `i8`, `i16`, `i32`, `i64`, `f16`, `f32` and `f64`:
+`vec_len_<t>(v)`, `vec_at_<t>(v, i)`, `vec_min_<t>(v)`,
+`vec_max_<t>(v)`, `vec_contains_<t>(v, x)`, `vec_position_<t>(v, x)`,
+`vec_count_below_<t>(v, x)`, `vec_intersect_count_<t>(a, b)` and
+`vec_set_eq_<t>(a, b)`. They read a vector as a list: how many
+elements, what one holds, the least and the greatest, whether and
+where a value appears, how many are below it, and how two lists
+compare as sets. Whether a value appears (`vec_contains_<t>`) and
+whether two lists hold one set (`vec_set_eq_<t>`) are `bool`s, as
+`vec_eq_<t>` is; a count and a position are `u64`s. An integer element comes out as an `i64` and a float
+one as an `f64`, both exactly, and the value `x` asked about is of that
+type, so two float elements equal as stored compare equal through
+`f64_eq`, which is how a ground-truth audit tests two stored neighbor
+distances for a tie. An integer `x` the carrier cannot hold is in no
+list of it, never wrapped into the carrier's range.
+
+Integer elements compare as integers, and float elements as IEEE
+numbers, as `f64_eq` and `f64_lt` compare them: a NaN equals nothing,
+itself included, and is below nothing, and `-0.0` equals `0.0`. So a
+NaN is never found (`vec_contains` is `false` and `vec_position` the
+length), is counted in no intersection, and makes a list set-equal to
+no list, itself included, while `-0.0` and `0.0` are one value to
+`vec_contains`, `vec_position`, `vec_intersect_count` and
+`vec_set_eq`, and neither is below the other. `vec_min` and `vec_max`
+order as IEEE 754-2019 `minimum` and `maximum` do: a NaN element is the
+answer, and `-0.0` is below `0.0`. `vec_eq` compares element by
+element in the same way: a list holding a NaN equals no list, and
+`[-0.0]` equals `[0.0]`.
+
+A value that does not exist is `None` ([None Semantics](none_semantics.md),
+"Nodes that answer None"): `vec_at` past the end, and `vec_min` and
+`vec_max` of an empty list. A count of nothing is a real `0`, and
+`vec_position` of a value not in the list is the list's length. Each
+family is one definition, `list_nodes!` in
+`polydat-nodes/src/vector_set.rs`, instantiated per carrier, and every
+node runs its kit, in native code on the engines that have it.
+
+A list of strings (`vec_str`, [Type System](type_system.md) §1.7.1)
+has every family too, `<t>` = `str`: `vec_len_str`, `vec_at_str`,
+`vec_min_str`, `vec_max_str`, `vec_contains_str`, `vec_position_str`,
+`vec_count_below_str`, `vec_intersect_count_str`, `vec_set_eq_str`
+and `vec_eq_str`, written beside `list_nodes!` since an element is a
+shared string rather than a number. An element comes out as a `str`,
+shared with the list, and the value `x` asked about is a `str`. Two
+strings are equal when their bytes are and order by their bytes, as
+Rust's `str` orders them (`"B"` is below `"a"`, and `"a"` below
+`"ab"`), so `vec_min_str` and `vec_max_str` are the first and last in
+that order and `vec_count_below_str` counts the strings before `x` in
+it. No string is equal to nothing, so a list is set-equal to itself.
+The `None` rules are the lanes': `vec_at_str` past the end, and
+`vec_min_str` and `vec_max_str` of an empty list, are `None`, and each
+runs its kit in native code, answering `None` through it as its
+siblings do.
+
+`body_column_<t>(body, column)` reads one column of a JSON result body
+onto a wire of every vector carrier, and `body_column_str` reads a text
+column onto a `vec_str` wire, the list of strings the `vec_*_str`
+nodes read. A row set, a `{ "rows": [...] }` envelope and a single row
+object are read alike. An integer column takes integers in the
+carrier's range and text that parses as one; a float column takes
+finite numbers and text that parses as one, narrowed to the nearest
+value of the carrier and refused outside its finite range; a text
+column takes strings only. The column is `None` for a body that is not
+JSON or of no row shape, and when any row's value is absent, `null` or
+not of the type, never a list short one entry; a body with no rows has
+the empty column. There is no bool column, having no carrier;
+`json_field` reads one row's value. `str_to_vec_f32(s)` puts
 a JSON array of numbers onto a `vec_f32` wire, as `str_to_vec_f64`,
 `str_to_vec_i32` and `str_to_vec_i64` do for theirs; each element is
-the f32 nearest the f64 its text parses as.
+the f32 nearest the f64 its text parses as. `str_to_vec_str(s)` puts a
+JSON array of strings onto a `vec_str` wire, the text a `vec_str` is
+written as, and fails by name on an element that is not a string.
 
 The vector operations `vec_add`, `vec_scale`, `vec_norm`, `vec_dot`,
 `vec_l2`, `vec_cosine` and `vec_distance` are each an f32 and an f64
@@ -316,6 +405,27 @@ no registered function has and `#[polydat_node]` refuses.
 `unlisted_overloads()` names those, and a host checks that it is
 empty. A host submits an overload with `Overload::new(name, forms)`
 and `OverloadForm::new(wires, func)`, both `const`.
+
+`min` and `max` are variadic overloads (`Overload::variadic(name,
+forms)`): each form lists one wire type, which every argument takes,
+`min_u64` over `u64`, `min_i64` over `i64`, `min_f64` over `f64`, and
+the same for `max`. A variadic overload resolves by its arguments'
+family, the rule an operator follows
+([polydat_grammar.md](polydat_grammar.md) §6.2), for a program's call
+and a host's call by name alike (`Overload::resolve`, `resolve_call`
+and `build_node` read the one rule): the form typed `u64` over unsigned
+integers and `bool`s, `i64` over integers `i64` holds with one signed,
+`f64` beside a float. A `u64` beside a signed integer and a 128-bit
+integer are refused, in the words a program's call is refused with
+(`` `min(u64, i64)` is over a u64 and an i64, and no integer type holds
+every value of both ``), rather than widened to `f64`; `resolve` and
+`resolve_call` answer a `Result` for it. A program's call also reads a
+`u64` constant `i64` holds as signed, which a host's wire types cannot
+say. A program's own module named `min` or `max` takes its calls, and
+is typed as the module declares its output. Every form has a
+native lowering: the unsigned and signed folds compare words, and the
+`f64` folds are `fmin` and `fmax`, IEEE 754 `minimum` and `maximum`, as
+the bodies are.
 
 The first three answer the textbook quantity: `vec_dot` is `a·b`,
 `vec_l2` is `|a − b|`, and `vec_cosine` is the similarity `cos θ`, `0.0`
@@ -495,10 +605,24 @@ node through a module's parameter, or was handed to `build_node` by a
 host. Nothing after this check reads a constant of the wrong kind: the
 `ConstArg` accessors (`as_u64`, `as_f64`, `as_bool`, `as_str`) answer
 `None` for one, a validator reads its parameters with `const_or`, and a
-`#[polydat_node]` is built from the typed value or not at all. A
-`const` binding is a name, not a literal, and a constant parameter
-refuses it (`<function>: <param> expects <type>, got `<name>`, which is
-not a literal`).
+`#[polydat_node]` is built from the typed value or not at all.
+
+A constant parameter also takes a `const` binding, or any expression of
+literals, library calls and such consts, whose value is known when the
+program is built: the compiler replaces it by the literal of that value
+before the factory sees it, so the factory checks it by kind, by
+constraint and in `validate` exactly as it checks the literal, with the
+same messages (`const z := 0` then `hash_range(x, z)` is
+`bad constant hash_range: max must be non-zero`). A `bool` value is `1`
+or `0` for a `bool` parameter and refused for any other
+(`<param> expects u64, got bool true`). An expression whose value is
+not known when the program is built is refused before the factory runs,
+naming what it reads and why: `<function>: <param> expects <type>, got
+`<expr>`, which is not known when the program is built: it reads the
+extern `e` through the const `p`, whose value is set when the kernel is
+initialized`, and likewise for an input, a binding that is not a
+`const`, and a module call. Through a module the same holds for the
+caller's consts and for the module body's own.
 
 A parameter then declares one constraint with
 `#[constraint(<variant>)]`, which names a variant of `ConstConstraint`
@@ -584,6 +708,18 @@ registration works identically: a host crate declares
 `#[polydat_node]` functions in its own source and its nodes appear in
 the Polydat registry at link time.
 
+A family of nodes that differ only in the carrier they read, named
+`<family>_<t>`, is one definition: a `macro_rules!` that writes one
+`#[polydat_node]` function per carrier through `paste`, with the
+function name pasted from the family and the carrier, and its first
+doc line written as `#[doc = "…" $t "…"]`, which `paste` joins into
+one literal, so each node registers a description that names it. The
+body calls a helper generic over the element type, so the behavior is
+written once. `list_nodes!` (`polydat-nodes/src/vector_set.rs`),
+`body_column_nodes!` (`polydat-core/src/library/json.rs`) and the
+conversion adapters (`polydat-core/src/library/polyfill_complete.rs`)
+are written this way.
+
 ### Shapes
 
 **Argument kinds** (`crates/polydat-derive/src/lib.rs`, `ArgKind` and
@@ -602,6 +738,7 @@ the kit plans):
 | `Value` | A polymorphic wire whose port type is resolved at construction; with a `Value` return the output type is `SameAsInput`. A `Value` argument a `Value` return does not hand on is an untyped reader (`Port::untyped_reader`): an `f32` or `f16` reaches it widened to `f64` ([Type System](type_system.md) §2.3). |
 | `DeclaredValue` | The same polymorphic wire, handed to the body with the port type the node was built with for it (`derive_support::DeclaredValue`: `value()`, `into_value()`, `declared_type()`, `port_type()`, `to_display_string()`, and a `Debug` form by that type). Its port is never an untyped reader, so the body reads the value as its type carries it, an `f32` as its bit pattern, and decodes it by the declared type: `type_of`, `debug_repr`, `inspect` and the `log_*` nodes. `same_type(...)` may name it, and the first one is what a `Value` return hands on. |
 | `&[T]` (one argument), two `&[T]` arguments | A variadic wire list (`Arity::VariadicWires`), or split halves; element types `u64`, `bool`, `&str`, `String`, `Value`. |
+| `Variadic<'_, i64>`, `Variadic<'_, f64>` | A variadic wire list of signed integers or floats, one `i64` or `f64` port per argument, which the body reads as a slice (`derive_support::Variadic`, `Deref<Target = [T]>`). The wrapper is the spelling because `&[i64]` and `&[f64]` are the `vec_i64` and `vec_f64` vector wires. A compiled step hands the body the slot words themselves, read as the element in place (`derive_support::words_as_i64`, `words_as_f64`), as a `&[u64]` run is the words: no list is built per call, on the closure tier (its `compiled_u64` closure) or in the kit. `min_i64` and `min_f64` are written so. |
 | `Option<T>` | A carrier that may be `None` on the interpreter; a compiled slot never carries `None`, so the closure reads `Some` and the kernel's `None` mask skips the step (see [Compiled By-Reference Slots](compiled_handles.md) §5). |
 | `Ext<T>` | A host-defined value carried opaquely as `Value::Ext`. |
 | `Config<T>` | A carrier declared a configuration wire (`WIRE_COST = Config`). |
@@ -630,8 +767,9 @@ argument, and each refusal has a case under `tests/ui/fail/`.
    half to the second, and `variadic_min` counts pairs, so the
    registry's `min_wires` is twice it. The build refuses a call with
    fewer than `variadic_min`, naming the function, the minimum and the
-   count: `min` and `max` declare `variadic_min = 1`, since the least
-   or greatest of no values does not exist, and `min()` is refused.
+   count: every form of `min` and `max` declares `variadic_min = 1`,
+   since the least or greatest of no values does not exist, and
+   `min()` is refused.
    `fn pick(selectors: &[bool], values: &[Value]) -> Value` with
    `variadic_min = 1` takes `pick(b0, b1, v0, v1)` and needs at least
    two wires.
@@ -761,9 +899,12 @@ form on the compiled engines is derived from the signature, in this
 order:
 
 - **The u64 kit** (`compiled_u64`) covers a node whose every argument
-  and return is an immediate: carriers, consts, and a `&[u64]`
-  variadic; a tuple return of such elements; no setup argument; not
-  fallible.
+  and return is an immediate: carriers, consts, and a variadic of
+  whole words (`&[u64]`, `Variadic<'_, i64>`, `Variadic<'_, f64>`),
+  read in place from the slots; a tuple return of such elements; no
+  setup argument; not fallible. The slot kit reads such a variadic in
+  place as well, and copies only a `bool` or string variadic into a
+  list per call.
 - **The slot kit** (`compiled_slot(wire_types)`) covers every other
   node whose shape it can read: carriers of one or two slots, typed
   slices, `&str` or owned strings, `&[u8]` or owned byte strings, JSON

@@ -15,7 +15,7 @@
 
 use polydat::ast::Value;
 use polydat::dsl::compile::compile_polydat_with;
-use polydat::kernel::interp::{KernelLookup, Lookup};
+use polydat::kernel::interp::KernelLookup;
 use polydat::kernel::subcontext::{
     BodyFragment, Child, RootMarker, ScopeModule, SourceContext, SubcontextBuilder,
 };
@@ -118,9 +118,8 @@ fn a_scope_tree_answers_alike_on_every_engine_pair() {
             );
 
             // A reset puts externs back and leaves coordinates alone.
-            let retries = fiber.input_index("retries").expect("declared");
-            fiber
-                .set_input_at(retries, Value::U64(9))
+            polydat::kernel::Assigner::bind(fiber.as_mut(), &[], &[], &["retries"])
+                .and_then(|mut extern_| extern_.set_at(0, Value::U64(9)))
                 .unwrap_or_else(|e| panic!("{pair}: {e}"));
             assert_eq!(
                 fiber.pull("tries"),
@@ -128,7 +127,7 @@ fn a_scope_tree_answers_alike_on_every_engine_pair() {
                 "{pair}: after the write"
             );
             fiber.reset_inputs();
-            assert_eq!(fiber.input_value_at(retries), Some(Value::U64(2)), "{pair}");
+            assert_eq!(fiber.input_value("retries"), Some(Value::U64(2)), "{pair}");
             // The reset clears `mode`, `size`, and `shard`, which the
             // parents filled and which have no default. `tries` reads
             // none of them, so every engine serves it.
@@ -158,7 +157,7 @@ fn a_scope_tree_answers_alike_on_every_engine_pair() {
                 );
             }
             assert_eq!(
-                fiber.input_value_at(0),
+                fiber.input_value("cycle"),
                 Some(Value::U64(1)),
                 "{pair}: the coordinate"
             );
@@ -221,7 +220,7 @@ fn a_module_s_program_and_its_kernels_agree_on_positions() {
         assert_eq!(kernel.output_names(), outputs, "{engine}: outputs");
         assert_eq!(kernel.coord_count(), 1, "{engine}: `cycle`");
         assert_eq!(
-            kernel.input_default_at(kernel.input_index("retries").unwrap()),
+            kernel.input_default("retries"),
             Some(Value::U64(2)),
             "{engine}"
         );
@@ -360,9 +359,8 @@ fn a_parent_s_output_reaches_its_child_by_either_pull() {
                 let mut child = module(root.as_ref(), "op", child_src)
                     .instantiate_under(root.as_ref(), child_engine, &[])
                     .unwrap_or_else(|e| panic!("{pair}: {e}"));
-                let total = child.input_index("total").expect("declared");
                 assert_eq!(
-                    child.input_value_at(total),
+                    child.input_value("total"),
                     Some(Value::None),
                     "{pair}: before the parent computes it"
                 );
@@ -370,14 +368,15 @@ fn a_parent_s_output_reaches_its_child_by_either_pull() {
                 for (cycle, expected) in [(1u64, 21u64), (2, 22)] {
                     root.set_inputs(&[cycle]);
                     let value = if by_index {
-                        let at = root.output_index("total").expect("an output");
-                        root.pull_at(at)
+                        polydat::kernel::Accessor::bind(root.as_mut(), &["total"])
+                            .expect("an output")
+                            .read_at(0)
                     } else {
                         root.pull("total")
                     };
                     assert_eq!(value, Value::U64(expected), "{pair}");
                     assert_eq!(
-                        child.input_value_at(total),
+                        child.input_value("total"),
                         Some(Value::U64(expected)),
                         "{pair}: after a pull {how}"
                     );
@@ -592,9 +591,8 @@ fn a_shadowed_cell_does_not_pass_a_silent_scope() {
             let grandchild = bind(child.as_ref(), READS_X_TOO, inner, &pair);
             parent.set_inputs(&[1]);
             assert_eq!(parent.pull("x"), Value::U64(101), "{pair}");
-            let x = grandchild.input_index("x").expect("declared");
             assert_eq!(
-                grandchild.input_value_at(x),
+                grandchild.input_value("x"),
                 Some(Value::None),
                 "{pair}: the grandparent's register is shadowed"
             );

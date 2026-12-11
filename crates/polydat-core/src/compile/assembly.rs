@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use crate::ast::SlotShape;
-use crate::ast::{PolydatNode, PortType};
+use crate::ast::{PolydatNode, PortType, Value};
 use crate::compile::closures::{
     CompiledKernelPull, CompiledKernelPush, CompiledKernelPushPull, CompiledKernelRaw,
 };
@@ -470,6 +470,149 @@ fn slot_layout(resolved: &ResolvedDag) -> SlotLayout {
     }
 }
 
+/// Whether a value of the integer or `bool` type `from` is the same
+/// word in the carrier of `to` for every value `from` holds: both are
+/// integers or `bool`s of at most 64 bits, and every value of `from` is
+/// one of `to`. An unsigned carrier is zero-extended and a signed one
+/// sign-extended, so a value both hold has one word in either, and
+/// `false`/`true` are the words `0` and `1` (type_system.md §1.1,
+/// §1.4).
+pub(crate) fn is_word_widening(from: PortType, to: PortType) -> bool {
+    fn range(t: PortType) -> Option<(i128, i128)> {
+        Some(match t {
+            PortType::Bool => (0, 1),
+            PortType::U8 => (0, u8::MAX.into()),
+            PortType::U16 => (0, u16::MAX.into()),
+            PortType::U32 => (0, u32::MAX.into()),
+            PortType::U64 => (0, u64::MAX.into()),
+            PortType::I8 => (i8::MIN.into(), i8::MAX.into()),
+            PortType::I16 => (i16::MIN.into(), i16::MAX.into()),
+            PortType::I32 => (i32::MIN.into(), i32::MAX.into()),
+            PortType::I64 => (i64::MIN.into(), i64::MAX.into()),
+            _ => return None,
+        })
+    }
+    match (range(from), range(to)) {
+        (Some((fmin, fmax)), Some((tmin, tmax))) => tmin <= fmin && fmax <= tmax,
+        _ => false,
+    }
+}
+
+/// The type `port` reads a wire of type `wire` as: the port's own type
+/// when the wire reaches it through a free widening, and the wire's
+/// type otherwise.
+///
+/// A widening between two types whose carrier word is the same for
+/// every value of the source ([`is_word_widening`]) is no node: the
+/// assembler wires the consumer to the producer's output itself, and
+/// the consumer reads the producer's slot as a value of its own port's
+/// type (type_system.md §6.1). A port that takes the wire as it is
+/// (`Port::accepts_any_type`) reads the wire's own type.
+#[inline]
+pub(crate) fn read_type(wire: PortType, port: &crate::ast::Port) -> PortType {
+    widened_read(wire, port).unwrap_or(wire)
+}
+
+/// The type `port` widens a wire of type `wire` to, when the wire
+/// reaches it through a free widening (see [`read_type`]); `None` when
+/// the port reads the wire as it is.
+#[inline]
+pub(crate) fn widened_read(wire: PortType, port: &crate::ast::Port) -> Option<PortType> {
+    (!port.accepts_any_type && wire != port.typ && is_word_widening(wire, port.typ))
+        .then_some(port.typ)
+}
+
+/// A value of a word-widened wire as the port it widens into reads it
+/// (see [`read_type`]): the same number, in the `Value` carrier of
+/// `to`. A `bool` is `0` or `1`, a value in the unsigned carrier read
+/// by a signed port is the signed carrier of the same number, and
+/// `None`, or a value already in the carrier of `to`, is itself. This
+/// is what the catalog's widening node would have answered, without
+/// the node.
+pub(crate) fn widen_word(value: Value, to: PortType) -> Value {
+    let signed = matches!(
+        to,
+        PortType::I8 | PortType::I16 | PortType::I32 | PortType::I64
+    );
+    match value {
+        Value::Bool(b) if signed => Value::I64(i64::from(b)),
+        Value::Bool(b) => Value::U64(u64::from(b)),
+        Value::U64(n) if signed => Value::I64(n as i64),
+        other => other,
+    }
+}
+
+/// Whether a free widening from `from` to `to` changes the `Value`
+/// carrier: a `bool` becomes an integer, and a value in the unsigned
+/// carrier is read by a signed port. Between two unsigned types, or two
+/// signed ones, the `Value` is already the target's ([`widen_word`]).
+pub(crate) fn changes_carrier(from: PortType, to: PortType) -> bool {
+    let signed = |t: PortType| {
+        matches!(
+            t,
+            PortType::I8 | PortType::I16 | PortType::I32 | PortType::I64
+        )
+    };
+    from == PortType::Bool || (!signed(from) && signed(to))
+}
+
+/// The values `node` reads, given each wire's value and type in port
+/// order: each as it is, or widened where the wire reaches its port
+/// through a free widening ([`read_type`], [`widen_word`]). How a path
+/// that evaluates a node over `Value`s off the per-cycle path gathers
+/// its inputs.
+pub(crate) fn read_values(
+    node: &dyn PolydatNode,
+    wires: impl IntoIterator<Item = (Value, PortType)>,
+) -> Vec<Value> {
+    let meta = node.meta();
+    let ports = meta.wire_inputs();
+    wires
+        .into_iter()
+        .enumerate()
+        .map(
+            |(k, (value, wire))| match ports.get(k).and_then(|p| widened_read(wire, p)) {
+                Some(to) => widen_word(value, to),
+                None => value,
+            },
+        )
+        .collect()
+}
+
+/// The widenings of [`read_type`] among the wires of each node whose
+/// `Value` carrier changes ([`changes_carrier`]), as `(port, type the
+/// port reads its wire as)`: what a path that gathers a node's inputs as
+/// `Value`s converts, since a `Value::Bool` is not the `Value` of an
+/// integer. A widening whose source and target share a carrier, such as
+/// `u8` to `u64`, needs nothing and is left out. `input_types` are the
+/// graph's input slot types.
+pub(crate) fn widened_reads_of(
+    nodes: &[Box<dyn PolydatNode>],
+    wiring: &[Vec<WireSource>],
+    input_types: impl Fn(usize) -> Option<PortType>,
+) -> Vec<Box<[(usize, PortType)]>> {
+    nodes
+        .iter()
+        .zip(wiring)
+        .map(|(node, wires)| {
+            let meta = node.meta();
+            let ports = meta.wire_inputs();
+            wires
+                .iter()
+                .enumerate()
+                .filter_map(|(k, src)| {
+                    let wire = match src {
+                        WireSource::Input(i) => input_types(*i)?,
+                        WireSource::NodeOutput(j, p) => nodes.get(*j)?.meta().outs.get(*p)?.typ,
+                    };
+                    let to = widened_read(wire, ports.get(k)?)?;
+                    changes_carrier(wire, to).then_some((k, to))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Compiled-op selection for one node: a copy step inline, then the
 /// pure-scalar `compiled_u64` (cheapest dispatch), then the slot kit
 /// for every other shape (type_system_alignment.md §4,
@@ -486,6 +629,18 @@ fn node_step_op(
     // slot copy of an immediate; a `Ref2` value is copied into the
     // step's own scratch, since a pair is never forwarded (axiom S3).
     let meta = node.meta();
+    // The catalog's widening between two integer kinds whose carrier
+    // word is the same for every value the source holds (`bool` to any
+    // integer, `u8` to `u64`, `u32` to `i64`): a copy of the word. The
+    // assembler wires such a widening as no node (`read_type`), so this
+    // is a node a program names itself, as `x as u64` and a typed tile
+    // hole do.
+    if let ([crate::ast::Slot::Wire(input)], [output]) = (meta.ins.as_slice(), meta.outs.as_slice())
+        && is_word_widening(input.typ, output.typ)
+        && auto_adapter(input.typ, output.typ).is_some_and(|a| a.meta().name == meta.name)
+    {
+        return Some((crate::compile::closures::StepOp::Copy, Vec::new()));
+    }
     if (meta.name == "identity" || meta.name.starts_with("__port_")) && meta.outs.len() == 1 {
         return Some(match meta.outs[0].typ.slot_color() {
             crate::ast::SlotColor::Ref2 => {
@@ -586,6 +741,9 @@ pub(crate) fn ref_copy_kit(ty: PortType) -> Option<crate::ast::CompiledSlotKit> 
                     ScratchBuf::I16(v) => copy_into!(v, i16),
                     ScratchBuf::I32(v) => copy_into!(v, i32),
                     ScratchBuf::I64(v) => copy_into!(v, i64),
+                    // The elements are shared strings: each is cloned
+                    // as its `Arc`, no string copied.
+                    ScratchBuf::VecStr(v) => copy_into!(v, std::sync::Arc<str>),
                     ScratchBuf::Value(v) => {
                         v.clear();
                         if n > 0 {
@@ -744,6 +902,11 @@ pub struct PolydatAssembler {
     /// `shared` registers whose starting value is computed, as
     /// `(register input, output computing the value)`.
     shared_starts: Vec<(String, String)>,
+    /// Inputs whose starting value, written as a literal, is a number
+    /// outside the input's type: `(input, type, the number as written)`.
+    /// The build refuses the first as it refuses a default the write
+    /// rule does not admit ([`AssemblyError::InputDefault`]).
+    refused_defaults: Vec<(String, crate::ast::PortType, crate::kernel::RefusedValue)>,
     /// A template's build is not initialized: its inputs come from a
     /// binder, and each kernel bound from it is initialized then.
     pub(crate) template: bool,
@@ -851,6 +1014,7 @@ impl PolydatAssembler {
             output_modifiers: HashMap::new(),
             const_inits: Vec::new(),
             shared_starts: Vec::new(),
+            refused_defaults: Vec::new(),
             template: false,
             const_outputs: std::collections::HashSet::new(),
             strict_values: false,
@@ -977,6 +1141,23 @@ impl PolydatAssembler {
     pub(crate) fn mark_shared_start(&mut self, name: &str, source: &str) {
         self.shared_starts
             .push((name.to_string(), source.to_string()));
+    }
+
+    /// Refuse input `name`'s starting value: a literal the DSL front end
+    /// read as `value`, a number outside `ty`'s range, which no carrier
+    /// of the type holds to be refused by the write rule. The build
+    /// fails with [`AssemblyError::InputDefault`] holding
+    /// [`WriteError::OutOfRange`](crate::kernel::WriteError::OutOfRange),
+    /// as it does for a default the rule refuses, so a starting value
+    /// out of range is reported the same way whatever form it was
+    /// written in.
+    pub(crate) fn refuse_input_default(
+        &mut self,
+        name: &str,
+        ty: crate::ast::PortType,
+        value: crate::kernel::RefusedValue,
+    ) {
+        self.refused_defaults.push((name.to_string(), ty, value));
     }
 
     /// Rewrite the graph so every const whose value is not known at
@@ -1914,7 +2095,9 @@ impl PolydatAssembler {
                     .map(|(name, _)| name.clone())
                     .collect();
                 outputs.sort();
-                let inputs = resolved.wiring[node_idx]
+                // Each input as the node reads it: its slot, and the
+                // type the node reads the wire as (`read_type`).
+                let (slots, wires): (Vec<usize>, Vec<PortType>) = resolved.wiring[node_idx]
                     .iter()
                     .map(|source| match source {
                         WireSource::Input(c) => (
@@ -1930,6 +2113,10 @@ impl PolydatAssembler {
                             resolved.nodes[*u].meta().outs[*p].typ,
                         ),
                     })
+                    .unzip();
+                let inputs = slots
+                    .into_iter()
+                    .zip(read_types_of(node.as_ref(), wires))
                     .collect();
                 crate::compile::NodeSite {
                     name: node.meta().name.to_string(),
@@ -2227,7 +2414,19 @@ impl PolydatAssembler {
         // converter converts it. The default is kept as the slot holds
         // it, under the type's carrier, so a slot holds one shape of
         // value from the start on every engine.
+        // A starting value the front end refused for its range is the
+        // same error, in declaration order with the rest.
         for d in &mut self.input_defs {
+            if let Some((_, ty, value)) = self.refused_defaults.iter().find(|(n, ..)| *n == d.name)
+            {
+                return Err(AssemblyError::InputDefault(
+                    crate::kernel::WriteError::OutOfRange {
+                        slot: d.name.clone(),
+                        expected: *ty,
+                        value: value.clone(),
+                    },
+                ));
+            }
             if d.kind != crate::kernel::InputKind::Coordinate {
                 let default = std::mem::replace(&mut d.default, crate::ast::Value::None);
                 d.default = crate::kernel::WriteError::admit(&d.name, d.port_type, default)
@@ -2369,6 +2568,9 @@ impl PolydatAssembler {
                 // reads the wire through the catalog's exact widening
                 // to `f64` (type_system.md §2.3), placed once per wire
                 // and shared by every such reader.
+                // The type a free widening (`read_type`) makes the
+                // sink read the wire as, when one does.
+                let mut aliased_to = None;
                 if matches!(source_type, PortType::F32 | PortType::F16)
                     && (port.untyped_reader || expected_type == PortType::Dyn)
                 {
@@ -2456,51 +2658,60 @@ impl PolydatAssembler {
                             all_nodes[node_idx].name
                         )));
                     }
-                    let adapter_name = format!("__adapt_{adapter_count}");
-                    adapter_count += 1;
-                    let adapter_idx = all_nodes.len();
-
+                    // A widening whose carrier word is the same in both
+                    // types is no node: the sink reads the producer's
+                    // output itself, as a value of its port's type
+                    // (`read_type`), so it costs nothing on any engine.
+                    let free = is_word_widening(source_type, expected_type);
                     if let Some(ref mut log) = log {
                         let from_name = match wire_ref {
                             WireRef::Input(n) => n.clone(),
                             WireRef::Node(n, _) => n.clone(),
                         };
                         let to_name = all_nodes[node_idx].name.clone();
-                        log.push(if is_lossless_widening(source_type, expected_type) {
-                            crate::dsl::events::CompileEvent::TypeWidening {
-                                from: source_type.to_keyword(),
-                                to: expected_type.to_keyword(),
-                                context: format!("{from_name} → {to_name}"),
-                            }
-                        } else {
-                            crate::dsl::events::CompileEvent::TypeAdapterInserted {
-                                from_node: from_name,
-                                to_node: to_name,
-                                adapter: format!("{source_type:?}→{expected_type:?}"),
-                            }
+                        log.push(
+                            if free || is_lossless_widening(source_type, expected_type) {
+                                crate::dsl::events::CompileEvent::TypeWidening {
+                                    from: source_type.to_keyword(),
+                                    to: expected_type.to_keyword(),
+                                    context: format!("{from_name} → {to_name}"),
+                                }
+                            } else {
+                                crate::dsl::events::CompileEvent::TypeAdapterInserted {
+                                    from_node: from_name,
+                                    to_node: to_name,
+                                    adapter: format!("{source_type:?}→{expected_type:?}"),
+                                }
+                            },
+                        );
+                    }
+                    if free {
+                        aliased_to = Some(expected_type);
+                        node_wiring.push(source);
+                    } else {
+                        let adapter_name = format!("__adapt_{adapter_count}");
+                        adapter_count += 1;
+                        let adapter_idx = all_nodes.len();
+                        all_name_to_idx.insert(adapter_name.clone(), adapter_idx);
+
+                        while resolved_wiring.len() <= adapter_idx {
+                            resolved_wiring.push(Vec::new());
+                        }
+                        resolved_wiring[adapter_idx] = vec![source];
+
+                        // The adapter converts for the sink, so it is
+                        // written in the sink's scope and linted under
+                        // that scope's pragmas.
+                        let sink_mark = all_nodes[node_idx].strict_values;
+                        all_nodes.push(PendingNode {
+                            name: adapter_name,
+                            node: adapter,
+                            inputs: vec![],
+                            strict_values: sink_mark,
                         });
+
+                        node_wiring.push(WireSource::NodeOutput(adapter_idx, 0));
                     }
-
-                    all_name_to_idx.insert(adapter_name.clone(), adapter_idx);
-
-                    let adapter_wiring = vec![source];
-                    while resolved_wiring.len() <= adapter_idx {
-                        resolved_wiring.push(Vec::new());
-                    }
-                    resolved_wiring[adapter_idx] = adapter_wiring;
-
-                    // The adapter converts for the sink, so it is
-                    // written in the sink's scope and linted under
-                    // that scope's pragmas.
-                    let sink_mark = all_nodes[node_idx].strict_values;
-                    all_nodes.push(PendingNode {
-                        name: adapter_name,
-                        node: adapter,
-                        inputs: vec![],
-                        strict_values: sink_mark,
-                    });
-
-                    node_wiring.push(WireSource::NodeOutput(adapter_idx, 0));
                 } else {
                     let from_name = match wire_ref {
                         WireRef::Input(n) => n.clone(),
@@ -2540,6 +2751,7 @@ impl PolydatAssembler {
                             &inserted_guards,
                             &volatile_nodes,
                             &last_source,
+                            aliased_to,
                             &constraint,
                         )
                     } else {
@@ -2996,11 +3208,16 @@ impl ConstraintProof {
 ///   an equal constraint, known by its index in `inserted_guards`.
 /// - Everything else, including an input slot and a nondeterministic
 ///   zero-input node, is unproven.
+///
+/// `widened_to` is the type the sink reads `src` as when it reaches the
+/// sink through a free widening ([`read_type`]); a constant is checked
+/// as that type's value.
 fn constraint_proof(
     all_nodes: &[PendingNode],
     inserted_guards: &HashMap<usize, crate::dsl::const_constraints::ConstConstraint>,
     volatile_nodes: &std::collections::HashSet<String>,
     src: &WireSource,
+    widened_to: Option<PortType>,
     constraint: &crate::dsl::const_constraints::ConstConstraint,
 ) -> ConstraintProof {
     let WireSource::NodeOutput(idx, port) = src else {
@@ -3029,8 +3246,12 @@ fn constraint_proof(
     if evaluated.is_err() {
         return ConstraintProof::Unproven;
     }
-    let Some(value) = outputs.get(*port) else {
+    let Some(value) = outputs.get(*port).cloned() else {
         return ConstraintProof::Unproven;
+    };
+    let value = &match widened_to {
+        Some(to) => widen_word(value, to),
+        None => value,
     };
     if matches!(value, crate::ast::Value::None) {
         return ConstraintProof::ConstantNone;
@@ -3076,13 +3297,32 @@ fn is_lossless_widening(from: PortType, to: PortType) -> bool {
     )
 }
 
+/// The type each input port of node `node_idx` reads its wire as, in
+/// port order: the wire's own type, or the port's where the wire
+/// reaches it through a free widening ([`read_type`]).
 pub(crate) fn wire_types_of(resolved: &ResolvedDag, node_idx: usize) -> Vec<PortType> {
-    resolved.wiring[node_idx]
-        .iter()
-        .map(|src| match src {
+    read_types_of(
+        resolved.nodes[node_idx].as_ref(),
+        resolved.wiring[node_idx].iter().map(|src| match src {
             crate::kernel::WireSource::Input(i) => resolved.input_defs[*i].port_type,
             crate::kernel::WireSource::NodeOutput(j, p) => resolved.nodes[*j].meta().outs[*p].typ,
-        })
+        }),
+    )
+}
+
+/// The type each input port of `node` reads its wire as, given the
+/// type of each wire in port order ([`read_type`]). A wire beyond the
+/// node's declared wire ports is read as it is.
+pub(crate) fn read_types_of(
+    node: &dyn PolydatNode,
+    wires: impl IntoIterator<Item = PortType>,
+) -> Vec<PortType> {
+    let meta = node.meta();
+    let ports = meta.wire_inputs();
+    wires
+        .into_iter()
+        .enumerate()
+        .map(|(k, wire)| ports.get(k).map_or(wire, |port| read_type(wire, port)))
         .collect()
 }
 
@@ -3151,8 +3391,8 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
         (PortType::VecI32, PortType::Bytes) => Some(Box::new(P::VecI32ToBytes::new())),
 
         // ── X → Json (integer / bool wraps; F* and VecF32 are
-        //              boundary-only because non-finite floats
-        //              aren't representable in JSON) ────────────
+        //              boundary-only because JSON has no number for a
+        //              non-finite float, which they write as `null`) ──
         (PortType::U64, PortType::Json) => Some(Box::new(P::U64ToJson::new())),
         (PortType::U32, PortType::Json) => Some(Box::new(P::U32ToJson::new())),
         (PortType::I64, PortType::Json) => Some(Box::new(P::I64ToJson::new())),
@@ -3293,6 +3533,9 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
         (PortType::VecI64, PortType::Str) => Some(Box::new(C::VecI64ToStr::new())),
         (PortType::VecI16, PortType::Str) => Some(Box::new(C::VecI16ToStr::new())),
         (PortType::VecI8, PortType::Str) => Some(Box::new(C::VecI8ToStr::new())),
+        // ── A list of strings → its text and its JSON (total) ────
+        (PortType::VecStr, PortType::Str) => Some(Box::new(P::VecStrToStr::new())),
+        (PortType::VecStr, PortType::Json) => Some(Box::new(P::VecStrToJson::new())),
 
         _ => None,
     }
@@ -3322,9 +3565,10 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
 ///   numerics; etc.).
 ///
 /// Plus a small set of "almost-auto" adapters that the
-/// assembler can't promote because they panic on non-finite
-/// floats: `F64→Json`, `F32→Json`, `VecF32→Json`,
-/// `VecF32→Str`.
+/// assembler does not promote because JSON has no number for a
+/// non-finite float, which they write as `null`
+/// (`ast::float_json`), a value that does not read back as the
+/// float: `F64→Json`, `F32→Json`, `VecF32→Json`, `VecF32→Str`.
 ///
 /// See `polydat/docs/design/type_system.md`.
 pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>> {
@@ -3399,7 +3643,7 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
         (PortType::Json, PortType::VecF32) => Some(Box::new(P::JsonToVecF32::new())),
         (PortType::Json, PortType::VecI32) => Some(Box::new(P::JsonToVecI32::new())),
 
-        // ── Almost-auto (panic on non-finite floats) ────────────
+        // ── Almost-auto (a non-finite float is JSON `null`) ─────
         (PortType::F64, PortType::Json) => Some(Box::new(P::F64ToJson::new())),
         (PortType::F32, PortType::Json) => Some(Box::new(P::F32ToJson::new())),
         (PortType::VecF32, PortType::Json) => Some(Box::new(P::VecF32ToJson::new())),
@@ -3446,7 +3690,8 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
         (PortType::Json, PortType::I8) => Some(Box::new(N::JsonToI8::new())),
         (PortType::Json, PortType::I16) => Some(Box::new(N::JsonToI16::new())),
         (PortType::Json, PortType::F16) => Some(Box::new(N::JsonToF16::new())),
-        // f16 → Json panics on non-finite (same as f32 → Json).
+        // f16 → Json writes a non-finite float as `null` (same as
+        // f32 → Json).
         (PortType::F16, PortType::Json) => Some(Box::new(N::F16ToJson::new())),
 
         // ── 128-bit integers (range-checked / parse / shape) ────
@@ -3529,7 +3774,8 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
 
         // ── Vector lane completion — class B (lossy / checked) ──
         // Inter-lane narrowing + float→int, Bytes/Json/Str decode &
-        // parse, float-lane → Json/Str (non-finite panics).
+        // parse, float-lane → Json/Str (a non-finite element is
+        // `null`).
         (PortType::VecI16, PortType::VecI8) => Some(Box::new(C::VecI16ToVecI8::new())),
         (PortType::VecI16, PortType::VecF16) => Some(Box::new(C::VecI16ToVecF16::new())),
         (PortType::VecI32, PortType::VecI8) => Some(Box::new(C::VecI32ToVecI8::new())),
@@ -3573,6 +3819,9 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
         (PortType::Str, PortType::VecF16) => Some(Box::new(C::StrToVecF16::new())),
         (PortType::Str, PortType::VecI16) => Some(Box::new(C::StrToVecI16::new())),
         (PortType::Str, PortType::VecI8) => Some(Box::new(C::StrToVecI8::new())),
+        // ── A list of strings from its text and its JSON (parsers) ─
+        (PortType::Str, PortType::VecStr) => Some(Box::new(P::StrToVecStr::new())),
+        (PortType::Json, PortType::VecStr) => Some(Box::new(P::JsonToVecStr::new())),
 
         _ => None,
     }

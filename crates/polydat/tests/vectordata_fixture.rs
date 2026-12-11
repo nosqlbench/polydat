@@ -1244,7 +1244,7 @@ fn threads_opening_a_cold_remote_dataset_share_its_fetches() {
     );
 }
 
-/// Fibers sharing one compiled program, each with a state of its own,
+/// Fibers sharing one compiled program, each with a kernel of its own,
 /// read at every cycle what one fiber reads there, however their reads
 /// interleave.
 #[test]
@@ -1254,16 +1254,16 @@ fn fibers_sharing_a_program_read_what_one_fiber_reads() {
     let program = compile_polydat_interpreter(&src)
         .unwrap_or_else(|e| panic!("{e}\n{src}"))
         .into_program();
-    let read = |state: &mut polydat::kernel::PolydatState, c: u64| -> Vec<String> {
-        state.set_inputs(&[c]);
+    let read = |kernel: &mut dyn Kernel, c: u64| -> Vec<String> {
+        kernel.set_inputs(&[c]);
         outputs
             .iter()
-            .map(|out| state.pull(&program, out).to_display_string())
+            .map(|out| kernel.pull(out).to_display_string())
             .collect()
     };
     const CYCLES: u64 = 64;
-    let mut one = program.create_state();
-    let expected: Vec<Vec<String>> = (0..CYCLES).map(|c| read(&mut one, c)).collect();
+    let mut one = polydat::KernelProgram::create_kernel(program.clone());
+    let expected: Vec<Vec<String>> = (0..CYCLES).map(|c| read(one.as_mut(), c)).collect();
 
     const FIBERS: u64 = 32;
     let start = Barrier::new(FIBERS as usize);
@@ -1272,14 +1272,14 @@ fn fibers_sharing_a_program_read_what_one_fiber_reads() {
             .map(|fiber| {
                 let (start, read, expected, program) = (&start, &read, &expected, &program);
                 s.spawn(move || {
-                    let mut state = program.create_state();
+                    let mut kernel = polydat::KernelProgram::create_kernel(program.clone());
                     start.wait();
                     // Each fiber walks the cycles in an order of its own,
                     // yielding now and then so the walks interleave.
                     for i in 0..4 * CYCLES {
                         let c = (i * 7 + fiber) % CYCLES;
                         assert_eq!(
-                            read(&mut state, c),
+                            read(kernel.as_mut(), c),
                             expected[c as usize],
                             "fiber {fiber} at cycle {c}"
                         );

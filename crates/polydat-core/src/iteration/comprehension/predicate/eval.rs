@@ -12,13 +12,15 @@
 //! did; `!` negates its operand's truth. A
 //! `{name}` the tuple does not bind resolves in the scope the tuple was
 //! drawn in. Any other expression (arithmetic, a function call, a cast)
-//! is interpolated against the tuple over that scope and evaluated as a
-//! Polydat expression, charged to the scope's ledger. In it a
-//! placeholder that is a whole operand, such as a call argument, reads
-//! its value with its type, so `regex_match({size}, "^1m$")` tests the
-//! string `size` is bound to; a placeholder that is part of a larger
-//! token or inside a quoted string substitutes text
-//! (comprehension_forms.md §3.1.5).
+//! is evaluated as a Polydat expression over the tuple and that scope,
+//! charged to the scope's ledger. In it a placeholder that is a whole
+//! operand, such as a call argument, is bound to the value it reads,
+//! with its type, and never written into the expression's text
+//! ([`bind_operands`], [`eval_bound_expr_for`]): `regex_match({size},
+//! "^1m$")` tests the string `size` is bound to, and
+//! `f64_add({x}, 0.5)` adds to an infinity, a NaN or `-0.0` as it is.
+//! A placeholder that is part of a larger token or inside a quoted
+//! string substitutes text (comprehension_forms.md §3.1.5).
 //!
 //! Values compare as scalars: integers and floats compare numerically
 //! with each other, strings and booleans with their own kind, and a
@@ -26,8 +28,15 @@
 //! `"s0" != 2` holds. Ordering values of different kinds is an error.
 //! A string is quoted; a bare word is a name, and a predicate has no
 //! names beside its elements. A predicate that does not parse is
-//! evaluated whole as a Polydat expression. The value a predicate
-//! yields is true when it is `true` or a non-zero number.
+//! evaluated whole as a Polydat expression.
+//!
+//! A value's truth, where `&&`, `||`, `!` or the predicate as a whole
+//! reads one, is the language's one truth rule
+//! ([`crate::ast::ValueRef::is_truthy`], polydat_grammar.md §7.2): an
+//! element or an expression is read as the whole value it is, so
+//! `where {s}` keeps a tuple whose `s` is a non-empty string other than
+//! `"0"` and `"false"`, and `where {v}` one whose `v` is a non-empty
+//! vector.
 //!
 //! None propagates (none_semantics.md Rule 1, comprehension_forms.md
 //! §10.9.1). An element the tuple binds to None, and a name that
@@ -37,12 +46,12 @@
 //! operand that is None, and are None. A predicate whose value is None
 //! keeps no tuple.
 
-use crate::ast::Value;
-use crate::dsl::compile::eval_const_expr_for;
+use crate::ast::{Value, ValueRef};
+use crate::dsl::compile::{BoundKernels, eval_bound_expr_for};
 use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::runtime::{RuntimeError, RuntimeTuple};
 use crate::iteration::comprehension::source::{LiteralValue, Source};
-use crate::kernel::interp::{Layered, Lookup, interpolate_operands};
+use crate::kernel::interp::{Layered, Lookup, bind_operands};
 use polydat_grammar::comprehension::predicate::{
     Comparison, Predicate, PredicateKind, PredicateLiteral, parse_predicate, predicate_reads,
 };
@@ -55,6 +64,9 @@ pub struct CompiledPredicate {
     /// The spans of the expressions evaluated through the language that
     /// read a bare word, which reads None, so each of them is None.
     bare: Vec<std::ops::Range<usize>>,
+    /// The kernels its expressions are evaluated in, kept between
+    /// tuples so a tuple only writes its operands and pulls.
+    kernels: BoundKernels,
 }
 
 /// A value a predicate compares.
@@ -90,6 +102,7 @@ impl CompiledPredicate {
             text: text.to_string(),
             tree,
             bare,
+            kernels: BoundKernels::new(),
         }
     }
 
@@ -101,12 +114,69 @@ impl CompiledPredicate {
     /// Whether `tuple`, drawn in `scope`, passes: the predicate's value
     /// is true. A predicate whose value is None keeps no tuple.
     pub fn keeps(&self, tuple: &RuntimeTuple, scope: &dyn Lookup) -> Result<bool, RuntimeError> {
-        self.eval(&self.tree, tuple, scope)
-            .and_then(|v| v.map_or(Ok(false), |v| truth(&v)))
+        self.truth(&self.tree, tuple, scope)
+            .map(|t| t.unwrap_or(false))
             .map_err(|message| RuntimeError::FilterEval {
                 predicate: self.text.clone(),
                 message,
             })
+    }
+
+    /// The truth of `node` over `tuple` by the one truth rule, `None`
+    /// when its value is None. An element and an expression the
+    /// language evaluates are read as the whole value they are, which
+    /// need not be a scalar; any other node by the scalar it yields.
+    fn truth(
+        &self,
+        node: &Predicate,
+        tuple: &RuntimeTuple,
+        scope: &dyn Lookup,
+    ) -> Result<Option<bool>, String> {
+        Ok(match &node.kind {
+            PredicateKind::Element(name) => element(name, tuple, scope).map(|v| v.is_truthy()),
+            PredicateKind::Arith(..) | PredicateKind::Expr => {
+                self.expression(node, tuple, scope)?.map(|v| v.is_truthy())
+            }
+            _ => self.eval(node, tuple, scope)?.map(|v| truth(&v)),
+        })
+    }
+
+    /// The value of the expression `node`, which the language
+    /// evaluates, over `tuple`; `None` when it is None.
+    fn expression(
+        &self,
+        node: &Predicate,
+        tuple: &RuntimeTuple,
+        scope: &dyn Lookup,
+    ) -> Result<Option<Value>, String> {
+        if self.bare.contains(&node.span) {
+            return Ok(None);
+        }
+        let text = node.text(&self.text);
+        let layered = Layered {
+            prefix: tuple,
+            inner: scope,
+        };
+        let layered: &dyn Lookup = &layered;
+        // Interpolating None yields None (Rule 1).
+        let none = std::cell::Cell::new(false);
+        // A placeholder that is a whole operand, such as a call
+        // argument, is bound to the value it reads, which reaches the
+        // call as it is and never as text (comprehension_forms.md
+        // §3.1.5).
+        let bound = bind_operands(text, |name| match layered.lookup(name) {
+            None | Some(Value::None) => {
+                none.set(true);
+                None
+            }
+            Some(value) => Some(value),
+        });
+        if none.get() {
+            return Ok(None);
+        }
+        let value = eval_bound_expr_for(&bound?, scope.ledger(), &self.kernels)
+            .map_err(|e| e.to_string())?;
+        Ok((!matches!(value, Value::None)).then_some(value))
     }
 
     /// The value of `node` over `tuple`, `None` when it is None.
@@ -119,10 +189,10 @@ impl CompiledPredicate {
         Ok(Some(match &node.kind {
             PredicateKind::Or(parts) => {
                 for part in parts {
-                    let Some(value) = self.eval(part, tuple, scope)? else {
+                    let Some(value) = self.truth(part, tuple, scope)? else {
                         return Ok(None);
                     };
-                    if truth(&value)? {
+                    if value {
                         return Ok(Some(Scalar::Bool(true)));
                     }
                 }
@@ -130,20 +200,20 @@ impl CompiledPredicate {
             }
             PredicateKind::And(parts) => {
                 for part in parts {
-                    let Some(value) = self.eval(part, tuple, scope)? else {
+                    let Some(value) = self.truth(part, tuple, scope)? else {
                         return Ok(None);
                     };
-                    if !truth(&value)? {
+                    if !value {
                         return Ok(Some(Scalar::Bool(false)));
                     }
                 }
                 Scalar::Bool(true)
             }
             PredicateKind::Not(inner) => {
-                let Some(value) = self.eval(inner, tuple, scope)? else {
+                let Some(value) = self.truth(inner, tuple, scope)? else {
                     return Ok(None);
                 };
-                Scalar::Bool(!truth(&value)?)
+                Scalar::Bool(!value)
             }
             PredicateKind::Compare(op, a, b) => {
                 let Some(a) = self.eval(a, tuple, scope)? else {
@@ -168,15 +238,10 @@ impl CompiledPredicate {
                 Scalar::Bool(hit)
             }
             PredicateKind::Element(name) => {
-                let value = match tuple.iter().find(|(n, _)| n == name) {
-                    Some((_, v)) => Some(v.clone()),
-                    None => scope.lookup(name),
+                let Some(value) = element(name, tuple, scope) else {
+                    return Ok(None);
                 };
-                match value {
-                    None | Some(Value::None) => return Ok(None),
-                    Some(value) => scalar(&value)
-                        .ok_or_else(|| format!("`{{{name}}}` is {value:?}, not a scalar"))?,
-                }
+                scalar(&value).ok_or_else(|| format!("`{{{name}}}` is {value:?}, not a scalar"))?
             }
             PredicateKind::Literal(literal) => match literal {
                 PredicateLiteral::Int(n) => Scalar::Int(*n),
@@ -185,38 +250,24 @@ impl CompiledPredicate {
                 PredicateLiteral::Bool(b) => Scalar::Bool(*b),
             },
             PredicateKind::Arith(..) | PredicateKind::Expr => {
-                if self.bare.contains(&node.span) {
+                let Some(value) = self.expression(node, tuple, scope)? else {
                     return Ok(None);
-                }
-                let text = node.text(&self.text);
-                let layered = Layered {
-                    prefix: tuple,
-                    inner: scope,
                 };
-                // Interpolating None yields None (Rule 1).
-                let none = std::cell::Cell::new(false);
-                // A placeholder that is a whole operand, such as a call
-                // argument, is written as the value it reads, so a
-                // string stays a string (comprehension_forms.md §3.1.5).
-                let interpolated = interpolate_operands(text, |name| match layered.lookup(name) {
-                    None | Some(Value::None) => {
-                        none.set(true);
-                        None
-                    }
-                    Some(value) => Some(value),
-                });
-                if none.get() {
-                    return Ok(None);
-                }
-                let value = eval_const_expr_for(&interpolated?, scope.ledger())
-                    .map_err(|e| e.to_string())?;
-                if matches!(value, Value::None) {
-                    return Ok(None);
-                }
+                let text = node.text(&self.text);
                 scalar(&value).ok_or_else(|| format!("`{text}` is {value:?}, not a scalar"))?
             }
         }))
     }
+}
+
+/// The value the tuple binds to `name`, or the scope does when the tuple
+/// binds it not; `None` when it is None or bound nowhere.
+fn element(name: &str, tuple: &RuntimeTuple, scope: &dyn Lookup) -> Option<Value> {
+    let value = match tuple.iter().find(|(n, _)| n == name) {
+        Some((_, v)) => Some(v.clone()),
+        None => scope.lookup(name),
+    };
+    value.filter(|v| !matches!(v, Value::None))
 }
 
 /// The spans of the expressions under `node` that the evaluator hands to
@@ -267,8 +318,8 @@ impl CompiledPredicate {
     /// unknown or mixed kind (comprehension_forms.md §10.2 R5).
     ///
     /// The answer is read off the predicate's tree. `||`, `&&`, and `!`
-    /// are total over operands that are total and have a truth value (a
-    /// boolean or a number, never a string). `==`, `!=`, and membership
+    /// are total over operands that are total, since every value has a
+    /// truth (polydat_grammar.md §7.2). `==`, `!=`, and membership
     /// are total over total operands, since values of different kinds
     /// are unequal; an ordering comparison is total only when both sides
     /// are numbers, both strings, or both booleans. Arithmetic is total
@@ -277,7 +328,7 @@ impl CompiledPredicate {
     /// any other expression (a function call, a cast, a bitwise
     /// operator) can fail.
     pub fn is_total(&self, kind_of: &dyn Fn(&str) -> Option<ValueKind>) -> bool {
-        total_kind(&self.tree, kind_of).is_some_and(has_truth)
+        total_kind(&self.tree, kind_of).is_some()
     }
 }
 
@@ -285,7 +336,7 @@ impl CompiledPredicate {
 /// or `None` when one can.
 fn total_kind(node: &Predicate, kind_of: &dyn Fn(&str) -> Option<ValueKind>) -> Option<ValueKind> {
     use polydat_grammar::ast::BinOpKind;
-    let truthful = |p: &Predicate| total_kind(p, kind_of).is_some_and(has_truth);
+    let truthful = |p: &Predicate| total_kind(p, kind_of).is_some();
     match &node.kind {
         PredicateKind::Or(parts) | PredicateKind::And(parts) => {
             parts.iter().all(truthful).then_some(ValueKind::Bool)
@@ -318,9 +369,11 @@ fn total_kind(node: &Predicate, kind_of: &dyn Fn(&str) -> Option<ValueKind>) -> 
             PredicateLiteral::Bool(_) => ValueKind::Bool,
         }),
         PredicateKind::Arith(op, a, b) => {
-            // An operand is written into the expression's text, so a
-            // literal is one the language reads back as itself: a
-            // non-negative integer within `u64`, or a non-negative float.
+            // A literal operand is part of the expression's text, which
+            // the language reads, so it is total only when the language
+            // reads it back as itself: a non-negative integer within
+            // `u64`, or a non-negative float. An element is bound to its
+            // value and is read as it is.
             let operand = |p: &Predicate| {
                 let fits = match &p.kind {
                     PredicateKind::Literal(PredicateLiteral::Int(n)) => u64::try_from(*n).is_ok(),
@@ -351,11 +404,6 @@ fn total_kind(node: &Predicate, kind_of: &dyn Fn(&str) -> Option<ValueKind>) -> 
         }
         PredicateKind::Expr => None,
     }
-}
-
-/// Whether a value of this kind has a truth value.
-fn has_truth(kind: ValueKind) -> bool {
-    kind != ValueKind::Str
 }
 
 /// The kind of every value `name` takes in `c`: the kind its clause's
@@ -430,13 +478,16 @@ fn scalar(value: &Value) -> Option<Scalar> {
     })
 }
 
-/// A value's truth: `true`, or a non-zero number.
-fn truth(value: &Scalar) -> Result<bool, String> {
+/// A scalar's truth, by the one truth rule
+/// ([`crate::ast::ValueRef::is_truthy`]): an integer of any width is
+/// false at zero, and a float, a string and a boolean as their values
+/// are.
+fn truth(value: &Scalar) -> bool {
     match value {
-        Scalar::Bool(b) => Ok(*b),
-        Scalar::Int(n) => Ok(*n != 0),
-        Scalar::Float(f) => Ok(*f != 0.0),
-        Scalar::Str(s) => Err(format!("expected bool/u64/f64, got {s:?}")),
+        Scalar::Int(n) => *n != 0,
+        Scalar::Float(f) => ValueRef::F64(*f).is_truthy(),
+        Scalar::Str(s) => ValueRef::Str(s).is_truthy(),
+        Scalar::Bool(b) => ValueRef::Bool(*b).is_truthy(),
     }
 }
 
@@ -476,6 +527,8 @@ fn compare(op: Comparison, a: &Scalar, b: &Scalar) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::PortType;
+    use crate::derive_support::DeclaredValue;
     use crate::kernel::interp::NoScope;
     use std::sync::Arc;
 
@@ -554,8 +607,7 @@ mod tests {
     }
 
     /// Totality is read off the tree against the elements' kinds: what
-    /// can fail is an ordering of unlike kinds, the truth of a string,
-    /// arithmetic over a string or a negative literal, division by
+    /// can fail is an ordering of unlike kinds, arithmetic over a string or a negative literal, division by
     /// anything but a non-zero constant, an element of unknown kind, and
     /// any call or cast. (The integration suite evaluates each total
     /// predicate here over values of its kinds, with the node library
@@ -583,12 +635,14 @@ mod tests {
             "{k} ** 2 > {x}",
             "{k} + 1",
             "{x}",
+            // Every value has a truth, a string's included.
+            "{w}",
+            "{w} && {b}",
+            "!{w} || {k}",
         ];
         let partial = [
             "{w} > 2",
             "{b} < 1",
-            "{w}",
-            "{w} && {b}",
             "{k} / {m} == 1",
             "{k} % 0 == 1",
             "{w} + 1 > 2",
@@ -649,6 +703,76 @@ mod tests {
             error.to_string().contains("cannot order \"s0\" and 2"),
             "{error}"
         );
+    }
+
+    /// A bare operand reads by the one truth rule, whatever its kind:
+    /// alone, under `!`, and as an operand of `&&` and `||`, whether the
+    /// tuple binds it or the scope does. A comparison stays a comparison.
+    #[test]
+    fn a_bare_operand_reads_by_the_one_truth_rule() {
+        use crate::ast::SliceArc;
+        let json = |s: &str| Value::Json(Arc::new(serde_json::from_str(s).unwrap()));
+        let cases = [
+            (Value::U64(0), false),
+            (Value::U64(3), true),
+            (Value::I64(0), false),
+            (Value::I64(-1), true),
+            (Value::F64(0.0), false),
+            (Value::F64(-0.0), false),
+            (Value::F64(f64::NAN), true),
+            (Value::Bool(false), false),
+            (Value::Bool(true), true),
+            (Value::Str(Arc::from("")), false),
+            (Value::Str(Arc::from("0")), false),
+            (Value::Str(Arc::from("false")), false),
+            (Value::Str(Arc::from("no")), true),
+            (Value::Bytes(Arc::from(&[][..])), false),
+            (Value::Bytes(Arc::from(&[0u8][..])), true),
+            (json("null"), false),
+            (json("0"), false),
+            (json("\"0\""), false),
+            (json("[]"), false),
+            (json("[0]"), true),
+            (json("{}"), false),
+            (json("{\"k\": null}"), true),
+            (Value::VecF32(SliceArc::from_vec(vec![])), false),
+            (Value::VecF32(SliceArc::from_vec(vec![0.0])), true),
+            (Value::VecStr(SliceArc::from_vec(vec![])), false),
+            (Value::VecStr(SliceArc::from_vec(vec![Arc::from("")])), true),
+        ];
+        for (value, truth) in cases {
+            assert_eq!(value.is_truthy(), truth, "{value:?}");
+            let t = tuple(&[("c", value.clone()), ("one", Value::U64(1))]);
+            assert_eq!(keeps("{c}", &t), truth, "{{c}} over {value:?}");
+            assert_eq!(keeps("!{c}", &t), !truth, "!{{c}} over {value:?}");
+            assert_eq!(keeps("{c} && {one}", &t), truth, "&& over {value:?}");
+            assert_eq!(keeps("{c} || !{one}", &t), truth, "|| over {value:?}");
+            // A name of the scope, not of the tuple, reads the same.
+            let scoped = Scoped(value.clone(), NoScope::new());
+            let only_one = tuple(&[("one", Value::U64(1))]);
+            assert_eq!(
+                CompiledPredicate::new("{c}")
+                    .keeps(&only_one, &scoped)
+                    .unwrap(),
+                truth,
+                "scope's {{c}} over {value:?}"
+            );
+        }
+        let t = tuple(&[("c", Value::Str(Arc::from("0")))]);
+        assert!(keeps("{c} == \"0\"", &t));
+    }
+
+    /// A scope that binds `c` to one value.
+    struct Scoped(Value, NoScope);
+
+    /// Its value is known by its variant, so it is declared `Dyn`.
+    impl Lookup for Scoped {
+        fn lookup_declared(&self, name: &str) -> Option<DeclaredValue> {
+            (name == "c").then(|| DeclaredValue::new(self.0.clone(), PortType::Dyn))
+        }
+        fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
+            self.1.ledger()
+        }
     }
 
     /// A function call evaluates as a Polydat expression over the tuple.

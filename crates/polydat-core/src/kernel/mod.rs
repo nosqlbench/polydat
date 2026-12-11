@@ -62,6 +62,7 @@ mod program;
 mod scope;
 mod state;
 pub mod subcontext;
+mod widened;
 pub use activation::{Activation, CursorSlice, TraversalStream};
 pub use bind::{bind_under, propagate_inputs};
 
@@ -70,8 +71,8 @@ pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet};
 pub(crate) use api::SharedKernel;
 pub(crate) use api::internals::{KernelInternals, SEAL, Seal};
 pub use api::{
-    Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, SharedCellError,
-    TraverseError, WireKey, WriteError, WriteThroughError,
+    Construction, Dataflow, Kernel, KernelProgram, Metadata, ProgramId, RefusedValue,
+    SharedCellError, TraverseError, WireKey, WriteError, WriteThroughError,
 };
 pub use assign::{Assigner, CoordinateRef, ExternRef, HeldKernel, RegisterCoordinateRef};
 pub(crate) use assign::{PutPlan, RegisterPutPlan};
@@ -311,14 +312,22 @@ mod tests {
             "(test)",
             crate::kernel::CompileLedger::new(),
         ));
-        let mut state = program.create_state();
+        let mut kernel = PolydatKernel::from_program(program);
 
-        state.set_input(1, Value::Str("alice".into()));
-        assert_eq!(state.get_input(1), Value::Str("alice".into()));
+        kernel
+            .set_input("token", Value::Str("alice".into()))
+            .unwrap();
+        assert_eq!(
+            Kernel::input_value(&kernel, "token"),
+            Some(Value::Str("alice".into()))
+        );
 
-        // Reset only capture inputs (from coord_count onward)
-        state.reset_inputs_from(1);
-        assert_eq!(state.get_input(1), Value::Str("anon".into()));
+        // Reset the externs; the coordinates are not inputs it resets.
+        Kernel::reset_inputs(&mut kernel);
+        assert_eq!(
+            Kernel::input_value(&kernel, "token"),
+            Some(Value::Str("anon".into()))
+        );
     }
 
     #[test]
@@ -351,17 +360,27 @@ mod tests {
             "(test)",
             crate::kernel::CompileLedger::new(),
         ));
-        let mut state = program.create_state();
+        let mut kernel = PolydatKernel::from_program(program);
 
-        state.set_inputs(&[42]);
-        state.set_input(1, Value::Str("alice".into()));
+        kernel.set_inputs(&[42]);
+        kernel
+            .set_input("token", Value::Str("alice".into()))
+            .unwrap();
 
-        state.invalidate_all();
-        assert_eq!(state.get_input(0), Value::U64(42));
-        assert_eq!(state.get_input(1), Value::Str("alice".into()));
-        state.reset_inputs_from(0);
-        assert_eq!(state.get_input(0), Value::U64(0));
-        assert_eq!(state.get_input(1), Value::Str("anon".into()));
+        Kernel::invalidate_all(&mut kernel);
+        assert_eq!(Kernel::input_value(&kernel, "cycle"), Some(Value::U64(42)));
+        assert_eq!(
+            Kernel::input_value(&kernel, "token"),
+            Some(Value::Str("alice".into()))
+        );
+        // A reset puts every extern's default and leaves the
+        // coordinates, which `set_inputs` positions, as they are.
+        Kernel::reset_inputs(&mut kernel);
+        assert_eq!(Kernel::input_value(&kernel, "cycle"), Some(Value::U64(42)));
+        assert_eq!(
+            Kernel::input_value(&kernel, "token"),
+            Some(Value::Str("anon".into()))
+        );
     }
 
     // ---------------------------------------------------------------

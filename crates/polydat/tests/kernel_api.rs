@@ -11,6 +11,15 @@ use polydat::ast::Value;
 use polydat::dsl::compile::{compile_polydat_to_assembler, compile_polydat_with};
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
 
+/// The output `name` read by its position in an `Accessor` bound to it:
+/// the positional road a host reads a fixed output through, beside
+/// `pull` by name.
+fn read_bound(k: &mut dyn Kernel, name: &str) -> Value {
+    polydat::kernel::Accessor::bind(k, &[name])
+        .expect("an output")
+        .read_at(0)
+}
+
 /// Every engine and provenance mode a host can name **and get**.
 /// `Native(Push)` is absent because native code has no push-only
 /// kernel and the factory refuses the pair rather than substituting
@@ -252,16 +261,18 @@ fn only_a_pull_that_reads_an_unset_extern_is_refused() {
     }
     for engine in all {
         let mut k = compile_polydat_with(SRC, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-        let tries = k.output_index("tries").expect("declared");
-        let label = k.output_index("label").expect("declared");
         k.set_inputs(&[1]);
         for round in ["declared without a default", "cleared by a host"] {
             assert_eq!(k.pull("tries"), Value::U64(3), "{engine}: {round}");
-            assert_eq!(k.pull_at(tries), Value::U64(3), "{engine}: {round}");
+            assert_eq!(
+                read_bound(k.as_mut(), "tries"),
+                Value::U64(3),
+                "{engine}: {round}"
+            );
             for by_index in [false, true] {
                 let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if by_index {
-                        k.pull_at(label)
+                        read_bound(k.as_mut(), "label")
                     } else {
                         k.pull("label")
                     }
@@ -388,18 +399,16 @@ fn an_unset_extern_answers_for_its_dependents_and_not_their_unit_mates() {
         for engine in all.iter().copied() {
             let mut k =
                 compile_polydat_with(src, engine).unwrap_or_else(|e| panic!("{engine}: {e}"));
-            let at = |name: &str| k.output_index(name).expect("declared");
-            let (a, b, c) = (at("a"), at("b"), at("c"));
             k.set_input("mode", Value::None)
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
             for x in [1u64, 2] {
                 k.set_inputs(&[x]);
                 want.set_inputs(&[x]);
-                for (name, index) in [("b", b), ("c", c)] {
+                for name in ["b", "c"] {
                     for by_index in [false, true] {
                         let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if by_index {
-                                k.pull_at(index)
+                                read_bound(k.as_mut(), name)
                             } else {
                                 k.pull(name)
                             }
@@ -428,7 +437,11 @@ fn an_unset_extern_answers_for_its_dependents_and_not_their_unit_mates() {
                 }
                 let served = want.pull("a");
                 assert_eq!(k.pull("a"), served, "{engine}: a by name: {src}");
-                assert_eq!(k.pull_at(a), served, "{engine}: a by index: {src}");
+                assert_eq!(
+                    read_bound(k.as_mut(), "a"),
+                    served,
+                    "{engine}: a by index: {src}"
+                );
             }
             k.set_input("mode", Value::U64(5))
                 .unwrap_or_else(|e| panic!("{engine}: {e}"));
@@ -444,9 +457,9 @@ fn an_unset_extern_answers_for_its_dependents_and_not_their_unit_mates() {
 }
 
 /// A `TypeMismatch` appends the reduction hint exactly when a vector of
-/// any lane type is written to a numeric or `bool` slot
-/// (type_system.md §3): every lane type earns it there, and none earns
-/// it written to another vector or to any other type.
+/// any lane type, or a list of strings, is written to a numeric or
+/// `bool` slot (type_system.md §3): every list type earns it there, and
+/// none earns it written to another list or to any other type.
 #[test]
 fn a_vector_written_to_a_scalar_slot_and_only_there_names_the_reduction() {
     use polydat::ast::PortType;
@@ -460,6 +473,7 @@ fn a_vector_written_to_a_scalar_slot_and_only_there_names_the_reduction() {
         PortType::VecF16,
         PortType::VecI16,
         PortType::VecI8,
+        PortType::VecStr,
     ];
     let hinted = |got: PortType, expected: PortType| {
         let text = WriteError::TypeMismatch {
@@ -523,9 +537,9 @@ fn every_engine_writes_by_one_rule() {
             }
             other => panic!("{engine}: expected UnknownWire, got {other:?}"),
         }
-        // The indexed road answers the same, including the same list.
-        match k.set_input_at(inputs.len() + 5, Value::U64(1)) {
-            Err(WriteError::UnknownWire { known, .. }) => {
+        // The bound road answers the same, including the same list.
+        match polydat::kernel::Assigner::bind(k.as_mut(), &[], &[], &["nope"]).err() {
+            Some(WriteError::UnknownWire { known, .. }) => {
                 assert_eq!(known, inputs, "{engine}: both roads list alike")
             }
             other => panic!("{engine}: expected UnknownWire, got {other:?}"),
@@ -1165,9 +1179,10 @@ fn every_engine_reports_its_plan() {
 }
 
 #[test]
-fn the_index_keyed_calls_agree_with_the_named_ones_on_every_engine() {
+fn the_bound_calls_agree_with_the_named_ones_on_every_engine() {
     // runtime_model.md §6: a host that binds the same inputs and reads the
-    // same outputs every cycle resolves the names once.
+    // same outputs every cycle resolves the names once, in a binding.
+    use polydat::kernel::{Assigner, WriteError};
     for engine in [
         Engine::Interpreter(JitMode::Auto),
         Engine::Closures(Provenance::Auto),
@@ -1177,15 +1192,13 @@ fn the_index_keyed_calls_agree_with_the_named_ones_on_every_engine() {
             continue;
         };
         let mut by_index = compile_polydat_with(SRC, engine).unwrap();
-        let scale = by_index.input_index("scale").unwrap();
-        let region = by_index.input_index("region").unwrap();
-        assert_eq!(by_index.input_index("cycle"), Some(0), "{engine}");
-        assert_eq!(by_index.input_index("nope"), None, "{engine}");
-        let key = by_index.output_index("key").unwrap();
-        let n = by_index.output_index("n").unwrap();
-        assert_eq!(by_index.output_index("nope"), None, "{engine}");
+        let names = by_index.output_names();
+        let mut drive = Assigner::bind(by_index.as_mut(), &["cycle"], &[], &["scale", "region"])
+            .unwrap()
+            .reading(&["key", "n"])
+            .unwrap();
         assert_eq!(
-            by_index.output_names()[key],
+            names[drive.outputs()[0].index()],
             "key",
             "{engine}: index among output_names"
         );
@@ -1195,25 +1208,35 @@ fn the_index_keyed_calls_agree_with_the_named_ones_on_every_engine() {
             by_name
                 .set_input("region", Value::Str(format!("r{cycle}").into()))
                 .unwrap();
-            by_index.set_inputs(&[cycle]);
-            by_index
-                .set_input_at(scale, Value::U64(100 + cycle))
+            drive.put(&[cycle]);
+            drive.set_at(0, Value::U64(100 + cycle)).unwrap();
+            drive
+                .set_at(1, Value::Str(format!("r{cycle}").into()))
                 .unwrap();
-            by_index
-                .set_input_at(region, Value::Str(format!("r{cycle}").into()))
-                .unwrap();
-            assert_eq!(
-                by_index.pull_at(key),
-                by_name.pull("key"),
-                "{engine} {cycle}"
-            );
-            assert_eq!(by_index.pull_at(n), by_name.pull("n"), "{engine} {cycle}");
+            assert_eq!(drive.read_at(0), by_name.pull("key"), "{engine} {cycle}");
+            assert_eq!(drive.read_at(1), by_name.pull("n"), "{engine} {cycle}");
         }
-        // A coordinate is not set by index through an extern write, and
-        // the wrong type is refused by name.
-        assert!(by_index.set_input_at(0, Value::U64(1)).is_err(), "{engine}");
-        let err = by_index.set_input_at(scale, Value::Str("x".into()));
+        // The wrong type is refused through the binding as by name.
+        let err = drive.set_at(0, Value::Str("x".into()));
         assert!(err.is_err(), "{engine}: {err:?}");
+        drop(drive);
+        // A coordinate is not bound as an extern, and a name the
+        // kernel does not declare is not bound at all.
+        assert!(
+            matches!(
+                Assigner::bind(by_index.as_mut(), &[], &[], &["cycle"]).err(),
+                Some(WriteError::CoordinateSlot { .. })
+            ),
+            "{engine}"
+        );
+        assert!(
+            matches!(
+                Assigner::bind(by_index.as_mut(), &[], &[], &["nope"]).err(),
+                Some(WriteError::UnknownWire { .. })
+            ),
+            "{engine}"
+        );
+        assert!(by_index.output("nope").is_err(), "{engine}");
     }
 }
 

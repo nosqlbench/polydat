@@ -64,8 +64,8 @@ impl OutputRef {
         }
     }
 
-    /// The output's position among [`Kernel::output_names`]: what
-    /// [`Kernel::pull_at`] takes.
+    /// The output's position among [`Kernel::output_names`].
+    /// It describes the output; no public method of a kernel takes it.
     #[inline]
     pub fn index(self) -> usize {
         self.index as usize
@@ -265,7 +265,7 @@ impl ReadSet {
     /// one output, by its index.
     #[inline]
     pub(crate) fn read_at(&self, kernel: &mut dyn Kernel, position: usize) -> Value {
-        kernel.pull_at(self.outputs[position].index())
+        kernel.pull_at(crate::kernel::SEAL, self.outputs[position].index())
     }
 }
 

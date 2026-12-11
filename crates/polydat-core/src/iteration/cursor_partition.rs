@@ -17,7 +17,7 @@
 //!   `PartitionSpec` against a known base extent.
 //!
 //! The parser, the resolution math, and the host-side `over` narrowing
-//! helpers (`resolve_over`, `cursor_over_partitions[_on]`, `cursor_slot_writes`)
+//! helpers (`resolve_over`, `cursor_over_partitions_on`, `cursor_slot_writes`)
 //! live here; the compiler's handling of the `over` clause is in
 //! `dsl::compile` and the cursor source factories are in
 //! `iteration::source`. The Polydat `Value`
@@ -2819,51 +2819,9 @@ pub fn resolve_over(
     }
 }
 
-/// The extent a cursor resolves partitions against: the schema's static
-/// extent when known, otherwise the difference of its extent outputs
-/// pulled from `state`.
-pub fn cursor_extent(
-    program: &crate::kernel::PolydatProgram,
-    state: &mut crate::kernel::PolydatState,
-    schema: &crate::iteration::source::SourceSchema,
-) -> u64 {
-    if let Some((start_out, end_out)) = &schema.extent_outputs {
-        let start = state.pull(program, start_out).as_u64();
-        let end = state.pull(program, end_out).as_u64();
-        let extent = end.saturating_sub(start);
-        return schema.extent_limit.map(|l| extent.min(l)).unwrap_or(extent);
-    }
-    schema.extent.unwrap_or(0)
-}
-
-/// Resolve the partitions a cursor's `over` clause denotes: the list the
-/// compiler resolved at build when the clause and the extent were
-/// constant, otherwise the raw `over` value pulled from `state` against
-/// the extent. Returns an empty list for a cursor without an `over`
-/// clause. The interpreter-state form of [`cursor_over_partitions_on`],
-/// which does the same on a kernel of any engine.
-pub fn cursor_over_partitions(
-    program: &crate::kernel::PolydatProgram,
-    state: &mut crate::kernel::PolydatState,
-    schema: &crate::iteration::source::SourceSchema,
-) -> Result<Vec<Partition>, String> {
-    if let Some(parts) = &schema.partitions {
-        return Ok(parts.clone());
-    }
-    let Some(raw) = &schema.partition_output else {
-        return Ok(Vec::new());
-    };
-    let value = state.pull(program, raw).clone();
-    let extent = cursor_extent(program, state, schema);
-    let open = !matches!(
-        schema.cursor_kind,
-        crate::iteration::source::CursorKind::Range
-    );
-    resolve_over(&value, extent, open)
-}
-
-/// [`cursor_extent`] through the [`Kernel`](crate::kernel::Kernel)
-/// trait, for a kernel on any engine.
+/// The extent a cursor resolves partitions against, on a kernel of any
+/// engine: the schema's static extent when known, otherwise the
+/// difference of its extent outputs pulled from `kernel`.
 pub fn cursor_extent_on(
     kernel: &mut dyn crate::kernel::Kernel,
     schema: &crate::iteration::source::SourceSchema,
@@ -2877,8 +2835,11 @@ pub fn cursor_extent_on(
     schema.extent.unwrap_or(0)
 }
 
-/// [`cursor_over_partitions`] through the [`Kernel`](crate::kernel::Kernel)
-/// trait, for a kernel on any engine.
+/// Resolve the partitions a cursor's `over` clause denotes, on a kernel
+/// of any engine: the list the compiler resolved at build when the
+/// clause and the extent were constant, otherwise the raw `over` value
+/// pulled from `kernel` against the extent ([`cursor_extent_on`]).
+/// Returns an empty list for a cursor without an `over` clause.
 pub fn cursor_over_partitions_on(
     kernel: &mut dyn crate::kernel::Kernel,
     schema: &crate::iteration::source::SourceSchema,

@@ -36,14 +36,14 @@ fn held(kernel: &dyn Kernel, input: &str) -> String {
     }
 }
 
+/// The parent scope: two constants and one value computed per cycle.
+const PARENT: &str = "input cycle: u64\n\
+                      const buckets := 16\n\
+                      const table := \"users\"\n\
+                      slot := hash(cycle) % buckets\n";
+
 fn main() {
-    // The parent scope: two constants and one value computed per cycle.
-    let mut parent = kernel(
-        "input cycle: u64\n\
-         const buckets := 16\n\
-         const table := \"users\"\n\
-         slot := hash(cycle) % buckets\n",
-    );
+    let mut parent = kernel(PARENT);
 
     println!("== A constant reaches a child when the child is bound ==");
     let mut reader = child_of(
@@ -88,8 +88,13 @@ fn main() {
 
     println!();
     println!("== What a child knows when it is constructed ==");
+    // Under a parent that has computed nothing yet. A child bound under
+    // one that has pulled `slot` reads that pull, which the parent's
+    // cell holds; it is still a value of a cycle, not a fact of the
+    // scope.
+    let unstarted = kernel(PARENT);
     let knows = child_of(
-        parent.as_ref(),
+        unstarted.as_ref(),
         "input cycle: u64\n\
          extern buckets: u64\n\
          extern slot: u64\n\

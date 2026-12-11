@@ -16,6 +16,10 @@
 //! declared type documents. `type_of` and `debug_repr` read the wire
 //! unwidened, by the type it declares: `type_of` names `f32`, and
 //! `debug_repr` writes the number under that name, `F32(1.5)`.
+//!
+//! A comprehension's source and predicate read a scope's names outside
+//! the graph, through a `Lookup`, and read a narrow float as its number
+//! too, whichever scope answers.
 
 use polydat::ast::Value;
 use polydat::dsl::compile::{CompileOptions, compile_polydat_kernel_with_options};
@@ -343,4 +347,272 @@ fn one_widening_serves_every_untyped_reader_of_a_wire() {
     wires.sort_unstable();
     wires.dedup();
     assert_eq!(wires.len(), all, "a wire widened twice: {widenings:?}");
+}
+
+/// The reads of a scope's wire, as `{v}`: a predicate comparing it, a
+/// predicate reading its truth, one passing it to a call, and a source
+/// that is the wire.
+const SCOPE_READS: &[(&str, Option<&str>)] = &[
+    ("k in 1, 2, 3", Some("{v} > 1")),
+    ("k in 1, 2, 3", Some("{v}")),
+    ("k in 1, 2, 3", Some("f64_add({v}, 0.5) > 2")),
+    ("k in {v}", None),
+];
+
+/// A scope of `x`, a narrow float of type `ty`, and `w`, the `f64` that
+/// holds its number, with a traversal of each of [`SCOPE_READS`] over
+/// `x` and then over `w`, in that order.
+fn scope_program(ty: &str) -> String {
+    let mut src = format!("input cycle: u64\nextern x: {ty}\nextern w: f64\n");
+    for (i, (clause, predicate)) in SCOPE_READS.iter().enumerate() {
+        for name in ["x", "w"] {
+            let placeholder = format!("{{{name}}}");
+            let clause = clause.replace("{v}", &placeholder);
+            let filter = predicate
+                .map(|p| format!(" where {}", p.replace("{v}", &placeholder)))
+                .unwrap_or_default();
+            src.push_str(&format!(
+                "for {clause}{filter} {{\n    o{i}{name} := k\n}}\n"
+            ));
+        }
+    }
+    src
+}
+
+/// `clause` filtered by `predicate`, with `{v}` the wire `name`, as the
+/// `for` lowering hands a comprehension to an evaluator: flattened and
+/// validated.
+fn scope_read(
+    clause: &str,
+    predicate: Option<&str>,
+    name: &str,
+) -> polydat::iteration::comprehension::validate::Validated {
+    use polydat::iteration::comprehension::ast::Comprehension;
+    use polydat::iteration::comprehension::source::{LiteralValue, Source};
+    let placeholder = format!("{{{name}}}");
+    let source = if clause.contains("{v}") {
+        Source::Generator {
+            expr: placeholder.clone(),
+            cardinality_hint: None,
+        }
+    } else {
+        Source::Literal {
+            values: (1..=3).map(LiteralValue::Int).collect(),
+        }
+    };
+    let mut ast = Comprehension::clause("k", source);
+    if let Some(p) = predicate {
+        ast = Comprehension::filter(ast, p.replace("{v}", &placeholder));
+    }
+    let flat = polydat::iteration::comprehension::flatten::flatten_static_sources(
+        &ast,
+        &polydat::kernel::interp::NoScope::new(),
+    );
+    polydat::iteration::comprehension::validate::validate(
+        &flat,
+        polydat::iteration::comprehension::validate::Mode::Permissive,
+    )
+    .unwrap_or_else(|e| panic!("{ast:?}: {e}"))
+}
+
+/// The values of `k` a comprehension's tuples bind, evaluated in `scope`.
+fn bound(
+    comprehension: &polydat::iteration::comprehension::validate::Validated,
+    scope: &dyn polydat::kernel::interp::Lookup,
+) -> Vec<Value> {
+    polydat::iteration::comprehension::runtime::evaluate_indexed(comprehension, scope)
+        .expect("evaluates")
+        .to_vec()
+        .into_iter()
+        .map(|tuple| {
+            tuple
+                .into_iter()
+                .find(|(n, _)| n == "k")
+                .map(|(_, v)| v)
+                .expect("binds k")
+        })
+        .collect()
+}
+
+/// A host's own scope: each name with the value its kernel holds and the
+/// type the kernel declares for it, as a host that keeps a kernel's
+/// values beside names of its own would answer.
+struct HostScope {
+    names: Vec<(String, Value, polydat::ast::PortType)>,
+    ledger: std::sync::Arc<polydat::kernel::CompileLedger>,
+}
+
+impl HostScope {
+    fn of(kernel: &dyn Kernel) -> Self {
+        let names = ["x", "w"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    kernel.input_value(name).expect("an input"),
+                    kernel.input_port_type(name).expect("a declared type"),
+                )
+            })
+            .collect();
+        Self {
+            names,
+            ledger: kernel.ledger().clone(),
+        }
+    }
+}
+
+impl polydat::kernel::interp::Lookup for HostScope {
+    fn lookup_declared(&self, name: &str) -> Option<polydat::derive_support::DeclaredValue> {
+        self.names
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, v, ty)| polydat::derive_support::DeclaredValue::new(v.clone(), *ty))
+    }
+    fn ledger(&self) -> &std::sync::Arc<polydat::kernel::CompileLedger> {
+        &self.ledger
+    }
+}
+
+/// A comprehension's predicate or source that reads an `f32` or `f16`
+/// of its scope reads the number it holds, as it reads the `f64`
+/// holding the same number, through every scope it can be read in: a
+/// traversal the kernel opens, and a host's evaluation through
+/// `KernelLookup` over the kernel, through the interpreter kernel
+/// itself, and through a scope of the host's own. On every engine in
+/// every provenance mode. A narrow float read as its bit pattern passes
+/// `{v} > 1` for every positive number, and `{v}` for `-0.0`.
+#[test]
+fn a_scope_s_narrow_float_reads_as_its_number_through_every_lookup() {
+    use polydat::kernel::interp::{KernelLookup, Lookup};
+    for (ty, values) in cases() {
+        let src = scope_program(ty);
+        let reads: Vec<_> = SCOPE_READS
+            .iter()
+            .map(|(clause, predicate)| {
+                (
+                    scope_read(clause, *predicate, "x"),
+                    scope_read(clause, *predicate, "w"),
+                )
+            })
+            .collect();
+        for &(bits, wide) in &values {
+            let write = |k: &mut dyn Kernel| {
+                k.set_input("x", Value::U64(bits)).expect("a bit pattern");
+                k.set_input("w", Value::F64(wide)).expect("an f64");
+            };
+            // The interpreter kernel is a scope itself.
+            let mut interpreter = polydat::dsl::compile_polydat_interpreter(&src).expect("builds");
+            write(&mut interpreter);
+            for engine in engines() {
+                let Some(mut k) = build(&src, engine) else {
+                    continue;
+                };
+                write(k.as_mut());
+                let host = HostScope::of(k.as_ref());
+                // A call's argument is bound to the value, never written
+                // into the expression as text, so an infinity and a NaN
+                // reach `f64_add` as every other number does.
+                for (i, (clause, predicate)) in SCOPE_READS.iter().enumerate() {
+                    let tag = format!("{ty} {wide:?} on {engine}: {clause} where {predicate:?}");
+                    // The kernel's own traversal of each wire.
+                    let mut activations = |index: usize| {
+                        let mut stream = k.traverse(index).expect("opens");
+                        let mut n = 0;
+                        while stream.advance().expect("advances").is_some() {
+                            n += 1;
+                        }
+                        n
+                    };
+                    let (narrow, widened) = (activations(2 * i), activations(2 * i + 1));
+                    assert_eq!(narrow, widened, "{tag}: traversal");
+                    // A host's evaluation of the same comprehensions.
+                    let (over_x, over_w) = &reads[i];
+                    let lookup = KernelLookup::new(k.as_ref());
+                    let scopes: [(&str, &dyn Lookup); 3] = [
+                        ("KernelLookup", &lookup),
+                        ("the interpreter kernel", &interpreter),
+                        ("a host's scope", &host),
+                    ];
+                    for (what, scope) in scopes {
+                        let (narrow, widened) = (bound(over_x, scope), bound(over_w, scope));
+                        assert!(
+                            narrow.len() == widened.len()
+                                && narrow.iter().zip(&widened).all(|(a, b)| same(a, b)),
+                            "{tag} through {what}: {narrow:?} of the {ty}, {widened:?} of the f64"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The reads of [`a_scope_s_narrow_float_reads_as_its_number_through_every_lookup`]
+/// of a few values, stated: `{x} > 1` keeps every tuple for `1.5` and
+/// none for `0.5` or `-0.0`, `{x}` keeps none for `-0.0`, `k in {x}`
+/// binds the number, and `"<{x}>"` interpolates it.
+#[test]
+fn a_scope_s_narrow_float_is_compared_as_its_number() {
+    use polydat::kernel::interp::KernelLookup;
+    let src = scope_program("f32");
+    let greater = scope_read("k in 1, 2, 3", Some("{v} > 1"), "x");
+    let truth = scope_read("k in 1, 2, 3", Some("{v}"), "x");
+    let held = scope_read("k in {v}", None, "x");
+    for engine in engines() {
+        let Some(mut k) = build(&src, engine) else {
+            continue;
+        };
+        for (x, kept, true_kept) in [(1.5f32, 3, 3), (0.5, 0, 3), (-0.0, 0, 0)] {
+            k.set_input("x", Value::U64(u64::from(x.to_bits())))
+                .expect("a bit pattern");
+            let scope = KernelLookup::new(k.as_ref());
+            assert_eq!(bound(&greater, &scope).len(), kept, "{engine}: {x} > 1");
+            assert_eq!(bound(&truth, &scope).len(), true_kept, "{engine}: {x}");
+            assert_eq!(
+                bound(&held, &scope),
+                vec![Value::F64(f64::from(x))],
+                "{engine}: k in {x}"
+            );
+            assert_eq!(
+                scope.lookup("x"),
+                Some(Value::F64(f64::from(x))),
+                "{engine}"
+            );
+            assert_eq!(
+                polydat::kernel::interp::interpolate_via_kernel("<{x}>", &scope).unwrap(),
+                format!("<{}>", Value::F64(f64::from(x)).to_display_string()),
+                "{engine}"
+            );
+        }
+    }
+}
+
+/// A kernel's scope coordinates hold a narrow float as the number it
+/// holds, as every untyped reader reads it: `ScopeCoord::vars` has the
+/// `f64` of the number, not the bit pattern, and the path
+/// `format_scope_coordinate_path` writes reads `w=1.5`, where the bit
+/// pattern would read `w=1069547520`.
+#[test]
+fn a_narrow_float_scope_coordinate_is_its_number() {
+    use polydat::kernel::format_scope_coordinate_path;
+    for (ty, values) in cases() {
+        let src = format!("input cycle: u64\nextern w: {ty}\nextern n: u64\n");
+        for &(bits, wide) in &values {
+            let mut k = polydat::dsl::compile_polydat_interpreter(&src).expect("builds");
+            k.set_input("w", Value::U64(bits)).expect("a bit pattern");
+            k.set_input("n", Value::U64(7)).expect("a u64");
+            // What the binder does once a child's inputs are in.
+            k.extend_scope_coordinates(&[]);
+            let path = k.scope_coordinates();
+            assert_eq!(path.len(), 1, "{ty} {wide:?}: {path:?}");
+            let w = path[0].vars.get("w").expect("w is a coordinate");
+            assert!(same(w, &Value::F64(wide)), "{ty} {wide:?}: {w:?}");
+            assert_eq!(path[0].vars.get("n"), Some(&Value::U64(7)), "{ty}");
+            assert_eq!(
+                format_scope_coordinate_path(path),
+                format!("(w={}, n=7)", Value::F64(wide).to_display_string()),
+                "{ty} {wide:?}"
+            );
+        }
+    }
 }

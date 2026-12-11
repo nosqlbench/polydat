@@ -6,8 +6,10 @@
 //! A suite is a set of groups, each a program and the engines to run it
 //! on, read from TOML or taken from the built-in suite (the engine
 //! ladder graph and a graph of conversions). Every rung, one group on
-//! one engine, runs through the surface a host uses: `set_inputs` and
-//! `pull_at` on a `Box<dyn Kernel>`. A rung is calibrated into batches
+//! one engine, runs through the surface a host uses: an `Assigner`
+//! bound to the cycle coordinate and the measured outputs on a
+//! `Box<dyn Kernel>`, putting the cycle and reading each output by its
+//! position in the binding. A rung is calibrated into batches
 //! of about `batch_ms`, warmed for `warmup_ms`, and measured for
 //! `measure_ms`; the rung's value for a round is the median batch, in
 //! nanoseconds per cycle. Rounds interleave every rung, and the order
@@ -357,11 +359,11 @@ struct Rung {
     group: String,
     engine: String,
     /// The kernel, bound to the cycle input, which is resolved once:
-    /// the one coordinate a cycle puts.
+    /// the one coordinate a cycle puts; and to the measured outputs,
+    /// which a cycle reads by their positions in the binding.
     drive: polydat::kernel::Assigner<Box<dyn Kernel>>,
     coords: Vec<u64>,
     cycle_at: usize,
-    outputs: Vec<usize>,
 }
 
 impl Rung {
@@ -374,8 +376,8 @@ impl Rung {
     fn step(&mut self) {
         self.coords[self.cycle_at] = self.coords[self.cycle_at].wrapping_add(1);
         self.drive.put_at(0, self.coords[self.cycle_at]);
-        for &o in &self.outputs {
-            black_box(self.drive.kernel().pull_at(o));
+        for position in 0..self.drive.outputs().len() {
+            black_box(self.drive.read_at(position));
         }
     }
 
@@ -575,27 +577,21 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
                 (true, Some(outs)) => outs.clone(),
                 (true, None) => kernel.output_names(),
             };
-            let outputs = wanted
-                .iter()
-                .map(|n| {
-                    kernel
-                        .output_index(n)
-                        .ok_or_else(|| format!("group `{}`: no output named `{n}`", g.name))
-                })
-                .collect::<Result<_, _>>()?;
+            let outputs: Vec<&str> = wanted.iter().map(String::as_str).collect();
             // Every coordinate once, here; a cycle then puts only the
             // one that moves.
             let mut kernel = kernel;
             kernel.set_inputs(&coords);
             let drive = polydat::kernel::Assigner::bind(kernel, &[g.cycle.as_str()], &[], &[])
-                .map_err(|e| format!("group `{}`: the input to cycle: {e}", g.name))?;
+                .map_err(|e| format!("group `{}`: the input to cycle: {e}", g.name))?
+                .reading(&outputs)
+                .map_err(|e| format!("group `{}`: {e}", g.name))?;
             rungs.push(Rung {
                 group: g.name.clone(),
                 engine: e.clone(),
                 drive,
                 coords,
                 cycle_at,
-                outputs,
             });
         }
     }

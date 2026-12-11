@@ -185,7 +185,7 @@ engines:
 | Among `input_names`, in `coord_count` | one name, one coordinate | one name, one coordinate |
 | In the flat form `set_inputs` takes (`coord_slots` values) | one value | two values: the low limb, then the high |
 | Starts as | `0` | the zero word |
-| `input_value_at`, `input_value` | `Value::U64` | `Value::Reg128(limbs, lanes)`, the lanes of the declared type |
+| `input_value` | `Value::U64` | `Value::Reg128(limbs, lanes)`, the lanes of the declared type |
 | Reference, resolved by name | `CoordinateRef`, from `coordinate` | `RegisterCoordinateRef`, from `register_coordinate` |
 | Put alone, through an `Assigner` bound to it | `put_at(position, u64)` | `put_register_at(position, Bits128)` |
 
@@ -346,12 +346,20 @@ B included).
   narrow input applies (§6).
 - Every other value goes through the catalog. That includes an `f64`
   for an `f32` or `f16` reader, which `__f64_to_f32` or `__f64_to_f16`
-  converts as it does over a wire. A value the catalog cannot convert
-  fails the converter.
-- Every failure message names the input, the value's type, the target
-  type, and what the conversion said, which holds the value:
-  `input 'd': cannot convert u64 to u8: value 256 exceeds u8::MAX
-  (255)`.
+  converts as it does over a wire. A number outside the readers' type
+  is refused as one, in the form it was written: an `i64` of 300 or -1
+  for a `u8` reader, text spelling `256`, and a finite `f64` or text
+  that an `f32` would round to an infinity (`1e300`). Any other value
+  the catalog cannot convert, as text that is not a number, fails the
+  converter with what the catalog said.
+- Every failure message names the input, the value's type and the
+  target type. A number out of range is reported in the one text of a
+  range refusal ([type_system.md](type_system.md) §4, "One refusal for
+  a number out of range"): `input 'd': out of range converting u64 to
+  u8: value 256 exceeds u8::MAX (255)`, and `input 'd': out of range
+  converting f64 to f32: value 1e300 out of f32 range [-3.4028235e38,
+  3.4028235e38]`. Any other failure is `input 'd': cannot convert str
+  to u8: …`, with what the conversion said.
 
 So a converter's readers are never handed a carrier outside their
 type, and no reader checks one: the readers' node bodies and the native
@@ -381,7 +389,10 @@ its input's type:
    `polydat::convert::to_port(value, PortType) -> Result<Value, ConvertError>`
    takes the value and the target port type and returns the converted
    value, or a `ConvertError` holding the value's type, the target
-   type, and the reason. The result is the target's carrier, by the
+   type, and the refusal: `ConvertRefusal::OutOfRange` with a number
+   outside the target's range as it was given, which a write of it
+   would refuse as `WriteError::OutOfRange`, or
+   `ConvertRefusal::Failed` with what the catalog said. The result is the target's carrier, by the
    rules of §5: a value that is the carrier already, and `None`, are
    returned unchanged, one stored under another variant with the
    same bits is returned under the carrier, and a carrier that does
@@ -402,7 +413,7 @@ its input's type:
    every input that was opened.
 
 A host must not rely on a write that converts: every host write
-(`set_input`, `set_input_at`, `set_cursor`) is checked against the
+(`set_input`, an `Assigner`'s `set_at`, `set_cursor`) is checked against the
 slot's type and never converted, on all four engines. `set_cursor`
 writes a cursor the program declares, each of its slots through this
 write; a name that is not a declared cursor is
@@ -429,11 +440,10 @@ it):
   to `extern d: u8` is refused with "out of range writing to slot 'd',
   declared u8: value 256 exceeds u8::MAX (255)". The value is never
   wrapped or truncated, and the slot keeps what it held. The error's
-  `value` is the number the slot's type reads in the carrier, as an
-  `i128`: the `i64` for a signed type, with `u64` storage read by its
-  bits, and the `u64` otherwise. It is the number and not the `Value`
-  so that the error every write returns a `Result` of holds nothing to
-  drop but its strings.
+  `value` is a `RefusedValue`, the number as it was given: here the
+  number the slot's type reads in the carrier, `Integer` of the `i64`
+  for a signed type, with `u64` storage read by its bits, and of the
+  `u64` otherwise, and `Bits` for a narrow float's bit pattern.
 
 The same two parts hold an input's default, at the build
 (`AssemblyError::InputDefault`), a binder's copy (§7), a write-through
@@ -442,12 +452,18 @@ commit, and `ScopedExpr::set`. A program's literal default, an
 made the value of `T` it denotes, in the type's carrier: an integer
 literal, possibly negated, a `u64` for an unsigned integer type and an
 `i64` for a signed one, and a float literal an `f64` or the bit pattern
-of an `f32` or `f16` ([polydat_grammar.md](polydat_grammar.md) §12). So
-`extern d: u8 = 256` is refused at the build by the second part, in the
-words a host's write of `U64(256)` gets, and `extern d: i8 = -129`
-likewise. A `name=value` assignment is a `str` default, converted to
-`T` by `convert::to_port` before the build, so a text the type does not
-take is refused there, in the adapter's words.
+of an `f32` or `f16` ([polydat_grammar.md](polydat_grammar.md) §12),
+and a string literal converted by the catalog's adapter from `str`. A
+literal that is a number outside `T`'s range is refused at the build
+with the second part's error, holding the number as it was written,
+whatever form it was written in: `extern d: u8 = 256`,
+`extern d: u64 = -1`, `extern d: f32 = 1e300`, `shared d: i8 := -129`
+and `extern d: u8 = "256"` are each `AssemblyError::InputDefault`
+holding `WriteError::OutOfRange`, in the words a host's write of
+`U64(256)` gets. A `name=value` assignment is a `str` default, so
+`polydat run f.pd d=256` against `extern d: u8` is refused as the
+literal `256` is, holding the text `256`, and a text the type does not
+take at all is refused at compile, in the adapter's words.
 
 A value that passes is held under the declared type's carrier, which is
 the shape a compiled engine reads back from the slot: `u64` storage for
@@ -513,6 +529,11 @@ does not fit it is refused with the write's own error,
 which holds the value: a parent's `limit` of `U64(256)` does not bind
 under a child that declares `extern limit: u8`, and one of `U64(255)`
 does. This holds for a declared input and for an inferred one alike.
+An inferred input converts a value of another type as
+`convert::to_port` does, and a number that conversion refuses for its
+range is the same error, holding the value as the parent holds it: an
+`I64(300)` under an inferred `u8`, an `F64(1e300)` under an inferred
+`f32`.
 
 A parent's `shared` binding and its computed outputs reach a child
 through a cell, not a copy: the child's input reads the parent's
@@ -592,7 +613,7 @@ appends the child module's log to it.
 
 ## 8. Relation to existing paths and specifications
 
-- The host writes (`set_input`, `set_input_at`, `set_cursor`) never
+- The host writes (`set_input`, an `Assigner`'s `set_at`, `set_cursor`) never
   convert, and refuse a carrier outside a narrow type's range (§6). A
   host that holds a value of another type converts it first with
   `convert::to_port`. `ScopedExpr::set` converts through
@@ -722,7 +743,13 @@ range (255 and 256, -128 and -129, and so on):
 - A binder's copy, by `bind_under` and by `propagate_inputs`, into a
   declared or an inferred narrow input is refused with
   `WriteError::OutOfRange` when the parent's value does not fit
-  (`a_binder_copy_into_a_narrow_input_is_held_to_its_range`).
+  (`a_binder_copy_into_a_narrow_input_is_held_to_its_range`), and so
+  is a value of another type whose conversion into an inferred input
+  is out of the input's range
+  (`a_binder_conversion_into_an_inferred_input_is_held_to_its_range`).
+- A converter refuses a number its readers' type cannot hold in the
+  form it was written, an `f64`, an `i64` or text, in the range
+  refusal's text (`a_converter_refuses_a_number_out_of_range_in_the_form_written`).
 - A cell of a wider type is not bound to a narrow input, and a cell of
   the input's type or a narrower one is
   (`a_cell_of_a_wider_type_is_not_bound_to_a_narrow_input`).
@@ -802,7 +829,8 @@ the `jit` feature, so a build without it does not run the property.
   declares the readers' type.
 - Every binder copy, `bind_under`'s and `propagate_inputs`', is one
   function, `kernel::bind::copy_from_parent`. It writes the value
-  through `set_input_at`. When the slot refuses the value and the child
+  through the kernel's typed write by input index, a sealed hook, at the
+  child's own index for the name. When the slot refuses the value and the child
   input's `type_origin` is `Inferred`, it converts the value through
   `adapt_boundary_value` to the type the refusal names and writes the
   result. A `Dyn` slot refuses nothing, so the binder never converts a

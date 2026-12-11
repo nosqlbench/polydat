@@ -188,15 +188,15 @@ fn activation_cost_is_flat_across_the_tuple_index() {
     let _ = measure(0..200);
     let head = measure(0..500);
     let tail = measure(3500..4000);
-    // Baseline: state allocation alone over the same program.
+    // Baseline: a kernel's allocation alone over the same program.
     let program = stream.traversal().program.clone();
     let start = Instant::now();
     for _ in 0..500 {
-        let _ = program.create_state();
+        let _ = polydat::KernelProgram::create_uninitialized(program.clone());
     }
     let alloc = start.elapsed().as_nanos() as f64 / 500.0;
     eprintln!(
-        "activation ns: first 500 = {head:.0}, last 500 = {tail:.0}, bare state allocation = {alloc:.0}"
+        "activation ns: first 500 = {head:.0}, last 500 = {tail:.0}, bare kernel allocation = {alloc:.0}"
     );
     // Flatness: the last block costs no more than twice the first, and
     // the state allocation is the dominant term of each.

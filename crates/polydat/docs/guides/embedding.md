@@ -147,7 +147,7 @@ drive.kernel().set_inputs(&[10, lo, hi]);
 
 It is one entry of `input_names` and one coordinate of `coord_count`,
 and two values of the flat form `set_inputs` takes, whose length is
-`coord_slots()`. `input_value_at` reports it as a
+`coord_slots()`. `input_value` reports it as a
 `Value::Reg128(limbs, lanes)` under the lanes of its declared type, and
 it starts as the zero word. The two kinds of coordinate are different
 types too: binding `packet` among the `u64` coordinates, or `cycle`
@@ -172,25 +172,27 @@ work the kernel skips when inputs repeat. Here that is native code with
 small; §11 names the engines and the provenance modes.
 
 `pull` looks the name up on every call. A host that reads the same
-outputs every cycle can resolve each name once with `output_index`,
-which takes the name and returns the output's index, and then pull by
-index with `pull_at`, so no lookup runs per cycle. The index is the
+outputs every cycle binds the names once, in an `Accessor`, which
+resolves each on the kernel it holds, and then reads each by its
+position in the binding with `read_at`, so no lookup runs per cycle.
+A position is the host's own: the order it named the outputs in. The
+index each output resolved to, which `outputs()` reports, is the
 output's position in `output_names`, which lists the anonymous
 intermediate wires too, so the indices of the named outputs are not
-consecutive. The binary's fibers (the worker loops that drive a run,
-one kernel each) pull this way.
+consecutive; it describes the output, and no method of a kernel takes
+it, so an index found on one kernel cannot be read on another. The
+binary's fibers (the worker loops that drive a run, one kernel each)
+pull this way.
 
 ```rust
-let at: Vec<usize> = ["user_id", "score", "label"]
-    .iter()
-    .map(|n| kernel.output_index(n).expect("a named output"))
-    .collect();
-println!("output indices: {at:?}");
+let mut at = Accessor::bind(kernel.as_mut(), &["user_id", "score", "label"])?;
+let indices: Vec<usize> = at.outputs().iter().map(|o| o.index()).collect();
+println!("output indices: {indices:?}");
 for cycle in [3u64, 4] {
-    kernel.set_inputs(&[cycle]);
-    let user_id = kernel.pull_at(at[0]).as_u64();
-    let score = kernel.pull_at(at[1]).as_f64();
-    let label = kernel.pull_at(at[2]).as_str().to_string();
+    at.kernel().set_inputs(&[cycle]);
+    let user_id = at.read_at(0).as_u64();
+    let score = at.read_at(1).as_f64();
+    let label = at.read_at(2).as_str().to_string();
     println!("cycle {cycle} by index: user_id={user_id} score={score:.3} label={label}");
 }
 ```
@@ -201,15 +203,16 @@ cycle 3 by index: user_id=139053 score=0.350 label=user-139053
 cycle 4 by index: user_id=603978 score=0.869 label=user-603978
 ```
 
-`output_index` returns `None` for a name the program does not bind.
-`pull_at` with an index past the last output panics; like a typed
-accessor on the wrong variant, that is a host bug.
+A name the program does not bind is refused when the accessor is bound
+(`ReadError::UnknownOutput`, listing the outputs). `read_at` with a
+position past the outputs bound panics; like a typed accessor on the
+wrong variant, that is a host bug.
 
-Each `pull` and each `pull_at` is a read of its own. A host that reads
-the same few outputs every cycle binds them as a set and reads the set:
-an `Accessor` is bound to one kernel and to the outputs named, resolves
-each once, and has the kernel's engine work out once what reading them
-together takes. `pull_into` then reads them all as one read, into a
+Each `pull` and each `read_at` is a read of its own. A host that reads
+the same few outputs every cycle reads the bound set instead: an
+`Accessor` has the kernel's engine work out once, when it is bound,
+what reading its outputs together takes. `pull_into` then reads them
+all as one read, into a
 vector the host keeps and reuses, in the order they were named. An
 `Assigner` takes a set of outputs too, with `reading`, so a host that
 puts and then reads every cycle does both through one object.
@@ -387,22 +390,22 @@ then sees a constant, folds it, and native code embeds it as an
 immediate operand. Use `set_input` when the value varies from kernel to
 kernel, such as a per-thread shard label.
 
-When the value varies per cycle, look the extern up once with
-`input_index`, which takes the name and returns the input's index, and
-write it each cycle with `set_input_at`, which takes that index and the
-value. The index is the input's position in `input_names`, which lists
-the coordinates first, so an extern's index follows them. The write is
-the same typed write as `set_input`, with the same refusal of a
+When the value varies per cycle, bind the extern once in an
+`Assigner`, with the outputs read after it, and write it each cycle
+with `set_at`, which takes its position in the binding and the value.
+The index the extern resolved to, which `externs()` reports, is its
+position in `input_names`, which lists the coordinates first, so an
+extern's index follows them; no method of a kernel takes it. The write
+is the same typed write as `set_input`, with the same refusal of a
 mismatch, and no lookup runs per cycle.
 
 ```rust
-let region = kernel.input_index("region").expect("a declared extern");
-let key = kernel.output_index("key").expect("a named output");
-println!("input index of region: {region}");
+let mut drive = Assigner::bind(kernel.as_mut(), &[], &[], &["region"])?.reading(&["key"])?;
+println!("input index of region: {}", drive.externs()[0].index());
 for (cycle, name) in [(8u64, "us-east"), (9, "eu-west"), (10, "ap-south")] {
-    kernel.set_inputs(&[cycle]);
-    kernel.set_input_at(region, Value::Str(name.into()))?;
-    println!("cycle {cycle} by index: {}", kernel.pull_at(key).as_str());
+    drive.kernel().set_inputs(&[cycle]);
+    drive.set_at(0, Value::Str(name.into()))?;
+    println!("cycle {cycle} by index: {}", drive.read_at(0).as_str());
 }
 ```
 
@@ -524,9 +527,9 @@ The serial sum runs the same cycles on one kernel. This is all a host
 does for concurrency: decide which thread gets which coordinates,
 create one kernel per thread, and never share a kernel between threads.
 `examples/multi_thread.rs` shows the same pattern at a million cycles
-per thread, with timing. The interpreter's program has the same shape
-under its own names, `PolydatProgram` and one `PolydatState` per
-thread through `create_state`.
+per thread, with timing. The interpreter's program is shared the same
+way: `into_program` on an interpreter kernel gives its
+`PolydatProgram`, and `create_kernel` makes a kernel of it per thread.
 
 ### Scope trees on all four engines
 
@@ -554,13 +557,17 @@ them again.
 
 A module is compiled once per engine, and each instance adds only a new
 kernel state, so instantiating one per iteration tuple compiles nothing
-after the first. Per cycle, a host drives a scope kernel by index
-through `pull_at`, `input_value_at`, `set_input_at`, `reset_inputs`,
+after the first. Per cycle, a host drives a scope kernel through a
+binding made once (an `Assigner`'s `put`, `set_at` and `read_at`, an
+`Accessor`'s `read_at` and `pull_into`), `reset_inputs`,
 `publish_broadcasts`, and `commit_write_throughs`, none of which looks
-a name up. A host that resolves its indices once records the
-`program_id()` it resolved them against and may reuse them on any
-kernel with that id: the id is equal for every kernel of one program
-and for its forks.
+a name up. A binding is carried to a fork of its kernel, a kernel of the
+same program, by `fork()`, with nothing resolved again; a kernel the
+program creates is bound by name. An input's value, default, and whether
+it is bound to a cell are read by name (`input_value`, `input_default`,
+`input_is_cell_bound`). `program_id()` is equal for every kernel of one
+program and for its forks, which is what a host keys a cache of
+bindings or plans of its own on.
 
 The rule above, one kernel per thread, applies to kernels you evaluate.
 A scope *parent* is different: every `Kernel` is `Sync`, so a parent may

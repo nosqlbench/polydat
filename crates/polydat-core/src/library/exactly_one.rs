@@ -142,6 +142,16 @@ fn exactly_one_value(body: Value) -> String {
             }
             Value::I64(arc[0] as i64)
         }
+        Value::VecStr(arc) => {
+            if arc.len() != 1 {
+                panic!(
+                    "exactly_one_value: expected unary structure \
+                     (1 row × 1 column), found vec_str of length {}",
+                    arc.len()
+                );
+            }
+            Value::Str(arc[0].clone())
+        }
 
         Value::None => panic!(
             "exactly_one_value: empty body (Value::None); the upstream \

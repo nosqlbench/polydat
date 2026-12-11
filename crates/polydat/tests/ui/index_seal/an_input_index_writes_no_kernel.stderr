@@ -1,0 +1,31 @@
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/index_seal/an_input_index_writes_no_kernel.rs:18:15
+   |
+18 |     let _ = b.set_input_at(e, Value::U64(9));
+   |               ^^^^^^^^^^^^ - argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |         fn set_input_at(
+   |            ^^^^^^^^^^^^
+help: provide the argument
+   |
+18 |     let _ = b.set_input_at(/* Seal */, e, Value::U64(9));
+   |                            +++++++++++
+
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/index_seal/an_input_index_writes_no_kernel.rs:19:15
+   |
+19 |     let _ = b.init_input_at(e, Value::U64(9));
+   |               ^^^^^^^^^^^^^ - argument #1 of type `kernel::api::internals::Seal` is missing
+   |
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |         fn init_input_at(
+   |            ^^^^^^^^^^^^^
+help: provide the argument
+   |
+19 |     let _ = b.init_input_at(/* Seal */, e, Value::U64(9));
+   |                             +++++++++++

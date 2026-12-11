@@ -555,8 +555,10 @@ mod tests {
         for cycle in [0u64, 7, 0xFEED] {
             p1.set_inputs(&[cycle]);
             let want = p1.pull("out").as_f64();
-            let slot = p2.resolve_output("out").unwrap();
-            let got = f64::from_bits(p2.eval_for_slot(&[cycle], slot));
+            let got = polydat::SlotReader::bind(p2.as_mut(), &["out"])
+                .unwrap()
+                .eval_for(&[cycle], 0);
+            let got = f64::from_bits(got);
             assert_eq!(got, want, "P2 vec flow mismatch at cycle={cycle}");
         }
 
@@ -571,9 +573,9 @@ mod tests {
             for cycle in [0u64, 7, 0xFEED] {
                 p1.set_inputs(&[cycle]);
                 let want = p1.pull("out").as_f64();
-                let slot = hy.resolve_output("out").unwrap();
-                hy.eval_at(&[cycle]);
-                let got = f64::from_bits(hy.get_slot(slot));
+                let mut out = polydat::SlotReader::bind(hy.as_mut(), &["out"]).unwrap();
+                out.eval(&[cycle]);
+                let got = f64::from_bits(out.word_at(0));
                 assert_eq!(got, want, "hybrid vec flow mismatch at cycle={cycle}");
             }
         }
@@ -596,13 +598,13 @@ mod tests {
                 polydat_core::Provenance::Raw,
             ))
             .expect("P2-eligible");
-        let slot = p2.resolve_output("out").unwrap();
+        let mut out = polydat::SlotReader::bind(p2.as_mut(), &["out"]).unwrap();
         // Interleave cycles so stale-scratch bugs would surface as
         // cross-cycle contamination.
         for cycle in [1u64, 9, 1, 42, 9, 1] {
             p1.set_inputs(&[cycle]);
             let want = p1.pull("out").as_f64();
-            let got = f64::from_bits(p2.eval_for_slot(&[cycle], slot));
+            let got = f64::from_bits(out.eval_for(&[cycle], 0));
             assert_eq!(got, want, "scratch reuse mismatch at cycle={cycle}");
         }
     }

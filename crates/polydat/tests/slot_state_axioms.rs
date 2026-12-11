@@ -76,36 +76,38 @@ fn s5_skip_engines_match_raw_oracle() {
         .compile_slots(polydat::Engine::Native(polydat::Provenance::PushPull))
         .expect("hybrid");
 
-    let out = raw.resolve_output("out").unwrap();
-    let vsum = raw.resolve_output("vsum").unwrap();
+    // Each kernel's outputs bound on that kernel: `out` at 0, `vsum`
+    // at 1.
+    fn bind<'k>(
+        k: &'k mut (dyn polydat::SlotKernel + 'k),
+    ) -> polydat::SlotReader<'k, dyn polydat::SlotKernel + 'k> {
+        polydat::SlotReader::bind(k, &["out", "vsum"]).expect("out, vsum")
+    }
+    let mut raw = bind(raw.as_mut());
+    let mut push = bind(push.as_mut());
+    let mut pull = bind(pull.as_mut());
+    let mut pushpull = bind(pushpull.as_mut());
+    let mut hybrid = bind(hybrid.as_mut());
 
     for (i, &cycle) in input_seq(120).iter().enumerate() {
-        raw.eval_at(&[cycle]);
-        push.eval_at(&[cycle]);
-        pull.eval_at(&[cycle]);
-        pushpull.eval_at(&[cycle]);
-        hybrid.eval_at(&[cycle]);
+        raw.eval(&[cycle]);
+        push.eval(&[cycle]);
+        pull.eval(&[cycle]);
+        pushpull.eval(&[cycle]);
+        hybrid.eval(&[cycle]);
 
-        let want_out = raw.get_slot(out);
-        let want_vsum: Vec<f32> = raw.read_vec_f32(vsum).to_vec();
+        let want_out = raw.word_at(0);
+        let want_vsum: Vec<f32> = raw.vec_f32_at(1).to_vec();
 
-        assert_eq!(push.get_slot(out), want_out, "push scalar @ {i}");
-        assert_eq!(pull.get_slot(out), want_out, "pull scalar @ {i}");
-        assert_eq!(pushpull.get_slot(out), want_out, "pushpull scalar @ {i}");
-        assert_eq!(hybrid.get_slot(out), want_out, "hybrid scalar @ {i}");
+        assert_eq!(push.word_at(0), want_out, "push scalar @ {i}");
+        assert_eq!(pull.word_at(0), want_out, "pull scalar @ {i}");
+        assert_eq!(pushpull.word_at(0), want_out, "pushpull scalar @ {i}");
+        assert_eq!(hybrid.word_at(0), want_out, "hybrid scalar @ {i}");
 
-        assert_eq!(push.read_vec_f32(vsum), &want_vsum[..], "push ref @ {i}");
-        assert_eq!(pull.read_vec_f32(vsum), &want_vsum[..], "pull ref @ {i}");
-        assert_eq!(
-            pushpull.read_vec_f32(vsum),
-            &want_vsum[..],
-            "pushpull ref @ {i}"
-        );
-        assert_eq!(
-            hybrid.read_vec_f32(vsum),
-            &want_vsum[..],
-            "hybrid ref @ {i}"
-        );
+        assert_eq!(push.vec_f32_at(1), &want_vsum[..], "push ref @ {i}");
+        assert_eq!(pull.vec_f32_at(1), &want_vsum[..], "pull ref @ {i}");
+        assert_eq!(pushpull.vec_f32_at(1), &want_vsum[..], "pushpull ref @ {i}");
+        assert_eq!(hybrid.vec_f32_at(1), &want_vsum[..], "hybrid ref @ {i}");
     }
 }
 
@@ -119,26 +121,26 @@ fn s2_raw_readers_refuse_ref_slots() {
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .expect("P2");
     p2.eval_at(&[42]);
-    let vsum = p2.resolve_output("vsum").unwrap();
-
-    // Typed accessor works and sees real data.
-    assert_eq!(p2.read_vec_f32(vsum).len(), 19);
-
-    // Raw readers panic, citing S2.
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = p2.get_slot(vsum);
-    }));
-    assert!(r.is_err(), "get_slot must refuse a Ref2-colored slot");
-
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = p2.get("vsum");
     }));
     assert!(r.is_err(), "get must refuse a Ref2-colored output");
 
+    let mut vsum = polydat::SlotReader::bind(p2.as_mut(), &["vsum"]).expect("vsum");
+
+    // Typed accessor works and sees real data.
+    assert_eq!(vsum.vec_f32_at(0).len(), 19);
+
+    // Raw readers panic, citing S2.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = p2.eval_for_slot(&[43], vsum);
+        let _ = vsum.word_at(0);
     }));
-    assert!(r.is_err(), "eval_for_slot must refuse a Ref2-colored slot");
+    assert!(r.is_err(), "word_at must refuse a Ref2-colored slot");
+
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = vsum.eval_for(&[43], 0);
+    }));
+    assert!(r.is_err(), "eval_for must refuse a Ref2-colored slot");
 }
 
 /// S2 — wrong-typed accessor reads fail loudly instead of
@@ -150,9 +152,9 @@ fn s2_typed_accessor_rejects_wrong_lane_type() {
         .compile_slots(polydat::Engine::Closures(polydat::Provenance::Raw))
         .expect("P2");
     p2.eval_at(&[42]);
-    let vsum = p2.resolve_output("vsum").unwrap();
+    let vsum = polydat::SlotReader::bind(p2.as_mut(), &["vsum"]).expect("vsum");
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = p2.read_vec_i32(vsum);
+        let _ = vsum.vec_i32_at(0);
     }));
     assert!(r.is_err(), "f32 scratch must not read as i32");
 }
@@ -288,6 +290,15 @@ fn s10_from_raw_parts_tripwire() {
         (
             "polydat-derive/src/lib.rs",
             "the emitted slot kit's pair view",
+        ),
+        // A variadic run of `i64` or `f64` wires read as its slot words
+        // in place (`words_as_i64`, `words_as_f64`): no `Ref2` pair is
+        // dereferenced; the view borrows the step's own `&[u64]` inputs
+        // and only retypes words every bit pattern of which is a valid
+        // element of the same size and alignment.
+        (
+            "polydat-core/src/derive_support.rs",
+            "variadic words read in place",
         ),
     ];
     assert_tripwire(

@@ -330,13 +330,17 @@ mod jit_impl {
         fn eval_members(&self, inputs: &[Value], outputs: &mut [Value]) {
             let mut values: Vec<Vec<Value>> = Vec::with_capacity(self.members.len());
             for (m, member) in self.members.iter().enumerate() {
-                let ins: Vec<Value> = self.sub_wiring[m]
-                    .iter()
-                    .map(|src| match src {
-                        WireSource::Input(i) => inputs[*i].clone(),
-                        WireSource::NodeOutput(j, p) => values[*j][*p].clone(),
-                    })
-                    .collect();
+                // Each member reads a free widening's wire as its port's
+                // type (`assembly::read_type`), as the interpreter does.
+                let ins: Vec<Value> = crate::compile::assembly::read_values(
+                    member.as_ref(),
+                    self.sub_wiring[m].iter().map(|src| match src {
+                        WireSource::Input(i) => (inputs[*i].clone(), self.in_types[*i]),
+                        WireSource::NodeOutput(j, p) => {
+                            (values[*j][*p].clone(), self.members[*j].meta().outs[*p].typ)
+                        }
+                    }),
+                );
                 let mut outs = vec![Value::None; member.meta().outs.len()];
                 if member.accepts_none_inputs() || !ins.iter().any(|v| matches!(v, Value::None)) {
                     let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
@@ -912,13 +916,20 @@ mod jit_impl {
                 .ok_or_else(|| "a member is already in another segment".to_string())?;
             let member_ports: Vec<PortType> =
                 member.meta().wire_inputs().iter().map(|p| p.typ).collect();
-            let wire_types: Vec<PortType> = dag.wiring[m]
+            // Each wire's own type, which a boundary input is
+            // marshaled as, and the type the member reads it as, which
+            // differs where the wire reaches its port through a free
+            // widening (`assembly::read_type`): the member reads the
+            // same slot.
+            let own_types: Vec<PortType> = dag.wiring[m]
                 .iter()
                 .map(|src| match src {
                     WireSource::Input(i) => dag.input_defs[*i].port_type,
                     WireSource::NodeOutput(j, p) => out_types[*j][*p],
                 })
                 .collect();
+            let wire_types =
+                crate::compile::assembly::read_types_of(member.as_ref(), own_types.iter().copied());
             // A node that lowers as a slot call runs the kit built for
             // its wire types (compiled_handles.md §6), so its advertised
             // port types do not bind its wires: a variadic that inspects
@@ -972,15 +983,16 @@ mod jit_impl {
                 if seen_in.contains_key(&key) {
                     continue;
                 }
-                if !scalar_ok(ty) {
+                let own = own_types[k];
+                if !scalar_ok(own) {
                     return Err(audit_skip(
                         members.len(),
-                        &format!("boundary input of type {ty:?} is not marshalable"),
+                        &format!("boundary input of type {own:?} is not marshalable"),
                     ));
                 }
                 seen_in.insert(key, boundary_in.len());
                 boundary_in.push(src.clone());
-                in_types.push(ty);
+                in_types.push(own);
             }
         }
         // `split_by_inputs` cut the component into pieces within the

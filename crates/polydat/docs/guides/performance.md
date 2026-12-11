@@ -258,7 +258,9 @@ cargo bench -p polydat --no-default-features --features bench-tiers --bench engi
 ## `polydat perf`
 
 The binary measures programs itself, through the surface a host uses:
-`set_inputs` and `pull_at` on a `Box<dyn Kernel>`, on all four engines. Its numbers
+an `Assigner` bound to the cycle coordinate and the measured outputs on a
+`Box<dyn Kernel>`, putting the cycle and reading each output by its position in
+the binding, on all four engines. Its numbers
 are therefore the per-cycle cost a host sees, and they are larger than the engine
 ladder's, which times `eval` and slot reads on a kernel named by its own type.
 Use the ladder bench to look inside an engine and `polydat perf` to see what a

@@ -436,6 +436,12 @@ pub enum Value {
     /// (type_system_alignment.md §8.2). Unsigned byte buffers are
     /// spelled `Bytes`.
     VecI8(SliceArc<i8>),
+    /// A list of strings, the list carrier for text beside the seven
+    /// numeric lanes. Each element is a shared `Arc<str>`, so cloning
+    /// the list is one `Arc::clone` and reading an element out of it
+    /// is another; no string is copied. `to_display_string()` renders
+    /// it as a JSON array of strings.
+    VecStr(SliceArc<Arc<str>>),
     /// The absent value (none_semantics.md): fresh buffer slots start as
     /// `None`, and the kernel propagates it through nodes that do
     /// not `accepts_none_inputs`.
@@ -474,6 +480,7 @@ impl PartialEq for Value {
             (Value::VecF16(a), Value::VecF16(b)) => a == b,
             (Value::VecI16(a), Value::VecI16(b)) => a == b,
             (Value::VecI8(a), Value::VecI8(b)) => a == b,
+            (Value::VecStr(a), Value::VecStr(b)) => a == b,
             _ => false,
         }
     }
@@ -678,6 +685,7 @@ impl Value {
             Value::VecF16(_) => PortType::VecF16,
             Value::VecI16(_) => PortType::VecI16,
             Value::VecI8(_) => PortType::VecI8,
+            Value::VecStr(_) => PortType::VecStr,
             // `None` is the absence of a value, which no port type
             // names. `U64` is what this has always answered, and
             // callers that care read it through
@@ -905,53 +913,13 @@ impl Value {
         }
     }
 
-    /// The text of [`Self::out_of_range`] for a value that does not fit.
+    /// The text of [`Self::out_of_range`] for a value that does not fit:
+    /// [`RefusedValue::reason`](crate::kernel::RefusedValue::reason) of
+    /// the number the carrier holds as the slot's type reads it.
     #[cold]
     #[inline(never)]
     fn range_refusal(&self, slot_type: PortType) -> String {
-        Self::range_reason(slot_type, self.carried_number(slot_type))
-    }
-
-    /// Why the number `n` does not fit the narrow type `slot_type`, in
-    /// the words of the catalog's narrowing adapter
-    /// ([`Self::out_of_range`]).
-    #[cold]
-    pub(crate) fn range_reason(slot_type: PortType, n: i128) -> String {
-        let keyword = slot_type.to_keyword();
-        let above = |max: u64| format!("value {n} exceeds {keyword}::MAX ({max})");
-        let pattern = |bits: &str, max: u64| {
-            format!("value {n} is not an {keyword} bit pattern: it exceeds {bits}::MAX ({max})")
-        };
-        let outside =
-            |min: i64, max: i64| format!("value {n} out of {keyword} range [{min}, {max}]");
-        match slot_type {
-            PortType::U8 => above(u64::from(u8::MAX)),
-            PortType::U16 => above(u64::from(u16::MAX)),
-            PortType::U32 => above(u64::from(u32::MAX)),
-            PortType::F16 => pattern("u16", u64::from(u16::MAX)),
-            PortType::F32 => pattern("u32", u64::from(u32::MAX)),
-            PortType::I8 => outside(i64::from(i8::MIN), i64::from(i8::MAX)),
-            PortType::I16 => outside(i64::from(i16::MIN), i64::from(i16::MAX)),
-            PortType::I32 => outside(i64::from(i32::MIN), i64::from(i32::MAX)),
-            _ => format!("value {n} does not fit {keyword}"),
-        }
-    }
-
-    /// The number this carrier holds as a slot of type `slot_type` reads
-    /// it: the `i64` for a signed type, with `u64` storage read by its
-    /// bits, and the `u64` for every other, a narrow float's bit pattern
-    /// included. Zero for a value that is no integer carrier.
-    pub(crate) fn carried_number(&self, slot_type: PortType) -> i128 {
-        let signed = matches!(
-            slot_type,
-            PortType::I8 | PortType::I16 | PortType::I32 | PortType::I64
-        );
-        match self {
-            Value::U64(n) if signed => i128::from(*n as i64),
-            Value::U64(n) => i128::from(*n),
-            Value::I64(n) => i128::from(*n),
-            _ => 0,
-        }
+        crate::kernel::RefusedValue::of_carrier(self, slot_type).reason(slot_type)
     }
 
     /// Borrow a `VecI32` value as `&[i32]`. Panics on type mismatch.
@@ -1005,6 +973,15 @@ impl Value {
         match self {
             Value::VecI8(arc) => arc,
             _ => panic!("expected VecI8, got {}", self.type_name()),
+        }
+    }
+
+    /// Borrow a `VecStr` value as `&[Arc<str>]`. Panics on type mismatch.
+    #[inline]
+    pub fn as_vec_str(&self) -> &[Arc<str>] {
+        match self {
+            Value::VecStr(arc) => arc,
+            _ => panic!("expected VecStr, got {}", self.type_name()),
         }
     }
 
@@ -1190,6 +1167,9 @@ impl Value {
                 s.push(']');
                 s
             }
+            // A JSON array of strings, each element escaped as a JSON
+            // string, so the text reads back through `str_to_vec_str`.
+            Value::VecStr(arc) => vec_str_json_text(arc),
             Value::None => String::new(),
         }
     }
@@ -1238,6 +1218,10 @@ impl Value {
     }
 
     /// JSON representation for any value. Works across all variants.
+    ///
+    /// A float, alone, in a list or in a register lane view, is its
+    /// JSON number, and NaN, `inf` and `-inf`, which JSON has no number
+    /// for, are `null` ([`float_json`]).
     pub fn to_json_value(&self) -> serde_json::Value {
         match self {
             Value::U64(v) => serde_json::Value::from(*v),
@@ -1281,23 +1265,20 @@ impl Value {
                 RegLanes::F16x8 => serde_json::Value::Array(
                     b.lanes_f16()
                         .iter()
-                        .map(|f| serde_json::json!(f.to_f32()))
+                        .map(|f| float_json(f.to_f64()))
                         .collect(),
                 ),
                 RegLanes::F32x4 => serde_json::Value::Array(
                     b.lanes_f32()
                         .iter()
-                        .map(|f| serde_json::json!(*f))
+                        .map(|f| float_json(f64::from(*f)))
                         .collect(),
                 ),
-                RegLanes::F64x2 => serde_json::Value::Array(
-                    b.lanes_f64()
-                        .iter()
-                        .map(|f| serde_json::json!(*f))
-                        .collect(),
-                ),
+                RegLanes::F64x2 => {
+                    serde_json::Value::Array(b.lanes_f64().iter().map(|f| float_json(*f)).collect())
+                }
             },
-            Value::F64(v) => serde_json::json!(*v),
+            Value::F64(v) => float_json(*v),
             Value::Bool(v) => serde_json::Value::from(*v),
             Value::Str(v) => serde_json::Value::from(&**v),
             Value::Bytes(v) => {
@@ -1310,20 +1291,20 @@ impl Value {
             // data to serialize: its description, as a handle has none.
             Value::Dataset(d) => serde_json::Value::String(d.display()),
             Value::VecF32(arc) => {
-                serde_json::Value::Array(arc.iter().map(|f| serde_json::json!(*f)).collect())
+                serde_json::Value::Array(arc.iter().map(|f| float_json(f64::from(*f))).collect())
             }
             Value::VecI32(arc) => {
                 serde_json::Value::Array(arc.iter().map(|i| serde_json::Value::from(*i)).collect())
             }
             Value::VecF64(arc) => {
-                serde_json::Value::Array(arc.iter().map(|f| serde_json::json!(*f)).collect())
+                serde_json::Value::Array(arc.iter().map(|f| float_json(*f)).collect())
             }
             Value::VecI64(arc) => {
                 serde_json::Value::Array(arc.iter().map(|i| serde_json::Value::from(*i)).collect())
             }
-            Value::VecF16(arc) => serde_json::Value::Array(
-                arc.iter().map(|f| serde_json::json!(f.to_f32())).collect(),
-            ),
+            Value::VecF16(arc) => {
+                serde_json::Value::Array(arc.iter().map(|f| float_json(f.to_f64())).collect())
+            }
             Value::VecI16(arc) => serde_json::Value::Array(
                 arc.iter()
                     .map(|i| serde_json::Value::from(*i as i32))
@@ -1334,9 +1315,98 @@ impl Value {
                     .map(|i| serde_json::Value::from(*i as i32))
                     .collect(),
             ),
+            Value::VecStr(arc) => vec_str_json(arc),
             Value::None => serde_json::Value::Null,
         }
     }
+}
+
+/// A float as JSON: its number, or `null` for NaN and the infinities,
+/// which JSON has no number for.
+///
+/// Every JSON a value is written as goes through this for a float, so a
+/// non-finite float is `null` in every JSON output (type_system.md
+/// §3.4): [`Value::to_json_value`] and its JSON projection
+/// of a float list or a float register lane, the conversions of a
+/// float or a float list to `json` and of a float list to `str` (the
+/// JSON array), the JSON nodes (`to_json`, `json_with`, `json_array`),
+/// the JSONL rows of `emit_row` and `polydat run --emit jsonl`, and a
+/// tile hole at a JSON value position, through
+/// [`float_text::write_json`](crate::library::support::float_text::write_json).
+/// The value is unchanged; only its JSON spelling is `null`. A text or
+/// CSV encoding writes the value's own text (`NaN`, `inf`, `-inf`),
+/// which is a fine spelling there. `-0.0` has a JSON number and is
+/// written `-0.0`.
+pub fn float_json(f: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+}
+
+/// The JSON text of a float list: its display text with each element
+/// [`float_json`] writes as `null` (NaN, an infinity) written `null`,
+/// and every other element spelled as the display text spells it, in
+/// one pass. A value that is not a float list is its display text.
+pub(crate) fn float_list_json_text(v: &Value) -> String {
+    use crate::library::support::float_text;
+    use std::fmt::Write;
+    fn text<T: Copy>(elems: &[T], put: impl Fn(&mut String, T)) -> String {
+        let mut s = String::with_capacity(elems.len() * 8 + 2);
+        s.push('[');
+        for (i, e) in elems.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            put(&mut s, *e);
+        }
+        s.push(']');
+        s
+    }
+    // A narrow float is spelled as its own `Debug` spells it, as the
+    // display text does, and is `null` where its `f64` is.
+    fn narrow(s: &mut String, wide: f64, spelled: impl std::fmt::Debug) {
+        if wide.is_finite() {
+            let _ = write!(s, "{spelled:?}");
+        } else {
+            let _ = write!(s, "{}", float_json(wide));
+        }
+    }
+    match v {
+        // `write_shortest_or_null` is the display's `{f:?}`, byte for
+        // byte, and `null` where `float_json` is.
+        Value::VecF64(a) => text(a, |s, f| {
+            let _ = float_text::write_shortest_or_null(f, || true, s);
+        }),
+        Value::VecF32(a) => text(a, |s, f| narrow(s, f64::from(f), f)),
+        Value::VecF16(a) => text(a, |s, f| narrow(s, f.to_f64(), f.to_f32())),
+        other => other.to_display_string(),
+    }
+}
+
+/// A list of strings as a JSON array of JSON strings: the JSON
+/// projection of a `VecStr` ([`Value::to_json_value`]).
+pub(crate) fn vec_str_json(elems: &[Arc<str>]) -> serde_json::Value {
+    serde_json::Value::Array(
+        elems
+            .iter()
+            .map(|e| serde_json::Value::String(e.to_string()))
+            .collect(),
+    )
+}
+
+/// A list of strings as the compact text of its JSON array, every
+/// element escaped as a JSON string: `["a","b \"c\""]`. The display
+/// form of a `VecStr` and the text its conversion to `str` writes.
+pub(crate) fn vec_str_json_text(elems: &[Arc<str>]) -> String {
+    let mut s = String::with_capacity(elems.iter().map(|e| e.len() + 3).sum::<usize>() + 2);
+    s.push('[');
+    for (i, e) in elems.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        // Serializing a `str` into a `String` cannot fail.
+        s.push_str(&serde_json::to_string(&**e).expect("a str serializes as JSON"));
+    }
+    s.push(']');
+    s
 }
 
 pub use polydat_grammar::{NumericDomain, PortType};
@@ -1389,6 +1459,7 @@ impl SlotShape for PortType {
             | Self::VecF16
             | Self::VecI16
             | Self::VecI8
+            | Self::VecStr
             | Self::Str
             | Self::Bytes
             | Self::Json
@@ -1414,6 +1485,7 @@ impl SlotShape for PortType {
             Self::VecI16 => ScratchElem::I16,
             Self::VecI32 => ScratchElem::I32,
             Self::VecI64 => ScratchElem::I64,
+            Self::VecStr => ScratchElem::VecStr,
             Self::Str => ScratchElem::Str,
             Self::Bytes => ScratchElem::Bytes,
             Self::Json
@@ -1910,7 +1982,8 @@ pub type CompiledU64MaybeOp = Box<dyn Fn(&[u64], &mut [u64]) -> bool + Send + Sy
 /// Element type of one kernel-owned scratch buffer
 /// (type_system_alignment.md §8.4 layer 3). One entry per
 /// `Ref2`-colored output port of a slot-compiled node: a typed
-/// vector, a string, a byte string, or a value held by reference.
+/// vector, a list of strings, a string, a byte string, or a value held
+/// by reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScratchElem {
     /// `f32` elements.
@@ -1927,6 +2000,8 @@ pub enum ScratchElem {
     I32,
     /// `i64` elements.
     I64,
+    /// Shared strings, the elements of a list of strings.
+    VecStr,
     /// The UTF-8 bytes of a string.
     Str,
     /// The bytes of a byte string.
@@ -2013,9 +2088,10 @@ pub enum SlotColor {
 /// `(ptr, len)` buffer slots view its scratch — the kernel owns
 /// the allocation, so the pointer is valid exactly as long as the
 /// producing step doesn't rerun (and a rerun rewrites the slots
-/// before any consumer reads them). No Arc traffic, no allocation
-/// after warmup: a string or byte string is rewritten in place, a
-/// value is replaced.
+/// before any consumer reads them). No allocation after warmup: a
+/// string or byte string is rewritten in place, a value is replaced,
+/// and a list of strings is refilled with its elements' `Arc`s, one
+/// reference-count increment per string and no string copied.
 #[derive(Debug, Clone)]
 pub enum ScratchBuf {
     /// An `f32` buffer.
@@ -2032,6 +2108,9 @@ pub enum ScratchBuf {
     I32(Vec<i32>),
     /// An `i64` buffer.
     I64(Vec<i64>),
+    /// The elements of a list of strings, each a shared string, so
+    /// filling the entry from a list copies no string.
+    VecStr(Vec<Arc<str>>),
     /// The UTF-8 bytes of a string.
     Str(Vec<u8>),
     /// The bytes of a byte string.
@@ -2061,6 +2140,7 @@ impl ScratchBuf {
             ScratchBuf::I16(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::I32(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::I64(v) => (v.as_ptr() as usize as u64, v.len() as u64),
+            ScratchBuf::VecStr(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::Str(v) | ScratchBuf::Bytes(v) => {
                 (v.as_ptr() as usize as u64, v.len() as u64)
             }
@@ -2083,6 +2163,7 @@ impl ScratchBuf {
             ScratchBuf::I16(v) => Value::VecI16(SliceArc::from_vec(v.clone())),
             ScratchBuf::I32(v) => Value::VecI32(SliceArc::from_vec(v.clone())),
             ScratchBuf::I64(v) => Value::VecI64(SliceArc::from_vec(v.clone())),
+            ScratchBuf::VecStr(v) => Value::VecStr(SliceArc::from_vec(v.clone())),
             // SAFETY: a `Str` entry is written only from `&str` bytes.
             ScratchBuf::Str(v) => {
                 Value::Str(Arc::from(unsafe { std::str::from_utf8_unchecked(v) }))
@@ -2150,15 +2231,17 @@ impl ScratchBuf {
             | ScratchBuf::I8(_)
             | ScratchBuf::I16(_)
             | ScratchBuf::I32(_)
-            | ScratchBuf::I64(_) => self.set_vector(v),
+            | ScratchBuf::I64(_)
+            | ScratchBuf::VecStr(_) => self.set_vector(v),
             other => {
                 panic!("scratch entry holds {other:?}, which no by-reference value is written into")
             }
         }
     }
 
-    /// Replace the numeric vector this entry holds, reusing its
-    /// allocation. The entry must be the matching element type.
+    /// Replace the vector this entry holds, reusing its allocation.
+    /// The entry must be the matching element type; a list of strings
+    /// is filled with its shared strings, so no string is copied.
     ///
     /// The typed write path reaches a vector entry through the node's
     /// declared element type; this is the same write for the path that
@@ -2180,6 +2263,10 @@ impl ScratchBuf {
             (ScratchBuf::I16(v), Value::VecI16(s)) => fill!(v, s.as_slice()),
             (ScratchBuf::I32(v), Value::VecI32(s)) => fill!(v, s.as_slice()),
             (ScratchBuf::I64(v), Value::VecI64(s)) => fill!(v, s.as_slice()),
+            (ScratchBuf::VecStr(v), Value::VecStr(s)) => {
+                v.clear();
+                v.extend(s.iter().cloned());
+            }
             (entry, v) => panic!(
                 "scratch entry holds {entry:?}, which does not carry a {:?}",
                 v.port_type()
@@ -2222,6 +2309,7 @@ impl ScratchBuf {
             ScratchElem::I16 => ScratchBuf::I16(Vec::new()),
             ScratchElem::I32 => ScratchBuf::I32(Vec::new()),
             ScratchElem::I64 => ScratchBuf::I64(Vec::new()),
+            ScratchElem::VecStr => ScratchBuf::VecStr(Vec::new()),
             ScratchElem::Str => ScratchBuf::Str(Vec::new()),
             ScratchElem::Bytes => ScratchBuf::Bytes(Vec::new()),
             ScratchElem::Value => ScratchBuf::Value(Vec::new()),
@@ -2908,7 +2996,7 @@ impl<'a> ValueRef<'a> {
         match self {
             ValueRef::U64(v) => serde_json::Value::from(*v),
             ValueRef::I64(v) => serde_json::Value::from(*v),
-            ValueRef::F64(v) => serde_json::json!(*v),
+            ValueRef::F64(v) => float_json(*v),
             ValueRef::Bool(v) => serde_json::Value::from(*v),
             ValueRef::Str(s) => serde_json::Value::from(*s),
             ValueRef::Bytes(b) => {
@@ -2917,6 +3005,105 @@ impl<'a> ValueRef<'a> {
             ValueRef::Json(j) => (*j).clone(),
             ValueRef::None => Value::None.to_json_value(),
             ValueRef::Other(v) => v.to_json_value(),
+        }
+    }
+
+    /// The value's truth: the one rule of the language
+    /// (polydat_grammar.md §7.2), by which a tile branch, the `cond`
+    /// encoding, a hole typed `bool`, `ScopedExpr::is_true`, `if(…)`,
+    /// `&&`, `||`, and a comprehension predicate's connectives decide
+    /// on every engine.
+    ///
+    /// False are `None`, `false`, a zero number of any width (`0.0` and
+    /// `-0.0` among them), the strings `""`, `"0"` and `"false"`, and an
+    /// empty byte string, JSON array, JSON object or vector. A JSON
+    /// value is read as the value it holds: `null` is false, and a JSON
+    /// boolean, number or string is false where the same scalar is.
+    /// Everything else is true, `NaN` among them.
+    ///
+    /// A value is read by its carrier. An `f32` or `f16` rides in
+    /// `Value::U64` as its bit pattern, so read one with
+    /// [`Value::is_truthy_as`] and its declared type.
+    pub fn is_truthy(&self) -> bool {
+        match *self {
+            ValueRef::Bool(b) => b,
+            ValueRef::U64(n) => n != 0,
+            ValueRef::I64(n) => n != 0,
+            ValueRef::F64(f) => f != 0.0,
+            ValueRef::Str(s) => str_truth(s),
+            ValueRef::Bytes(b) => !b.is_empty(),
+            ValueRef::Json(j) => json_truth(j),
+            ValueRef::None => false,
+            ValueRef::Other(v) => match v {
+                Value::U128(b) | Value::I128(b) => b.0 != [0, 0],
+                Value::VecF32(x) => !x.is_empty(),
+                Value::VecI32(x) => !x.is_empty(),
+                Value::VecF64(x) => !x.is_empty(),
+                Value::VecI64(x) => !x.is_empty(),
+                Value::VecF16(x) => !x.is_empty(),
+                Value::VecI16(x) => !x.is_empty(),
+                Value::VecI8(x) => !x.is_empty(),
+                Value::VecStr(x) => !x.is_empty(),
+                // `From<&Value>` takes the views above for these kinds,
+                // so an `Other` built by hand over one answers as its
+                // view does.
+                Value::U64(_)
+                | Value::I64(_)
+                | Value::F64(_)
+                | Value::Bool(_)
+                | Value::Str(_)
+                | Value::Bytes(_)
+                | Value::Json(_)
+                | Value::None => ValueRef::from(v).is_truthy(),
+                // A register word, an `Ext`, a handle and a dataset
+                // hold something, so each is true.
+                Value::Reg128(..) | Value::Ext(_) | Value::Handle(_) | Value::Dataset(_) => true,
+            },
+        }
+    }
+}
+
+/// A string's truth: false when empty, `"0"`, or `"false"`.
+fn str_truth(s: &str) -> bool {
+    !s.is_empty() && s != "0" && s != "false"
+}
+
+/// A JSON value's truth, read as the value it holds.
+fn json_truth(j: &serde_json::Value) -> bool {
+    match j {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => match (n.as_u64(), n.as_i64(), n.as_f64()) {
+            (Some(u), _, _) => u != 0,
+            (_, Some(i), _) => i != 0,
+            (_, _, Some(f)) => f != 0.0,
+            // An arbitrary-precision number serde cannot read as any
+            // of the three is not zero, which all three can read.
+            _ => true,
+        },
+        serde_json::Value::String(s) => str_truth(s),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    }
+}
+
+impl Value {
+    /// The value's truth by the language's one rule
+    /// ([`ValueRef::is_truthy`]), read by its carrier.
+    pub fn is_truthy(&self) -> bool {
+        ValueRef::from(self).is_truthy()
+    }
+
+    /// [`Self::is_truthy`] of this value read as a value of `declared`,
+    /// the type its wire or port declares: an `f32` or `f16`, carried
+    /// as its bit pattern in `Value::U64`, is true when the number it
+    /// holds is not zero, so an `f32` `-0.0` is false. Every other value
+    /// is read as [`Self::is_truthy`] reads it.
+    pub fn is_truthy_as(&self, declared: PortType) -> bool {
+        match (declared, self) {
+            (PortType::F32, Value::U64(bits)) => f32::from_bits(*bits as u32) != 0.0,
+            (PortType::F16, Value::U64(bits)) => half::f16::from_bits(*bits as u16).to_f64() != 0.0,
+            _ => self.is_truthy(),
         }
     }
 }

@@ -57,7 +57,7 @@ section.
 - **Write.** A host act that sets one or more inputs:
   `set_inputs`, a put, `set_input`, `set_cursor`, `reset_inputs`
   (a put of each extern's default), a compiled kernel's slot surface
-  writing coordinates (`eval_at`, `eval_for_slot`), or a cell
+  writing coordinates (`eval_at`, a `SlotReader`'s `eval_for`), or a cell
   publication a kernel observes at its next evaluation. A value an
   input takes is held under its declared type's carrier, one shape
   per type on every engine ([engines.md](engines.md) §3.5).
@@ -530,9 +530,10 @@ trait, and each call below has the same meaning on all four.
   a `u64` coordinate and two, the low limb then the high, for a
   register-word coordinate ([input_variance.md](input_variance.md) §3).
   `set_input(name, value)` writes one extern,
-  named by its declared name; `set_input_at(index, value)` does
-  the same by input index, for a host that resolves the name
-  once with `input_index`. `set_cursor(name, partition)` writes
+  named by its declared name; an `Assigner` bound to it does the
+  same by its position in the binding, for a host that resolves
+  the name once (engines.md §3.5: no method of a kernel takes a
+  bare index). `set_cursor(name, partition)` writes
   the cursor named `name` to cover the given partition, which
   sets the cursor's `Ext` slot and its six scalar projections.
   A value must satisfy the slot's declared type; a value of
@@ -577,10 +578,9 @@ trait, and each call below has the same meaning on all four.
   `init` writes it only while the register's cell is not seeded
   ([evaluation_model.md](evaluation_model.md), "Shared registers
   and their starting value"). A host reads records but cannot
-  construct one. **`init_input_at(index, value)`** is `set_input_at` that
-  also accepts a const slot; `init` stores each const through it,
-  and a host that implements `Kernel` itself uses it the same
-  way.
+  construct one. `init` stores each const through the kernel's
+  typed write by input index that also accepts a const slot, a
+  sealed hook no host calls.
 - **`pull(name)`** computes and returns one output. `name` is
   the output's declared name. The kernel runs, in order, the
   not-current steps the output depends on, and returns the
@@ -590,10 +590,9 @@ trait, and each call below has the same meaning on all four.
   pure-native fusion unit, or one of the interpreter's native
   cones), running one of its steps runs the whole unit, so a
   pull may also run other nodes in the same unit (R1, R2).
-  `pull_at(index)` is the same call by output index, for a host
-  that resolves the name once with `output_index`, and an
-  `Accessor`'s `read_at(position)` the same call for an output it
-  bound. Each is one read.
+  An `Accessor`'s or `Assigner`'s `read_at(position)` is the same
+  call for an output it bound, for a host that resolves the name
+  once. Each is one read.
 - **A read of a set.** `Accessor::bind(kernel, names)` binds a
   fixed set of outputs to one kernel, and its `pull_into(&mut
   values)` computes them all as one read: the steps any of them
