@@ -281,6 +281,7 @@ simplex_2d	ok	ok	ok	ok
 sin	ok	ok	ok	ok
 splitmix64	ok	ok	ok	ok
 sqrt	ok	ok	ok	ok
+stability	ok	ok	ok	ok
 start_of	ok	ok	ok	ok
 str_concat	ok	ok	ok	ok
 str_digit_suffix	ok	ok	ok	ok

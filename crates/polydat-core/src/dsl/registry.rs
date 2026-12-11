@@ -1143,6 +1143,30 @@ impl Clone for FuncSig {
     }
 }
 
+/// The refusal of a node named as a predicate whose outputs break the
+/// rule (library_catalog.md, "Predicate names"): a node whose name
+/// begins with `is_`, `has_` or `can_` answers exactly one output, of
+/// type `bool`, so its call is a `bool` wherever one is written. `None`
+/// for a node that keeps the rule, or whose name is no predicate's.
+pub fn predicate_refusal(name: &str, outputs: &[crate::ast::PortType]) -> Option<String> {
+    let prefix = ["is_", "has_", "can_"]
+        .into_iter()
+        .find(|p| name.starts_with(p))?;
+    if matches!(outputs, [crate::ast::PortType::Bool]) {
+        return None;
+    }
+    let shown = outputs
+        .iter()
+        .map(|t| t.to_keyword())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "`{name}` is named as a predicate (`{prefix}…`), so it answers exactly one \
+         bool, and its registration answers ({shown}); a node whose answer is \
+         structured or not a bool takes a name without `{prefix}`"
+    ))
+}
+
 /// Return the full registry of known functions: the signatures of every
 /// linked factory ([`factories`]).
 pub fn registry() -> Vec<FuncSig> {

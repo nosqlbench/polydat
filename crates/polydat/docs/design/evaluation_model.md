@@ -502,10 +502,10 @@ initialization. An unacknowledged nondeterministic node is a
 compile warning, and under strict mode (`CompileOptions::strict`)
 it is a compile error, on all four engines.
 
-The library's `is_stable` node is pure: it takes a window of
+The library's `stability` node is pure: it takes a window of
 samples (`vec_f64`), a margin, and a minimum sample count, and
-returns the settled value and whether the window is stable, a
-`bool`. The
+returns the settled level and whether the window is stable, a
+`bool`; `is_stable` returns the verdict alone. The
 host keeps the window, for example as a JSON array it converts
 with `str_to_vec_f64`.
 

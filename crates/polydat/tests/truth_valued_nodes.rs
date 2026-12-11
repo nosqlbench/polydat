@@ -5,7 +5,7 @@
 //! (library_catalog.md, "Truth-valued nodes answer `bool`").
 //!
 //! `vec_contains_<t>` and `vec_set_eq_<t>` for every carrier and `str`,
-//! `is_stable`'s `stable`, `fair_coin`, `unfair_coin` and `n_of` answer
+//! `is_stable`, `stability`'s `stable`, `fair_coin`, `unfair_coin` and `n_of` answer
 //! `true` or `false`, as a comparison does, so each reads as written
 //! under `!`, `&&`, `||`, `if` and `select`, and as `1` or `0` through
 //! the catalog's exact widening where a number is wanted. Counts and
@@ -205,14 +205,16 @@ fn a_bool_select_takes_its_operands_as_written_in_native_code() {
     }
 }
 
-/// `is_stable`'s `stable` is a `bool` on every engine, and reads as one
-/// under `!` and `if`.
+/// `is_stable` and `stability`'s `stable` are a `bool` on every engine,
+/// read as one under `!` and `if`, and agree; `is_stable` is assigned as
+/// a `bool` wherever one is written.
 #[test]
 fn is_stable_answers_a_bool_on_every_engine() {
     let src = "extern w: vec_f64\n\
-               (level, stable) := is_stable(w, 0.05, 2)\n\
-               unsettled := !stable\n\
-               label := if(stable, \"settled\", \"moving\")\n";
+               (level, stable) := stability(w, 0.05, 2)\n\
+               verdict := is_stable(w, 0.05, 2)\n\
+               unsettled := !is_stable(w, 0.05, 2)\n\
+               label := if(is_stable(w, 0.05, 2), \"settled\", \"moving\")\n";
     let window = |v: &[f64]| Value::VecF64(polydat::ast::SliceArc::from_vec(v.to_vec()));
     for engine in every_engine() {
         let mut k = compile(src, &CompileOptions::default().engine(engine))
@@ -220,11 +222,13 @@ fn is_stable_answers_a_bool_on_every_engine() {
         for (samples, stable) in [(&[5.0, 5.0][..], true), (&[1.0, 9.0][..], false)] {
             k.set_input("w", window(samples)).unwrap();
             k.put_coordinates(&[0][..k.coord_slots().min(1)]);
-            assert_eq!(
-                k.pull("stable"),
-                Value::Bool(stable),
-                "{engine} {samples:?}"
-            );
+            for name in ["stable", "verdict"] {
+                assert_eq!(
+                    k.pull(name),
+                    Value::Bool(stable),
+                    "{engine} {samples:?} {name}"
+                );
+            }
             assert_eq!(
                 k.pull("unsettled"),
                 Value::Bool(!stable),

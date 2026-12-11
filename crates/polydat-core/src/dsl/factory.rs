@@ -367,7 +367,12 @@ pub fn build_node(
         if let Err(reason) = factory.validate(func, consts) {
             return Err(format!("bad constant {func}: {reason}"));
         }
-        return factory.build(ctx, func, wires, wire_types, consts);
+        let node = factory.build(ctx, func, wires, wire_types, consts)?;
+        let outputs: Vec<crate::ast::PortType> = node.meta().outs.iter().map(|p| p.typ).collect();
+        if let Some(refusal) = registry::predicate_refusal(func, &outputs) {
+            return Err(refusal);
+        }
+        return Ok(node);
     }
 
     let mut msg = format!("unknown function: '{func}'\n");

@@ -2702,6 +2702,22 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         }
         ReturnType::Type(_, t) => (**t).clone(),
     };
+    // A predicate's name promises a `bool` (library_catalog.md,
+    // "Predicate names"): a node named `is_…`, `has_…` or `can_…`
+    // answers exactly one `bool`, or `None` where it has no answer.
+    if let Some(prefix) = predicate_prefix(&func_name_str) {
+        let shown = quote!(#declared_ret_ty).to_string().replace(' ', "");
+        if shown != "bool" && shown != "Option<bool>" {
+            return Err(syn::Error::new_spanned(
+                &declared_ret_ty,
+                format!(
+                    "`{func_name_str}` is named as a predicate (`{prefix}…`), so it answers \
+                     exactly one `bool`: return `bool` or `Option<bool>`, or give a node \
+                     whose answer is structured or not a `bool` a name without `{prefix}`"
+                ),
+            ));
+        }
+    }
     // Fallible construction. When the body
     // returns `Result<T, E>`, the macro treats T as the effective
     // node-output type and emits a `try_new(...) -> Result<Self,
@@ -5599,4 +5615,13 @@ fn type_to_string(ty: &Type) -> String {
         s.push(' ');
     }
     s.trim().to_string()
+}
+
+/// The predicate prefix `name` begins with (`is_`, `has_` or `can_`), if
+/// any: a node so named answers exactly one `bool` (library_catalog.md,
+/// "Predicate names").
+fn predicate_prefix(name: &str) -> Option<&'static str> {
+    ["is_", "has_", "can_"]
+        .into_iter()
+        .find(|p| name.starts_with(p))
 }

@@ -99,8 +99,10 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := str_to_vec_f64(\"[1.5, 2.5]\")".into()),
         ("str_to_vec_f32",
             "input cycle: u64\nout := str_to_vec_f32(\"[1.5, 2.5]\")".into()),
+        ("stability",
+            "input cycle: u64\n(v, out) := stability(str_to_vec_f64(\"[5.0, 5.0, 5.0, 5.0]\"), 0.05, 2)".into()),
         ("is_stable",
-            "input cycle: u64\n(v, out) := is_stable(str_to_vec_f64(\"[5.0, 5.0, 5.0, 5.0]\"), 0.05, 2)".into()),
+            "input cycle: u64\nout := is_stable(str_to_vec_f64(\"[5.0, 5.0, 5.0, 5.0]\"), 0.05, 2)".into()),
         ("thread_id", "input cycle: u64\nout := thread_id()".into()),
         // f64 input
         ("clamp_f64", "input cycle: u64\nf := unit_interval(hash(cycle))\nout := clamp_f64(f, 0.0, 0.5)".into()),

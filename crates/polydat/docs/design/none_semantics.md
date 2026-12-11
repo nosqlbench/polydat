@@ -266,7 +266,7 @@ have a value, and declare it
 | `regex_extract` | the pattern does not match |
 | `from_base64`, `from_base32` | the text is not base64 (base32); the empty text is the empty byte string |
 | `dynamic_weighted_select` | the spec names no values |
-| `is_stable` | the window is empty: both outputs, the level and the signal |
+| `stability`, `is_stable` | the window is empty: both of `stability`'s outputs, the level and the signal, and `is_stable`'s verdict |
 | `csv_field` | the row is too short to hold the column; an empty field is `""` |
 | `jsonl_field` | the path reaches nothing, or `null`, in the line |
 | `vector_at`, `query_vector_at`, the `*neighbor_indices_at` and `*neighbor_distances_at` accessors, `metadata_results_at`, `metadata_results_len_at`, the `*_live_indices_at` and `*_live_depth_at` accessors | the facet has no records |
@@ -283,7 +283,7 @@ have a value, and declare it
 | the `floor_`, `ceiling_` and `closest_` selectors of `base10`, `decade`, `binomial` and `fibonacci` | the input is not a positive finite number; for `floor_fibonacci`, also below 1 |
 
 A `#[polydat_node]` whose body returns `Option` of a tuple answers
-`None` on every output at once, as `is_stable` does: a kit's `false`
+`None` on every output at once, as `stability` does: a kit's `false`
 marks every output of its step.
 
 A `None` input of these nodes is `None` by Rule 1. `json_text` and

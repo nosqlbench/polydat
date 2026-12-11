@@ -300,14 +300,32 @@ impl Compiler {
         } else {
             // Multi-output: the node under an internal name, and a
             // passthrough per destructured target of that output
-            // port's own type, so a heterogeneous tuple (`is_stable`'s
+            // port's own type, so a heterogeneous tuple (`stability`'s
             // `(f64, bool)`) resolves.
-            let out_types: Vec<PortType> = node.meta().outs.iter().map(|p| p.typ).collect();
+            // A call binds no more targets than the node has outputs, as
+            // a module's call binds no more than the module has.
+            let outs = &node.meta().outs;
+            if targets.len() > outs.len() {
+                let names = outs
+                    .iter()
+                    .map(|p| format!("`{}`", p.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "line {}, col {}: `{}` has {} output{} ({names}), and {} targets bind it",
+                    call.span.line,
+                    call.span.col,
+                    call.func,
+                    outs.len(),
+                    if outs.len() == 1 { "" } else { "s" },
+                    targets.len()
+                ));
+            }
+            let out_types: Vec<PortType> = outs.iter().map(|p| p.typ).collect();
             let internal_name = format!("__destruct_{}", self.anon_counter);
             self.anon_counter += 1;
             asm.add_node(&internal_name, node, wire_refs);
-            for (i, target) in targets.iter().enumerate() {
-                let ty = out_types.get(i).copied().unwrap_or(PortType::U64);
+            for (i, (target, ty)) in targets.iter().zip(out_types).enumerate() {
                 asm.add_node(
                     target,
                     Box::new(Identity::new(ty)),

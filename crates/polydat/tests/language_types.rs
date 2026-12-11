@@ -495,6 +495,21 @@ fn a_module_parameter_is_a_typed_slot() {
     );
 }
 
+/// A destructuring binding of a library call binds no more targets than
+/// the node has outputs, refused by name and listing the outputs, as a
+/// module's call is.
+#[test]
+fn a_call_binds_no_more_targets_than_its_node_has_outputs() {
+    refused(
+        "input cycle: u64\n(a, b, c) := mixed_radix(cycle, 10, 0)\n",
+        "line 2, col 14: `mixed_radix` has 2 outputs (`d0`, `d1`), and 3 targets bind it",
+    );
+    refused(
+        "extern w: vec_f64\n(v, s) := is_stable(w, 0.05, 2)\n",
+        "`is_stable` has 1 output (`output`), and 2 targets bind it",
+    );
+}
+
 /// A formal module reads only what its call passes it: a body that reads
 /// a name of the calling scope, through a binding or a tile's hole, is
 /// refused by name, and a tile's own projection elements and the

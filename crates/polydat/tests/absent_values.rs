@@ -22,7 +22,7 @@
 //!   `vec_at_*` past the end and `vec_min_*`/`vec_max_*` of an empty
 //!   list are `None`, on every engine that keeps a `None` and in every
 //!   provenance mode, and pure native refuses the read.
-//! - `is_stable`'s `min_samples` is at least 2.
+//! - `stability`'s and `is_stable`'s `min_samples` is at least 2.
 //! - The nodes the 0.15.0 audit changed answer `None` for a value that
 //!   does not exist (a number a text does not name, a match that is
 //!   not there, a decoding of text that encodes nothing, a pick from no
@@ -1130,24 +1130,29 @@ fn an_answered_none_and_an_extern_none_come_and_go_apart() {
     }
 }
 
-// ─── A4: is_stable's min_samples ──────────────────────────────────
+// ─── A4: stability's and is_stable's min_samples ──────────────────
 
-/// One sample has no spread, so `min_samples` is at least 2.
+/// One sample has no spread, so `min_samples` is at least 2, for
+/// `stability` and for `is_stable` alike.
 #[test]
 fn is_stable_refuses_fewer_than_two_samples() {
-    let base = "extern s: vec_f64\n(level, stable) := is_stable(s, 0.05, X)\n";
-    for n in ["0", "1"] {
-        refused_everywhere(
-            &base.replace('X', n),
-            &format!("min_samples must be >= 2, got {n}"),
-        );
-    }
-    for engine in every_engine() {
-        compile(
-            &base.replace('X', "2"),
-            &CompileOptions::default().engine(engine),
-        )
-        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+    for base in [
+        "extern s: vec_f64\n(level, stable) := stability(s, 0.05, X)\n",
+        "extern s: vec_f64\nstable := is_stable(s, 0.05, X)\n",
+    ] {
+        for n in ["0", "1"] {
+            refused_everywhere(
+                &base.replace('X', n),
+                &format!("min_samples must be >= 2, got {n}"),
+            );
+        }
+        for engine in every_engine() {
+            compile(
+                &base.replace('X', "2"),
+                &CompileOptions::default().engine(engine),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        }
     }
 }
 
@@ -1169,7 +1174,7 @@ const AUDITED: &str = "input cycle: u64\n\
     b := from_base64(s)\n\
     b32 := from_base32(s)\n\
     p := dynamic_weighted_select(cycle, spec)\n\
-    (level, stable) := is_stable(w, 0.05, 2)\n\
+    (level, stable) := stability(w, 0.05, 2)\n\
     y := u64_add(cycle, 1)\n";
 
 /// The outputs of [`AUDITED`], in the order [`audited_answers`] gives

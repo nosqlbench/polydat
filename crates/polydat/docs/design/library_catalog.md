@@ -153,13 +153,32 @@ values through the same typed slot ABI.
 
 ## Node design notes
 
+### Predicate names
+
+A node whose name begins with `is_`, `has_` or `can_` answers exactly
+one output, of type `bool` (or `None` where it has no answer), so its
+call is a `bool` expression, assigned wherever a `bool` is:
+`ok := is_stable(w)`, `!is_stable(w)`, `if(is_stable(w), a, b)`. A node
+whose answer is structured, or not a `bool`, does not carry one of these
+prefixes: the level and the verdict of a window together are
+`stability(w)`, whose verdict alone is `is_stable(w)`.
+
+The rule is enforced for every node, built-in or a host's:
+- `#[polydat_node]` refuses, when the host's crate compiles, a node so
+  named that does not return `bool` or `Option<bool>`;
+- a node a factory registers by hand under such a name with other
+  outputs is refused when a program calls it (``… is named as a
+  predicate (`is_…`), so it answers exactly one bool, and its
+  registration answers (f64, bool) …``).
+
 ### Truth-valued nodes answer `bool`
 
 A node whose answer is yes or no answers a `bool`, as a comparison
 does: `vec_contains_<t>`, `vec_set_eq_<t>` and `vec_eq_<t>` for every
 carrier and `str`, `regex_match` and `pattern_match`, `truth`,
 `admitted_rows_contain`, `coin_flip`, `random_bool`, `fair_coin`,
-`unfair_coin`, `n_of`, and `is_stable`'s `stable` output. A `bool` is
+`unfair_coin`, `n_of`, `is_stable`, and `stability`'s `stable` output.
+A `bool` is
 carried as the word `0` or `1`, so native code runs each as it ran an
 integer answer, and it reads as written wherever a truth is read:
 `!vec_contains_i32(v, x)` is the logical negation (`bool_not`), `&&`

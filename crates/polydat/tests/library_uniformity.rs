@@ -13,10 +13,12 @@
 //! - `as T` from `str` is the catalog's parse for every `T` it parses,
 //!   and `f as json` is a float's JSON;
 //! - bytes are hex, a float is its shortest text with `.0` on a whole
-//!   number, a narrow float the text of its `f64`, a 128-bit integer a
-//!   JSON string, on every path;
+//!   number, a narrow float its shortest text at its own width, a
+//!   128-bit integer a JSON string, on every path;
 //! - each operation has one name, the assertions are `assert_*`, and
 //!   `chance` is a float indicator;
+//! - a node named as a predicate (`is_…`, `has_…`, `can_…`) answers
+//!   exactly one `bool`;
 //! - `array_at` answers a JSON element.
 
 use polydat::ast::Value;
@@ -498,4 +500,49 @@ fn array_at_answers_a_json_element() {
             ("ta", text("json")),
         ],
     );
+}
+
+/// Every registered node named as a predicate (`is_…`, `has_…`, `can_…`)
+/// answers exactly one `bool`, so its call is assigned wherever a `bool`
+/// is (library_catalog.md, "Predicate names"); and the rule's refusal
+/// names the node, the prefix and what it answers.
+#[test]
+fn a_predicate_name_answers_one_bool() {
+    use polydat::ast::PortType;
+    use polydat::dsl::registry::{predicate_refusal, registry};
+    let predicates: Vec<_> = registry()
+        .into_iter()
+        .filter(|sig| {
+            ["is_", "has_", "can_"]
+                .iter()
+                .any(|p| sig.name.starts_with(p))
+        })
+        .collect();
+    assert!(
+        predicates.iter().any(|sig| sig.name == "is_stable"),
+        "is_stable is a predicate"
+    );
+    for sig in &predicates {
+        assert_eq!(
+            (sig.outputs, sig.output_port),
+            (1, Some(PortType::Bool)),
+            "`{}` is named as a predicate and must answer exactly one bool",
+            sig.name
+        );
+    }
+    assert_eq!(predicate_refusal("is_stable", &[PortType::Bool]), None);
+    assert_eq!(
+        predicate_refusal("stability", &[PortType::F64, PortType::Bool]),
+        None
+    );
+    assert_eq!(
+        predicate_refusal("is_ready", &[PortType::F64, PortType::Bool]).as_deref(),
+        Some(
+            "`is_ready` is named as a predicate (`is_…`), so it answers exactly one bool, \
+             and its registration answers (f64, bool); a node whose answer is structured \
+             or not a bool takes a name without `is_`"
+        )
+    );
+    assert!(predicate_refusal("has_rows", &[PortType::U64]).is_some());
+    assert!(predicate_refusal("can_retry", &[]).is_some());
 }

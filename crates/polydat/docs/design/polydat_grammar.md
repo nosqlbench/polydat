@@ -817,8 +817,8 @@ Written out, in JSON, CSV, a tile,
 `printf`, an interpolation or `type_of`, it is `true` or `false`, and
 its type is `bool`. Every library node whose answer is a truth value
 answers a `bool` the same way, `vec_contains_<t>`, `vec_set_eq_<t>`,
-`vec_eq_<t>`, `regex_match`, `fair_coin`, `unfair_coin`, `n_of` and
-`is_stable`'s `stable` among them
+`vec_eq_<t>`, `regex_match`, `fair_coin`, `unfair_coin`, `n_of`,
+`is_stable` and `stability`'s `stable` among them
 ([library_catalog.md](library_catalog.md), "Truth-valued nodes answer
 `bool`"), so `!vec_contains_i32(v, x)` is the logical negation and
 `if(vec_contains_str(s, k), a, b)` reads it as written.
