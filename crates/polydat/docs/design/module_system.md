@@ -161,9 +161,39 @@ the body takes it.
 
 Parameter and output types are the port-type keywords of the type system
 ([polydat_grammar.md](polydat_grammar.md) §15), one keyword per type: a
-caller's `Str` wire satisfies a parameter declared `str`. A name that is
-not a type keyword is refused where it is written, and a retired
-spelling such as `String` is refused with the keyword to write.
+caller's `Str` wire satisfies a parameter declared `str`; or record
+types, written out (`{n: u64, mean: f64}`) or by a `type` alias the
+module's file, the program, or a library file declares
+([type_system.md](type_system.md) §8.2). A name that is neither a type
+keyword nor such an alias is refused where the module is defined,
+naming the module, and a retired spelling such as `String` is refused
+with the keyword to write.
+
+### 4.1 Record parameters and outputs
+
+A record parameter is passed as its members
+([type_system.md](type_system.md) §8.4). The argument is a record
+expression of the parameter's type (a record binding, a call answering
+one, a member that is one), compiled once in the caller; the body reads
+it under the parameter's name, `w` and its members `w.n`, `w.mean`, and
+may pass it on whole. Any other argument is refused, naming the module,
+the parameter and both types: ``module `s`: its parameter `w` is a
+record {a: u64}, and `p` is a record {level: f64, stable: bool}; a
+record parameter takes a record of its type``. A record argument for a
+parameter of one value is refused as a record anywhere one value is
+wanted.
+
+A record output is the body's record binding of the output's name,
+which must be of the declared type; a body that binds no record of that
+name, or one of another type, is refused naming the module, its line and
+the output. A call answers its one output, or, with several outputs, a
+record of them: `x := m(…)` binds that record, and `(a, b) := m(…)`
+destructures it by position, so a module with one record output
+destructures by the record's members.
+
+The closed-body rule above covers members: a body reads members of its
+parameters and of its own bindings, and a dotted name whose first level
+is neither is refused as any name the module does not have.
 
 An output's declared type is the module's contract with its caller, who
 reads the output as that type whatever the body computes it with:

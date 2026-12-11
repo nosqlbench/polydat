@@ -992,6 +992,11 @@ pub struct PolydatAssembler {
     /// and runs none of them, and records the ones it does run
     /// (engines.md §3.1). `None` unless the compiler hands one down.
     pub(crate) folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
+    /// The pure calls placed so far, by their canonical form, with the
+    /// node each built: an identical call later in the same scope is that
+    /// node (type_system.md §8.6). The assembler is the scope, so a call
+    /// is never shared with one of another program.
+    pure_calls: HashMap<crate::dsl::call::CallKey, String>,
 }
 
 /// `(coord_slots, total_slots, steps, named outputs, ref-slot
@@ -1061,7 +1066,20 @@ impl PolydatAssembler {
             ledger: crate::kernel::CompileLedger::new(),
             resources: crate::resource::ResourceScope::new(),
             folds: None,
+            pure_calls: HashMap::new(),
         }
+    }
+
+    /// The node an identical pure call placed earlier in this scope
+    /// built, when there is one (type_system.md §8.6).
+    pub(crate) fn shared_call(&self, key: &crate::dsl::call::CallKey) -> Option<&str> {
+        self.pure_calls.get(key).map(String::as_str)
+    }
+
+    /// Record that the pure call `key` is the node `node`, for an
+    /// identical call later in this scope to share.
+    pub(crate) fn share_call(&mut self, key: crate::dsl::call::CallKey, node: &str) {
+        self.pure_calls.insert(key, node.to_string());
     }
 
     /// The resource scope every kernel built from this assembler reports

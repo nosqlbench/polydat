@@ -1300,6 +1300,40 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
         }
     }
 
+    /// The members of the record output `name` (type_system.md §8), in
+    /// the record's order: each member that is one value, with its path
+    /// within the record and the output holding it, as
+    /// [`Self::output`] resolves `name.path`. `None` when `name` is no
+    /// record of this kernel's.
+    ///
+    /// A record is a bundle of outputs, one per member, each reported
+    /// among [`Self::output_names`] under its dotted name (`p.level`), so
+    /// `output_record("p")` lists the outputs named `p.…`, and
+    /// `output_record("p.a")` the members of `p`'s member `a`. The same
+    /// answer on every engine. Each member is read through its
+    /// [`OutputRef`](crate::kernel::OutputRef), as any output is; the
+    /// members of one record are one node's answers, so a read of them
+    /// together is of one evaluation.
+    fn output_record(&self, name: &str) -> Option<Vec<crate::kernel::MemberRef>> {
+        let prefix = format!("{name}.");
+        let members: Vec<crate::kernel::MemberRef> = self
+            .output_names()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| {
+                let path = output.strip_prefix(&prefix)?;
+                Some(crate::kernel::MemberRef::new(
+                    path.to_string(),
+                    crate::kernel::OutputRef::at(
+                        index,
+                        self.output_type(output).unwrap_or(PortType::Dyn),
+                    ),
+                ))
+            })
+            .collect();
+        (!members.is_empty()).then_some(members)
+    }
+
     /// The `const` bindings this kernel initializes, in the order
     /// [`Self::init`] evaluates them: a const that reads another comes
     /// after it.

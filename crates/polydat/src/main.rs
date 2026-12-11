@@ -784,14 +784,16 @@ fn run(args: RunArgs) -> Result<(), String> {
     // applied to the AST first when there is one.
     if emit_format.is_some() {
         if traversal_mode {
+            let mut bodies = declared.traversal_bodies.iter();
             for stmt in ast.statements.iter_mut() {
                 if let Statement::For(f) = stmt {
+                    let wires = bodies.next();
                     let explicit =
                         args.emit_outputs.is_some() || matches!(args.emit, Some(EmitSpec::Tile(_)));
                     let names: Vec<String> = if explicit {
                         selected.clone()
                     } else {
-                        body_output_names(&f.body)
+                        body_output_names(&f.body, wires)
                     };
                     f.body.push(emit_binding(&names)?);
                 }
@@ -1063,19 +1065,35 @@ fn body_wire_names(program: &PolydatProgram) -> Vec<String> {
         .collect()
 }
 
-/// Binding targets a for body declares, excluding compiler-internal names.
-fn body_output_names(body: &[Statement]) -> Vec<String> {
-    let mut out = Vec::new();
-    for stmt in body {
-        if let Statement::Binding(b) = stmt {
-            for t in &b.targets {
-                if !t.starts_with("__") && !out.contains(t) {
-                    out.push(t.clone());
-                }
-            }
-        }
-    }
-    out
+/// The outputs a for body's bindings declare, excluding compiler-internal
+/// names, in the body's order: each target, or each member of a record
+/// target by its dotted name, as `wires` (the body's
+/// [`declared_wires`](polydat::dsl::transform::declared_wires)) lists it.
+fn body_output_names(
+    body: &[Statement],
+    wires: Option<&polydat::dsl::transform::ScopeWires>,
+) -> Vec<String> {
+    let targets: Vec<&str> = body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Statement::Binding(b) => Some(b.targets.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .filter(|t| !t.starts_with("__"))
+        .collect();
+    let Some(wires) = wires else {
+        return targets.into_iter().map(str::to_string).collect();
+    };
+    wires
+        .names
+        .iter()
+        .filter(|name| {
+            let root = name.split('.').next().unwrap_or(name);
+            targets.contains(&root)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Run every top-level traversal of the program (for_traversal.md
@@ -1699,6 +1717,11 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                             "  for       {} {{ {} statements }}",
                             f.source.to_text(),
                             f.body.len()
+                        ),
+                        Statement::TypeDef(t) => println!(
+                            "  type      {} := {}",
+                            t.name,
+                            polydat::dsl::ast::record_text(&t.members)
                         ),
                         Statement::Tile(t) => println!(
                             "  tile      {} : {} ({} pieces)",

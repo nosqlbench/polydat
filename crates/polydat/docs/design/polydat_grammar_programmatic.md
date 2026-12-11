@@ -514,7 +514,8 @@ compiled once; each evaluation afterwards is a pull.
   errors: `UnknownWire` for a name the expression has no input for,
   `CoordinateSlot` for a coordinate, `ConstSlot` for a const, and
   `TypeMismatch` for a value that does not convert to the input's type.
-- `eval()` pulls the output and returns its value.
+- `pull()` pulls the output and returns its value, as
+  `Result<Value, ScopedExprError>`.
 - `is_true()` pulls the output and reads it as a truth value by the
   language's one truth rule ([polydat_grammar.md](polydat_grammar.md)
   §7.2), the rule `if(…)`, `&&`, `||`, a predicate and a tile's branch
@@ -525,6 +526,10 @@ compiled once; each evaluation afterwards is a pull.
   a JSON value is read as the value it holds, and every other value is
   true. Comparisons and `&&`/`||` produce a `bool`, which this reads
   directly.
+- The bound output may be a record ([type_system.md](type_system.md)
+  §8): `member(name)` reads one member, by the resolution
+  `Kernel::output("output.name")` uses, and `pull()` and `is_true()`
+  refuse the record as `ScopedExprError::Record`, naming its members.
 - `kernel()` is the subscope's kernel, for a host that writes a batch of
   inputs through the `Kernel` trait.
 
@@ -534,6 +539,6 @@ matter.extern_wire::<u64>("threshold").bind(
     ExprStub::parse("__pred", "threshold > 50")?.returning::<u64>().volatile(),
 );
 let mut pred = ScopedExpr::bind(parent.as_ref(), "__pred", matter)?;
-assert!(pred.set("threshold", Value::U64(100))?.is_true());
+assert!(pred.set("threshold", Value::U64(100))?.is_true()?);
 assert!(pred.set("nope", Value::U64(1)).is_err()); // UnknownWire
 ```

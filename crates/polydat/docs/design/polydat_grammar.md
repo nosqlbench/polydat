@@ -130,17 +130,20 @@ Note that `pragma` (§[14](#sec-pragmas)) is a real first-class statement,
 <a id="sec-keywords"></a>
 ### 1.2 Keywords
 
-There are exactly **ten hard keyword tokens**:
+There are exactly **eleven hard keyword tokens**:
 
 ```text
-const   input   extern   shared   volatile   cursor   over   pragma   for   tile
+const   input   extern   shared   volatile   cursor   over   pragma   for   tile   type
 ```
 
 Everything else — including `module`, `as`, `if`, `else`, `range`, and
 every type name (`u64`, `f64`, …) — is an ordinary identifier. Three of
-the ten are **soft** in expression position and may be used as names:
-`input`, `cursor`, `over`. The other seven (`const`, `extern`, `shared`,
-`volatile`, `pragma`, `for`, `tile`) cannot be used as names. `for` and
+the eleven are **soft** in expression position and may be used as names:
+`input`, `cursor`, `over`. The other eight (`const`, `extern`, `shared`,
+`volatile`, `pragma`, `for`, `tile`, `type`) cannot be used as names.
+`type` opens a record type declaration (§[15.1](#sec-record-types)); a
+name that only begins with it, such as the function `type_of`, is an
+ordinary name. `for` and
 `tile` are also the two keywords after which the lexer captures raw
 text: the comprehension text after `for` (§[16](#sec-for)) and the
 template body after a tile's `:=` (§[17](#sec-tiles)). `as` is a *soft
@@ -378,7 +381,10 @@ naming each binding of the cycle.
 ### 3.1 Tuple-destructuring bindings  **[↔ programmatic]**
 
 A multi-output node call binds to a parenthesized target list. The
-binding operator is still `:=`.
+binding operator is still `:=`. A call of a node or module with several
+outputs answers a record of them (§[8.1](#sec-records)), and
+destructuring binds a record's members by position, of any record
+expression: a call, a record binding, a member that is a record.
 
 ```polydat compile
 input cycle: u64
@@ -564,7 +570,11 @@ error at the declaration, naming the initializer and both types. The annotation 
 because only a `shared` binding has a cell whose type an annotation can
 pin; on any other binding it is a parse error pointing at
 `extern name: T = …` as the typed-slot form. The annotation is part of
-the canonical projection.
+the canonical projection. A record type, written out or by its alias
+(§[15.1](#sec-record-types)), makes the binding one cell per member
+(type_system.md §8.3): `shared w: Welford := start(0.0)` is the cells
+`w.n`, `w.mean` and `w.m2`, each starting at that member of the
+starting value, which must be a record of the annotated type.
 
 ```text
 shared total: f64 := 0          # a float cell, initialised from an integer literal
@@ -593,8 +603,9 @@ literals and refuse the same ones in the same words.
 There is one expression grammar, used identically for a four-character
 expression and a two-hundred-line kernel (G-axiom **G6**). The non-sugar
 constructors are: identifier, integer literal, float literal, string
-literal, array literal, call, field access, the `as` cast
-(§[10](#sec-casts)), and the `for` expression (§[16](#sec-for)). Three
+literal, `true` and `false`, array literal, call, field access, member
+access (§[8.1](#sec-records)), the `as` cast (§[10](#sec-casts)), and
+the `for` expression (§[16](#sec-for)). Three
 **sugar** forms — binary operator, unary negation (`-`), and `!`, which
 is bitwise NOT or logical negation by its operand's type
 (§[6.3](#sec-unary)) — desugar to calls, as does the block form of `if`
@@ -1092,6 +1103,58 @@ const `p`, …``). A module passes a constant parameter through: the
 caller's literal, the caller's known const, or a known const of the
 module's own body, each reaches the node as its literal.
 
+<a id="sec-records"></a>
+### 8.1 Records: members and destructuring
+
+A call of a node with several outputs answers a **record**
+([type_system.md](type_system.md) §8): a fixed, ordered set of named
+members, each a wire of its own type. `stability` answers
+`{level: f64, stable: bool}`, `date_components` its seven fields, and a
+module with several outputs, or one record output, its record.
+
+```polydat compile
+input cycle: u64
+extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+p := stability(xs, 0.1, 2)
+level := p.level
+ok := stability(xs, 0.1, 2).stable
+hour := (date_components(cycle)).hour
+(lv, steady) := p
+q := if(cycle > 0, p, stability(xs, 0.2, 2))
+```
+
+- `name := <record expression>` binds a record: `p` above is the wires
+  `p__level` and `p__stable`, and the host reads them as `p.level` and
+  `p.stable`.
+- `e.member` reads a member of a record expression: a call
+  (`stability(xs).stable`), a record binding (`p.level`), a member that
+  is a record (`p.a.b`), or a parenthesized expression. Member access
+  binds tighter than a unary operator: `-f(x).m` is `-(f(x).m)`. A
+  member of a name is a field access (§[11.1](#sec-field-access)), the
+  wire `p__level`; a member of any other expression is its own form,
+  which projects as written (`(e).m` projects as `e.m`).
+- Destructuring binds members by position, of any record expression
+  (§[3.1](#sec-destructuring)); a target list longer than the record is
+  refused.
+- `if(c, a, b)` over two records of one type selects member by member.
+
+A record is no single value, so it is refused, naming it and its
+members, where one is wanted: as an operand, a condition, under `!`, in
+a comparison, as an argument to a scalar parameter, and under `as`. An
+unknown member is refused naming the members there are, and `.m` on a
+value that is not a record naming what it is:
+
+```text
+n := stability(xs).nope   # `stability(xs)` has members `level`, `stable`, and no member `nope`
+m := cycle.m              # `cycle` is a u64, not a record, so it has no member `m`
+s := p + 1                # `p` is a record with members `level`, `stable`, and an operand of `+` is one value; read one of its members, such as `p.level`
+```
+
+Two calls of the same pure node with the same arguments in one scope
+are one node (type_system.md §8.6), so `f(xs).a + f(xs).b` evaluates
+`f` once per cycle; a node with a side channel or nondeterminism, and a
+call in a `const`, `shared` or `volatile` binding, is never shared.
+
 ---
 
 <a id="sec-interpolation"></a>
@@ -1176,10 +1239,12 @@ narrowed := some_f64 as u64    # REJECTED: use round_u64 / trunc_u64 / …
 <a id="sec-field-access"></a>
 ### 11.1 Field access
 
-`base.field` projects a field from a source-typed base. The base must be
-a bare identifier (or soft keyword); field access does **not** apply to
-call results or parenthesized groups. **Chained** dots are accepted and
-flattened with `__`: `q.cursor.idx` becomes
+`base.field` reads the wire its levels flatten to: a cursor's
+projection, or a member of a record binding (§[8.1](#sec-records)). The
+base is a bare identifier (or soft keyword); a member of a call or a
+parenthesized expression is member access (§[8.1](#sec-records)), and a
+parenthesized name is the name (`(p).a` is `p.a`). **Chained** dots are
+accepted and flattened with `__`: `q.cursor.idx` becomes
 `FieldAccess { source: "q__cursor", field: "idx" }`, reading wire
 `q__cursor__idx`.
 
@@ -1401,6 +1466,31 @@ comparison's `bool` for `-> (c: u64)`, a `u8` for `u64`, a `u64` for
 line, the output and both types ([module_system.md](module_system.md)
 §4).
 
+A parameter or an output may have a record type (§[15.1](#sec-record-types)),
+written out or by its alias. A record argument must be a record of the
+parameter's type; the body reads its members (`w.n`). A record output
+is the body's record binding of its name:
+
+```polydat compile
+type Welford := {n: u64, mean: f64, m2: f64}
+start(seed: f64) -> (w: Welford) := {
+    w := triple(0, seed, seed)
+}
+triple(n: u64, mean: f64, m2: f64) -> (n: u64, mean: f64, m2: f64) := {
+    n := n
+    mean := mean
+    m2 := m2
+}
+step(w: Welford, x: f64) -> (w: Welford) := {
+    n := w.n + 1
+    d := x - w.mean
+    mean := w.mean + d / (n as f64)
+    w := triple(n, mean, w.m2 + d * (x - mean))
+}
+s := step(start(0.0), 2.0)
+avg := s.mean
+```
+
 > **Projection note.** Module bodies project with four-space-indented
 > statements inside `{ … }`, and inner binops are parenthesized while
 > calls are not — so the body projects as
@@ -1596,8 +1686,9 @@ program names the types where it passes one between scopes
 > raw `reg128`. There is **no `f128`** (stable Rust has no such type) and
 > **no `none`** keyword (`None` is a runtime `Value` sentinel, not a
 > type). An unknown keyword is a loud diagnostic, never a silent default:
-> the parser refuses it where it is written, in every declaration form
-> (`` `strr` is not a type keyword ``).
+> the parser refuses it where it is written in an `input` or `extern`
+> (`` `strr` is not a type keyword ``), and the compiler where a record
+> type may be written (§[15.1](#sec-record-types)).
 > Each type has exactly one keyword, the one `Display` and
 > `PortType::to_keyword` print. The capitalised spellings polydat
 > accepted before 0.10.0 (`String` and `Str`, `Json`, `Ext`) are refused
@@ -1611,6 +1702,30 @@ extern threshold: f64 = 0.5
 extern tag: str
 extern embedding: vec_f32
 ```
+
+<a id="sec-record-types"></a>
+### 15.1 Record types and `type`
+
+Where a module parameter or output, or a `shared` annotation, is
+written, a type may also be a **record type**, `{name: type, …}`, or
+the name of one declared with `type`
+([type_system.md](type_system.md) §8.2):
+
+```polydat
+type Welford := {n: u64, mean: f64, m2: f64}
+type Summary := {stats: Welford, label: str}
+```
+
+A record type has at least one member and no two of one name, and a
+member may be a record. Record types are structural, so an alias names
+a type and does not make one: `{n: u64, mean: f64, m2: f64}` written out
+is `Welford`. A name is declared once in a scope (a second declaration
+is refused, naming both lines), and an alias that names itself through
+its members is refused. A name that is neither a keyword nor an alias
+the scope sees, its own or one a library file exports, is refused where
+the module is defined or the binding compiled (`` `strr` is not a type:
+neither a type keyword nor a `type` declared in this scope or exported
+by a library module ``). `extern` and `input` take type keywords only.
 
 ---
 
@@ -2433,6 +2548,13 @@ The parser/compiler reject, with diagnostics:
   integer (§[6.3](#sec-unary)).
 - A module whose body answers an output in a type that does not widen
   to its declared type (§[13](#sec-modules)).
+- A record where one value is wanted, an unknown member, a member of a
+  value that is not a record, a destructuring longer than its record,
+  an `if` over a record and anything but a record of its type, and a
+  record argument of another type than its parameter's
+  (§[8.1](#sec-records), §[13](#sec-modules)); a `type` declared twice in
+  a scope, with no members, or with a member twice, and a type name that
+  names nothing (§[15.1](#sec-record-types)).
 - An `if` block without `else`, or with anything but `{` or `if` after
   `else` (§[7.1](#sec-if-block)).
 - A `for` statement whose `{` is not on the comprehension's line; a bare
@@ -2448,7 +2570,7 @@ The parser/compiler reject, with diagnostics:
   is not rejected: statement order is free (§21), and the checked
   compile reports one as a warning.
 
-> There is **no** “reserved word used as a name” error beyond the seven
+> There is **no** “reserved word used as a name” error beyond the eight
 > hard-unusable keywords, and **no** “chained dot rejected” error —
 > chained field access is accepted (§[11.1](#sec-field-access)). Do not
 > assume rejections this spec does not list.
@@ -2487,7 +2609,7 @@ hand-built ASTs in
 The sections above state each form with a verified example. This
 appendix lays the same grammar out as productions, for cross-reference
 and for anyone writing a tool against it. The notation is EBNF-ish;
-`ident` is `[A-Za-z_][A-Za-z0-9_]*` and `type` is any keyword of
+`ident` is `[A-Za-z_][A-Za-z0-9_]*` and `type_keyword` is any keyword of
 §[15](#sec-types).
 
 ```ebnf
@@ -2501,13 +2623,14 @@ statement      ::= input_decl
                 |  pragma
                 |  for_stmt                   (* §16 *)
                 |  tile_def                   (* §17 *)
+                |  type_def                   (* §15.1 *)
 
-input_decl     ::= "input" ident (":" type)?
-                |  "input" "(" (ident (":" type)?)+ ")"
+input_decl     ::= "input" ident (":" type_keyword)?
+                |  "input" "(" (ident (":" type_keyword)?)+ ")"
 
-extern_port    ::= "extern" ident ":" type ("=" expr)?
+extern_port    ::= "extern" ident ":" type_keyword ("=" expr)?
 
-binding        ::= modifier* ident ":=" expr
+binding        ::= modifier* ident (":" type)? ":=" expr   (* type: `shared` only *)
                 |  "(" ident ("," ident)* ")" ":=" expr
 modifier       ::= "const" | "shared" | "volatile"
 
@@ -2515,6 +2638,13 @@ module_def     ::= ident "(" typed_param_list ")"
                    "->" "(" typed_param_list ")"
                    ":=" "{" statement* "}"
 typed_param    ::= ident ":" type
+
+type_def       ::= "type" ident ":=" record_type
+type           ::= type_keyword
+                |  ident                      (* a `type` alias *)
+                |  record_type
+record_type    ::= "{" member_decl ("," member_decl)* ","? "}"
+member_decl    ::= ident ":" type
 
 pragma         ::= "pragma" ident
 ```
@@ -2532,8 +2662,10 @@ expr           ::= ident
                 |  float_literal
                 |  string_literal
                 |  array_literal
+                |  bool_literal
                 |  call_expr
                 |  field_access
+                |  member_access
                 |  cast_expr
                 |  for_expr                   (* §16 *)
                 |  bin_op_expr                (* sugar *)
@@ -2544,8 +2676,10 @@ arg_list       ::= arg ("," arg)*
 arg            ::= expr                       (* positional *)
                 |  ident ":" expr             (* named *)
 
-cast_expr      ::= expr "as" type             (* postfix; binds to the atom *)
-field_access   ::= ident "." ident
+cast_expr      ::= expr "as" type_keyword     (* postfix; binds to the atom *)
+field_access   ::= ident ("." ident)+         (* flattened: the wire a__b__c *)
+member_access  ::= primary ("." ident)+       (* primary: a call or "(" expr ")" *)
+bool_literal   ::= "true" | "false"
 
 bin_op_expr    ::= expr bin_op expr
 bin_op         ::= "+" | "-" | "*" | "/" | "%" | "**"
@@ -2560,9 +2694,10 @@ string_literal ::= ("\"" | "'") ( char | "{" expr "}" | "{{" | "}}" )* (matching
 array_literal  ::= "[" (expr ("," expr)*)? "]"
 ```
 
-Twelve expression constructors, matching the AST: nine that survive
+Fourteen expression constructors, matching the AST: eleven that survive
 parse as themselves (`Ident`, `IntLit`, `FloatLit`, `StringLit`,
-`ArrayLit`, `Call`, `FieldAccess`, `Cast`, `For`) and three sugar forms
+`BoolLit`, `ArrayLit`, `Call`, `FieldAccess`, `Member`, `Cast`, `For`)
+and three sugar forms
 (`BinOp`, `UnaryNeg`, `UnaryBitNot`) that desugar to calls. The block
 form of `if` is not a constructor: the parser rewrites it to the
 `if(…)` call before anything else sees it

@@ -32,7 +32,7 @@ use polydat::ast::PortType;
 use polydat::dsl::ast::{
     Arg, BinOpKind, Binding, BindingModifier, CallExpr, CursorDecl, Expr, ExternPort, ForSource,
     ForSourceKind, ForStmt, InputDecl, ModuleDef, PolydatFile, Statement, TileBodyKind, TileDef,
-    TileOptions, TilePiece, TypedParam,
+    TileOptions, TilePiece, TypeExpr, TypedParam,
 };
 use polydat::dsl::lexer::Span;
 use polydat::dsl::pprint::pp_file;
@@ -389,16 +389,16 @@ fn build_module() -> PolydatFile {
         params: vec![
             TypedParam {
                 name: "input".into(),
-                typ: "u64".into(),
+                typ: TypeExpr::Named("u64".into()),
             },
             TypedParam {
                 name: "period".into(),
-                typ: "u64".into(),
+                typ: TypeExpr::Named("u64".into()),
             },
         ],
         outputs: vec![TypedParam {
             name: "value".into(),
-            typ: "f64".into(),
+            typ: TypeExpr::Named("f64".into()),
         }],
         body,
         span: sp(),
@@ -572,6 +572,7 @@ fn statement_form(s: &Statement) -> &'static str {
         Statement::Pragma { .. } => "pragma",
         Statement::For(_) => "for",
         Statement::Tile(_) => "tile",
+        Statement::TypeDef(_) => "type",
     }
 }
 
@@ -591,6 +592,7 @@ fn expr_form(e: &Expr) -> &'static str {
         Expr::FieldAccess { .. } => "field access",
         Expr::Cast(..) => "cast",
         Expr::For(_) => "for expression",
+        Expr::Member { .. } => "member access",
     }
 }
 
@@ -637,6 +639,7 @@ fn every_form() -> Vec<&'static str> {
         "pragma",
         "for",
         "tile",
+        "type",
         "identifier",
         "integer literal",
         "float literal",
@@ -650,6 +653,7 @@ fn every_form() -> Vec<&'static str> {
         "field access",
         "cast",
         "for expression",
+        "member access",
         "for over a producer",
         "for over a comprehension",
         "for over a derived producer",
@@ -679,7 +683,10 @@ fn walk_expr(e: &Expr, seen: &mut std::collections::BTreeSet<&'static str>) {
             walk_expr(l, seen);
             walk_expr(r, seen);
         }
-        Expr::UnaryNeg(i, _) | Expr::UnaryBitNot(i, _) | Expr::Cast(i, _, _) => walk_expr(i, seen),
+        Expr::UnaryNeg(i, _)
+        | Expr::UnaryBitNot(i, _)
+        | Expr::Cast(i, _, _)
+        | Expr::Member { base: i, .. } => walk_expr(i, seen),
         Expr::ArrayLit(items, _) => {
             for i in items {
                 walk_expr(i, seen);
@@ -747,7 +754,8 @@ fn walk_statement(s: &Statement, seen: &mut std::collections::BTreeSet<&'static 
         Statement::InputDecl(_)
         | Statement::ExternPort(_)
         | Statement::Cursor(_)
-        | Statement::Pragma { .. } => {}
+        | Statement::Pragma { .. }
+        | Statement::TypeDef(_) => {}
     }
 }
 

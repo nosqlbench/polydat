@@ -403,7 +403,11 @@ impl TileOrder {
 /// its projections flatten to (`rows__partitions`).
 fn declares(stmt: &Statement, name: &str) -> bool {
     match stmt {
-        Statement::Binding(b) => b.targets.iter().any(|t| t == name),
+        // A record binding declares its members' wires too (`p__cv`).
+        Statement::Binding(b) => b.targets.iter().any(|t| {
+            name.strip_prefix(t.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+        }),
         Statement::ExternPort(p) => p.name == name,
         Statement::Tile(t) => t.name == name,
         Statement::Cursor(c) => name
@@ -412,7 +416,8 @@ fn declares(stmt: &Statement, name: &str) -> bool {
         Statement::InputDecl(_)
         | Statement::ModuleDef(_)
         | Statement::Pragma { .. }
-        | Statement::For(_) => false,
+        | Statement::For(_)
+        | Statement::TypeDef(_) => false,
     }
 }
 

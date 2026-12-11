@@ -977,6 +977,13 @@ pub struct FuncSig {
     /// so call-expression operand typing flows from the symbol
     /// registry, not from a hand-maintained list.
     pub output_port: Option<crate::ast::PortType>,
+    /// The named, typed outputs of a node with several, in order: its
+    /// record type (type_system.md §8), `stability`'s
+    /// `[("level", F64), ("stable", Bool)]`. Empty for a node with one
+    /// output, or whose outputs are counted when it is built. The
+    /// compiler reads a call's members from here before it builds the
+    /// node, so `stability(xs).level < 1.0` is typed as the `f64` it is.
+    pub output_members: &'static [(&'static str, crate::ast::PortType)],
 }
 
 /// Auto-resolver kind attached to handle-taking functions. Tells the
@@ -1016,6 +1023,7 @@ impl FuncSig {
             default_resolver: None,
             output_type: OutputType::Fixed,
             output_port: None,
+            output_members: &[],
         }
     }
 
@@ -1092,6 +1100,18 @@ impl FuncSig {
         self
     }
 
+    /// The signature whose outputs are the named, typed `members`, in
+    /// order: a node with several outputs, whose call is a record of
+    /// them (type_system.md §8). Sets the output count to theirs.
+    pub const fn with_output_members(
+        mut self,
+        members: &'static [(&'static str, crate::ast::PortType)],
+    ) -> Self {
+        self.outputs = members.len();
+        self.output_members = members;
+        self
+    }
+
     /// Number of wire inputs in the fixed parameter list.
     pub fn wire_input_count(&self) -> usize {
         self.params.iter().filter(|p| p.slot_type.is_wire()).count()
@@ -1139,6 +1159,7 @@ impl Clone for FuncSig {
             default_resolver: self.default_resolver,
             output_type: self.output_type,
             output_port: self.output_port,
+            output_members: self.output_members,
         }
     }
 }

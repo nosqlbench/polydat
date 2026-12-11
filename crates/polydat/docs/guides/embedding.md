@@ -317,6 +317,35 @@ cursor extents. The options mean the same thing whichever entry point
 receives them, and `strict` refuses the same programs on all four
 engines.
 
+### Records
+
+A binding of a record ([type_system.md](../design/type_system.md) §8),
+such as `p := stability(xs, 0.1, 8)`, is no one output: it is one output
+per member, listed by `output_names` under its dotted name, `p.level`
+and `p.stable` (`p.a.b` for a member of a member). Each member is an
+output like any other: `pull("p.level")` reads it, and
+`output("p.level")` resolves it for an `Accessor` or an `Assigner`.
+`output_record("p")` lists the record's members in order, each a
+`MemberRef` holding its path within the record (`level`) and its
+`OutputRef`; it answers `None` for a name that is no record.
+
+```rust
+// p := stability(xs, 0.1, 8)
+let members = kernel.output_record("p").expect("a record");
+let paths: Vec<&str> = members.iter().map(|m| m.path()).collect(); // ["level", "stable"]
+let outputs: Vec<OutputRef> = members.iter().map(|m| m.output()).collect();
+let level = kernel.pull("p.level");
+```
+
+The members of one record are one node's answers, so a read of them
+together is of one evaluation, and they agree. A `ScopedExpr` binds a
+record expression as it binds any (`__r := stability(xs, 0.1, 8)`):
+`member("level")` reads a member, by the resolution `output("__r.level")`
+uses, and `pull` and `is_true` refuse the record as
+`ScopedExprError::Record`, naming its members. A predicate reads the
+member it tests: `__pred := is_stable(xs, 0.1, 8) &&
+stability(xs, 0.1, 8).level < 5.0e7` is one `bool`.
+
 ## 3. Externs
 
 An `extern` declares a typed input with a default value. The host may

@@ -2156,11 +2156,19 @@ mod dsl_stub_tests {
         );
         let mut scoped = ScopedExpr::bind(&parent, "__pred", matter).expect("bind to parent scope");
         assert!(
-            scoped.set("threshold", Value::U64(100)).unwrap().is_true(),
+            scoped
+                .set("threshold", Value::U64(100))
+                .unwrap()
+                .is_true()
+                .unwrap(),
             "100 > 50 → true"
         );
         assert!(
-            !scoped.set("threshold", Value::U64(10)).unwrap().is_true(),
+            !scoped
+                .set("threshold", Value::U64(10))
+                .unwrap()
+                .is_true()
+                .unwrap(),
             "10 > 50 → false"
         );
     }

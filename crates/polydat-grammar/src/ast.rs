@@ -83,6 +83,87 @@ pub enum Statement {
     /// `tile name : encoding (options) := body` — a compiled variate
     /// template (polytile.md §2).
     Tile(TileDef),
+    /// `type Name := {member: type, …}` — a named record type
+    /// (type_system.md §8), declared once per scope and usable
+    /// wherever a type is written.
+    TypeDef(TypeDef),
+}
+
+/// A `type` declaration: a name for a record type (type_system.md §8).
+///
+/// ```text
+/// type Welford := {n: u64, mean: f64, m2: f64}
+/// ```
+///
+/// Record types are structural, so the name is an alias: two record
+/// types with the same members, in the same order, of the same types,
+/// are one type whatever they are called.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeDef {
+    /// The alias.
+    pub name: String,
+    /// The members of the record type it names, in order.
+    pub members: Vec<RecordMember>,
+    /// Where the declaration appears.
+    pub span: Span,
+}
+
+/// A type as a declaration writes it (type_system.md §8): a type
+/// keyword, the name of a `type` alias, or a record type written out.
+///
+/// The parser accepts any name here; the compiler resolves a name that
+/// is not a keyword against the scope's `type` declarations, and
+/// refuses one that names nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExpr {
+    /// A type keyword (`u64`, `vec_f64`) or a `type` alias (`Welford`).
+    Named(String),
+    /// `{name: type, …}`: a record type, its members in order.
+    Record(Vec<RecordMember>),
+}
+
+impl TypeExpr {
+    /// The type keyword this names, when it is a keyword and not an
+    /// alias or a record.
+    pub fn keyword(&self) -> Option<&str> {
+        match self {
+            TypeExpr::Named(name) if crate::PortType::from_keyword(name).is_some() => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The type as source text: a name as written, a record as
+    /// `{name: type, …}`.
+    pub fn to_text(&self) -> String {
+        match self {
+            TypeExpr::Named(name) => name.clone(),
+            TypeExpr::Record(members) => record_text(members),
+        }
+    }
+}
+
+impl std::fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_text())
+    }
+}
+
+/// One member of a record type: its name and its type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordMember {
+    /// The member's name.
+    pub name: String,
+    /// The member's type, which may itself be a record.
+    pub ty: TypeExpr,
+}
+
+/// A record type's members as source text: `{name: type, …}`.
+pub fn record_text(members: &[RecordMember]) -> String {
+    let parts: Vec<String> = members
+        .iter()
+        .map(|m| format!("{}: {}", m.name, m.ty.to_text()))
+        .collect();
+    format!("{{{}}}", parts.join(", "))
 }
 
 /// Per-tile template options (polytile.md §2.3): the hole delimiters, the
@@ -655,8 +736,10 @@ pub struct Binding {
     /// Only meaningful on `shared` bindings (scope_model.md §"Type
     /// stability"): it pins the CELL's PortType for life, winning over
     /// literal inference (so `1` vs `1.0` stops being load-bearing).
-    /// The parser rejects annotations on non-shared bindings.
-    pub type_annotation: Option<String>,
+    /// A record type makes the binding one cell per member
+    /// (type_system.md §8). The parser rejects annotations on
+    /// non-shared bindings.
+    pub type_annotation: Option<TypeExpr>,
     /// Where the binding appears.
     pub span: Span,
 }
@@ -720,8 +803,10 @@ pub enum Expr {
     /// Unary bitwise NOT: `!x`.
     /// Desugared to `u64_not(x)`.
     UnaryBitNot(Box<Expr>, Span),
-    /// Source field projection: `base.ordinal`, `base.vector`.
-    /// Resolved by the compiler to a node that reads from the source item.
+    /// A dotted name: `base.ordinal`, `rows.partitions`, `p.cv`,
+    /// `p.a.b`. It reads the wire its levels flatten to (`p__a__b`): a
+    /// cursor's projection, or a member of a record binding
+    /// (type_system.md §8).
     FieldAccess {
         /// The wire the field is read from.
         source: String,
@@ -740,6 +825,51 @@ pub enum Expr {
     /// `for <comprehension>` in expression position — a comprehension
     /// producer (for_traversal.md §3.1). Binds a `Streamer` wire.
     For(Box<ForSource>),
+    /// `<expr>.member` over an expression that is not a name: a member
+    /// of a call's record (`stability(xs).level`), of a parenthesized
+    /// record expression, or of a member that is itself a record
+    /// (`f(x).a.b`) (type_system.md §8). A member of a name is a
+    /// [`Expr::FieldAccess`], which reads the member's wire.
+    Member {
+        /// The record expression the member is read from.
+        base: Box<Expr>,
+        /// The member's name.
+        member: String,
+        /// Where the access appears.
+        span: Span,
+    },
+}
+
+impl Expr {
+    /// `base.member`, in the one form each base has (type_system.md
+    /// §8): a member of a name, or of a dotted name, is the
+    /// [`Expr::FieldAccess`] of the flattened wire (`(p).a` is `p.a`,
+    /// and `p.a.b` reads `p__a__b`); a member of any other expression
+    /// is an [`Expr::Member`] at `span`.
+    pub fn member(base: Expr, member: impl Into<String>, span: Span) -> Expr {
+        let member = member.into();
+        match base {
+            Expr::Ident(source, at) => Expr::FieldAccess {
+                source,
+                field: member,
+                span: at,
+            },
+            Expr::FieldAccess {
+                source,
+                field,
+                span: at,
+            } => Expr::FieldAccess {
+                source: format!("{source}__{field}"),
+                field: member,
+                span: at,
+            },
+            other => Expr::Member {
+                base: Box::new(other),
+                member,
+                span,
+            },
+        }
+    }
 }
 
 /// Binary operator kind.
@@ -802,13 +932,14 @@ pub enum BinOpKind {
     Or,
 }
 
-/// A typed parameter in a module signature.
+/// A typed parameter or output in a module signature.
 #[derive(Debug, Clone)]
 pub struct TypedParam {
     /// The parameter's name.
     pub name: String,
-    /// The declared type keyword.
-    pub typ: String, // "u64", "f64", "str", "bytes", etc.
+    /// The declared type: a keyword (`u64`), a `type` alias, or a
+    /// record type (type_system.md §8).
+    pub typ: TypeExpr,
 }
 
 /// A formal module definition with typed interface.

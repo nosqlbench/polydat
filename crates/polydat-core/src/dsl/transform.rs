@@ -311,6 +311,10 @@ pub fn each_piece<E>(
 
 /// What a scope of a parsed program binds, by name.
 ///
+/// A record binding (type_system.md §8) binds each of its members, by
+/// the dotted name the compiled program reports it under (`p.level`),
+/// and not its own name, which names no single value.
+///
 /// A host that rewrites a program before compiling it often needs to
 /// know what the program will call things — which wires a scope has,
 /// so an added binding can name them. The compiled program knows
@@ -332,6 +336,19 @@ impl ScopeWires {
     fn push(&mut self, name: &str) {
         if !name.starts_with("__") && !self.names.iter().any(|n| n == name) {
             self.names.push(name.to_string());
+        }
+    }
+
+    /// Push the binding target `name`: itself, or each member of the
+    /// record it is bound to, by its dotted name.
+    fn push_target(&mut self, name: &str, records: &[(String, super::records::RecordType)]) {
+        match records.iter().find(|(n, _)| n == name) {
+            Some((_, ty)) => {
+                for (path, _) in ty.leaves() {
+                    self.push(&format!("{name}.{}", path.replace("__", ".")));
+                }
+            }
+            None => self.push(name),
         }
     }
 
@@ -363,11 +380,18 @@ pub struct DeclaredWires {
 /// bindings of the enclosing scope.
 pub fn declared_wires(file: &PolydatFile) -> DeclaredWires {
     let mut out = DeclaredWires::default();
+    let mut scopes: Vec<&[Statement]> = vec![&file.statements];
+    for stmt in &file.statements {
+        if let Statement::For(f) = stmt {
+            scopes.push(&f.body);
+        }
+    }
+    let records = super::records::scope_records(file, &scopes);
     for stmt in &file.statements {
         match stmt {
             Statement::Binding(b) => {
                 for t in &b.targets {
-                    out.root.push(t);
+                    out.root.push_target(t, &records[0]);
                 }
             }
             Statement::Tile(t) => out.root.push(&t.name),
@@ -380,13 +404,15 @@ pub fn declared_wires(file: &PolydatFile) -> DeclaredWires {
     // encloses it: an outer wire the body names cascades in as an
     // input of the child program and is readable there under the same
     // name. Its own names come first, so a listing reads body-first.
+    let mut bodies = records.iter().skip(1);
     for stmt in &file.statements {
         if let Statement::For(f) = stmt {
             let mut body = ScopeWires::default();
             for name in source_element_names(&f.source, file) {
                 body.push(&name);
             }
-            collect_scope(&f.body, file, &mut body);
+            let body_records = bodies.next().map_or(&[][..], Vec::as_slice);
+            collect_scope(&f.body, file, &mut body, body_records);
             for name in out.root.names.iter().chain(out.inputs.iter()) {
                 body.push(name);
             }
@@ -397,12 +423,17 @@ pub fn declared_wires(file: &PolydatFile) -> DeclaredWires {
 }
 
 /// The bindings and tiles of a statement list, appended to `into`.
-fn collect_scope(body: &[Statement], file: &PolydatFile, into: &mut ScopeWires) {
+fn collect_scope(
+    body: &[Statement],
+    file: &PolydatFile,
+    into: &mut ScopeWires,
+    records: &[(String, super::records::RecordType)],
+) {
     for stmt in body {
         match stmt {
             Statement::Binding(b) => {
                 for t in &b.targets {
-                    into.push(t);
+                    into.push_target(t, records);
                 }
             }
             Statement::Tile(t) => into.push(&t.name),

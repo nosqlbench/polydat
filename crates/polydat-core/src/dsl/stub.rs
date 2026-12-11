@@ -164,29 +164,47 @@ impl GraphMatter {
 /// truthiness (`is_true`). A general-purpose, scope-bound, callable
 /// expression holder.
 ///
+/// The bound expression may be a record (type_system.md §8), such as
+/// `__r := stability(xs, 0.1, 8)`: [`Self::member`] reads each member,
+/// and [`Self::pull`] and [`Self::is_true`], which read one value, refuse
+/// it, naming its members.
+///
 /// Its inputs are written as a kernel's are: [`Self::set`] is the typed
 /// write of [`Kernel::set_input`](crate::Kernel::set_input), which
 /// refuses a value of another type, and [`Self::set_converted`] converts
 /// the value first, by the one conversion rule.
 pub struct ScopedExpr {
     kernel: Box<dyn crate::kernel::Kernel>,
-    /// The output evaluated, resolved on `kernel` when it was bound.
-    output: crate::kernel::OutputRef,
-    /// The output's name, for `Debug`.
+    /// What was bound, resolved on `kernel` when it was bound.
+    bound: Bound,
+    /// The output's name, for `Debug` and for its members' names.
     name: String,
+}
+
+/// What a [`ScopedExpr`] holds: one output, or a record's members.
+enum Bound {
+    /// An expression of one value, at this output.
+    One(crate::kernel::OutputRef),
+    /// A record, its members in order (type_system.md §8).
+    Record(Vec<crate::kernel::MemberRef>),
 }
 
 impl std::fmt::Debug for ScopedExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScopedExpr")
-            .field("output", &self.name)
-            .field("port_type", &self.output.port_type())
-            .field("engine", &self.kernel.engine())
-            .finish()
+        let mut s = f.debug_struct("ScopedExpr");
+        s.field("output", &self.name);
+        match &self.bound {
+            Bound::One(output) => s.field("port_type", &output.port_type()),
+            Bound::Record(members) => s.field(
+                "members",
+                &members.iter().map(|m| m.path()).collect::<Vec<_>>(),
+            ),
+        };
+        s.field("engine", &self.kernel.engine()).finish()
     }
 }
 
-/// Why [`ScopedExpr::bind`] bound nothing.
+/// Why a [`ScopedExpr`] bound or read nothing.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScopedExprError {
@@ -194,9 +212,19 @@ pub enum ScopedExprError {
     Matter(crate::kernel::subcontext::MatterError),
     /// The subscope did not compile or bind under the parent.
     Bind(crate::kernel::subcontext::ContractViolation),
-    /// The matter defines no output of the name given; the error lists
-    /// the outputs it defines.
+    /// The matter defines no output of the name given, or the record has
+    /// no member of the name given; the error lists the outputs it
+    /// defines.
     Output(crate::kernel::ReadError),
+    /// The bound expression is a record, which is no one value to pull
+    /// or read the truth of (type_system.md §8): read its members with
+    /// [`ScopedExpr::member`].
+    Record {
+        /// The bound output's name.
+        output: String,
+        /// The record's members, by path, in order.
+        members: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ScopedExprError {
@@ -205,6 +233,16 @@ impl std::fmt::Display for ScopedExprError {
             ScopedExprError::Matter(e) => write!(f, "scoped-expr matter: {e}"),
             ScopedExprError::Bind(e) => write!(f, "scoped-expr subscope: {e}"),
             ScopedExprError::Output(e) => write!(f, "scoped-expr output: {e}"),
+            ScopedExprError::Record { output, members } => write!(
+                f,
+                "scoped-expr output: `{output}` is a record with members {}, which is no one \
+                 value: read one of its members with `member`",
+                members
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -215,6 +253,7 @@ impl std::error::Error for ScopedExprError {
             ScopedExprError::Matter(e) => Some(e),
             ScopedExprError::Bind(e) => Some(e),
             ScopedExprError::Output(e) => Some(e),
+            ScopedExprError::Record { .. } => None,
         }
     }
 }
@@ -223,11 +262,15 @@ impl ScopedExpr {
     /// Bind `matter` — which must define the named `output` (plus any
     /// extern wires it reads) — into a sub-context of `parent`, on
     /// `parent`'s engine. The expression is compiled once; call it
-    /// repeatedly via `eval` / `is_true` after `set`-ing its inputs.
+    /// repeatedly via `pull` / `is_true` / `member` after `set`-ing its
+    /// inputs.
     ///
-    /// `output` is resolved on the bound sub-context here, so a name the
-    /// matter does not define is refused now
-    /// ([`ScopedExprError::Output`]) rather than at the first `eval`.
+    /// `output` is resolved on the bound sub-context here: an output of
+    /// one value ([`Kernel::output`](crate::Kernel::output)), or a record
+    /// ([`Kernel::output_record`](crate::Kernel::output_record)), whose
+    /// members [`Self::member`] reads. A name the matter defines neither
+    /// way is refused now ([`ScopedExprError::Output`]) rather than at
+    /// the first read.
     pub fn bind(
         parent: &dyn crate::kernel::Kernel,
         output: impl Into<String>,
@@ -239,10 +282,17 @@ impl ScopedExpr {
             .map_err(ScopedExprError::Matter)?;
         let kernel = pm.build_under(parent).map_err(ScopedExprError::Bind)?;
         let name = output.into();
-        let output = kernel.output(&name).map_err(ScopedExprError::Output)?;
+        let bound = match kernel.output(&name) {
+            Ok(output) => Bound::One(output),
+            Err(e) => Bound::Record(
+                kernel
+                    .output_record(&name)
+                    .ok_or(ScopedExprError::Output(e))?,
+            ),
+        };
         Ok(Self {
             kernel,
-            output,
+            bound,
             name,
         })
     }
@@ -322,10 +372,31 @@ impl ScopedExpr {
 
     /// Read the bound expression's one output, evaluating what it needs:
     /// [`Kernel::pull`](crate::Kernel::pull) of that output, by the index
-    /// [`Self::bind`] resolved.
-    pub fn pull(&mut self) -> Value {
-        self.kernel
-            .pull_at(crate::kernel::SEAL, self.output.index())
+    /// [`Self::bind`] resolved. A record has no one output, and is
+    /// refused ([`ScopedExprError::Record`]), naming its members.
+    pub fn pull(&mut self) -> Result<Value, ScopedExprError> {
+        match &self.bound {
+            Bound::One(output) => Ok(self.kernel.pull_at(crate::kernel::SEAL, output.index())),
+            Bound::Record(members) => Err(ScopedExprError::Record {
+                output: self.name.clone(),
+                members: members.iter().map(|m| m.path().to_string()).collect(),
+            }),
+        }
+    }
+
+    /// Read the member `member` of the bound record (type_system.md §8),
+    /// evaluating what it needs: the output `name.member`, by the same
+    /// resolution as [`Kernel::output`](crate::Kernel::output), which a
+    /// member of a member that is a record reads by its path
+    /// (`member("a.b")`). The members of one record are one evaluation's
+    /// answers, so they agree. A name that is no member is
+    /// [`ScopedExprError::Output`], listing the outputs there are.
+    pub fn member(&mut self, member: &str) -> Result<Value, ScopedExprError> {
+        let output = self
+            .kernel
+            .output(&format!("{}.{member}", self.name))
+            .map_err(ScopedExprError::Output)?;
+        Ok(self.kernel.pull_at(crate::kernel::SEAL, output.index()))
     }
 
     /// Evaluate as a truth value, by the language's one truth rule
@@ -336,10 +407,14 @@ impl ScopedExpr {
     /// object or vector are false; a JSON value is read as the value it
     /// holds; everything else is true. Comparisons and `&&` / `||`
     /// yield a `Bool`, which this reads directly. The value is read by
-    /// the output's declared type, so an `f32` `-0.0` is false.
-    pub fn is_true(&mut self) -> bool {
-        let declared = self.output.port_type();
-        self.pull().is_truthy_as(declared)
+    /// the output's declared type, so an `f32` `-0.0` is false. A record
+    /// has no truth, and is refused as [`Self::pull`] refuses it.
+    pub fn is_true(&mut self) -> Result<bool, ScopedExprError> {
+        let declared = match &self.bound {
+            Bound::One(output) => output.port_type(),
+            Bound::Record(_) => PortType::Dyn,
+        };
+        Ok(self.pull()?.is_truthy_as(declared))
     }
 }
 

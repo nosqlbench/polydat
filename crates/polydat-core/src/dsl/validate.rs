@@ -63,6 +63,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
             Statement::Pragma { .. } => {}
             Statement::For(_) => {}
             Statement::Tile(_) => {}
+            Statement::TypeDef(_) => {}
         }
     }
 
@@ -75,7 +76,8 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
             | Statement::Cursor(_)
             | Statement::Pragma { .. }
             | Statement::For(_)
-            | Statement::Tile(_) => continue,
+            | Statement::Tile(_)
+            | Statement::TypeDef(_) => continue,
             Statement::Binding(b) => &b.value,
         };
         validate_expr(expr, &modules, &mut referenced, report);
@@ -144,6 +146,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
             Statement::Pragma { .. } => {}
             Statement::For(_) => {}
             Statement::Tile(_) => {}
+            Statement::TypeDef(_) => {}
         }
     }
 }
@@ -187,7 +190,10 @@ pub(crate) fn validate_expr(
             validate_expr(lhs, modules, referenced, report);
             validate_expr(rhs, modules, referenced, report);
         }
-        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
+        Expr::UnaryNeg(inner, _)
+        | Expr::UnaryBitNot(inner, _)
+        | Expr::Cast(inner, _, _)
+        | Expr::Member { base: inner, .. } => {
             validate_expr(inner, modules, referenced, report);
         }
         Expr::ArrayLit(elems, _) => {
@@ -246,7 +252,10 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
             collect_references(lhs, referenced);
             collect_references(rhs, referenced);
         }
-        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
+        Expr::UnaryNeg(inner, _)
+        | Expr::UnaryBitNot(inner, _)
+        | Expr::Cast(inner, _, _)
+        | Expr::Member { base: inner, .. } => {
             collect_references(inner, referenced);
         }
         Expr::ArrayLit(elems, _) => {

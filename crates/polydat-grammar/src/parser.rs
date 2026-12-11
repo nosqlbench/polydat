@@ -160,6 +160,64 @@ impl Parser {
         ))
     }
 
+    /// Expect a type as a declaration writes it ([`TypeExpr`]): a
+    /// record type `{name: type, …}`, a type keyword, or the name of a
+    /// `type` alias. A retired spelling of a keyword is refused where
+    /// it is written, with the keyword to write instead; any other name
+    /// is taken as an alias, which the compiler resolves or refuses.
+    fn expect_type(&mut self) -> Result<TypeExpr, String> {
+        if matches!(self.peek(), TokenKind::LBrace) {
+            return Ok(TypeExpr::Record(self.expect_record_members()?));
+        }
+        let span = self.span();
+        let name = self.expect_ident()?;
+        if crate::PortType::from_keyword(&name).is_none()
+            && let Some(message) = crate::PortType::retired_keyword_message(&name)
+        {
+            return Err(format!(
+                "{message} (at line {}, col {})",
+                span.line, span.col
+            ));
+        }
+        Ok(TypeExpr::Named(name))
+    }
+
+    /// Expect a record type's members, `{name: type, …}`, the parser on
+    /// the `{`. A record has at least one member, and no two of one
+    /// name.
+    fn expect_record_members(&mut self) -> Result<Vec<RecordMember>, String> {
+        let span = self.span();
+        self.expect(&TokenKind::LBrace)?;
+        let mut members: Vec<RecordMember> = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let at = self.span();
+            let name = self.expect_ident()?;
+            if members.iter().any(|m| m.name == name) {
+                return Err(format!(
+                    "record type at line {}, col {}: member `{name}` is declared twice \
+                 (at line {}, col {}); a record's members have distinct names",
+                    span.line, span.col, at.line, at.col
+                ));
+            }
+            self.expect(&TokenKind::Colon)?;
+            let ty = self.expect_type()?;
+            members.push(RecordMember { name, ty });
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        if members.is_empty() {
+            return Err(format!(
+                "record type at line {}, col {} has no members; a record has at least one",
+                span.line, span.col
+            ));
+        }
+        Ok(members)
+    }
+
     fn at_eof(&self) -> bool {
         matches!(self.peek(), TokenKind::Eof)
     }
@@ -238,6 +296,7 @@ fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), 
         TokenKind::Cursor => out.push(parse_cursor_decl(p)?),
         TokenKind::For(_) => out.push(parse_for_statement(p)?),
         TokenKind::Tile => out.push(parse_tile(p)?),
+        TokenKind::Type => out.push(parse_type_def(p)?),
         TokenKind::Const | TokenKind::Shared | TokenKind::Volatile => {
             out.push(parse_modified_binding(p)?);
         }
@@ -264,6 +323,37 @@ fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// `type Name := {member: type, …}` (type_system.md §8): a name for a
+/// record type.
+fn parse_type_def(p: &mut Parser) -> Result<Statement, String> {
+    let span = p.span();
+    p.expect(&TokenKind::Type)?;
+    let name = p.expect_ident()?;
+    if crate::PortType::from_keyword(&name).is_some() {
+        return Err(format!(
+            "`type {name}` at line {}, col {}: `{name}` is a type keyword, so it names no \
+             record type; choose another name",
+            span.line, span.col
+        ));
+    }
+    p.expect(&TokenKind::ColonEq)?;
+    if !matches!(p.peek(), TokenKind::LBrace) {
+        return Err(format!(
+            "`type {name}` at line {}, col {}: expected a record type `{{name: type, …}}` \
+             after `:=`, got {}",
+            span.line,
+            span.col,
+            p.peek()
+        ));
+    }
+    let members = p.expect_record_members()?;
+    Ok(Statement::TypeDef(TypeDef {
+        name,
+        members,
+        span,
+    }))
 }
 
 /// `for <source> { statements }` (for_traversal.md §2).
@@ -594,7 +684,7 @@ fn parse_module_def(p: &mut Parser) -> Result<Statement, String> {
     while !matches!(p.peek(), TokenKind::RParen) {
         let pname = p.expect_ident()?;
         p.expect(&TokenKind::Colon)?;
-        let ptype = p.expect_type_name()?;
+        let ptype = p.expect_type()?;
         params.push(TypedParam {
             name: pname,
             typ: ptype,
@@ -612,7 +702,7 @@ fn parse_module_def(p: &mut Parser) -> Result<Statement, String> {
     while !matches!(p.peek(), TokenKind::RParen) {
         let oname = p.expect_ident()?;
         p.expect(&TokenKind::Colon)?;
-        let otype = p.expect_type_name()?;
+        let otype = p.expect_type()?;
         outputs.push(TypedParam {
             name: oname,
             typ: otype,
@@ -814,7 +904,7 @@ fn parse_cycle_binding_with_modifier(
     // so it is rejected elsewhere rather than silently ignored.
     let type_annotation = if matches!(p.peek(), TokenKind::Colon) {
         p.advance(); // consume ':'
-        let typ = p.expect_type_name()?;
+        let typ = p.expect_type()?;
         if !modifier.is_shared() {
             return Err(format!(
                 "type annotation `{name}: {typ}` is only supported on `shared`                  bindings (it pins the shared cell's type). For a plain typed                  slot use `extern {name}: {typ} = …` at line {}, col {}",
@@ -1078,10 +1168,12 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
     }))
 }
 
+/// Parse an atom: a unary operator over an atom, or a primary followed
+/// by any member accesses (`f(x).level`, `(e).m`, `f(x).a.b`), which
+/// bind tighter than a unary operator: `-f(x).a` is `-(f(x).a)`.
 fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
     let span = p.span();
-
-    match p.peek().clone() {
+    match p.peek() {
         TokenKind::Minus => {
             // Unary negation: `-expr`
             p.advance();
@@ -1094,6 +1186,25 @@ fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
             let inner = parse_atom(p)?;
             Ok(Expr::UnaryBitNot(Box::new(inner), span))
         }
+        _ => {
+            let mut expr = parse_primary(p)?;
+            while matches!(p.peek(), TokenKind::Dot) {
+                let at = p.span();
+                p.advance();
+                let member = p.expect_ident()?;
+                expr = Expr::member(expr, member, at);
+            }
+            Ok(expr)
+        }
+    }
+}
+
+/// Parse a primary expression: a literal, a name, a call, a dotted
+/// name, a parenthesized group, a list, or a `for` producer.
+fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
+    let span = p.span();
+
+    match p.peek().clone() {
         TokenKind::LParen => {
             // Parenthesized grouping (not a function call — that is
             // handled inside the Ident branch below).
@@ -1477,6 +1588,7 @@ fn parse_array_lit(p: &mut Parser) -> Result<Expr, String> {
 mod tests {
     use super::*;
     use crate::lexer::lex;
+    use crate::pprint::pp_file;
 
     fn parse_str(s: &str) -> PolydatFile {
         let tokens = lex(s).unwrap();
@@ -1573,15 +1685,65 @@ mod tests {
             "extern x: strr\n",
             "input x: strr\n",
             "input (a: u64, x: strr)\n",
-            "m(a: strr) -> (b: u64) := {\n b := 1\n}\n",
-            "m(a: u64) -> (b: strr) := {\n b := 1\n}\n",
-            "shared x: strr := 1\n",
         ] {
             let err = parse_str_err(src);
             assert!(
                 err.contains("`strr` is not a type keyword"),
                 "{src:?}: {err}"
             );
+        }
+        // Where a record type may be written, a name that is no keyword
+        // is a `type` alias, which the compiler resolves or refuses
+        // (type_system.md §8.2); the parser keeps it as written.
+        for src in [
+            "m(a: strr) -> (b: u64) := {\n b := 1\n}\n",
+            "m(a: u64) -> (b: strr) := {\n b := 1\n}\n",
+            "shared x: strr := 1\n",
+        ] {
+            let f = parse_str(src);
+            assert!(pp_file(&f).contains("strr"), "{src:?}");
+        }
+        // A retired spelling is refused there too, with its keyword.
+        let err = parse_str_err("m(a: String) -> (b: u64) := {\n b := 1\n}\n");
+        assert!(err.contains("write `str`"), "{err}");
+    }
+
+    /// `type Name := {…}` declares a record type; member access binds to
+    /// a call, a parenthesized expression and a dotted name, tighter
+    /// than a unary operator (type_system.md §8.3).
+    #[test]
+    fn record_types_and_member_access_parse() {
+        let f = parse_str(
+            "type W := {n: u64, inner: {a: f64}}\n\
+             m(w: W) -> (o: {x: u64, y: W}) := {\n o := w\n}\n\
+             shared s: {a: u64} := f(1)\n\
+             a := f(x).m\nb := (g(x)).m.n\nc := (p).q\nd := -f(x).m\n",
+        );
+        let printed = pp_file(&f);
+        for expected in [
+            "type W := {n: u64, inner: {a: f64}}",
+            "m(w: W) -> (o: {x: u64, y: W})",
+            "shared s: {a: u64} := f(1)",
+            "a := f(x).m",
+            "b := g(x).m.n",
+            "c := p.q",
+            "d := (-f(x).m)",
+        ] {
+            assert!(printed.contains(expected), "{expected}: {printed}");
+        }
+        assert_eq!(pp_file(&parse_str(&printed)), printed);
+        for (src, refusal) in [
+            ("type W := {}\n", "has no members"),
+            (
+                "type W := {a: u64, a: f64}\n",
+                "member `a` is declared twice",
+            ),
+            ("type u64 := {a: u64}\n", "is a type keyword"),
+            ("type W := u64\n", "expected a record type"),
+            ("type := 1\n", "expected identifier"),
+        ] {
+            let err = parse_str_err(src);
+            assert!(err.contains(refusal), "{src:?}: {err}");
         }
     }
 

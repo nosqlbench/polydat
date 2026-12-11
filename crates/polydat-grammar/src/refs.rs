@@ -91,9 +91,14 @@ pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         Expr::FieldAccess { source, .. } => {
-            // `base.vector` references the source wire `base`.
-            out.insert(source.clone());
+            // `base.vector` references the source wire `base`, and
+            // `p.a.b` (source `p__a`) the binding `p`.
+            let base = source.split_once("__").map_or(source.as_str(), |(b, _)| b);
+            out.insert(base.to_string());
         }
+        // A member of a record expression reads what the expression
+        // reads.
+        Expr::Member { base, .. } => collect_expr_refs(base, out),
         Expr::StringLit(s, _) => {
             collect_string_interpolation_refs(s, out);
         }
@@ -175,7 +180,10 @@ pub fn collect_projection_refs(expr: &Expr, out: &mut Vec<ProjectionRef>) {
             collect_projection_refs(lhs, out);
             collect_projection_refs(rhs, out);
         }
-        Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
+        Expr::UnaryNeg(inner, _)
+        | Expr::UnaryBitNot(inner, _)
+        | Expr::Cast(inner, _, _)
+        | Expr::Member { base: inner, .. } => {
             collect_projection_refs(inner, out);
         }
         Expr::ArrayLit(elems, _) => {

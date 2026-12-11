@@ -2913,6 +2913,18 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             quote!(Some(#pt))
         };
 
+    // FuncSig::output_members — a tuple return's named, typed outputs,
+    // its record type (type_system.md §8); empty for any other shape.
+    let output_members_field: TokenStream2 = if tuple_ret_elems.is_some() {
+        let pairs = output_names_strs
+            .iter()
+            .zip(&output_port_types)
+            .map(|(name, pt)| quote!((#name, #pt)));
+        quote!(&[ #( #pairs ),* ])
+    } else {
+        quote!(&[])
+    };
+
     let output_count = if dynamic_outputs_inner.is_some() {
         0
     } else {
@@ -5508,6 +5520,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 sig.default_resolver = #default_resolver_field;
                 sig.output_type = #output_type_tokens;
                 sig.output_port = #output_port_field;
+                sig.output_members = #output_members_field;
                 sig
             }];
 

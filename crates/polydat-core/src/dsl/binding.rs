@@ -27,6 +27,7 @@ use crate::library::identity::*;
 
 use super::compile::Compiler;
 use super::family::{Family, family, held_by_i64, is_float, is_signed_word, is_unsigned_word};
+use super::records::ScalarRole;
 use crate::dsl::lexer::Span;
 
 /// Does the string literal contain at least one `{...}` placeholder
@@ -322,8 +323,8 @@ impl Compiler {
 
 /// The source span of an expression, for diagnostics. `BinOp`
 /// carries no span of its own (it's a desugaring node), so it
-/// reports `0:0` — callers that need a real location should
-/// reach into an operand.
+/// reports its first operand's, or `0:0` where neither operand has
+/// one.
 pub(super) fn expr_span(expr: &Expr) -> Span {
     match expr {
         Expr::IntLit(_, s)
@@ -337,8 +338,11 @@ pub(super) fn expr_span(expr: &Expr) -> Span {
         | Expr::Cast(_, _, s) => *s,
         Expr::For(source) => source.span,
         Expr::Call(c) => c.span,
-        Expr::FieldAccess { span, .. } => *span,
-        Expr::BinOp(..) => Span { line: 0, col: 0 },
+        Expr::FieldAccess { span, .. } | Expr::Member { span, .. } => *span,
+        Expr::BinOp(lhs, _, rhs) => match expr_span(lhs) {
+            Span { line: 0, .. } => expr_span(rhs),
+            s => s,
+        },
     }
 }
 
@@ -648,12 +652,65 @@ pub(super) fn infer_expr_type(
             .and_then(|l| l.natural_type())
             .unwrap_or(PortType::U64),
         Expr::FieldAccess { source, field, .. } => {
-            // Treat as an identifier reference — check assembler for output type.
+            // A member of a record is the type of the wire it is on;
+            // any other dotted name the wire it flattens to.
+            if let Some(t) = compiler.record_member_type(source, field, asm) {
+                return t;
+            }
             let wire_name = format!("{source}__{field}");
             asm.output_type(&wire_name)
                 .or_else(|| asm.input_type(&wire_name))
                 .unwrap_or(PortType::U64)
         }
+        // A member of a record expression has its member's type
+        // (type_system.md §8).
+        Expr::Member { base, member, .. } => match compiler
+            .record_type_of(base)
+            .and_then(|r| r.member(member).cloned())
+        {
+            Some(super::records::Shape::Value(t)) => t,
+            _ => PortType::U64,
+        },
+    }
+}
+
+/// An operator as source writes it, for a refusal.
+fn op_text(op: BinOpKind) -> &'static str {
+    match op {
+        BinOpKind::Add => "+",
+        BinOpKind::Sub => "-",
+        BinOpKind::Mul => "*",
+        BinOpKind::Div => "/",
+        BinOpKind::Mod => "%",
+        BinOpKind::Pow => "**",
+        BinOpKind::BitAnd => "&",
+        BinOpKind::BitOr => "|",
+        BinOpKind::BitXor => "^",
+        BinOpKind::Shl => "<<",
+        BinOpKind::Shr => ">>",
+        BinOpKind::Eq => "==",
+        BinOpKind::Ne => "!=",
+        BinOpKind::Lt => "<",
+        BinOpKind::Gt => ">",
+        BinOpKind::Le => "<=",
+        BinOpKind::Ge => ">=",
+        BinOpKind::And => "&&",
+        BinOpKind::Or => "||",
+    }
+}
+
+/// The role an operand of `op` has, for the refusal of a record there
+/// (type_system.md §8).
+fn operand_role(op: BinOpKind) -> ScalarRole<'static> {
+    match op {
+        BinOpKind::And | BinOpKind::Or => ScalarRole::Logic(op_text(op)),
+        BinOpKind::Eq
+        | BinOpKind::Ne
+        | BinOpKind::Lt
+        | BinOpKind::Gt
+        | BinOpKind::Le
+        | BinOpKind::Ge => ScalarRole::Compared(op_text(op)),
+        _ => ScalarRole::Operand(op_text(op)),
     }
 }
 
@@ -700,6 +757,18 @@ impl Compiler {
         targets: &[String],
         value: &Expr,
     ) -> Result<(), String> {
+        // A record expression that is a name or a member (type_system.md
+        // §8) binds the record it is, or destructures it by position. A
+        // call answering a record binds through its node or module, and
+        // an `if` over records member by member, below.
+        if !matches!(value, Expr::Call(_)) && self.record_type_of(value).is_some() {
+            let record = self.compile_record(asm, value)?;
+            if let [target] = targets {
+                return self.bind_record(asm, target, &record);
+            }
+            let shown = super::pprint::pp_expr(value);
+            return self.destructure_record(asm, targets, &record, &shown, expr_span(value));
+        }
         match value {
             Expr::Call(call) => {
                 // A quotient or remainder by a divisor known at compile
@@ -735,6 +804,19 @@ impl Compiler {
                         "if", call.span, &params, false, false, &call.args,
                     )?;
                     let arg = |i: usize| matched[i].expect("`match_args` fills every required one");
+                    self.one_value(arg(0), ScalarRole::Condition)?;
+                    // Over two records of one type, the select is one per
+                    // member (type_system.md §8).
+                    let records = (self.record_type_of(arg(1)), self.record_type_of(arg(2)));
+                    if records.0.is_some() || records.1.is_some() {
+                        return self.compile_record_select(
+                            asm,
+                            targets,
+                            value,
+                            [arg(0), arg(1), arg(2)],
+                            records,
+                        );
+                    }
                     // The condition reads by the one truth rule
                     // (polydat_grammar.md §7.2): an unsigned integer
                     // or a `bool` goes to the select as written, and
@@ -952,6 +1034,19 @@ impl Compiler {
                     self.all_names.push(name.clone());
                 }
             }
+            Expr::Member { .. } => {
+                // A member of a record expression that is one value: the
+                // target reads its wire (type_system.md §8).
+                let wire = self.member_value_wire(asm, value)?;
+                let name = &targets[0];
+                let port_type = asm.wire_type(&wire).unwrap_or(PortType::U64);
+                asm.add_node(
+                    name,
+                    Box::new(PortPassthrough::new(name, port_type)),
+                    vec![wire],
+                );
+                self.all_names.push(name.clone());
+            }
             Expr::Ident(id, _) => {
                 // Simple alias: target := source. The passthrough's
                 // port type is inferred from the source wire so an
@@ -997,6 +1092,9 @@ impl Compiler {
                 self.all_names.push(name.clone());
             }
             Expr::BinOp(lhs, op, rhs) => {
+                // A record is no operand (type_system.md §8).
+                self.one_value(lhs, operand_role(*op))?;
+                self.one_value(rhs, operand_role(*op))?;
                 // Desugar an infix operator to the library node of its
                 // operands' types (polydat_grammar.md §6.2, §7).
                 let lhs_type = infer_expr_type(lhs, asm, self);
@@ -1206,6 +1304,7 @@ impl Compiler {
                 self.add_builtin(asm, &targets[0], func_name, vec![lhs_final, rhs_final])?;
             }
             Expr::UnaryNeg(inner, span) => {
+                self.one_value(inner, ScalarRole::Unary("-"))?;
                 // `-x` by the operand's family (polydat_grammar.md
                 // §6.3): `i64_neg` over an integer `i64` holds (a signed
                 // one, an unsigned one of at most 32 bits, a `bool`, or
@@ -1244,6 +1343,7 @@ impl Compiler {
                 self.add_builtin(asm, &targets[0], "f64_neg", vec![wire])?;
             }
             Expr::UnaryBitNot(inner, span) => {
+                self.one_value(inner, ScalarRole::Unary("!"))?;
                 // `!x` by the operand's type (polydat_grammar.md §6.3):
                 // bitwise NOT over an integer, `u64_not` over an
                 // unsigned one and `i64_not` over a signed one; logical
@@ -1294,9 +1394,9 @@ impl Compiler {
                 field,
                 span,
             } => {
-                // Source projection: wire target to the source__field node.
-                let wire_name = format!("{source}__{field}");
-                let wire = self.projection_wire(asm, source, field, *span);
+                // A dotted name: a member of a record, or a cursor's
+                // projection, the target reading its wire.
+                let wire = self.member_wire(asm, source, field, *span)?;
                 let name = &targets[0];
                 // Infer the passthrough's port type from the source
                 // wire (e.g. `q.cursor` → Ext when q is partition-bound).
@@ -1304,10 +1404,7 @@ impl Compiler {
                 // a partition-bound `q.cursor` (cursor_partitions.md §7.2)
                 // would be forced to u64 and fail
                 // downstream type-checking.
-                let port_type = asm
-                    .output_type(&wire_name)
-                    .or_else(|| asm.input_type(&wire_name))
-                    .unwrap_or(crate::ast::PortType::U64);
+                let port_type = asm.wire_type(&wire).unwrap_or(crate::ast::PortType::U64);
                 let identity = Box::new(crate::library::identity::PortPassthrough::new(
                     name, port_type,
                 ));
@@ -1343,6 +1440,7 @@ impl Compiler {
                 // fusion adapter (type_system.md §3), or error if no valid fusion
                 // exists.
                 use crate::ast::PortType as PT;
+                self.one_value(inner, ScalarRole::Cast(target.to_keyword()))?;
                 let from = infer_expr_type(inner, asm, self);
                 let name = &targets[0];
                 // `as bool` is the value's truth (polydat_grammar.md
@@ -1623,6 +1721,8 @@ impl Compiler {
         asm: &mut PolydatAssembler,
         expr: &Expr,
     ) -> Result<WireRef, String> {
+        // A record is no single value (type_system.md §8).
+        self.one_value(expr, ScalarRole::Value)?;
         match expr {
             Expr::Ident(id, _) => {
                 if self.input_names.contains(id) {
@@ -1635,7 +1735,9 @@ impl Compiler {
                 source,
                 field,
                 span,
-            } => Ok(self.projection_wire(asm, source, field, *span)),
+            } => self.member_wire(asm, source, field, *span),
+            // A member of a record expression is the wire it is on.
+            Expr::Member { .. } => self.member_value_wire(asm, expr),
             Expr::IntLit(v, _) => {
                 let anon = self.anon_name();
                 asm.add_node(&anon, Box::new(ConstU64::new(*v)), vec![]);

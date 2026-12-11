@@ -52,11 +52,18 @@ fn a_scoped_expression_runs_on_its_parents_engine() {
         let mut pred = predicate(parent.as_ref());
         assert_eq!(pred.kernel().engine(), parent.engine(), "{engine}");
         assert!(
-            pred.set("threshold", Value::U64(100)).unwrap().is_true(),
+            pred.set("threshold", Value::U64(100))
+                .unwrap()
+                .is_true()
+                .unwrap(),
             "{engine}"
         );
         assert!(
-            !pred.set("threshold", Value::U64(10)).unwrap().is_true(),
+            !pred
+                .set("threshold", Value::U64(10))
+                .unwrap()
+                .is_true()
+                .unwrap(),
             "{engine}"
         );
         // A value of another type is refused by `set`, as `set_input`
@@ -72,7 +79,8 @@ fn a_scoped_expression_runs_on_its_parents_engine() {
         assert!(
             pred.set_converted("threshold", Value::Str("70".into()))
                 .unwrap()
-                .is_true(),
+                .is_true()
+                .unwrap(),
             "{engine}"
         );
     }
@@ -167,12 +175,12 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
         let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         scoped.set("small", Value::U64(255)).unwrap();
-        assert_eq!(scoped.pull(), Value::U64(255), "{engine}");
+        assert_eq!(scoped.pull().unwrap(), Value::U64(255), "{engine}");
         // Text converts by the one conversion rule, into the range.
         scoped
             .set_converted("small", Value::Str("7".into()))
             .unwrap();
-        assert_eq!(scoped.pull(), Value::U64(7), "{engine}");
+        assert_eq!(scoped.pull().unwrap(), Value::U64(7), "{engine}");
         assert_eq!(
             scoped.set("small", Value::U64(256)).err(),
             Some(WriteError::OutOfRange {
@@ -202,7 +210,11 @@ fn set_refuses_a_carrier_outside_a_narrow_wire_s_range() {
             }),
             "{engine}: a float past the range"
         );
-        assert_eq!(scoped.pull(), Value::U64(7), "{engine}: after the refusals");
+        assert_eq!(
+            scoped.pull().unwrap(),
+            Value::U64(7),
+            "{engine}: after the refusals"
+        );
     }
 }
 
@@ -223,7 +235,7 @@ fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
         let mut scoped = ScopedExpr::bind(parent.as_ref(), "__wide", matter)
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         scoped.set_converted("small", Value::F64(1.5)).unwrap();
-        assert_eq!(scoped.pull(), Value::F64(1.5), "{engine}");
+        assert_eq!(scoped.pull().unwrap(), Value::F64(1.5), "{engine}");
         for (given, refused) in [
             (Value::F64(1e300), RefusedValue::Float(1e300)),
             (
@@ -243,7 +255,7 @@ fn set_refuses_a_float_outside_a_narrow_float_wire_s_range() {
             );
         }
         assert_eq!(
-            scoped.pull(),
+            scoped.pull().unwrap(),
             Value::F64(1.5),
             "{engine}: after the refusals"
         );
@@ -272,7 +284,7 @@ fn a_typed_extern_starts_at_its_own_types_zero() {
         assert_eq!(k.pull("__s"), Value::Str("".into()), "{engine}");
         assert_eq!(k.pull("__b"), Value::Bool(false), "{engine}");
         scoped.set("s", Value::Str("set".into())).unwrap();
-        assert_eq!(scoped.pull(), Value::Str("set".into()), "{engine}");
+        assert_eq!(scoped.pull().unwrap(), Value::Str("set".into()), "{engine}");
     }
 }
 
@@ -285,13 +297,13 @@ fn returning_casts_and_is_true_reads_each_truth_form() {
             .extern_wire::<u64>("n")
             .bind(ExprStub::parse("__half", "n").unwrap().returning::<f64>());
         let mut half = ScopedExpr::bind(parent.as_ref(), "__half", matter).unwrap();
-        assert!(!half.is_true(), "{engine}: F64 zero is false");
+        assert!(!half.is_true().unwrap(), "{engine}: F64 zero is false");
         assert_eq!(
-            half.set("n", Value::U64(3)).unwrap().pull(),
+            half.set("n", Value::U64(3)).unwrap().pull().unwrap(),
             Value::F64(3.0),
             "{engine}"
         );
-        assert!(half.is_true(), "{engine}: F64 nonzero is true");
+        assert!(half.is_true().unwrap(), "{engine}: F64 nonzero is true");
     }
 }
 
@@ -318,7 +330,7 @@ fn is_true_reads_every_value_by_the_one_truth_rule() {
             matter.bind(ExprStub::parse("__t", expr).expect(expr).volatile());
             let mut scoped = ScopedExpr::bind(parent.as_ref(), "__t", matter)
                 .unwrap_or_else(|e| panic!("{engine}: {expr}: {e}"));
-            assert_eq!(scoped.is_true(), truth, "{engine}: {expr}");
+            assert_eq!(scoped.is_true().unwrap(), truth, "{engine}: {expr}");
         }
     }
 }

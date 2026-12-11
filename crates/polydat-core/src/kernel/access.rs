@@ -79,6 +79,40 @@ impl OutputRef {
     }
 }
 
+/// One member of a record output (type_system.md §8): its name within
+/// the record and the output that holds its value.
+///
+/// A record is a bundle of outputs, one per member that is one value,
+/// each reported under its dotted name (`p.level`), so a member is an
+/// output like any other and is read through its [`OutputRef`]. Listed
+/// by [`Kernel::output_record`], in the record's order; a member that is
+/// itself a record contributes its own members, under their paths
+/// (`a.b`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MemberRef {
+    path: String,
+    output: OutputRef,
+}
+
+impl MemberRef {
+    /// The member's path within the record: `level`, or `a.b` for a
+    /// member of a member that is itself a record.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The output that holds the member's value, as
+    /// [`Kernel::output`] resolves the member's dotted name.
+    pub fn output(&self) -> OutputRef {
+        self.output
+    }
+
+    /// For the kernel, which knows the output is the member's.
+    pub(crate) fn new(path: String, output: OutputRef) -> Self {
+        MemberRef { path, output }
+    }
+}
+
 /// Why an output could not be resolved for reading.
 ///
 /// A read itself does not return an error: a node that fails while an

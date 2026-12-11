@@ -24,14 +24,17 @@ use crate::dsl::parser;
 use crate::dsl::validate::collect_references;
 
 use super::compile::{Compiler, STDLIB_MODULES};
+use super::records::{MemberValue, RecordType, RecordValue, Shape};
 
 /// A resolved Polydat module ready for inlining.
 #[derive(Clone)]
 pub(super) struct ResolvedModule {
     /// Input parameter names (from formal signature or inferred).
     pub(super) inputs: Vec<String>,
-    /// Input parameter types (from formal signature; empty if inferred).
-    pub(super) input_types: Vec<Option<String>>,
+    /// Input parameter types, as the signature writes them (a keyword,
+    /// an alias, or a record type); `None` for a compatibility module's
+    /// inferred inputs.
+    pub(super) input_types: Vec<Option<TypeExpr>>,
     /// Output binding names (from formal signature or last binding).
     pub(super) outputs: Vec<String>,
     /// Output types, from a formal signature; `None` for an output
@@ -39,7 +42,11 @@ pub(super) struct ResolvedModule {
     /// type its body answers. A declared type is the module's contract:
     /// the body's answer reaches the caller as it
     /// ([`Compiler::try_inline_module`], module_system.md §4).
-    pub(super) output_types: Vec<Option<String>>,
+    pub(super) output_types: Vec<Option<TypeExpr>>,
+    /// The `type` declarations of the file that defines the module, by
+    /// name, which its signature's aliases resolve against first
+    /// (type_system.md §8).
+    pub(super) aliases: std::collections::HashMap<String, Vec<RecordMember>>,
     /// Whether this module has a formal typed signature.
     pub(super) is_formal: bool,
     /// The line of the module's definition in the source that defines
@@ -47,6 +54,16 @@ pub(super) struct ResolvedModule {
     pub(super) line: Option<usize>,
     /// The module's AST statements.
     pub(super) statements: Vec<Statement>,
+}
+
+/// A module signature's types resolved ([`Compiler::module_shapes`]):
+/// each parameter's and each output's, in order, `None` for an untyped
+/// one.
+pub(super) struct SignatureShapes {
+    /// The parameters' types.
+    pub(super) inputs: Vec<Option<Shape>>,
+    /// The outputs' types.
+    pub(super) outputs: Vec<Option<Shape>>,
 }
 
 impl Compiler {
@@ -64,6 +81,54 @@ impl Compiler {
         };
         self.anon_counter += 1;
         name
+    }
+
+    /// The [`Shape`]s of a resolved module's signature: each declared
+    /// type resolved against the module's own file first and this scope's
+    /// aliases after (type_system.md §8); `None` for a compatibility
+    /// module's untyped ones.
+    pub(super) fn module_shapes(&self, module: &ResolvedModule) -> Result<SignatureShapes, String> {
+        let aliases = |name: &str| {
+            module
+                .aliases
+                .get(name)
+                .cloned()
+                .or_else(|| self.alias_members(name))
+        };
+        let resolve = |types: &[Option<TypeExpr>]| {
+            types
+                .iter()
+                .map(|t| {
+                    t.as_ref()
+                        .map(|t| super::records::resolve_type(t, &aliases))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        Ok(SignatureShapes {
+            inputs: resolve(&module.input_types)?,
+            outputs: resolve(&module.output_types)?,
+        })
+    }
+
+    /// What a call of the known module `name` answers (type_system.md
+    /// §8): its one output's type, or a record of its outputs, in order,
+    /// when it has several. `None` for a module this compile does not
+    /// know, one whose types do not resolve, and an untyped output.
+    pub(super) fn module_result_shape(&self, name: &str) -> Option<Shape> {
+        let module = self.module_cache.get(name)?;
+        let outputs = self.module_shapes(module).ok()?.outputs;
+        match outputs.as_slice() {
+            [one] => one.clone(),
+            many => Some(Shape::Record(RecordType::new(
+                module
+                    .outputs
+                    .iter()
+                    .zip(many)
+                    .map(|(n, s)| Some((n.clone(), s.clone()?)))
+                    .collect::<Option<Vec<_>>>()?,
+            ))),
+        }
     }
 
     /// Splice a resolver between any `Str`-producing wire and any
@@ -202,11 +267,18 @@ impl Compiler {
     ) -> Result<bool, String> {
         // Resolve the module (load + parse + cache)
         let module = match self.resolve_module(func_name)? {
-            Some(m) => m,
+            Some(m) => m.clone(),
             None => return Ok(false),
         };
+        let module = &module;
 
         let nodes_before = asm.node_count();
+        let SignatureShapes {
+            inputs: input_shapes,
+            outputs: output_shapes,
+        } = self
+            .module_shapes(module)
+            .map_err(|e| format!("module '{func_name}': {e}"))?;
         let module_inputs = module.inputs.clone();
         let module_input_types = module.input_types.clone();
         let module_outputs = module.outputs.clone();
@@ -286,8 +358,16 @@ impl Compiler {
             closed_body_check(func_name, module_line, span, &module_inputs, &module_stmts)?;
         }
 
+        // What the call answers: its one output, or a record of its
+        // outputs (type_system.md §8). A single output that is a record
+        // destructures by its own members.
+        let result_record = module_is_formal
+            && (module_outputs.len() > 1
+                || matches!(output_shapes.first(), Some(Some(Shape::Record(_)))));
         // Output arity check
-        if module_is_formal && targets.len() > module_outputs.len() {
+        if module_is_formal && module_outputs.len() > 1 && targets.len() > module_outputs.len()
+            || module_is_formal && !result_record && targets.len() > module_outputs.len()
+        {
             return Err(format!(
                 "line {}, col {}: module `{func_name}` has {} output{}, and {} targets bind it",
                 span.line,
@@ -307,12 +387,32 @@ impl Compiler {
         // the declared type, or is refused.
         if module_is_formal {
             for (i, input_name) in module_inputs.iter().enumerate() {
-                let Some(Some(keyword)) = module_input_types.get(i) else {
-                    continue;
-                };
                 let Some(Arg::Positional(expr)) = arg_map.get(input_name).cloned() else {
                     continue;
                 };
+                // A record parameter is passed as its members: the
+                // argument is a record of the same type, which the body
+                // reads under the parameter's name (type_system.md §8).
+                if let Some(Some(Shape::Record(declared))) = input_shapes.get(i) {
+                    let bound = self.record_parameter(
+                        asm, func_name, span, &prefix, input_name, declared, &expr,
+                    )?;
+                    arg_map.insert(input_name.clone(), Arg::Positional(bound));
+                    continue;
+                }
+                let Some(Some(keyword)) = module_input_types
+                    .get(i)
+                    .map(|t| t.as_ref().and_then(TypeExpr::keyword))
+                else {
+                    continue;
+                };
+                self.one_value(
+                    &expr,
+                    super::records::ScalarRole::Argument {
+                        func: func_name,
+                        param: input_name,
+                    },
+                )?;
                 if let Some(bound) =
                     self.typed_parameter(asm, func_name, span, &prefix, input_name, keyword, &expr)?
                 {
@@ -486,8 +586,16 @@ impl Compiler {
                         b.targets.iter().map(|t| format!("{prefix}{t}")).collect();
                     let rewritten =
                         self.rewrite_module_expr(&b.value, &prefix, &module_inputs, &arg_map);
-                    self.compile_binding(asm, &prefixed_targets, &rewritten)?;
+                    // A call in a `const`, `shared` or `volatile` binding
+                    // of the body is its own (type_system.md §8.6).
+                    let shares = self.share_calls;
+                    self.share_calls = shares && b.modifier == BindingModifier::NONE;
+                    let compiled = self.compile_binding(asm, &prefixed_targets, &rewritten);
+                    self.share_calls = shares;
+                    compiled?;
                 }
+                // A body's types are its file's, resolved with the module.
+                Statement::TypeDef(_) => {}
                 Statement::ModuleDef(_) | Statement::ExternPort(_) => {} // nested module defs not inlined
                 Statement::Cursor(_) => {}
                 Statement::Pragma { .. } => {} // in `module_pragmas`, in force while the body inlines
@@ -515,6 +623,31 @@ impl Compiler {
         self.pragmas = host_pragmas;
         self.const_exprs = host_consts;
 
+        // A call that answers a record (type_system.md §8): one target
+        // binds it, several destructure it by position.
+        if result_record {
+            let record = self.module_record(
+                asm,
+                func_name,
+                module_line,
+                &prefix,
+                &module_outputs,
+                &module_output_types,
+                &output_shapes,
+            )?;
+            if let [target] = targets {
+                self.bind_record(asm, target, &record)?;
+            } else {
+                self.destructure_record(asm, targets, &record, func_name, span)?;
+            }
+            self.pending_events
+                .push(super::events::CompileEvent::ModuleInlined {
+                    name: func_name.to_string(),
+                    nodes_added: asm.node_count().saturating_sub(nodes_before),
+                });
+            return Ok(true);
+        }
+
         // Wire module outputs to caller's targets via identity nodes.
         // This makes the target name available as both a wire source
         // (for downstream nodes) and an output.
@@ -538,7 +671,11 @@ impl Compiler {
                      produce the declared output."
                 )
             })?;
-            let declared = module_output_types.get(i).cloned().flatten();
+            let declared = module_output_types
+                .get(i)
+                .cloned()
+                .flatten()
+                .map(|t| t.to_text());
             let out_type =
                 declared_output_type(func_name, module_line, &output_name, declared, body_type)?;
             asm.add_node(
@@ -557,6 +694,131 @@ impl Compiler {
                 nodes_added: asm.node_count().saturating_sub(nodes_before),
             });
         Ok(true)
+    }
+}
+
+impl Compiler {
+    /// The argument `expr` of the record parameter `param` of the module
+    /// `module`, declared `declared` (type_system.md §8): a record of the
+    /// same type, compiled once and read by the body under the name the
+    /// inlining gives the parameter. Refused, naming the module, the
+    /// parameter and both types, for an argument that is not a record of
+    /// that type.
+    #[allow(clippy::too_many_arguments)]
+    fn record_parameter(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        module: &str,
+        span: crate::dsl::lexer::Span,
+        prefix: &str,
+        param: &str,
+        declared: &RecordType,
+        expr: &Expr,
+    ) -> Result<Expr, String> {
+        let at = match super::binding::expr_span(expr) {
+            crate::dsl::lexer::Span { line: 0, .. } => span,
+            s => s,
+        };
+        let given = match self.record_type_of(expr) {
+            Some(ty) if &ty == declared => None,
+            Some(ty) => Some(Shape::Record(ty).described()),
+            None => Some(format!(
+                "a {}",
+                super::binding::infer_expr_type(expr, asm, self).to_keyword()
+            )),
+        };
+        if let Some(given) = given {
+            return Err(format!(
+                "line {}, col {}: module `{module}`: its parameter `{param}` is a record {}, \
+                 and `{}` is {given}; a record parameter takes a record of its type",
+                at.line,
+                at.col,
+                declared.to_text(),
+                super::pprint::pp_expr(expr)
+            ));
+        }
+        let record = self.compile_record(asm, expr)?;
+        let name = format!("{prefix}{param}");
+        self.register_record(&name, record);
+        Ok(Expr::Ident(name, at))
+    }
+
+    /// The record a call of a formal module answers once its body is
+    /// inlined under `prefix` (type_system.md §8): its one record output,
+    /// or a record of its outputs, each of its declared type. A record
+    /// output is the body's record binding of that name, which must be of
+    /// the declared type; a value output reaches its declared type as a
+    /// value output does ([`declared_output_type`]).
+    #[allow(clippy::too_many_arguments)]
+    fn module_record(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        module: &str,
+        line: Option<usize>,
+        prefix: &str,
+        outputs: &[String],
+        output_types: &[Option<TypeExpr>],
+        shapes: &[Option<Shape>],
+    ) -> Result<RecordValue, String> {
+        let at = line.map(|l| format!(" (line {l})")).unwrap_or_default();
+        let mut members: Vec<(String, Shape)> = Vec::new();
+        let mut values: Vec<MemberValue> = Vec::new();
+        for (i, output) in outputs.iter().enumerate() {
+            let prefixed = format!("{prefix}{output}");
+            match shapes.get(i).cloned().flatten() {
+                Some(Shape::Record(declared)) => {
+                    let Some(body) = self.record_named(&prefixed).cloned() else {
+                        return Err(format!(
+                            "module '{module}'{at}: output '{output}' is declared a record {}, \
+                 and its body binds no record `{output}`",
+                            declared.to_text()
+                        ));
+                    };
+                    if body.ty != declared {
+                        return Err(format!(
+                            "module '{module}'{at}: output '{output}' is declared a record {}, \
+                 and its body answers a record {}",
+                            declared.to_text(),
+                            body.ty.to_text()
+                        ));
+                    }
+                    members.push((output.clone(), Shape::Record(declared)));
+                    values.push(MemberValue::Record(body));
+                }
+                _ => {
+                    let body_type = self.output_type_of(asm, &prefixed).ok_or_else(|| {
+                        format!(
+                            "module '{module}': declared output '{output}' resolves to internal \
+                 node '{prefixed}' but that node is not present in the assembler —                              module body did not produce the declared output."
+                        )
+                    })?;
+                    let declared = output_types.get(i).cloned().flatten().map(|t| t.to_text());
+                    let ty = declared_output_type(module, line, output, declared, body_type)?;
+                    let wire = if ty == body_type {
+                        WireRef::node(&prefixed)
+                    } else {
+                        let typed = format!("{prefixed}__declared");
+                        asm.add_node(
+                            &typed,
+                            Box::new(crate::library::identity::PortPassthrough::new(&typed, ty)),
+                            vec![WireRef::node(&prefixed)],
+                        );
+                        WireRef::node(typed)
+                    };
+                    members.push((output.clone(), Shape::Value(ty)));
+                    values.push(MemberValue::Wire(wire));
+                }
+            }
+        }
+        if let ([(_, Shape::Record(_))], [MemberValue::Record(only)]) =
+            (members.as_slice(), values.as_slice())
+        {
+            return Ok(only.clone());
+        }
+        Ok(RecordValue {
+            ty: RecordType::new(members),
+            members: values,
+        })
     }
 }
 
@@ -606,6 +868,17 @@ fn declared_output_type(
     ))
 }
 
+/// The `type` declarations of a file's top level, by name
+/// ([`super::records::declared_types`]).
+fn file_aliases(
+    statements: &[Statement],
+) -> Result<std::collections::HashMap<String, Vec<RecordMember>>, String> {
+    Ok(super::records::declared_types(statements)?
+        .into_iter()
+        .map(|(name, (members, _))| (name, members))
+        .collect())
+}
+
 /// Parsed `.polydat` files by path, with the modification time they
 /// were read at. Shared across compilers in the process: a for-body or
 /// probe compiler resolving the same library module reuses the parse,
@@ -617,7 +890,7 @@ static PARSED_FILES: std::sync::OnceLock<std::sync::Mutex<ParsedFiles>> =
 /// The parsed form of a `.polydat` file, from the cache when its
 /// modification time is unchanged. `None` when the file cannot be read;
 /// `Some(Err)` when it does not parse.
-fn parsed_file(path: &Path) -> Option<Result<Arc<PolydatFile>, String>> {
+pub(super) fn parsed_file(path: &Path) -> Option<Result<Arc<PolydatFile>, String>> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let cache =
         PARSED_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -643,7 +916,7 @@ fn parsed_file(path: &Path) -> Option<Result<Arc<PolydatFile>, String>> {
 
 /// The `.polydat` files directly in `dir`, in name order so resolution
 /// is deterministic across platforms.
-fn polydat_files_in(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn polydat_files_in(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -1154,6 +1427,44 @@ impl Compiler {
                 Box::new(self.rewrite_module_expr(inner, prefix, module_inputs, arg_map)),
                 *span,
             ),
+            Expr::Cast(inner, ty, span) => Expr::Cast(
+                Box::new(self.rewrite_module_expr(inner, prefix, module_inputs, arg_map)),
+                *ty,
+                *span,
+            ),
+            // A dotted name whose first level is a parameter, or a record
+            // the body has bound, is a member of it (type_system.md §8):
+            // the levels after it are read of that name rewritten, the
+            // parameter's argument or the record's prefixed name. Any
+            // other is a projection, which a module's scope has none of,
+            // left as written so its refusal names it so.
+            Expr::FieldAccess {
+                source,
+                field,
+                span,
+            } => {
+                let mut levels = source.split("__");
+                let root = levels.next().unwrap_or(source);
+                if !module_inputs.iter().any(|i| i == root)
+                    && !self.records.contains_key(&format!("{prefix}{root}"))
+                {
+                    return expr.clone();
+                }
+                let base = self.rewrite_module_expr(
+                    &Expr::Ident(root.to_string(), *span),
+                    prefix,
+                    module_inputs,
+                    arg_map,
+                );
+                levels
+                    .chain(std::iter::once(field.as_str()))
+                    .fold(base, |e, m| Expr::member(e, m, *span))
+            }
+            Expr::Member { base, member, span } => Expr::member(
+                self.rewrite_module_expr(base, prefix, module_inputs, arg_map),
+                member.clone(),
+                *span,
+            ),
             other => other.clone(),
         }
     }
@@ -1227,22 +1538,35 @@ impl Compiler {
     /// Make every formal module defined in `file` resolvable by name in
     /// this compile, ahead of the filesystem and the embedded library.
     /// A definition in the program shadows a library node of the same
-    /// name, so an author's `pick(...)` is the author's.
-    pub(super) fn register_local_modules(&mut self, file: &PolydatFile) {
+    /// name, so an author's `pick(...)` is the author's. A signature that
+    /// names a type that is neither a keyword nor an alias the scope sees
+    /// is refused, naming the module (type_system.md §8.2).
+    pub(super) fn register_local_modules(&mut self, file: &PolydatFile) -> Result<(), String> {
+        let aliases = file_aliases(&file.statements)?;
         for stmt in &file.statements {
             if let Statement::ModuleDef(mdef) = stmt {
-                self.module_cache
-                    .insert(mdef.name.clone(), Self::resolved_from_def(mdef));
+                let resolved = Self::resolved_from_def(mdef, aliases.clone());
+                // A signature names only types there are, whether or not
+                // the program calls the module.
+                self.module_shapes(&resolved).map_err(|e| {
+                    format!("module '{}' (line {}): {e}", mdef.name, mdef.span.line)
+                })?;
+                self.module_cache.insert(mdef.name.clone(), resolved);
             }
         }
+        Ok(())
     }
 
-    fn resolved_from_def(mdef: &crate::dsl::ast::ModuleDef) -> ResolvedModule {
+    fn resolved_from_def(
+        mdef: &crate::dsl::ast::ModuleDef,
+        aliases: std::collections::HashMap<String, Vec<RecordMember>>,
+    ) -> ResolvedModule {
         ResolvedModule {
             inputs: mdef.params.iter().map(|p| p.name.clone()).collect(),
             input_types: mdef.params.iter().map(|p| Some(p.typ.clone())).collect(),
             outputs: mdef.outputs.iter().map(|o| o.name.clone()).collect(),
             output_types: mdef.outputs.iter().map(|o| Some(o.typ.clone())).collect(),
+            aliases,
             is_formal: true,
             line: Some(mdef.span.line),
             statements: mdef.body.clone(),
@@ -1256,7 +1580,7 @@ impl Compiler {
     /// answers once it is inlined.
     pub(super) fn module_output_type(&self, name: &str) -> Option<crate::ast::PortType> {
         let module = self.module_cache.get(name)?;
-        let declared = module.output_types.first()?.as_deref()?;
+        let declared = module.output_types.first()?.as_ref()?.keyword()?;
         crate::ast::PortType::from_keyword(declared)
     }
 
@@ -1282,7 +1606,10 @@ impl Compiler {
             if let Statement::ModuleDef(mdef) = stmt
                 && mdef.name == target_name
             {
-                return Ok(Self::resolved_from_def(mdef));
+                return Ok(Self::resolved_from_def(
+                    mdef,
+                    file_aliases(&ast.statements)?,
+                ));
             }
         }
 
@@ -1300,7 +1627,8 @@ impl Compiler {
                 | Statement::Cursor(_)
                 | Statement::Pragma { .. }
                 | Statement::For(_)
-                | Statement::Tile(_) => {
+                | Statement::Tile(_)
+                | Statement::TypeDef(_) => {
                     stmt_refs.push(HashSet::new());
                     continue;
                 }
@@ -1367,6 +1695,7 @@ impl Compiler {
                 Statement::Pragma { .. } => {}
                 Statement::For(_) => {}
                 Statement::Tile(_) => {}
+                Statement::TypeDef(_) => {}
             }
         }
         for stmt in &extracted {
@@ -1377,7 +1706,8 @@ impl Compiler {
                 | Statement::Cursor(_)
                 | Statement::Pragma { .. }
                 | Statement::For(_)
-                | Statement::Tile(_) => continue,
+                | Statement::Tile(_)
+                | Statement::TypeDef(_) => continue,
                 Statement::Binding(b) => &b.value,
             };
             collect_references(expr, &mut referenced);
@@ -1394,6 +1724,7 @@ impl Compiler {
             inputs,
             outputs: vec![target_name.to_string()],
             output_types: vec![None],
+            aliases: std::collections::HashMap::new(),
             is_formal: false,
             line: None,
             statements: extracted,

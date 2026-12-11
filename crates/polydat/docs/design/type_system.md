@@ -1404,7 +1404,161 @@ to an empty string implicitly.
 
 ---
 
-## 8. Cross-references
+## 8. Records
+
+A **record** is a structured value: a fixed, ordered set of named
+members, each of its own type. A node with several outputs answers one
+(`date_components → {year: u64, month: u64, …}`), a module with several
+outputs answers one, and a module output or parameter may be declared
+one.
+
+**Implementation.** `polydat-core/src/dsl/records.rs` (the record
+types, record expressions, binding and refusals),
+`polydat-core/src/dsl/call.rs` (a node's record, pure-call sharing),
+`polydat-core/src/dsl/modules.rs` (record parameters and outputs),
+`polydat-grammar/src/ast.rs` (`TypeExpr`, `TypeDef`, `Expr::Member`).
+
+### 8.1 A record is a bundle of wires
+
+A record is never one value. Each member is an ordinary wire, named by
+the flattening convention every dotted name follows: the member `cv` of
+`p` is the wire `p__cv`, as the projection `rows.partitions` is the wire
+`rows__partitions`. So:
+
+- there is no record `Value` or `PortType`, and no engine knows records:
+  every member is a scalar or list wire, and runs where it would run on
+  its own, native included;
+- a member nothing reads is removed as dead code, like any wire;
+- reading one member of a node with several outputs costs what the
+  node costs, and every member of one record is that one node's answer
+  in one evaluation, so the members always agree.
+
+What this does not give: a whole record in one slot. There is no record
+element of a list, no record in a JSON value, and no record in a single
+`shared` cell. A `shared` record is one cell per member (§8.3).
+
+### 8.2 Record types
+
+A record type is written `{name: type, …}`, its members in order, at
+least one, no two of one name. It is structural: two record types are
+one type when their members have the same names, in the same order,
+with the same types. A member's type may be a record.
+
+`type Name := {…}` names a record type. The name is an alias, declared
+once in a scope (a second declaration of the name in the same scope is
+refused, naming both lines), and usable wherever a type is written: a
+module parameter or output, and the annotation of a `shared` binding.
+A scope inside another sees the outer scope's aliases. A library file
+exports the aliases it declares: a name the program does not declare is
+looked up, after the program's own, in the files of the program's
+directory and library paths and then in the standard library. `type`
+is a keyword, so no name is `type`; `type_of` is an ordinary name.
+
+A node with several outputs has the record type of its outputs, in
+order: `stability → {level: f64, stable: bool}`. A module's call has
+its one output's type, or, with several outputs, the record of them.
+
+```polydat
+type Welford := {n: u64, mean: f64, m2: f64}
+extern samples: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+p := stability(samples, 0.1, 2)
+```
+
+### 8.3 Binding, members, destructuring
+
+```polydat
+extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+input cycle
+p := stability(xs, 0.1, 2)               // p is a record
+level := p.level                         // a member: the wire p__level
+ok := stability(xs, 0.1, 2).stable       // a member of a call
+(lv, steady) := p                        // destructuring any record by position
+q := if(cycle > 0, p, stability(xs, 0.2, 2))  // member by member
+```
+
+- `name := <record expression>` binds a record: one node per member
+  that is one value, named `name__member`, and the record under `name`.
+  A record expression is a record binding, a member that is itself a
+  record, a call of a node or module that answers one, an `if` over
+  records, or one of these in parentheses.
+- `e.m` reads member `m` of the record expression `e`: a call
+  (`f(x).m`), a record binding (`p.m`), a member that is a record
+  (`p.a.b`), or a parenthesized expression (`(e).m`).
+- Destructuring binds members by position, of any record expression.
+  A target list shorter than the record binds the leading members; a
+  longer one is refused. A member that is a record binds a record.
+- `if(c, a, b)` over two records of one type is one `if` per member,
+  each typed and widened as an `if` over its two values, the condition
+  read once.
+- `None`: each member carries its own value. A node that answers `None`
+  on every output makes every member `None`.
+- A `shared` binding of a record (a record annotation, or a record
+  starting value) is one cell per member, `shared w__n: u64` for the
+  member `n`, starting at that member of the starting value.
+
+These are refused, each naming the expression and the members it has:
+
+| Written | Refusal |
+| --- | --- |
+| an unknown member, `stability(xs).nope` | `` `stability(xs)` has members `level`, `stable`, and no member `nope` `` |
+| `.m` on a value that is not a record, `cycle.m` | `` `cycle` is a u64, not a record, so it has no member `m` `` |
+| a record as an operand, `p + 1` | `` `p` is a record with members `level`, `stable`, and an operand of `+` is one value; read one of its members, such as `p.level` `` |
+| a record compared, `p == p` | `…, and records are not compared with ``==``; …` |
+| a record's truth, `!p`, `p && q`, `if(p, …)` | `…, and ``!`` negates a truth, and a record has none; …` (and the same for `&&`, `\|\|` and `if`'s condition) |
+| a record as a scalar argument, `hash(p)` | `…, and the parameter ``input`` of ``hash`` takes one value; …` |
+| a record converted, `p as f64` | `…, and ``as f64`` converts one value; …` |
+| an `if` over a record and a value, or two record types | `` `if(…)`: its branches are a record {…} and a u64; an `if` over records takes two records of one type `` |
+
+### 8.4 Records in modules
+
+A module parameter or output may have a record type. A record parameter
+is passed as its members: the argument is a record of the same type,
+compiled once, which the body reads under the parameter's name; any
+other argument is refused, naming the module, the parameter and both
+types. A record output is the body's record binding of that name, which
+must be of the declared type. The closed-body rule (module_system.md
+§4) covers members: a body reads members of its parameters and its own
+bindings only.
+
+### 8.5 Records at the host
+
+A record binding `p` is reported among
+[`Kernel::output_names`](../../../polydat-core/src/kernel/api.rs) as one
+output per member, `p.level` and `p.stable` (`p.a.b` for a member of a
+member), and `Kernel::output("p.level")` resolves a member as any
+output. `Kernel::output_record("p")` lists a record's members, in
+order, each a `MemberRef`: its path and its `OutputRef`. `ScopedExpr`
+binds a record expression, reads a member with `member`, and refuses
+`pull` and `is_true` of the record, naming its members (embedding.md).
+A traversal body that reads a member of a record of the scope around
+it (`p.day` in a `for` body) receives it as an input of the member's
+dotted name, which the binder copies from the output of that name.
+
+### 8.6 Identical pure calls are shared
+
+Within one scope, two calls of the same **pure** node
+([`Purity::Pure`](../../../polydat-core/src/ast.rs)) with the same
+function, the same arguments matched to its parameters with every
+default filled, the same constants (by kind and bits) and the same
+resolved wire arguments build **one** node. So `f(xs).a + f(xs).b`
+evaluates `f` once per generation, on every engine.
+
+- A node that is `SideChannel` or `Nondeterministic` is never shared:
+  two `counter()` calls stay two counters, and two `inspect(x)` calls
+  print twice.
+- A call in a `const`, `shared` or `volatile` binding is its own, never
+  shared with another: a `const` is fixed when the scope starts and a
+  per-cycle call of the same function is not.
+- Arguments are not reordered: `f(a, b)` and `f(b, a)` are two calls.
+- A wire argument is compared by the wire it resolves to, so two calls
+  over two arguments each computed in place (`f(x + 1)` twice) are two
+  calls; bind the argument once to share them.
+
+Sharing changes no value, only the number of nodes.
+
+---
+
+## 9. Cross-references
 
 - [composition_substrate.md](composition_substrate.md) §T1,
   §T2, §T3 — the typed-slot axioms this catalog enforces.

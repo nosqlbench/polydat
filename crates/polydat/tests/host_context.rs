@@ -302,7 +302,7 @@ fn a_subscope_reads_through_its_parents_accessor() {
     matter.bind(ExprStub::parse("__r", "host_resource(\"session\")").expect("parse"));
     let mut child = ScopedExpr::bind(parent.as_ref(), "__r", matter).expect("bind");
     assert!(child.kernel().resources().same_scope(parent.resources()));
-    assert_eq!(child.pull(), Value::U64(9));
+    assert_eq!(child.pull().unwrap(), Value::U64(9));
 }
 
 #[test]

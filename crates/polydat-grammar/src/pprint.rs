@@ -56,6 +56,9 @@ pub fn pp_statement(stmt: &Statement) -> String {
         Statement::Pragma { name, .. } => format!("pragma {name}"),
         Statement::For(f) => pp_for_stmt(f, 0),
         Statement::Tile(t) => pp_tile(t),
+        Statement::TypeDef(t) => {
+            format!("type {} := {}", t.name, crate::ast::record_text(&t.members))
+        }
     }
 }
 
@@ -144,6 +147,7 @@ pub fn pp_expr(expr: &Expr) -> String {
         Expr::FieldAccess { source, field, .. } => format!("{source}.{field}"),
         Expr::Cast(e, ty, _) => format!("({} as {})", pp_expr(e), ty.to_keyword()),
         Expr::For(source) => format!("for {}", source.to_text()),
+        Expr::Member { base, member, .. } => format!("{}.{member}", pp_expr(base)),
     }
 }
 

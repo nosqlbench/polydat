@@ -212,7 +212,7 @@ impl From<EmbeddingError> for String {
 /// each top-level binding is a separate module, resolved by name.
 /// Searched as the final fallback after the source directory and
 /// `CompileOptions::lib_paths` (the binary's `--lib`).
-pub(super) static STDLIB_MODULES: &[(&str, &str)] = &[
+pub(crate) static STDLIB_MODULES: &[(&str, &str)] = &[
     (
         "hashing.polydat",
         include_str!("../../stdlib/hashing.polydat"),
@@ -1054,9 +1054,10 @@ fn substitute_operands<'a>(
             substitute_operands(l, operands, false, replaced);
             substitute_operands(r, operands, false, replaced);
         }
-        Expr::UnaryNeg(e, _) | Expr::UnaryBitNot(e, _) | Expr::Cast(e, _, _) => {
-            substitute_operands(e, operands, false, replaced)
-        }
+        Expr::UnaryNeg(e, _)
+        | Expr::UnaryBitNot(e, _)
+        | Expr::Cast(e, _, _)
+        | Expr::Member { base: e, .. } => substitute_operands(e, operands, false, replaced),
         Expr::Ident(..)
         | Expr::IntLit(..)
         | Expr::FloatLit(..)
@@ -2048,7 +2049,7 @@ fn undeclared_names(file: &PolydatFile, inputs: &[String]) -> Vec<String> {
             Statement::InputDecl(d) => {
                 defined.insert(d.name.clone());
             }
-            Statement::Pragma { .. } | Statement::For(_) => {}
+            Statement::Pragma { .. } | Statement::For(_) | Statement::TypeDef(_) => {}
         }
     }
     let mut referenced: HashSet<String> = HashSet::new();
@@ -2217,6 +2218,22 @@ pub(super) struct Compiler {
     /// undeclared names are inputs the host writes
     /// (polydat_grammar.md §4).
     pub(super) nested: bool,
+    /// The `type` aliases this scope sees, by name: each one's record
+    /// members (type_system.md §8). A scope's own declarations, over
+    /// those of the scopes around it.
+    pub(super) type_aliases: std::collections::HashMap<String, Vec<crate::dsl::ast::RecordMember>>,
+    /// The records of the scope being assembled, by flattened name
+    /// (`p`, and `p__a` for a member of `p` that is a record): where each
+    /// member's value is (type_system.md §8).
+    pub(super) records: std::collections::HashMap<String, super::records::RecordValue>,
+    /// The node of each member of a record binding, with the output name
+    /// the host reads it by: `p__level` is reported as `p.level`
+    /// (type_system.md §8).
+    pub(super) record_outputs: std::collections::HashMap<String, String>,
+    /// Whether a call compiled now may share an identical pure call of
+    /// the scope (type_system.md §8.6): false while a `const`, `shared`
+    /// or `volatile` binding compiles, whose calls are its own.
+    pub(super) share_calls: bool,
 }
 
 /// Records a cursor whose `range(...)` bounds reference const
@@ -2298,6 +2315,15 @@ impl Compiler {
         span: super::lexer::Span,
     ) -> WireRef {
         let wire = format!("{source}__{field}");
+        // A member of an enclosing scope's record reaches a body as the
+        // input of its dotted name (type_system.md §8.5).
+        let dotted = format!("{}.{field}", source.replace("__", "."));
+        if asm.output_type(&wire).is_none()
+            && asm.input_type(&wire).is_none()
+            && asm.input_type(&dotted).is_some()
+        {
+            return WireRef::input(dotted);
+        }
         self.projection_uses
             .push(super::refs::ProjectionRef::of_field_access(
                 source, field, span,
@@ -2436,6 +2462,7 @@ impl Compiler {
         fresh.folds = self.folds.clone();
         fresh.template = self.template;
         fresh.nested = self.nested;
+        fresh.type_aliases = self.type_aliases.clone();
         fresh
     }
 
@@ -2489,6 +2516,10 @@ impl Compiler {
             const_exprs: std::collections::HashMap::new(),
             scope_externs: HashSet::new(),
             nested: false,
+            type_aliases: std::collections::HashMap::new(),
+            records: std::collections::HashMap::new(),
+            record_outputs: std::collections::HashMap::new(),
+            share_calls: true,
         }
     }
 
@@ -2548,9 +2579,11 @@ impl Compiler {
             Expr::StringLit(s, _) if !s.contains('{') => expr.clone(),
             Expr::BoolLit(..) => expr.clone(),
             Expr::Ident(name, _) => inline(self.const_exprs.get(name)?)?,
+            // A call of a node with several outputs is a record, which
+            // has no one value (type_system.md §8).
             Expr::Call(call)
                 if !self.has_known_module(&call.func)
-                    && super::registry::lookup(&call.func).is_some() =>
+                    && super::registry::lookup(&call.func).is_some_and(|sig| sig.outputs <= 1) =>
             {
                 let args = call
                     .args
@@ -3205,8 +3238,34 @@ impl Compiler {
                     f.span.col
                 )
             })?;
+            // A member of a record of this scope cascades under the name
+            // this scope reports it by (`p.day` for the wire `p__day`),
+            // which the binder copies it into the body by (type_system.md
+            // §8.5); the body reads it by its dotted name.
+            let outer_type = |name: &str| {
+                type_of(name).or_else(|| {
+                    self.record_outputs
+                        .get(name)
+                        .and_then(|dotted| type_of(dotted))
+                })
+            };
+            // An outer const known when the program is built is declared
+            // in the body as itself rather than cascaded.
             let known = |name: &str| self.known_const_expr(name);
-            let (child, cascade) = child_file(f, &comprehension, &elements, type_of, &known)?;
+            let (mut child, mut cascade) =
+                child_file(f, &comprehension, &elements, &outer_type, &known)?;
+            for (name, _) in cascade.iter_mut() {
+                if let Some(dotted) = self.record_outputs.get(name.as_str()) {
+                    for stmt in child.statements.iter_mut() {
+                        if let Statement::ExternPort(port) = stmt
+                            && port.name == *name
+                        {
+                            port.name = dotted.clone();
+                        }
+                    }
+                    *name = dotted.clone();
+                }
+            }
             let mut child_compiler = Compiler::with_lib_paths(
                 self.source_dir.clone(),
                 self.polydat_lib_paths.clone(),
@@ -3351,7 +3410,7 @@ impl Compiler {
     /// `index`, into `asm`: a binding, an extern, a cursor; a tile's
     /// statement only records where it stands (`tiles`), its lowering
     /// is `lower_due_tiles`'.
-    fn lower_statement(
+    pub(super) fn lower_statement(
         &mut self,
         asm: &mut PolydatAssembler,
         stmt: &Statement,
@@ -3372,6 +3431,11 @@ impl Compiler {
                 // shared bindings are rejected: a register holds
                 // one value.
                 if b.modifier == BindingModifier::SHARED {
+                    // A record `shared` binding is one cell per member
+                    // (type_system.md §8).
+                    if b.targets.len() == 1 && self.shared_record(asm, b, index, tiles)? {
+                        return Ok(());
+                    }
                     if b.targets.len() != 1 {
                         return Err(format!(
                             "shared binding must be single-target, not tuple unpack \
@@ -3381,7 +3445,8 @@ impl Compiler {
                         ));
                     }
                     let name = &b.targets[0];
-                    let folded = match b.type_annotation.as_deref() {
+                    let annotation = b.type_annotation.as_ref().map(|t| t.to_text());
+                    let folded = match annotation.as_deref() {
                         Some(t) => {
                             fold_annotated_shared_init(asm, name, t, &b.value).transpose()?
                         }
@@ -3399,11 +3464,16 @@ impl Compiler {
                             } else {
                                 source.clone()
                             };
-                            self.compile_binding(
+                            // Its calls are its own, as a const's are.
+                            let shares = self.share_calls;
+                            self.share_calls = false;
+                            let compiled = self.compile_binding(
                                 asm,
                                 std::slice::from_ref(&computed_name),
                                 &b.value,
-                            )?;
+                            );
+                            self.share_calls = shares;
+                            compiled?;
                             let Some(computed) = asm.output_type(&computed_name) else {
                                 return Err(format!(
                                     "internal error: the starting value of shared '{name}' \
@@ -3411,7 +3481,7 @@ impl Compiler {
                                      type"
                                 ));
                             };
-                            let port_type = match b.type_annotation.as_ref() {
+                            let port_type = match annotation.as_ref() {
                                 None => computed,
                                 Some(t) => {
                                     let annotated = crate::ast::PortType::from_keyword(t)
@@ -3462,11 +3532,24 @@ impl Compiler {
                     ));
                     let passthrough_name = format!("__port_{name}");
                     asm.add_node(&passthrough_name, passthrough, vec![WireRef::input(name)]);
-                    asm.add_output(name, WireRef::node(&passthrough_name));
-                    asm.set_output_modifier(name, BindingModifier::SHARED);
+                    // A record cell's member is reported by its dotted
+                    // name (type_system.md §8).
+                    let output = self
+                        .record_outputs
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| name.clone());
+                    asm.add_output(&output, WireRef::node(&passthrough_name));
+                    asm.set_output_modifier(&output, BindingModifier::SHARED);
                     return Ok(());
                 }
-                self.compile_binding(asm, &b.targets, &b.value)?;
+                // A call in a `const` or `volatile` binding is its own,
+                // never shared with an identical one (type_system.md §8.6).
+                let shares = self.share_calls;
+                self.share_calls = shares && b.modifier == BindingModifier::NONE;
+                let compiled = self.compile_binding(asm, &b.targets, &b.value);
+                self.share_calls = shares;
+                compiled?;
                 // Every target that now names a node reports what it
                 // resolved to: a call, an operator, or a literal alike.
                 for target in &b.targets {
@@ -3478,17 +3561,24 @@ impl Compiler {
                             });
                     }
                 }
+                // Each output a target is: itself, or each member of a
+                // record target, under the name the host reads it by.
+                let outputs: Vec<(String, String)> = b
+                    .targets
+                    .iter()
+                    .flat_map(|t| self.binding_outputs(t))
+                    .collect();
                 if b.modifier != BindingModifier::NONE {
-                    for target in &b.targets {
-                        asm.set_output_modifier(target, b.modifier);
+                    for (output, _) in &outputs {
+                        asm.set_output_modifier(output, b.modifier);
                     }
                 }
                 // A const is marked, and the assembler decides how it
                 // is fixed: a value known at build folds there, and any
                 // other is captured when the kernel is initialized.
                 if b.modifier.is_const() {
-                    for target in &b.targets {
-                        asm.mark_const_output(target);
+                    for (_, node) in &outputs {
+                        asm.mark_const_output(node);
                     }
                 }
             }
@@ -3546,7 +3636,7 @@ impl Compiler {
             Statement::Cursor(decl) => {
                 self.process_cursor(asm, decl)?;
             }
-            Statement::Pragma { .. } => {}
+            Statement::Pragma { .. } | Statement::TypeDef(_) => {}
             Statement::For(f) => {
                 return Err(format!(
                     "`for {}` at line {}, col {}: {}",
@@ -3571,7 +3661,10 @@ impl Compiler {
         file: &PolydatFile,
         required_outputs: Option<&[String]>,
     ) -> Result<PolydatAssembler, String> {
-        self.register_local_modules(file);
+        self.declare_types(&file.statements)?;
+        self.register_local_modules(file)?;
+        self.records.clear();
+        self.record_outputs.clear();
         self.const_exprs = scope_consts(&file.statements);
         self.scope_externs = file
             .statements
@@ -3749,15 +3842,18 @@ impl Compiler {
                         }
                     }
                 }
-                for name in &required_owned {
-                    if self.all_names.contains(name) {
-                        self.pending_events
-                            .push(super::events::CompileEvent::OutputDeclared {
-                                name: name.clone(),
-                            });
-                    }
-                    if self.all_names.contains(name) {
-                        asm.add_output(name, WireRef::node(name));
+                for required in &required_owned {
+                    // A record is each of its members; a member is asked
+                    // for by its dotted name (`p.level`).
+                    let wanted = required.replace('.', "__");
+                    for (name, node) in self.binding_outputs(&wanted) {
+                        if self.all_names.contains(&node) {
+                            self.pending_events
+                                .push(super::events::CompileEvent::OutputDeclared {
+                                    name: name.clone(),
+                                });
+                            asm.add_output(&name, WireRef::node(&node));
+                        }
                     }
                 }
                 for deferred in &self.deferred_extents {
@@ -3788,10 +3884,13 @@ impl Compiler {
                 }
             }
             None => {
-                for name in &self.all_names {
+                for node in &self.all_names {
+                    // A record's member is reported by its dotted name
+                    // (type_system.md §8).
+                    let name = self.record_outputs.get(node).unwrap_or(node);
                     self.pending_events
                         .push(super::events::CompileEvent::OutputDeclared { name: name.clone() });
-                    asm.add_output(name, WireRef::node(name));
+                    asm.add_output(name, WireRef::node(node));
                 }
             }
         }

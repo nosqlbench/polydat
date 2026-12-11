@@ -54,6 +54,11 @@ pub enum TokenKind {
     Volatile,
     /// `cursor` keyword
     Cursor,
+    /// `type` keyword: opens a record type declaration,
+    /// `type Name := {member: type, …}` (type_system.md §8). A hard
+    /// keyword, so no binding, parameter or wire is named `type`;
+    /// names that begin with it (`type_of`) are ordinary names.
+    Type,
     /// `over` keyword — the partition-source binding on cursor
     /// declarations (cursor_partitions.md §7.2): `cursor q = range(0, N) over p`.
     /// Soft keyword: only recognised at statement level after
@@ -166,6 +171,7 @@ impl std::fmt::Display for TokenKind {
             TokenKind::Shared => "shared".into(),
             TokenKind::Volatile => "volatile".into(),
             TokenKind::Cursor => "cursor".into(),
+            TokenKind::Type => "type".into(),
             TokenKind::Over => "over".into(),
             TokenKind::Pragma => "pragma".into(),
             TokenKind::For(text) => format!("for {text}").into(),
@@ -852,6 +858,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
                 "shared" => TokenKind::Shared,
                 "volatile" => TokenKind::Volatile,
                 "cursor" => TokenKind::Cursor,
+                "type" => TokenKind::Type,
                 "over" => TokenKind::Over,
                 "pragma" => TokenKind::Pragma,
                 "tile" => {

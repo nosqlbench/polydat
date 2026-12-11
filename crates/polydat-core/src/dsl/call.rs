@@ -3,7 +3,8 @@
 
 //! Lowering a call of a library node or a module (polydat_grammar.md
 //! §8): the arguments matched to the parameters, each filling its
-//! parameter by the rule of its kind.
+//! parameter by the rule of its kind, and identical pure calls of a
+//! scope shared as one node (type_system.md §8.6).
 
 use crate::ast::{PortType, SlotType};
 use crate::compile::assembly::{PolydatAssembler, WireRef};
@@ -17,6 +18,7 @@ use super::binding::{expr_span, infer_expr_type, is_const_literal};
 use super::compile::Compiler;
 use super::family::is_unsigned_word;
 use super::literal::{ListLiteral, SlotLiteral, StartRefusal};
+use super::records::{MemberValue, RecordType, RecordValue, ScalarRole, Shape};
 
 /// A wire argument whose wire is built once the node it reaches is
 /// built, and its port's type known: a literal, which takes that type
@@ -32,29 +34,86 @@ enum PendingArg<'e> {
     List { list: ListLiteral<'e>, span: Span },
 }
 
+impl PendingArg<'_> {
+    /// The argument as a call's key holds it: its text, as written.
+    fn key_text(&self) -> String {
+        match self {
+            PendingArg::Literal {
+                literal, negated, ..
+            } => format!("{}{}", if *negated { "-" } else { "" }, literal.shown()),
+            PendingArg::List { list, .. } => format!("{:?}", list.elements()),
+        }
+    }
+}
+
+/// A call placed in the assembler ([`Compiler::place_call`]): the node
+/// that answers it and that node's outputs.
+struct PlacedCall {
+    /// The node's name.
+    node: String,
+    /// The node's outputs, by name and type, in order.
+    outs: Vec<(String, PortType)>,
+    /// Whether the node is an earlier identical call's, shared.
+    shared: bool,
+}
+
+impl PlacedCall {
+    /// The record a node with several outputs answers: each member its
+    /// output port of that position (type_system.md §8).
+    fn record(&self) -> RecordValue {
+        RecordValue {
+            ty: RecordType::new(
+                self.outs
+                    .iter()
+                    .map(|(n, t)| (n.clone(), Shape::Value(*t)))
+                    .collect(),
+            ),
+            members: (0..self.outs.len())
+                .map(|i| MemberValue::Wire(WireRef::node_port(&self.node, i)))
+                .collect(),
+        }
+    }
+}
+
+/// The canonical form of a call of a pure node (type_system.md §8.6):
+/// the function and every argument, a wire by its resolved reference, a
+/// literal by its type and text, and a constant by its kind and bits,
+/// defaults filled. Two calls with one key build one node in a scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CallKey {
+    func: String,
+    args: Vec<String>,
+}
+
+/// A constant argument as a call's key holds it: its kind and its bits,
+/// so `0.0` and `-0.0` are two constants and a NaN is equal to itself.
+/// A value the compiler built is keyed by its identity, so no two are
+/// taken for one.
+fn const_key(c: &ConstArg) -> String {
+    match c {
+        ConstArg::Int(v) => format!("int:{v}"),
+        ConstArg::Float(x) => format!("float:{:016x}", x.to_bits()),
+        ConstArg::Str(s) => format!("str:{}:{s}", s.len()),
+        ConstArg::Bool(b) => format!("bool:{b}"),
+        ConstArg::List(items) => format!(
+            "list:[{}]",
+            items.iter().map(const_key).collect::<Vec<_>>().join(",")
+        ),
+        ConstArg::Opaque(value) => format!("opaque:{:p}", std::sync::Arc::as_ptr(value)),
+    }
+}
+
 impl Compiler {
     /// Lower a call of a library node or a module, `call`, to the node
     /// it builds, bound to `targets` (polydat_grammar.md §8).
     ///
     /// A module the program defines, and a name no library node has,
-    /// is a module ([`Self::try_inline_module`]). A library call's
-    /// arguments are matched to its parameters by position and by name
-    /// ([`super::call_args::match_args`]); then each fills its
-    /// parameter:
-    ///
-    /// - a constant parameter takes a literal, or an expression whose
-    ///   value is known when the program is built
-    ///   ([`Self::known_constant`]); a list parameter takes a list
-    ///   literal's elements;
-    /// - a wire parameter takes a wire. A literal there is a constant
-    ///   the build folds, of the type of the port it reaches when it is
-    ///   a value of that type, and of its own type otherwise
-    ///   ([`super::literal`]); a number outside the port's range is
-    ///   refused. A list literal is a constant list, of the port's list
-    ///   type where the port has one.
-    /// - the condition of a selection (`select`, `select_u64`, …) is
-    ///   read for its truth when it is not an unsigned integer or a
-    ///   `bool` ([`Self::compile_truth`]).
+    /// is a module ([`Self::try_inline_module`]). A library call is its
+    /// node, built or shared ([`Self::place_call`]): a node with one
+    /// output is the one target's value; a node with several answers a
+    /// record of them (type_system.md §8), which one target binds and
+    /// several destructure by position. A call binds no more targets
+    /// than its node has outputs.
     pub(super) fn compile_call(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -75,6 +134,111 @@ impl Compiler {
                 },
             );
         };
+        let single = (targets.len() == 1).then(|| targets[0].as_str());
+        let placed = self.place_call(asm, sig, call, single)?;
+        if targets.len() > placed.outs.len() {
+            let names = placed
+                .outs
+                .iter()
+                .map(|(name, _)| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "line {}, col {}: `{}` has {} output{} ({names}), and {} targets bind it",
+                call.span.line,
+                call.span.col,
+                call.func,
+                placed.outs.len(),
+                if placed.outs.len() == 1 { "" } else { "s" },
+                targets.len()
+            ));
+        }
+        if placed.outs.len() > 1 {
+            // Each member is a node of its output port's own type, so a
+            // heterogeneous record (`stability`'s `{level: f64, stable:
+            // bool}`) resolves.
+            let value = placed.record();
+            if let [target] = targets {
+                return self.bind_record(asm, target, &value);
+            }
+            return self.destructure_record(asm, targets, &value, &call.func, call.span);
+        }
+        // One output. A call that shares an identical earlier one is a
+        // node of its own name reading that one's.
+        if placed.shared {
+            let ty = placed.outs.first().map_or(PortType::U64, |(_, t)| *t);
+            asm.add_node(
+                &targets[0],
+                Box::new(Identity::new(ty)),
+                vec![WireRef::node(&placed.node)],
+            );
+            self.all_names.push(targets[0].clone());
+        }
+        Ok(())
+    }
+
+    /// The record a call of the library node `call` answers, its node
+    /// built or shared ([`Self::place_call`]): each member the node's
+    /// output port of its position (type_system.md §8). Refused, naming
+    /// the call, when the node has one output.
+    pub(super) fn call_record(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        call: &CallExpr,
+    ) -> Result<RecordValue, String> {
+        let sig = registry::lookup(&call.func)
+            .ok_or_else(|| format!("unknown function: '{}'", call.func))?;
+        let placed = self.place_call(asm, sig, call, None)?;
+        if placed.outs.len() < 2 {
+            return Err(format!(
+                "line {}, col {}: `{}` answers one value, not a record (type_system.md §8)",
+                call.span.line,
+                call.span.col,
+                super::pprint::pp_expr(&Expr::Call(call.clone()))
+            ));
+        }
+        Ok(placed.record())
+    }
+
+    /// Lower a call of the library node `sig` to its node, and place it
+    /// (polydat_grammar.md §8). The node of a call with one output is
+    /// named `single` when one is given; any other is named internally.
+    ///
+    /// A call of a pure node is shared within the scope (type_system.md
+    /// §8.6): a call with the same function, the same arguments matched
+    /// to its parameters with every default filled, the same constants
+    /// (by kind and bits) and the same resolved wires as an earlier one
+    /// is that call's node, and builds none. A node that is not
+    /// [`Purity::Pure`](crate::ast::Purity::Pure), and any call written
+    /// in a `const`, `shared` or `volatile` binding, is never shared, so
+    /// two `counter()` calls stay two counters. Arguments are not
+    /// reordered: `f(a, b)` and `f(b, a)` are two calls.
+    ///
+    /// The arguments are matched to the parameters by position and by
+    /// name ([`super::call_args::match_args`]); then each fills its
+    /// parameter:
+    ///
+    /// - a constant parameter takes a literal, or an expression whose
+    ///   value is known when the program is built
+    ///   ([`Self::known_constant`]); a list parameter takes a list
+    ///   literal's elements;
+    /// - a wire parameter takes a wire. A literal there is a constant
+    ///   the build folds, of the type of the port it reaches when it is
+    ///   a value of that type, and of its own type otherwise
+    ///   ([`super::literal`]); a number outside the port's range is
+    ///   refused. A list literal is a constant list, of the port's list
+    ///   type where the port has one. A record is refused there, naming
+    ///   it and its members (type_system.md §8).
+    /// - the condition of a selection (`select`, `select_u64`, …) is
+    ///   read for its truth when it is not an unsigned integer or a
+    ///   `bool` ([`Self::compile_truth`]).
+    fn place_call(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        sig: &'static registry::FuncSig,
+        call: &CallExpr,
+        single: Option<&str>,
+    ) -> Result<PlacedCall, String> {
         let params: Vec<super::call_args::Param<'_>> = sig
             .params
             .iter()
@@ -120,6 +284,16 @@ impl Compiler {
                 .map_or_else(|| format!("argument {}", i + 1), |p| p.name.to_string())
         };
         let conditioned = registry::overload(&call.func).is_some_and(|o| o.conditioned());
+        let parse_default = |name: &str, text: &str| {
+            super::lexer::lex(text)
+                .and_then(super::parser::parse_expression)
+                .map_err(|e| {
+                    format!(
+                        "`{}`: the default of `{name}`, {text}, does not read as a value: {e}",
+                        call.func
+                    )
+                })
+        };
         // A constant the call leaves out before one it gives takes its
         // default, compiled as if the call had written it, so every
         // later constant keeps its position.
@@ -129,14 +303,7 @@ impl Compiler {
             .enumerate()
             .map(|(i, p)| match (matched.get(i), p.default) {
                 (Some(None), Some(text)) if last_given.is_some_and(|last| last > i) => {
-                    let parsed = super::lexer::lex(text).and_then(super::parser::parse_expression);
-                    Some(parsed.map_err(|e| {
-                        format!(
-                            "`{}`: the default of `{}`, {text}, does not read as a value: {e}",
-                            call.func, p.name
-                        )
-                    }))
-                    .transpose()
+                    parse_default(p.name, text).map(Some)
                 }
                 _ => Ok(None),
             })
@@ -196,6 +363,14 @@ impl Compiler {
                 }
                 _ => {}
             }
+            // A record is no value a wire parameter takes.
+            self.one_value(
+                expr,
+                ScalarRole::Argument {
+                    func: &call.func,
+                    param: &param_name(i),
+                },
+            )?;
             if conditioned && wire_refs.is_empty() {
                 // A selection's condition: as written when it is an
                 // unsigned integer or a `bool`, its truth otherwise, a
@@ -225,7 +400,7 @@ impl Compiler {
                     source,
                     field,
                     span,
-                } => self.projection_wire(asm, source, field, *span),
+                } => self.member_wire(asm, source, field, *span)?,
                 other => self.compile_binop_operand(asm, other)?,
             };
             wire_types.push(asm.wire_type(&wire).unwrap_or(PortType::U64));
@@ -242,20 +417,27 @@ impl Compiler {
             &wire_types,
             &const_args,
         )?;
+        let outs: Vec<(String, PortType)> = node
+            .meta()
+            .outs
+            .iter()
+            .map(|p| (p.name.clone(), p.typ))
+            .collect();
 
         // Each literal now takes the type of the port it reaches, where
         // it is a value of it.
         let ports: Vec<PortType> = node.meta().wire_inputs().iter().map(|p| p.typ).collect();
-        for (k, arg) in pending {
-            let port = ports.get(k).copied().unwrap_or(wire_types[k]);
-            wire_refs[k] = match arg {
+        let mut literal_types: Vec<PortType> = Vec::with_capacity(pending.len());
+        for (k, arg) in &pending {
+            let port = ports.get(*k).copied().unwrap_or(wire_types[*k]);
+            literal_types.push(match arg {
                 PendingArg::Literal {
                     literal,
                     negated,
                     span,
                 } => {
-                    let natural = literal.natural_type(negated);
-                    let ty = if port == natural || port == PortType::Dyn {
+                    let natural = literal.natural_type(*negated);
+                    if port == natural || port == PortType::Dyn {
                         natural
                     } else {
                         match literal.value_as(port) {
@@ -269,23 +451,87 @@ impl Compiler {
                                     call.func,
                                     literal.shown(),
                                     port.to_keyword(),
-                                    wire_param(sig, k),
+                                    wire_param(sig, *k),
                                     given.reason(port)
                                 ));
                             }
                             Err(StartRefusal::Other(_)) => natural,
                         }
-                    };
-                    self.literal_wire(asm, literal, ty, span)?
+                    }
                 }
                 PendingArg::List { list, span } => {
-                    let ty = if super::literal::element_type(port).is_some() {
+                    if super::literal::element_type(port).is_some() {
                         port
                     } else {
-                        list.natural_type().ok_or_else(|| list.untyped(span))?
-                    };
-                    self.list_wire(asm, &list, ty, span)?
+                        list.natural_type().ok_or_else(|| list.untyped(*span))?
+                    }
                 }
+            });
+        }
+
+        // The canonical call, which an identical call of a pure node in
+        // this scope shares.
+        let key = if self.share_calls && matches!(node.purity(), crate::ast::Purity::Pure) {
+            let mut args: Vec<String> = Vec::with_capacity(wire_refs.len() + const_args.len());
+            for (k, wire) in wire_refs.iter().enumerate() {
+                args.push(match pending.iter().position(|(i, _)| *i == k) {
+                    Some(at) => format!(
+                        "literal:{}:{}",
+                        literal_types[at].to_keyword(),
+                        pending[at].1.key_text()
+                    ),
+                    None => format!("wire:{wire:?}"),
+                });
+            }
+            args.extend(const_args.iter().map(const_key));
+            // A trailing constant left out takes its default, so the call
+            // that writes the default is the same call.
+            for (i, p) in params.iter().enumerate() {
+                let (Some(None), None, Some(text)) = (
+                    matched.get(i),
+                    defaults.get(i).and_then(Option::as_ref),
+                    p.default,
+                ) else {
+                    continue;
+                };
+                let mut filled = Vec::new();
+                let read = parse_default(p.name, text).and_then(|expr| {
+                    self.const_argument(
+                        &call.func,
+                        p.name,
+                        slot_of(i),
+                        false,
+                        &expr,
+                        call.span,
+                        &mut filled,
+                    )
+                });
+                match read {
+                    Ok(()) => args.extend(filled.iter().map(const_key)),
+                    Err(_) => args.push(format!("default:{text}")),
+                }
+            }
+            Some(CallKey {
+                func: call.func.clone(),
+                args,
+            })
+        } else {
+            None
+        };
+        if let Some(found) = key.as_ref().and_then(|k| asm.shared_call(k)) {
+            return Ok(PlacedCall {
+                node: found.to_string(),
+                outs,
+                shared: true,
+            });
+        }
+
+        for ((k, arg), ty) in pending.into_iter().zip(literal_types) {
+            wire_refs[k] = match arg {
+                PendingArg::Literal { literal, span, .. } => {
+                    self.literal_wire(asm, literal, ty, span)?
+                }
+                PendingArg::List { list, span } => self.list_wire(asm, &list, ty, span)?,
             };
         }
 
@@ -294,47 +540,27 @@ impl Compiler {
         // named by the function's `default_resolver` hint.
         self.auto_promote_handle_inputs(asm, &call.func, &*node, &mut wire_refs)?;
 
-        if targets.len() == 1 {
-            asm.add_node(&targets[0], node, wire_refs);
-            self.all_names.push(targets[0].clone());
-        } else {
-            // Multi-output: the node under an internal name, and a
-            // passthrough per destructured target of that output
-            // port's own type, so a heterogeneous tuple (`stability`'s
-            // `(f64, bool)`) resolves.
-            // A call binds no more targets than the node has outputs, as
-            // a module's call binds no more than the module has.
-            let outs = &node.meta().outs;
-            if targets.len() > outs.len() {
-                let names = outs
-                    .iter()
-                    .map(|p| format!("`{}`", p.name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "line {}, col {}: `{}` has {} output{} ({names}), and {} targets bind it",
-                    call.span.line,
-                    call.span.col,
-                    call.func,
-                    outs.len(),
-                    if outs.len() == 1 { "" } else { "s" },
-                    targets.len()
-                ));
+        let named = single.filter(|_| outs.len() == 1);
+        let name = match named {
+            Some(name) => name.to_string(),
+            None => {
+                let internal = format!("__destruct_{}", self.anon_counter);
+                self.anon_counter += 1;
+                internal
             }
-            let out_types: Vec<PortType> = outs.iter().map(|p| p.typ).collect();
-            let internal_name = format!("__destruct_{}", self.anon_counter);
-            self.anon_counter += 1;
-            asm.add_node(&internal_name, node, wire_refs);
-            for (i, (target, ty)) in targets.iter().zip(out_types).enumerate() {
-                asm.add_node(
-                    target,
-                    Box::new(Identity::new(ty)),
-                    vec![WireRef::node_port(&internal_name, i)],
-                );
-                self.all_names.push(target.clone());
-            }
+        };
+        asm.add_node(&name, node, wire_refs);
+        if named.is_some() {
+            self.all_names.push(name.clone());
         }
-        Ok(())
+        if let Some(key) = key {
+            asm.share_call(key, &name);
+        }
+        Ok(PlacedCall {
+            node: name,
+            outs,
+            shared: false,
+        })
     }
 
     /// Fill the constant parameter `param` of `func`, of slot type

@@ -66,7 +66,7 @@ mod widened;
 pub use activation::{Activation, ActivationError, CursorSlice, TraversalStream};
 pub use bind::{bind_under, propagate_inputs};
 
-pub use access::{Accessor, OutputRef, ReadError};
+pub use access::{Accessor, MemberRef, OutputRef, ReadError};
 pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet, too_many_coordinates, unknown_output};
 pub(crate) use api::SharedKernel;
 pub(crate) use api::internals::{KernelInternals, SEAL, Seal};

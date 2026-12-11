@@ -308,6 +308,7 @@ fn build_graph(ast: &PolydatFile) -> Result<(Vec<VizNode>, Vec<VizEdge>), String
             Statement::Pragma { .. } => {}
             Statement::For(_) => {}
             Statement::Tile(_) => {}
+            Statement::TypeDef(_) => {}
         }
     }
 
@@ -322,7 +323,8 @@ fn build_graph(ast: &PolydatFile) -> Result<(Vec<VizNode>, Vec<VizEdge>), String
                 | Statement::Cursor(_)
                 | Statement::Pragma { .. }
                 | Statement::For(_)
-                | Statement::Tile(_) => continue,
+                | Statement::Tile(_)
+                | Statement::TypeDef(_) => continue,
                 Statement::Binding(b) => &b.value,
             };
             collect_expr_idents(expr, &mut refs);
@@ -346,7 +348,8 @@ fn build_graph(ast: &PolydatFile) -> Result<(Vec<VizNode>, Vec<VizEdge>), String
             | Statement::Cursor(_)
             | Statement::Pragma { .. }
             | Statement::For(_)
-            | Statement::Tile(_) => continue,
+            | Statement::Tile(_)
+            | Statement::TypeDef(_) => continue,
             Statement::Binding(b) => &b.value,
         };
         collect_expr_idents(expr, &mut consumed);
@@ -414,7 +417,8 @@ fn build_graph(ast: &PolydatFile) -> Result<(Vec<VizNode>, Vec<VizEdge>), String
             | Statement::Cursor(_)
             | Statement::Pragma { .. }
             | Statement::For(_)
-            | Statement::Tile(_) => continue,
+            | Statement::Tile(_)
+            | Statement::TypeDef(_) => continue,
             Statement::Binding(b) => {
                 let id = format!("n{node_counter}");
                 node_counter += 1;

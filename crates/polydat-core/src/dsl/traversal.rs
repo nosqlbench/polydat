@@ -835,7 +835,7 @@ fn body_declared(body: &[Statement], elements: &[(String, PortType)]) -> BTreeSe
             Statement::Cursor(c) => {
                 names.insert(c.name.clone());
             }
-            Statement::Pragma { .. } => {}
+            Statement::Pragma { .. } | Statement::TypeDef(_) => {}
             Statement::For(f) => {
                 // A nested traversal's own elements are its business,
                 // but a producer it binds is visible after it.
@@ -925,7 +925,10 @@ fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
                 }
             }
             Statement::Tile(t) => tile_references(&t.pieces, out),
-            Statement::InputDecl(_) | Statement::ModuleDef(_) | Statement::Pragma { .. } => {}
+            Statement::InputDecl(_)
+            | Statement::ModuleDef(_)
+            | Statement::Pragma { .. }
+            | Statement::TypeDef(_) => {}
         }
     }
 }
@@ -979,7 +982,8 @@ fn expression_projections(statements: &[Statement]) -> Vec<ProjectionRef> {
             Statement::For(_)
             | Statement::InputDecl(_)
             | Statement::ModuleDef(_)
-            | Statement::Pragma { .. } => {}
+            | Statement::Pragma { .. }
+            | Statement::TypeDef(_) => {}
         }
     }
     out
@@ -1048,7 +1052,8 @@ fn for_form_projections(statements: &[Statement]) -> Vec<ProjectionRef> {
             | Statement::Cursor(_)
             | Statement::InputDecl(_)
             | Statement::ModuleDef(_)
-            | Statement::Pragma { .. } => {}
+            | Statement::Pragma { .. }
+            | Statement::TypeDef(_) => {}
         }
     }
     out
