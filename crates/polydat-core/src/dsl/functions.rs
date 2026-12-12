@@ -335,6 +335,7 @@ impl Compiler {
             let mut wire_types: Vec<PortType> = Vec::new();
             let mut wire_of: Vec<Option<usize>> = vec![None; sig.params.len()];
             let mut consts: Vec<super::factory::ConstArg> = Vec::new();
+            let mut late: Vec<super::late::LateConst> = Vec::new();
             let last_given = matched.iter().rposition(Option::is_some);
             for (p, spec) in sig.params.iter().enumerate() {
                 let given = matched[p];
@@ -367,6 +368,27 @@ impl Compiler {
                         Span { line: 0, .. } => call.span,
                         s => s,
                     };
+                    // A value fixed only when the kernel is initialized
+                    // (polydat_grammar.md §8) types the probe with its
+                    // placeholder; the call the body makes of the
+                    // function takes it as a late state constant, or
+                    // refuses it for a build-only parameter, as any call
+                    // does.
+                    if let Some((constant, taken)) = self.late_constant(
+                        asm,
+                        &call.func,
+                        spec.name,
+                        spec.slot_type,
+                        spec.const_kind,
+                        spec.example,
+                        expr,
+                        at_span,
+                        consts.len(),
+                    )? {
+                        consts.push(constant);
+                        late.push(taken);
+                        continue;
+                    }
                     self.const_argument(
                         &call.func,
                         spec.name,
@@ -409,19 +431,17 @@ impl Compiler {
             let wires: Vec<WireRef> = (0..wire_types.len())
                 .map(|i| WireRef::node(format!("__probe_{i}")))
                 .collect();
-            let probe = super::factory::build_node(
-                &self.build_context(),
-                &call.func,
-                &wires,
-                &wire_types,
-                &consts,
-            )
-            .map_err(|e| {
-                at(format!(
-                    "`{}` does not build over these types: {e}",
-                    call.func
-                ))
-            })?;
+            let context = self.build_context();
+            let probe = self
+                .build_with_late(&mut consts, &late, |consts| {
+                    super::factory::build_node(&context, &call.func, &wires, &wire_types, consts)
+                })
+                .map_err(|e| {
+                    at(format!(
+                        "`{}` does not build over these types: {e}",
+                        call.func
+                    ))
+                })?;
             let meta = probe.meta();
             let ports: Vec<PortType> = meta
                 .ins

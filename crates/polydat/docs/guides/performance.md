@@ -373,6 +373,48 @@ fastest round, and the speedup over the slowest engine, with a check that the
 interpreter, closure, and native engines are in ladder order. The compiler's
 warnings about the suite's programs are listed once each after the table.
 
+## A workload: two permutations
+
+[`examples/permutation_compare.polydat`](../../examples/permutation_compare.polydat)
+is a workload written as a polydat program. It puts the library's two
+permutations of `[0, length)` side by side: `shuffle`, a Galois LFSR, as
+`lfsr`, and `cycle_walk`, a Feistel network cycle-walked into the range, as
+`feistel`. The length is an extern that a `const` captures, so the program
+is the same for every length (`length=1048576` on the command line). Time
+one output at a time, once for each fiber count:
+
+```sh
+for out in lfsr feistel; do
+  for f in 1 2 4 8 16; do
+    polydat run examples/permutation_compare.polydat length=1048576 \
+      --emit-outputs $out --fibers $f --cycles 100000000 --warmup 1000000 \
+      --timing --report json -q
+  done
+done
+```
+
+On the reference machine both outputs scale linearly with the fibers. A
+fiber runs `lfsr` at about 39 ns per cycle and `feistel` at about 229 ns,
+so 16 fibers give 405 M and 70 M cycles per second.
+
+The file also has a statistics mode. `lfsr_stats` and `feistel_stats` are
+records of five measures of how random each order looks: the mean jump
+between neighbours, the ascent rate, the mean displacement, a correlation
+term and the variance of the jump. `random` holds each measure's ideal for
+a random permutation. Each measure is a `fold` with the standard library's
+reducers. Its map takes the permutation under test as a function
+parameter, the throughput output's own call with the position left open:
+
+```text
+lfsr_stats := measures(shuffle(_, size: n), n, w)
+feistel_stats := measures(cycle_walk(_, range: n, seed: s), n, w)
+```
+
+A run computes only the outputs it pulls, so the statistics run only when
+`--emit-outputs` names them. `--emit-outputs random,lfsr_stats,feistel_stats`
+selects every member of each record. The file's header gives the measured
+numbers and what each measure's ideal is.
+
 ## Reading a comparison
 
 Checking for a regression means **building both binaries first and then

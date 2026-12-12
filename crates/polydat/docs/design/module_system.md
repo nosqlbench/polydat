@@ -335,7 +335,12 @@ built**, one of:
    arguments are expressions of the calling scope, wires included,
    evaluated there as a module's arguments are; a library node's
    constant is filled, never left open (`hash_range(_, 100)` is
-   `fn(u64) -> u64`).
+   `fn(u64) -> u64`). It takes what the constant takes in a call: a
+   value known when the program is built, or, for a state constant, one
+   fixed when the kernel is initialized
+   ([polydat_grammar.md §8](polydat_grammar.md)), so
+   `shuffle(_, size: n)` over `const n := length` is the permutation of
+   the length the host sets.
 
 A hole may rename its parameter: `lo: _ as extrema`. The partial
 function's parameter is then called `extrema` wherever the function is

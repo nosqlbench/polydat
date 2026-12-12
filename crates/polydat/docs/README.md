@@ -50,8 +50,10 @@ How the parts work and how to use them from a host program.
   closure tier, the hybrid kernel, and native code; features and
   trade-offs.
 - [Engine-ladder performance](guides/performance.md): one typed graph
-  measured on all four engines, with the measurement contract, and the tile
-  ladder (`benches/tile_render.rs`) beside it.
+  measured on all four engines, with the measurement contract, the tile
+  ladder (`benches/tile_render.rs`) beside it, and a workload comparing
+  two permutations' throughput and randomness
+  (`examples/permutation_compare.polydat`).
 - [Releasing polydat](guides/releasing.md): how a release chooses its
   version, the porting guide every minor release ships, and the steps
   of a release, including raising the internal dependency requirements so a host's

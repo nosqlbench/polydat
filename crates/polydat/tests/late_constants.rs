@@ -202,6 +202,53 @@ fn a_per_cycle_value_is_refused_at_build_naming_its_lifecycle() {
     }
 }
 
+/// A partial application fills a node's state constant with a value
+/// fixed at initialization, as a call does: passed to a module's
+/// function parameter, and as a fold's map, which runs in a body
+/// program of its own, it answers what the call with the extern's value
+/// as a literal answers. A per-cycle value in it is still refused at
+/// build, naming its lifecycle.
+#[test]
+fn a_partial_application_takes_a_value_fixed_at_initialization() {
+    let late = "input cycle: u64\nextern length: u64 = 1000\nconst n := length\n\
+                apply(f: fn(u64) -> u64, x: u64) -> (y: u64) := { y := f(x) }\n\
+                y := apply(shuffle(_, size: n), cycle)\n\
+                s := fold(for i in 0..{n}, u64_add(_, _), 0, map: apply(shuffle(_, size: n), _))\n";
+    let fixed = |size: u64| {
+        format!(
+            "input cycle: u64\ny := shuffle(cycle, size: {size})\n\
+             s := fold(for i in 0..{size}, u64_add(_, _), 0, map: shuffle(_, size: {size}))\n"
+        )
+    };
+    for engine in every_engine() {
+        let options = options(engine);
+        let program = build(late, &options).into_program();
+        for size in [1000u64, 4096] {
+            let mut kernel = with_length(&program, size);
+            let mut literal = build(&fixed(size), &options);
+            assert_eq!(
+                trace(kernel.as_mut(), "y", 0..size),
+                trace(literal.as_mut(), "y", 0..size),
+                "{engine}: {size}"
+            );
+            // The sum of a permutation of [0, size).
+            let sum = Value::U64(size * (size - 1) / 2);
+            assert_eq!(trace(kernel.as_mut(), "s", 0..1), vec![sum.clone()]);
+            assert_eq!(trace(literal.as_mut(), "s", 0..1), vec![sum], "{engine}");
+        }
+        let per_cycle = "input cycle: u64\n\
+                         apply(f: fn(u64) -> u64, x: u64) -> (y: u64) := { y := f(x) }\n\
+                         y := apply(shuffle(_, size: cycle), cycle)\n";
+        let err = compile(per_cycle, &options).err().expect("refused");
+        assert_eq!(
+            err.to_string(),
+            "line 3, col 29: shuffle: size takes a value fixed for the kernel's life; `cycle` \
+             reads the input `cycle`, which changes every cycle",
+            "{engine}"
+        );
+    }
+}
+
 /// Every build-only constant of the library refuses a value fixed only
 /// at initialization, saying why it has to be known when the program is
 /// built.

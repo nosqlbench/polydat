@@ -273,7 +273,8 @@ struct RunArgs {
     #[arg(long, value_name = "FORMAT", value_parser = parse_emit_spec)]
     emit: Option<EmitSpec>,
     /// Comma-separated outputs `--emit` writes, or a run without it
-    /// pulls each cycle. Defaults to every declared output.
+    /// pulls each cycle. Defaults to every declared output. A record's
+    /// name selects each of its members, `p` the outputs `p.…`.
     #[arg(long = "emit-outputs", value_name = "NAMES")]
     emit_outputs: Option<String>,
     /// Write emitted rows here instead of stdout.
@@ -687,12 +688,41 @@ fn run(args: RunArgs) -> Result<(), String> {
     // it against what the compiler resolves.
     let declared = declared_wires(&ast);
     let traversal_mode = !declared.traversal_bodies.is_empty();
+    // A record's name the scope does not bind as one output selects its
+    // members, `p` the outputs `p.…`, in the order the scope binds them.
+    let scope_names = |root: bool| -> Vec<&String> {
+        if root {
+            declared.root.names.iter().collect()
+        } else {
+            declared
+                .traversal_bodies
+                .iter()
+                .flat_map(|b| &b.names)
+                .collect()
+        }
+    };
     let selected: Vec<String> = match &args.emit_outputs {
-        Some(list) => list
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        Some(list) => {
+            let names = scope_names(!traversal_mode);
+            let mut selected: Vec<String> = Vec::new();
+            for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let prefix = format!("{name}.");
+                let mut members: Vec<String> = Vec::new();
+                if !names.iter().any(|n| *n == name) {
+                    for n in names.iter().filter(|n| n.starts_with(&prefix)) {
+                        if !members.contains(n) {
+                            members.push((*n).clone());
+                        }
+                    }
+                }
+                if members.is_empty() {
+                    selected.push(name.to_string());
+                } else {
+                    selected.extend(members);
+                }
+            }
+            selected
+        }
         None => declared.root.names.clone(),
     };
     // Selected outputs must exist where they will be pulled: in every

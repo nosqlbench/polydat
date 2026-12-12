@@ -161,6 +161,8 @@ mod operator_families;
 mod optimizer_worked_examples;
 #[path = "output_reads.rs"]
 mod output_reads;
+#[path = "permutation_compare.rs"]
+mod permutation_compare;
 #[path = "placeholder_operands.rs"]
 mod placeholder_operands;
 #[path = "polydat_examples_test.rs"]

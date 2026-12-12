@@ -76,6 +76,51 @@ fn an_assigned_input_keeps_its_value_across_cycles() {
     );
 }
 
+/// A record's name in `--emit-outputs` selects each of its members, in
+/// the order the record has them, beside the outputs named alone; a
+/// name that is neither an output nor a record is refused.
+#[test]
+fn a_record_name_selects_its_members() {
+    let path = write_temp(
+        "record_select",
+        "input cycle: u64\n\
+         pair(a: u64, b: u64) -> (a: u64, b: u64) := {\n    a := a\n    b := b\n}\n\
+         p := pair(cycle, cycle * 2)\n\
+         q := cycle + 1\n",
+    );
+    let (ok, stdout, stderr) = run_binary(&[
+        "run",
+        path.to_str().unwrap(),
+        "--cycles",
+        "2",
+        "--emit",
+        "map",
+        "--emit-outputs",
+        "q,p",
+        "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        rows(&stdout),
+        vec!["q=1 p.a=0 p.b=0", "q=2 p.a=1 p.b=2"],
+        "{stdout}"
+    );
+    let (ok, _, stderr) = run_binary(&[
+        "run",
+        path.to_str().unwrap(),
+        "--cycles",
+        "1",
+        "--emit-outputs",
+        "r",
+        "-q",
+    ]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("no output named 'r'; declared outputs: p.a, p.b, q"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn jsonl_rows_carry_typed_values() {
     let path = write_temp(

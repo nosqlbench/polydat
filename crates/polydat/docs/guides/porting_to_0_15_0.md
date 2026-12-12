@@ -500,7 +500,25 @@ The release makes one thing true that a host builds on:
   wire, an output, a list or a cell, a function output, a call of a
   function parameter with the wrong number or types of arguments, and
   recursion through function parameters are each refused, naming what
-  they refuse.
+  they refuse. A partial application of a library node fills a state
+  constant with a value fixed at initialization as a call does
+  (polydat_grammar.md §8), so `measures(shuffle(_, size: n), n, w)`
+  over `const n := length` passes the permutation of the length a host
+  sets, also into a `fold`'s map, whose body program takes it as a late
+  state constant; a build-only constant still refuses one, and a
+  per-cycle value is refused naming its lifecycle.
+- **`run --emit-outputs` takes a record's name** for each of its
+  members, in the record's order: `--emit-outputs p` over
+  `p := pair(a, b)` selects `p.a,p.b`. An output of that name is still
+  selected alone.
+- **A workload example,
+  [`examples/permutation_compare.polydat`](../../examples/permutation_compare.polydat)**
+  ([performance.md](performance.md), "A workload: two permutations"):
+  `shuffle` and `cycle_walk` over a length the command line sets, a
+  throughput sweep over fiber counts, and, when selected, statistics of
+  how random each order looks beside a random permutation's ideals,
+  one module of `fold`s serving both permutations through a function
+  parameter.
 - **`stability_profile`** (issue #2,
   [library_catalog.md](../design/library_catalog.md), "Stability over
   several scales"). `stability_profile(samples, scales, unit =
