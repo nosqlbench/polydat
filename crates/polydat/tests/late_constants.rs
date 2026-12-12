@@ -425,6 +425,86 @@ fn inputs_no_read_sees_change_leave_the_selected_provenance_alone() {
     }
 }
 
+/// Each kernel state holds the node it runs for its own values (its
+/// binding, engines.md §3.7): a fork runs the node of the kernel it was
+/// forked from, and initializing the fork again for another value
+/// changes the fork and leaves the original as it was, on every engine:
+/// the interpreter, whose node and native cones read the late slots from
+/// what initialization bound, the closure tier, whose closure binds the
+/// node's own, and native code, which reads the slots.
+#[test]
+fn a_fork_runs_its_kernels_node_and_initializes_on_its_own() {
+    let sources = [
+        EXTERN_LENGTH.to_string(),
+        // A native cone with the node in it on the interpreter.
+        "input cycle: u64\nextern top: f64 = 300.0\nconst t := top\n\
+         lfsr := clamp_f64(to_f64(cycle), 0.0, t)\n"
+            .to_string(),
+        // A node whose closure is a kit with scratch.
+        "input cycle: u64\nextern length: u64 = 1000\nconst n := length\n\
+         lfsr := dist_zipf(unit_interval(hash(cycle)), n, 1.1)\n"
+            .to_string(),
+    ];
+    for source in &sources {
+        let other = source.replace("1000\n", "4096\n").replace("300.0", "17.5");
+        for engine in every_engine() {
+            let options = options(engine);
+            let mut kernel = build(source, &options);
+            let mut want = build(source, &options);
+            let mut want_other = build(&other, &options);
+            let base = trace(want.as_mut(), "lfsr", 0..300);
+            assert_eq!(trace(kernel.as_mut(), "lfsr", 0..300), base, "{engine}");
+            let mut fork = kernel.fork();
+            assert_eq!(
+                trace(fork.as_mut(), "lfsr", 0..300),
+                base,
+                "{engine}: the fork"
+            );
+            let name = if source.contains("top") {
+                "top"
+            } else {
+                "length"
+            };
+            let value = if name == "top" {
+                Value::F64(17.5)
+            } else {
+                Value::U64(4096)
+            };
+            fork.set_input(name, value).unwrap();
+            fork.init().expect("initializes again");
+            assert_eq!(
+                trace(fork.as_mut(), "lfsr", 0..300),
+                trace(want_other.as_mut(), "lfsr", 0..300),
+                "{engine}: the fork, initialized again\n{source}"
+            );
+            assert_eq!(
+                trace(kernel.as_mut(), "lfsr", 0..300),
+                base,
+                "{engine}: the original, untouched\n{source}"
+            );
+        }
+    }
+}
+
+/// On the interpreter, a node whose state constants are fixed at
+/// initialization and whose native lowering reads them from slots joins
+/// the native cone of its neighbours, as its literal does: the cone
+/// reads the slots from words its state's initialization bound.
+#[cfg(feature = "jit")]
+#[test]
+fn a_late_node_joins_a_native_cone_on_the_interpreter() {
+    let source = "input cycle: u64\nextern top: f64 = 300.0\nconst t := top\n\
+                  o := clamp_f64(to_f64(cycle), 0.0, t)\n";
+    let kernel = build(
+        source,
+        &options(Engine::Interpreter(polydat::JitMode::Auto)),
+    );
+    let regions = kernel.regions();
+    let (_, region) = regions.region_of_output("o").expect("o has a region");
+    assert_eq!(region.kind, polydat::RegionKind::NativeSegment);
+    assert_eq!(region.nodes.len(), 2, "to_f64 and clamp_f64 in one cone");
+}
+
 /// A side channel downstream of a late constant sees the node's answer
 /// for the value the kernel holds, never one for a stand-in: nothing a
 /// late constant feeds is folded or run when the program is built.

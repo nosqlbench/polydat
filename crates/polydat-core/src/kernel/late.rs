@@ -108,6 +108,15 @@ impl LateState {
     pub(crate) fn sites(&self) -> &[StateSite] {
         &self.sites
     }
+
+    /// The names of the inputs only initialization writes for the
+    /// program's late nodes: each node's number, then its native
+    /// constants.
+    pub(crate) fn slot_names(&self) -> impl Iterator<Item = &str> {
+        self.sites
+            .iter()
+            .flat_map(|s| std::iter::once(s.key.as_str()).chain(s.slots.iter().map(String::as_str)))
+    }
 }
 
 /// `value` as a message shows it: a number or `bool` as written, text
@@ -240,8 +249,9 @@ fn site_values(
 /// Set one node of the program whose state constants are fixed only at
 /// initialization: its values from what the kernel holds now, the node
 /// for them from the program's memo (built on the first ask for those
-/// values, shared after), and its number and native constants written
-/// into the kernel's slots.
+/// values, shared after), its number and native constants written
+/// into the kernel's slots, and the node bound where the kernel's
+/// engine runs it over values (`KernelInternals::bind_late`).
 ///
 /// A value the node refuses fails here with
 /// [`KernelError::InitConstant`](crate::KernelError::InitConstant), in
@@ -256,13 +266,16 @@ fn set_node<K: Kernel + ?Sized>(
     let constants = node.jit_constants();
     let words = std::iter::once((&state.key, id as u64))
         .chain(state.slots.iter().zip(constants.iter().copied()));
+    let mut written = Vec::with_capacity(state.slots.len() + 1);
     for (name, word) in words {
         if let Some(index) = kernel.input_index(SEAL, name) {
             kernel
                 .init_input_at(SEAL, index, Value::U64(word))
                 .map_err(crate::KernelError::Write)?;
+            written.push((index, word));
         }
     }
+    kernel.bind_late(SEAL, &written, &node);
     Ok(())
 }
 

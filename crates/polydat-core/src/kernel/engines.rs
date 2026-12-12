@@ -1348,7 +1348,9 @@ impl EngineCore {
             self.node_clean[node_idx] = false;
         }
 
-        let wiring = &program.wiring[node_idx];
+        // The wires gathered: a late node's number and constants are
+        // bound at initialization, not read (`PolydatProgram::gathered`).
+        let wiring = &program.gathered[node_idx];
         for source in wiring.iter() {
             if let WireSource::NodeOutput(upstream_idx, _) = source {
                 self.eval_node(program, *upstream_idx);

@@ -2109,6 +2109,43 @@ pub enum ScratchElem {
     /// memo of what it last derived from its inputs, created by the
     /// node on first use; a clone starts empty.
     State,
+    /// The node a kernel state runs for a node whose state constants
+    /// are fixed only at initialization ([`LateBinding`]): bound when
+    /// the state is initialized or first runs it.
+    Late,
+}
+
+/// The node one kernel state runs for a node whose state constants are
+/// fixed only when the kernel is initialized (polydat_grammar.md §8,
+/// engines.md §3.7), held in a [`ScratchElem::Late`] entry: the node the
+/// program built for the state's values, by its number, in the form the
+/// state's engine runs it (its own scratch on the interpreter, its
+/// closure on the closure tier). The stand-in's evaluation reaches it
+/// through this one entry. Empty until bound.
+#[derive(Default)]
+pub struct LateBinding(pub(crate) Option<Box<crate::library::late::LateBound>>);
+
+impl Clone for LateBinding {
+    /// The binding of a clone of the state: the same node over values,
+    /// with scratch entries of the clone's own; empty for a closure,
+    /// which the clone's first run binds again from its number.
+    fn clone(&self) -> Self {
+        LateBinding(
+            self.0
+                .as_deref()
+                .and_then(crate::library::late::LateBound::for_clone)
+                .map(Box::new),
+        )
+    }
+}
+
+impl std::fmt::Debug for LateBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(bound) => write!(f, "LateBinding(node {})", bound.id),
+            None => write!(f, "LateBinding(unbound)"),
+        }
+    }
 }
 
 /// Node-defined state held by a kernel state (`ScratchElem::State`):
@@ -2225,6 +2262,9 @@ pub enum ScratchBuf {
     /// State a node defines for itself, per kernel state. A clone is
     /// empty: a new state derives its own.
     State(NodeState),
+    /// The node a state runs for a node whose state constants are fixed
+    /// only at initialization.
+    Late(LateBinding),
 }
 
 impl ScratchBuf {
@@ -2246,7 +2286,7 @@ impl ScratchBuf {
             }
             ScratchBuf::Value(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::Slots(v) => (v.as_ptr() as usize as u64, v.len() as u64),
-            ScratchBuf::Kernels(_) | ScratchBuf::State(_) => (0, 0),
+            ScratchBuf::Kernels(_) | ScratchBuf::State(_) | ScratchBuf::Late(_) => (0, 0),
         }
     }
 
@@ -2273,6 +2313,7 @@ impl ScratchBuf {
             ScratchBuf::Slots(_) => panic!("a slot buffer is not a value"),
             ScratchBuf::Kernels(_) => panic!("a body kernel set is not a value"),
             ScratchBuf::State(_) => panic!("a node's own state is not a value"),
+            ScratchBuf::Late(_) => panic!("a late node's binding is not a value"),
         }
     }
 
@@ -2282,6 +2323,15 @@ impl ScratchBuf {
         match self {
             ScratchBuf::State(s) => s,
             other => panic!("scratch entry holds {other:?}, not a node's state"),
+        }
+    }
+
+    /// The late node's binding this entry holds. The entry must be a
+    /// `Late` entry.
+    pub(crate) fn late_binding(&mut self) -> &mut LateBinding {
+        match self {
+            ScratchBuf::Late(b) => b,
+            other => panic!("scratch entry holds {other:?}, not a late node's binding"),
         }
     }
 
@@ -2416,6 +2466,7 @@ impl ScratchBuf {
             ScratchElem::Slots => ScratchBuf::Slots(Vec::new()),
             ScratchElem::Kernels => ScratchBuf::Kernels(Default::default()),
             ScratchElem::State => ScratchBuf::State(NodeState::default()),
+            ScratchElem::Late => ScratchBuf::Late(LateBinding::default()),
         }
     }
 }

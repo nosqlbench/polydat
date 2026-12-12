@@ -1194,31 +1194,55 @@ is: one program image serves every value, on every engine.
   is read directly. A const whose expression holds a late node is
   evaluated after the consts that node reads. Initialization then finds
   or builds the node, writes its number into an input slot of the
-  kernel's own, and, on native and pure native, each of the node's
-  native constants (`jit_constants`) into a slot after it. A value the
-  node refuses fails `Kernel::init` with `KernelError::InitConstant`.
-  Initialization compiles nothing.
-- The interpreter and the closure tier run the node of the kernel's
-  number, kept in the stand-in's state entry, which a read checks
-  against the number in the slot. On the closure tier the entry holds
-  the node's own closure, and for a node whose closure is a plain `u64`
-  op the op itself, which the read calls directly. A step kind of its
-  own, bound into each kernel at initialization, was built and measured:
-  it ran a late node in fewer instructions, but holding the kernel's
-  bindings in the step loop cost every closure-tier read of several
-  steps about nine instructions a step, so the stand-in's closure stays.
-  Native code runs the node's own lowering with
-  each constant read from its slot (`JitOp::Late`): one load where it
+  kernel's own, and, on native, pure native and the interpreter with
+  cones, each of the node's native constants (`jit_constants`) into a
+  slot after it, then binds what reads them per kernel state (below). A
+  value the node refuses fails `Kernel::init` with
+  `KernelError::InitConstant`. Initialization compiles nothing.
+- Each kernel state holds the node it runs in the stand-in's binding
+  entry (`ScratchElem::Late`, `ScratchBuf::Late(LateBinding)`), which
+  the stand-in reaches through one pointer.
+  - On the interpreter, initialization binds the node into the entry,
+    with scratch of its own, and an evaluation gathers only the node's
+    own wires: the number's slot and the constants' slots are never
+    read as values. A fork runs the node its kernel bound.
+  - On the closure tier the stand-in's closure compares the number in
+    its slot with the binding's and runs the node's own closure, for a
+    node whose closure is a plain `u64` op the op itself, with nothing
+    to save or restore; the first read after the number changed binds
+    it.
+  - Two other closure-tier forms were built and measured. A step kind
+    of its own, bound into each kernel at initialization, held the
+    kernel's bindings in the step loop, which cost every closure-tier
+    read of several steps about nine instructions a step. A step op of
+    its own that runs the bound op inline, the binding still in the
+    scratch entry, ran a late node in 12 fewer instructions, but its arm
+    in the shared step loop cost reads with no late constant 1 or 2
+    instructions (`dist_zipf(unit_interval(hash(cycle)), 1000, 1.1)`,
+    `clamp_f64(to_f64(cycle), 0.0, 1000.0)`). The stand-in's closure
+    stays.
+- Native code runs the node's own lowering with each constant read
+  from its slot (`JitOp::Late`): one load where it
   would bake an immediate. A lowering that computes from a constant when
   it is built (a span, a reciprocal, `buckets - 1`) computes it from the
   loaded value instead, and one that declines a value (an inverted
   clamp) relies on the node refusing it at initialization. A node whose
   lowering takes no slot form runs its closure from native code, as any
   node with a kit does.
-- On the interpreter a late node joins no native cone: a cone reads
-  each boundary input as a value on every evaluation, and reading the
-  number's slot and each constant's that way cost more than the cone
-  saved (measured on `clamp_f64(to_f64(cycle), 0.0, k)`).
+- On the interpreter a late node whose lowering takes the slot form
+  joins a native cone as its literal does, carrying its native
+  constants on wires as on native. The cone (`LateConeNode`) reads the
+  number's slot and each constant's on its last boundary inputs, which
+  the interpreter does not gather: initialization binds their words
+  into the cone's own entry, and an evaluation stores each into its
+  slot. A node whose lowering takes no slot form joins a cone through
+  its closure, which reads the number from the cone's slot.
+- Per cycle on the CLI (`--emit-outputs o`, `instructions:u`),
+  against the literal: `shuffle`, `cycle_walk`, `hash_range` and
+  `div(cycle, k)` cost about 26 more on the interpreter and 44 more on
+  the closure tier; `dist_zipf` 56 and 54, and
+  `clamp_f64(to_f64(cycle), …)` 58 and 44, each in a native cone on the
+  interpreter. Native and pure native stay within 2 of the literal.
 - The slots a late node's initialization writes are inputs only
   initialization writes, as a const's slot is: they cost a read
   nothing, and `Provenance::Auto` does not count them (§5).

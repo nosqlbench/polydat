@@ -21,11 +21,14 @@
 //!   with each of the node's native constants (`jit_constants`) in a
 //!   slot after it (`kernel::late::StateSite`).
 //! - [`LateNode`] stands in the graph for the node. Its wires are the
-//!   node's own, the number's slot, then the native constants' slots:
-//!   an interpreted evaluation compares the number with the one it last
-//!   saw, kept in the node's state entry ([`ScratchElem::State`]), and
-//!   runs the node; native code reads each constant from its slot where
-//!   it bakes an immediate for a value known at build (`JitOp::Late`).
+//!   node's own, the number's slot, then the native constants' slots.
+//!   Each kernel state holds the node it runs in the stand-in's binding
+//!   entry ([`ScratchElem::Late`], [`LateBound`]): the interpreter binds
+//!   it when the kernel is initialized and gathers only the node's own
+//!   wires, and the closure tier's closure compares the number with the
+//!   binding's and binds the node's own closure when it differs. Native
+//!   code reads each constant from its slot where it bakes an immediate
+//!   for a value known at build (`JitOp::Late`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -204,55 +207,217 @@ impl LateMemo {
     }
 }
 
-/// The node a kernel last ran, by its number, with the node's own
-/// scratch: a kernel's state entry of a [`LateNode`].
-struct LateHeld {
-    id: u64,
-    node: Arc<dyn PolydatNode>,
-    scratch: Vec<ScratchBuf>,
+/// The node a kernel state runs for a [`LateNode`], held in the
+/// stand-in's [`ScratchElem::Late`] entry
+/// ([`LateBinding`](crate::ast::LateBinding)): the node's number in the
+/// program's memo and the form the state's engine runs it in. Bound
+/// when the kernel is initialized (the interpreter) or by the first run
+/// after the number changed (the closure tier).
+pub(crate) struct LateBound {
+    /// The node's number, as the kernel's initialization wrote it.
+    pub(crate) id: u64,
+    run: LateRun,
 }
 
-/// The kit form of [`LateHeld`]: the node's compiled closure, and its
-/// scratch where it is not the step's own.
-struct LateKitHeld {
-    id: u64,
-    op: InnerOp,
-    /// `None` where the closure's scratch is the step's own entries
-    /// after the state entry, which the engine owns as it owns any
-    /// step's (the storage of a by-reference output).
-    scratch: Option<Vec<ScratchBuf>>,
+impl LateBound {
+    /// The binding a clone of the state holds: the same node over
+    /// values, with scratch entries of the clone's own; nothing for a
+    /// closure, which the clone's first run binds again from the number
+    /// its slot holds.
+    pub(crate) fn for_clone(&self) -> Option<Self> {
+        match &self.run {
+            LateRun::Values { node, scratch } => Some(LateBound {
+                id: self.id,
+                run: LateRun::Values {
+                    node: Arc::clone(node),
+                    scratch: scratch.clone(),
+                },
+            }),
+            LateRun::Words {
+                words,
+                unset,
+                missing,
+            } => Some(LateBound {
+                id: self.id,
+                run: LateRun::Words {
+                    words: words.clone(),
+                    unset: unset.clone(),
+                    missing: *missing,
+                },
+            }),
+            LateRun::U64(_) | LateRun::Kit { .. } => None,
+        }
+    }
+
+    /// The words a native cone's binding holds, one per boundary input
+    /// it reads a late node's slot on, in their order; `None` while any
+    /// of them is not written: a kernel run before it was initialized.
+    #[inline(always)]
+    pub(crate) fn words(&self) -> Option<&[u64]> {
+        match &self.run {
+            LateRun::Words { words, missing, .. } if *missing == 0 => Some(words),
+            _ => None,
+        }
+    }
 }
 
-/// The `u64` form of [`LateKitHeld`], for a node whose closure is a
-/// plain `u64` op: the op itself.
-struct LateU64Held {
-    id: u64,
-    op: crate::ast::CompiledU64Op,
+/// How a state runs the node of a [`LateBound`].
+enum LateRun {
+    /// Over values, as the interpreter evaluates it: the node, with
+    /// the scratch it declares.
+    Values {
+        node: Arc<dyn PolydatNode>,
+        scratch: Vec<ScratchBuf>,
+    },
+    /// The node's `u64` closure, the closure tier's common case.
+    U64(crate::ast::CompiledU64Op),
+    /// The words a native cone on the interpreter reads its late
+    /// nodes' slots as, one per boundary input on them in their order,
+    /// with which of them no initialization has written, and how many.
+    Words {
+        words: Vec<u64>,
+        unset: Vec<bool>,
+        missing: usize,
+    },
+    /// The node's closure in another form, with its scratch where it is
+    /// not the step's own.
+    Kit {
+        op: InnerOp,
+        /// `None` where the closure's scratch is the step's own entries
+        /// after the binding, which the engine owns as it owns any
+        /// step's (the storage of a by-reference output).
+        scratch: Option<Vec<ScratchBuf>>,
+    },
 }
 
-impl LateU64Held {
-    /// Fill `state` with the op of the node numbered `id`, and hand it
-    /// back: the first read of a kernel, or the first after it was
-    /// initialized again for other values.
+/// Bind the stand-in whose scratch is `scratch` to `node`, numbered
+/// `id`, for evaluation over values: what the interpreter's
+/// initialization does for each late node it sets
+/// (`KernelInternals::bind_late`), so an evaluation reads neither the
+/// number nor the constants' slots. `false`, binding nothing, when
+/// `scratch` is not a stand-in's.
+pub(crate) fn bind_values(scratch: &mut [ScratchBuf], id: u64, node: Arc<dyn PolydatNode>) -> bool {
+    let Some(ScratchBuf::Late(binding)) = scratch.first_mut() else {
+        return false;
+    };
+    let own: Vec<ScratchBuf> = node
+        .scratch_layout()
+        .into_iter()
+        .map(ScratchBuf::new)
+        .collect();
+    binding.0 = Some(Box::new(LateBound {
+        id,
+        run: LateRun::Values { node, scratch: own },
+    }));
+    true
+}
+
+/// Run the `u64` op `entry` binds over `own`, the node's own input
+/// slots, when it binds the node numbered `id`: `false`, running
+/// nothing, when it binds another number or no `u64` op. The closure
+/// tier's step runs this inline (`StepOp::Late`), and the stand-in's
+/// closure first.
+#[inline(always)]
+pub(crate) fn run_bound_u64(entry: &ScratchBuf, id: u64, own: &[u64], outputs: &mut [u64]) -> bool {
+    if let ScratchBuf::Late(crate::ast::LateBinding(Some(bound))) = entry
+        && bound.id == id
+        && let LateRun::U64(op) = &bound.run
+    {
+        op(own, outputs);
+        return true;
+    }
+    false
+}
+
+/// Write the words of `slots`, each `(input, word)` one late node's
+/// initialization wrote, into the binding entry of a native cone whose
+/// last scratch entry it is, at each of its `bound` boundary wires that
+/// reads one of those inputs: what the interpreter's initialization
+/// does for a cone that holds the node (`KernelInternals::bind_late`),
+/// so the cone reads none of them as a value. `false`, writing nothing,
+/// when the node keeps no such entry.
+pub(crate) fn bind_words(
+    scratch: &mut [ScratchBuf],
+    bound: &[crate::kernel::WireSource],
+    slots: &[(usize, u64)],
+) -> bool {
+    let Some(ScratchBuf::Late(binding)) = scratch.last_mut() else {
+        return false;
+    };
+    let entry = binding.0.get_or_insert_with(|| {
+        Box::new(LateBound {
+            id: UNSET,
+            run: LateRun::Words {
+                words: vec![0; bound.len()],
+                unset: vec![true; bound.len()],
+                missing: bound.len(),
+            },
+        })
+    });
+    let LateRun::Words {
+        words,
+        unset,
+        missing,
+    } = &mut entry.run
+    else {
+        return false;
+    };
+    for (k, wire) in bound.iter().enumerate() {
+        if let crate::kernel::WireSource::Input(i) = wire
+            && let Some(&(_, word)) = slots.iter().find(|(input, _)| input == i)
+            && let (Some(w), Some(u)) = (words.get_mut(k), unset.get_mut(k))
+        {
+            *w = word;
+            if std::mem::replace(u, false) {
+                *missing -= 1;
+            }
+        }
+    }
+    true
+}
+
+/// What the closure of a [`LateNode`] whose node's own closure is a
+/// plain `u64` op captures: the program's memo and how many of its
+/// input slots are the node's own (the number's slot follows them).
+struct U64Site {
+    memo: Arc<LateMemo>,
+    own_slots: usize,
+}
+
+impl U64Site {
+    /// Run the op the state's binding holds over the node's own slots,
+    /// binding it first when the binding is for another number: the
+    /// first run of a kernel, or the first after it was initialized
+    /// again for other values. The bound path compares one number and
+    /// calls the op, with nothing to save or restore.
+    #[inline(always)]
+    fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) {
+        if let (Some(&id), Some(entry)) = (inputs.get(self.own_slots), scratch.first())
+            && run_bound_u64(entry, id, &inputs[..self.own_slots], outputs)
+        {
+            return;
+        }
+        self.bind_and_run(inputs, outputs, &mut scratch[0])
+    }
+
+    /// Bind the op of the node the number names into `entry`, and run
+    /// it.
     #[cold]
     #[inline(never)]
-    fn bind<'s>(
-        state: &'s mut crate::ast::NodeState,
-        memo: &LateMemo,
-        id: u64,
-    ) -> &'s crate::ast::CompiledU64Op {
-        let node = memo.node(id);
+    fn bind_and_run(&self, inputs: &[u64], outputs: &mut [u64], entry: &mut ScratchBuf) {
+        let id = inputs[self.own_slots];
+        let node = self.memo.node(id);
         let op = node.compiled_u64().unwrap_or_else(|| {
             panic!(
                 "{}: the node built for the values the kernel holds offers no `u64` closure",
                 node.meta().name
             )
         });
-        state.replace(LateU64Held { id, op });
-        &state
-            .get_mut::<LateU64Held>()
-            .expect("the entry was just filled")
-            .op
+        op(&inputs[..self.own_slots], outputs);
+        entry.late_binding().0 = Some(Box::new(LateBound {
+            id,
+            run: LateRun::U64(op),
+        }));
     }
 }
 
@@ -348,6 +513,42 @@ impl LateNode {
             own,
         }
     }
+
+    /// [`PolydatNode::eval_in`] where the inputs are not the node's own
+    /// alone over a binding for values: the number handed in after
+    /// them is checked against the binding, which is made for it when
+    /// it differs, and the node runs over its own wires.
+    ///
+    /// # Panics
+    ///
+    /// When nothing is bound and no number is handed in: a kernel run
+    /// before it was initialized.
+    #[cold]
+    #[inline(never)]
+    fn eval_binding(&self, scratch: &mut [ScratchBuf], inputs: &[Value], outputs: &mut [Value]) {
+        let own = &inputs[..self.own.min(inputs.len())];
+        let id = inputs.get(self.own).map(|v| match v {
+            Value::U64(id) => *id,
+            _ => UNSET,
+        });
+        let bound_id = match &scratch[0] {
+            ScratchBuf::Late(crate::ast::LateBinding(Some(bound)))
+                if matches!(bound.run, LateRun::Values { .. }) =>
+            {
+                Some(bound.id)
+            }
+            _ => None,
+        };
+        if bound_id.is_none() || id.is_some_and(|id| Some(id) != bound_id) {
+            let id = id.unwrap_or(UNSET);
+            bind_values(scratch, id, self.memo.node(id));
+        }
+        if let ScratchBuf::Late(crate::ast::LateBinding(Some(bound))) = &mut scratch[0]
+            && let LateRun::Values { node, scratch } = &mut bound.run
+        {
+            node.eval_in(scratch, own, outputs);
+        }
+    }
 }
 
 impl PolydatNode for LateNode {
@@ -369,33 +570,29 @@ impl PolydatNode for LateNode {
     }
 
     fn scratch_layout(&self) -> Vec<ScratchElem> {
-        vec![ScratchElem::State]
+        vec![ScratchElem::Late]
     }
 
-    /// The node this kernel's initialization numbered, kept in the
-    /// state entry, evaluated over its own wires.
+    /// The node bound in the state's entry, evaluated over its own
+    /// wires. The interpreter hands in only those
+    /// (`PolydatProgram::gathered`) and runs the node its
+    /// initialization bound ([`bind_values`]), so an evaluation reads
+    /// no number; a caller that hands in the number too has it checked
+    /// against the binding, which is made for it when it differs.
+    ///
+    /// # Panics
+    ///
+    /// When nothing is bound and no number is handed in: a kernel run
+    /// before it was initialized.
     fn eval_in(&self, scratch: &mut [ScratchBuf], inputs: &[Value], outputs: &mut [Value]) {
-        let id = match &inputs[self.own] {
-            Value::U64(id) => *id,
-            _ => UNSET,
-        };
-        let state = scratch[0].node_state();
-        match state.get_mut::<LateHeld>() {
-            Some(held) if held.id == id => {
-                held.node
-                    .eval_in(&mut held.scratch, &inputs[..self.own], outputs);
-            }
-            _ => {
-                let node = self.memo.node(id);
-                let mut scratch: Vec<ScratchBuf> = node
-                    .scratch_layout()
-                    .into_iter()
-                    .map(ScratchBuf::new)
-                    .collect();
-                node.eval_in(&mut scratch, &inputs[..self.own], outputs);
-                state.replace(LateHeld { id, node, scratch });
-            }
+        if inputs.len() == self.own
+            && let Some(ScratchBuf::Late(crate::ast::LateBinding(Some(bound)))) =
+                scratch.first_mut()
+            && let LateRun::Values { node, scratch } = &mut bound.run
+        {
+            return node.eval_in(scratch, inputs, outputs);
         }
+        self.eval_binding(scratch, inputs, outputs)
     }
 
     fn accepts_none_inputs(&self) -> bool {
@@ -411,9 +608,11 @@ impl PolydatNode for LateNode {
     }
 
     /// A closure over the node this kernel's initialization numbered, in
-    /// the form the node offers its own closure: the number is compared
-    /// with the one the kernel ran last, and the node's closure runs
-    /// over its own wires. `None` where the node offers no closure.
+    /// the form the node offers its own closure, reached through the
+    /// state's binding: the number is compared with the binding's, and
+    /// the node's closure runs over its own wires. The first run after
+    /// the number changed binds the node's closure. `None` where the
+    /// node offers no closure.
     fn compiled_slot(
         &self,
         wire_types: &[PortType],
@@ -422,7 +621,7 @@ impl PolydatNode for LateNode {
         let own_types: Vec<PortType> = wire_types.get(..self.own)?.to_vec();
         // The scratch the node's own closure declares, a by-reference
         // output's storage among it, is the step's: the engine owns it
-        // after the state entry.
+        // after the binding.
         let elems: Vec<ScratchElem> = if self.template.compiled_u64().is_some()
             || self.template.compiled_u64_maybe().is_some()
         {
@@ -433,53 +632,32 @@ impl PolydatNode for LateNode {
         let own_slots: usize = own_types.iter().map(|t| t.slot_width()).sum();
         let memo = self.memo.clone();
         // A node whose own closure is a plain `u64` op, the common case
-        // (`shuffle`, `cycle_walk`, `hash_range`, `div`): the state entry
-        // holds that op itself, so a read runs it with no form to
-        // dispatch on and no scratch to choose.
+        // (`shuffle`, `cycle_walk`, `hash_range`, `div`): the binding
+        // holds that op itself, so a run reaches it through the one
+        // entry, with no form to dispatch on and no scratch to choose.
         if self.template.compiled_u64().is_some() && !self.template.may_answer_none() {
+            let site = U64Site {
+                memo: memo.clone(),
+                own_slots,
+            };
             return Some(CompiledSlotKit::new(
-                vec![ScratchElem::State],
+                vec![ScratchElem::Late],
                 move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
-                    let id = inputs[own_slots];
-                    let state = scratch[0].node_state();
-                    match state.get_mut::<LateU64Held>() {
-                        Some(held) if held.id == id => (held.op)(&inputs[..own_slots], outputs),
-                        _ => LateU64Held::bind(state, &memo, id)(&inputs[..own_slots], outputs),
-                    }
+                    site.run(inputs, outputs, scratch)
                 },
             ));
         }
-        let step_elems = elems.clone();
-        let run = move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
-            let id = inputs[own_slots];
-            let (state, step) = scratch.split_at_mut(1);
-            let state = state[0].node_state();
-            if let Some(held) = state.get_mut::<LateKitHeld>()
-                && held.id == id
-            {
-                let scratch = match &mut held.scratch {
-                    Some(own) => own.as_mut_slice(),
-                    None => step,
-                };
-                return held.op.run(&inputs[..own_slots], outputs, scratch);
-            }
-            {
-                let node = memo.node(id);
-                let (op, elems) = InnerOp::of(node.as_ref(), &own_types, engine);
-                let scratch =
-                    (elems != step_elems).then(|| elems.into_iter().map(ScratchBuf::new).collect());
-                state.replace(LateKitHeld { id, op, scratch });
-            }
-            let held = state
-                .get_mut::<LateKitHeld>()
-                .expect("the entry was just filled");
-            let scratch = match &mut held.scratch {
-                Some(own) => own.as_mut_slice(),
-                None => step,
-            };
-            held.op.run(&inputs[..own_slots], outputs, scratch)
+        let site = KitSite {
+            memo,
+            own_slots,
+            own_types,
+            engine,
+            step_elems: elems.clone(),
         };
-        let mut layout = vec![ScratchElem::State];
+        let run = move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
+            site.run(inputs, outputs, scratch)
+        };
+        let mut layout = vec![ScratchElem::Late];
         layout.extend(elems);
         Some(if self.template.may_answer_none() {
             CompiledSlotKit::may_answer_none(layout, run)
@@ -495,24 +673,89 @@ impl PolydatNode for LateNode {
     }
 }
 
+/// What the closure of a [`LateNode`] whose node's own closure takes
+/// another form captures: the program's memo, how many of its input
+/// slots are the node's own, their types, the engine, and the scratch
+/// the step declares for the node's closure after the binding.
+struct KitSite {
+    memo: Arc<LateMemo>,
+    own_slots: usize,
+    own_types: Vec<PortType>,
+    engine: crate::compile::select::Engine,
+    step_elems: Vec<ScratchElem>,
+}
+
+impl KitSite {
+    /// Run the closure the state's binding holds over the node's own
+    /// slots, binding it first when the binding is for another number;
+    /// `false` when the node's answer is `None`.
+    #[inline(always)]
+    fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) -> bool {
+        if let Some(&id) = inputs.get(self.own_slots)
+            && let Some((ScratchBuf::Late(crate::ast::LateBinding(Some(bound))), step)) =
+                scratch.split_first_mut()
+            && bound.id == id
+            && let LateRun::Kit { op, scratch } = &mut bound.run
+        {
+            let scratch = match scratch {
+                Some(own) => own.as_mut_slice(),
+                None => step,
+            };
+            return op.run(&inputs[..self.own_slots], outputs, scratch);
+        }
+        self.bind_and_run(inputs, outputs, scratch)
+    }
+
+    /// Bind the closure of the node the number names, in the form it
+    /// offers, with scratch of its own where the node's differs from the
+    /// step's, and run it.
+    #[cold]
+    #[inline(never)]
+    fn bind_and_run(
+        &self,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        scratch: &mut [ScratchBuf],
+    ) -> bool {
+        let id = inputs[self.own_slots];
+        let node = self.memo.node(id);
+        let (op, elems) = InnerOp::of(node.as_ref(), &self.own_types, self.engine);
+        let mut own: Option<Vec<ScratchBuf>> =
+            (elems != self.step_elems).then(|| elems.into_iter().map(ScratchBuf::new).collect());
+        let (entry, step) = scratch.split_at_mut(1);
+        let answered = op.run(
+            &inputs[..self.own_slots],
+            outputs,
+            match &mut own {
+                Some(own) => own.as_mut_slice(),
+                None => step,
+            },
+        );
+        entry[0].late_binding().0 = Some(Box::new(LateBound {
+            id,
+            run: LateRun::Kit { op, scratch: own },
+        }));
+        answered
+    }
+}
+
 /// How many native constants a node built from late state constants
 /// carries on wires for `engine`: its `jit_constants`, where the engine
-/// compiles the program to native code (native and pure native) and the
-/// node's native lowering takes them from slots
-/// (`codegen::late_slot_form`), and none where it does not, where the
-/// node's closure or the interpreter runs it instead.
+/// compiles the program, or the interpreter's cones, to native code
+/// (native, pure native, the interpreter with cones) and the node's
+/// native lowering takes them from slots (`codegen::late_slot_form`),
+/// and none where it does not, where the node's closure or the
+/// interpreter runs it instead.
 pub(crate) fn native_constants(node: &dyn PolydatNode, engine: Option<crate::Engine>) -> usize {
-    // The interpreter's cones could read them too, and a late node
-    // joins one when it carries them; but a cone reads each boundary
-    // input as a value on every evaluation, and measured on
-    // `clamp_f64(to_f64(cycle), 0.0, k)` the cone with the node in it
-    // (reading the number's slot and both constants') cost more per
-    // cycle than the cone without it and the node interpreted. Only the
-    // engines that compile the whole program to native code carry them.
-    let native = matches!(
-        engine,
-        None | Some(crate::Engine::Native(_)) | Some(crate::Engine::PureNative(_))
-    );
+    // The interpreter's native cones read them too: a cone that holds
+    // the node reads its slots from words its state's initialization
+    // bound, never as values per evaluation (`compile::cone`), and an
+    // interpreted node gathers none of them (`PolydatProgram::gathered`).
+    let native = match engine {
+        None | Some(crate::Engine::Native(_)) | Some(crate::Engine::PureNative(_)) => true,
+        Some(crate::Engine::Interpreter(mode)) => mode != crate::JitMode::Off,
+        Some(_) => false,
+    };
     #[cfg(feature = "jit")]
     {
         if native && crate::compile::jit::late_slot_form(node) {

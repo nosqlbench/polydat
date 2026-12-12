@@ -138,6 +138,10 @@ impl PolydatNode for WidenedReads {
         self.inner.jit_constants()
     }
 
+    fn late_template(&self) -> Option<(&dyn PolydatNode, usize)> {
+        self.inner.late_template()
+    }
+
     fn purity(&self) -> Purity {
         self.inner.purity()
     }

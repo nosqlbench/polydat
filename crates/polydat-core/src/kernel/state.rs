@@ -670,6 +670,41 @@ impl PolydatKernel {
             .set_late_state(late);
     }
 
+    /// Bind what reads the slots one late node's initialization wrote
+    /// (`KernelInternals::bind_late`; `slots` holds each `(input,
+    /// word)`, the node's number first): the late node itself holds
+    /// `node` in its binding entry, with scratch of its own, and a
+    /// native cone that reads any of the slots holds their words in
+    /// its own. Neither reads them per evaluation: the interpreter
+    /// gathers only the wires before them (`PolydatProgram::gathered`).
+    pub(crate) fn bind_late(
+        &mut self,
+        slots: &[(usize, u64)],
+        node: &Arc<dyn crate::ast::PolydatNode>,
+    ) {
+        let Some(&(key, id)) = slots.first() else {
+            return;
+        };
+        let program = Arc::clone(&self.program);
+        let core = &mut self.state.core;
+        for (n, wires) in program.wiring.iter().enumerate() {
+            let bound = &wires[program.gathered[n].len()..];
+            if bound.is_empty() {
+                continue;
+            }
+            let Some(scratch) = core.node_scratch.get_mut(n) else {
+                continue;
+            };
+            if program.nodes[n].late_template().is_some() {
+                if matches!(bound[0], crate::kernel::WireSource::Input(i) if i == key) {
+                    crate::library::late::bind_values(scratch, id, Arc::clone(node));
+                }
+            } else {
+                crate::library::late::bind_words(scratch, bound, slots);
+            }
+        }
+    }
+
     /// Attach the parsed AST as live program metadata. Called by
     /// every DSL compile entry point immediately after the
     /// assembler produces the kernel, while the program Arc is
@@ -1144,6 +1179,21 @@ impl PolydatKernel {
         }
         fork.state.core.buffers = self.state.core.buffers.clone();
         fork.state.core.node_clean = self.state.core.node_clean.clone();
+        // The nodes this kernel's initialization bound for its late
+        // values (engines.md §3.7) run in the fork as here: their
+        // number and constants are never read from the inputs.
+        for (n, scratch) in fork.state.core.node_scratch.iter_mut().enumerate() {
+            if self.program.gathered[n].len() == self.program.wiring[n].len() {
+                continue;
+            }
+            for (to, from) in scratch.iter_mut().zip(&self.state.core.node_scratch[n]) {
+                if let (crate::ast::ScratchBuf::Late(to), crate::ast::ScratchBuf::Late(from)) =
+                    (to, from)
+                {
+                    *to = from.clone();
+                }
+            }
+        }
         fork.scope_coords = self.scope_coords.clone();
         fork.write_throughs = self.write_throughs.clone();
         fork.constants_folded = self.constants_folded;

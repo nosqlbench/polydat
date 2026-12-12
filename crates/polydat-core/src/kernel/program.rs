@@ -471,6 +471,16 @@ pub struct PolydatProgram {
     pub(crate) nodes: Vec<Box<dyn PolydatNode>>,
     /// For each node, the wiring of its input ports.
     pub(crate) wiring: Vec<Vec<WireSource>>,
+    /// For each node, the wires the interpreter gathers into values
+    /// when it evaluates the node: its wiring, less the wires it reads
+    /// the slots of a node whose state constants are fixed at
+    /// initialization on last (the stand-in's number and constants, a
+    /// native cone's boundary inputs of them), which are bound when the
+    /// kernel is initialized and never read as values
+    /// ([`Self::set_late_state`]). A list of its own, so the
+    /// interpreter's per-node path indexes one list, as it would the
+    /// wiring.
+    pub(crate) gathered: Vec<Vec<WireSource>>,
     /// All input definitions (coordinates first, then captures).
     input_defs: Vec<InputDef>,
     /// Original source text that produced this program. Arc-shared
@@ -666,9 +676,11 @@ impl PolydatProgram {
         } else {
             coord_count
         };
+        let gathered = wiring.clone();
         Self {
             nodes,
             wiring,
+            gathered,
             input_defs,
             coord_count,
             coord_slots,
@@ -953,8 +965,29 @@ impl PolydatProgram {
         self.late.as_ref()
     }
 
-    /// Record the program's late state constants, before it is shared.
+    /// Record the program's late state constants, before it is shared:
+    /// the wires each node reads the slots their initialization writes
+    /// on last (a late node's number and constants, and a native cone's
+    /// boundary inputs of them) leave what the interpreter gathers
+    /// ([`Self::gathered`]), and are bound when a kernel is initialized.
     pub(crate) fn set_late_state(&mut self, late: crate::kernel::late::LateState) {
+        let bound: std::collections::HashSet<usize> = late
+            .slot_names()
+            .filter_map(|n| self.find_input(n))
+            .collect();
+        self.gathered = self
+            .wiring
+            .iter()
+            .map(|wires| {
+                let own = wires.len()
+                    - wires
+                        .iter()
+                        .rev()
+                        .take_while(|w| matches!(w, WireSource::Input(i) if bound.contains(i)))
+                        .count();
+                wires[..own].to_vec()
+            })
+            .collect();
         self.late = Some(late);
     }
 
@@ -2937,6 +2970,7 @@ impl PolydatProgram {
             }
             self.nodes[i] = const_node;
             self.wiring[i] = Vec::new();
+            self.gathered[i] = Vec::new();
             folded += 1;
         }
 

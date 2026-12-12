@@ -193,7 +193,7 @@ mod jit_impl {
             let crate::ast::ScratchBuf::Slots(buf) = &mut slots[0] else {
                 unreachable!("a cone's scratch is its slot buffer");
             };
-            self.eval_with(buf, members, inputs, outputs)
+            self.eval_with::<false>(buf, members, inputs, &[], &[], outputs)
         }
 
         /// An evaluation without a state's scratch (a node evaluated
@@ -206,7 +206,7 @@ mod jit_impl {
                 .iter()
                 .map(|e| crate::ast::ScratchBuf::new(*e))
                 .collect();
-            self.eval_with(&mut buf, &mut members, inputs, outputs)
+            self.eval_with::<false>(&mut buf, &mut members, inputs, &[], &[], outputs)
         }
     }
 
@@ -223,15 +223,24 @@ mod jit_impl {
         /// interpreter never calls any other cone with one. When a
         /// member's kit answers `None`, the code leaves there and the
         /// cone evaluates its members un-fused too.
-        fn eval_with(
+        ///
+        /// With `LATE`, `inputs` are the boundary inputs before the ones
+        /// the cone reads its late nodes' slots on, and `late` holds the
+        /// words of those, which the state bound when it was initialized
+        /// ([`LateConeNode`]): each is stored into its slot of
+        /// `late_slots`, and none is read as a value.
+        #[inline(always)]
+        fn eval_with<const LATE: bool>(
             &self,
             buf: &mut Vec<u64>,
             members: &mut [crate::ast::ScratchBuf],
             inputs: &[Value],
+            late: &[u64],
+            late_slots: &[usize],
             outputs: &mut [Value],
         ) {
             if self.takes_none && inputs.iter().any(|v| matches!(v, Value::None)) {
-                return self.eval_members(inputs, outputs);
+                return self.eval_members(inputs, late, outputs);
             }
             buf.clear();
             buf.resize(self.total_slots + 1, 0);
@@ -246,6 +255,11 @@ mod jit_impl {
                         self.in_types[i],
                         v.port_type()
                     );
+                }
+            }
+            if LATE {
+                for (&slot, &word) in late_slots.iter().zip(late) {
+                    buf[slot] = word;
                 }
             }
             // Native code names the member it is in before each helper
@@ -266,7 +280,7 @@ mod jit_impl {
                 // the code left there: as for a kit's, below.
                 ConeRun::BareLeaves => {
                     if unsafe { (code_fn)(cp, mp, sc) } != 0 {
-                        return self.eval_members(inputs, outputs);
+                        return self.eval_members(inputs, late, outputs);
                     }
                 }
                 ConeRun::Caught => {
@@ -288,7 +302,7 @@ mod jit_impl {
                         // un-fused, which answers that `None` where it
                         // reaches. Every member is pure, so running the
                         // ones before it again is not seen.
-                        Ok(left) if left != 0 => return self.eval_members(inputs, outputs),
+                        Ok(left) if left != 0 => return self.eval_members(inputs, late, outputs),
                         Ok(_) => {}
                     }
                 }
@@ -325,9 +339,23 @@ mod jit_impl {
         ///
         /// Kept out of line: it runs only while a `None` is in play,
         /// and the native path it is called from runs every cycle.
+        ///
+        /// `late` holds the words of the boundary inputs after `inputs`
+        /// (a [`LateConeNode`]'s), each a number.
         #[cold]
         #[inline(never)]
-        fn eval_members(&self, inputs: &[Value], outputs: &mut [Value]) {
+        fn eval_members(&self, inputs: &[Value], late: &[u64], outputs: &mut [Value]) {
+            let full: Vec<Value>;
+            let inputs = if late.is_empty() {
+                inputs
+            } else {
+                full = inputs
+                    .iter()
+                    .cloned()
+                    .chain(late.iter().map(|&w| Value::U64(w)))
+                    .collect();
+                &full
+            };
             let mut values: Vec<Vec<Value>> = Vec::with_capacity(self.members.len());
             for (m, member) in self.members.iter().enumerate() {
                 // Each member reads a free widening's wire as its port's
@@ -357,6 +385,91 @@ mod jit_impl {
             for (k, (j, p)) in self.out_ports.iter().enumerate() {
                 outputs[k] = values[*j][*p].clone();
             }
+        }
+    }
+
+    /// A native cone that holds a node whose state constants are fixed
+    /// at initialization (engines.md §3.7), which reads that node's
+    /// slots (its number and native constants) on its last boundary
+    /// inputs. The interpreter gathers only the boundary inputs before
+    /// them (`PolydatProgram::gathered`), and the state's
+    /// initialization binds their words into this node's last scratch
+    /// entry (`library::late::bind_words`): an evaluation stores each
+    /// word into its slot and reads none of them as a value. It is its
+    /// cone in every other respect.
+    pub(crate) struct LateConeNode {
+        cone: JitConeNode,
+        /// The slot of each late boundary input, in their order.
+        late_slots: Box<[usize]>,
+    }
+
+    impl PolydatNode for LateConeNode {
+        fn meta(&self) -> &NodeMeta {
+            self.cone.meta()
+        }
+
+        fn fusion_subgraph(&self) -> Option<crate::ast::FusionSubgraph<'_>> {
+            self.cone.fusion_subgraph()
+        }
+
+        fn accepts_none_inputs(&self) -> bool {
+            self.cone.accepts_none_inputs()
+        }
+
+        fn may_answer_none(&self) -> bool {
+            self.cone.may_answer_none()
+        }
+
+        /// The cone's scratch, then the binding entry of the words of
+        /// its late boundary inputs.
+        fn scratch_layout(&self) -> Vec<crate::ast::ScratchElem> {
+            let mut layout = self.cone.scratch_layout();
+            layout.push(crate::ast::ScratchElem::Late);
+            layout
+        }
+
+        /// # Panics
+        ///
+        /// When the words are not bound: a kernel run before it was
+        /// initialized.
+        fn eval_in(
+            &self,
+            scratch: &mut [crate::ast::ScratchBuf],
+            inputs: &[Value],
+            outputs: &mut [Value],
+        ) {
+            let Some((last, rest)) = scratch.split_last_mut() else {
+                unreachable!("a late cone's scratch ends in its binding");
+            };
+            let (slots, members) = rest.split_at_mut(1);
+            let crate::ast::ScratchBuf::Slots(buf) = &mut slots[0] else {
+                unreachable!("a cone's scratch is its slot buffer");
+            };
+            if inputs.len() == self.cone.in_slots.len() {
+                // Every boundary input handed in as a value.
+                return self
+                    .cone
+                    .eval_with::<false>(buf, members, inputs, &[], &[], outputs);
+            }
+            let words = match last {
+                crate::ast::ScratchBuf::Late(crate::ast::LateBinding(Some(bound))) => bound.words(),
+                _ => None,
+            };
+            let Some(words) = words else {
+                panic!(
+                    "{}: the kernel was not initialized, and the nodes its constants fixed at \
+                     initialization build are not bound",
+                    self.cone.meta.name
+                );
+            };
+            self.cone
+                .eval_with::<true>(buf, members, inputs, words, &self.late_slots, outputs)
+        }
+
+        /// An evaluation without a state's scratch, over every boundary
+        /// input as a value.
+        fn eval(&self, inputs: &[Value], outputs: &mut [Value]) {
+            self.cone.eval(inputs, outputs)
         }
     }
 
@@ -475,6 +588,11 @@ mod jit_impl {
         /// the `None` and evaluates its members un-fused, so it reaches
         /// only the members that read it.
         sees_answer: bool,
+        /// How many of the last boundary inputs read the slots of a
+        /// member whose state constants are fixed at initialization (its
+        /// number and native constants), which the state binds when it
+        /// is initialized ([`LateConeNode`]).
+        late_in: usize,
     }
 
     /// Replace eligible cones in `dag` with compiled cone nodes.
@@ -909,6 +1027,10 @@ mod jit_impl {
 
         let mut boundary_in: Vec<WireSource> = Vec::new();
         let mut in_types: Vec<PortType> = Vec::new();
+        // The boundary inputs a member whose state constants are fixed
+        // at initialization reads its slots on (`late_template`), which
+        // go last.
+        let mut late_in: Vec<(WireSource, PortType)> = Vec::new();
         let mut seen_in: HashMap<(u8, usize, usize), usize> = HashMap::new();
         for &m in members {
             let member = nodes[m]
@@ -939,6 +1061,9 @@ mod jit_impl {
                 classify_node_typed(member.as_ref(), &wire_types),
                 JitOp::SlotCall { .. }
             );
+            let late_from = member
+                .late_template()
+                .map_or(usize::MAX, |(_, base)| base.saturating_sub(1));
             for (k, src) in dag.wiring[m].iter().enumerate() {
                 let ty = wire_types[k];
                 // Inside a cone every wire is exactly its port's type.
@@ -990,11 +1115,23 @@ mod jit_impl {
                         &format!("boundary input of type {own:?} is not marshalable"),
                     ));
                 }
-                seen_in.insert(key, boundary_in.len());
-                boundary_in.push(src.clone());
-                in_types.push(own);
+                seen_in.insert(key, boundary_in.len() + late_in.len());
+                if k >= late_from && matches!(src, WireSource::Input(_)) {
+                    late_in.push((src.clone(), own));
+                } else {
+                    boundary_in.push(src.clone());
+                    in_types.push(own);
+                }
             }
         }
+        let late_in = {
+            let n = late_in.len();
+            for (src, ty) in late_in {
+                boundary_in.push(src);
+                in_types.push(ty);
+            }
+            n
+        };
         // `split_by_inputs` cut the component into pieces within the
         // bound.
         debug_assert!(boundary_in.len() <= MAX_CONE_INPUTS);
@@ -1065,6 +1202,7 @@ mod jit_impl {
             boundary_out,
             out_types,
             sees_answer: false,
+            late_in,
         })
     }
 
@@ -1352,7 +1490,12 @@ mod jit_impl {
         let cone_base = new_nodes.len();
         let mut cone_plans: Vec<ConePlan> = Vec::with_capacity(cones.len());
         for (plan, cone) in cones {
-            new_nodes.push(Box::new(cone));
+            if plan.late_in > 0 {
+                let late_slots = cone.in_slots[cone.in_slots.len() - plan.late_in..].into();
+                new_nodes.push(Box::new(LateConeNode { cone, late_slots }));
+            } else {
+                new_nodes.push(Box::new(cone));
+            }
             new_wiring.push(plan.boundary_in.clone());
             cone_plans.push(plan);
         }

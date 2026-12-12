@@ -466,6 +466,14 @@ impl crate::kernel::KernelInternals for PolydatKernel {
     fn set_late_state(&mut self, _: crate::kernel::Seal, late: crate::kernel::late::LateState) {
         PolydatKernel::set_late_state(self, late);
     }
+    fn bind_late(
+        &mut self,
+        _: crate::kernel::Seal,
+        slots: &[(usize, u64)],
+        node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
+    ) {
+        PolydatKernel::bind_late(self, slots, node);
+    }
     /// Only for an output fixed for the kernel's life: a computed output's
     /// buffer holds its last pulled value, which is not the scope's.
     fn folded_value(&self, _: crate::kernel::Seal, name: &str) -> Option<Value> {

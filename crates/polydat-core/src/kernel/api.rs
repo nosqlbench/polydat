@@ -2112,6 +2112,23 @@ pub(crate) mod internals {
         /// Record the program's late state constants, before the program
         /// is shared.
         fn set_late_state(&mut self, _: Seal, late: crate::kernel::late::LateState);
+
+        /// Bind what reads the slots one late node's initialization
+        /// wrote, each `(input, word)` of `slots` with the node's
+        /// number first, to `node`, the node of that number: what an
+        /// engine that never reads those slots per evaluation (the
+        /// interpreter) keeps in a binding entry of the node, or of the
+        /// native cone that holds it, so an evaluation reads neither the
+        /// number nor the constants as values. An engine that reads
+        /// them from its slots binds nothing here.
+        fn bind_late(
+            &mut self,
+            _: Seal,
+            slots: &[(usize, u64)],
+            node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
+        ) {
+            let _ = (slots, node);
+        }
     }
 }
 
