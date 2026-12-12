@@ -617,7 +617,7 @@ fn a_list_literal_is_a_constant_typed_list() {
     );
     refused(
         &with("r := [1, \"a\"]\n"),
-        "holds numbers or strings, not both",
+        "holds numbers, strings or bools, one kind",
     );
     refused(
         "extern v: vec_i8 = [1, 300]\nr := v\n",

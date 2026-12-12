@@ -300,6 +300,8 @@ fn entry_for(value: &Value) -> ScratchBuf {
         Value::VecI16(_) => ScratchBuf::I16(Vec::new()),
         Value::VecI32(_) => ScratchBuf::I32(Vec::new()),
         Value::VecI64(_) => ScratchBuf::I64(Vec::new()),
+        Value::VecU64(_) => ScratchBuf::U64(Vec::new()),
+        Value::VecBool(_) => ScratchBuf::Bool(Vec::new()),
         Value::VecStr(_) => ScratchBuf::VecStr(Vec::new()),
         _ => ScratchBuf::Value(Vec::new()),
     }
@@ -326,6 +328,8 @@ pub(crate) fn fits(ty: PortType, value: &Value) -> bool {
             | (PortType::VecI16, Value::VecI16(_))
             | (PortType::VecI32, Value::VecI32(_))
             | (PortType::VecI64, Value::VecI64(_))
+            | (PortType::VecU64, Value::VecU64(_))
+            | (PortType::VecBool, Value::VecBool(_))
             | (PortType::VecStr, Value::VecStr(_))
             | (PortType::Json, Value::Json(_))
             | (PortType::Ext, Value::Ext(_))
@@ -424,6 +428,8 @@ pub(crate) fn scratch_holds(buf: &ScratchBuf, ty: PortType, value: &Value) -> bo
         | (ScratchBuf::I16(_), Value::VecI16(_))
         | (ScratchBuf::I32(_), Value::VecI32(_))
         | (ScratchBuf::I64(_), Value::VecI64(_))
+        | (ScratchBuf::U64(_), Value::VecU64(_))
+        | (ScratchBuf::Bool(_), Value::VecBool(_))
         | (ScratchBuf::VecStr(_), Value::VecStr(_)) => true,
         (ScratchBuf::Value(_), value) => match ty {
             PortType::Json => matches!(value, Value::Json(_)),

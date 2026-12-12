@@ -69,7 +69,7 @@ fn idx_of(partition: Ext<Partition>) -> u64 {
 /// function spelling of the `partition_count` projection —
 /// pairs with `idx_of` for "i of n" labelling.
 #[polydat::polydat_node(category = Arithmetic)]
-fn count_of(partition: Ext<Partition>) -> u64 {
+fn partition_count_of(partition: Ext<Partition>) -> u64 {
     partition.count
 }
 

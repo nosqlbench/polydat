@@ -146,8 +146,8 @@ how an unset extern of these types reads where nothing keeps a `None`
 mask.
 
 `PortType::scratch_elem()` names the scratch entry a producer of each
-`Ref2` type owns (§3): `Str`, `Bytes`, or `Value` beside the seven
-vector element types and `VecStr`. Generated native code treats a pair as it treats
+`Ref2` type owns (§3): `Str`, `Bytes`, or `Value` beside the nine
+vector element types (the seven lanes, `u64` and `bool`) and `VecStr`. Generated native code treats a pair as it treats
 a vector's: it loads and stores the two slots and passes them to a
 helper; it never dereferences one (S7 belongs to the helper) and never
 compares two pairs for the equality of what they name.

@@ -142,6 +142,26 @@ fn exactly_one_value(body: Value) -> String {
             }
             Value::I64(arc[0] as i64)
         }
+        Value::VecU64(arc) => {
+            if arc.len() != 1 {
+                panic!(
+                    "exactly_one_value: expected unary structure \
+                     (1 row × 1 column), found vec_u64 of length {}",
+                    arc.len()
+                );
+            }
+            Value::U64(arc[0])
+        }
+        Value::VecBool(arc) => {
+            if arc.len() != 1 {
+                panic!(
+                    "exactly_one_value: expected unary structure \
+                     (1 row × 1 column), found vec_bool of length {}",
+                    arc.len()
+                );
+            }
+            Value::Bool(arc[0])
+        }
         Value::VecStr(arc) => {
             if arc.len() != 1 {
                 panic!(

@@ -342,7 +342,7 @@ compile error that says what the name is and which projections it has.
 ### 7.3 Partition value functions
 
 Typed library nodes expose partition values without relying on field syntax:
-`cardinality`, `start_of`, `end_of`, `idx_of`, `count_of`, `at`, `mod_in`,
+`cardinality`, `start_of`, `end_of`, `idx_of`, `partition_count_of`, `at`, `mod_in`,
 `clamp_in`, `random_in`, and `subdivide`. Their signatures and error behavior
 are in the node reference ([nodes.md](../reference/nodes.md), the
 `partition` section).

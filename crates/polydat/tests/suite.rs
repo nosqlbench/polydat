@@ -53,6 +53,8 @@ mod constraint_catalog;
 mod coordinate_puts;
 #[path = "core_with_library.rs"]
 mod core_with_library;
+#[path = "count_and_truth_lists.rs"]
+mod count_and_truth_lists;
 #[path = "cursor_tiers.rs"]
 mod cursor_tiers;
 #[path = "declared_value_readers.rs"]

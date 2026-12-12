@@ -147,8 +147,8 @@ count_step(n: u64, x: f64) -> (n: u64) := {
 // samples are not counted.
 //
 // Example:
-//   n := sample_count_of(source: for i in 0..8, map: to_f64(_))
-sample_count_of(source: for, map: fn(...) -> f64) -> (n: u64) := {
+//   n := count_of(source: for i in 0..8, map: to_f64(_))
+count_of(source: for, map: fn(...) -> f64) -> (n: u64) := {
     n := fold(source, count_step, 0, map: map)
 }
 

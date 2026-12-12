@@ -28,6 +28,7 @@ pub mod exactly_one;
 pub mod fixed;
 pub mod fold;
 pub mod format;
+pub mod function;
 pub mod identity;
 pub mod json;
 pub(crate) mod late;

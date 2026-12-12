@@ -30,16 +30,30 @@
 //! over a `vec_i32` builds `vec_len_i32`. The lane-suffixed forms below
 //! stay callable by name.
 //!
-//! Every family exists for every carrier, `<t>` one of `i8`, `i16`,
-//! `i32`, `i64`, `f16`, `f32` and `f64`: `vec_len_<t>`, `vec_at_<t>`,
-//! `vec_min_<t>`, `vec_max_<t>`, `vec_contains_<t>`, `vec_position_<t>`,
-//! `vec_count_below_<t>`, `vec_intersect_count_<t>`, `vec_set_eq_<t>`
-//! and `vec_eq_<t>`. The carrier is part of the wire's type and polydat
-//! does not silently convert one to another, so each family is one
-//! definition, `list_nodes!`, instantiated per carrier. An element
-//! reads as the carrier's wide scalar, exactly: an integer element as
-//! an `i64` and a float one as an `f64`, so the value a node is asked
-//! about (`x`) is of that type too.
+//! Every family exists for every numeric carrier, `<t>` one of `i8`,
+//! `i16`, `i32`, `i64`, `u64`, `f16`, `f32` and `f64`: `vec_len_<t>`,
+//! `vec_at_<t>`, `vec_min_<t>`, `vec_max_<t>`, `vec_contains_<t>`,
+//! `vec_position_<t>`, `vec_count_below_<t>`, `vec_intersect_count_<t>`,
+//! `vec_set_eq_<t>` and `vec_eq_<t>`. The carrier is part of the wire's
+//! type and polydat does not silently convert one to another, so each
+//! family is one definition, `list_nodes!` (and `ordered_list_nodes!`
+//! for the families that order elements), instantiated per carrier. An
+//! element reads as the carrier's wide scalar, exactly: a signed
+//! integer element as an `i64`, a `u64` element as itself and a float
+//! one as an `f64`, so the value a node is asked about (`x`) is of that
+//! type too.
+//!
+//! A list of truth values (`vec_bool`) has the families that do not
+//! order elements, `<t>` = `bool`: `vec_len_bool`, `vec_at_bool`,
+//! `vec_contains_bool`, `vec_position_bool`, `vec_intersect_count_bool`,
+//! `vec_set_eq_bool` and `vec_eq_bool`, each element a `bool`, and
+//! `vec_count_true_bool` (and `vec_count_true`), how many elements hold,
+//! where a numeric list has `vec_sum`. It has no form of its own of the
+//! families that order elements or add them (`vec_min`, `vec_max`,
+//! `vec_count_below`, `vec_sum`, `vec_mean`, `vec_variance`): a `bool`
+//! list reaches those by its widening to `vec_u64`, each `true` a `1`,
+//! as `min` and `sum` read a `bool` in the `u64` family, the `u64` form
+//! being the first each name lists.
 //!
 //! A question with a yes or no answer answers a `bool`:
 //! `vec_contains_<t>`, `vec_set_eq_<t>` and `vec_eq_<t>`, so each reads
@@ -130,6 +144,38 @@ impl WideScalar for i64 {
     }
 }
 
+impl WideScalar for u64 {
+    fn least(self, other: Self) -> Self {
+        self.min(other)
+    }
+
+    fn greatest(self, other: Self) -> Self {
+        self.max(other)
+    }
+
+    fn set_key(self) -> Option<u64> {
+        Some(self)
+    }
+}
+
+/// A truth value as a list element. polydat orders no truth values, so
+/// no list node instantiates [`WideScalar::least`] or
+/// [`WideScalar::greatest`] over `bool` (`ordered_list_nodes!` names no
+/// `bool` carrier); they answer `false < true` as Rust orders `bool`.
+impl WideScalar for bool {
+    fn least(self, other: Self) -> Self {
+        self & other
+    }
+
+    fn greatest(self, other: Self) -> Self {
+        self | other
+    }
+
+    fn set_key(self) -> Option<u64> {
+        Some(u64::from(self))
+    }
+}
+
 impl WideScalar for f64 {
     fn least(self, other: Self) -> Self {
         match (self.is_nan(), other.is_nan()) {
@@ -199,6 +245,22 @@ macro_rules! float_elem {
 
 float_elem!(f16, f32, f64);
 
+/// A `u64` element: itself, compared by value.
+impl ListElem for u64 {
+    type Wide = u64;
+    fn wide(self) -> u64 {
+        self
+    }
+}
+
+/// A `bool` element: itself.
+impl ListElem for bool {
+    type Wide = bool;
+    fn wide(self) -> bool {
+        self
+    }
+}
+
 /// The element at `i`, or `None` past the end.
 fn at<T: ListElem>(v: &[T], i: u64) -> Option<T::Wide> {
     v.get(usize::try_from(i).ok()?).copied().map(T::wide)
@@ -245,9 +307,9 @@ fn set_eq<T: ListElem>(a: &[T], b: &[T]) -> bool {
     }
 }
 
-/// The list nodes of each carrier `$t`, whose elements read as `$wide`.
-/// Each family is defined here once; the invocation below names the
-/// carriers.
+/// The list nodes of each carrier `$t`, whose elements read as `$wide`,
+/// that do not order elements. Each family is defined here once; the
+/// invocation below names the carriers.
 macro_rules! list_nodes {
     ($($t:ident => $wide:ident),+ $(,)?) => { paste::paste! { $(
         #[doc = "`vec_len_" $t "(v)` — how many elements the list holds."]
@@ -269,24 +331,6 @@ macro_rules! list_nodes {
             at(v, i)
         }
 
-        #[doc = "`vec_min_" $t "(v)` — the smallest element, as an `" $wide "`, or `None` for an empty list, which has no smallest element."]
-        ///
-        /// Over a float list a NaN element is the answer, as IEEE
-        /// 754-2019 `minimum` answers it, and `-0.0` is below `0.0`.
-        #[polydat::polydat_node(category = Arithmetic)]
-        fn [<vec_min_ $t>](v: &[$t]) -> Option<$wide> {
-            least(v)
-        }
-
-        #[doc = "`vec_max_" $t "(v)` — the largest element, as an `" $wide "`, or `None` for an empty list, which has no largest element."]
-        ///
-        /// Over a float list a NaN element is the answer, as IEEE
-        /// 754-2019 `maximum` answers it, and `0.0` is above `-0.0`.
-        #[polydat::polydat_node(category = Arithmetic)]
-        fn [<vec_max_ $t>](v: &[$t]) -> Option<$wide> {
-            greatest(v)
-        }
-
         #[doc = "`vec_contains_" $t "(v, x)` — `true` when an element equals `x`, else `false`."]
         ///
         /// A float element equals `x` as an IEEE number: a NaN equals
@@ -306,18 +350,6 @@ macro_rules! list_nodes {
         #[polydat::polydat_node(category = Comparison)]
         fn [<vec_position_ $t>](v: &[$t], x: $wide) -> u64 {
             position_of(v, x).unwrap_or(v.len()) as u64
-        }
-
-        #[doc = "`vec_count_below_" $t "(v, x)` — how many elements are less than `x`."]
-        ///
-        /// The rank of a record among the matching ones, without
-        /// requiring the list to be sorted or the record to be in it,
-        /// which `vec_position_<t>` both do. A float NaN is below
-        /// nothing and nothing is below it, and `-0.0` is not below
-        /// `0.0`.
-        #[polydat::polydat_node(category = Comparison)]
-        fn [<vec_count_below_ $t>](v: &[$t], x: $wide) -> u64 {
-            count_below(v, x)
         }
 
         #[doc = "`vec_intersect_count_" $t "(a, b)` — how many *distinct* values appear in both lists."]
@@ -365,9 +397,81 @@ list_nodes! {
     i16 => i64,
     i32 => i64,
     i64 => i64,
+    u64 => u64,
     f16 => f64,
     f32 => f64,
     f64 => f64,
+    bool => bool,
+}
+
+/// The list nodes that order elements, of each carrier `$t` whose
+/// elements read as `$wide`: every numeric carrier, and no `bool`,
+/// which polydat does not order.
+macro_rules! ordered_list_nodes {
+    ($($t:ident => $wide:ident),+ $(,)?) => { paste::paste! { $(
+        #[doc = "`vec_min_" $t "(v)` — the smallest element, as an `" $wide "`, or `None` for an empty list, which has no smallest element."]
+        ///
+        /// Over a float list a NaN element is the answer, as IEEE
+        /// 754-2019 `minimum` answers it, and `-0.0` is below `0.0`.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_min_ $t>](v: &[$t]) -> Option<$wide> {
+            least(v)
+        }
+
+        #[doc = "`vec_max_" $t "(v)` — the largest element, as an `" $wide "`, or `None` for an empty list, which has no largest element."]
+        ///
+        /// Over a float list a NaN element is the answer, as IEEE
+        /// 754-2019 `maximum` answers it, and `0.0` is above `-0.0`.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_max_ $t>](v: &[$t]) -> Option<$wide> {
+            greatest(v)
+        }
+
+        #[doc = "`vec_count_below_" $t "(v, x)` — how many elements are less than `x`."]
+        ///
+        /// The rank of a record among the matching ones, without
+        /// requiring the list to be sorted or the record to be in it,
+        /// which `vec_position_<t>` both do. A float NaN is below
+        /// nothing and nothing is below it, and `-0.0` is not below
+        /// `0.0`.
+        #[polydat::polydat_node(category = Comparison)]
+        fn [<vec_count_below_ $t>](v: &[$t], x: $wide) -> u64 {
+            count_below(v, x)
+        }
+
+    )+ } };
+}
+
+ordered_list_nodes! {
+    i8 => i64,
+    i16 => i64,
+    i32 => i64,
+    i64 => i64,
+    u64 => u64,
+    f16 => f64,
+    f32 => f64,
+    f64 => f64,
+}
+
+/// `vec_count_true_bool(v)` — how many elements of a list of truth
+/// values are `true`; `0` for an empty list.
+///
+/// What a `bool` list has where a numeric one has `vec_sum`: a count is
+/// what adding verdicts means, so it reads the list in its own lane and
+/// answers a `u64` that always exists, where `vec_sum` over a
+/// `vec_bool` widens a copy of it to `vec_u64` and answers the `u64`
+/// sum, which may be `None`. The fraction that hold is
+/// `vec_count_true(v)` over `vec_len(v)`.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_count_true_bool(v: &[bool]) -> u64 {
+    v.iter().filter(|&&b| b).count() as u64
+}
+
+polydat::inventory::submit! {
+    Overload::by_lane(
+        "vec_count_true",
+        &[OverloadForm::new(&[PortType::VecBool], "vec_count_true_bool")],
+    )
 }
 
 // ── List reductions ─────────────────────────────────────────────────
@@ -478,6 +582,41 @@ macro_rules! int_sums {
 
 int_sums!(i8, i16, i32, i64);
 
+/// `vec_sum_u64(v)` — the exact sum of the elements, as a `u64`; `0` for
+/// an empty list, and `None` when the sum is above `u64::MAX`.
+///
+/// Exact, never wrapped: a sum that `u64` cannot hold does not exist as
+/// a `u64`, so it is `None` rather than a wrapped number.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_sum_u64(v: &[u64]) -> Option<u64> {
+    v.iter().try_fold(0u64, |sum, &e| sum.checked_add(e))
+}
+
+// `u64` widens to `f64` by rounding, which `f64::from` does not take.
+/// `vec_mean_u64(v)` — the mean of the elements, as an `f64`, by
+/// Welford's algorithm; `None` for an empty list, which has no mean.
+///
+/// The companion of the standard library's `mean_of`; each element
+/// reads as the `f64` nearest it, as `to_f64` reads it.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_mean_u64(v: &[u64]) -> Option<f64> {
+    let (n, mean, _) = welford(v, |e| e as f64);
+    (n > 0).then_some(mean)
+}
+
+/// `vec_variance_u64(v)` — the sample variance of the elements, the sum
+/// of their squared deviations from the mean over one less than their
+/// count, by Welford's algorithm; `None` for a list of fewer than two
+/// elements.
+///
+/// The companion of the standard library's `variance_of`; each element
+/// reads as the `f64` nearest it.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_variance_u64(v: &[u64]) -> Option<f64> {
+    let (n, _, m2) = welford(v, |e| e as f64);
+    (n > 1).then(|| m2 / (n - 1) as f64)
+}
+
 /// The sum of a float carrier, `<t>` one of `f16`, `f32` and `f64`.
 macro_rules! float_sums {
     ($($t:ident),+ $(,)?) => { paste::paste! { $(
@@ -497,13 +636,14 @@ float_sums!(f16, f32, f64);
 /// The overloaded name of a list reduction, `vec_sum` over `vec_sum_i8`
 /// through `vec_sum_f64`, resolved by the lane of its list, as the list
 /// families are ([`list_overload!`]). A list of strings has no
-/// reduction.
+/// reduction, and a list of truth values has `vec_count_true`.
 macro_rules! reduction_overload {
     ($name:literal) => {
         polydat::inventory::submit! {
             Overload::by_lane(
                 $name,
                 &[
+                    OverloadForm::new(&[PortType::VecU64], concat!($name, "_u64")),
                     OverloadForm::new(&[PortType::VecI8], concat!($name, "_i8")),
                     OverloadForm::new(&[PortType::VecI16], concat!($name, "_i16")),
                     OverloadForm::new(&[PortType::VecI32], concat!($name, "_i32")),
@@ -620,14 +760,36 @@ fn vec_eq_str(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
 /// list ([`Overload::by_lane`]): a `vec_i32` builds the `i32` form, so
 /// a list is read in its own lane and never converted to reach a form.
 /// Each form lists its wires; `$rest` gives the wires after the list,
-/// `Elem` standing for the lane's element (`i64`, `f64` or `str`) and
-/// `List` for the list's own type.
+/// `Elem` standing for the lane's element (`i64`, `u64`, `f64`, `bool`
+/// or `str`) and `List` for the list's own type. `ordered` names a
+/// family that orders elements, which has no `bool` form.
 macro_rules! list_overload {
     ($name:literal: $($rest:ident),*) => {
         polydat::inventory::submit! {
             Overload::by_lane(
                 $name,
                 &[
+                    list_overload!(@form $name, u64, VecU64, U64; $($rest),*),
+                    list_overload!(@form $name, i8, VecI8, I64; $($rest),*),
+                    list_overload!(@form $name, i16, VecI16, I64; $($rest),*),
+                    list_overload!(@form $name, i32, VecI32, I64; $($rest),*),
+                    list_overload!(@form $name, i64, VecI64, I64; $($rest),*),
+                    list_overload!(@form $name, f16, VecF16, F64; $($rest),*),
+                    list_overload!(@form $name, f32, VecF32, F64; $($rest),*),
+                    list_overload!(@form $name, f64, VecF64, F64; $($rest),*),
+                    list_overload!(@form $name, bool, VecBool, Bool; $($rest),*),
+                    list_overload!(@form $name, str, VecStr, Str; $($rest),*),
+                ],
+            )
+        }
+    };
+    // A family that orders elements: every lane but `bool`.
+    (ordered $name:literal: $($rest:ident),*) => {
+        polydat::inventory::submit! {
+            Overload::by_lane(
+                $name,
+                &[
+                    list_overload!(@form $name, u64, VecU64, U64; $($rest),*),
                     list_overload!(@form $name, i8, VecI8, I64; $($rest),*),
                     list_overload!(@form $name, i16, VecI16, I64; $($rest),*),
                     list_overload!(@form $name, i32, VecI32, I64; $($rest),*),
@@ -653,11 +815,11 @@ macro_rules! list_overload {
 
 list_overload!("vec_len":);
 list_overload!("vec_at": Index);
-list_overload!("vec_min":);
-list_overload!("vec_max":);
+list_overload!(ordered "vec_min":);
+list_overload!(ordered "vec_max":);
 list_overload!("vec_contains": Elem);
 list_overload!("vec_position": Elem);
-list_overload!("vec_count_below": Elem);
+list_overload!(ordered "vec_count_below": Elem);
 list_overload!("vec_intersect_count": List);
 list_overload!("vec_set_eq": List);
 list_overload!("vec_eq": List);
@@ -698,6 +860,43 @@ fn str_to_vec_i32(s: &str) -> Vec<i32> {
 #[polydat::polydat_node(category = Conversions)]
 fn str_to_vec_i64(s: &str) -> Vec<i64> {
     parse_int_array("str_to_vec_i64", s)
+}
+
+/// `str_to_vec_u64(s)` — a JSON array of non-negative integers as a
+/// `vec_u64` wire. Fails by name on anything that is not a JSON array
+/// of integers in `u64`, a negative one included.
+#[polydat::polydat_node(category = Conversions)]
+fn str_to_vec_u64(s: &str) -> Vec<u64> {
+    parse_array("str_to_vec_u64", s, |j| j.as_u64(), "an integer in u64")
+}
+
+/// `str_to_vec_bool(s)` — a JSON array of `true` and `false` as a
+/// `vec_bool` wire, the text a `vec_bool` is written as. Fails by name
+/// on anything that is not a JSON array of bools: a `0` or a `"true"`
+/// is a mistake in the text, not a verdict.
+#[polydat::polydat_node(category = Conversions)]
+fn str_to_vec_bool(s: &str) -> Vec<bool> {
+    parse_array("str_to_vec_bool", s, |j| j.as_bool(), "a bool")
+}
+
+/// The shared parse of a JSON array whose every element `elem` reads,
+/// or a failure naming the node, the text, and the element that is not
+/// `what`.
+fn parse_array<T>(
+    node: &str,
+    s: &str,
+    elem: impl Fn(&serde_json::Value) -> Option<T>,
+    what: &str,
+) -> Vec<T> {
+    let raw = s.trim();
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("{node}: cannot parse {raw:?} as a JSON array: {e}"));
+    let arr = parsed
+        .as_array()
+        .unwrap_or_else(|| panic!("{node}: parsed JSON is not an array: {raw:?}"));
+    arr.iter()
+        .map(|j| elem(j).unwrap_or_else(|| panic!("{node}: element {j} is not {what} in {raw:?}")))
+        .collect()
 }
 
 /// `str_to_vec_f64(s)` — a JSON array of numbers as a `vec_f64` wire,

@@ -103,6 +103,24 @@ fn const_key(c: &ConstArg) -> String {
     }
 }
 
+/// What the program wrote for the node of `call` bound to `targets`, as a
+/// refusal of one of its inputs names it: the targets, `'p'
+/// (stability_profile)` or `'a, b' (f)`, where each is a name the program
+/// wrote, and otherwise, for a call nested in an expression, written in a
+/// module's body or answering a record within an expression, the call at
+/// its position, `` `stability_profile(…)` at line 2, col 6 ``.
+fn call_label(call: &CallExpr, targets: &[String]) -> String {
+    let written = |name: &String| !name.starts_with("__") && !name.contains("__anon_");
+    if !targets.is_empty() && targets.iter().all(written) {
+        format!("'{}' ({})", targets.join(", "), call.func)
+    } else {
+        format!(
+            "`{}(…)` at line {}, col {}",
+            call.func, call.span.line, call.span.col
+        )
+    }
+}
+
 impl Compiler {
     /// Lower a call of a library node or a module, `call`, to the node
     /// it builds, bound to `targets` (polydat_grammar.md §8).
@@ -143,8 +161,7 @@ impl Compiler {
                 },
             );
         };
-        let single = (targets.len() == 1).then(|| targets[0].as_str());
-        let placed = self.place_call(asm, sig, call, single)?;
+        let placed = self.place_call(asm, sig, call, targets)?;
         if targets.len() > placed.outs.len() {
             let names = placed
                 .outs
@@ -197,7 +214,7 @@ impl Compiler {
     ) -> Result<RecordValue, String> {
         let sig = registry::lookup(&call.func)
             .ok_or_else(|| format!("unknown function: '{}'", call.func))?;
-        let placed = self.place_call(asm, sig, call, None)?;
+        let placed = self.place_call(asm, sig, call, &[])?;
         if placed.outs.len() < 2 {
             return Err(format!(
                 "line {}, col {}: `{}` answers one value, not a record (type_system.md §8)",
@@ -210,8 +227,12 @@ impl Compiler {
     }
 
     /// Lower a call of the library node `sig` to its node, and place it
-    /// (polydat_grammar.md §8). The node of a call with one output is
-    /// named `single` when one is given; any other is named internally.
+    /// (polydat_grammar.md §8). The node of a call with one output bound
+    /// to one of `targets` is named by it; any other is named internally.
+    /// The node is labelled with what the program wrote
+    /// ([`PolydatAssembler::label_call`]): the targets, where the program
+    /// named them, or else the call at its position, so a refusal of one
+    /// of its inputs never names a node the compiler made up.
     ///
     /// A call of a pure node is shared within the scope (type_system.md
     /// §8.6): a call with the same function, the same arguments matched
@@ -249,9 +270,10 @@ impl Compiler {
         asm: &mut PolydatAssembler,
         sig: &'static registry::FuncSig,
         call: &CallExpr,
-        single: Option<&str>,
+        targets: &[String],
     ) -> Result<PlacedCall, String> {
         self.refuse_hole_call(call)?;
+        let single = (targets.len() == 1).then(|| targets[0].as_str());
         let params: Vec<super::call_args::Param<'_>> = sig
             .params
             .iter()
@@ -364,6 +386,22 @@ impl Compiler {
                 let example = sig.params.get(i).map_or("", |p| p.example);
                 let kind =
                     declared.map_or(crate::dsl::registry::ConstKind::State, |p| p.const_kind);
+                // A parameter that takes a function, given one: the
+                // function, compiled with the program
+                // (module_system.md §8).
+                if let Some(fn_type) = sig.params.get(i).and_then(|p| p.function)
+                    && let Some(constant) = self.node_function_argument(
+                        asm,
+                        &call.func,
+                        &param_name(i),
+                        fn_type,
+                        expr,
+                        at,
+                    )?
+                {
+                    const_args.push(constant);
+                    continue;
+                }
                 if let Some((constant, taken)) = self.late_constant(
                     asm,
                     &call.func,
@@ -608,6 +646,7 @@ impl Compiler {
             }
         };
         asm.add_node(&name, node, wire_refs);
+        asm.label_call(&name, call_label(call, targets));
         if named.is_some() {
             self.all_names.push(name.clone());
         }

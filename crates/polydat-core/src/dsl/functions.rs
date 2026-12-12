@@ -146,6 +146,166 @@ impl Compiler {
         ))
     }
 
+    /// The function the constant parameter `param` of the library node
+    /// `func` takes when `expr` is one (module_system.md §8,
+    /// `ParamSpec::function`), compiled with the program, as the constant
+    /// the node is built with: a module or a library node by name, a
+    /// partial application, or a function parameter of an enclosing
+    /// inlining, checked against `fn_type`, the function type the
+    /// parameter declares. `None` when `expr` is no function, a literal
+    /// or a binding of this scope, which the parameter takes as a
+    /// constant.
+    ///
+    /// The function's body is a body program, as a `fold`'s step is
+    /// ([`super::fold`]): its inputs are the function's parameters, its
+    /// output the result, and its filled arguments the constants they
+    /// are when the program is built. Refused, each naming the node, the
+    /// parameter and its type: a function whose shape does not fit the
+    /// type, a filled argument computed per cycle, which a library node
+    /// has no wire for, and a function type whose parameters or result
+    /// are not values.
+    pub(super) fn node_function_argument(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        func: &str,
+        param: &str,
+        fn_type: &str,
+        expr: &Expr,
+        at: Span,
+    ) -> Result<Option<crate::dsl::factory::ConstArg>, String> {
+        let refuse = |what: String| {
+            format!(
+                "line {}, col {}: `{func}`: its parameter `{param}` takes the function type \
+                 {fn_type}, and {what} (module_system.md §8)",
+                at.line, at.col
+            )
+        };
+        let fun = match expr {
+            Expr::Ident(name, _) if self.is_function(name) => None,
+            // A binding of this scope is a value, which the parameter
+            // takes as a constant, whatever library node shares its name.
+            Expr::Ident(name, _) if asm.output_type(name).is_some() => return Ok(None),
+            Expr::Ident(name, span) => match self.function_by_name(name, *span) {
+                Some(Expr::Call(call)) => Some(call),
+                _ => return Ok(None),
+            },
+            Expr::Call(call) if has_hole(call) => Some(call.clone()),
+            _ => return Ok(None),
+        };
+        let declared = {
+            let ty = super::lexer::lex(fn_type)
+                .and_then(super::parser::parse_type)
+                .map_err(|e| format!("`{func}`: the type of `{param}`, {fn_type}: {e}"))?;
+            match super::records::resolve_type(&ty, &|n| self.alias_type(n))
+                .map_err(|e| format!("`{func}`: the type of `{param}`, {fn_type}: {e}"))?
+            {
+                Shape::Function(f) => f,
+                other => {
+                    return Err(format!(
+                        "`{func}`: the type of `{param}`, {fn_type}, is {}, not a function type",
+                        other.described()
+                    ));
+                }
+            }
+        };
+        let fun = match (fun, expr) {
+            (Some(call), _) => self.partial_application(asm, &declared, &call)?,
+            (None, Expr::Ident(name, _)) => self.functions[name].fun.clone(),
+            (None, _) => unreachable!("a function by name or a partial application"),
+        };
+        let fits = (declared.variadic || fun.open.len() == declared.params.len())
+            && declared
+                .params
+                .iter()
+                .zip(&fun.open)
+                .all(|(given, open)| given.reaches(&open.shape))
+            && fun.result.reaches(&declared.result);
+        if !fits {
+            return Err(refuse(format!(
+                "`{}` is {}; a function argument takes the parameter's arguments in order, each \
+                 widening to its open parameter's type, and answers a result that widens to the \
+                 parameter's",
+                fun.text,
+                fun.shape_text()
+            )));
+        }
+        let value_of = |shape: &Shape, role: &str| match shape {
+            Shape::Value(t) if *t != PortType::Dyn => Ok(*t),
+            other => Err(refuse(format!(
+                "its {role} is {}, and a library node calls a function with values and reads a \
+                 value back",
+                other.described()
+            ))),
+        };
+        let mut params: Vec<(String, PortType)> = Vec::new();
+        for (k, shape) in declared.params.iter().enumerate() {
+            params.push((format!("__fn_arg_{k}"), value_of(shape, "parameter")?));
+        }
+        let result = value_of(&declared.result, "result")?;
+
+        // The body: the function applied to the body's inputs, its
+        // filled arguments the constants they are.
+        let mut consts: Vec<(String, String)> = Vec::new();
+        let mut cascade: Vec<(String, PortType)> = Vec::new();
+        let written = CallExpr {
+            func: fun.callee.clone(),
+            args: fun.args.clone(),
+            span: at,
+        };
+        let lifted = self.lift_arguments(asm, &written, &mut consts, &mut cascade, &refuse)?;
+        if !cascade.is_empty() {
+            return Err(refuse(format!(
+                "`{}` fills a parameter with a value computed per cycle; the function is \
+                 compiled with the program, so its filled arguments are constants",
+                fun.text
+            )));
+        }
+        let fun = FnArg {
+            args: lifted.args,
+            ..fun
+        };
+        let values: Vec<Expr> = params
+            .iter()
+            .map(|(name, _)| Expr::Ident(name.clone(), at))
+            .collect();
+        let applied = apply_function(&fun, &values, at);
+        let applied = match &fun.result {
+            Shape::Value(given) if *given != result => Expr::Cast(Box::new(applied), result, at),
+            _ => applied,
+        };
+        let mut src = String::from("input __fn_call: u64\n");
+        for (name, ty) in &params {
+            src.push_str(&format!("extern {name}: {}\n", ty.to_keyword()));
+        }
+        for (name, text) in &consts {
+            src.push_str(&format!("const {name} := {text}\n"));
+        }
+        src.push_str(&format!(
+            "__fn_result := {}\n",
+            super::pprint::pp_expr(&applied)
+        ));
+        let label = format!(
+            "`{}`, the {param} of `{func}` at line {}, col {}",
+            fun.text, at.line, at.col
+        );
+        let body = self
+            .body_source_for(&src, &label, &format!("{label} ({})", self.anon_counter))
+            .map_err(|e| refuse(format!("its body: {e}")))?;
+        let program = body
+            .program_on(crate::Engine::Interpreter(crate::JitMode::Auto))
+            .map_err(|e| refuse(format!("`{}` does not compile: {e}", fun.text)))?;
+        let compiled = crate::library::function::CompiledFunction::new(
+            label,
+            src,
+            params,
+            ("__fn_result".to_string(), result),
+            program,
+        );
+        Ok(Some(crate::dsl::factory::ConstArg::Opaque(
+            std::sync::Arc::new(compiled),
+        )))
+    }
+
     /// Bind the function parameter named `name` (the inlining's name for
     /// it) to `bound`, so the body's calls of it are calls of its
     /// function.
@@ -638,9 +798,10 @@ impl Compiler {
 
     /// The indices among `call`'s arguments of those a function-typed
     /// parameter of its callee takes, when the callee is a formal module
-    /// with one (module_system.md §8). Empty for any other callee, and
-    /// for a call whose arguments do not match, which its compile
-    /// refuses.
+    /// with one, or a library node with a parameter that takes a function
+    /// (`ParamSpec::function`), or `fold` (module_system.md §8). Empty for
+    /// any other callee, and for a call whose arguments do not match,
+    /// which its compile refuses.
     pub(super) fn function_positions(&mut self, call: &CallExpr) -> Vec<usize> {
         // `fold`'s step and map are functions (comprehension_forms.md
         // §9.5.5).
@@ -660,6 +821,49 @@ impl Compiler {
                     [1, 3]
                         .iter()
                         .any(|&p| matched[p].is_some_and(|m| std::ptr::eq(m, e)))
+                })
+                .map(|(i, _)| i)
+                .collect();
+        }
+        // A library node's parameters that take a function
+        // (`ParamSpec::function`).
+        if !self.has_known_module(&call.func)
+            && !self.is_function(&call.func)
+            && let Some(sig) = super::registry::lookup(&call.func)
+            && sig.params.iter().any(|p| p.function.is_some())
+        {
+            let params: Vec<super::call_args::Param<'_>> = sig
+                .params
+                .iter()
+                .map(|p| super::call_args::Param {
+                    name: p.name,
+                    required: false,
+                    default: None,
+                })
+                .collect();
+            let Ok(matched) = super::call_args::match_args(
+                &call.func,
+                call.span,
+                &params,
+                sig.is_variadic(),
+                true,
+                &call.args,
+            ) else {
+                return Vec::new();
+            };
+            return call
+                .args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    let e = arg_expr(a);
+                    matched.iter().enumerate().any(|(p, m)| {
+                        m.is_some_and(|m| std::ptr::eq(m, e))
+                            && sig
+                                .params
+                                .get(p)
+                                .is_some_and(|spec| spec.function.is_some())
+                    })
                 })
                 .map(|(i, _)| i)
                 .collect();

@@ -337,12 +337,13 @@ has settled, and its level. `stability_profile` characterizes a window
 at several scales in one evaluation (issue #2):
 
 ```text
-stability_profile(samples: vec_f64, scales: vec_i64, unit: str = "elements",
-                  timestamps: vec_i64 = [], buckets: u64 = 0, reducer: str = "mean",
+stability_profile(samples: vec_f64, scales: vec_u64, unit: str = "elements",
+                  timestamps: vec_i64 = [], buckets: u64 = 0,
+                  reducer: str | fn(vec_f64) -> f64 = "mean",
                   margin: f64 = 0.05, min_samples: u64 = 4, floor: f64 = 1.0)
-  -> {n: vec_i64, covered: vec_i64, center: vec_f64, mean: vec_f64, stddev: vec_f64,
+  -> {n: vec_u64, covered: vec_u64, center: vec_f64, mean: vec_f64, stddev: vec_f64,
       cv: vec_f64, mad_rel: vec_f64, min: vec_f64, max: vec_f64, range_rel: vec_f64,
-      slope_rel: vec_f64, drift_rel: vec_f64, stable: vec_i8,
+      slope_rel: vec_f64, drift_rel: vec_f64, stable: vec_bool,
       settled_scale: u64, settled_value: f64}
 ```
 
@@ -360,10 +361,17 @@ Every list member is aligned with `scales`, position `i` describing
   one value by `reducer`, and the statistics are taken over those
   values; an empty bucket is skipped, so `n[i]` counts the buckets that
   carried data. With `B = 0` they are taken over the samples, `n[i] =
-  covered[i]`. The reducers are `mean`, `median`, `sum`, `count`, `min`,
-  `max`, `rate` (a bucket's sum over its duration in milliseconds, `ms`
-  only), and the quantiles `pNN` and `pNN.N` from `p0` to `p100`, linear
-  between the two nearest ranks.
+  covered[i]`. The built-in reducers are `mean`, `median`, `sum`,
+  `count`, `min`, `max`, `rate` (a bucket's sum over its duration in
+  milliseconds, `ms` only), and the quantiles `pNN` and `pNN.N` from `p0`
+  to `p100`, linear between the two nearest ranks. `reducer` also takes
+  a function `fn(vec_f64) -> f64` ([module_system.md](module_system.md)
+  §8.2): a module or a library node by name (`reducer: my_mean`,
+  `reducer: vec_max_f64`), or a partial application whose filled
+  arguments are constants (`reducer: scaled_sum(_, 2.0)`), which
+  reduces each bucket's samples; a bucket it answers `None` for is
+  skipped as an empty one is, and a window whose every bucket is skipped
+  has no profile.
 - **Statistics.** With `d = max(|center|, floor)`: `center` is the
   median, `mean`, `stddev` (population), `min` and `max`; `cv = stddev /
   d`; `mad_rel` is the median absolute deviation from `center` over `d`;
@@ -372,9 +380,9 @@ Every list member is aligned with `scales`, position `i` describing
   `drift_rel` is the mean of the last `⌊n/2⌋` values less the mean of
   the first `⌊n/2⌋`, over `d`. One value has no slope and no drift: both
   are 0.
-- **Verdict.** `stable[i]` is `1` when `n[i] >= min_samples`, `cv[i] <=
-  margin` and `|drift_rel[i]| <= margin`, each tested as a spread within
-  `margin · d` as `stability` tests it, and `0` otherwise: the drift
+- **Verdict.** `stable[i]` is `true` when `n[i] >= min_samples`, `cv[i]
+  <= margin` and `|drift_rel[i]| <= margin`, each tested as a spread
+  within `margin · d` as `stability` tests it, and `false` otherwise: the drift
   term keeps a slow ramp from passing on low dispersion alone.
   `settled_scale` is the smallest stable scale and `settled_value` its
   center, and both are `None` when no scale is stable, not `0` and NaN.
@@ -398,9 +406,10 @@ not a positive finite number; and, through the node's rule over the
 inputs the build knows ("Parameter resolution and validation"), `scales`
 that are empty, not above 0 or not ascending, an element scale below
 `buckets`, and with `ms` timestamps that are missing (`port 'timestamps'
-of '<node>' (stability_profile) must be one timestamp per sample when
-unit is "ms", but its source is the constant []: the call has no answer
-for any input`), out of order, or not one per sample. A computed
+of 'p' (stability_profile) must be one timestamp per sample when unit is
+"ms", but its source is the constant []: the call has no answer for any
+input`, for `p := stability_profile(…)`), out of order, or not one per
+sample. A computed
 argument with no answer, and an empty window, make every member `None`.
 
 The example from the issue, per-second samples over the last 15 s to
@@ -411,14 +420,10 @@ profile := stability_profile(xs, [15000, 30000, 60000, 120000, 300000], "ms", ts
 settled := profile.settled_scale > 0
 ```
 
-Two departures from the issue are the type system's: `scales`, `n` and
-`covered` are `vec_i64`, and `stable` is a `vec_i8` of `0` and `1`,
-because polydat has no `vec_u64` or `vec_bool` list carrier. Its
-`settled_*` members may be `None` while the rest have values, which no
-compiled slot can say, so the node runs over typed values on every
+Its `settled_*` members may be `None` while the rest have values, which
+no compiled slot can say, so the node runs over typed values on every
 engine that keeps a `None` (`NotNative::AnswersNone`), and pure native
-fails by its name when no scale settles. A `reducer` that is a function
-(`fn(vec_f64) -> f64`) is not taken yet.
+fails by its name when no scale settles.
 ### Reducers
 
 The standard library's reductions over a comprehension are polydat
@@ -432,7 +437,7 @@ holds only its accumulator:
 
 | Reducer | Answers | For no sample |
 |---|---|---|
-| `sample_count_of(source, map)` | how many samples there are | `0` |
+| `count_of(source, map)` | how many samples there are | `0` |
 | `sum_of(source, map)` | their sum, by Kahan's compensated summation | `0.0` |
 | `mean_of(source, map)` | their mean, by Welford's algorithm | `None` |
 | `variance_of(source, map)` | their sample variance, `m2 / (n - 1)`, by Welford's algorithm | `None` (also for one sample) |
@@ -451,9 +456,9 @@ sample with `has_value(x)`, the one test of absence over a value of any
 type, and each reducer answers `None` with `value_if(cond, value)`,
 which is `value` when `cond` holds and `None` otherwise.
 
-The count is `sample_count_of`, not `count_of`: `count_of` is the
-library node that answers a partition's count of partitions, which a
-module of the standard library does not shadow.
+The count is `count_of`; a partition's count of partitions is the
+library node `partition_count_of`, named for what it counts, so the
+standard library's reducer takes the plain name.
 
 Median, MAD and quantiles are not reducers: they need the window or a
 sketch, so they are nodes over a list.
@@ -461,17 +466,23 @@ sketch, so they are nodes over a list.
 ### List reductions
 
 `vec_sum_<t>`, `vec_mean_<t>` and `vec_variance_<t>` exist for every
-numeric list carrier, `<t>` one of `i8`, `i16`, `i32`, `i64`, `f16`,
-`f32` and `f64`, and `vec_sum`, `vec_mean` and `vec_variance` are their
+numeric list carrier, `<t>` one of `u64`, `i8`, `i16`, `i32`, `i64`,
+`f16`, `f32` and `f64`, and `vec_sum`, `vec_mean` and `vec_variance` are their
 one name, resolved by the list's lane as the list families' are. They
 are the companions of the reducers for data that already is a list (an
 extern list, a dataset column), and run the reducers' arithmetic in the
 list's order, so a list's mean is the one `mean_of` answers over its
 elements:
 
-- `vec_sum_<t>` of an integer carrier is the exact sum as an `i64`,
-  `None` when `i64` does not hold it; of a float carrier, the Kahan sum
-  as an `f64`. An empty list's sum is `0`.
+- `vec_sum_<t>` of a signed integer carrier is the exact sum as an
+  `i64`, `None` when `i64` does not hold it; of `u64`, the exact sum as
+  a `u64`, `None` past `u64::MAX`; of a float carrier, the Kahan sum as
+  an `f64`. An empty list's sum is `0`.
+- A list of truth values has `vec_count_true_bool` (`vec_count_true`),
+  how many hold, a `u64` that always exists: a count is what adding
+  verdicts means. `vec_sum` over a `vec_bool` widens it to `vec_u64`,
+  the first form each reduction lists, and answers the same count as a
+  `u64` that may be `None`.
 - `vec_mean_<t>` is the Welford mean as an `f64`, `None` for an empty
   list.
 - `vec_variance_<t>` is the Welford sample variance as an `f64`, `None`
@@ -491,8 +502,9 @@ which distinguishes `vec_eq_i32` from `vec_set_eq_i32`. None of them has
 a native lowering: each runs its kit on the closure tier and from native
 code.
 
-Every list family exists for every vector carrier, as `vec_eq_<t>`
-does, `<t>` one of `i8`, `i16`, `i32`, `i64`, `f16`, `f32` and `f64`:
+Every list family exists for every numeric vector carrier, as
+`vec_eq_<t>` does, `<t>` one of `u64`, `i8`, `i16`, `i32`, `i64`, `f16`,
+`f32` and `f64`:
 `vec_len_<t>(v)`, `vec_at_<t>(v, i)`, `vec_min_<t>(v)`,
 `vec_max_<t>(v)`, `vec_contains_<t>(v, x)`, `vec_position_<t>(v, x)`,
 `vec_count_below_<t>(v, x)`, `vec_intersect_count_<t>(a, b)` and
@@ -501,12 +513,22 @@ elements, what one holds, the least and the greatest, whether and
 where a value appears, how many are below it, and how two lists
 compare as sets. Whether a value appears (`vec_contains_<t>`) and
 whether two lists hold one set (`vec_set_eq_<t>`) are `bool`s, as
-`vec_eq_<t>` is; a count and a position are `u64`s. An integer element comes out as an `i64` and a float
-one as an `f64`, both exactly, and the value `x` asked about is of that
+`vec_eq_<t>` is; a count and a position are `u64`s. A signed integer
+element comes out as an `i64`, a `u64` element as itself and a float one
+as an `f64`, each exactly, and the value `x` asked about is of that
 type, so two float elements equal as stored compare equal through
 `f64_eq`, which is how a ground-truth audit tests two stored neighbor
 distances for a tie. An integer `x` the carrier cannot hold is in no
 list of it, never wrapped into the carrier's range.
+
+A list of truth values (`vec_bool`) has the families that do not order
+elements, `<t>` = `bool` (`vec_len_bool`, `vec_at_bool`,
+`vec_contains_bool`, `vec_position_bool`, `vec_intersect_count_bool`,
+`vec_set_eq_bool`, `vec_eq_bool`), each element a `bool`, and
+`vec_count_true_bool`, how many hold (List reductions, below). Truth
+values have no order of their own, so `vec_min`, `vec_max` and
+`vec_count_below` reach a `vec_bool` through its widening to `vec_u64`,
+each `true` a `1`, the `u64` form being the first each name lists.
 
 Integer elements compare as integers, and float elements as IEEE
 numbers, as `f64_eq` and `f64_lt` compare them: a NaN equals nothing,
@@ -883,9 +905,11 @@ ConstantInputRefusal>`): once a node's wires are resolved, the
 assembler asks it of the node with the value of each wire input that is
 a compile-time constant, and refuses the call, on every engine and in
 every scope, in the words a port constraint's refusal uses: `port
-'<port>' of '<node>' (<function>) must be <what the refusal says>, but
-its source is the constant <value>: the call has no answer for any
-input`. A wire whose value is known only when the program runs is the
+'<port>' of <call> must be <what the refusal says>, but its source is
+the constant <value>: the call has no answer for any input`, `<call>`
+the binding's target and the function (`'p' (stability_profile)`) or
+the call at its position (`` `stability_profile(…)` at line 2, col 7 ``)
+([graph_compiler.md](graph_compiler.md) §2.3). A wire whose value is known only when the program runs is the
 node's to answer for, as `None` where it has no answer.
 `stability_profile` states its scales' order, its buckets against an
 element scale, and its timestamps against its unit and its samples so
@@ -967,8 +991,9 @@ the kit plans):
 | `Value` | A polymorphic wire whose port type is resolved at construction; with a `Value` return the output type is `SameAsInput`. A `Value` argument a `Value` return does not hand on is an untyped reader (`Port::untyped_reader`): an `f32` or `f16` reaches it widened to `f64` ([Type System](type_system.md) §2.3). |
 | `DeclaredValue` | The same polymorphic wire, handed to the body with the port type the node was built with for it (`derive_support::DeclaredValue`: `value()`, `into_value()`, `declared_type()`, `port_type()`, `to_display_string()`, `to_json_value()`, and a `Debug` form by that type). Its port is never an untyped reader, so the body reads the value as its type carries it, an `f32` as its bit pattern, and decodes it by the declared type: `type_of`, `debug_repr`, `inspect` and the `log_*` nodes. `same_type(...)` may name it, and the first one is what a `Value` return hands on. |
 | `&[DeclaredValue]` | A variadic list of such wires, each element handed to the body with the type of the wire that feeds it (the node keeps the types it was built with, so it has no arity-only constructor). It is the node's only wire argument. `to_json_value()` and `to_display_string()` write a narrow float at its own width: `printf`, `str_concat`, `json_array`, `json_object` and `emit_row`. |
-| `&[T]` (one argument), two `&[T]` arguments | A variadic wire list (`Arity::VariadicWires`), or split halves; element types `u64`, `bool`, `&str`, `String`, `Value`. |
-| `Variadic<'_, i64>`, `Variadic<'_, f64>` | A variadic wire list of signed integers or floats, one `i64` or `f64` port per argument, which the body reads as a slice (`derive_support::Variadic`, `Deref<Target = [T]>`). The wrapper is the spelling because `&[i64]` and `&[f64]` are the `vec_i64` and `vec_f64` vector wires. A compiled step hands the body the slot words themselves, read as the element in place (`derive_support::words_as_i64`, `words_as_f64`), as a `&[u64]` run is the words: no list is built per call, on the closure tier (its `compiled_u64` closure) or in the kit. `min_i64` and `min_f64` are written so. |
+| `&[T]` (one argument), two `&[T]` arguments | A variadic wire list (`Arity::VariadicWires`), or split halves; element types `&str`, `String`, `Value`. |
+| `Variadic<'_, u64>`, `Variadic<'_, bool>`, `Variadic<'_, i64>`, `Variadic<'_, f64>` | A variadic wire list of unsigned or signed integers, truth values or floats, one port per argument, which the body reads as a slice (`derive_support::Variadic`, `Deref<Target = [T]>`). The wrapper is the spelling because `&[u64]`, `&[bool]`, `&[i64]` and `&[f64]` are the `vec_u64`, `vec_bool`, `vec_i64` and `vec_f64` list wires. A compiled step hands a `u64`, `i64` or `f64` body the slot words themselves, read as the element in place (the words, `derive_support::words_as_i64`, `words_as_f64`): no list is built per call, on the closure tier (its `compiled_u64` closure) or in the kit. `sum_u64`, `min_u64`, `min_i64` and `min_f64` are written so. |
+| `#[poly_function("fn(T, …) -> T")] f: Const<&NodeFunction>` | A constant parameter that also takes a function of that type ([module_system.md](module_system.md) §8.2, `ParamSpec::function`): the compiler compiles the function the call passes with the program, and the body calls it, `f.function()` then `CompiledFunction::call(&[args])`; a string literal there is a name (`NodeFunction::name`) the node reads itself. `stability_profile`'s `reducer` is written so. |
 | `Option<T>` | A carrier that may be `None` on the interpreter; a compiled slot never carries `None`, so the closure reads `Some` and the kernel's `None` mask skips the step (see [Compiled By-Reference Slots](compiled_handles.md) §5). |
 | `Ext<T>` | A host-defined value carried opaquely as `Value::Ext`. |
 | `Config<T>` | A carrier declared a configuration wire (`WIRE_COST = Config`). |

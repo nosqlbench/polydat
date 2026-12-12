@@ -76,6 +76,8 @@ exists for the pair (§6.1).
 | `Handle`  | type-erased Arc  | `Value::Handle(Arc<dyn Any + Send + Sync>)` | Datasets, prepared stmts |
 | `VecF32`/`VecF64`/`VecF16` | float lanes | `Value::Vec*(SliceArc<T>)` | Typed slices; native CQL vector binding |
 | `VecI8`/`VecI16`/`VecI32`/`VecI64` | int lanes | `Value::Vec*(SliceArc<T>)` | Complete cranelift lane family (alignment §4) |
+| `VecU64`  | list of `u64`s | `Value::VecU64(SliceArc<u64>)` | The list carrier for counts, ordinals and sizes (§1.7.2); keyword `vec_u64` |
+| `VecBool` | list of truth values | `Value::VecBool(SliceArc<bool>)` | The list carrier for verdicts (§1.7.2); keyword `vec_bool` |
 | `VecStr`  | list of strings | `Value::VecStr(SliceArc<Arc<str>>)` | The list carrier for text (§1.7.1); keyword `vec_str` |
 | `Forms`/`Fragment`/`AdmittedRows` | dataset values | `Value::Dataset(DatasetValue)` | What a vector dataset publishes, as `vectordata`'s types (§1.8); keywords `forms`, `fragment`, `admitted_rows` |
 | `Dyn`     | any type         | the value as it is | An input whose type may vary; a converter in front of its readers applies the catalog ([input_variance.md](input_variance.md)) |
@@ -349,8 +351,8 @@ the lane family alongside the register plane (alignment §4).
 
 ### 1.7.1 A list of strings — `VecStr`
 
-`VecStr` (keyword `vec_str`) is the list carrier for text, the eighth
-list type beside the seven numeric lanes: a column of names a result
+`VecStr` (keyword `vec_str`) is the list carrier for text, beside the
+numeric lanes and the truth lane: a column of names a result
 body holds (`body_column_str`), the labels a host matches against, a
 list a workload writes as text. It is `Value::VecStr(SliceArc<Arc<str>>)`,
 the same typed-slice handle as the lanes, whose elements are shared
@@ -379,6 +381,40 @@ string copied.
   the elements, which are `Arc<str>`s
   ([Compiled By-Reference Slots](compiled_handles.md) §2). Not a narrow
   type: it has its own variant and no range to hold a value to.
+
+### 1.7.2 Lists of counts and of verdicts — `VecU64`, `VecBool`
+
+`VecU64` (keyword `vec_u64`) holds `u64`s, the type a program counts,
+indexes and sizes with, and `VecBool` (keyword `vec_bool`) holds truth
+values, one verdict per element: `stability_profile`'s `n`, `covered`
+and `scales` are `vec_u64`, and its `stable` a `vec_bool`. Each is
+`Value::VecU64(SliceArc<u64>)` or `Value::VecBool(SliceArc<bool>)`, the
+typed-slice handle of the lanes.
+
+- **Lists** — a `vec_u64` has every list family, its element a `u64`
+  (`vec_at_u64` is `None` past the end, `vec_min_u64` and `vec_max_u64`
+  `None` for an empty list), and the reductions: `vec_sum_u64` is exact
+  and `None` past `u64::MAX`, `vec_mean_u64` and `vec_variance_u64` read
+  each element as the `f64` nearest it. A `vec_bool` has the families
+  that do not order elements (`vec_len`, `vec_at`, `vec_contains`,
+  `vec_position`, `vec_intersect_count`, `vec_set_eq`, `vec_eq`) and
+  `vec_count_true`, how many hold; truth values have no order, and a
+  count of verdicts is what adding them means. The families that order
+  or add reach a `vec_bool` through its widening to `vec_u64`, as `min`
+  and `sum` read a `bool` in the `u64` family.
+- **Conversions as their scalars'** — a `vec_bool` widens to every
+  numeric lane as 1 and 0 and a `vec_u64` to `vec_f64` (class A, as
+  `bool → T` and `u64 → f64` are); a `vec_u64` narrows to every other
+  lane and every lane narrows to a `vec_u64`, range-checked per element
+  (class B), so a `vec_u64` and a `vec_i64` are not one another's
+  widening, as `u64` and `i64` are not; a numeric lane reaches a
+  `vec_bool` by each element's truth (nonzero, `-0.0` false, `NaN`
+  true), class B as `x as bool` is. Text and JSON: `[1,2]` and
+  `[true,false]`, both ways (class A out, class B in); bytes: eight
+  little-endian bytes per `u64` and one byte, `0` or `1`, per `bool`.
+- **Literals** — a list literal of integers none negated is a `vec_u64`
+  and one of `bool`s a `vec_bool` where nothing declares its type
+  (polydat_grammar.md §2.5); a declared list type types it as that.
 
 ### 1.8 Type-erased — `Ext` / `Handle`
 
@@ -736,32 +772,34 @@ catalog's own property test enforces both the
 widening invariant and total coverage.
 
 ```
-from╲to  u8  i8 u16 i16 f16 u32 i32 f32 u64 i64 f64 u12 i12  bl str  by  js  vF  vI  vD  vL  vH  vS  v8  vT
-u8        ─   B   A   A   A   A   A   A   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i8        B   ─   B   A   A   B   A   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-u16       B   B   ─   B   B   A   A   A   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i16       B   B   B   ─   B   B   A   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-f16       B   B   B   B   ─   B   B   A   B   B   A   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
-u32       B   B   B   B   B   ─   B   B   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i32       B   B   B   B   B   B   ─   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-f32       B   B   B   B   B   B   B   ─   B   B   A   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
-u64       B   B   B   B   B   B   B   B   ─   B   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i64       B   B   B   B   B   B   B   B   B   ─   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-f64       B   B   B   B   B   B   B   B   B   B   ─   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·
-u12       B   B   B   B   B   B   B   B   B   B   A   ─   B   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-i12       B   B   B   B   B   B   B   B   B   B   A   B   ─   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-bl        A   A   A   A   A   A   A   A   A   A   A   A   A   ─   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·
-str       B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   B   B
-by        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   ─   B   B   B   B   B   B   B   B   ·
-js        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   B   ─   B   B   B   B   B   B   B   B
-vF        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   ─   B   A   B   B   B   B   ·
-vI        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   ─   A   A   B   B   B   ·
-vD        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   B   B   ─   B   B   B   B   ·
-vL        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   B   B   A   ─   B   B   B   ·
-vH        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   A   B   A   B   ─   B   B   ·
-vS        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   B   ─   B   ·
-v8        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   A   A   ─   ·
-vT        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   ·   A   ·   ·   ·   ·   ·   ·   ·   ─
+from╲to  u8  i8 u16 i16 f16 u32 i32 f32 u64 i64 f64 u12 i12  bl str  by  js  vF  vI  vD  vL  vH  vS  v8  vU  vB  vT
+u8        ─   B   A   A   A   A   A   A   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+i8        B   ─   B   A   A   B   A   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+u16       B   B   ─   B   B   A   A   A   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+i16       B   B   B   ─   B   B   A   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+f16       B   B   B   B   ─   B   B   A   B   B   A   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+u32       B   B   B   B   B   ─   B   B   A   A   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+i32       B   B   B   B   B   B   ─   A   B   A   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+f32       B   B   B   B   B   B   B   ─   B   B   A   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+u64       B   B   B   B   B   B   B   B   ─   B   A   A   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+i64       B   B   B   B   B   B   B   B   B   ─   A   B   A   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+f64       B   B   B   B   B   B   B   B   B   B   ─   B   B   B   A   A   B   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+u12       B   B   B   B   B   B   B   B   B   B   A   ─   B   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+i12       B   B   B   B   B   B   B   B   B   B   A   B   ─   B   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+bl        A   A   A   A   A   A   A   A   A   A   A   A   A   ─   A   A   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+str       B   B   B   B   B   B   B   B   B   B   B   B   B   B   ─   B   B   B   B   B   B   B   B   B   B   B   B
+by        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   ─   B   B   B   B   B   B   B   B   B   B   ·
+js        B   B   B   B   B   B   B   B   B   B   B   B   B   B   A   B   ─   B   B   B   B   B   B   B   B   B   B
+vF        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   ─   B   A   B   B   B   B   B   B   ·
+vI        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   ─   A   A   B   B   B   B   B   ·
+vD        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   B   B   ─   B   B   B   B   B   B   ·
+vL        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   B   B   A   ─   B   B   B   B   B   ·
+vH        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   B   A   B   A   B   A   B   ─   B   B   B   B   ·
+vS        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   B   ─   B   B   B   ·
+v8        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   A   A   ─   B   B   ·
+vU        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   B   B   A   B   B   B   B   ─   B   ·
+vB        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   A   A   A   A   A   A   A   A   A   A   ─   ·
+vT        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   A   ·   A   ·   ·   ·   ·   ·   ·   ·   ·   ·   ─
 
   A = always-defined (auto_adapter: intra-graph + boundary)
   B = boundary_adapter only — keeps intra-graph strict: can panic on
@@ -777,7 +815,7 @@ vT        ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   
   ─ = identity (no adapter needed)
   abbrev: u12=U128 i12=I128 bl=Bool by=Bytes js=Json
           vF=VecF32 vI=VecI32 vD=VecF64 vL=VecI64 vH=VecF16 vS=VecI16 v8=VecI8
-          vT=VecStr
+          vU=VecU64 vB=VecBool vT=VecStr
 ```
 
 The grid is **complete**: every meaningful pair has an adapter, and
@@ -1030,10 +1068,10 @@ cannot diverge from the catalog unnoticed. Three properties hold:
   every narrowing, cross-sign cast, `float → int`, and
   `int → narrow-float` outside the class-A pairs above is a class-B
   boundary adapter (range-checked, panics on overflow / non-finite).
-- **Vector lanes total** — all seven lanes inter-convert
-  element-wise (widening lanes class A, narrowing/`float→int`
-  class B), and each serialises to / parses from `Bytes` / `Json` /
-  `Str`.
+- **Vector lanes total** — all nine numeric and truth lanes
+  inter-convert element-wise (widening lanes class A,
+  narrowing/`float→int`/a truth class B, §1.7.2), and each serialises
+  to / parses from `Bytes` / `Json` / `Str`.
 - **A list of strings to and from its text** — `VecStr` converts to
   `Str` and `Json` (class A) and from them (class B), and to and from
   nothing else.

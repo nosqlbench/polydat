@@ -260,10 +260,20 @@ A rule over several of a node's inputs and constants is the node's own
 resolution and validation"): once a node's wires are resolved, the pass
 hands it the value of each wire input that is a compile-time constant,
 followed as above, and a break fails the build in every scope in the
-same words, naming the wire input the node names. `stability_profile(s,
-[8, 4])` is refused as `port 'scales' of '<node>' (stability_profile)
-must be ascending, but its source is the constant [8,4]: the call has
-no answer for any input`. No guard is inserted for such a rule under
+same words, naming the wire input the node names. `p :=
+stability_profile(s, [8, 4])` is refused as `port 'scales' of 'p'
+(stability_profile) must be ascending, but its source is the constant
+[8,4]: the call has no answer for any input`.
+
+Each refusal names the call as the program wrote it: the binding's
+target where the call is a binding's value, `'b' (mod_wire)`, and the
+call at its position otherwise, where the compiler names the node
+itself: a call nested in another (`add(mod_wire(cycle, z), 1)` is
+``port 'divisor' of `mod_wire(…)` at line 3, col 10 …``), a record read
+within an expression (`stability_profile(s, [8, 4]).cv`), and a call in a
+module's body. The compiler labels each node it places so
+(`PolydatAssembler::label_call`); a node a host adds by name is named
+`'name' (function)`. No guard is inserted for such a rule under
 `strict_values`: a value that arrives at cycle time is the node's to
 answer for.
 

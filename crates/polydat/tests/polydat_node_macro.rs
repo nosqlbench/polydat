@@ -782,7 +782,7 @@ fn macro_tuple_return_jit_round_trip() {
     identity = 0u64,
     commutativity = AllCommutative,
 )]
-fn macro_pilot_sum(values: &[u64]) -> u64 {
+fn macro_pilot_sum(values: polydat::derive_support::Variadic<'_, u64>) -> u64 {
     values.iter().fold(0u64, |a, b| a.wrapping_add(*b))
 }
 
@@ -791,7 +791,7 @@ fn macro_pilot_sum(values: &[u64]) -> u64 {
     identity = 1u64,
     commutativity = AllCommutative,
 )]
-fn macro_pilot_product(values: &[u64]) -> u64 {
+fn macro_pilot_product(values: polydat::derive_support::Variadic<'_, u64>) -> u64 {
     values.iter().fold(1u64, |a, b| a.wrapping_mul(*b))
 }
 

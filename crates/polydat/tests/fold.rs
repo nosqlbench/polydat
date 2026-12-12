@@ -157,7 +157,7 @@ fn folds_and_reducers_answer_the_hand_computation() {
          lo := min_of(for i in 0..{{n}}, map: sample)\n\
          hi := max_of(for i in 0..{{n}}, map: sample)\n\
          e := ewma_of(0.25, for i in 0..{{n}}, map: sample)\n\
-         c := sample_count_of(for i in 0..{{n}}, map: sample)\n"
+         c := count_of(for i in 0..{{n}}, map: sample)\n"
     );
     for engine in engines() {
         let mut kern = kernel(&src, engine);
@@ -253,7 +253,7 @@ fn the_step_receives_none_and_the_reducers_skip_it() {
                even(i: u64) -> (x: f64) := {\n    x := value_if(i % 2 == 0, to_f64(i))\n}\n\
                missing(m: u64, x: f64) -> (m: u64) := {\n    m := if(has_value(x), m, m + 1)\n}\n\
                nones := fold(for i in 0..{n}, missing, 0, map: even)\n\
-               count := sample_count_of(for i in 0..{n}, map: even)\n\
+               count := count_of(for i in 0..{n}, map: even)\n\
                mean := mean_of(for i in 0..{n}, map: even)\n\
                var := variance_of(for i in 0..{n}, map: even)\n\
                sum := sum_of(for i in 0..{n}, map: even)\n\
@@ -296,7 +296,7 @@ fn an_empty_source_answers_init() {
         "input cycle: u64\nextern n: u64 = 0\n{SAMPLE}\
          s := fold(for i in 0..{{n}}, f64_add(_, _), 2.5, map: sample)\n\
          w := fold(for i in 0..{{n}}, welford_step, welford(3, 1.5, 0.25), map: sample)\n\
-         count := sample_count_of(for i in 0..{{n}}, map: sample)\n\
+         count := count_of(for i in 0..{{n}}, map: sample)\n\
          sum := sum_of(for i in 0..{{n}}, map: sample)\n\
          mean := mean_of(for i in 0..{{n}}, map: sample)\n\
          lo := min_of(for i in 0..{{n}}, map: sample)\n"

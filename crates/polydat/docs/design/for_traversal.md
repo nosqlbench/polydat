@@ -426,7 +426,7 @@ evaluated by position, the per-tuple body (the map, then the step) is
 one body program, compiled once per engine as a traversal's body is
 (§5.1), and one body kernel, which the evaluating state keeps, runs
 every tuple. The standard library's reducers (`mean_of`, `variance_of`,
-`sum_of`, `sample_count_of`, `min_of`, `max_of`, `ewma_of`) are modules
+`sum_of`, `count_of`, `min_of`, `max_of`, `ewma_of`) are modules
 written with it (library_catalog.md, "Reducers").
 
 ## 4. Compilation

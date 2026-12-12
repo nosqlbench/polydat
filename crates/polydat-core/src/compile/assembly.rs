@@ -66,6 +66,18 @@ struct PendingNode {
     strict_values: Option<bool>,
 }
 
+/// How a refusal of an input of the node `name`, of the function
+/// `func`, names the node: what the program wrote for it, as the DSL
+/// compiler labelled it ([`PolydatAssembler::label_call`]), or else the
+/// node's name and its function, `'r' (mod_wire)`, as a host that adds a
+/// node names it.
+fn sink_shown(labels: &HashMap<String, String>, name: &str, func: &str) -> String {
+    labels
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| format!("'{name}' ({func})"))
+}
+
 /// Errors that can occur during assembly.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -774,6 +786,8 @@ pub(crate) fn ref_copy_kit(ty: PortType) -> Option<crate::ast::CompiledSlotKit> 
                     ScratchBuf::I16(v) => copy_into!(v, i16),
                     ScratchBuf::I32(v) => copy_into!(v, i32),
                     ScratchBuf::I64(v) => copy_into!(v, i64),
+                    ScratchBuf::U64(v) => copy_into!(v, u64),
+                    ScratchBuf::Bool(v) => copy_into!(v, bool),
                     // The elements are shared strings: each is cloned
                     // as its `Arc`, no string copied.
                     ScratchBuf::VecStr(v) => copy_into!(v, std::sync::Arc<str>),
@@ -1004,6 +1018,10 @@ pub struct PolydatAssembler {
     /// node (type_system.md §8.6). The assembler is the scope, so a call
     /// is never shared with one of another program.
     pure_calls: HashMap<crate::dsl::call::CallKey, String>,
+    /// What the program wrote for a node the DSL compiler placed, by the
+    /// node's name ([`Self::label_call`]): how a refusal of one of its
+    /// inputs names it, in place of a name the compiler made up.
+    call_labels: HashMap<String, String>,
 }
 
 /// `(coord_slots, total_slots, steps, named outputs, ref-slot
@@ -1075,7 +1093,19 @@ impl PolydatAssembler {
             resources: crate::resource::ResourceScope::new(),
             folds: None,
             pure_calls: HashMap::new(),
+            call_labels: HashMap::new(),
         }
+    }
+
+    /// Label the node `node` with what the program wrote for it,
+    /// `label`: the binding that names it (`'p' (stability_profile)`),
+    /// or the call itself at its position (`` `stability_profile(…)` at
+    /// line 2, col 6 ``) where the node's name is one the compiler made
+    /// up (a nested call, a module body's, a record a call answers
+    /// within an expression). A refusal of one of the node's inputs
+    /// names it so.
+    pub(crate) fn label_call(&mut self, node: &str, label: String) {
+        self.call_labels.insert(node.to_string(), label);
     }
 
     /// The node an identical pure call placed earlier in this scope
@@ -2919,11 +2949,10 @@ impl PolydatAssembler {
                             ("", ": the call has no answer for any input")
                         };
                         return Err(AssemblyError::Other(format!(
-                            "{head}port '{}' of '{}' ({}) must be {}, but its \
+                            "{head}port '{}' of {} must be {}, but its \
                              source is the constant {value}{detail}{tail}",
                             sink_port.name,
-                            sink.name,
-                            sink.node.meta().name,
+                            sink_shown(&self.call_labels, &sink.name, &sink.node.meta().name),
                             crate::library::assertions::describe_constraint(&constraint),
                         )));
                     }
@@ -3006,10 +3035,9 @@ impl PolydatAssembler {
                     let value = constant(refusal.input)
                         .map_or_else(|| "?".to_string(), |v| v.to_display_string());
                     return Err(AssemblyError::Other(format!(
-                        "port '{port}' of '{}' ({}) must be {}, but its source is the \
+                        "port '{port}' of {} must be {}, but its source is the \
                          constant {value}: the call has no answer for any input",
-                        sink.name,
-                        sink.node.meta().name,
+                        sink_shown(&self.call_labels, &sink.name, &sink.node.meta().name),
                         refusal.must_be,
                     )));
                 }
@@ -3778,6 +3806,23 @@ pub fn auto_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatNode>
         (PortType::VecI64, PortType::Str) => Some(Box::new(C::VecI64ToStr::new())),
         (PortType::VecI16, PortType::Str) => Some(Box::new(C::VecI16ToStr::new())),
         (PortType::VecI8, PortType::Str) => Some(Box::new(C::VecI8ToStr::new())),
+        // ── A `u64` list and a `bool` list (total) ───────────────
+        // As their scalars: `u64 → f64`, and `bool →` every number.
+        (PortType::VecU64, PortType::VecF64) => Some(Box::new(C::VecU64ToVecF64::new())),
+        (PortType::VecU64, PortType::Bytes) => Some(Box::new(C::VecU64ToBytes::new())),
+        (PortType::VecU64, PortType::Json) => Some(Box::new(C::VecU64ToJson::new())),
+        (PortType::VecU64, PortType::Str) => Some(Box::new(C::VecU64ToStr::new())),
+        (PortType::VecBool, PortType::VecU64) => Some(Box::new(C::VecBoolToVecU64::new())),
+        (PortType::VecBool, PortType::VecI64) => Some(Box::new(C::VecBoolToVecI64::new())),
+        (PortType::VecBool, PortType::VecI32) => Some(Box::new(C::VecBoolToVecI32::new())),
+        (PortType::VecBool, PortType::VecI16) => Some(Box::new(C::VecBoolToVecI16::new())),
+        (PortType::VecBool, PortType::VecI8) => Some(Box::new(C::VecBoolToVecI8::new())),
+        (PortType::VecBool, PortType::VecF64) => Some(Box::new(C::VecBoolToVecF64::new())),
+        (PortType::VecBool, PortType::VecF32) => Some(Box::new(C::VecBoolToVecF32::new())),
+        (PortType::VecBool, PortType::VecF16) => Some(Box::new(C::VecBoolToVecF16::new())),
+        (PortType::VecBool, PortType::Bytes) => Some(Box::new(C::VecBoolToBytes::new())),
+        (PortType::VecBool, PortType::Json) => Some(Box::new(C::VecBoolToJson::new())),
+        (PortType::VecBool, PortType::Str) => Some(Box::new(C::VecBoolToStr::new())),
         // ── A list of strings → its text and its JSON (total) ────
         (PortType::VecStr, PortType::Str) => Some(Box::new(P::VecStrToStr::new())),
         (PortType::VecStr, PortType::Json) => Some(Box::new(P::VecStrToJson::new())),
@@ -4122,6 +4167,34 @@ pub fn boundary_adapter(from: PortType, to: PortType) -> Option<Box<dyn PolydatN
         (PortType::Str, PortType::VecF16) => Some(Box::new(C::StrToVecF16::new())),
         (PortType::Str, PortType::VecI16) => Some(Box::new(C::StrToVecI16::new())),
         (PortType::Str, PortType::VecI8) => Some(Box::new(C::StrToVecI8::new())),
+        // ── A `u64` list and a `bool` list (checked / parsed) ────
+        (PortType::VecU64, PortType::VecI64) => Some(Box::new(C::VecU64ToVecI64::new())),
+        (PortType::VecU64, PortType::VecI32) => Some(Box::new(C::VecU64ToVecI32::new())),
+        (PortType::VecU64, PortType::VecI16) => Some(Box::new(C::VecU64ToVecI16::new())),
+        (PortType::VecU64, PortType::VecI8) => Some(Box::new(C::VecU64ToVecI8::new())),
+        (PortType::VecU64, PortType::VecF32) => Some(Box::new(C::VecU64ToVecF32::new())),
+        (PortType::VecU64, PortType::VecF16) => Some(Box::new(C::VecU64ToVecF16::new())),
+        (PortType::VecI64, PortType::VecU64) => Some(Box::new(C::VecI64ToVecU64::new())),
+        (PortType::VecI32, PortType::VecU64) => Some(Box::new(C::VecI32ToVecU64::new())),
+        (PortType::VecI16, PortType::VecU64) => Some(Box::new(C::VecI16ToVecU64::new())),
+        (PortType::VecI8, PortType::VecU64) => Some(Box::new(C::VecI8ToVecU64::new())),
+        (PortType::VecF64, PortType::VecU64) => Some(Box::new(C::VecF64ToVecU64::new())),
+        (PortType::VecF32, PortType::VecU64) => Some(Box::new(C::VecF32ToVecU64::new())),
+        (PortType::VecF16, PortType::VecU64) => Some(Box::new(C::VecF16ToVecU64::new())),
+        (PortType::Bytes, PortType::VecU64) => Some(Box::new(C::BytesToVecU64::new())),
+        (PortType::Json, PortType::VecU64) => Some(Box::new(C::JsonToVecU64::new())),
+        (PortType::Str, PortType::VecU64) => Some(Box::new(C::StrToVecU64::new())),
+        (PortType::VecU64, PortType::VecBool) => Some(Box::new(C::VecU64ToVecBool::new())),
+        (PortType::VecI64, PortType::VecBool) => Some(Box::new(C::VecI64ToVecBool::new())),
+        (PortType::VecI32, PortType::VecBool) => Some(Box::new(C::VecI32ToVecBool::new())),
+        (PortType::VecI16, PortType::VecBool) => Some(Box::new(C::VecI16ToVecBool::new())),
+        (PortType::VecI8, PortType::VecBool) => Some(Box::new(C::VecI8ToVecBool::new())),
+        (PortType::VecF64, PortType::VecBool) => Some(Box::new(C::VecF64ToVecBool::new())),
+        (PortType::VecF32, PortType::VecBool) => Some(Box::new(C::VecF32ToVecBool::new())),
+        (PortType::VecF16, PortType::VecBool) => Some(Box::new(C::VecF16ToVecBool::new())),
+        (PortType::Bytes, PortType::VecBool) => Some(Box::new(C::BytesToVecBool::new())),
+        (PortType::Json, PortType::VecBool) => Some(Box::new(C::JsonToVecBool::new())),
+        (PortType::Str, PortType::VecBool) => Some(Box::new(C::StrToVecBool::new())),
         // ── A list of strings from its text and its JSON (parsers) ─
         (PortType::Str, PortType::VecStr) => Some(Box::new(P::StrToVecStr::new())),
         (PortType::Json, PortType::VecStr) => Some(Box::new(P::JsonToVecStr::new())),

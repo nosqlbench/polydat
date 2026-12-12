@@ -1456,6 +1456,8 @@ fn is_list_keyword(k: &str) -> bool {
                     | PortType::VecI16
                     | PortType::VecI32
                     | PortType::VecI64
+                    | PortType::VecU64
+                    | PortType::VecBool
                     | PortType::VecStr
             )
         )

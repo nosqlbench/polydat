@@ -357,6 +357,29 @@ pub fn parse_expression(tokens: Vec<Token>) -> Result<Expr, String> {
     Ok(expr)
 }
 
+/// Parse one type from `tokens`, the whole of them: a keyword (`u64`,
+/// `vec_f64`), a `type` alias's name, a record type, or a function type
+/// (`fn(vec_f64) -> f64`), as a parameter declares one (type_system.md
+/// §9). A library node's parameter that takes a function names its type
+/// so, and the compiler reads it through this.
+///
+/// Returns an error if the tokens don't form a single complete type, or
+/// if there are trailing tokens after it.
+pub fn parse_type(tokens: Vec<Token>) -> Result<TypeExpr, String> {
+    let mut parser = Parser::new(tokens);
+    let ty = parser.expect_type()?;
+    if !parser.at_eof() {
+        let span = parser.span();
+        return Err(format!(
+            "expected end of type at line {}, col {}, got {}",
+            span.line,
+            span.col,
+            parser.peek()
+        ));
+    }
+    Ok(ty)
+}
+
 /// Parse one statement and append the resulting AST node(s) to
 /// `out`. Most statement kinds map 1-to-1, but the tuple form of
 /// `input (a: u64, b: u64)` desugars into N `InputDecl` statements

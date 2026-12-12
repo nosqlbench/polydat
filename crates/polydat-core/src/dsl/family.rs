@@ -191,6 +191,8 @@ pub(crate) fn widens(from: PortType, to: PortType) -> bool {
                 | PortType::VecF16
                 | PortType::VecF32
                 | PortType::VecF64
+                | PortType::VecU64
+                | PortType::VecBool
         )
     };
     let shapes = (number(from) && number(to) && to != PortType::Bool) || (lane(from) && lane(to));

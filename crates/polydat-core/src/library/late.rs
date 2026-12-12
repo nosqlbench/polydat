@@ -252,6 +252,8 @@ impl LateBound {
     /// The words a native cone's binding holds, one per boundary input
     /// it reads a late node's slot on, in their order; `None` while any
     /// of them is not written: a kernel run before it was initialized.
+    /// Native cones are its only reader, so it exists where they do.
+    #[cfg(feature = "jit")]
     #[inline(always)]
     pub(crate) fn words(&self) -> Option<&[u64]> {
         match &self.run {

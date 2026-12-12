@@ -1,0 +1,5 @@
+error: a parameter that takes a function is `Const<&NodeFunction>` with #[poly_function("fn(T, …) -> T")], the function type it takes; each needs the other
+ --> tests/ui/fail/node_function_needs_its_type.rs:4:14
+  |
+4 | fn f(x: u64, g: polydat::derive_support::Const<&polydat::derive_support::NodeFunction>) -> u64 { let _ = g; x }
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

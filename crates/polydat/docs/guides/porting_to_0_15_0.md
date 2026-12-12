@@ -84,6 +84,8 @@ The release makes one thing true that a host builds on:
 | A member read of a binding that is one value is refused naming what it is (`` `cycle.m` at line 2, col 6: `cycle` is a u64, not a record, so it has no member `m` ``), and an unknown member of a record naming the members it has (`` `p.nope` …: `p` has members `level`, `stable`, and no member `nope` ``), where both were refused as a projection of no cursor (`` `cycle` is not a cursor in this scope, so it has no `m` projection ``) | a tool that matched the projection refusal for these | match the new messages |
 | `_` is a reserved token ([polydat_grammar.md](../design/polydat_grammar.md) §1.2, §8.2), the hole of a partial application (`scale(k: 1.5, x: _)`), so no binding, parameter, module or wire is named `_`, and `_` reads nothing: `` `_` at line 2, col 1 is reserved: it is the hole of a partial application (`m(a: 1, b: _)`), and names nothing; choose another name ``. A name that only begins with it (`_tmp`) is an ordinary name | a program that bound or read a name `_`, such as `(a, _) := f(x)` | rename it: `(a, unused) := f(x)` |
 | `fold` is a form of the language ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5) where no module of the program is named `fold`: a library file's module of that name is no longer called | a program that called a library module named `fold` | define it in the program, or rename it |
+| A list literal of integers none of which is negated is a `vec_u64` where nothing declares its type ([polydat_grammar.md](../design/polydat_grammar.md) §2.5), as an integer literal is a `u64`; with one negated it is a `vec_i64`, as it was. So `const xs := [1, 2, 3]` is a `vec_u64` and `vec_sum([1, 2])` builds `vec_sum_u64` and answers a `u64`, where both were `vec_i64`. A literal where a list type is declared (a port, an extern's default, a typed cell, a module's parameter) takes that type, as before | a program that passed an untyped integer list constant to a `vec_i64` port, now refused as `cannot connect vec_u64 output to vec_i64 input` (no list of one lane widens to the other), or that read the sum of one as an `i64` | write the list in the call, where the port types it, or with one negated element, or declare the slot: `extern xs: vec_i64 = [1, 2, 3]` |
+| The partition node `count_of` is `partition_count_of` ([cursor_partitions.md](../design/cursor_partitions.md) §7.3), named for what it counts; `count_of` is the standard library's reducer of a comprehension's samples (Part 3) | a program that called `count_of(p)` over a partition, now refused as a call of a module whose parameters it does not match | write `partition_count_of(p)` |
 
 ### In Rust
 
@@ -163,6 +165,8 @@ The release makes one thing true that a host builds on:
 | The AST carries function types and holes ([type_system.md](../design/type_system.md) §9, [module_system.md](../design/module_system.md) §8): `ast::TypeDef` holds `ty: TypeExpr`, a `TypeExpr::Record` or a `TypeExpr::Function { params, result }`, where it held `members: Vec<RecordMember>`; `TypeExpr` gained `Function`, `Expr` gained `Hole { alias, span }` (a call's argument only), and `lexer::TokenKind` gained `Underscore` | code that read `TypeDef::members`, and an exhaustive `match` on `TypeExpr`, `Expr` or `TokenKind` | match `TypeExpr::Record(members)` on `ty`; add the arms |
 | Each kernel state holds the node it runs for a node whose state constants are fixed at initialization in a binding entry of its own ([engines.md](../design/engines.md) §3.7): `ScratchElem` gained `Late` and `ScratchBuf` gained `Late(LateBinding)`, with the new opaque `ast::LateBinding` (empty until bound; a clone of a state runs the node it bound). A node's `State` entry is unchanged | an exhaustive `match` on `ScratchElem` or `ScratchBuf` | add the arm; a host node never declares `Late` |
 | `ast::TypeExpr::Function` gained `variadic: bool`, true for `fn(...) -> T` ([type_system.md](../design/type_system.md) §9), whose `params` are empty; the comprehension type `for` is `TypeExpr::Named("for")` | code that builds a `TypeExpr::Function`, or destructures one with every field named | add `variadic: false`, or `..` in the pattern |
+| A `#[polydat_node]` argument `&[u64]` or `&[bool]` is the `vec_u64` or `vec_bool` list wire, uniform with every other lane's `&[T]`; a variadic run of `u64` or `bool` wires is spelled `Variadic<'_, u64>` or `Variadic<'_, bool>` (`derive_support::Variadic`), as `i64` and `f64` runs already were. The body reads it as before, through `Deref<Target = [T]>`, and a run of `u64` wires still reaches a compiled body as the slot words read in place | a node of the host's that declared `values: &[u64]` or `selectors: &[bool]` for a variadic run: it now builds with one list port, and a call with several wires is refused | spell the argument `values: polydat::derive_support::Variadic<'_, u64>` |
+| `PortType`, `Value`, `ScratchElem` and `ScratchBuf` gained the list carriers `VecU64` and `VecBool` ([type_system.md](../design/type_system.md) §1.7) | a `match` over every variant of one of them | add the two arms: `Value::VecU64(SliceArc<u64>)`, `Value::VecBool(SliceArc<bool>)`, `ScratchBuf::U64(Vec<u64>)`, `ScratchBuf::Bool(Vec<bool>)` |
 
 ## Part 2: what changes quietly
 
@@ -259,6 +263,8 @@ The release makes one thing true that a host builds on:
 | A node whose state constants are fixed at initialization costs less per cycle on the interpreter and the closure tier ([engines.md](../design/engines.md) §3.7). The interpreter binds the node into the stand-in's entry when the kernel is initialized and gathers only the node's own wires, where it read the node's number as a value on every evaluation; a node whose native lowering takes its constants from slots joins the native cone of its neighbours through that lowering, the cone storing the number and constants from words its state bound, where it joined through its closure and read them as values per evaluation, under the cone's catch. So `explain` and `Kernel::regions` show the cone reading one more boundary input per native constant, after the others. On the closure tier the stand-in's closure reaches the node's own through the entry, with no type test. Per cycle (`--emit-outputs o`, `instructions:u`, interpreter and closure tier, against the literal): `shuffle`, `cycle_walk`, `hash_range` and `div(cycle, k)` cost about 26 and 44 more, where they cost 157 and 74; `dist_zipf(unit_interval(hash(cycle)), n, 1.1)` 56 and 54, where 270 and 94; `clamp_f64(to_f64(cycle), 0.0, t)` 58 and 44, where 327 and 74. Native and pure native are unchanged, within 2 of the literal, and so is every read with no late constant | a host or a test that matched a late cone's boundary inputs | nothing |
 | An integer range whose bounds are read from the scope (`for i in 0..{n}`, `{lo}..={hi} step 2`) is held by its bounds when a traversal opens, a tile renders or a `fold` folds, as a range of literal bounds was, where its values were listed first: the same tuples in the same order, and three words of memory however long the range ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5) | a `for` or a projection over a long computed range, which holds and costs less at open | nothing |
 | A comprehension inside a module body that reads a parameter through a placeholder (`for i in 0..{n}`) works for an argument the caller wrote as an expression (`m(cycle + 1)`), which is computed once where the module is inlined; it was refused (``reads module input `n` through a placeholder, so the caller must pass a wire for it``). A range with a placeholder bound in a module's producer (`p := for i in 0..{n}`) compiles; it was refused as a generator that does not parse | a module that wrote such a comprehension | nothing |
+| A refusal of a call's input, a port constraint's or a node's rule over its constant inputs ([graph_compiler.md](../design/graph_compiler.md) §2.3), names what the program wrote: the binding's target where the call is a binding's value, `port 'scales' of 'p' (stability_profile) …`, and the call at its position otherwise (a call nested in another, a record read within an expression, a call in a module's body), ``port 'divisor' of `mod_wire(…)` at line 3, col 10 must be non-zero, …``. It named the node the compiler made: `'r__anon_0' (mod_wire)`, `'__m_0_y' (mod_wire)`, `'__destruct_4' (stability_profile)`. A node a host adds by name is named `'name' (function)`, as before | a host or a test that matched the text of such a refusal | match the call's target or its position |
+| A `vec_bool` reaches the list families that order or add elements, which have no `bool` form, by its widening to `vec_u64`, each `true` a `1`, as `min` and `sum` read a `bool` in the `u64` family: `vec_min(b)` is `vec_min_u64` and `vec_sum(b)` is `vec_sum_u64`. Each of `vec_min`, `vec_max`, `vec_count_below`, `vec_sum`, `vec_mean` and `vec_variance` lists its `u64` form first, which a list of no form of its own reaches first | nothing that ran before, since no `vec_bool` existed | read a count of verdicts with `vec_count_true` |
 
 ## Part 3: new capabilities
 
@@ -523,15 +529,20 @@ The release makes one thing true that a host builds on:
   [library_catalog.md](../design/library_catalog.md), "Stability over
   several scales"). `stability_profile(samples, scales, unit =
   "elements", timestamps = [], buckets = 0, reducer = "mean", margin =
-  0.05, min_samples = 4, floor = 1.0)` answers a record of lists aligned
+  0.05, min_samples = 4, floor = 1.0)`, `scales` a `vec_u64`, answers a
+  record of lists aligned
   with `scales` (`n`, `covered`, `center`, `mean`, `stddev`, `cv`,
   `mad_rel`, `min`, `max`, `range_rel`, `slope_rel`, `drift_rel`,
   `stable`) and `settled_scale` and `settled_value`, the smallest stable
-  scale and its center, `None` when no scale is stable. A scale is a
+  scale and its center, `None` when no scale is stable; `n` and
+  `covered` are `vec_u64` and `stable` a `vec_bool`. A scale is a
   trailing window in samples or in milliseconds, its statistics taken
   over the raw samples or over `buckets` equal sub-windows each reduced
   by a built-in reducer (`mean`, `median`, `sum`, `count`, `min`, `max`,
-  `rate`, `pNN`, `pNN.N`), an empty bucket skipped. `stable[i]` holds
+  `rate`, `pNN`, `pNN.N`) or by a function `fn(vec_f64) -> f64` (a
+  module or a library node by name, or a partial application,
+  `reducer: trimmed(_, 0.1)` over a module `trimmed(v: vec_f64, cut: f64) -> (m: f64)`), an empty bucket and one the
+  function answers `None` for skipped. `stable[i]` holds
   when `n[i] >= min_samples`, `cv[i] <= margin` and `|drift_rel[i]| <=
   margin`. It is a pure function of the host's window, linear in it per
   scale, with the median, the MAD and the quantiles by selection. A
@@ -543,9 +554,7 @@ The release makes one thing true that a host builds on:
   from the issue where polydat's conventions decide: `settled_scale` and
   `settled_value` are `None` rather than `0` and NaN, a bad constant is
   a build refusal rather than a warning, and the node keeps no state.
-  The issue's `vec_u64` lists are `vec_i64` and its `stable` is a
-  `vec_i8` of `0` and `1`, since polydat has neither a `vec_u64` nor a
-  `vec_bool` list carrier (Part 4). It runs over typed values on every
+  It runs over typed values on every
   engine that keeps a `None` (its `settled_*` members may be `None`
   alone), and on pure native, which keeps none, it fails by name where
   no scale settles.
@@ -562,9 +571,9 @@ The release makes one thing true that a host builds on:
   = path)]`) refuses a call whose compile-time constant wire inputs,
   with the node's constants, have no answer, as a port constraint does
   for one port ([graph_compiler.md](../design/graph_compiler.md) §2.3),
-  in the same words, `port 'scales' of '<node>' (stability_profile)
-  must be ascending, but its source is the constant [8,4]: the call has
-  no answer for any input`, on every engine and in every scope. The refusal
+  in the same words, `port 'scales' of 'p' (stability_profile) must be
+  ascending, but its source is the constant [8,4]: the call has no
+  answer for any input`, on every engine and in every scope. The refusal
   is `ast::ConstantInputRefusal`. It defaults to refusing nothing.
 - **A tuple member that may be `None` alone.** A `#[polydat_node]`
   tuple may have `Option<T>` members over one-slot carriers, each `None`
@@ -572,23 +581,46 @@ The release makes one thing true that a host builds on:
   no `None`, so the interpreter, the closure tier and native evaluate it
   over typed values, and the kit fails by the node's name on pure native
   where a member is `None`.
+- **Lists of counts and of verdicts: `vec_u64` and `vec_bool`**
+  ([type_system.md](../design/type_system.md) §1.7,
+  [library_catalog.md](../design/library_catalog.md), "Lists"). A
+  `vec_u64` holds `u64`s and a `vec_bool` truth values, on every
+  engine. A `vec_u64` has every list family (`vec_len`, `vec_at`, `None`
+  past the end, `vec_min`, `vec_max`, `vec_contains`, `vec_position`,
+  `vec_count_below`, `vec_intersect_count`, `vec_set_eq`, `vec_eq`) and
+  the reductions, `vec_sum_u64` exact and `None` past `u64::MAX`,
+  `vec_mean_u64` and `vec_variance_u64`; a `vec_bool` has the families
+  that do not order elements and `vec_count_true`, how many hold, which
+  a count of verdicts is rather than a sum. `str_to_vec_u64` and
+  `str_to_vec_bool` read their text (`[1, 2]`, `[true, false]`), which
+  is the text they are written as. They convert as their scalars do: a
+  `vec_bool` widens to every numeric list as 1 and 0, a `vec_u64` to
+  `vec_f64`, each narrows range-checked at a boundary, and a `vec_u64`
+  and a `vec_i64` are not one another's widening. A list literal of
+  `bool`s is a `vec_bool`, refused through 0.14.0, and one of integers
+  none negated a `vec_u64` (Part 1). In Rust, `Value::as_vec_u64`,
+  `Value::as_vec_bool`, and `SlotReader::vec_u64_at` and
+  `SlotReader::vec_bool_at`.
+- **A library node's parameter takes a function**
+  ([module_system.md](../design/module_system.md) §8.2). A constant
+  parameter may take a function as well as its constants: a module or a
+  library node by name, a partial application whose filled arguments
+  are constants, or a module's function parameter passed on, checked
+  against the function type the parameter declares, and refused naming
+  the node, the parameter and its type where its shape does not fit or
+  a filled argument is computed per cycle (``line 6, col 53:
+  `stability_profile`: its parameter `reducer` takes the function type
+  fn(vec_f64) -> f64, and `f64_add` is fn(f64, f64) -> f64; …``). The
+  compiler compiles the function's body with the program, once, and the
+  node calls it with values it computes, on every engine. In Rust, a
+  `#[polydat_node]` declares one as `#[poly_function("fn(vec_f64) ->
+  f64")] f: Const<&NodeFunction>` (`derive_support::NodeFunction`, the
+  function or a name a string literal gives), a hand-made signature
+  with `ParamSpec::takes_function`, and the node calls
+  `NodeFunction::function()`'s `CompiledFunction::call`.
 
 ## Part 4: known issues
 
-- **`stability_profile` takes no function reducer yet.** Its `reducer`
-  is a built-in name; a `fn(vec_f64) -> f64` argument (a module or a
-  partial application, spec Part 6.2) is a follow-up.
-- **`stability_profile`'s lists are `vec_i64` and `vec_i8`.** polydat
-  has no `vec_u64` or `vec_bool` list carrier, so `scales`, `n` and
-  `covered` are `vec_i64`, and `stable` is a `vec_i8` of `0` and `1`
-  where the spec asks for `vec_bool`. A program reads a verdict with
-  `vec_at_i8(p.stable, i) == 1`. Adding the two carriers is a change to
-  the type system and every engine's list handling, not to this node.
-- **A refusal of a record-valued call names its node internally.** A
-  call with several outputs is a node the compiler names
-  (`__destruct_4`), so `port 'scales' of '__destruct_4'
-  (stability_profile) …` names it so, where a call with one output names
-  its binding.
 - **`fold` over a comprehension**
   ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5,
   [for_traversal.md](../design/for_traversal.md) §3.7,
@@ -610,7 +642,7 @@ The release makes one thing true that a host builds on:
 - **Reducers and list reductions**
   ([library_catalog.md](../design/library_catalog.md), "Reducers", "List
   reductions"). The standard library's `reducers.polydat` holds
-  `sample_count_of`, `sum_of` (Kahan), `mean_of`, `variance_of`
+  `count_of`, `sum_of` (Kahan), `mean_of`, `variance_of`
   (Welford), `min_of`, `max_of` and `ewma_of(alpha, …)`, each
   `(source, map)` and skipping a `None` sample, with their steps and
   accumulator types (`type Welford`, `welford_init()`, `welford_step`,

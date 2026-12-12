@@ -44,6 +44,8 @@ pub fn iteration_interior(v: &crate::ast::Value) -> Option<Vec<crate::ast::Value
         Value::VecI64(s) => Some(s.as_slice().iter().map(|x| Value::I64(*x)).collect()),
         Value::VecI16(s) => Some(s.as_slice().iter().map(|x| Value::I64(*x as i64)).collect()),
         Value::VecI8(s) => Some(s.as_slice().iter().map(|x| Value::I64(*x as i64)).collect()),
+        Value::VecU64(s) => Some(s.as_slice().iter().map(|x| Value::U64(*x)).collect()),
+        Value::VecBool(s) => Some(s.as_slice().iter().map(|x| Value::Bool(*x)).collect()),
         // A list of strings peels to its strings, each shared with the
         // list rather than copied.
         Value::VecStr(s) => Some(s.as_slice().iter().cloned().map(Value::Str).collect()),

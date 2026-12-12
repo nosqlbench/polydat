@@ -413,14 +413,14 @@ fn mixed_radix_validate(
 /// JIT level: P3 (unrolled chain, `JitOp::VariadicSum`; likewise
 /// product).
 #[polydat::polydat_node(category = Variadic, identity = 0u64, commutativity = AllCommutative)]
-fn sum_u64(values: &[u64]) -> u64 {
+fn sum_u64(values: polydat::derive_support::Variadic<'_, u64>) -> u64 {
     values.iter().fold(0u64, |a, b| a.wrapping_add(*b))
 }
 
 /// The wrapping product of one or more `u64` inputs: the form of
 /// `product` over unsigned integers and `bool`s.
 #[polydat::polydat_node(category = Variadic, identity = 1u64, commutativity = AllCommutative)]
-fn product_u64(values: &[u64]) -> u64 {
+fn product_u64(values: polydat::derive_support::Variadic<'_, u64>) -> u64 {
     values.iter().fold(1u64, |a, b| a.wrapping_mul(*b))
 }
 
@@ -462,7 +462,7 @@ fn product_f64(values: polydat::derive_support::Variadic<'_, f64>) -> f64 {
 /// exist, so `min()` is refused when the program is built
 /// (`variadic_min = 1`).
 #[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
-fn min_u64(values: &[u64]) -> u64 {
+fn min_u64(values: polydat::derive_support::Variadic<'_, u64>) -> u64 {
     values.iter().copied().fold(u64::MAX, std::cmp::min)
 }
 
@@ -471,7 +471,7 @@ fn min_u64(values: &[u64]) -> u64 {
 /// exist, so `max()` is refused when the program is built
 /// (`variadic_min = 1`).
 #[polydat::polydat_node(category = Variadic, variadic_min = 1, commutativity = AllCommutative)]
-fn max_u64(values: &[u64]) -> u64 {
+fn max_u64(values: polydat::derive_support::Variadic<'_, u64>) -> u64 {
     values.iter().copied().fold(0u64, std::cmp::max)
 }
 

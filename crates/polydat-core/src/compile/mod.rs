@@ -122,6 +122,20 @@ macro_rules! ref_readers {
                 other => panic!("slot {slot} is not i32-lane scratch: {other:?}"),
             }
         }
+        /// Borrow a `vec_u64` output's current contents.
+        pub(crate) fn read_vec_u64(&self, slot: usize) -> &[u64] {
+            match self.core.ref_entry(slot) {
+                crate::ast::ScratchBuf::U64(v) => v,
+                other => panic!("slot {slot} is not u64-lane scratch: {other:?}"),
+            }
+        }
+        /// Borrow a `vec_bool` output's current contents.
+        pub(crate) fn read_vec_bool(&self, slot: usize) -> &[bool] {
+            match self.core.ref_entry(slot) {
+                crate::ast::ScratchBuf::Bool(v) => v,
+                other => panic!("slot {slot} is not bool-lane scratch: {other:?}"),
+            }
+        }
         /// Borrow a `vec_i64` output's current contents.
         pub(crate) fn read_vec_i64(&self, slot: usize) -> &[i64] {
             match self.core.ref_entry(slot) {
@@ -906,6 +920,10 @@ pub trait SlotKernel: crate::kernel::Kernel {
     fn read_vec_i32(&self, _: crate::kernel::Seal, slot: usize) -> &[i32];
     /// Borrow the `vec_i64` scratch of `slot`. Sealed.
     fn read_vec_i64(&self, _: crate::kernel::Seal, slot: usize) -> &[i64];
+    /// Borrow the `vec_u64` scratch of `slot`. Sealed.
+    fn read_vec_u64(&self, _: crate::kernel::Seal, slot: usize) -> &[u64];
+    /// Borrow the `vec_bool` scratch of `slot`. Sealed.
+    fn read_vec_bool(&self, _: crate::kernel::Seal, slot: usize) -> &[bool];
     /// Borrow the `vec_str` scratch of `slot`. Sealed.
     fn read_vec_str(&self, _: crate::kernel::Seal, slot: usize) -> &[std::sync::Arc<str>];
 
@@ -1171,6 +1189,18 @@ impl<K: HeldSlotKernel> SlotReader<K> {
             .slot_kernel_ref()
             .read_vec_i64(crate::kernel::SEAL, self.slots[position])
     }
+    /// Borrow the `vec_u64` output at `position`'s current contents.
+    pub fn vec_u64_at(&self, position: usize) -> &[u64] {
+        self.kernel
+            .slot_kernel_ref()
+            .read_vec_u64(crate::kernel::SEAL, self.slots[position])
+    }
+    /// Borrow the `vec_bool` output at `position`'s current contents.
+    pub fn vec_bool_at(&self, position: usize) -> &[bool] {
+        self.kernel
+            .slot_kernel_ref()
+            .read_vec_bool(crate::kernel::SEAL, self.slots[position])
+    }
     /// Borrow the `vec_str` output at `position`'s current contents:
     /// its strings, each shared with the step's scratch.
     pub fn vec_str_at(&self, position: usize) -> &[std::sync::Arc<str>] {
@@ -1270,6 +1300,12 @@ macro_rules! impl_slot_kernel {
             }
             fn read_vec_i64(&self, _: crate::kernel::Seal, slot: usize) -> &[i64] {
                 $ty::read_vec_i64(self, slot)
+            }
+            fn read_vec_u64(&self, _: crate::kernel::Seal, slot: usize) -> &[u64] {
+                $ty::read_vec_u64(self, slot)
+            }
+            fn read_vec_bool(&self, _: crate::kernel::Seal, slot: usize) -> &[bool] {
+                $ty::read_vec_bool(self, slot)
             }
             fn read_vec_str(&self, _: crate::kernel::Seal, slot: usize) -> &[std::sync::Arc<str>] {
                 $ty::read_vec_str(self, slot)

@@ -4361,13 +4361,23 @@ mod tests {
     #[test]
     fn array_literal_binding_is_a_constant_typed_list() {
         // A list literal is a constant list of its elements' type
-        // (polydat_grammar.md §2.5): integers a `vec_i64`, a float among
-        // them a `vec_f64`, strings a `vec_str`.
-        let kernel = compile_interpreter("input cycle: u64\nconst eh_values := [1, 2, 3]\nconst f := [1, 2.5]\nconst s := [\"a\", \"b\"]\nout := cycle", &CompileOptions::default())
+        // (polydat_grammar.md §2.5): integers a `vec_u64`, or a
+        // `vec_i64` with one negated, as an integer literal is a `u64`
+        // and a negated one an `i64`; a float among them a `vec_f64`;
+        // bools a `vec_bool`; strings a `vec_str`.
+        let kernel = compile_interpreter("input cycle: u64\nconst eh_values := [1, 2, 3]\nconst signed := [1, -2]\nconst f := [1, 2.5]\nconst b := [true, false]\nconst s := [\"a\", \"b\"]\nout := cycle", &CompileOptions::default())
         .expect("list literals compile");
         match kernel.get_constant("eh_values") {
-            Some(crate::ast::Value::VecI64(v)) => assert_eq!(v.as_slice(), &[1, 2, 3]),
-            other => panic!("expected a vec_i64 [1, 2, 3], got {other:?}"),
+            Some(crate::ast::Value::VecU64(v)) => assert_eq!(v.as_slice(), &[1, 2, 3]),
+            other => panic!("expected a vec_u64 [1, 2, 3], got {other:?}"),
+        }
+        match kernel.get_constant("signed") {
+            Some(crate::ast::Value::VecI64(v)) => assert_eq!(v.as_slice(), &[1, -2]),
+            other => panic!("expected a vec_i64 [1, -2], got {other:?}"),
+        }
+        match kernel.get_constant("b") {
+            Some(crate::ast::Value::VecBool(v)) => assert_eq!(v.as_slice(), &[true, false]),
+            other => panic!("expected a vec_bool [true, false], got {other:?}"),
         }
         match kernel.get_constant("f") {
             Some(crate::ast::Value::VecF64(v)) => assert_eq!(v.as_slice(), &[1.0, 2.5]),

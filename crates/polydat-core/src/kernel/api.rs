@@ -463,6 +463,8 @@ impl std::fmt::Display for WriteError {
                         | PortType::VecF16
                         | PortType::VecI16
                         | PortType::VecI8
+                        | PortType::VecU64
+                        | PortType::VecBool
                         | PortType::VecStr
                 );
                 if vector && expected.numeric_domain().is_some() {

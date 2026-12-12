@@ -1080,7 +1080,7 @@ fn a_cursor_with_no_over_clause_has_one_partition_on_every_engine() {
         "input cycle: u64\ncursor rows = range(5, 25)\n\
          for p in rows.partitions {\n  cursor part = range(5, 25) over p\n  \
          row := part.ordinal\n  s := start_of(p)\n  e := end_of(p)\n  \
-         n := count_of(p)\n}\n",
+         n := partition_count_of(p)\n}\n",
     );
     for engine in run_engines() {
         let (got, stderr) = traverse_on(

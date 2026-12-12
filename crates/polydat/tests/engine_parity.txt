@@ -61,7 +61,6 @@ const_f64	ok	ok	ok	ok
 const_str	ok	ok	ok	ok
 const_u64	ok	ok	ok	ok
 cos	ok	ok	ok	ok
-count_of	ok	ok	ok	ok
 counter	ok	ok	ok	ok
 csv_field	ok	ok	ok	ok
 csv_row	ok	ok	ok	ok
@@ -200,6 +199,7 @@ one_of	ok	ok	ok	ok
 one_of_weighted	ok	ok	ok	ok
 partition_at	ok	ok	ok	ok
 partition_count	ok	ok	ok	ok
+partition_count_of	ok	ok	ok	ok
 partitions	ok	ok	ok	ok
 pattern_match	ok	ok	ok	ok
 pcg	ok	ok	ok	ok
@@ -296,11 +296,13 @@ str_lt	ok	ok	ok	ok
 str_ne	ok	ok	ok	ok
 str_to_json	ok	ok	ok	ok
 str_to_u64	ok	ok	ok	ok
+str_to_vec_bool	ok	ok	ok	ok
 str_to_vec_f32	ok	ok	ok	ok
 str_to_vec_f64	ok	ok	ok	ok
 str_to_vec_i32	ok	ok	ok	ok
 str_to_vec_i64	ok	ok	ok	ok
 str_to_vec_str	ok	ok	ok	ok
+str_to_vec_u64	ok	ok	ok	ok
 str_upper	ok	ok	ok	ok
 streamer	ok	ok	ok	ok
 subdivide	ok	ok	ok	ok
@@ -348,6 +350,7 @@ url_encode	ok	ok	ok	ok
 value_if	ok	ok	ok	ok
 vec_add_f32	ok	ok	ok	ok
 vec_add_f64	ok	ok	ok	ok
+vec_at_bool	ok	ok	ok	ok
 vec_at_f16	ok	ok	ok	ok
 vec_at_f32	ok	ok	ok	ok
 vec_at_f64	ok	ok	ok	ok
@@ -356,6 +359,8 @@ vec_at_i32	ok	ok	ok	ok
 vec_at_i64	ok	ok	ok	ok
 vec_at_i8	ok	ok	ok	ok
 vec_at_str	ok	ok	ok	ok
+vec_at_u64	ok	ok	ok	ok
+vec_contains_bool	ok	ok	ok	ok
 vec_contains_f16	ok	ok	ok	ok
 vec_contains_f32	ok	ok	ok	ok
 vec_contains_f64	ok	ok	ok	ok
@@ -364,6 +369,7 @@ vec_contains_i32	ok	ok	ok	ok
 vec_contains_i64	ok	ok	ok	ok
 vec_contains_i8	ok	ok	ok	ok
 vec_contains_str	ok	ok	ok	ok
+vec_contains_u64	ok	ok	ok	ok
 vec_cosine_f32	ok	ok	ok	ok
 vec_cosine_f64	ok	ok	ok	ok
 vec_count_below_f16	ok	ok	ok	ok
@@ -374,10 +380,13 @@ vec_count_below_i32	ok	ok	ok	ok
 vec_count_below_i64	ok	ok	ok	ok
 vec_count_below_i8	ok	ok	ok	ok
 vec_count_below_str	ok	ok	ok	ok
+vec_count_below_u64	ok	ok	ok	ok
+vec_count_true_bool	ok	ok	ok	ok
 vec_distance_f32	ok	ok	ok	ok
 vec_distance_f64	ok	ok	ok	ok
 vec_dot_f32	ok	ok	ok	ok
 vec_dot_f64	ok	ok	ok	ok
+vec_eq_bool	ok	ok	ok	ok
 vec_eq_f16	ok	ok	ok	ok
 vec_eq_f32	ok	ok	ok	ok
 vec_eq_f64	ok	ok	ok	ok
@@ -386,6 +395,8 @@ vec_eq_i32	ok	ok	ok	ok
 vec_eq_i64	ok	ok	ok	ok
 vec_eq_i8	ok	ok	ok	ok
 vec_eq_str	ok	ok	ok	ok
+vec_eq_u64	ok	ok	ok	ok
+vec_intersect_count_bool	ok	ok	ok	ok
 vec_intersect_count_f16	ok	ok	ok	ok
 vec_intersect_count_f32	ok	ok	ok	ok
 vec_intersect_count_f64	ok	ok	ok	ok
@@ -394,8 +405,10 @@ vec_intersect_count_i32	ok	ok	ok	ok
 vec_intersect_count_i64	ok	ok	ok	ok
 vec_intersect_count_i8	ok	ok	ok	ok
 vec_intersect_count_str	ok	ok	ok	ok
+vec_intersect_count_u64	ok	ok	ok	ok
 vec_l2_f32	ok	ok	ok	ok
 vec_l2_f64	ok	ok	ok	ok
+vec_len_bool	ok	ok	ok	ok
 vec_len_f16	ok	ok	ok	ok
 vec_len_f32	ok	ok	ok	ok
 vec_len_f64	ok	ok	ok	ok
@@ -404,6 +417,7 @@ vec_len_i32	ok	ok	ok	ok
 vec_len_i64	ok	ok	ok	ok
 vec_len_i8	ok	ok	ok	ok
 vec_len_str	ok	ok	ok	ok
+vec_len_u64	ok	ok	ok	ok
 vec_max_f16	ok	ok	ok	ok
 vec_max_f32	ok	ok	ok	ok
 vec_max_f64	ok	ok	ok	ok
@@ -412,6 +426,7 @@ vec_max_i32	ok	ok	ok	ok
 vec_max_i64	ok	ok	ok	ok
 vec_max_i8	ok	ok	ok	ok
 vec_max_str	ok	ok	ok	ok
+vec_max_u64	ok	ok	ok	ok
 vec_mean_f16	ok	ok	ok	ok
 vec_mean_f32	ok	ok	ok	ok
 vec_mean_f64	ok	ok	ok	ok
@@ -419,6 +434,7 @@ vec_mean_i16	ok	ok	ok	ok
 vec_mean_i32	ok	ok	ok	ok
 vec_mean_i64	ok	ok	ok	ok
 vec_mean_i8	ok	ok	ok	ok
+vec_mean_u64	ok	ok	ok	ok
 vec_min_f16	ok	ok	ok	ok
 vec_min_f32	ok	ok	ok	ok
 vec_min_f64	ok	ok	ok	ok
@@ -427,8 +443,10 @@ vec_min_i32	ok	ok	ok	ok
 vec_min_i64	ok	ok	ok	ok
 vec_min_i8	ok	ok	ok	ok
 vec_min_str	ok	ok	ok	ok
+vec_min_u64	ok	ok	ok	ok
 vec_norm_f32	ok	ok	ok	ok
 vec_norm_f64	ok	ok	ok	ok
+vec_position_bool	ok	ok	ok	ok
 vec_position_f16	ok	ok	ok	ok
 vec_position_f32	ok	ok	ok	ok
 vec_position_f64	ok	ok	ok	ok
@@ -437,8 +455,10 @@ vec_position_i32	ok	ok	ok	ok
 vec_position_i64	ok	ok	ok	ok
 vec_position_i8	ok	ok	ok	ok
 vec_position_str	ok	ok	ok	ok
+vec_position_u64	ok	ok	ok	ok
 vec_scale_f32	ok	ok	ok	ok
 vec_scale_f64	ok	ok	ok	ok
+vec_set_eq_bool	ok	ok	ok	ok
 vec_set_eq_f16	ok	ok	ok	ok
 vec_set_eq_f32	ok	ok	ok	ok
 vec_set_eq_f64	ok	ok	ok	ok
@@ -447,6 +467,7 @@ vec_set_eq_i32	ok	ok	ok	ok
 vec_set_eq_i64	ok	ok	ok	ok
 vec_set_eq_i8	ok	ok	ok	ok
 vec_set_eq_str	ok	ok	ok	ok
+vec_set_eq_u64	ok	ok	ok	ok
 vec_sum_f16	ok	ok	ok	ok
 vec_sum_f32	ok	ok	ok	ok
 vec_sum_f64	ok	ok	ok	ok
@@ -454,6 +475,7 @@ vec_sum_i16	ok	ok	ok	ok
 vec_sum_i32	ok	ok	ok	ok
 vec_sum_i64	ok	ok	ok	ok
 vec_sum_i8	ok	ok	ok	ok
+vec_sum_u64	ok	ok	ok	ok
 vec_to_reg_f32	ok	ok	ok	ok
 vec_variance_f16	ok	ok	ok	ok
 vec_variance_f32	ok	ok	ok	ok
@@ -462,6 +484,7 @@ vec_variance_i16	ok	ok	ok	ok
 vec_variance_i32	ok	ok	ok	ok
 vec_variance_i64	ok	ok	ok	ok
 vec_variance_i8	ok	ok	ok	ok
+vec_variance_u64	ok	ok	ok	ok
 weighted_pick	ok	ok	ok	ok
 weighted_strings	ok	ok	ok	ok
 weighted_u64	ok	ok	ok	ok

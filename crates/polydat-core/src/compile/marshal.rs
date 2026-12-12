@@ -38,6 +38,8 @@ pub(crate) fn borrow_pair(v: &Value) -> Option<(u64, u64)> {
         Value::VecI16(v) => slice_pair(v.as_slice()),
         Value::VecI32(v) => slice_pair(v.as_slice()),
         Value::VecI64(v) => slice_pair(v.as_slice()),
+        Value::VecU64(v) => slice_pair(v.as_slice()),
+        Value::VecBool(v) => slice_pair(v.as_slice()),
         Value::VecStr(v) => slice_pair(v.as_slice()),
         _ => return None,
     })
@@ -141,6 +143,14 @@ pub(crate) unsafe fn decode_pair(ty: PortType, ptr: u64, len: u64) -> Value {
             )),
             PortType::VecI64 => Value::VecI64(SliceArc::from_vec(
                 std::slice::from_raw_parts(p as *const i64, n).to_vec(),
+            )),
+            PortType::VecU64 => Value::VecU64(SliceArc::from_vec(
+                std::slice::from_raw_parts(p as *const u64, n).to_vec(),
+            )),
+            // A `bool` list's pair names `bool`s its producer wrote, each
+            // a valid `bool`.
+            PortType::VecBool => Value::VecBool(SliceArc::from_vec(
+                std::slice::from_raw_parts(p as *const bool, n).to_vec(),
             )),
             // The elements are shared strings: the copy clones each
             // `Arc<str>`, and no string is copied.

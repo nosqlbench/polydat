@@ -436,8 +436,13 @@ pub enum Value {
     /// (type_system_alignment.md §8.2). Unsigned byte buffers are
     /// spelled `Bytes`.
     VecI8(SliceArc<i8>),
-    /// A list of strings, the list carrier for text beside the seven
-    /// numeric lanes. Each element is a shared `Arc<str>`, so cloning
+    /// Typed `u64` vector carrier (`Arc<[u64]>`): counts, ordinals and
+    /// sizes, each element the `u64` a program computes with.
+    VecU64(SliceArc<u64>),
+    /// A list of truth values (`Arc<[bool]>`): one verdict per element.
+    VecBool(SliceArc<bool>),
+    /// A list of strings, the list carrier for text beside the numeric
+    /// and truth lanes. Each element is a shared `Arc<str>`, so cloning
     /// the list is one `Arc::clone` and reading an element out of it
     /// is another; no string is copied. `to_display_string()` renders
     /// it as a JSON array of strings.
@@ -480,6 +485,8 @@ impl PartialEq for Value {
             (Value::VecF16(a), Value::VecF16(b)) => a == b,
             (Value::VecI16(a), Value::VecI16(b)) => a == b,
             (Value::VecI8(a), Value::VecI8(b)) => a == b,
+            (Value::VecU64(a), Value::VecU64(b)) => a == b,
+            (Value::VecBool(a), Value::VecBool(b)) => a == b,
             (Value::VecStr(a), Value::VecStr(b)) => a == b,
             _ => false,
         }
@@ -766,6 +773,8 @@ impl Value {
             Value::VecF16(_) => PortType::VecF16,
             Value::VecI16(_) => PortType::VecI16,
             Value::VecI8(_) => PortType::VecI8,
+            Value::VecU64(_) => PortType::VecU64,
+            Value::VecBool(_) => PortType::VecBool,
             Value::VecStr(_) => PortType::VecStr,
             Value::None => return None,
         })
@@ -1046,6 +1055,24 @@ impl Value {
         }
     }
 
+    /// Borrow a `VecU64` value as `&[u64]`. Panics on type mismatch.
+    #[inline]
+    pub fn as_vec_u64(&self) -> &[u64] {
+        match self {
+            Value::VecU64(arc) => arc,
+            _ => panic!("expected VecU64, got {}", self.type_name()),
+        }
+    }
+
+    /// Borrow a `VecBool` value as `&[bool]`. Panics on type mismatch.
+    #[inline]
+    pub fn as_vec_bool(&self) -> &[bool] {
+        match self {
+            Value::VecBool(arc) => arc,
+            _ => panic!("expected VecBool, got {}", self.type_name()),
+        }
+    }
+
     /// Borrow a `VecStr` value as `&[Arc<str>]`. Panics on type mismatch.
     #[inline]
     pub fn as_vec_str(&self) -> &[Arc<str>] {
@@ -1221,6 +1248,35 @@ impl Value {
                 s.push(']');
                 s
             }
+            Value::VecU64(arc) => {
+                let mut s = String::with_capacity(arc.len() * 4 + 2);
+                s.push('[');
+                let mut first = true;
+                for v in arc.iter() {
+                    if !first {
+                        s.push(',');
+                    }
+                    first = false;
+                    use std::fmt::Write;
+                    let _ = write!(&mut s, "{v}");
+                }
+                s.push(']');
+                s
+            }
+            // `[true,false]`: each element as its keyword, so the text
+            // is a JSON array and reads back through `str_to_vec_bool`.
+            Value::VecBool(arc) => {
+                let mut s = String::with_capacity(arc.len() * 6 + 2);
+                s.push('[');
+                for (i, b) in arc.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(if *b { "true" } else { "false" });
+                }
+                s.push(']');
+                s
+            }
             // A JSON array of strings, each element escaped as a JSON
             // string, so the text reads back through `str_to_vec_str`.
             Value::VecStr(arc) => vec_str_json_text(arc),
@@ -1365,6 +1421,12 @@ impl Value {
                     .map(|i| serde_json::Value::from(*i as i32))
                     .collect(),
             ),
+            Value::VecU64(arc) => {
+                serde_json::Value::Array(arc.iter().map(|i| serde_json::Value::from(*i)).collect())
+            }
+            Value::VecBool(arc) => {
+                serde_json::Value::Array(arc.iter().map(|b| serde_json::Value::Bool(*b)).collect())
+            }
             Value::VecStr(arc) => vec_str_json(arc),
             Value::None => serde_json::Value::Null,
         }
@@ -1550,6 +1612,8 @@ impl SlotShape for PortType {
             | Self::VecF16
             | Self::VecI16
             | Self::VecI8
+            | Self::VecU64
+            | Self::VecBool
             | Self::VecStr
             | Self::Str
             | Self::Bytes
@@ -1576,6 +1640,8 @@ impl SlotShape for PortType {
             Self::VecI16 => ScratchElem::I16,
             Self::VecI32 => ScratchElem::I32,
             Self::VecI64 => ScratchElem::I64,
+            Self::VecU64 => ScratchElem::U64,
+            Self::VecBool => ScratchElem::Bool,
             Self::VecStr => ScratchElem::VecStr,
             Self::Str => ScratchElem::Str,
             Self::Bytes => ScratchElem::Bytes,
@@ -2090,6 +2156,10 @@ pub enum ScratchElem {
     I32,
     /// `i64` elements.
     I64,
+    /// `u64` elements.
+    U64,
+    /// `bool` elements.
+    Bool,
     /// Shared strings, the elements of a list of strings.
     VecStr,
     /// The UTF-8 bytes of a string.
@@ -2245,6 +2315,10 @@ pub enum ScratchBuf {
     I32(Vec<i32>),
     /// An `i64` buffer.
     I64(Vec<i64>),
+    /// A `u64` buffer.
+    U64(Vec<u64>),
+    /// A `bool` buffer.
+    Bool(Vec<bool>),
     /// The elements of a list of strings, each a shared string, so
     /// filling the entry from a list copies no string.
     VecStr(Vec<Arc<str>>),
@@ -2280,6 +2354,8 @@ impl ScratchBuf {
             ScratchBuf::I16(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::I32(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::I64(v) => (v.as_ptr() as usize as u64, v.len() as u64),
+            ScratchBuf::U64(v) => (v.as_ptr() as usize as u64, v.len() as u64),
+            ScratchBuf::Bool(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::VecStr(v) => (v.as_ptr() as usize as u64, v.len() as u64),
             ScratchBuf::Str(v) | ScratchBuf::Bytes(v) => {
                 (v.as_ptr() as usize as u64, v.len() as u64)
@@ -2303,6 +2379,8 @@ impl ScratchBuf {
             ScratchBuf::I16(v) => Value::VecI16(SliceArc::from_vec(v.clone())),
             ScratchBuf::I32(v) => Value::VecI32(SliceArc::from_vec(v.clone())),
             ScratchBuf::I64(v) => Value::VecI64(SliceArc::from_vec(v.clone())),
+            ScratchBuf::U64(v) => Value::VecU64(SliceArc::from_vec(v.clone())),
+            ScratchBuf::Bool(v) => Value::VecBool(SliceArc::from_vec(v.clone())),
             ScratchBuf::VecStr(v) => Value::VecStr(SliceArc::from_vec(v.clone())),
             // SAFETY: a `Str` entry is written only from `&str` bytes.
             ScratchBuf::Str(v) => {
@@ -2382,6 +2460,8 @@ impl ScratchBuf {
             | ScratchBuf::I16(_)
             | ScratchBuf::I32(_)
             | ScratchBuf::I64(_)
+            | ScratchBuf::U64(_)
+            | ScratchBuf::Bool(_)
             | ScratchBuf::VecStr(_) => self.set_vector(v),
             other => {
                 panic!("scratch entry holds {other:?}, which no by-reference value is written into")
@@ -2413,6 +2493,8 @@ impl ScratchBuf {
             (ScratchBuf::I16(v), Value::VecI16(s)) => fill!(v, s.as_slice()),
             (ScratchBuf::I32(v), Value::VecI32(s)) => fill!(v, s.as_slice()),
             (ScratchBuf::I64(v), Value::VecI64(s)) => fill!(v, s.as_slice()),
+            (ScratchBuf::U64(v), Value::VecU64(s)) => fill!(v, s.as_slice()),
+            (ScratchBuf::Bool(v), Value::VecBool(s)) => fill!(v, s.as_slice()),
             (ScratchBuf::VecStr(v), Value::VecStr(s)) => {
                 v.clear();
                 v.extend(s.iter().cloned());
@@ -2459,6 +2541,8 @@ impl ScratchBuf {
             ScratchElem::I16 => ScratchBuf::I16(Vec::new()),
             ScratchElem::I32 => ScratchBuf::I32(Vec::new()),
             ScratchElem::I64 => ScratchBuf::I64(Vec::new()),
+            ScratchElem::U64 => ScratchBuf::U64(Vec::new()),
+            ScratchElem::Bool => ScratchBuf::Bool(Vec::new()),
             ScratchElem::VecStr => ScratchBuf::VecStr(Vec::new()),
             ScratchElem::Str => ScratchBuf::Str(Vec::new()),
             ScratchElem::Bytes => ScratchBuf::Bytes(Vec::new()),
@@ -3346,6 +3430,8 @@ impl<'a> ValueRef<'a> {
                 Value::VecF16(x) => !x.is_empty(),
                 Value::VecI16(x) => !x.is_empty(),
                 Value::VecI8(x) => !x.is_empty(),
+                Value::VecU64(x) => !x.is_empty(),
+                Value::VecBool(x) => !x.is_empty(),
                 Value::VecStr(x) => !x.is_empty(),
                 // `From<&Value>` takes the views above for these kinds,
                 // so an `Other` built by hand over one answers as its

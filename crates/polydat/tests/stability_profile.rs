@@ -82,29 +82,33 @@ fn i64s(v: &[i64]) -> Value {
     Value::VecI64(SliceArc::from_vec(v.to_vec()))
 }
 
+fn u64s(v: &[u64]) -> Value {
+    Value::VecU64(SliceArc::from_vec(v.to_vec()))
+}
+
 /// The program reading `p := stability_profile(<args>)` over the host's
 /// window `xs`, timestamps `ts` and scales `sc`.
 fn program(args: &str) -> String {
     format!(
-        "extern xs: vec_f64\nextern ts: vec_i64\nextern sc: vec_i64\np := stability_profile({args})\n"
+        "extern xs: vec_f64\nextern ts: vec_i64\nextern sc: vec_u64\np := stability_profile({args})\n"
     )
 }
 
 /// Every member of `p` on `engine`, for the window `xs` with timestamps
 /// `ts` and scales `sc`, in [`MEMBERS`] order.
-fn members(engine: Engine, args: &str, xs: &[f64], ts: &[i64], sc: &[i64]) -> Vec<Value> {
+fn members(engine: Engine, args: &str, xs: &[f64], ts: &[i64], sc: &[u64]) -> Vec<Value> {
     let src = program(args);
     let mut k = compile(&src, &CompileOptions::default().engine(engine))
         .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
     k.set_input("xs", f64s(xs)).unwrap();
     k.set_input("ts", i64s(ts)).unwrap();
-    k.set_input("sc", i64s(sc)).unwrap();
+    k.set_input("sc", u64s(sc)).unwrap();
     MEMBERS.iter().map(|m| k.pull(&format!("p.{m}"))).collect()
 }
 
 /// The members on every engine that keeps a `None`, which all agree;
 /// pure native agrees too when no member is `None`.
-fn profile(args: &str, xs: &[f64], ts: &[i64], sc: &[i64]) -> Vec<Value> {
+fn profile(args: &str, xs: &[f64], ts: &[i64], sc: &[u64]) -> Vec<Value> {
     let mut engines = engines_with_none().into_iter();
     let first = engines.next().expect("an engine");
     let want = members(first, args, xs, ts, sc);
@@ -134,16 +138,16 @@ fn f64_list(p: &[Value], name: &str) -> Vec<f64> {
     }
 }
 
-fn i64_list(p: &[Value], name: &str) -> Vec<i64> {
+fn u64_list(p: &[Value], name: &str) -> Vec<u64> {
     match member(p, name) {
-        Value::VecI64(v) => v.as_slice().to_vec(),
+        Value::VecU64(v) => v.as_slice().to_vec(),
         other => panic!("{name}: {other:?}"),
     }
 }
 
-fn stable(p: &[Value]) -> Vec<i8> {
+fn stable(p: &[Value]) -> Vec<bool> {
     match member(p, "stable") {
-        Value::VecI8(v) => v.as_slice().to_vec(),
+        Value::VecBool(v) => v.as_slice().to_vec(),
         other => panic!("stable: {other:?}"),
     }
 }
@@ -160,9 +164,9 @@ fn a_steady_series_settles_at_the_smallest_scale() {
         .map(|i| 50.0 + if i % 2 == 0 { 0.1 } else { -0.1 })
         .collect();
     let p = profile("xs, sc", &xs, &[], &[10, 20, 60]);
-    assert_eq!(stable(&p), vec![1, 1, 1]);
-    assert_eq!(i64_list(&p, "n"), vec![10, 20, 60]);
-    assert_eq!(i64_list(&p, "covered"), vec![10, 20, 60]);
+    assert_eq!(stable(&p), vec![true, true, true]);
+    assert_eq!(u64_list(&p, "n"), vec![10, 20, 60]);
+    assert_eq!(u64_list(&p, "covered"), vec![10, 20, 60]);
     assert_eq!(*member(&p, "settled_scale"), Value::U64(10));
     assert_eq!(*member(&p, "settled_value"), Value::F64(50.0));
     for name in ["center", "mean"] {
@@ -185,7 +189,7 @@ fn a_steady_series_settles_at_the_smallest_scale() {
 fn a_step_change_is_unstable_only_where_a_scale_spans_it() {
     let xs: Vec<f64> = (0..40).map(|i| if i < 20 { 10.0 } else { 20.0 }).collect();
     let p = profile("xs, sc", &xs, &[], &[10, 20, 40]);
-    assert_eq!(stable(&p), vec![1, 1, 0]);
+    assert_eq!(stable(&p), vec![true, true, false]);
     assert_eq!(*member(&p, "settled_scale"), Value::U64(10));
     assert_eq!(*member(&p, "settled_value"), Value::F64(20.0));
     let drift = f64_list(&p, "drift_rel");
@@ -208,7 +212,7 @@ fn a_slow_ramp_drifts_out_of_the_band() {
     let drift = f64_list(&p, "drift_rel")[0];
     assert!(cv <= 0.05, "cv {cv}");
     assert!(drift > 0.05, "drift {drift}");
-    assert_eq!(stable(&p), vec![0]);
+    assert_eq!(stable(&p), vec![false]);
     // The least-squares slope is the ramp's, per sample, over the center.
     let slope = f64_list(&p, "slope_rel")[0];
     assert!(close(slope, (15.0 / 99.0) / 107.5), "slope {slope}");
@@ -230,7 +234,7 @@ fn pure_native_refuses_an_unsettled_profile_by_name() {
         .unwrap();
         k.set_input("xs", f64s(&xs)).unwrap();
         k.set_input("ts", i64s(&[])).unwrap();
-        k.set_input("sc", i64s(&[8])).unwrap();
+        k.set_input("sc", u64s(&[8])).unwrap();
         let failure =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("p.settled_scale")))
                 .expect_err("pure native cannot answer None");
@@ -250,9 +254,9 @@ fn pure_native_refuses_an_unsettled_profile_by_name() {
 #[test]
 fn a_short_window_shows_its_shortfall() {
     let p = profile("xs, sc", &[3.0; 5], &[], &[4, 10]);
-    assert_eq!(i64_list(&p, "covered"), vec![4, 5]);
-    assert_eq!(i64_list(&p, "n"), vec![4, 5]);
-    assert_eq!(stable(&p), vec![1, 1]);
+    assert_eq!(u64_list(&p, "covered"), vec![4, 5]);
+    assert_eq!(u64_list(&p, "n"), vec![4, 5]);
+    assert_eq!(stable(&p), vec![true, true]);
 }
 
 /// Time windows: the samples whose timestamp is in `(t_last - S,
@@ -263,7 +267,7 @@ fn a_time_window_takes_the_samples_of_its_span() {
     let xs: Vec<f64> = (1..=10).map(|i| i as f64).collect();
     let p = profile("xs, sc, \"ms\", ts, min_samples: 2", &xs, &ts, &[250, 1000]);
     // (750, 1000] holds 800, 900 and 1000.
-    assert_eq!(i64_list(&p, "covered"), vec![3, 10]);
+    assert_eq!(u64_list(&p, "covered"), vec![3, 10]);
     assert_eq!(f64_list(&p, "center"), vec![9.0, 5.5]);
     // Per millisecond: one per 100 ms.
     assert!(close(f64_list(&p, "slope_rel")[0], 0.01 / 9.0));
@@ -278,9 +282,9 @@ fn empty_time_buckets_are_skipped() {
     let ts: Vec<i64> = (1..=10).chain(21..=30).map(|i| i * 100).collect();
     let xs = vec![7.0; ts.len()];
     let p = profile("xs, sc, \"ms\", ts, 6, \"mean\", 0.1, 4", &xs, &ts, &[3000]);
-    assert_eq!(i64_list(&p, "covered"), vec![20]);
-    assert_eq!(i64_list(&p, "n"), vec![4]);
-    assert_eq!(stable(&p), vec![1]);
+    assert_eq!(u64_list(&p, "covered"), vec![20]);
+    assert_eq!(u64_list(&p, "n"), vec![4]);
+    assert_eq!(stable(&p), vec![true]);
     assert_eq!(*member(&p, "settled_value"), Value::F64(7.0));
     // Count reduces each bucket to its size: 5 samples in each.
     let p = profile(
@@ -313,7 +317,7 @@ fn every_reducer_reduces_each_bucket() {
     for (reducer, a, b) in cases {
         let args = format!("xs, sc, buckets: 2, reducer: \"{reducer}\", min_samples: 2");
         let p = profile(&args, &xs, &ts, &[8]);
-        assert_eq!(i64_list(&p, "n"), vec![2], "{reducer}");
+        assert_eq!(u64_list(&p, "n"), vec![2], "{reducer}");
         let (lo, hi) = (f64_list(&p, "min")[0], f64_list(&p, "max")[0]);
         assert!(
             close(lo, a.min(b)) && close(hi, a.max(b)),
@@ -341,10 +345,10 @@ fn buckets_measure_the_spread_of_local_means() {
         .map(|i| if i % 2 == 0 { 8.0 } else { 12.0 })
         .collect();
     let raw = profile("xs, sc", &xs, &[], &[60]);
-    assert_eq!(stable(&raw), vec![0]);
+    assert_eq!(stable(&raw), vec![false]);
     let bucketed = profile("xs, sc, buckets: 6", &xs, &[], &[60]);
-    assert_eq!(stable(&bucketed), vec![1]);
-    assert_eq!(i64_list(&bucketed, "n"), vec![6]);
+    assert_eq!(stable(&bucketed), vec![true]);
+    assert_eq!(u64_list(&bucketed, "n"), vec![6]);
     assert_eq!(f64_list(&bucketed, "stddev"), vec![0.0]);
 }
 
@@ -375,7 +379,7 @@ const AGREEMENT_WINDOWS: [&[f64]; 6] = [
 /// `stability_profile`'s center and spread test against `stability` on
 /// `engine`, window by window.
 fn agrees_with_stability(engine: Engine, windows: &[&[f64]]) {
-    let src = "extern xs: vec_f64\nextern sc: vec_i64\n\
+    let src = "extern xs: vec_f64\nextern sc: vec_u64\n\
                p := stability_profile(xs, sc, margin: 0.05, min_samples: 4)\n\
                q := stability(xs, 0.05, 4)\n";
     {
@@ -383,7 +387,7 @@ fn agrees_with_stability(engine: Engine, windows: &[&[f64]]) {
             .unwrap_or_else(|e| panic!("{engine}: {e}"));
         for &w in windows {
             k.set_input("xs", f64s(w)).unwrap();
-            k.set_input("sc", i64s(&[w.len() as i64])).unwrap();
+            k.set_input("sc", u64s(&[w.len() as u64])).unwrap();
             let Value::VecF64(center) = k.pull("p.center") else {
                 panic!("{engine}: center");
             };
@@ -404,7 +408,7 @@ fn agrees_with_stability(engine: Engine, windows: &[&[f64]]) {
 
 /// The arguments of a call, then the window, timestamps and scales the
 /// host writes.
-type Case<'a> = (&'a str, &'a [f64], &'a [i64], &'a [i64]);
+type Case<'a> = (&'a str, &'a [f64], &'a [i64], &'a [u64]);
 
 /// A computed argument with no answer makes every member `None`, as an
 /// empty window does: no samples, scales that are empty, not ascending
@@ -480,32 +484,27 @@ fn every_refusal_by_its_text() {
     );
     let port = |port: &str, node: &str, must: &str, value: &str| {
         format!(
-            "port '{port}' of '{node}' (stability_profile) must be {must}, but its source is \
+            "port '{port}' of {node} (stability_profile) must be {must}, but its source is \
              the constant {value}: the call has no answer for any input"
         )
     };
     refused(
         "stability_profile(s, [])",
-        &port("scales", "__destruct_4", "a non-empty list", "[]"),
+        &port("scales", "'p'", "a non-empty list", "[]"),
     );
     refused(
         "stability_profile(s, [0, 4])",
-        &port(
-            "scales",
-            "__destruct_4",
-            "a list of scales above 0",
-            "[0,4]",
-        ),
+        &port("scales", "'p'", "a list of scales above 0", "[0,4]"),
     );
     refused(
         "stability_profile(s, [8, 4])",
-        &port("scales", "__destruct_4", "ascending", "[8,4]"),
+        &port("scales", "'p'", "ascending", "[8,4]"),
     );
     refused(
         "stability_profile(s, [2, 8], buckets: 4)",
         &port(
             "scales",
-            "__destruct_4",
+            "'p'",
             "at least buckets (4) at every scale when unit is \"elements\"",
             "[2,8]",
         ),
@@ -514,25 +513,20 @@ fn every_refusal_by_its_text() {
         "stability_profile(s, [10], \"ms\")",
         &port(
             "timestamps",
-            "__destruct_4",
+            "'p'",
             "one timestamp per sample when unit is \"ms\"",
             "[]",
         ),
     );
     refused(
         "stability_profile(s, [10], \"ms\", [3, 1])",
-        &port(
-            "timestamps",
-            "__destruct_4",
-            "in non-decreasing order",
-            "[3,1]",
-        ),
+        &port("timestamps", "'p'", "in non-decreasing order", "[3,1]"),
     );
     refused(
         "stability_profile([1.0, 2.0], [10], \"ms\", [1, 2, 3])",
         &port(
             "timestamps",
-            "__destruct_6",
+            "'p'",
             "one timestamp per sample (2) when unit is \"ms\"",
             "[1,2,3]",
         ),
@@ -575,5 +569,164 @@ fn the_issues_example_reads_one_verdict() {
             Value::U64(15000),
             "{engine}"
         );
+    }
+}
+
+/// `reducer` takes a function `fn(vec_f64) -> f64` (module_system.md
+/// §8): a module by name, a library node by name, a partial application
+/// whose filled argument is a constant, and a module's function
+/// parameter passed on, each reducing the buckets as the built-in it
+/// matches does, on every engine.
+#[test]
+fn a_function_reduces_each_bucket() {
+    let xs = [1.0, 2.0, 3.0, 10.0, 10.0, 20.0, 30.0, 100.0];
+    let modules = "my_mean(v: vec_f64) -> (m: f64) := {\n  m := vec_sum_f64(v) / to_f64(vec_len(v))\n}\n\
+                   scaled_sum(v: vec_f64, k: f64) -> (s: f64) := {\n  s := vec_sum_f64(v) * k\n}\n\
+                   via(x: vec_f64, sc: vec_u64, f: fn(vec_f64) -> f64) -> (lo: vec_f64) := {\n  \
+                   p := stability_profile(x, sc, buckets: 2, reducer: f, min_samples: 2)\n  lo := p.min\n}\n";
+    let cases: [(&str, &str); 5] = [
+        ("reducer: my_mean", "reducer: \"mean\""),
+        ("reducer: vec_sum_f64", "reducer: \"sum\""),
+        ("reducer: scaled_sum(_, 1.0)", "reducer: \"sum\""),
+        ("reducer: scaled_sum(k: 1.0, v: _)", "reducer: \"sum\""),
+        ("reducer: vec_mean_f64", "reducer: \"mean\""),
+    ];
+    for (given, built_in) in cases {
+        let src = format!(
+            "extern xs: vec_f64\nextern sc: vec_u64\n{modules}\
+             p := stability_profile(xs, sc, buckets: 2, {given}, min_samples: 2)\n\
+             q := stability_profile(xs, sc, buckets: 2, {built_in}, min_samples: 2)\n\
+             r := via(xs, sc, vec_sum_f64)\n"
+        );
+        for engine in engines_with_none() {
+            let mut k = compile(&src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+            k.set_input("xs", f64s(&xs)).unwrap();
+            k.set_input("sc", u64s(&[8])).unwrap();
+            for m in ["n", "covered", "center", "mean", "min", "max", "stable"] {
+                assert_eq!(
+                    k.pull(&format!("p.{m}")),
+                    k.pull(&format!("q.{m}")),
+                    "{engine}: {given} against {built_in}: {m}"
+                );
+            }
+            assert_eq!(k.pull("r"), f64s(&[16.0]), "{engine}: {given}");
+        }
+    }
+}
+
+/// A bucket the function answers `None` for is skipped, as an empty one
+/// is; when it answers `None` for every bucket, the profile has no
+/// answer and every member is `None`.
+#[test]
+fn a_function_that_answers_none_skips_its_bucket() {
+    let src = "extern xs: vec_f64\nextern sc: vec_u64\n\
+               long_sum(v: vec_f64) -> (s: f64) := {\n  s := value_if(vec_len(v) > 2, vec_sum_f64(v))\n}\n\
+               p := stability_profile(xs, sc, buckets: 2, reducer: long_sum, min_samples: 2)\n";
+    for engine in engines_with_none() {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        // Buckets of 2 and 3 samples: the first is skipped.
+        k.set_input("xs", f64s(&[1.0, 2.0, 3.0, 4.0, 5.0])).unwrap();
+        k.set_input("sc", u64s(&[5])).unwrap();
+        assert_eq!(k.pull("p.n"), u64s(&[1]), "{engine}");
+        assert_eq!(k.pull("p.max"), f64s(&[12.0]), "{engine}");
+        // Buckets of 2 and 2: both skipped, so no profile.
+        k.set_input("xs", f64s(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+        for m in MEMBERS {
+            assert_eq!(k.pull(&format!("p.{m}")), Value::None, "{engine}: {m}");
+        }
+    }
+}
+
+/// A function argument is refused, naming the node, the parameter and
+/// its type, when its shape does not fit the type and when a filled
+/// argument is computed per cycle, on every engine.
+#[test]
+fn a_function_argument_is_refused_by_its_shape() {
+    let head = "input cycle: u64\nextern s: vec_f64\n\
+                scaled_sum(v: vec_f64, k: f64) -> (s: f64) := {\n  s := vec_sum_f64(v) * k\n}\n";
+    let fn_type = "`stability_profile`: its parameter `reducer` takes the function type \
+                   fn(vec_f64) -> f64, and";
+    let cases = [
+        (
+            "p := stability_profile(s, [8], buckets: 2, reducer: f64_add)\n",
+            format!(
+                "line 6, col 53: {fn_type} `f64_add` is fn(f64, f64) -> f64; a function \
+                 argument takes the parameter's arguments in order, each widening to its open \
+                 parameter's type, and answers a result that widens to the parameter's \
+                 (module_system.md §8)"
+            ),
+        ),
+        (
+            "p := stability_profile(s, [8], buckets: 2, reducer: vec_len_str)\n",
+            format!(
+                "line 6, col 53: {fn_type} `vec_len_str` is fn(vec_str) -> u64; a function \
+                 argument takes the parameter's arguments in order, each widening to its open \
+                 parameter's type, and answers a result that widens to the parameter's \
+                 (module_system.md §8)"
+            ),
+        ),
+        (
+            "p := stability_profile(s, [8], buckets: 2, reducer: scaled_sum(_, to_f64(cycle)))\n",
+            format!(
+                "line 6, col 53: {fn_type} `scaled_sum(_, to_f64(cycle))` fills a parameter \
+                 with a value computed per cycle; the function is compiled with the program, so \
+                 its filled arguments are constants (module_system.md §8)"
+            ),
+        ),
+    ];
+    for (line, want) in cases {
+        let src = format!("{head}{line}");
+        for engine in every_engine() {
+            match compile(&src, &CompileOptions::default().engine(engine)) {
+                Ok(_) => panic!("{engine}: built {line}"),
+                Err(e) => assert_eq!(e.to_string(), want, "{engine}: {line}"),
+            }
+        }
+    }
+}
+
+/// A refusal of a call's input names what the program wrote: the
+/// binding's target, or, for a record read within an expression, a call
+/// nested in another or one written in a module's body, the call at its
+/// position. No refusal names a node the compiler made up.
+#[test]
+fn a_refusal_names_the_call_not_an_internal_node() {
+    let cases = [
+        (
+            "extern s: vec_f64\ncv := stability_profile(s, [8, 4]).cv\n",
+            "port 'scales' of `stability_profile(…)` at line 2, col 7 must be ascending, but \
+             its source is the constant [8,4]: the call has no answer for any input",
+        ),
+        (
+            "extern s: vec_f64\np := stability_profile(s, [8, 4])\n",
+            "port 'scales' of 'p' (stability_profile) must be ascending, but its source is the \
+             constant [8,4]: the call has no answer for any input",
+        ),
+        (
+            "extern s: vec_f64\nm(x: vec_f64) -> (c: vec_f64) := {\n  p := stability_profile(x, \
+             [8, 4])\n  c := p.cv\n}\nr := m(s)\n",
+            "port 'scales' of `stability_profile(…)` at line 3, col 8 must be ascending, but \
+             its source is the constant [8,4]: the call has no answer for any input",
+        ),
+        (
+            "input cycle: u64\nconst z := 0\nr := add(mod_wire(cycle, z), 1)\n",
+            "port 'divisor' of `mod_wire(…)` at line 3, col 10 must be non-zero, but its source \
+             is the constant 0: the call has no answer for any input",
+        ),
+        (
+            "input cycle: u64\nconst z := 0\nr := mod_wire(cycle, z)\n",
+            "port 'divisor' of 'r' (mod_wire) must be non-zero, but its source is the constant \
+             0: the call has no answer for any input",
+        ),
+    ];
+    for (src, want) in cases {
+        for engine in every_engine() {
+            match compile(src, &CompileOptions::default().engine(engine)) {
+                Ok(_) => panic!("{engine}: built\n{src}"),
+                Err(e) => assert_eq!(e.to_string(), want, "{engine}\n{src}"),
+            }
+        }
     }
 }

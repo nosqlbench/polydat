@@ -467,7 +467,7 @@ impl Gen {
                         1 => self.bind(PortType::U64, format!("start_of({})", p.name)),
                         2 => self.bind(PortType::U64, format!("end_of({})", p.name)),
                         3 => self.bind(PortType::U64, format!("idx_of({})", p.name)),
-                        4 => self.bind(PortType::U64, format!("count_of({})", p.name)),
+                        4 => self.bind(PortType::U64, format!("partition_count_of({})", p.name)),
                         5 => self.bind(PortType::U64, format!("mod_in({}, {})", u.name, p.name)),
                         6 => self.bind(PortType::U64, format!("clamp_in({}, {})", u.name, p.name)),
                         7 => self.bind(PortType::U64, format!("random_in({}, {})", p.name, u.name)),

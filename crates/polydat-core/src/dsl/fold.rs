@@ -219,7 +219,7 @@ impl Compiler {
     /// a constant parameter the argument reaches takes it. An argument a
     /// function parameter of the callee takes is a function, whose own
     /// filled arguments are treated the same way.
-    fn lift_arguments(
+    pub(super) fn lift_arguments(
         &mut self,
         asm: &mut PolydatAssembler,
         call: &CallExpr,

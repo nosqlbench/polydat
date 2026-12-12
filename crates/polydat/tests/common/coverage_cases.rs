@@ -151,8 +151,8 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := at(q.cursor, cycle)".into()),
         ("clamp_in",
             "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := clamp_in(cycle, q.cursor)".into()),
-        ("count_of",
-            "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := count_of(q.cursor)".into()),
+        ("partition_count_of",
+            "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := partition_count_of(q.cursor)".into()),
         ("random_in",
             "input cycle: u64\ncursor q = range(0, 100) over \"0..50%\"\nout := random_in(q.cursor, cycle)".into()),
         ("subdivide",
@@ -241,6 +241,10 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := str_to_vec_i32(\"[1, 2, 3]\")".into()),
         ("str_to_vec_i64",
             "input cycle: u64\nout := str_to_vec_i64(\"[1, 2, 3]\")".into()),
+        ("str_to_vec_u64",
+            "input cycle: u64\nout := str_to_vec_u64(printf(\"[{}, 18446744073709551615]\", cycle))".into()),
+        ("str_to_vec_bool",
+            "input cycle: u64\nout := str_to_vec_bool(printf(\"[{}, true]\", mod(cycle, 2) == 1))".into()),
         ("str_to_vec_str",
             r#"input cycle: u64
 out := str_to_vec_str(printf("[\"a{}\", \"b\"]", cycle))"#.into()),
@@ -464,6 +468,8 @@ fn family_program(name: &str) -> Option<String> {
             );
         }
         "str" => return str_family_program(family),
+        "u64" => return u64_family_program(family),
+        "bool" => return bool_family_program(family),
         _ => return None,
     };
     if family == "body_column" {
@@ -495,6 +501,48 @@ fn family_program(name: &str) -> Option<String> {
          out := {call}",
         parse("printf(\"[{}, -2, 3]\", mod(cycle, 100))"),
         parse("\"[3, 1]\""),
+    ))
+}
+
+/// [`family_program`] for a list family over a list of `u64`s: the
+/// lists hold `[c, 2, 3]` and `[3, 1]`, `c` moving with the cycle, and
+/// the value asked about is a `u64`.
+fn u64_family_program(family: &str) -> Option<String> {
+    let call = match family {
+        "vec_len" | "vec_min" | "vec_max" | "vec_sum" | "vec_mean" | "vec_variance" => {
+            format!("{family}_u64(a)")
+        }
+        "vec_at" => "vec_at_u64(a, 1)".to_string(),
+        "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_u64(a, x)"),
+        "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_u64(a, b)"),
+        _ => return None,
+    };
+    Some(format!(
+        "input cycle: u64
+         a := str_to_vec_u64(printf(\"[{{}}, 2, 3]\", mod(cycle, 100)))
+         b := str_to_vec_u64(\"[3, 1]\")
+         x := mod(cycle, 4)
+         out := {call}"
+    ))
+}
+
+/// [`family_program`] for a list family over a list of truth values:
+/// the lists hold `[c, false, true]` and `[true]`, `c` moving with the
+/// cycle, and the value asked about is a `bool`.
+fn bool_family_program(family: &str) -> Option<String> {
+    let call = match family {
+        "vec_len" | "vec_count_true" => format!("{family}_bool(a)"),
+        "vec_at" => "vec_at_bool(a, 1)".to_string(),
+        "vec_contains" | "vec_position" => format!("{family}_bool(a, x)"),
+        "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_bool(a, b)"),
+        _ => return None,
+    };
+    Some(format!(
+        "input cycle: u64
+         a := str_to_vec_bool(printf(\"[{{}}, false, true]\", mod(cycle, 2) == 1))
+         b := str_to_vec_bool(\"[true]\")
+         x := mod(cycle, 3) == 1
+         out := {call}"
     ))
 }
 

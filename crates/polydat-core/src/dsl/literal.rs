@@ -221,36 +221,29 @@ pub(super) fn element_type(list: PortType) -> Option<PortType> {
         PortType::VecF16 => PortType::F16,
         PortType::VecF32 => PortType::F32,
         PortType::VecF64 => PortType::F64,
+        PortType::VecU64 => PortType::U64,
+        PortType::VecBool => PortType::Bool,
         PortType::VecStr => PortType::Str,
         _ => return None,
     })
 }
 
 /// A list literal `[e_1, …, e_n]`, each element a literal: a number,
-/// possibly negated, or a string (polydat_grammar.md §2.5).
+/// possibly negated, a string, or `true` or `false` (polydat_grammar.md
+/// §2.5).
 pub(super) struct ListLiteral<'a> {
     elements: Vec<SlotLiteral<'a>>,
 }
 
 impl<'a> ListLiteral<'a> {
     /// The list literal of `elements`, written at `span`: refused when
-    /// an element is not a literal number or string, naming it, or is a
-    /// `bool`, of which there is no list type.
+    /// an element is not a literal number, string or bool, naming it.
     pub(super) fn of(elements: &'a [Expr], span: Span) -> Result<Self, String> {
         let mut out = Vec::with_capacity(elements.len());
         for element in elements {
             let literal = SlotLiteral::of(element)
                 .filter(|l| !matches!(l, SlotLiteral::Str(s) if s.contains('{')));
             match literal {
-                Some(SlotLiteral::Bool(_)) => {
-                    return Err(format!(
-                        "line {}, col {}: a list literal holds numbers or strings, and \
-                         `{}` is a bool; no list type holds bools",
-                        span.line,
-                        span.col,
-                        super::pprint::pp_expr(element)
-                    ));
-                }
                 Some(literal) => out.push(literal),
                 None => {
                     return Err(format!(
@@ -268,29 +261,43 @@ impl<'a> ListLiteral<'a> {
     }
 
     /// The list type the literal has where nothing types it: `vec_str`
-    /// when its elements are strings, `vec_f64` when one is a float,
-    /// `vec_i64` when they are integers. `None` for an empty list, which
-    /// has no element to say its type, and for one mixing strings and
-    /// numbers.
+    /// when its elements are strings, `vec_bool` when they are bools,
+    /// `vec_f64` when one is a float, `vec_i64` when they are integers
+    /// one of them negative, and `vec_u64` when they are integers none of
+    /// them negative, as an integer literal is a `u64` and a negated one
+    /// an `i64`. `None` for an empty list, which has no element to say its type,
+    /// and for one mixing strings, bools and numbers.
     pub(super) fn natural_type(&self) -> Option<PortType> {
-        let strings = self
-            .elements
+        let count =
+            |kind: fn(&SlotLiteral<'_>) -> bool| self.elements.iter().filter(|e| kind(e)).count();
+        let strings = count(|e| matches!(e, SlotLiteral::Str(_)));
+        let bools = count(|e| matches!(e, SlotLiteral::Bool(_)));
+        let numbers = self.elements.len() - strings - bools;
+        let kinds = [strings, bools, numbers]
             .iter()
-            .filter(|e| matches!(e, SlotLiteral::Str(_)))
+            .filter(|&&n| n != 0)
             .count();
-        if self.elements.is_empty() || (strings != 0 && strings != self.elements.len()) {
+        if kinds != 1 {
             return None;
         }
         Some(if strings != 0 {
             PortType::VecStr
+        } else if bools != 0 {
+            PortType::VecBool
         } else if self
             .elements
             .iter()
             .any(|e| matches!(e, SlotLiteral::Float(_)))
         {
             PortType::VecF64
-        } else {
+        } else if self
+            .elements
+            .iter()
+            .any(|e| matches!(e, SlotLiteral::Int(n) if *n < 0))
+        {
             PortType::VecI64
+        } else {
+            PortType::VecU64
         })
     }
 
@@ -305,7 +312,7 @@ impl<'a> ListLiteral<'a> {
             )
         } else {
             format!(
-                "line {}, col {}: a list literal holds numbers or strings, not both",
+                "line {}, col {}: a list literal holds numbers, strings or bools, one kind",
                 span.line, span.col
             )
         }

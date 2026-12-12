@@ -478,8 +478,12 @@ fn check_param_constraints(
         if matches!(spec.slot_type, SlotType::Wire) {
             continue;
         }
+        // A function a parameter takes is checked by its shape when
+        // the call is compiled; the constraint judges the parameter's
+        // other values.
         if let Some(constraint) = &spec.constraint
             && let Some(arg) = consts.get(const_idx)
+            && !(spec.function.is_some() && matches!(arg, ConstArg::Opaque(_)))
         {
             constraint.check(arg, spec.name)?;
         }

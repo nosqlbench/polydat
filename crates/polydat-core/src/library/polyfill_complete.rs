@@ -427,3 +427,170 @@ fn __str_to_vec_f16(input: &str) -> Vec<half::f16> {
         })
         .collect()
 }
+
+// ── `vec_u64` and `vec_bool` lanes ────────────────────────────────
+//
+// The lists of counts and of verdicts convert as their scalars do
+// (type_system.md §3): a `u64` list widens to `vec_f64` (class A, as
+// `u64 → f64`) and narrows, range-checked, to every other lane; a
+// signed or float lane reaches `vec_u64` range-checked; a `bool` list
+// widens to every numeric lane as 1 and 0 (class A), and a numeric
+// lane reaches `vec_bool` by the truth rule, element by element
+// (nonzero, `-0.0` false, `NaN` true), kept to the boundary as
+// `x as bool` is. A `vec_u64` and a `vec_i64` are not one another's
+// widening, since `u64 → i64` and `i64 → u64` are not.
+
+vec_as! {
+    u64 u64 => f64 f64, f32 f32;
+}
+vec_narrow_int! {
+    u64 u64 => i64 i64, i32 i32, i16 i16, i8 i8;
+    i64 i64 => u64 u64;
+    i32 i32 => u64 u64;
+    i16 i16 => u64 u64;
+    i8  i8  => u64 u64;
+}
+vec_float_to_int!(f32 f32 => u64 u64);
+vec_float_to_int!(f64 f64 => u64 u64);
+vec_f16_to_int!(u64 u64);
+vec_to_f16!(u64 u64);
+vec_to_bytes!(u64 u64);
+bytes_to_vec!(u64 u64);
+vec_int_to_json!(u64 u64);
+vec_int_to_str!(u64 u64);
+
+/// The elements of a JSON array of non-negative integers, each a `u64`,
+/// or a failure naming `node` and what was wrong.
+fn json_u64_elements(node: &str, arr: &[serde_json::Value]) -> Vec<u64> {
+    arr.iter()
+        .map(|e| {
+            e.as_u64().unwrap_or_else(|| {
+                panic!(
+                    "{node}: element {e} is not an integer in u64 [0, {}]",
+                    u64::MAX
+                )
+            })
+        })
+        .collect()
+}
+
+/// The elements of a JSON array of `true` and `false`, or a failure
+/// naming `node` and what was wrong.
+fn json_bool_elements(node: &str, arr: &[serde_json::Value]) -> Vec<bool> {
+    arr.iter()
+        .map(|e| {
+            e.as_bool()
+                .unwrap_or_else(|| panic!("{node}: element {e} is not a bool"))
+        })
+        .collect()
+}
+
+/// The JSON array `input` holds, or a failure naming `node`.
+fn parse_json_array(node: &str, input: &str) -> Vec<serde_json::Value> {
+    let raw = input.trim();
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("{node}: cannot parse {raw:?} as JSON array: {e}"));
+    match parsed {
+        serde_json::Value::Array(arr) => arr,
+        _ => panic!("{node}: parsed JSON is not an array: {raw:?}"),
+    }
+}
+
+#[crate::polydat_node(category = Conversions)]
+fn __json_to_vec_u64(j: &serde_json::Value) -> Vec<u64> {
+    let arr = j
+        .as_array()
+        .unwrap_or_else(|| panic!("__json_to_vec_u64: JSON value is not an array"));
+    json_u64_elements("__json_to_vec_u64", arr)
+}
+
+#[crate::polydat_node(category = Conversions)]
+fn __str_to_vec_u64(input: &str) -> Vec<u64> {
+    json_u64_elements(
+        "__str_to_vec_u64",
+        &parse_json_array("__str_to_vec_u64", input),
+    )
+}
+
+/// `vec_bool → VecX`: each element as 1 or 0 in the lane.
+macro_rules! vec_bool_to {
+    ( $( $to:ident $te:ty ),+ ) => {
+        paste::paste! { $(
+            #[crate::polydat_node(category = Conversions)]
+            fn [<__vec_bool_to_vec_ $to>](elems: &[bool]) -> Vec<$te> {
+                elems.iter().map(|&b| u8::from(b) as $te).collect()
+            }
+        )+ }
+    };
+}
+vec_bool_to!(u64 u64, i64 i64, i32 i32, i16 i16, i8 i8, f64 f64, f32 f32);
+
+#[crate::polydat_node(category = Conversions)]
+fn __vec_bool_to_vec_f16(elems: &[bool]) -> Vec<half::f16> {
+    elems
+        .iter()
+        .map(|&b| if b { half::f16::ONE } else { half::f16::ZERO })
+        .collect()
+}
+
+/// `VecX → vec_bool`: each element's truth, nonzero (a float's `-0.0`
+/// false and `NaN` true, as `x as bool` reads one).
+macro_rules! vec_truth {
+    ( $( $from:ident $fe:ty => $zero:expr ),+ ) => {
+        paste::paste! { $(
+            #[crate::polydat_node(category = Conversions)]
+            fn [<__vec_ $from _to_vec_bool>](elems: &[$fe]) -> Vec<bool> {
+                elems.iter().map(|&x| x != $zero).collect()
+            }
+        )+ }
+    };
+}
+vec_truth!(u64 u64 => 0, i64 i64 => 0, i32 i32 => 0, i16 i16 => 0, i8 i8 => 0,
+    f64 f64 => 0.0, f32 f32 => 0.0, f16 half::f16 => half::f16::ZERO);
+
+/// A `bool` list as bytes: one byte per element, `1` or `0`.
+#[crate::polydat_node(category = Conversions)]
+fn __vec_bool_to_bytes(elems: &[bool]) -> Vec<u8> {
+    elems.iter().map(|&b| u8::from(b)).collect()
+}
+
+/// Bytes as a `bool` list: each byte `1` or `0`, refused otherwise.
+#[crate::polydat_node(category = Conversions)]
+fn __bytes_to_vec_bool(b: &[u8]) -> Vec<bool> {
+    b.iter()
+        .map(|&x| match x {
+            0 => false,
+            1 => true,
+            _ => panic!("__bytes_to_vec_bool: byte {x} is not 0 or 1"),
+        })
+        .collect()
+}
+
+#[crate::polydat_node(category = Conversions)]
+fn __vec_bool_to_json(elems: &[bool]) -> Arc<serde_json::Value> {
+    Arc::new(serde_json::Value::Array(
+        elems.iter().map(|&b| serde_json::Value::Bool(b)).collect(),
+    ))
+}
+
+#[crate::polydat_node(category = Conversions)]
+fn __vec_bool_to_str(elems: &[bool]) -> String {
+    serde_json::Value::Array(elems.iter().map(|&b| serde_json::Value::Bool(b)).collect())
+        .to_string()
+}
+
+#[crate::polydat_node(category = Conversions)]
+fn __json_to_vec_bool(j: &serde_json::Value) -> Vec<bool> {
+    let arr = j
+        .as_array()
+        .unwrap_or_else(|| panic!("__json_to_vec_bool: JSON value is not an array"));
+    json_bool_elements("__json_to_vec_bool", arr)
+}
+
+#[crate::polydat_node(category = Conversions)]
+fn __str_to_vec_bool(input: &str) -> Vec<bool> {
+    json_bool_elements(
+        "__str_to_vec_bool",
+        &parse_json_array("__str_to_vec_bool", input),
+    )
+}

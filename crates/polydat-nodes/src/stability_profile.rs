@@ -16,7 +16,8 @@
 //! the node keeps nothing between evaluations. Every member comes from
 //! one evaluation, so reading several of them sees one window.
 
-use polydat::ast::{ConstantInputRefusal, Value};
+use polydat::ast::{ConstantInputRefusal, SliceArc, Value};
+use polydat::derive_support::NodeFunction;
 use polydat::dsl::factory::ConstArg;
 
 /// What a window is measured in: a count of samples, or milliseconds of
@@ -110,25 +111,39 @@ impl Reducer {
     }
 }
 
+/// How a bucket is reduced: by a built-in reducer, or by the function
+/// `fn(vec_f64) -> f64` the program passed.
+#[derive(Clone, Debug)]
+enum Reduce {
+    /// A built-in reducer, by its name.
+    BuiltIn(Reducer),
+    /// The program's function, compiled with the program.
+    Function(NodeFunction),
+}
+
 /// The unit and the reducer a node was built with, read once from its
 /// constants.
 #[derive(Clone, Debug)]
 pub struct Plan {
     unit: Unit,
-    reducer: Reducer,
+    reducer: Reduce,
 }
 
 impl polydat::derive_support::PolydatSetup for Plan {}
 
 impl Plan {
-    /// The plan of `unit` and `reducer`, which the factory has checked.
-    fn new(unit: &str, reducer: &str) -> Plan {
+    /// The plan of `unit` and `reducer`, which the factory has checked:
+    /// a built-in reducer's name, or a function.
+    fn new(unit: &str, reducer: &NodeFunction) -> Plan {
         let unknown = |e: String| -> ! {
             panic!("stability_profile: {e}; the factory refuses it before the node is built")
         };
         Plan {
             unit: Unit::parse(unit).unwrap_or_else(|e| unknown(e)),
-            reducer: Reducer::parse(reducer).unwrap_or_else(|e| unknown(e)),
+            reducer: match reducer.name() {
+                Some(name) => Reduce::BuiltIn(Reducer::parse(name).unwrap_or_else(|e| unknown(e))),
+                None => Reduce::Function(reducer.clone()),
+            },
         }
     }
 }
@@ -177,15 +192,12 @@ fn constant_inputs(
     constant: &dyn Fn(usize) -> Option<Value>,
 ) -> Result<(), ConstantInputRefusal> {
     let unit = node.plan.unit;
-    if let Some(Value::VecI64(scales)) = constant(1) {
+    if let Some(Value::VecU64(scales)) = constant(1) {
         if let Err(must_be) = check_scales(scales.as_slice()) {
             return Err(ConstantInputRefusal::new(1, must_be));
         }
         let buckets = node.buckets;
-        if unit == Unit::Elements
-            && buckets > 0
-            && scales.as_slice().iter().any(|&s| (s as u64) < buckets)
-        {
+        if unit == Unit::Elements && buckets > 0 && scales.as_slice().iter().any(|&s| s < buckets) {
             return Err(ConstantInputRefusal::new(
                 1,
                 format!("at least buckets ({buckets}) at every scale when unit is \"elements\""),
@@ -222,11 +234,11 @@ fn constant_inputs(
 
 /// Whether `scales` is a list a profile is taken at: what it must be
 /// otherwise.
-fn check_scales(scales: &[i64]) -> Result<(), &'static str> {
+fn check_scales(scales: &[u64]) -> Result<(), &'static str> {
     if scales.is_empty() {
         return Err("a non-empty list");
     }
-    if scales.iter().any(|&s| s <= 0) {
+    if scales.contains(&0) {
         return Err("a list of scales above 0");
     }
     if scales.windows(2).any(|w| w[0] >= w[1]) {
@@ -244,13 +256,13 @@ fn in_order(t: &[i64]) -> bool {
 /// level, the spread, the trend and the verdict, and the smallest scale
 /// that has settled.
 ///
-/// Signature: `stability_profile(samples: vec_f64, scales: vec_i64, unit:
+/// Signature: `stability_profile(samples: vec_f64, scales: vec_u64, unit:
 /// str = "elements", timestamps: vec_i64 = [], buckets: u64 = 0, reducer:
-/// str = "mean", margin: f64 = 0.05, min_samples: u64 = 4, floor: f64 =
-/// 1.0) -> {n: vec_i64, covered: vec_i64, center: vec_f64, mean: vec_f64,
+/// str | fn(vec_f64) -> f64 = "mean", margin: f64 = 0.05, min_samples: u64
+/// = 4, floor: f64 = 1.0) -> {n: vec_u64, covered: vec_u64, center: vec_f64, mean: vec_f64,
 /// stddev: vec_f64, cv: vec_f64, mad_rel: vec_f64, min: vec_f64, max:
 /// vec_f64, range_rel: vec_f64, slope_rel: vec_f64, drift_rel: vec_f64,
-/// stable: vec_i8, settled_scale: u64, settled_value: f64}`
+/// stable: vec_bool, settled_scale: u64, settled_value: f64}`
 ///
 /// Every list member is aligned with `scales`: position `i` describes
 /// `scales[i]`.
@@ -266,10 +278,14 @@ fn in_order(t: &[i64]) -> bool {
 ///   to one value by `reducer`; the statistics are taken over those
 ///   values. An empty bucket is skipped, so `n[i]` is how many carried
 ///   data. With `B = 0` they are taken over the raw samples, and `n[i] =
-///   covered[i]`. The reducers are `mean`, `median`, `sum`, `count`,
-///   `min`, `max`, `rate` (the sum over the bucket's duration in
+///   covered[i]`. The built-in reducers are `mean`, `median`, `sum`,
+///   `count`, `min`, `max`, `rate` (the sum over the bucket's duration in
 ///   milliseconds, `ms` only), and the quantiles `pNN` and `pNN.N`
-///   (`p50`, `p99.9`), linear between the two nearest ranks.
+///   (`p50`, `p99.9`), linear between the two nearest ranks. `reducer`
+///   also takes a function `fn(vec_f64) -> f64` (module_system.md §8): a
+///   module or a library node by name, or a partial application, which
+///   reduces each bucket's samples; a bucket it answers `None` for is
+///   skipped, as an empty one is.
 /// - **Statistics.** Over the values `v` of a scale: `center` is their
 ///   median, `mean`, `stddev` (population), `min` and `max`; with `d =
 ///   max(|center|, floor)`, `cv = stddev / d`, `mad_rel` the median
@@ -278,9 +294,10 @@ fn in_order(t: &[i64]) -> bool {
 ///   millisecond (a bucket at its midpoint) over `d`, and `drift_rel` the
 ///   mean of the last `⌊n/2⌋` values less the mean of the first `⌊n/2⌋`,
 ///   over `d`. One value has no slope and no drift: both are 0.
-/// - **Verdict.** `stable[i]` is 1 when `n[i] >= min_samples`, `cv[i] <=
-///   margin` and `|drift_rel[i]| <= margin` (each tested as a spread
-///   within `margin · d`, as `stability` tests it), and 0 otherwise. The
+/// - **Verdict.** `stable[i]` is `true` when `n[i] >= min_samples`,
+///   `cv[i] <= margin` and `|drift_rel[i]| <= margin` (each tested as a
+///   spread within `margin · d`, as `stability` tests it), and `false`
+///   otherwise. The
 ///   drift term keeps a slow ramp from passing on low dispersion alone.
 ///   `settled_scale` is the smallest stable scale and `settled_value` its
 ///   `center`; both are `None` when no scale is stable.
@@ -299,8 +316,6 @@ fn in_order(t: &[i64]) -> bool {
 ///
 /// The cost is linear in the window's length per scale, per evaluation:
 /// the median, the MAD and the quantiles are by selection, not sorting.
-/// The lists are `vec_i64` and `vec_i8` (0 or 1) because polydat has no
-/// `vec_u64` or `vec_bool` list carrier.
 #[polydat::polydat_node(
     category = Math,
     validate = validate,
@@ -326,7 +341,7 @@ fn in_order(t: &[i64]) -> bool {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn stability_profile(
     samples: &[f64],
-    scales: &[i64],
+    scales: &[u64],
     #[poly_default("elements")]
     #[constraint(StrParser(check_unit))]
     unit: polydat::derive_support::Const<&str>,
@@ -334,7 +349,8 @@ fn stability_profile(
     #[poly_default(0u64)] buckets: polydat::derive_support::Const<u64>,
     #[poly_default("mean")]
     #[constraint(StrParser(check_reducer))]
-    reducer: polydat::derive_support::Const<&str>,
+    #[poly_function("fn(vec_f64) -> f64")]
+    reducer: polydat::derive_support::Const<&NodeFunction>,
     #[poly_default(0.05f64)] margin: polydat::derive_support::Const<f64>,
     #[poly_default(4u64)]
     #[constraint(MinU64(2))]
@@ -344,8 +360,8 @@ fn stability_profile(
     floor: polydat::derive_support::Const<f64>,
     #[poly_const(Plan::new, from = (unit, reducer))] plan: &Plan,
 ) -> Option<(
-    Vec<i64>,
-    Vec<i64>,
+    Vec<u64>,
+    Vec<u64>,
     Vec<f64>,
     Vec<f64>,
     Vec<f64>,
@@ -356,7 +372,7 @@ fn stability_profile(
     Vec<f64>,
     Vec<f64>,
     Vec<f64>,
-    Vec<i8>,
+    Vec<bool>,
     Option<u64>,
     Option<f64>,
 )> {
@@ -401,8 +417,8 @@ struct Settings {
 /// A profile: one entry per scale in each list.
 #[derive(Debug, Default, PartialEq)]
 struct Profile {
-    n: Vec<i64>,
-    covered: Vec<i64>,
+    n: Vec<u64>,
+    covered: Vec<u64>,
     center: Vec<f64>,
     mean: Vec<f64>,
     stddev: Vec<f64>,
@@ -413,7 +429,7 @@ struct Profile {
     range_rel: Vec<f64>,
     slope_rel: Vec<f64>,
     drift_rel: Vec<f64>,
-    stable: Vec<i8>,
+    stable: Vec<bool>,
     settled_scale: Option<u64>,
     settled_value: Option<f64>,
 }
@@ -422,7 +438,7 @@ struct Profile {
 /// no answer: no samples, scales that are empty, not ascending or not
 /// above 0, an element scale below the bucket count, or with `ms`
 /// timestamps that are not one per sample in order.
-fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) -> Option<Profile> {
+fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) -> Option<Profile> {
     if samples.is_empty() || check_scales(scales).is_err() {
         return None;
     }
@@ -430,7 +446,7 @@ fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) ->
     if unit == Unit::Millis && (timestamps.len() != samples.len() || !in_order(timestamps)) {
         return None;
     }
-    if unit == Unit::Elements && s.buckets > 0 && scales.iter().any(|&sc| (sc as u64) < s.buckets) {
+    if unit == Unit::Elements && s.buckets > 0 && scales.iter().any(|&sc| sc < s.buckets) {
         return None;
     }
     let mut out = Profile::default();
@@ -441,7 +457,7 @@ fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) ->
     for &scale in scales {
         let (start, x_of) = match unit {
             Unit::Elements => {
-                let c = (scale as usize).min(samples.len());
+                let c = usize::try_from(scale).map_or(samples.len(), |c| c.min(samples.len()));
                 (samples.len() - c, None)
             }
             Unit::Millis => {
@@ -469,8 +485,11 @@ fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) ->
                     for k in 0..b {
                         let lo = k * covered / b;
                         let hi = (k + 1) * covered / b;
-                        if lo < hi {
-                            values.push(reduce(&window[lo..hi], s.plan.reducer, 0.0, &mut scratch));
+                        if lo < hi
+                            && let Some(v) =
+                                reduce(&window[lo..hi], &s.plan.reducer, 0.0, &mut scratch)
+                        {
+                            values.push(v);
                             xs.push((lo + hi) as f64 / 2.0);
                         }
                     }
@@ -487,12 +506,20 @@ fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) ->
                         while hi < covered && bucket_of(ts[hi], from, scale, b) == k {
                             hi += 1;
                         }
-                        values.push(reduce(&window[lo..hi], s.plan.reducer, span, &mut scratch));
-                        xs.push(from as f64 + (k as f64 + 0.5) * span);
+                        if let Some(v) =
+                            reduce(&window[lo..hi], &s.plan.reducer, span, &mut scratch)
+                        {
+                            values.push(v);
+                            xs.push(from as f64 + (k as f64 + 0.5) * span);
+                        }
                         lo = hi;
                     }
                 }
             }
+        }
+        if values.is_empty() {
+            // Every bucket was skipped: the function answered none.
+            return None;
         }
         let st = statistics(&values, &xs, s.floor, &mut scratch);
         let n = values.len();
@@ -500,11 +527,11 @@ fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) ->
         let stable =
             n as u64 >= s.min_samples && st.stddev <= band && (st.drift * st.floor).abs() <= band;
         if stable && out.settled_scale.is_none() {
-            out.settled_scale = Some(scale as u64);
+            out.settled_scale = Some(scale);
             out.settled_value = Some(st.center);
         }
-        out.n.push(n as i64);
-        out.covered.push(covered as i64);
+        out.n.push(n as u64);
+        out.covered.push(covered as u64);
         out.center.push(st.center);
         out.mean.push(st.mean);
         out.stddev.push(st.stddev);
@@ -515,21 +542,41 @@ fn profile(samples: &[f64], scales: &[i64], timestamps: &[i64], s: &Settings) ->
         out.range_rel.push((st.max - st.min) / st.floor);
         out.slope_rel.push(st.slope / st.floor);
         out.drift_rel.push(st.drift);
-        out.stable.push(i8::from(stable));
+        out.stable.push(stable);
     }
     Some(out)
 }
 
 /// The span of `(from, from + scale]` that `t` is in, of `b` equal ones.
-fn bucket_of(t: i64, from: i128, scale: i64, b: usize) -> usize {
+fn bucket_of(t: i64, from: i128, scale: u64, b: usize) -> usize {
     let offset = i128::from(t) - from;
     let k = (offset * b as i128 + i128::from(scale) - 1) / i128::from(scale) - 1;
     (k.max(0) as usize).min(b - 1)
 }
 
 /// One bucket reduced by `reducer`; `span` is its duration in
-/// milliseconds, which `rate` divides by.
-fn reduce(bucket: &[f64], reducer: Reducer, span: f64, scratch: &mut Vec<f64>) -> f64 {
+/// milliseconds, which `rate` divides by. `None` where the program's
+/// function answers none for it.
+fn reduce(bucket: &[f64], reducer: &Reduce, span: f64, scratch: &mut Vec<f64>) -> Option<f64> {
+    match reducer {
+        Reduce::BuiltIn(r) => Some(built_in(bucket, *r, span, scratch)),
+        Reduce::Function(f) => {
+            let fun = f.function().expect("a function reducer holds its function");
+            match fun.call(&[Value::VecF64(SliceArc::from_vec(bucket.to_vec()))]) {
+                Value::F64(v) => Some(v),
+                Value::None => None,
+                other => panic!(
+                    "stability_profile: the reducer {} answered {}, not an f64",
+                    fun.label(),
+                    other.type_name()
+                ),
+            }
+        }
+    }
+}
+
+/// One bucket reduced by the built-in `reducer`.
+fn built_in(bucket: &[f64], reducer: Reducer, span: f64, scratch: &mut Vec<f64>) -> f64 {
     let sum = || bucket.iter().sum::<f64>();
     match reducer {
         Reducer::Mean => sum() / bucket.len() as f64,
@@ -627,7 +674,10 @@ mod tests {
 
     fn settings(unit: Unit, buckets: u64, reducer: Reducer) -> Settings {
         Settings {
-            plan: Plan { unit, reducer },
+            plan: Plan {
+                unit,
+                reducer: Reduce::BuiltIn(reducer),
+            },
             buckets,
             margin: 0.05,
             min_samples: 4,
@@ -681,7 +731,7 @@ mod tests {
             &settings(Unit::Elements, 0, Reducer::Mean),
         )
         .expect("a profile");
-        assert_eq!(p.stable, vec![1, 1, 1]);
+        assert_eq!(p.stable, vec![true, true, true]);
         assert_eq!(p.settled_scale, Some(4));
         assert_eq!(p.settled_value, Some(5.0));
         assert_eq!(p.covered, vec![4, 8, 40]);

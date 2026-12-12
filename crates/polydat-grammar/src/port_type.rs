@@ -147,8 +147,15 @@ pub enum PortType {
     /// Typed `i8` vector slice (`Arc<[i8]>`). Completes the
     /// cranelift lane family; CQL `vector<tinyint, N>`.
     VecI8,
+    /// Typed `u64` vector slice (`Arc<[u64]>`): the list carrier for
+    /// counts, ordinals and sizes, whose elements are the `u64`s a
+    /// program computes with.
+    VecU64,
+    /// A list of truth values (`Arc<[bool]>`): the list carrier for
+    /// verdicts, one `bool` per element.
+    VecBool,
     /// A list of strings (`Arc<[Arc<str>]>`): the list carrier for
-    /// text, beside the seven numeric lanes. Each element is a shared
+    /// text, beside the numeric and truth lanes. Each element is a shared
     /// `str`, so copying the list or one element is a reference-count
     /// increment.
     VecStr,
@@ -296,6 +303,8 @@ impl PortType {
         PortType::VecF16,
         PortType::VecI16,
         PortType::VecI8,
+        PortType::VecU64,
+        PortType::VecBool,
         PortType::VecStr,
         PortType::Forms,
         PortType::Fragment,
@@ -343,6 +352,8 @@ impl PortType {
             | PortType::VecF16
             | PortType::VecI16
             | PortType::VecI8
+            | PortType::VecU64
+            | PortType::VecBool
             | PortType::VecStr
             | PortType::Forms
             | PortType::Fragment
@@ -403,6 +414,8 @@ impl PortType {
             | Self::VecF16
             | Self::VecI16
             | Self::VecI8
+            | Self::VecU64
+            | Self::VecBool
             | Self::VecStr
             | Self::Forms
             | Self::Fragment
@@ -459,6 +472,8 @@ impl PortType {
             Self::VecF16 => "vec_f16",
             Self::VecI16 => "vec_i16",
             Self::VecI8 => "vec_i8",
+            Self::VecU64 => "vec_u64",
+            Self::VecBool => "vec_bool",
             Self::VecStr => "vec_str",
             Self::Forms => "forms",
             Self::Fragment => "fragment",
@@ -515,6 +530,8 @@ impl PortType {
             "vec_f16" => Some(Self::VecF16),
             "vec_i16" => Some(Self::VecI16),
             "vec_i8" => Some(Self::VecI8),
+            "vec_u64" => Some(Self::VecU64),
+            "vec_bool" => Some(Self::VecBool),
             "vec_str" => Some(Self::VecStr),
             "forms" => Some(Self::Forms),
             "fragment" => Some(Self::Fragment),

@@ -71,7 +71,7 @@ impl RoundTripFinding {
 /// types carry no adapters and are excluded). Adding a variant here is
 /// only ever a lint-coverage improvement — omission under-lints, never
 /// mis-lints, because classification still comes from the catalog.
-const LINTABLE_TYPES: [PortType; 27] = [
+const LINTABLE_TYPES: [PortType; 29] = [
     PortType::U64,
     PortType::F64,
     PortType::U32,
@@ -98,6 +98,8 @@ const LINTABLE_TYPES: [PortType; 27] = [
     PortType::VecF16,
     PortType::VecI16,
     PortType::VecI8,
+    PortType::VecU64,
+    PortType::VecBool,
     PortType::VecStr,
 ];
 

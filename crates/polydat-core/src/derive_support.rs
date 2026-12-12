@@ -481,6 +481,8 @@ impl_wire_vec!(i64, VecI64, VecI64);
 impl_wire_vec!(half::f16, VecF16, VecF16);
 impl_wire_vec!(i16, VecI16, VecI16);
 impl_wire_vec!(i8, VecI8, VecI8);
+impl_wire_vec!(u64, VecU64, VecU64);
+impl_wire_vec!(bool, VecBool, VecBool);
 impl_wire_vec!(Arc<str>, VecStr, VecStr);
 
 // ── Combinators ────────────────────────────────────────────────
@@ -783,18 +785,92 @@ impl<T> std::ops::DerefMut for Const<T> {
     }
 }
 
-/// A variadic run of signed or float wires, as a `#[polydat_node]` body
-/// reads it: `values: Variadic<'_, i64>` declares one `i64` port per
-/// argument, `Variadic<'_, f64>` one `f64` port, and the body sees the
-/// values read, in order, as a slice (`Deref<Target = [T]>`). The
-/// wrapper is the spelling, since `&[i64]` and `&[f64]` are the
-/// `vec_i64` and `vec_f64` vector wires; a run of `u64` wires is
-/// `&[u64]`.
+/// The value of a constant parameter that takes a function
+/// (`#[poly_function("fn(vec_f64) -> f64")] f: Const<&NodeFunction>`,
+/// module_system.md §8): the function the program passed, compiled with
+/// the program, or the name a string literal gives, which the node reads
+/// as one of its own built-ins (`stability_profile`'s `reducer: "mean"`).
 ///
-/// On a compiled engine the slice is the step's slot words, read as
-/// the element in place ([`words_as_i64`], [`words_as_f64`]), as a
-/// `&[u64]` run is the words themselves: the node's `compiled_u64`
-/// closure and its slot kit build no list per call, at any arity.
+/// A function is never a value at run time: the compiler compiles the
+/// function's body with the program, once, and the node calls it with
+/// [`Self::function`] and `CompiledFunction::call`, as a `fold` runs its
+/// step.
+#[derive(Clone)]
+pub enum NodeFunction {
+    /// A name the program wrote as a string literal.
+    Named(String),
+    /// A function the program passed, compiled with the program.
+    Compiled(Arc<crate::library::function::CompiledFunction>),
+}
+
+impl std::fmt::Debug for NodeFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodeFunction::Named(name) => f.debug_tuple("Named").field(name).finish(),
+            NodeFunction::Compiled(fun) => f.debug_tuple("Compiled").field(&fun.label()).finish(),
+        }
+    }
+}
+
+impl NodeFunction {
+    /// The name `name`, as a string literal gives it.
+    pub fn named(name: impl Into<String>) -> Self {
+        NodeFunction::Named(name.into())
+    }
+
+    /// The function a constant argument holds: a string literal's name,
+    /// or the function the compiler built (`ConstArg::Opaque`). `None`
+    /// for a constant of another kind.
+    pub fn from_const_arg(c: &crate::dsl::factory::ConstArg) -> Option<Self> {
+        match c {
+            crate::dsl::factory::ConstArg::Str(s) => Some(NodeFunction::Named(s.clone())),
+            other => other
+                .as_opaque::<crate::library::function::CompiledFunction>()
+                .map(NodeFunction::Compiled),
+        }
+    }
+
+    /// The name, for a string literal's; `None` for a function.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            NodeFunction::Named(name) => Some(name),
+            NodeFunction::Compiled(_) => None,
+        }
+    }
+
+    /// The function, for a passed one; `None` for a name.
+    pub fn function(&self) -> Option<&crate::library::function::CompiledFunction> {
+        match self {
+            NodeFunction::Named(_) => None,
+            NodeFunction::Compiled(fun) => Some(fun),
+        }
+    }
+
+    /// The value as the node's meta shows it, which tells two nodes of
+    /// other functions apart: the name, or `fn ` and the function's
+    /// compiled body.
+    pub fn shown(&self) -> String {
+        match self {
+            NodeFunction::Named(name) => name.clone(),
+            NodeFunction::Compiled(fun) => format!("fn {}", fun.identity()),
+        }
+    }
+}
+
+/// A variadic run of `u64`, `bool`, signed or float wires, as a
+/// `#[polydat_node]` body reads it: `values: Variadic<'_, u64>`
+/// declares one `u64` port per argument, `Variadic<'_, bool>` one
+/// `bool` port, `Variadic<'_, i64>` one `i64` port and
+/// `Variadic<'_, f64>` one `f64` port, and the body sees the values
+/// read, in order, as a slice (`Deref<Target = [T]>`). The wrapper is
+/// the spelling, since `&[u64]`, `&[bool]`, `&[i64]` and `&[f64]` are
+/// the `vec_u64`, `vec_bool`, `vec_i64` and `vec_f64` list wires.
+///
+/// On a compiled engine the slice of a `u64`, `i64` or `f64` run is the
+/// step's slot words, read as the element in place (the words
+/// themselves, [`words_as_i64`], [`words_as_f64`]): the node's
+/// `compiled_u64` closure and its slot kit build no list per call, at
+/// any arity.
 pub struct Variadic<'a, T>(pub &'a [T]);
 
 impl<T> std::ops::Deref for Variadic<'_, T> {
@@ -1321,6 +1397,8 @@ mod tests {
             PortType::VecF16 => Value::VecF16(SliceArc::from_vec(vec![half::f16::from_f32(0.5)])),
             PortType::VecI16 => Value::VecI16(SliceArc::from_vec(vec![-300i16, 300])),
             PortType::VecI8 => Value::VecI8(SliceArc::from_vec(vec![-8i8, 8])),
+            PortType::VecU64 => Value::VecU64(SliceArc::from_vec(vec![u64::MAX, 0])),
+            PortType::VecBool => Value::VecBool(SliceArc::from_vec(vec![true, false])),
             PortType::VecStr => Value::VecStr(SliceArc::from_vec(vec![
                 "a".into(),
                 "é\"b".into(),

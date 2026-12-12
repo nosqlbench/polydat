@@ -295,13 +295,17 @@ quote := "she said \"hi\""
 
 `[e_1, …, e_n]` is a constant list, one meaning wherever it is written
 in an expression. Each element is a literal: a number, possibly negated,
-or a string; an element that is not one (`[u, 2]`) is refused, naming
-it, since a list literal is a constant. Its type is the list of its
-elements':
+a string, or `true` or `false`; an element that is not one (`[u, 2]`) is
+refused, naming it, since a list literal is a constant. Its type is the
+list of its elements':
 
 - `vec_str` when its elements are strings;
+- `vec_bool` when they are `bool`s;
 - `vec_f64` when one element is a float, the integers widened;
-- `vec_i64` when they are integers.
+- `vec_i64` when they are integers and one is negated;
+- `vec_u64` when they are integers none of which is negated, as an
+  integer literal is a `u64` and a negated one an `i64`
+  (§[2.1](#sec-int-literals)).
 
 Where a list type is declared (a wire parameter of a list type, an
 extern's default, a typed `shared` cell, a module's parameter), the list
@@ -309,8 +313,7 @@ is of that type instead, each element a value of its element type by
 the rule of an argument's literal (§[2.1](#sec-int-literals)):
 `extern v: vec_i32 = [1, 2]`, and `vec_dot_f32(v, [0.5, 0.25])`. An
 empty list has no element to say its type and is refused where nothing
-declares one. A list mixing strings and numbers, and a list of `bool`s,
-is refused. A constant list parameter (`is_one_of`'s `allowed`, which
+declares one. A list mixing strings, `bool`s and numbers is refused. A constant list parameter (`is_one_of`'s `allowed`, which
 takes its values one constant at a time) takes a list literal's
 elements, or a `const` bound to one, as it takes them written out:
 `is_one_of(u, [1, 7])` is `is_one_of(u, 1, 7)`. A comprehension's source
@@ -321,6 +324,8 @@ input cycle: u64
 weights := [60.0, 20.0, 15.0, 5.0]
 names := ["a", "b"]
 counts := [3, -1, 7]
+sizes := [3, 1, 7]
+verdicts := [true, false]
 ```
 
 `weights` is a `vec_f64`, `names` a `vec_str` and `counts` a `vec_i64`,
@@ -2417,7 +2422,7 @@ typed port or parameter it is a value of that type when it is one
 
 `T-ArrayLit` gives a list literal one meaning wherever it is written: a
 constant list of its elements' type, refused when an element is not a
-literal number or string (§[2.5](#sec-array-literals)). Where a list
+literal number, string or `bool` (§[2.5](#sec-array-literals)). Where a list
 type is declared, by a port, a parameter or a slot, T-LitArg types it
 as that list, each element a value of the element type. An empty list
 has no rule of its own and is typed only by T-LitArg.
@@ -2739,9 +2744,9 @@ The parser/compiler reject, with diagnostics:
   required one (§[8](#sec-calls)); a literal argument outside its port's
   or parameter's range; a module argument that does not widen to its
   parameter's type (§[13](#sec-modules)).
-- A list literal with an element that is not a literal number or
-  string, of strings and numbers both, of `bool`s, or empty where
-  nothing declares its type (§[2.5](#sec-array-literals)).
+- A list literal with an element that is not a literal number, string
+  or `bool`, of more than one of those kinds, or empty where nothing
+  declares its type (§[2.5](#sec-array-literals)).
 - A `bool` written as a number in a default, an initializer, a constant
   parameter or an argument (§[2.6](#sec-bool)), and a number wired to a
   `bool` port without `as bool` (§[7.2](#sec-truth)).

@@ -32,7 +32,7 @@ phase ahead of consumers.";
 /// `(b_i, v_i)` shares an index), and slices `inputs` at the
 /// midpoint at eval time.
 #[polydat::polydat_node(category = Comparison, variadic_min = 1)]
-fn pick(selectors: &[bool], values: &[Value]) -> Value {
+fn pick(selectors: polydat::derive_support::Variadic<'_, bool>, values: &[Value]) -> Value {
     let n = selectors.len();
     debug_assert_eq!(
         n,

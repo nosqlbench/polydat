@@ -819,6 +819,15 @@ pub struct ParamSpec {
     /// the wire. `None` for a required wire and for every constant,
     /// whose default is its [`Self::example`].
     pub wire_default: Option<&'static str>,
+    /// For a constant parameter that also takes a function
+    /// (module_system.md §8), the function type it takes, as program
+    /// text (`fn(vec_f64) -> f64`): a call passes a module or a library
+    /// node by name, a partial application, or a function parameter of
+    /// an enclosing module there, which the compiler compiles with the
+    /// program and hands the node as a
+    /// [`NodeFunction`](crate::derive_support::NodeFunction). `None` for
+    /// every other parameter.
+    pub function: Option<&'static str>,
 }
 
 /// What a constant parameter takes (polydat_grammar.md §8).
@@ -857,6 +866,7 @@ impl ParamSpec {
             constraint: None,
             const_kind: ConstKind::State,
             wire_default: None,
+            function: None,
         }
     }
 
@@ -893,6 +903,14 @@ impl ParamSpec {
     /// `why`.
     pub const fn build_only(mut self, why: &'static str) -> Self {
         self.const_kind = ConstKind::Build(why);
+        self
+    }
+
+    /// The constant parameter as one that also takes a function of the
+    /// type `ty`, written as program text (`fn(vec_f64) -> f64`)
+    /// ([`Self::function`]).
+    pub const fn takes_function(mut self, ty: &'static str) -> Self {
+        self.function = Some(ty);
         self
     }
 

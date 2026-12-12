@@ -134,6 +134,8 @@ const MATRIX_TYPES: &[(PortType, &str)] = &[
     (PortType::VecF16, "vH"),
     (PortType::VecI16, "vS"),
     (PortType::VecI8, "v8"),
+    (PortType::VecU64, "vU"),
+    (PortType::VecBool, "vB"),
     (PortType::VecStr, "vT"),
 ];
 
@@ -155,6 +157,8 @@ fn is_vector(p: PortType) -> bool {
             | PortType::VecF16
             | PortType::VecI16
             | PortType::VecI8
+            | PortType::VecU64
+            | PortType::VecBool
     )
 }
 /// A list of strings converts to and from its text and its JSON, and

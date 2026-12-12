@@ -1636,7 +1636,7 @@ fn profile_facets(
 /// `[start_of(p), end_of(p))`, and a partition inherently knows its
 /// start (no cross-iteration carry needed). `idx_of(p)` is the 0-based
 /// masked position (pairs with `matching_profile_name_at` to address
-/// the tier's own ground-truth facets); `count_of(p)` is the number of
+/// the tier's own ground-truth facets); `partition_count_of(p)` is the number of
 /// masked tiers; `base_extent` is the largest masked tier's size.
 ///
 /// `pattern` follows the literal / glob / regex promotion of

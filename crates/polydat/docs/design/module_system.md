@@ -462,7 +462,47 @@ bound to, with its filled arguments the calling scope's wires, so it
 runs as it would in the body (where it was refused as an unknown
 function).
 
+### 8.2 A library node's parameter that takes a function
+
+A library node's constant parameter may take a function as well as its
+constants, when the node declares the function type it takes
+(`ParamSpec::function`; `#[poly_function("fn(vec_f64) -> f64")] f:
+Const<&NodeFunction>` in a `#[polydat_node]`). `stability_profile`'s
+`reducer` takes a built-in reducer's name or a `fn(vec_f64) -> f64`. A
+call passes there what a module's function parameter takes: a module or
+a library node by name, a partial application, or a function parameter
+of the module whose body the call is in, checked against the declared
+type as above:
+
+```polydat compile
+extern xs: vec_f64
+scaled_sum(v: vec_f64, k: f64) -> (s: f64) := {
+    s := vec_sum_f64(v) * k
+}
+p := stability_profile(xs, [8], buckets: 2, reducer: scaled_sum(_, 2.0), min_samples: 2)
+q := stability_profile(xs, [8], buckets: 2, reducer: vec_max_f64, min_samples: 2)
+```
+
+The node is no inlining, so the function cannot be substituted into it.
+The compiler compiles the function's body with the program, once, as a
+body program whose inputs are the function's parameters and whose
+output is its result, as a `fold` compiles its step, and builds the node
+with it (`library::function::CompiledFunction`); the node calls it with
+the values it computes, on every engine, the body running on the
+interpreter with native cones. A filled argument is evaluated when the
+program is built, so it is a constant; one computed per cycle is
+refused, since the node has no wire for it (``line 6, col 53:
+`stability_profile`: its parameter `reducer` takes the function type
+fn(vec_f64) -> f64, and `scaled_sum(_, to_f64(cycle))` fills a parameter
+with a value computed per cycle; the function is compiled with the
+program, so its filled arguments are constants (module_system.md
+§8)``). A function whose shape does not fit is refused naming both
+types, and a function type whose parameters or result are not values
+is refused where the node is called.
+
 **Implementation.** `polydat-core/src/dsl/functions.rs` (function
-arguments, their shape, the substitution and the refusals),
+arguments, their shape, the substitution and the refusals, and a
+library node's function argument, `node_function_argument`),
 `polydat-core/src/dsl/modules.rs` (binding a function parameter while a
-module inlines).
+module inlines), `polydat-core/src/library/function.rs` (the compiled
+function a node calls).

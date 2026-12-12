@@ -500,6 +500,8 @@ fn a_vector_written_to_a_scalar_slot_and_only_there_names_the_reduction() {
         PortType::VecF16,
         PortType::VecI16,
         PortType::VecI8,
+        PortType::VecU64,
+        PortType::VecBool,
         PortType::VecStr,
     ];
     let hinted = |got: PortType, expected: PortType| {

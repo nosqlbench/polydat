@@ -22,7 +22,7 @@
 //!   strings (`&str`, `String`, `Arc<str>`), bytes (`&[u8]`,
 //!   `Vec<u8>`, `Arc<[u8]>`), JSON (`&serde_json::Value`,
 //!   `Arc<serde_json::Value>`), typed vectors (`&[f32]`, `Vec<i64>`,
-//!   ...), SIMD registers (`Bits128`, `[i32; 4]`, ...), `Arc<T>`
+//!   `&[u64]`, `&[bool]`, ...), SIMD registers (`Bits128`, `[i32; 4]`, ...), `Arc<T>`
 //!   handles, and host `Ext` types. `Option<T>` marks an input that
 //!   may be unset; `Config<T>` marks a configuration-cost wire.
 //!   `#[constraint(Variant)]` attaches a `ConstConstraint` to a
@@ -43,9 +43,9 @@
 //!   pattern) and decodes it by that type. Otherwise it is a `Value`
 //!   argument: the first PolyWire is what a `Value` return hands on,
 //!   and `same_type(...)` may name it.
-//! - **Variadic** — a `&[T]` argument for `T` in `u64`, `bool`,
-//!   `&str`, `String`, `Value`, or `Variadic<'_, i64>` /
-//!   `Variadic<'_, f64>`; two consecutive slices form a
+//! - **Variadic** — a `&[T]` argument for `T` in `&str`, `String`,
+//!   `Value`, or `Variadic<'_, T>` for `T` in `u64`, `bool`, `i64` and
+//!   `f64` (whose `&[T]` is a list wire); two consecutive slices form a
 //!   split-halves shape. `variadic_min` and `identity` describe the
 //!   arity; the generated build refuses a call with fewer wires than
 //!   `variadic_min` (pairs, under the split-halves shape). A run of
@@ -710,6 +710,9 @@ struct ClassifiedArg {
     /// reason a late value's refusal gives. Without it a constant is a
     /// state constant (polydat_grammar.md §8).
     build_only: Option<syn::LitStr>,
+    /// `#[poly_function("fn(vec_f64) -> f64")]`: the function type a
+    /// `Const<&NodeFunction>` parameter takes (`ParamSpec::function`).
+    function: Option<syn::LitStr>,
 }
 
 /// How a `Const` list argument asked for its elements: borrowed from
@@ -767,7 +770,11 @@ enum ArgKind {
 /// and how `eval()` materialises the slice for the body call.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VariadicElement {
+    /// `Variadic<u64>` — every wire a `u64`. Spelled through the
+    /// wrapper because `&[u64]` is the `VecU64` list wire.
     U64,
+    /// `Variadic<bool>` — every wire a `bool`. Spelled through the
+    /// wrapper because `&[bool]` is the `VecBool` list wire.
     Bool,
     /// `Variadic<i64>` — every wire a signed integer, read as its
     /// `i64`. Spelled through the wrapper because `&[i64]` is the
@@ -817,7 +824,10 @@ impl VariadicElement {
     /// `derive_support::Variadic` wrapper the argument is spelled with.
     fn body_view(self, slice: TokenStream2) -> TokenStream2 {
         match self {
-            VariadicElement::I64 | VariadicElement::F64 => {
+            VariadicElement::U64
+            | VariadicElement::Bool
+            | VariadicElement::I64
+            | VariadicElement::F64 => {
                 quote!(polydat::derive_support::Variadic(#slice))
             }
             _ => quote!(#slice),
@@ -834,7 +844,7 @@ impl VariadicElement {
     /// (`&str`, `String`, `Value`).
     fn words_view(self, words: TokenStream2) -> Option<TokenStream2> {
         match self {
-            VariadicElement::U64 => Some(quote!(#words)),
+            VariadicElement::U64 => Some(self.body_view(quote!(#words))),
             VariadicElement::I64 => {
                 Some(self.body_view(quote!(polydat::derive_support::words_as_i64(#words))))
             }
@@ -908,6 +918,12 @@ enum ConstShape {
     /// concrete `T` comes from the argument's declared type, so this
     /// variant carries none and the enum stays `Copy`.
     Opaque,
+    /// `Const<&NodeFunction>` — a parameter that takes a function
+    /// (`#[poly_function("fn(vec_f64) -> f64")]`, module_system.md §8):
+    /// the function the compiler built from the program's argument,
+    /// carried as [`ConstArg::Opaque`], or the name a string literal
+    /// gives.
+    Function,
 }
 
 impl ConstShape {
@@ -922,6 +938,8 @@ impl ConstShape {
             // const slot on the node's meta; the assembler and the
             // JIT walkers see the wires and nothing else.
             ConstShape::Opaque => quote!(polydat::ast::SlotType::ConstStr),
+            // A function, or a name written as a string.
+            ConstShape::Function => quote!(polydat::ast::SlotType::ConstStr),
         }
     }
 
@@ -939,6 +957,7 @@ impl ConstShape {
                 let t = opaque.expect("an opaque const names its type");
                 quote!(std::sync::Arc<#t>)
             }
+            ConstShape::Function => quote!(polydat::derive_support::NodeFunction),
         }
     }
 
@@ -983,6 +1002,17 @@ impl ConstShape {
                     ))),
                 })
             }
+            ConstShape::Function => {
+                let slot = self.slot_type_tokens();
+                quote!(match polydat::derive_support::NodeFunction::from_const_arg(#c) {
+                    Some(v) => v,
+                    None => return Some(Err(format!(
+                        "bad constant {}: {}",
+                        name,
+                        #c.mismatch(#param, #slot)
+                    ))),
+                })
+            }
         }
     }
 
@@ -997,6 +1027,7 @@ impl ConstShape {
             ConstShape::Bool => quote!(polydat::derive_support::Const(#field_ref)),
             ConstShape::Str => quote!(polydat::derive_support::Const(#field_ref.as_str())),
             ConstShape::Opaque => quote!(polydat::derive_support::Const(#field_ref.clone())),
+            ConstShape::Function => quote!(polydat::derive_support::Const(&#field_ref)),
         }
     }
 }
@@ -1228,7 +1259,7 @@ fn const_shape_to_jit_type(s: ConstShape) -> Option<JitType> {
         // it by clone, and native lowerings read it from the node.
         // Nor does a compiler-built value, which is an `Arc` the node
         // holds rather than bits.
-        ConstShape::Str | ConstShape::Opaque => None,
+        ConstShape::Str | ConstShape::Opaque | ConstShape::Function => None,
     }
 }
 
@@ -1332,6 +1363,12 @@ fn classify_type(ty: &Type) -> Option<ConstShape> {
         // needed; the shape itself carries no type so it stays `Copy`
         // with the rest.
         _ if is_generic_named(inner, "Arc") => Some(ConstShape::Opaque),
+        // `Const<&NodeFunction>`, however `NodeFunction` is qualified:
+        // the body borrows the node's function, as `Const<&str>`
+        // borrows its string, so a call clones nothing.
+        _ if matches!(inner, Type::Reference(r) if matches!(&*r.elem, Type::Path(p) if p.path.segments.last().is_some_and(|l| l.ident == "NodeFunction"))) => {
+            Some(ConstShape::Function)
+        }
         _ => None,
     }
 }
@@ -1451,6 +1488,25 @@ fn classify_dynamic_outputs(ty: &Type) -> Option<Type> {
             None
         }
     })
+}
+
+/// Extract a `#[poly_function("fn(T, …) -> T")]` attribute: the function
+/// type a `Const<&NodeFunction>` parameter takes, as program text.
+fn parse_poly_function(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::LitStr>> {
+    for attr in attrs {
+        if !attr.path().is_ident("poly_function") {
+            continue;
+        }
+        let ty: syn::LitStr = attr.parse_args().map_err(|_| {
+            syn::Error::new_spanned(
+                attr,
+                "#[poly_function(\"fn(T, …) -> T\")] names the function type the parameter \
+                 takes, as a string",
+            )
+        })?;
+        return Ok(Some(ty));
+    }
+    Ok(None)
 }
 
 /// Extract a `#[poly_build("why")]` attribute: a constant that has to be
@@ -1641,9 +1697,10 @@ enum WrapperWire {
     /// Inline-downcast in arg_bindings; inline-upcast in
     /// result_to_outputs. Handle dispatch.
     Handle,
-    /// One of the eight list variants: the seven typed vectors
+    /// One of the ten list variants: the nine typed vectors
     /// `VecF32` / `VecI32` / `VecF64` / `VecI64` / `VecF16` / `VecI16`
-    /// / `VecI8`, and `VecStr`, a list of `Arc<str>`. The macro emits
+    /// / `VecI8` / `VecU64` / `VecBool`, and `VecStr`, a list of
+    /// `Arc<str>`. The macro emits
     /// the matching `PortType::Vec*`; the Wire impls in derive_support
     /// are autogenerated from a macro_rules! expansion per element
     /// type.
@@ -1654,6 +1711,8 @@ enum WrapperWire {
     VecF16,
     VecI16,
     VecI8,
+    VecU64,
+    VecBool,
     VecStr,
 }
 
@@ -1812,7 +1871,7 @@ enum BorrowWire {
     Bytes,
     /// `&serde_json::Value` → `Value::Json(j)` → `j.as_ref()`.
     Json,
-    /// `&[T]` for T in {f32, i32, f64, i64, f16, i16, i8, Arc<str>} —
+    /// `&[T]` for T in {f32, i32, f64, i64, f16, i16, i8, u64, bool, Arc<str>} —
     /// typed vector borrow, a list of strings among them. Variant tracked separately so we can emit
     /// the right `Value::Vec*` arm; element type is recovered
     /// from the syntactic recognition.
@@ -1874,6 +1933,8 @@ fn is_borrow_wire_shape(ty: &Type) -> Option<BorrowWire> {
                     "f16" => ("VecF16", quote!(polydat::ast::PortType::VecF16)),
                     "i16" => ("VecI16", quote!(polydat::ast::PortType::VecI16)),
                     "i8" => ("VecI8", quote!(polydat::ast::PortType::VecI8)),
+                    "u64" => ("VecU64", quote!(polydat::ast::PortType::VecU64)),
+                    "bool" => ("VecBool", quote!(polydat::ast::PortType::VecBool)),
                     _ => return None,
                 };
                 return Some(BorrowWire::Vec(variant, port_expr));
@@ -1968,6 +2029,8 @@ fn classify_vec_wire(ty: &Type) -> Option<WrapperWire> {
         "f16" => Some(WrapperWire::VecF16),
         "i16" => Some(WrapperWire::VecI16),
         "i8" => Some(WrapperWire::VecI8),
+        "u64" => Some(WrapperWire::VecU64),
+        "bool" => Some(WrapperWire::VecBool),
         _ => None,
     }
 }
@@ -2019,10 +2082,11 @@ fn strip_borrowed_slice(ty: &Type) -> Option<&Type> {
     Some(&slc.elem)
 }
 
-/// Detect `&[T]` (variadic) in arg-type position, or the wrapper
-/// `Variadic<i64>` / `Variadic<f64>` (`derive_support::Variadic`), the
-/// spelling of a variadic run of signed or float wires, since `&[i64]`
-/// and `&[f64]` are vector wires.
+/// Detect `&[T]` (variadic) in arg-type position for a string or a
+/// value element, or the wrapper `Variadic<T>`
+/// (`derive_support::Variadic`) for `T` one of `u64`, `bool`, `i64`
+/// and `f64`, the spelling of a variadic run of those wires, since
+/// `&[u64]`, `&[bool]`, `&[i64]` and `&[f64]` are list wires.
 /// Returns the recognised element type for the supported primitive
 /// element set; `None` otherwise (bare reference, non-slice, or
 /// unsupported element type). Structural match — works regardless
@@ -2034,6 +2098,12 @@ fn classify_variadic(ty: &Type) -> Option<VariadicElement> {
         && let syn::PathArguments::AngleBracketed(generics) = &last.arguments
     {
         return generics.args.iter().find_map(|arg| match arg {
+            syn::GenericArgument::Type(syn::Type::Path(elem)) if elem.path.is_ident("u64") => {
+                Some(VariadicElement::U64)
+            }
+            syn::GenericArgument::Type(syn::Type::Path(elem)) if elem.path.is_ident("bool") => {
+                Some(VariadicElement::Bool)
+            }
             syn::GenericArgument::Type(syn::Type::Path(elem)) if elem.path.is_ident("i64") => {
                 Some(VariadicElement::I64)
             }
@@ -2071,12 +2141,10 @@ fn classify_variadic(ty: &Type) -> Option<VariadicElement> {
         return None;
     }
     match last.ident.to_string().as_str() {
-        "u64" => Some(VariadicElement::U64),
-        // NOTE: `&[f64]` is deliberately NOT variadic — it is the
-        // `VecF64` vector wire, uniform with every other lane
-        // element (`&[f32]`/`&[i32]`/…). A variadic run of f64
-        // wires would need an explicit `Variadic<f64>` spelling.
-        "bool" => Some(VariadicElement::Bool),
+        // NOTE: `&[u64]`, `&[bool]`, `&[i64]` and `&[f64]` are
+        // deliberately NOT variadic — each is its list's wire
+        // (`vec_u64`, `vec_bool`, …), uniform with every lane element.
+        // A variadic run of those wires is spelled `Variadic<T>`.
         "String" => Some(VariadicElement::OwnedString),
         "Value" => Some(VariadicElement::Value),
         "DeclaredValue" => Some(VariadicElement::DeclaredValue),
@@ -2176,6 +2244,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 let setup_attr = parse_poly_const(&pat_ty.attrs)?;
                 let constraint = parse_constraint(&pat_ty.attrs)?;
                 let build_only = parse_poly_build(&pat_ty.attrs)?;
+                let function = parse_poly_function(&pat_ty.attrs)?;
                 let reads_declared = classify_declared_value(&declared_ty);
                 let is_polywire = classify_polywire(&declared_ty) || reads_declared;
                 let variadic_elem = classify_variadic(&declared_ty);
@@ -2307,6 +2376,15 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                          when the program is built; a wire or a setup argument is no constant",
                     ));
                 }
+                let takes_function = matches!(kind, ArgKind::Const(ConstShape::Function));
+                if takes_function != function.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        pat_ty,
+                        "a parameter that takes a function is `Const<&NodeFunction>` with \
+                         #[poly_function(\"fn(T, …) -> T\")], the function type it takes; \
+                         each needs the other",
+                    ));
+                }
                 args.push(ClassifiedArg {
                     name: ident,
                     declared_ty,
@@ -2315,6 +2393,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     constraint,
                     reads_declared,
                     build_only,
+                    function,
                 });
             }
         }
@@ -2482,6 +2561,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 WrapperWire::VecF16 => quote!(polydat::ast::PortType::VecF16),
                 WrapperWire::VecI16 => quote!(polydat::ast::PortType::VecI16),
                 WrapperWire::VecI8 => quote!(polydat::ast::PortType::VecI8),
+                WrapperWire::VecU64 => quote!(polydat::ast::PortType::VecU64),
+                WrapperWire::VecBool => quote!(polydat::ast::PortType::VecBool),
                 WrapperWire::VecStr => quote!(polydat::ast::PortType::VecStr),
             });
         }
@@ -2588,6 +2669,11 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                         quote!(polydat::ast::ConstValue::Str(
                             "<compiler-built>".to_string()
                         ))
+                    }
+                    // The name, or the function's body: two nodes of
+                    // other functions are two nodes.
+                    ConstShape::Function => {
+                        quote!(polydat::ast::ConstValue::Str(#field_name.shown()))
                     }
                 };
                 slot_exprs.push(quote! {
@@ -2773,6 +2859,10 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 (ArgKind::Wire, Some(text)) => quote!(Some(#text)),
                 _ => quote!(None),
             };
+            let function = match &a.function {
+                Some(ty) => quote!(Some(#ty)),
+                None => quote!(None),
+            };
             // `ParamSpec` is `#[non_exhaustive]`, so the spec starts from
             // its constructor and each field the signature decides is
             // set on it.
@@ -2784,6 +2874,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     spec.constraint = #constraint;
                     spec.const_kind = #const_kind;
                     spec.wire_default = #wire_default;
+                    spec.function = #function;
                     spec
                 }
             })
@@ -3241,12 +3332,18 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         /// `Const<Vec<C>>` — backing field is `Vec<C>`; setup fn
         /// typically wants `&Vec<C>` or `&[C]`.
         VecValues,
+        /// `Const<&NodeFunction>` — the setup fn takes it by
+        /// reference.
+        ScalarRef,
     }
     let const_shape_by_name: std::collections::HashMap<String, ConstSourceShape> = args
         .iter()
         .filter_map(|a| match &a.kind {
             ArgKind::Const(ConstShape::Str) => {
                 Some((a.name.to_string(), ConstSourceShape::ScalarStr))
+            }
+            ArgKind::Const(ConstShape::Function) => {
+                Some((a.name.to_string(), ConstSourceShape::ScalarRef))
             }
             ArgKind::Const(_) => Some((a.name.to_string(), ConstSourceShape::ScalarValue)),
             ArgKind::ConstVec(..) => Some((a.name.to_string(), ConstSourceShape::VecValues)),
@@ -3280,6 +3377,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     let expr = match shape {
                         Some(ConstSourceShape::ScalarStr) => quote!(#src.as_str()),
                         Some(ConstSourceShape::ScalarValue) => quote!(#src),
+                        Some(ConstSourceShape::ScalarRef) => quote!(&#src),
                         // ConstVec source: pass a borrow of the
                         // Vec. Setup fn signatures like
                         // `fn build(w: &Vec<f64>)` or
@@ -3526,6 +3624,9 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                         // call `.to_string()` to land on owned.
                         match shape {
                             ConstShape::Str => quote!((#default_expr).to_string()),
+                            ConstShape::Function => {
+                                quote!(polydat::derive_support::NodeFunction::named(#default_expr))
+                            }
                             _ => quote!(#default_expr),
                         }
                     }
@@ -3850,7 +3951,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 // ConstVec is JIT-ineligible (the JIT u64 buffer
                 // has no slot shape for a variable-length list).
                 ArgKind::Setup(_) | ArgKind::PolyWire | ArgKind::ConstVec(..) => None,
-                // A variadic of whole words (`&[u64]`,
+                // A variadic of whole words (`Variadic<u64>`,
                 // `Variadic<i64>`, `Variadic<f64>`) rides the Phase
                 // 2 closure in place: the buffer is the slice, read
                 // as the element (`VariadicElement::words_view`).
@@ -4052,6 +4153,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             "Vec<i16>" => Some("I16"),
             "Vec<i32>" => Some("I32"),
             "Vec<i64>" => Some("I64"),
+            "Vec<u64>" => Some("U64"),
+            "Vec<bool>" => Some("Bool"),
             "Vec<Arc<str>>" | "Vec<std::sync::Arc<str>>" => Some("VecStr"),
             _ => None,
         }
@@ -4072,6 +4175,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             "i16" => Some("I16"),
             "i32" => Some("I32"),
             "i64" => Some("I64"),
+            "u64" => Some("U64"),
+            "bool" => Some("Bool"),
             // `SliceArc<Arc<str>>` less its final `>`.
             "Arc<str" | "std::sync::Arc<str" => Some("VecStr"),
             _ => None,
@@ -4142,6 +4247,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                         "VecI16" => SlotArg::Vec("I16"),
                         "VecI32" => SlotArg::Vec("I32"),
                         "VecI64" => SlotArg::Vec("I64"),
+                        "VecU64" => SlotArg::Vec("U64"),
+                        "VecBool" => SlotArg::Vec("Bool"),
                         "VecStr" => SlotArg::Vec("VecStr"),
                         _ => return None,
                     },
@@ -4418,6 +4525,8 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             "I16" => quote!(i16),
             "I32" => quote!(i32),
             "I64" => quote!(i64),
+            "U64" => quote!(u64),
+            "Bool" => quote!(bool),
             "VecStr" => quote!(::std::sync::Arc<str>),
             _ => unreachable!(),
         }
@@ -4460,6 +4569,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     .map(|src| match const_shape_by_name.get(&src.to_string()) {
                         Some(ConstSourceShape::ScalarStr) => quote!(#src.as_str()),
                         Some(ConstSourceShape::ScalarValue) => quote!(#src),
+                        Some(ConstSourceShape::ScalarRef) => quote!(&#src),
                         Some(ConstSourceShape::VecValues) => quote!(&#src),
                         None => quote!(#src),
                     })

@@ -509,6 +509,8 @@ pub fn reference_element(ty: PortType) -> Option<PortType> {
         PortType::VecI8 | PortType::VecI16 | PortType::VecI32 | PortType::VecI64 => {
             Some(PortType::I64)
         }
+        PortType::VecU64 => Some(PortType::U64),
+        PortType::VecBool => Some(PortType::Bool),
         PortType::VecStr => Some(PortType::Str),
         PortType::Str => Some(PortType::Dyn),
         _ => None,
