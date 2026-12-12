@@ -246,6 +246,10 @@ pub(crate) static STDLIB_MODULES: &[(&str, &str)] = &[
         "modeling.polydat",
         include_str!("../../stdlib/modeling.polydat"),
     ),
+    (
+        "reducers.polydat",
+        include_str!("../../stdlib/reducers.polydat"),
+    ),
 ];
 
 /// Return the embedded standard library module sources.

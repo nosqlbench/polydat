@@ -1083,6 +1083,9 @@ struct BodyEntry {
     cascade: Option<Vec<Option<usize>>>,
     /// The body holes' output indices, by ordinal.
     holes: Vec<Option<Option<usize>>>,
+    /// The ports a `fold`'s body is read and written through, resolved
+    /// once by the fold ([`BodyKernels::with_indexed`]).
+    indices: Option<Vec<Option<usize>>>,
 }
 
 impl BodyEntry {
@@ -1181,10 +1184,28 @@ impl BodyKernels {
                     elements: None,
                     cascade: None,
                     holes: Vec::new(),
+                    indices: None,
                 }
             });
         f(&mut entry, self);
         self.entries.insert(key, entry);
+    }
+
+    /// Run `f` over the kernel for `program` on `engine`, created on
+    /// first use, and the port indices its user resolves on it once and
+    /// keeps with it: how a `fold` keeps one body kernel per program and
+    /// engine in its state, as a tile render does for each projection.
+    pub(crate) fn with_indexed<R>(
+        &mut self,
+        program: &Arc<dyn KernelProgram>,
+        engine: crate::Engine,
+        f: impl FnOnce(&mut dyn Kernel, &mut Option<Vec<Option<usize>>>) -> R,
+    ) -> R {
+        let mut out = None;
+        self.with(program, engine, |entry, _| {
+            out = Some(f(&mut *entry.kernel, &mut entry.indices));
+        });
+        out.expect("the body kernel ran")
     }
 }
 

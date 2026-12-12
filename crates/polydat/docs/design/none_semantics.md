@@ -255,6 +255,10 @@ have a value, and declare it
 |---|---|
 | `vec_at_i8`, `vec_at_i16`, `vec_at_i32`, `vec_at_i64`, `vec_at_f16`, `vec_at_f32`, `vec_at_f64`, `vec_at_str` | the index is past the end; an empty string at the index is a string, not `None` |
 | `vec_min_<t>`, `vec_max_<t>`, for every carrier `<t>` and `str` | the list is empty; over a float list, a NaN element is the answer, not `None` |
+| `vec_mean_<t>`, for every numeric carrier `<t>` | the list is empty |
+| `vec_variance_<t>`, for every numeric carrier `<t>` | the list holds fewer than two elements |
+| `vec_sum_i8`, `vec_sum_i16`, `vec_sum_i32`, `vec_sum_i64` | the exact sum is outside `i64`; an empty list's sum is `0` |
+| `value_if` | its condition is false |
 | `body_column_i8`, `body_column_i16`, `body_column_i32`, `body_column_i64`, `body_column_f16`, `body_column_f32`, `body_column_f64`, `body_column_str` | the body is not JSON or holds no rows, or a row's column is absent, `null`, or not a value of the column's type (an integer in the carrier's range; a finite number within a float carrier's range, text naming none, such as `"NaN"`, being no number; a string): the whole column is `None`, never a list short one entry |
 | `json_field` | the object has no field of that name, or the input is not an object; a field holding `null` is `null` |
 | `str_to_json` | the text is not JSON; the text `null` is `null` |

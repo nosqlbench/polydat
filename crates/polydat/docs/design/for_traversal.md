@@ -414,6 +414,21 @@ A `Streamer` wire pulled from a kernel exposes `compiled` and
 any producer it names; every call returns a fresh stream with its own
 dispense state.
 
+### 3.7 Folding
+
+A program folds a comprehension's tuples into one value with `fold`
+([Comprehension Forms](comprehension_forms.md) §9.5.5): `fold(for i in
+0..{n}, step, init, map: f)` is `step(…step(step(init, f(t0)), f(t1))…)`
+over the tuples in the comprehension's order. It is the program's own
+consumption surface, beside a host's three (§3.6), and differs from a
+traversal in what it holds: nothing per tuple. The comprehension is
+evaluated by position, the per-tuple body (the map, then the step) is
+one body program, compiled once per engine as a traversal's body is
+(§5.1), and one body kernel, which the evaluating state keeps, runs
+every tuple. The standard library's reducers (`mean_of`, `variance_of`,
+`sum_of`, `sample_count_of`, `min_of`, `max_of`, `ewma_of`) are modules
+written with it (library_catalog.md, "Reducers").
+
 ## 4. Compilation
 
 <a id="sec-placement"></a>
@@ -425,10 +440,18 @@ in a `for` body, and never in a module body.
 |---|---|---|---|
 | Producer binding, `sweep := for k in 1..4` | yes | yes | yes |
 | Producer nested in a larger expression | refused | refused | refused |
+| Source of a `fold`, `fold(for k in 1..4, step, init)` | yes | yes | yes |
+| Argument of a module's `for` parameter, `mean_of(for k in 1..4, map: f)` | yes | yes | yes |
 | Traversal, `for k in 1..4 { … }` | yes | yes | refused |
 
-A producer nested in a larger expression, such as a call argument, is
-refused with the message "a `for` producer compiles only as the whole
+A comprehension that is the source of a `fold` (§3.7), or the argument
+of a module parameter of the comprehension type `for`
+([Module System](module_system.md) §8), is consumed where it is written
+and needs no name. As a call's argument it ends at a comma that begins
+no further clause (`, j in 0..3` goes on; `, step` ends it), so a list
+source there is written in brackets, `k in [1, 2, 3]`. Any other
+producer nested in a larger expression, such as another call's argument,
+is refused with the message "a `for` producer compiles only as the whole
 value of a binding":
 
 ```text

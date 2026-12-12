@@ -1155,6 +1155,119 @@ fn is_valid_ident(s: &str) -> bool {
 ///   (bound non-numeric, step is zero, etc.); a step that runs away
 ///   from the end yields nothing.
 fn try_eval_range(text: &str, env: &Env<'_>) -> Result<Option<Vec<Value>>, SpecError> {
+    let Some(operands) = range_operands(text, env)? else {
+        return Ok(None);
+    };
+    let RangeOperands {
+        start,
+        end,
+        step,
+        inclusive,
+        src,
+    } = operands;
+    Ok(Some(expand_range(start, end, step, inclusive, &src)?))
+}
+
+/// A range's evaluated operands: its bounds, its step when it has one,
+/// whether it is closed, and its text with the operands' values in it
+/// for a refusal.
+struct RangeOperands {
+    start: Value,
+    end: Value,
+    step: Option<Value>,
+    inclusive: bool,
+    src: String,
+}
+
+/// An integer range a source evaluates to, held by its bounds: `count`
+/// values from `start` by `step`, each an `i64` when `signed` and a
+/// `u64` otherwise, as [`expand_range`] would list them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntRangeBounds {
+    /// The first value.
+    pub(crate) start: i64,
+    /// The step between values.
+    pub(crate) step: i64,
+    /// How many values there are.
+    pub(crate) count: u64,
+    /// Whether the values are `i64`s.
+    pub(crate) signed: bool,
+}
+
+/// The source `spec_text` read in `kernel` as an integer range held by
+/// its bounds (`0..{n}`, `{lo}..={hi} step 2`), when it is one: what an
+/// indexed evaluation keeps in place of the values [`evaluate_spec_bound`]
+/// lists, so a range of any length holds three words. `Ok(None)` for a
+/// source that is no integer range, or one whose first value or step
+/// `i64` does not hold; an error for one that does not evaluate, which
+/// [`evaluate_spec_bound`] reports as it does.
+pub(crate) fn evaluate_spec_int_range(
+    spec_text: &str,
+    kernel: &dyn Lookup,
+    kernels: &BoundKernels,
+) -> Result<Option<IntRangeBounds>, SpecError> {
+    let bound = bind_reading(spec_text, kernel)?;
+    let scope = Layered::new(&bound.operands, kernel);
+    let env = Env {
+        scope: &scope,
+        operands: &bound.operands,
+        kernels,
+    };
+    let Some(RangeOperands {
+        start,
+        end,
+        step,
+        inclusive,
+        ..
+    }) = range_operands(&bound.text, &env)?
+    else {
+        return Ok(None);
+    };
+    let int = |v: &Value| match v {
+        Value::U64(n) => Some(i128::from(*n)),
+        Value::I64(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    let (Some(s), Some(e)) = (int(&start), int(&end)) else {
+        return Ok(None);
+    };
+    let st = match &step {
+        Some(v) => match int(v) {
+            Some(st) => st,
+            None => return Ok(None),
+        },
+        None => 1,
+    };
+    let signed = [Some(&start), Some(&end), step.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|v| matches!(v, Value::I64(_)));
+    // What `expand_range` refuses, it refuses on the listing path.
+    if st == 0 || (signed && [s, e].iter().any(|b| *b > i128::from(i64::MAX))) {
+        return Ok(None);
+    }
+    let span = (e - s) + if inclusive { st.signum() } else { 0 };
+    let count = if span == 0 || (span > 0) != (st > 0) {
+        0
+    } else {
+        span.unsigned_abs().div_ceil(st.unsigned_abs())
+    };
+    let (Ok(start), Ok(step), Ok(count)) =
+        (i64::try_from(s), i64::try_from(st), u64::try_from(count))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(IntRangeBounds {
+        start,
+        step,
+        count,
+        signed,
+    }))
+}
+
+/// [`try_eval_range`]'s reading of the range operator: the evaluated
+/// operands, or `None` when `text` has no top-level `..`.
+fn range_operands(text: &str, env: &Env<'_>) -> Result<Option<RangeOperands>, SpecError> {
     let trimmed = text.trim();
     // ` step s` after the end is the step, as `..s` is.
     let (trimmed, keyword_step) =
@@ -1244,9 +1357,13 @@ fn try_eval_range(text: &str, env: &Env<'_>) -> Result<Option<Vec<Value>>, SpecE
     };
 
     let src = with_values(trimmed.to_string(), env);
-    Ok(Some(expand_range(
-        start_val, end_val, step_val, inclusive, &src,
-    )?))
+    Ok(Some(RangeOperands {
+        start: start_val,
+        end: end_val,
+        step: step_val,
+        inclusive,
+        src,
+    }))
 }
 
 /// One bound or the step of a range, an expression over the source's

@@ -125,6 +125,10 @@ impl Compiler {
         if self.is_function(&call.func) {
             return self.compile_function_call(asm, targets, call);
         }
+        // A fold over a comprehension (comprehension_forms.md §9.5.5).
+        if self.is_fold(call) {
+            return self.compile_fold(asm, targets, call);
+        }
         let found = registry::lookup(&call.func);
         let Some(sig) = found.filter(|_| !self.has_known_module(&call.func)) else {
             if self.try_inline_module(asm, &call.func, &call.args, targets, call.span)? {

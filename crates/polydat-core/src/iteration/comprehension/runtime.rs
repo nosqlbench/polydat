@@ -378,6 +378,23 @@ impl IndexedTuples {
         Some(out)
     }
 
+    /// The values of the tuple at position `i`, in tuple order, into
+    /// `out`, which is cleared first; `false`, with `out` empty, past
+    /// the end.
+    ///
+    /// [`Self::get`] without the names: a consumer that knows the
+    /// tuple's names, as a `fold` does from the comprehension it
+    /// compiled, reads each position into one buffer it keeps, and a
+    /// position whose values are numbers allocates nothing.
+    pub fn values_at(&self, i: u64, out: &mut Vec<Value>) -> bool {
+        out.clear();
+        if i >= self.len() {
+            return false;
+        }
+        self.node.append_values_at(i, out);
+        true
+    }
+
     /// Every tuple, in order.
     pub fn iter(&self) -> impl Iterator<Item = RuntimeTuple> + '_ {
         (0..self.len()).filter_map(|i| self.get(i))
@@ -513,6 +530,49 @@ impl Indexed {
 
     /// Append the bindings of the tuple at `i`, which is below
     /// [`Self::len`], to `out`.
+    /// The values of [`Self::append_at`]'s tuple, without the names,
+    /// computing the product's digits with no buffer of their own.
+    fn append_values_at(&self, i: u64, out: &mut Vec<Value>) {
+        match self {
+            Indexed::Tuples(tuples) => {
+                out.extend(tuples[i as usize].iter().map(|(_, v)| v.clone()))
+            }
+            Indexed::Clause { values, .. } => out.push(values.at(i)),
+            Indexed::Product { children, lens, .. } => {
+                for (k, child) in children.iter().enumerate() {
+                    let stride: u64 = lens[k + 1..].iter().product();
+                    child.append_values_at((i / stride) % lens[k], out);
+                }
+            }
+            Indexed::Lockstep { children, .. } => {
+                for child in children {
+                    child.append_values_at(i, out);
+                }
+            }
+            Indexed::Cycle { children, .. } => {
+                for child in children {
+                    child.append_values_at(i % child.len(), out);
+                }
+            }
+            Indexed::Concat { children, .. } => {
+                let mut offset = i;
+                for child in children {
+                    let len = child.len();
+                    if offset < len {
+                        child.append_values_at(offset, out);
+                        return;
+                    }
+                    offset -= len;
+                }
+            }
+            Indexed::Select { child, selection } => {
+                if let Some(p) = selection.get(i) {
+                    child.append_values_at(p, out);
+                }
+            }
+        }
+    }
+
     fn append_at(&self, i: u64, out: &mut RuntimeTuple) {
         match self {
             Indexed::Tuples(tuples) => out.extend(tuples[i as usize].iter().cloned()),
@@ -1417,6 +1477,27 @@ impl EvalState<'_> {
         }
     }
 
+    /// The integer range a generator source's text is, read in this
+    /// walk's scope with `prefix` in front, held by its bounds; `None`
+    /// for any other source, and for one that does not evaluate.
+    fn generator_range(
+        &self,
+        expr: &str,
+        prefix: &[(String, Value)],
+    ) -> Option<crate::iteration::comprehension::eval::IntRangeBounds> {
+        if !expr.contains("..") {
+            return None;
+        }
+        let scope = crate::kernel::interp::Layered::new(prefix, self.scope);
+        crate::iteration::comprehension::eval::evaluate_spec_int_range(
+            expr,
+            &scope,
+            &crate::dsl::compile::BoundKernels::new(),
+        )
+        .ok()
+        .flatten()
+    }
+
     fn index_clause(
         &mut self,
         name: &str,
@@ -1434,6 +1515,25 @@ impl EvalState<'_> {
                     step: *step,
                     len,
                     kind: source.int_range_kind(),
+                }
+            }
+            // A range whose bounds are read from the scope (`0..{n}`)
+            // is held by its bounds too, once they are read; any other
+            // source, and one that does not evaluate, is listed, which
+            // reports what it reports.
+            Source::Generator { expr, .. }
+                if let Some(range) = self.generator_range(expr, prefix) =>
+            {
+                self.record_yield(source, range.count as usize, Vec::new());
+                ClauseValues::Range {
+                    lo: range.start,
+                    step: range.step,
+                    len: range.count,
+                    kind: Some(if range.signed {
+                        crate::iteration::comprehension::source::LiteralKind::I64
+                    } else {
+                        crate::iteration::comprehension::source::LiteralKind::U64
+                    }),
                 }
             }
             _ => {

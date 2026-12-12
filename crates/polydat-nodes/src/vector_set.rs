@@ -370,6 +370,157 @@ list_nodes! {
     f64 => f64,
 }
 
+// ── List reductions ─────────────────────────────────────────────────
+
+/// The running mean and sum of squared deviations of `v`'s elements as
+/// `f64`s, by Welford's algorithm (Welford, 1962), in the list's order:
+/// `(n, mean, m2)`. The arithmetic is the standard library's
+/// `welford_step`, so a list's mean and variance are the ones a `fold`
+/// of `mean_of` and `variance_of` over its elements answers.
+fn welford<T: Copy>(v: &[T], wide: impl Fn(T) -> f64) -> (u64, f64, f64) {
+    let (mut n, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
+    for &e in v {
+        let x = wide(e);
+        n += 1;
+        let d = x - mean;
+        mean += d / n as f64;
+        m2 += d * (x - mean);
+    }
+    (n, mean, m2)
+}
+
+/// The sum of `v`'s elements by Kahan's compensated summation (Kahan,
+/// 1965), in the list's order: the arithmetic of the standard library's
+/// `kahan_step`, so a list's sum is the one `sum_of` answers over its
+/// elements.
+fn kahan_sum<T: Copy>(v: &[T], wide: impl Fn(T) -> f64) -> f64 {
+    let (mut sum, mut c) = (0.0f64, 0.0f64);
+    for &e in v {
+        let y = wide(e) - c;
+        let t = sum + y;
+        c = (t - sum) - y;
+        sum = t;
+    }
+    sum
+}
+
+/// The mean and the sample variance of every carrier, `<t>` one of
+/// `i8`, `i16`, `i32`, `i64`, `f16`, `f32` and `f64`.
+macro_rules! list_moments {
+    ($($t:ident),+ $(,)?) => { paste::paste! { $(
+        #[doc = "`vec_mean_" $t "(v)` — the mean of the elements, as an `f64`, by Welford's algorithm; `None` for an empty list, which has no mean."]
+        ///
+        /// The companion of the standard library's `mean_of` for data
+        /// that already is a list, and the same arithmetic in the same
+        /// order, so the two answer alike.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_mean_ $t>](v: &[$t]) -> Option<f64> {
+            let (n, mean, _) = welford(v, f64::from);
+            (n > 0).then_some(mean)
+        }
+
+        #[doc = "`vec_variance_" $t "(v)` — the sample variance of the elements, the sum of their squared deviations from the mean over one less than their count, by Welford's algorithm; `None` for a list of fewer than two elements."]
+        ///
+        /// The companion of the standard library's `variance_of`, and
+        /// the same arithmetic in the same order.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_variance_ $t>](v: &[$t]) -> Option<f64> {
+            let (n, _, m2) = welford(v, f64::from);
+            (n > 1).then(|| m2 / (n - 1) as f64)
+        }
+    )+ } };
+}
+
+list_moments!(i8, i16, i32, f16, f32, f64);
+
+// `i64` widens to `f64` by rounding, which `f64::from` does not take.
+/// `vec_mean_i64(v)` — the mean of the elements, as an `f64`, by
+/// Welford's algorithm; `None` for an empty list, which has no mean.
+///
+/// The companion of the standard library's `mean_of` for data that
+/// already is a list, and the same arithmetic in the same order: each
+/// element reads as the `f64` nearest it, as `to_f64` reads it.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_mean_i64(v: &[i64]) -> Option<f64> {
+    let (n, mean, _) = welford(v, |e| e as f64);
+    (n > 0).then_some(mean)
+}
+
+/// `vec_variance_i64(v)` — the sample variance of the elements, the sum
+/// of their squared deviations from the mean over one less than their
+/// count, by Welford's algorithm; `None` for a list of fewer than two
+/// elements.
+///
+/// The companion of the standard library's `variance_of`; each element
+/// reads as the `f64` nearest it.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_variance_i64(v: &[i64]) -> Option<f64> {
+    let (n, _, m2) = welford(v, |e| e as f64);
+    (n > 1).then(|| m2 / (n - 1) as f64)
+}
+
+/// The sum of an integer carrier, `<t>` one of `i8`, `i16`, `i32` and
+/// `i64`.
+macro_rules! int_sums {
+    ($($t:ident),+ $(,)?) => { paste::paste! { $(
+        #[doc = "`vec_sum_" $t "(v)` — the exact sum of the elements, as an `i64`; `0` for an empty list, and `None` when the sum is outside `i64`."]
+        ///
+        /// Exact, never wrapped: a sum that `i64` cannot hold does not
+        /// exist as an `i64`, so it is `None` rather than a wrapped
+        /// number.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_sum_ $t>](v: &[$t]) -> Option<i64> {
+            let sum: i128 = v.iter().map(|&e| i128::from(e)).sum();
+            i64::try_from(sum).ok()
+        }
+    )+ } };
+}
+
+int_sums!(i8, i16, i32, i64);
+
+/// The sum of a float carrier, `<t>` one of `f16`, `f32` and `f64`.
+macro_rules! float_sums {
+    ($($t:ident),+ $(,)?) => { paste::paste! { $(
+        #[doc = "`vec_sum_" $t "(v)` — the sum of the elements, as an `f64`, by Kahan's compensated summation; `0.0` for an empty list."]
+        ///
+        /// The companion of the standard library's `sum_of`, and the
+        /// same arithmetic in the same order.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_sum_ $t>](v: &[$t]) -> f64 {
+            kahan_sum(v, f64::from)
+        }
+    )+ } };
+}
+
+float_sums!(f16, f32, f64);
+
+/// The overloaded name of a list reduction, `vec_sum` over `vec_sum_i8`
+/// through `vec_sum_f64`, resolved by the lane of its list, as the list
+/// families are ([`list_overload!`]). A list of strings has no
+/// reduction.
+macro_rules! reduction_overload {
+    ($name:literal) => {
+        polydat::inventory::submit! {
+            Overload::by_lane(
+                $name,
+                &[
+                    OverloadForm::new(&[PortType::VecI8], concat!($name, "_i8")),
+                    OverloadForm::new(&[PortType::VecI16], concat!($name, "_i16")),
+                    OverloadForm::new(&[PortType::VecI32], concat!($name, "_i32")),
+                    OverloadForm::new(&[PortType::VecI64], concat!($name, "_i64")),
+                    OverloadForm::new(&[PortType::VecF16], concat!($name, "_f16")),
+                    OverloadForm::new(&[PortType::VecF32], concat!($name, "_f32")),
+                    OverloadForm::new(&[PortType::VecF64], concat!($name, "_f64")),
+                ],
+            )
+        }
+    };
+}
+
+reduction_overload!("vec_sum");
+reduction_overload!("vec_mean");
+reduction_overload!("vec_variance");
+
 // ── A list of strings ───────────────────────────────────────────────
 
 /// The distinct strings of a list.

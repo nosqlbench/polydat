@@ -480,6 +480,30 @@ fn default_or(value: Value, fallback: Value) -> Value {
     }
 }
 
+/// `has_value(value)` — `true` when `value` is not `None`, `false` when
+/// it is: the one test of absence, over a value of any type.
+///
+/// A program that decides for itself what a missing value means reads
+/// it here, as a reducer that skips a missing sample does
+/// (`welford_step`, comprehension_forms.md §9.5.5), where `default_or`
+/// would stand a value in for it.
+#[polydat::polydat_node(category = Probability)]
+fn has_value(value: Value) -> bool {
+    !matches!(value, Value::None)
+}
+
+/// `value_if(cond, value)` — `value` when `cond` is true, and `None`
+/// when it is false: absence written as a condition.
+///
+/// What a computation answers when the value it computes does not
+/// exist, as the least of no samples does not (`min_of`): `None`, never
+/// a number made up for it (none_semantics.md). The output is of
+/// `value`'s type.
+#[polydat::polydat_node(category = Probability)]
+fn value_if(cond: bool, value: Value) -> Option<Value> {
+    cond.then_some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -421,6 +421,12 @@ out := str_to_vec_str(printf("[\"a{}\", \"b\"]", cycle))"#.into()),
         "tile_render",
         "input cycle: u64\ntile out : text := \"n=${cycle}\"".into(),
     );
+    // Its condition always holds, so it answers a value, which pure
+    // native can carry.
+    overrides.insert(
+        "value_if",
+        "input cycle: u64\nout := value_if(cycle >= 0, cycle)".into(),
+    );
     overrides.insert(
         "tile_encode",
         "input cycle: u64\nout := tile_encode(cycle, \"json|value|u64||\")".into(),
@@ -467,7 +473,9 @@ fn family_program(name: &str) -> Option<String> {
         ));
     }
     let call = match family {
-        "vec_len" | "vec_min" | "vec_max" => format!("{family}_{t}(a)"),
+        "vec_len" | "vec_min" | "vec_max" | "vec_sum" | "vec_mean" | "vec_variance" => {
+            format!("{family}_{t}(a)")
+        }
         "vec_at" => format!("vec_at_{t}(a, 1)"),
         "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_{t}(a, x)"),
         "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_{t}(a, b)"),

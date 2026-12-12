@@ -416,6 +416,47 @@ A name in a function position is a function, not a wire: `twice(f64_neg,
 v)` reads `v` and nothing named `f64_neg`, so no input is inferred for
 it.
 
+### 8.1 Any function, and comprehensions
+
+`fn(...) -> T` is the variadic function type: a parameter of it takes a
+function of any open parameters whose result reaches `T`, and the body
+calls it with the arguments its holes take, which the function's callee
+checks, or passes it on. A parameter of the comprehension type `for`
+takes, when the program is built, a `for` expression or the name of a
+producer, and the body uses the parameter where a comprehension goes: as
+a `fold`'s source ([comprehension_forms.md](comprehension_forms.md)
+§9.5.5), or passed on to another module's `for` parameter. The standard
+library's reducers are written so:
+
+```polydat compile
+input cycle: u64
+average(source: for, f: fn(...) -> f64) -> (m: f64) := {
+    m := mean_of(source, map: f)
+}
+scaled(i: u64, k: f64) -> (y: f64) := {
+    y := to_f64(i) * k
+}
+m := average(for i in 0..{cycle}, scaled(i: _, k: 0.5))
+```
+
+An argument of a `for` parameter that is no comprehension is refused
+(``module `mean_of`: its parameter `source` is the comprehension type
+`for`, and `3` is no comprehension; pass a `for` expression or the name
+of a producer``), and so is a `for` output.
+
+A body whose own comprehension reads a parameter through a placeholder
+(`for i in 0..{n}`) reads it by name, so an argument the caller wrote as
+an expression (`cycle + 1`) is computed once, where the module is
+inlined, onto the wire the placeholder names.
+
+**Bodies inside a module.** A tile's projection body and a `fold`'s
+per-tuple body are programs of their own, compiled apart from the
+inlining around them. A call of a function parameter in one is written,
+before it is compiled, as the call of the function the parameter is
+bound to, with its filled arguments the calling scope's wires, so it
+runs as it would in the body (where it was refused as an unknown
+function).
+
 **Implementation.** `polydat-core/src/dsl/functions.rs` (function
 arguments, their shape, the substitution and the refusals),
 `polydat-core/src/dsl/modules.rs` (binding a function parameter while a

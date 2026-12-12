@@ -125,7 +125,7 @@ impl ExternSlot {
     /// Whether the slot counts toward `Externs::unset_read`.
     #[inline]
     fn counted_unset(&self) -> bool {
-        !self.init_only && self.value == Value::None
+        !self.init_only && matches!(self.value, Value::None)
     }
 
     /// The register has a value from a write or a published cell:
@@ -1134,7 +1134,7 @@ impl Externs {
     pub(crate) fn mark_unset(&self, none: &mut [bool]) -> bool {
         let mut any_none = false;
         for s in &self.slots {
-            let unset = s.value == Value::None;
+            let unset = matches!(s.value, Value::None);
             any_none |= unset && s.stepped();
             none[s.slot] = unset;
         }
@@ -1145,7 +1145,7 @@ impl Externs {
     pub(crate) fn slot_is_unset(&self, slot: usize) -> bool {
         self.slots
             .iter()
-            .any(|s| s.slot == slot && s.value == Value::None)
+            .any(|s| s.slot == slot && matches!(s.value, Value::None))
     }
 
     /// Whether any extern a step may read has no value (a const's
@@ -1157,7 +1157,7 @@ impl Externs {
     pub(crate) fn any_unset(&self) -> bool {
         self.slots
             .iter()
-            .any(|s| s.value == Value::None && s.stepped())
+            .any(|s| matches!(s.value, Value::None) && s.stepped())
     }
 
     /// Whether an extern native code reads has no value: one load, what
@@ -1273,7 +1273,7 @@ impl Externs {
         write_through(s, buffer);
         let s = &self.slots[i];
         self.unset_read = track_unset(self.unset_read, was_counted, s);
-        Ok((s.slot, s.value == Value::None))
+        Ok((s.slot, matches!(s.value, Value::None)))
     }
 
     /// Start over from the program: every extern back at its declared

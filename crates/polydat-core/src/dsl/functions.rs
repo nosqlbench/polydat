@@ -71,6 +71,7 @@ impl FnArg {
     fn shape_text(&self) -> String {
         FnType {
             params: self.open.iter().map(|o| o.shape.clone()).collect(),
+            variadic: false,
             result: Box::new(self.result.clone()),
         }
         .to_text()
@@ -207,7 +208,10 @@ impl Compiler {
                 ));
             }
         };
-        let fits = fun.open.len() == declared.params.len()
+        // A variadic type, `fn(...) -> T`, takes a function of any
+        // parameters: its body's calls are checked by the function's own
+        // holes.
+        let fits = (declared.variadic || fun.open.len() == declared.params.len())
             && declared
                 .params
                 .iter()
@@ -237,7 +241,7 @@ impl Compiler {
     /// two holes of one name, a hole on a parameter that is itself a
     /// function or a library node's constant, a callee that is no formal
     /// module or library node, and a variadic node.
-    fn partial_application(
+    pub(super) fn partial_application(
         &mut self,
         asm: &PolydatAssembler,
         declared: &FnType,
@@ -554,9 +558,13 @@ impl Compiler {
         )
         .map_err(|e| format!("{e}; {} (module_system.md §8)", whose()))?;
         let mut args = bound.fun.args.clone();
-        for ((open, given), declared) in bound.fun.open.iter().zip(&matched).zip(&bound.ty.params) {
+        for (k, (open, given)) in bound.fun.open.iter().zip(&matched).enumerate() {
             let Some(value) = *given else { continue };
+            // A variadic type declares no parameter types: the argument
+            // reaches the hole's own, which its callee checks.
+            let declared = bound.ty.params.get(k).unwrap_or(&open.shape);
             let reaches = match declared {
+                Shape::Value(PortType::Dyn) => true,
                 Shape::Value(t) => match super::literal::SlotLiteral::of(value) {
                     Some(literal) => literal.value_as(*t).is_ok(),
                     None => {
@@ -564,7 +572,7 @@ impl Compiler {
                     }
                 },
                 Shape::Record(r) => self.record_type_of(value).as_ref() == Some(r),
-                Shape::Function(_) => false,
+                Shape::Function(_) | Shape::Source => false,
             };
             if !reaches {
                 let given = match self.record_type_of(value) {
@@ -614,6 +622,28 @@ impl Compiler {
     /// for a call whose arguments do not match, which its compile
     /// refuses.
     pub(super) fn function_positions(&mut self, call: &CallExpr) -> Vec<usize> {
+        // `fold`'s step and map are functions (comprehension_forms.md
+        // §9.5.5).
+        if self.is_fold(call) {
+            let params = super::fold::fold_params();
+            let Ok(matched) =
+                super::call_args::match_args("fold", call.span, &params, false, true, &call.args)
+            else {
+                return Vec::new();
+            };
+            return call
+                .args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    let e = arg_expr(a);
+                    [1, 3]
+                        .iter()
+                        .any(|&p| matched[p].is_some_and(|m| std::ptr::eq(m, e)))
+                })
+                .map(|(i, _)| i)
+                .collect();
+        }
         if call.func == "if"
             || self.is_function(&call.func)
             || (!self.has_known_module(&call.func) && super::registry::lookup(&call.func).is_some())
@@ -660,6 +690,87 @@ impl Compiler {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// `expr` with every function parameter of an enclosing inlining
+    /// resolved to its function (module_system.md §8): each call of one
+    /// is the call of its callee with the call's arguments in its holes,
+    /// as [`Self::compile_function_call`] compiles it, and each one passed
+    /// on by name is the partial application it is bound to. The body
+    /// of a tile's projection or of a `fold` is compiled as a program of
+    /// its own, which knows nothing of the inlining around it, so its
+    /// expressions are written in these terms before it is. The filled
+    /// arguments are expressions of the scope that wrote them, which the
+    /// body reads as it reads any name of the enclosing scope.
+    pub(super) fn resolve_functions(&self, expr: &Expr) -> Result<Expr, String> {
+        let walk = |e: &Expr| self.resolve_functions(e);
+        Ok(match expr {
+            Expr::Ident(name, _) if self.is_function(name) => {
+                let fun = &self.functions[name].fun;
+                self.resolve_functions(&Expr::Call(CallExpr {
+                    func: fun.callee.clone(),
+                    args: fun.args.clone(),
+                    span: super::binding::expr_span(expr),
+                }))?
+            }
+            Expr::Call(call) if self.is_function(&call.func) => {
+                let bound = &self.functions[&call.func];
+                let params: Vec<super::call_args::Param<'_>> = bound
+                    .fun
+                    .open
+                    .iter()
+                    .map(|o| super::call_args::Param {
+                        name: &o.name,
+                        required: true,
+                        default: None,
+                    })
+                    .collect();
+                let matched = super::call_args::match_args(
+                    &bound.param,
+                    call.span,
+                    &params,
+                    false,
+                    false,
+                    &call.args,
+                )
+                .map_err(|e| {
+                    format!(
+                        "{e}; `{}` is the function parameter {} of `{}` (module_system.md §8)",
+                        bound.param,
+                        bound.ty.to_text(),
+                        bound.module
+                    )
+                })?;
+                let values: Vec<Expr> = matched.iter().map(|m| m.cloned().unwrap()).collect();
+                let applied = apply_function(&bound.fun, &values, call.span);
+                let applied = match (&bound.fun.result, bound.ty.result.as_ref()) {
+                    (Shape::Value(given), Shape::Value(declared)) if given != declared => {
+                        Expr::Cast(Box::new(applied), *declared, call.span)
+                    }
+                    _ => applied,
+                };
+                self.resolve_functions(&applied)?
+            }
+            Expr::Call(call) => {
+                let mut call = call.clone();
+                for a in call.args.iter_mut() {
+                    let inner = match a {
+                        Arg::Positional(e) | Arg::Named(_, e) => e,
+                    };
+                    *inner = walk(inner)?;
+                }
+                Expr::Call(call)
+            }
+            Expr::BinOp(l, op, r) => Expr::BinOp(Box::new(walk(l)?), *op, Box::new(walk(r)?)),
+            Expr::UnaryNeg(e, s) => Expr::UnaryNeg(Box::new(walk(e)?), *s),
+            Expr::UnaryBitNot(e, s) => Expr::UnaryBitNot(Box::new(walk(e)?), *s),
+            Expr::Cast(e, t, s) => Expr::Cast(Box::new(walk(e)?), *t, *s),
+            Expr::ArrayLit(items, s) => {
+                Expr::ArrayLit(items.iter().map(walk).collect::<Result<Vec<_>, _>>()?, *s)
+            }
+            Expr::Member { base, member, span } => Expr::member(walk(base)?, member.clone(), *span),
+            other => other.clone(),
+        })
     }
 
     /// `statements` with each function argument written by name in the
@@ -748,7 +859,7 @@ impl Compiler {
     /// module or a library node (module_system.md §8): a hole, by name,
     /// for each of a formal module's parameters and each of a node's
     /// wire parameters. `None` for a name that is neither.
-    fn function_by_name(&mut self, name: &str, span: Span) -> Option<Expr> {
+    pub(super) fn function_by_name(&mut self, name: &str, span: Span) -> Option<Expr> {
         let hole = |p: &str| Arg::Named(p.to_string(), Expr::Hole { alias: None, span });
         let node = super::registry::lookup(name).filter(|_| !self.has_known_module(name));
         let args: Vec<Arg> = match node {
@@ -963,6 +1074,24 @@ impl Compiler {
         }
         None
     }
+}
+
+/// The call of `fun` with `values` in its holes, in the order its open
+/// parameters are written: each hole's argument keeps its name, or its
+/// position, and takes the value.
+pub(super) fn apply_function(fun: &FnArg, values: &[Expr], span: Span) -> Expr {
+    let mut args = fun.args.clone();
+    for (open, value) in fun.open.iter().zip(values) {
+        args[open.arg] = match &args[open.arg] {
+            Arg::Named(name, _) => Arg::Named(name.clone(), value.clone()),
+            Arg::Positional(_) => Arg::Positional(value.clone()),
+        };
+    }
+    Expr::Call(CallExpr {
+        func: fun.callee.clone(),
+        args,
+        span,
+    })
 }
 
 /// The names `expr` calls, or passes where a function may be taken (a

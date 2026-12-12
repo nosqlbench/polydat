@@ -26,6 +26,7 @@ pub mod datafile;
 pub mod diagnostic;
 pub mod exactly_one;
 pub mod fixed;
+pub mod fold;
 pub mod format;
 pub mod identity;
 pub mod json;

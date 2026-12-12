@@ -526,6 +526,9 @@ pub(super) fn infer_expr_type(
             };
             if_select_type(branch(1), branch(2))
         }
+        // A fold answers its accumulator (comprehension_forms.md
+        // §9.5.5).
+        Expr::Call(call) if compiler.is_fold(call) => compiler.fold_value_type(call, asm),
         // A call of a function parameter answers its declared result
         // (module_system.md §8).
         Expr::Call(call) if compiler.is_function(&call.func) => {

@@ -169,13 +169,20 @@ impl Parser {
     }
 
     /// Expect a type as a declaration writes it ([`TypeExpr`]): a
-    /// record type `{name: type, …}`, a type keyword, or the name of a
-    /// `type` alias. A retired spelling of a keyword is refused where
-    /// it is written, with the keyword to write instead; any other name
-    /// is taken as an alias, which the compiler resolves or refuses.
+    /// record type `{name: type, …}`, a function type, the comprehension
+    /// type `for`, a type keyword, or the name of a `type` alias. A
+    /// retired spelling of a keyword is refused where it is written,
+    /// with the keyword to write instead; any other name is taken as an
+    /// alias, which the compiler resolves or refuses.
     fn expect_type(&mut self) -> Result<TypeExpr, String> {
         if matches!(self.peek(), TokenKind::LBrace) {
             return Ok(TypeExpr::Record(self.expect_record_members()?));
+        }
+        // `for` with nothing after it is the type of a parameter that
+        // takes a comprehension at build (module_system.md §8).
+        if matches!(self.peek(), TokenKind::For(text) if text.is_empty()) {
+            self.advance();
+            return Ok(TypeExpr::Named("for".to_string()));
         }
         if self.at_function_type() {
             return self.expect_function_type();
@@ -204,12 +211,25 @@ impl Parser {
 
     /// Expect a function type, `fn(T, …) -> T` (type_system.md §9), the
     /// parser on `fn`. Its result is one type: a record type for several
-    /// values.
+    /// values. `fn(...) -> T` is the function of any parameters that
+    /// answers a `T`.
     fn expect_function_type(&mut self) -> Result<TypeExpr, String> {
         self.advance(); // consume `fn`
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
-        while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
+        let at_dot = |p: &Self, k: usize| {
+            matches!(
+                p.tokens.get(p.pos + k).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+        };
+        let variadic = at_dot(self, 0) && at_dot(self, 1) && at_dot(self, 2);
+        if variadic {
+            self.advance();
+            self.advance();
+            self.advance();
+        }
+        while !variadic && !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
             params.push(self.expect_type()?);
             if matches!(self.peek(), TokenKind::Comma) {
                 self.advance();
@@ -231,6 +251,7 @@ impl Parser {
         let result = self.expect_type()?;
         Ok(TypeExpr::Function {
             params,
+            variadic,
             result: Box::new(result),
         })
     }
@@ -709,7 +730,8 @@ fn parse_pragma(p: &mut Parser) -> Result<Statement, String> {
     Ok(Statement::Pragma { name, span })
 }
 
-/// Lookahead: is this a module def? Pattern: ident ( ident : ident ...
+/// Lookahead: is this a module def? Pattern: ident ( ident : ident ...,
+/// or ident ( ) -> for a module of no parameters.
 fn is_module_def(p: &Parser) -> bool {
     // Need at least: ident ( <param-name> : type
     // The param name accepts plain idents AND the soft keyword
@@ -717,6 +739,15 @@ fn is_module_def(p: &Parser) -> bool {
     // `nbrs/stdlib/modeling.polydat`).
     if p.pos + 4 >= p.tokens.len() {
         return false;
+    }
+    // A module of no parameters, `welford_init() -> (w: Welford) := {…}`:
+    // a call is never followed by `->`.
+    if matches!(&p.tokens[p.pos].kind, TokenKind::Ident(_))
+        && matches!(&p.tokens[p.pos + 1].kind, TokenKind::LParen)
+        && matches!(&p.tokens[p.pos + 2].kind, TokenKind::RParen)
+        && matches!(&p.tokens[p.pos + 3].kind, TokenKind::Arrow)
+    {
+        return true;
     }
     let third_is_param_name = matches!(
         &p.tokens[p.pos + 2].kind,

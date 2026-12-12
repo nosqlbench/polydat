@@ -137,6 +137,12 @@ path = "tests/polydat_node_macro.rs"
 name = "hand_written_impl_invariant"
 path = "tests/hand_written_impl_invariant.rs"
 
+# Counts its thread's allocations through the global allocator, which
+# the suite's tests would share.
+[[test]]
+name = "fold"
+path = "tests/fold.rs"
+
 # Counts the executable regions of the whole process, so it runs with
 # nothing else in its binary.
 [[test]]

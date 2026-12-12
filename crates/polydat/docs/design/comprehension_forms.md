@@ -2291,6 +2291,84 @@ Separating the surfaces lets:
 - The polydat optimizer and metadata algebra stay focused on
   coordinate-tuple semantics; kernel concerns don't leak in.
 
+#### 9.5.5 Folding: `fold`
+
+A program consumes a comprehension a fourth way, without a host: it
+folds the comprehension's tuples into one accumulator.
+
+```text
+fold(source, step, init)                 // acc := step(acc, tuple...) per tuple
+fold(source, step, init, map: f)         // acc := step(acc, f(tuple...)) per tuple
+s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: to_f64(_))
+m := fold(for i in 0..{n}, welford_step, welford_init(), map: sample).mean
+```
+
+- `source` is a `for` expression or the name of a producer bound in the
+  scope. Its tuples are visited in the comprehension's order, so a sum
+  of floats adds in one order and every engine answers alike.
+- `step` and the optional `map` are functions, as a module's function
+  parameter takes them ([Module System](module_system.md) §8): a
+  module or a library node by name, or a partial application with a
+  hole `_` for each open parameter.
+- Without a map, the step's open parameters after the first take the
+  tuple's elements. With one, the map's open parameters take them, and
+  the step's second open parameter takes what the map answers. The
+  elements fill the open parameters **by name** when every element's
+  name is an open parameter's name, a hole's alias counting
+  (`mix(a: _ as b, b: _ as a)`), and **by position**, in the order the
+  holes are written, otherwise.
+- The accumulator is of the type the step answers, a value or a record,
+  and `init` is a value of that type: a literal is taken as a value of
+  it, a wire reaches it by the widening relation, and a record is of the
+  same record type. A record accumulator is a record fold answers:
+  `fold(…).mean`, `w := fold(…)`, `(n, mean, m2) := fold(…)`.
+- The result is the accumulator after the last tuple, and `init` for an
+  empty source. An accumulator that ends with a member that has no
+  value is `None` on every member: the fold's answer is one value.
+- The step receives what the map answers, `None` included, and decides
+  for itself what a missing sample means. The standard library's
+  reducers skip one (Library Catalog, "Reducers").
+- A filled argument of the step or the map is an expression of the
+  scope that writes the fold, evaluated there, as a module's arguments
+  are: a literal and an expression of constants known when the program
+  is built stay in the body, its constants declared there as
+  themselves, so a constant parameter takes it; any other is computed
+  once per fold evaluation on a wire the body reads. A record there is
+  refused; pass the members the function reads.
+
+**Memory and evaluation.** The source is never materialized. The
+comprehension is evaluated by position (`runtime::evaluate_indexed`): a
+range keeps its bounds, a range whose bounds are read from the scope
+(`0..{n}`) among them, and each tuple is computed from its position
+(`IndexedTuples::values_at`) into a buffer the fold keeps, so a fold
+over ten million positions holds the accumulator and a few words. The
+per-tuple body, the map and then the step, compiles once, when the
+program holding the fold is built, as a body program, through the
+carrier a `for` body and a tile's projection body use (`BodySource`). It
+runs on the engine of the kernel evaluating the fold, native code when
+the engine accepts the body and the interpreter's program where it
+refuses it, as a tile's projection body falls back, in one body kernel
+per program and engine that the evaluating state keeps. Per tuple the
+fold puts the tuple's values and the accumulator on the body's inputs
+and reads the new accumulator from its outputs: the tile renderer's
+repeat loop, with the text sink replaced by the accumulator.
+
+`fold` is pure. It runs again only when an input it reads changes: the
+starting accumulator, a name the comprehension reads, or a wire a
+filled argument reads. A fold that reads none of these is a constant,
+evaluated when the program is built.
+
+Refused, each naming the fold: a source that is no comprehension; a
+comprehension over a continuous source with no `order <strategy>/<count>`
+to sample it, which has no finite tuple set; a step or a map that is no
+function, or that names neither a module nor a library node; a map
+whose open parameters are not one per element; a step whose open
+parameters are not the accumulator and one per element (or the map's
+answer); a step whose result is no one type, or whose first open
+parameter does not take back what it answers; a starting accumulator
+that is not a value of the step's result type; and a filled argument
+that is a record.
+
 ### 9.6 Core invariants
 
 Eleven invariants the implementation keeps, each a consequence of the

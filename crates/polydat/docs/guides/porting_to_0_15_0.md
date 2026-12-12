@@ -83,6 +83,7 @@ The release makes one thing true that a host builds on:
 | A module signature or a `shared` annotation may name a record type, so a name there that is not a type keyword is taken as a `type` alias, and one that names no alias is refused when the program is built, naming the module or the binding (``module 'm' (line 2): `strr` is not a type: neither a type keyword nor a `type` declared in this scope or exported by a library module``), whether or not the module is called; it was refused by the parser (`` `strr` is not a type keyword ``). `extern` and `input` still take keywords only, refused by the parser | a tool that matched the parser's message for a module or `shared` type | match the new message |
 | A member read of a binding that is one value is refused naming what it is (`` `cycle.m` at line 2, col 6: `cycle` is a u64, not a record, so it has no member `m` ``), and an unknown member of a record naming the members it has (`` `p.nope` …: `p` has members `level`, `stable`, and no member `nope` ``), where both were refused as a projection of no cursor (`` `cycle` is not a cursor in this scope, so it has no `m` projection ``) | a tool that matched the projection refusal for these | match the new messages |
 | `_` is a reserved token ([polydat_grammar.md](../design/polydat_grammar.md) §1.2, §8.2), the hole of a partial application (`scale(k: 1.5, x: _)`), so no binding, parameter, module or wire is named `_`, and `_` reads nothing: `` `_` at line 2, col 1 is reserved: it is the hole of a partial application (`m(a: 1, b: _)`), and names nothing; choose another name ``. A name that only begins with it (`_tmp`) is an ordinary name | a program that bound or read a name `_`, such as `(a, _) := f(x)` | rename it: `(a, unused) := f(x)` |
+| `fold` is a form of the language ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5) where no module of the program is named `fold`: a library file's module of that name is no longer called | a program that called a library module named `fold` | define it in the program, or rename it |
 
 ### In Rust
 
@@ -161,6 +162,7 @@ The release makes one thing true that a host builds on:
 | `compile::select::analyze_graph` takes the graph's inputs and its const initializations, `analyze_graph(nodes, wiring, output_map, inputs, const_inits)`, where it took the first three, and `GraphAnalysis` counts what a per-cycle read can see change ([engines.md](../design/engines.md) §5): `total_nodes` is the nodes in the cones of the program's own outputs (an input answered as an output of its name and a const's initialization output are not among them), and `num_inputs` the inputs those nodes read that can change while the kernel lives, a const's slot not among them; it was every node, and the highest input index any node read | a host that called `analyze_graph` | pass `&resolved.input_defs` and `&resolved.const_inits`, or the program's inputs and `Kernel::const_inits()` |
 | The AST carries function types and holes ([type_system.md](../design/type_system.md) §9, [module_system.md](../design/module_system.md) §8): `ast::TypeDef` holds `ty: TypeExpr`, a `TypeExpr::Record` or a `TypeExpr::Function { params, result }`, where it held `members: Vec<RecordMember>`; `TypeExpr` gained `Function`, `Expr` gained `Hole { alias, span }` (a call's argument only), and `lexer::TokenKind` gained `Underscore` | code that read `TypeDef::members`, and an exhaustive `match` on `TypeExpr`, `Expr` or `TokenKind` | match `TypeExpr::Record(members)` on `ty`; add the arms |
 | Each kernel state holds the node it runs for a node whose state constants are fixed at initialization in a binding entry of its own ([engines.md](../design/engines.md) §3.7): `ScratchElem` gained `Late` and `ScratchBuf` gained `Late(LateBinding)`, with the new opaque `ast::LateBinding` (empty until bound; a clone of a state runs the node it bound). A node's `State` entry is unchanged | an exhaustive `match` on `ScratchElem` or `ScratchBuf` | add the arm; a host node never declares `Late` |
+| `ast::TypeExpr::Function` gained `variadic: bool`, true for `fn(...) -> T` ([type_system.md](../design/type_system.md) §9), whose `params` are empty; the comprehension type `for` is `TypeExpr::Named("for")` | code that builds a `TypeExpr::Function`, or destructures one with every field named | add `variadic: false`, or `..` in the pattern |
 
 ## Part 2: what changes quietly
 
@@ -255,6 +257,8 @@ The release makes one thing true that a host builds on:
 | An extern costs a read nothing while no cell is bound to it: the closure tier, native and pure native check, at every read, only the slots bound to a shared cell for a publication, where they walked every extern; and a const's fallback input (the input named after a const, which holds the enclosing scope's value) no longer puts the closure tier and native under the `None` mask while it has no value, since only initialization reads it. `extern e: u64 = 7`, `const k := e` beside `o := div(cycle, 7)` runs in 470, 433, 401 and 337 instructions per cycle (interpreter, closure tier, native, pure native), the cost of the program without them (470, 433, 401, 339), where it ran in 470, 533, 520 and 355 | nobody | nothing |
 | A state constant fixed at initialization takes the value its `const` holds, read from the const's own slot once the const is evaluated, where it was computed again from the externs the const reads ([engines.md](../design/engines.md) §3.7): `const n := e + random_range(1, 1000000000)` then `const_u64(n)` answers the reading `n` took, where the build refused it (``bad constant const_u64: not a const expression``), and a const whose expression gives `None` gives the node the enclosing scope's value, as every other reader of the const sees, where initialization failed (`has no value when the kernel is initialized`). A const whose expression holds a late node is evaluated after the consts that node reads. With what else this release changed for externs and consts (above, and the binding below), `div(cycle, k)` over a `const k` runs in 497, 476, 404 and 335 instructions per cycle (interpreter, closure tier, native, pure native) against the literal's 471, 432, 406 and 339, where it ran in 631, 641, 546 and 369 ([engines.md](../design/engines.md) §3.7; Part 4) | a program whose late constant read a nondeterministic or conditional const | nothing |
 | A node whose state constants are fixed at initialization costs less per cycle on the interpreter and the closure tier ([engines.md](../design/engines.md) §3.7). The interpreter binds the node into the stand-in's entry when the kernel is initialized and gathers only the node's own wires, where it read the node's number as a value on every evaluation; a node whose native lowering takes its constants from slots joins the native cone of its neighbours through that lowering, the cone storing the number and constants from words its state bound, where it joined through its closure and read them as values per evaluation, under the cone's catch. So `explain` and `Kernel::regions` show the cone reading one more boundary input per native constant, after the others. On the closure tier the stand-in's closure reaches the node's own through the entry, with no type test. Per cycle (`--emit-outputs o`, `instructions:u`, interpreter and closure tier, against the literal): `shuffle`, `cycle_walk`, `hash_range` and `div(cycle, k)` cost about 26 and 44 more, where they cost 157 and 74; `dist_zipf(unit_interval(hash(cycle)), n, 1.1)` 56 and 54, where 270 and 94; `clamp_f64(to_f64(cycle), 0.0, t)` 58 and 44, where 327 and 74. Native and pure native are unchanged, within 2 of the literal, and so is every read with no late constant | a host or a test that matched a late cone's boundary inputs | nothing |
+| An integer range whose bounds are read from the scope (`for i in 0..{n}`, `{lo}..={hi} step 2`) is held by its bounds when a traversal opens, a tile renders or a `fold` folds, as a range of literal bounds was, where its values were listed first: the same tuples in the same order, and three words of memory however long the range ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5) | a `for` or a projection over a long computed range, which holds and costs less at open | nothing |
+| A comprehension inside a module body that reads a parameter through a placeholder (`for i in 0..{n}`) works for an argument the caller wrote as an expression (`m(cycle + 1)`), which is computed once where the module is inlined; it was refused (``reads module input `n` through a placeholder, so the caller must pass a wire for it``). A range with a placeholder bound in a module's producer (`p := for i in 0..{n}`) compiles; it was refused as a generator that does not parse | a module that wrote such a comprehension | nothing |
 
 ## Part 3: new capabilities
 
@@ -567,6 +571,65 @@ The release makes one thing true that a host builds on:
   (`__destruct_4`), so `port 'scales' of '__destruct_4'
   (stability_profile) …` names it so, where a call with one output names
   its binding.
+- **`fold` over a comprehension**
+  ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5,
+  [for_traversal.md](../design/for_traversal.md) §3.7,
+  [polydat_grammar.md](../design/polydat_grammar.md) §16.1a).
+  `fold(source, step, init)` and `fold(source, step, init, map: f)` fold
+  a `for` expression's or a producer's tuples, in its order, into an
+  accumulator, a value or a record (`fold(…).mean`); the step and the map
+  are function arguments, and the tuple's elements fill their open
+  parameters by name when every element is named by one (an alias
+  counting), by position otherwise. The step receives a `None` the map
+  answers. The source is never materialized, and the per-tuple body
+  compiles once per engine and runs on the engine of the kernel folding,
+  native code included, in one body kernel the state keeps: a fold over
+  ten million positions holds a few words. Per position it costs what
+  the body kernel's writes and read cost (Part 4). A `for` expression is
+  a call's argument there: it ends
+  at a comma that begins no further clause, so a list source is written
+  in brackets.
+- **Reducers and list reductions**
+  ([library_catalog.md](../design/library_catalog.md), "Reducers", "List
+  reductions"). The standard library's `reducers.polydat` holds
+  `sample_count_of`, `sum_of` (Kahan), `mean_of`, `variance_of`
+  (Welford), `min_of`, `max_of` and `ewma_of(alpha, …)`, each
+  `(source, map)` and skipping a `None` sample, with their steps and
+  accumulator types (`type Welford`, `welford_init()`, `welford_step`,
+  `KahanSum`, `Extremum`, `Ewma`). `vec_sum_<t>`, `vec_mean_<t>` and
+  `vec_variance_<t>` (and `vec_sum`, `vec_mean`, `vec_variance`) reduce
+  a list of every numeric carrier by the same arithmetic.
+  `has_value(x)` tests absence over any type, and `value_if(cond, x)` is
+  `x` or `None`.
+- **Any function, comprehension parameters, modules of no parameters**
+  ([module_system.md](../design/module_system.md) §8.1,
+  [type_system.md](../design/type_system.md) §9). `fn(...) -> T` takes a
+  function of any parameters; a parameter of type `for` takes a
+  comprehension at build; `welford_init() -> (w: Welford) := { … }`
+  declares a module of no parameters. A tile's projection body inside a
+  module may call one of the module's function parameters, where it was
+  refused as an unknown function.
+
+
+- **A fold costs a body kernel's writes and read per position.** Each
+  tuple is put on the body kernel's inputs through the kernel's typed
+  write, and the accumulator read back through its pull, so the cost per
+  position is that, not the body's own arithmetic. Release build, the
+  CLI, `fold(for i in 0..{n}, f64_add(_, _), to_f64(cycle), map:
+  to_f64(_))`: about 1,890 instructions per position on the interpreter,
+  1,580 on the closure tier and 1,640 on native and pure native;
+  `mean_of` over the same source, whose step is a Welford record of
+  three members, about 7,270, 6,540, 7,270 and 7,270. Fusing the map, the
+  step and the loop into one native loop is the later optimization
+  ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5).
+- **A fold's accumulator of a member that is not one slot is evaluated
+  over typed values.** A fold whose accumulator has a member of a
+  by-reference type (a string, a list) has no slot kit, so it runs as a
+  typed evaluation step on the compiled engines, and pure native, which
+  has none, refuses its program.
+- **A record of one member is no accumulator.** No value of a record
+  type of one member can be built (a module of one output answers that
+  output), and a fold refuses one should its step's type name it.
 
 - **A constant fixed at initialization costs a little per cycle on the
   interpreter and the closure tier.** Native and pure native run a

@@ -128,10 +128,14 @@ pub enum TypeExpr {
     Record(Vec<RecordMember>),
     /// `fn(T, …) -> T`: a function type (type_system.md §9), the type of
     /// a module parameter that takes a function at build. Its result is
-    /// one type, a record for several values.
+    /// one type, a record for several values. `fn(...) -> T` is
+    /// variadic: a function of any parameters that answers a `T`.
     Function {
-        /// The parameters' types, in order.
+        /// The parameters' types, in order; empty for a variadic type.
         params: Vec<TypeExpr>,
+        /// Whether the type is `fn(...) -> T`, which takes a function of
+        /// any parameters.
+        variadic: bool,
         /// The result's type.
         result: Box<TypeExpr>,
     },
@@ -153,7 +157,12 @@ impl TypeExpr {
         match self {
             TypeExpr::Named(name) => name.clone(),
             TypeExpr::Record(members) => record_text(members),
-            TypeExpr::Function { params, result } => format!(
+            TypeExpr::Function {
+                params,
+                variadic: true,
+                result,
+            } if params.is_empty() => format!("fn(...) -> {}", result.to_text()),
+            TypeExpr::Function { params, result, .. } => format!(
                 "fn({}) -> {}",
                 params
                     .iter()

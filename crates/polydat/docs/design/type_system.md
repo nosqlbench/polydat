@@ -1580,6 +1580,15 @@ fn(u64) -> {jump: f64, ascent: bool}
 written. Function types are structural: two are one type when their
 parameters and results are.
 
+`fn(...) -> T` is the variadic function type: it takes a function of any
+parameters whose result reaches `T`, and declares no parameter types of
+its own, so the function's holes type its calls. `for`, the
+comprehension type, is the type of a module parameter that takes a
+comprehension when the program is built (module_system.md §8.1). Like a
+function type it is no `PortType` and no `Value`, and it is refused
+where a function type is: as an output, a record's member, and a
+function type's parameter or result.
+
 A function is never a value, so a function type is no `PortType` and no
 `Value`, and no engine knows it: the function is substituted where its
 parameter is called, and the call runs as any call does. It is refused

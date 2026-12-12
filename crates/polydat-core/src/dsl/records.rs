@@ -48,22 +48,35 @@ pub(crate) enum Shape {
     /// A function type (type_system.md §9): only a module parameter has
     /// one, and it takes a function at build.
     Function(FnType),
+    /// The comprehension type `for` (module_system.md §8): only a module
+    /// parameter has it, and it takes a comprehension at build, a `for`
+    /// expression or a producer's name, which the body passes to a
+    /// `fold` or on to another module.
+    Source,
 }
 
 /// A function type resolved (type_system.md §9): its parameters' types,
 /// in order, and its result's. Each is a value or a record, never a
-/// function: functions are second class.
+/// function: functions are second class. A variadic type,
+/// `fn(...) -> T`, has no parameter types: it takes a function of any
+/// parameters, whose calls its own holes check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FnType {
-    /// The parameters' types, in order.
+    /// The parameters' types, in order; empty for a variadic type.
     pub(crate) params: Vec<Shape>,
+    /// Whether the type is `fn(...) -> T`.
+    pub(crate) variadic: bool,
     /// The result's type.
     pub(crate) result: Box<Shape>,
 }
 
 impl FnType {
-    /// The type as source text: `fn(f64, f64) -> f64`.
+    /// The type as source text: `fn(f64, f64) -> f64`, or
+    /// `fn(...) -> f64`.
     pub(crate) fn to_text(&self) -> String {
+        if self.variadic {
+            return format!("fn(...) -> {}", self.result.text());
+        }
         format!(
             "fn({}) -> {}",
             self.params
@@ -84,6 +97,7 @@ impl Shape {
             Shape::Value(t) => t.to_keyword().to_string(),
             Shape::Record(r) => r.to_text(),
             Shape::Function(f) => f.to_text(),
+            Shape::Source => "for".to_string(),
         }
     }
 
@@ -94,6 +108,7 @@ impl Shape {
             Shape::Value(t) => format!("a {}", t.to_keyword()),
             Shape::Record(r) => format!("a record {}", r.to_text()),
             Shape::Function(f) => format!("a function {}", f.to_text()),
+            Shape::Source => "a comprehension".to_string(),
         }
     }
 
@@ -161,8 +176,9 @@ impl RecordType {
                         out.push((format!("{name}__{path}"), t));
                     }
                 }
-                // A member is never a function (type_system.md §9).
-                Shape::Function(_) => {}
+                // A member is never a function or a comprehension
+                // (type_system.md §9).
+                Shape::Function(_) | Shape::Source => {}
             }
         }
         out
@@ -201,8 +217,11 @@ impl RecordValue {
                     Shape::Record(inner) => {
                         MemberValue::Record(RecordValue::of_named(&wire, inner))
                     }
-                    // A member is never a function (type_system.md §9).
-                    Shape::Value(_) | Shape::Function(_) => MemberValue::Wire(WireRef::node(wire)),
+                    // A member is never a function or a comprehension
+                    // (type_system.md §9).
+                    Shape::Value(_) | Shape::Function(_) | Shape::Source => {
+                        MemberValue::Wire(WireRef::node(wire))
+                    }
                 }
             })
             .collect();
@@ -324,6 +343,9 @@ fn resolve_at(
             if let Some(t) = PortType::from_keyword(name) {
                 return Ok(Shape::Value(t));
             }
+            if name == "for" {
+                return Ok(Shape::Source);
+            }
             let Some(aliased) = aliases(name) else {
                 return Err(format!(
                     "`{name}` is not a type: neither a type keyword nor a `type` declared in \
@@ -333,7 +355,11 @@ fn resolve_at(
             resolve_at(&aliased, aliases, depth + 1)
         }
         TypeExpr::Record(members) => resolve_members(members, aliases, depth + 1),
-        TypeExpr::Function { params, result } => {
+        TypeExpr::Function {
+            params,
+            variadic,
+            result,
+        } => {
             let value = |t: &TypeExpr, role: &str| match resolve_at(t, aliases, depth + 1)? {
                 Shape::Function(f) => Err(format!(
                     "`{}`: its {role} is the function type `{}`; a function type's parameters \
@@ -342,13 +368,18 @@ fn resolve_at(
                     ty.to_text(),
                     f.to_text()
                 )),
+                Shape::Source => Err(format!(
+                    "`{}`: its {role} is the comprehension type `for`; a function type's \
+                     parameters and result are values (module_system.md §8)",
+                    ty.to_text()
+                )),
                 shape => Ok(shape),
             };
             let params = params
                 .iter()
                 .map(|p| value(p, "parameter"))
                 .collect::<Result<Vec<_>, String>>()?;
-            if params.is_empty() {
+            if params.is_empty() && !variadic {
                 return Err(format!(
                     "`{}`: a function type takes at least one parameter; a function of nothing \
                      is a value, which a parameter of its result's type takes (type_system.md §9)",
@@ -358,6 +389,7 @@ fn resolve_at(
             let result = value(result, "result")?;
             Ok(Shape::Function(FnType {
                 params,
+                variadic: *variadic,
                 result: Box::new(result),
             }))
         }
@@ -378,6 +410,12 @@ fn resolve_members(
                 record_text(members),
                 m.name,
                 f.to_text()
+            )),
+            Shape::Source => Err(format!(
+                "`{}`: its member `{}` is the comprehension type `for`; a record's members \
+                 are values (module_system.md §8)",
+                record_text(members),
+                m.name
             )),
             shape => Ok((m.name.clone(), shape)),
         })
@@ -418,7 +456,7 @@ pub(crate) fn scope_records(
                         .zip(ty.members())
                         .filter_map(|(t, (_, shape))| match shape {
                             Shape::Record(r) => Some((t.clone(), r.clone())),
-                            Shape::Value(_) | Shape::Function(_) => None,
+                            Shape::Value(_) | Shape::Function(_) | Shape::Source => None,
                         })
                         .collect(),
                 };
@@ -539,7 +577,7 @@ impl Compiler {
                 .map(|r| r.ty.clone()),
             Expr::Member { base, member, .. } => match self.record_type_of(base)?.member(member)? {
                 Shape::Record(inner) => Some(inner.clone()),
-                Shape::Value(_) | Shape::Function(_) => None,
+                Shape::Value(_) | Shape::Function(_) | Shape::Source => None,
             },
             Expr::Call(call) if call.func == "if" && call.args.len() == 3 => {
                 let branch = |i: usize| match &call.args[i] {
@@ -547,23 +585,43 @@ impl Compiler {
                 };
                 branch(1).or_else(|| branch(2))
             }
+            // A fold answers its accumulator (comprehension_forms.md
+            // §9.5.5).
+            Expr::Call(call) if self.is_fold(call) => self.fold_record_type(call),
             // A call of a function parameter answers its declared result
             // (module_system.md §8).
             Expr::Call(call) if self.is_function(&call.func) => {
                 match self.function_result(&call.func)? {
                     Shape::Record(r) => Some(r.clone()),
-                    Shape::Value(_) | Shape::Function(_) => None,
+                    Shape::Value(_) | Shape::Function(_) | Shape::Source => None,
                 }
             }
             Expr::Call(call) if self.has_known_module(&call.func) => {
                 match self.module_result_shape(&call.func)? {
                     Shape::Record(r) => Some(r),
-                    Shape::Value(_) | Shape::Function(_) => None,
+                    Shape::Value(_) | Shape::Function(_) | Shape::Source => None,
                 }
             }
             Expr::Call(call) => node_record_type(super::registry::lookup(&call.func)?),
             _ => None,
         }
+    }
+
+    /// Resolve the module `expr` calls, when it calls one this compile
+    /// has not met yet, a library file's or the standard library's, so
+    /// [`Self::record_type_of`] knows what it answers: a record read
+    /// before the module is first inlined (`welford_init().n`).
+    pub(super) fn resolve_called_module(&mut self, expr: &Expr) -> Result<(), String> {
+        if let Expr::Call(call) = expr
+            && call.func != "if"
+            && !self.is_function(&call.func)
+            && !self.is_fold(call)
+            && !self.has_known_module(&call.func)
+            && super::registry::lookup(&call.func).is_none()
+        {
+            self.resolve_module(&call.func)?;
+        }
+        Ok(())
     }
 
     /// The type a member read `source.field` has, when `source` is a
@@ -775,6 +833,7 @@ impl Compiler {
         span: Span,
     ) -> Result<RecordValue, String> {
         let shown = super::pprint::pp_expr(base);
+        self.resolve_called_module(base)?;
         let Some(ty) = self.record_type_of(base) else {
             let what = super::binding::infer_expr_type(base, asm, self);
             return Err(self.member_refusal(&shown, member, None, Some(what), span));
@@ -977,7 +1036,7 @@ impl Compiler {
                         match shape {
                             Shape::Record(inner) => MemberValue::Record(cells(&name, inner)),
                             // A member is never a function (type_system.md §9).
-                            Shape::Value(_) | Shape::Function(_) => {
+                            Shape::Value(_) | Shape::Function(_) | Shape::Source => {
                                 MemberValue::Wire(WireRef::node(format!("__port_{name}")))
                             }
                         }

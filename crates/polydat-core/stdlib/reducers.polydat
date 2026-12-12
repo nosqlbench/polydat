@@ -1,0 +1,215 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// @category: Statistics
+// reducers.polydat — Reductions over a comprehension, with `fold`
+//
+// Each reducer folds the samples a map answers over a comprehension's
+// tuples (comprehension_forms.md §9.5.5), in the comprehension's order,
+// holding only its accumulator, so a reduction over a million positions
+// holds a few words. A sample that is `None` is skipped, as an SQL
+// aggregate skips a NULL: it is not counted and does not move the
+// accumulator. A reduction of no sample that has no answer, a mean or a
+// least value, is `None`; a count or a sum of no sample is `0`.
+//
+// The steps are modules a program may fold with itself, and so are the
+// accumulators' types, which this file exports.
+
+// Welford's running mean and sum of squared deviations: `n` samples,
+// their `mean`, and `m2`, the sum of their squared distances from it.
+type Welford := {n: u64, mean: f64, m2: f64}
+
+// The sum Kahan's compensated summation keeps: the running `sum`, and
+// `c`, the low-order part the last addition lost.
+type KahanSum := {sum: f64, c: f64}
+
+// A running extremum: `n` samples, and `m`, the extremum of those.
+type Extremum := {n: u64, m: f64}
+
+// A running exponentially weighted mean: `n` samples, and `v`, their
+// weighted mean.
+type Ewma := {n: u64, v: f64}
+
+// A Welford accumulator of its members.
+//
+// Example:
+//   m := welford(n: 2, mean: 3.0, m2: 2.0).mean
+welford(n: u64, mean: f64, m2: f64) -> (n: u64, mean: f64, m2: f64) := {
+    n := n
+    mean := mean
+    m2 := m2
+}
+
+// The Welford accumulator of no sample: `n` 0, `mean` 0.0, `m2` 0.0.
+//
+// Example:
+//   n := welford_init().n
+welford_init() -> (w: Welford) := {
+    w := welford(0, 0.0, 0.0)
+}
+
+// One sample `x` into a Welford accumulator (Welford, 1962), which
+// keeps the mean and the squared deviations numerically stable over any
+// number of samples. A `None` sample leaves the accumulator as it is.
+//
+// Example:
+//   m := welford_step(w: welford(n: 1, mean: 2.0, m2: 0.0), x: 4.0).mean
+welford_step(w: Welford, x: f64) -> (w: Welford) := {
+    v := default_or(x, 0.0)
+    n := w.n + 1
+    d := v - w.mean
+    mean := w.mean + d / (n as f64)
+    w := if(has_value(x), welford(n, mean, w.m2 + d * (v - mean)), w)
+}
+
+// A Kahan accumulator of its members.
+//
+// Example:
+//   s := kahan(sum: 1.5, c: 0.0).sum
+kahan(sum: f64, c: f64) -> (sum: f64, c: f64) := {
+    sum := sum
+    c := c
+}
+
+// One sample `x` into a compensated sum (Kahan, 1965): the low-order
+// part each addition loses is carried into the next, so the sum of many
+// samples keeps their precision. A `None` sample leaves the sum as it
+// is.
+//
+// Example:
+//   s := kahan_step(k: kahan(sum: 1.0, c: 0.0), x: 0.5).sum
+kahan_step(k: KahanSum, x: f64) -> (k: KahanSum) := {
+    v := default_or(x, 0.0)
+    y := v - k.c
+    t := k.sum + y
+    k := if(has_value(x), kahan(t, (t - k.sum) - y), k)
+}
+
+// A running extremum of its members.
+//
+// Example:
+//   m := extremum(n: 1, m: 2.0).m
+extremum(n: u64, m: f64) -> (n: u64, m: f64) := {
+    n := n
+    m := m
+}
+
+// One sample `x` into a running minimum. A `None` sample leaves it as
+// it is.
+//
+// Example:
+//   m := min_step(e: extremum(n: 1, m: 2.0), x: 1.0).m
+min_step(e: Extremum, x: f64) -> (e: Extremum) := {
+    v := default_or(x, 0.0)
+    e := if(has_value(x), extremum(e.n + 1, if(e.n > 0, min(e.m, v), v)), e)
+}
+
+// One sample `x` into a running maximum. A `None` sample leaves it as
+// it is.
+//
+// Example:
+//   m := max_step(e: extremum(n: 1, m: 2.0), x: 3.0).m
+max_step(e: Extremum, x: f64) -> (e: Extremum) := {
+    v := default_or(x, 0.0)
+    e := if(has_value(x), extremum(e.n + 1, if(e.n > 0, max(e.m, v), v)), e)
+}
+
+// A running exponentially weighted mean of its members.
+//
+// Example:
+//   v := ewma(n: 1, v: 2.0).v
+ewma(n: u64, v: f64) -> (n: u64, v: f64) := {
+    n := n
+    v := v
+}
+
+// One sample `x` into an exponentially weighted mean of weight `alpha`:
+// the first sample is the mean, and each after it moves the mean by
+// `alpha` of its distance from it. A `None` sample leaves it as it is.
+//
+// Example:
+//   v := ewma_step(alpha: 0.5, e: ewma(n: 1, v: 2.0), x: 4.0).v
+ewma_step(alpha: f64, e: Ewma, x: f64) -> (e: Ewma) := {
+    v := default_or(x, 0.0)
+    e := if(has_value(x), ewma(e.n + 1, if(e.n > 0, e.v + alpha * (v - e.v), v)), e)
+}
+
+// One sample `x` into a count of samples: a `None` sample is not
+// counted.
+//
+// Example:
+//   n := count_step(n: 2, x: 1.0)
+count_step(n: u64, x: f64) -> (n: u64) := {
+    n := if(has_value(x), n + 1, n)
+}
+
+// How many samples the map answers over the comprehension: `None`
+// samples are not counted.
+//
+// Example:
+//   n := sample_count_of(source: for i in 0..8, map: to_f64(_))
+sample_count_of(source: for, map: fn(...) -> f64) -> (n: u64) := {
+    n := fold(source, count_step, 0, map: map)
+}
+
+// The sum of the samples the map answers over the comprehension, by
+// compensated (Kahan) summation; `0.0` for no sample.
+//
+// Example:
+//   s := sum_of(source: for i in 0..8, map: to_f64(_))
+sum_of(source: for, map: fn(...) -> f64) -> (s: f64) := {
+    s := fold(source, kahan_step, kahan(0.0, 0.0), map: map).sum
+}
+
+// The mean of the samples the map answers over the comprehension, by
+// Welford's algorithm; `None` for no sample.
+//
+// Example:
+//   m := mean_of(source: for i in 0..8, map: to_f64(_))
+mean_of(source: for, map: fn(...) -> f64) -> (m: f64) := {
+    w := fold(source, welford_step, welford_init(), map: map)
+    m := value_if(w.n > 0, w.mean)
+}
+
+// The sample variance of the samples the map answers over the
+// comprehension, the sum of their squared deviations over one less than
+// their count, by Welford's algorithm; `None` for fewer than two
+// samples.
+//
+// Example:
+//   v := variance_of(source: for i in 0..8, map: to_f64(_))
+variance_of(source: for, map: fn(...) -> f64) -> (v: f64) := {
+    w := fold(source, welford_step, welford_init(), map: map)
+    v := value_if(w.n > 1, w.m2 / ((w.n - 1) as f64))
+}
+
+// The least sample the map answers over the comprehension; `None` for
+// no sample.
+//
+// Example:
+//   m := min_of(source: for i in 0..8, map: to_f64(_))
+min_of(source: for, map: fn(...) -> f64) -> (m: f64) := {
+    e := fold(source, min_step, extremum(0, 0.0), map: map)
+    m := value_if(e.n > 0, e.m)
+}
+
+// The greatest sample the map answers over the comprehension; `None`
+// for no sample.
+//
+// Example:
+//   m := max_of(source: for i in 0..8, map: to_f64(_))
+max_of(source: for, map: fn(...) -> f64) -> (m: f64) := {
+    e := fold(source, max_step, extremum(0, 0.0), map: map)
+    m := value_if(e.n > 0, e.m)
+}
+
+// The exponentially weighted mean, of weight `alpha`, of the samples
+// the map answers over the comprehension, in its order; `None` for no
+// sample.
+//
+// Example:
+//   v := ewma_of(alpha: 0.25, source: for i in 0..8, map: to_f64(_))
+ewma_of(alpha: f64, source: for, map: fn(...) -> f64) -> (v: f64) := {
+    e := fold(source, ewma_step(alpha: alpha, e: _, x: _), ewma(0, 0.0), map: map)
+    v := value_if(e.n > 0, e.v)
+}

@@ -114,6 +114,12 @@ impl Compiler {
                     f.to_text()
                 ));
             }
+            if let Some(Shape::Source) = shape {
+                return Err(format!(
+                    "output `{name}` is the comprehension type `for`; a module answers values, \
+                     and a comprehension is never returned (module_system.md §8)"
+                ));
+            }
         }
         Ok(SignatureShapes {
             inputs: resolve(&module.input_types)?,
@@ -447,6 +453,27 @@ impl Compiler {
                     );
                     continue;
                 }
+                // A comprehension parameter takes a comprehension at
+                // build (module_system.md §8): a `for` expression or the
+                // name of a producer, which the body's uses of the
+                // parameter are, as written.
+                if let Some(Some(Shape::Source)) = input_shapes.get(i) {
+                    if !matches!(expr, Expr::For(_) | Expr::Ident(..)) {
+                        let at = match super::binding::expr_span(&expr) {
+                            crate::dsl::lexer::Span { line: 0, .. } => span,
+                            s => s,
+                        };
+                        return Err(format!(
+                            "line {}, col {}: module `{func_name}`: its parameter `{input_name}` \
+                             is the comprehension type `for`, and `{}` is no comprehension; pass \
+                             a `for` expression or the name of a producer (module_system.md §8)",
+                            at.line,
+                            at.col,
+                            super::pprint::pp_expr(&expr)
+                        ));
+                    }
+                    continue;
+                }
                 // A record parameter is passed as its members: the
                 // argument is a record of the same type, which the body
                 // reads under the parameter's name (type_system.md §8).
@@ -475,6 +502,31 @@ impl Compiler {
                 {
                     arg_map.insert(input_name.clone(), Arg::Positional(bound));
                 }
+            }
+        }
+
+        // A parameter a comprehension of the body reads through a
+        // placeholder (`for i in 0..{n}`) is read by name when the
+        // comprehension is evaluated, so its argument is a wire: one the
+        // caller wrote as an expression is computed here, once.
+        let mut placeheld = std::collections::BTreeSet::new();
+        for stmt in &module_stmts {
+            if let Statement::Binding(b) = stmt {
+                comprehension_placeholders(&b.value, &mut placeheld);
+            }
+        }
+        for name in placeheld {
+            if let Some(Arg::Positional(expr)) = arg_map.get(&name)
+                && !matches!(expr, Expr::Ident(..))
+                && module_inputs.contains(&name)
+            {
+                let expr = expr.clone();
+                let wire = format!("{prefix}{name}");
+                if asm.output_type(&wire).is_none() {
+                    self.compile_binding(asm, std::slice::from_ref(&wire), &expr)?;
+                }
+                let at = super::binding::expr_span(&expr);
+                arg_map.insert(name, Arg::Positional(Expr::Ident(wire, at)));
             }
         }
 
@@ -641,8 +693,21 @@ impl Compiler {
                 Statement::Binding(b) => {
                     let prefixed_targets: Vec<String> =
                         b.targets.iter().map(|t| format!("{prefix}{t}")).collect();
+                    // A comprehension the body writes as a call's argument
+                    // (`fold(for i in 0..{n}, …)`) reads the body's names,
+                    // rewritten as a producer's are; one a parameter takes
+                    // is the caller's, and is left as the caller wrote it.
+                    let value = self
+                        .rewrite_argument_sources(
+                            &b.value,
+                            &prefix,
+                            &module_inputs,
+                            &arg_map,
+                            &module_stmts,
+                        )
+                        .map_err(|e| format!("module '{func_name}': {e}"))?;
                     let rewritten =
-                        self.rewrite_module_expr(&b.value, &prefix, &module_inputs, &arg_map);
+                        self.rewrite_module_expr(&value, &prefix, &module_inputs, &arg_map);
                     // A call in a `const`, `shared` or `volatile` binding
                     // of the body is its own (type_system.md §8.6).
                     let shares = self.share_calls;
@@ -1343,6 +1408,49 @@ impl Compiler {
         }
     }
 
+    /// `expr` with each comprehension written as a call's argument
+    /// rewritten against the caller ([`Self::rewrite_for_source`]), at
+    /// any depth of calls and operators, before the rest of the
+    /// expression is ([`Self::rewrite_module_expr`]), which leaves a
+    /// comprehension as it is.
+    fn rewrite_argument_sources(
+        &self,
+        expr: &Expr,
+        prefix: &str,
+        module_inputs: &[String],
+        arg_map: &std::collections::HashMap<String, Arg>,
+        module_stmts: &[Statement],
+    ) -> Result<Expr, String> {
+        let walk = |e: &Expr| {
+            self.rewrite_argument_sources(e, prefix, module_inputs, arg_map, module_stmts)
+        };
+        Ok(match expr {
+            Expr::For(source) => Expr::For(Box::new(self.rewrite_for_source(
+                source,
+                prefix,
+                module_inputs,
+                arg_map,
+                module_stmts,
+            )?)),
+            Expr::Call(call) => {
+                let mut call = call.clone();
+                for a in call.args.iter_mut() {
+                    let inner = match a {
+                        Arg::Positional(e) | Arg::Named(_, e) => e,
+                    };
+                    *inner = walk(inner)?;
+                }
+                Expr::Call(call)
+            }
+            Expr::BinOp(l, op, r) => Expr::BinOp(Box::new(walk(l)?), *op, Box::new(walk(r)?)),
+            Expr::UnaryNeg(e, s) => Expr::UnaryNeg(Box::new(walk(e)?), *s),
+            Expr::UnaryBitNot(e, s) => Expr::UnaryBitNot(Box::new(walk(e)?), *s),
+            Expr::Cast(e, t, s) => Expr::Cast(Box::new(walk(e)?), *t, *s),
+            Expr::Member { base, member, span } => Expr::member(walk(base)?, member.clone(), *span),
+            other => other.clone(),
+        })
+    }
+
     /// Rewrite the generator-call expressions of a comprehension against
     /// the caller's arguments, as [`Self::rewrite_module_expr`] does for
     /// a binding.
@@ -1364,9 +1472,19 @@ impl Compiler {
                         cardinality_hint,
                     },
             } => {
-                let parsed = super::tile::parse_hole_expr(expr).map_err(|e| {
-                    format!("generator `{expr}` in projection element '{name}': {e}")
-                })?;
+                // A source that is no expression, a range with a
+                // placeholder bound (`0..{n}`), reads the scope only
+                // through its placeholders, which the source's text has
+                // already renamed.
+                let parsed = match super::tile::parse_hole_expr(expr) {
+                    Ok(parsed) => parsed,
+                    Err(_) if expr.contains('{') => return Ok(c.clone()),
+                    Err(e) => {
+                        return Err(format!(
+                            "generator `{expr}` in projection element '{name}': {e}"
+                        ));
+                    }
+                };
                 let rewritten = self.rewrite_module_expr(&parsed, prefix, module_inputs, arg_map);
                 K::Clause {
                     name: name.clone(),
@@ -1873,6 +1991,30 @@ fn producer_elements(name: &str, module_stmts: &[Statement]) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// The names the comprehensions `expr` holds read through a placeholder
+/// (`{n}`), at any depth of calls and operators, into `out`.
+fn comprehension_placeholders(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    match expr {
+        Expr::For(source) => out.extend(placeholder_names(&source.to_text())),
+        Expr::Call(call) => {
+            for a in &call.args {
+                match a {
+                    Arg::Positional(e) | Arg::Named(_, e) => comprehension_placeholders(e, out),
+                }
+            }
+        }
+        Expr::BinOp(l, _, r) => {
+            comprehension_placeholders(l, out);
+            comprehension_placeholders(r, out);
+        }
+        Expr::UnaryNeg(e, _)
+        | Expr::UnaryBitNot(e, _)
+        | Expr::Cast(e, _, _)
+        | Expr::Member { base: e, .. } => comprehension_placeholders(e, out),
+        _ => {}
+    }
 }
 
 /// Refuse a formal module whose body reads a name that is neither one

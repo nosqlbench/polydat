@@ -1595,7 +1595,12 @@ line, the output and both types ([module_system.md](module_system.md)
 
 A parameter, never an output, may have a function type
 (§[15.2](#sec-function-types)), and takes a function when the program
-is built (§[8.2](#sec-holes)).
+is built (§[8.2](#sec-holes)); and a parameter, never an output, may
+have the comprehension type `for` (§[15.2](#sec-function-types)), and
+takes a comprehension when the program is built.
+
+A module may have no parameters, `welford_init() -> (w: Welford) := {
+… }`, and is called with none, `welford_init()`.
 
 A parameter or an output may have a record type (§[15.1](#sec-record-types)),
 written out or by its alias. A record argument must be a record of the
@@ -1871,7 +1876,19 @@ type Reach := fn(u64) -> {jump: f64, ascent: bool}
 ```
 
 A function type has at least one parameter, each a type of one value or
-a record, and one result, a record for several values. Function types
+a record, and one result, a record for several values. `fn(...) -> T`
+is the **variadic** function type: it takes a function of any
+parameters that answers a `T`, which the body calls with the arguments
+the function's holes take, or passes on, as the standard library's
+reducers pass their `map` to `fold`
+([module_system.md](module_system.md) §8.1).
+
+`for` is the **comprehension type**: a parameter of it takes, when the
+program is built, a `for` expression or the name of a producer, which
+the body uses where it uses the parameter, as `fold`'s source or a
+further module's `for` argument. It is no value: it is refused as an
+output, a record's member and a function type's parameter or result,
+and an argument that is no comprehension is refused. Function types
 are structural, as record types are. A function type anywhere but a
 module parameter is refused: as an output (a function is never
 returned), a record's member or a `shared` annotation (a function is
@@ -1929,6 +1946,38 @@ rules follow:
   (a block brace is never immediately followed by an identifier and a
   closing brace), so `for k in 1..9 where {k} > 3 {` reads as intended.
 - A trailing `//` or `#` comment on the line is not captured.
+
+A comprehension written as a call's argument, or as a parameter's type,
+is one item of a list: there the capture also ends at a comma at depth
+zero that begins no further clause (`, j in 0..3` goes on, `, step`
+ends it), and the comma is the call's. A list source in such a
+comprehension is written in brackets, `k in [1, 2, 3]`.
+
+<a id="sec-for-fold"></a>
+### 16.1a Folding
+
+`fold(source, step, init)` and `fold(source, step, init, map: f)` fold a
+comprehension's tuples into one value
+([comprehension_forms.md](comprehension_forms.md) §9.5.5): per tuple, in
+the comprehension's order, `acc := step(acc, tuple…)`, or `acc :=
+step(acc, f(tuple…))`, starting at `init`; the result is the last
+accumulator, and `init` for an empty source. The source is a `for`
+expression or a producer's name; the step and the map are function
+arguments (§[8.2](#sec-holes)); the elements fill their open parameters
+by name when every element's name is one's, by position otherwise. The
+accumulator is a value or a record.
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 8
+sample(i: u64, c: u64) -> (x: f64) := {
+    x := to_f64(i * c)
+}
+s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: sample(i: _, c: cycle))
+m := mean_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+w := fold(for i in 0..{n}, welford_step, welford_init(), map: sample(i: _, c: cycle))
+spread := w.m2
+```
 
 <a id="sec-for-sources"></a>
 ### 16.2 Sources, predicates, and order

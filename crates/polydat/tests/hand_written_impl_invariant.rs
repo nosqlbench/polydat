@@ -43,6 +43,10 @@ const CARVEOUT_FILES: &[&str] = &[
     // over any node whose state constant is fixed only at
     // initialization, forwarding to the node its memo built.
     "../polydat-core/src/library/late.rs",
+    // Compiler-synthesised: FoldNode, the node a `fold` lowers to, whose
+    // outputs are the accumulator's members and whose inputs only the
+    // lowering knows.
+    "../polydat-core/src/library/fold.rs",
 ];
 
 #[test]

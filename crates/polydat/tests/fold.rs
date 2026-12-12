@@ -1,0 +1,597 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+//! `fold` over a comprehension (comprehension_forms.md §9.5.5), on every
+//! engine and provenance mode: values against a hand computation, record
+//! accumulators, `None` passed to the step and skipped by the standard
+//! reducers, an empty source answering the starting accumulator, tuple
+//! elements filling the open parameters by name or by position, a fold
+//! and a tile's projection body inside a module calling a function
+//! parameter, the list reductions, every refusal by its text, and a fold
+//! over ten million positions holding nothing per position.
+//!
+//! A binary of its own: the memory test counts the allocations of its
+//! thread through the global allocator, which the suite's tests share.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use polydat::ast::Value;
+use polydat::dsl::compile::{CompileOptions, compile};
+use polydat::{Engine, JitMode, Kernel, Provenance};
+
+/// The system allocator, counting each thread's allocations and the
+/// bytes it holds, so a test reads what its own thread did.
+struct Counting;
+
+thread_local! {
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    static LIVE: Cell<i64> = const { Cell::new(0) };
+    static PEAK: Cell<i64> = const { Cell::new(0) };
+}
+
+fn note(bytes: i64, allocation: bool) {
+    let _ = ALLOCATIONS.try_with(|a| {
+        if allocation {
+            a.set(a.get() + 1);
+        }
+    });
+    let _ = LIVE.try_with(|l| {
+        let now = l.get() + bytes;
+        l.set(now);
+        let _ = PEAK.try_with(|p| p.set(p.get().max(now)));
+    });
+}
+
+// SAFETY: every call forwards to the system allocator unchanged; the
+// counters are thread-local cells with constant initializers, which
+// allocate nothing.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note(layout.size() as i64, true);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note(-(layout.size() as i64), false);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note(new_size as i64 - layout.size() as i64, true);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// The interpreter with each cone mode, and each engine in every
+/// provenance mode it has, where the build has it.
+fn engines() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for provenance in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+    ] {
+        all.push(Engine::Closures(provenance));
+    }
+    if cfg!(feature = "jit") {
+        for provenance in [Provenance::Raw, Provenance::Pull, Provenance::PushPull] {
+            all.push(Engine::Native(provenance));
+        }
+        for provenance in [Provenance::Raw, Provenance::PushPull] {
+            all.push(Engine::PureNative(provenance));
+        }
+    }
+    all
+}
+
+fn kernel(src: &str, engine: Engine) -> Box<dyn Kernel> {
+    compile(src, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"))
+}
+
+/// The refusal of `src`, on the default engine.
+fn refusal(src: &str) -> String {
+    match compile(src, &CompileOptions::default()) {
+        Ok(_) => panic!("expected a refusal of:\n{src}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `names` read after the coordinates are put to `cycle`.
+fn read(k: &mut dyn Kernel, cycle: u64, names: &[&str]) -> Vec<Value> {
+    k.put_coordinates(&[cycle]);
+    names.iter().map(|n| k.pull(n)).collect()
+}
+
+/// The sample the programs below map position `i` to.
+fn sample(i: u64) -> f64 {
+    ((i * 37 + 11) % 101) as f64 / 7.0
+}
+
+const SAMPLE: &str =
+    "sample(i: u64) -> (x: f64) := {\n    x := to_f64((i * 37 + 11) % 101) / 7.0\n}\n";
+
+/// Welford's mean and sum of squared deviations, as `welford_step` adds.
+fn welford(xs: &[f64]) -> (u64, f64, f64) {
+    let (mut n, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
+    for &x in xs {
+        n += 1;
+        let d = x - mean;
+        mean += d / n as f64;
+        m2 += d * (x - mean);
+    }
+    (n, mean, m2)
+}
+
+/// Kahan's compensated sum, as `kahan_step` adds.
+fn kahan(xs: &[f64]) -> f64 {
+    let (mut sum, mut c) = (0.0f64, 0.0f64);
+    for &x in xs {
+        let y = x - c;
+        let t = sum + y;
+        c = (t - sum) - y;
+        sum = t;
+    }
+    sum
+}
+
+/// A fold and each standard reducer answer, on every engine, what the
+/// same arithmetic in the same order answers by hand, for every length
+/// of the source, and a filled argument read from the scope.
+#[test]
+fn folds_and_reducers_answer_the_hand_computation() {
+    let src = format!(
+        "input cycle: u64\nextern n: u64 = 7\nextern k: f64 = 0.5\n{SAMPLE}\
+         weight(i: u64, k: f64, c: u64) -> (w: f64) := {{\n    w := to_f64(i) * k + to_f64(c)\n}}\n\
+         s := fold(for i in 0..{{n}}, f64_add(_, _), 0.0, map: weight(i: _, k: k, c: cycle))\n\
+         sum := sum_of(for i in 0..{{n}}, map: sample)\n\
+         mean := mean_of(for i in 0..{{n}}, map: sample)\n\
+         var := variance_of(for i in 0..{{n}}, map: sample)\n\
+         lo := min_of(for i in 0..{{n}}, map: sample)\n\
+         hi := max_of(for i in 0..{{n}}, map: sample)\n\
+         e := ewma_of(0.25, for i in 0..{{n}}, map: sample)\n\
+         c := sample_count_of(for i in 0..{{n}}, map: sample)\n"
+    );
+    for engine in engines() {
+        let mut kern = kernel(&src, engine);
+        for n in [2u64, 7, 100] {
+            kern.set_input("n", Value::U64(n)).expect("n");
+            let cycle = n + 3;
+            let got = read(
+                kern.as_mut(),
+                cycle,
+                &["s", "sum", "mean", "var", "lo", "hi", "e", "c"],
+            );
+            let xs: Vec<f64> = (0..n).map(sample).collect();
+            let s: f64 = (0..n).fold(0.0, |acc, i| acc + (i as f64 * 0.5 + cycle as f64));
+            let (count, mean, m2) = welford(&xs);
+            let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let e = xs[1..].iter().fold(xs[0], |v, x| v + 0.25 * (x - v));
+            assert_eq!(
+                got,
+                vec![
+                    Value::F64(s),
+                    Value::F64(kahan(&xs)),
+                    Value::F64(mean),
+                    Value::F64(m2 / (count - 1) as f64),
+                    Value::F64(lo),
+                    Value::F64(hi),
+                    Value::F64(e),
+                    Value::U64(n),
+                ],
+                "{engine}, n = {n}"
+            );
+        }
+    }
+}
+
+/// An accumulator may be a record, nested records included: the fold
+/// answers a record whose members a name binds, `.member` reads, and
+/// destructuring takes apart.
+#[test]
+fn an_accumulator_is_a_record() {
+    let src = format!(
+        "input cycle: u64\nextern n: u64 = 6\n{SAMPLE}\
+         type Span := {{lo: f64, hi: f64}}\n\
+         type Stats := {{span: Span, n: u64}}\n\
+         span(lo: f64, hi: f64) -> (lo: f64, hi: f64) := {{\n    lo := lo\n    hi := hi\n}}\n\
+         stats(span: Span, n: u64) -> (span: Span, n: u64) := {{\n    span := span\n    n := n\n}}\n\
+         observe(s: Stats, x: f64) -> (s: Stats) := {{\n    \
+         s := stats(span(min(s.span.lo, x), max(s.span.hi, x)), s.n + 1)\n}}\n\
+         r := fold(for i in 0..{{n}}, observe, stats(span(1000.0, -1000.0), 0), map: sample)\n\
+         width := r.span.hi - r.span.lo\n\
+         (sp, count) := fold(for i in 0..{{n}}, observe, stats(span(1000.0, -1000.0), 0), map: sample)\n\
+         low := fold(for i in 0..{{n}}, observe, stats(span(1000.0, -1000.0), 0), map: sample).span.lo\n"
+    );
+    for engine in engines() {
+        let mut k = kernel(&src, engine);
+        let xs: Vec<f64> = (0..6).map(sample).collect();
+        let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(
+            read(
+                k.as_mut(),
+                0,
+                &[
+                    "r.span.lo",
+                    "r.span.hi",
+                    "r.n",
+                    "width",
+                    "sp.lo",
+                    "count",
+                    "low"
+                ]
+            ),
+            vec![
+                Value::F64(lo),
+                Value::F64(hi),
+                Value::U64(6),
+                Value::F64(hi - lo),
+                Value::F64(lo),
+                Value::U64(6),
+                Value::F64(lo),
+            ],
+            "{engine}"
+        );
+    }
+}
+
+/// The step receives what the map answers, `None` included, and decides
+/// for itself; the standard reducers skip a `None` sample, which is not
+/// counted and does not move the accumulator.
+#[test]
+fn the_step_receives_none_and_the_reducers_skip_it() {
+    let src = "input cycle: u64\nextern n: u64 = 10\n\
+               even(i: u64) -> (x: f64) := {\n    x := value_if(i % 2 == 0, to_f64(i))\n}\n\
+               missing(m: u64, x: f64) -> (m: u64) := {\n    m := if(has_value(x), m, m + 1)\n}\n\
+               nones := fold(for i in 0..{n}, missing, 0, map: even)\n\
+               count := sample_count_of(for i in 0..{n}, map: even)\n\
+               mean := mean_of(for i in 0..{n}, map: even)\n\
+               var := variance_of(for i in 0..{n}, map: even)\n\
+               sum := sum_of(for i in 0..{n}, map: even)\n\
+               lo := min_of(for i in 0..{n}, map: even)\n\
+               hi := max_of(for i in 0..{n}, map: even)\n\
+               e := ewma_of(0.5, for i in 0..{n}, map: even)\n";
+    let evens = [0.0, 2.0, 4.0, 6.0, 8.0];
+    let (_, mean, m2) = welford(&evens);
+    let e = evens[1..].iter().fold(evens[0], |v, x| v + 0.5 * (x - v));
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        assert_eq!(
+            read(
+                k.as_mut(),
+                0,
+                &["nones", "count", "mean", "var", "sum", "lo", "hi", "e"]
+            ),
+            vec![
+                Value::U64(5),
+                Value::U64(5),
+                Value::F64(mean),
+                Value::F64(m2 / 4.0),
+                Value::F64(20.0),
+                Value::F64(0.0),
+                Value::F64(8.0),
+                Value::F64(e),
+            ],
+            "{engine}"
+        );
+    }
+}
+
+/// An empty source answers the starting accumulator, a value's or a
+/// record's; a count and a sum of no sample are `0`, and a reduction with
+/// no answer for no sample is `None`, which pure native, keeping no
+/// `None`, refuses by name.
+#[test]
+fn an_empty_source_answers_init() {
+    let src = format!(
+        "input cycle: u64\nextern n: u64 = 0\n{SAMPLE}\
+         s := fold(for i in 0..{{n}}, f64_add(_, _), 2.5, map: sample)\n\
+         w := fold(for i in 0..{{n}}, welford_step, welford(3, 1.5, 0.25), map: sample)\n\
+         count := sample_count_of(for i in 0..{{n}}, map: sample)\n\
+         sum := sum_of(for i in 0..{{n}}, map: sample)\n\
+         mean := mean_of(for i in 0..{{n}}, map: sample)\n\
+         lo := min_of(for i in 0..{{n}}, map: sample)\n"
+    );
+    for engine in engines() {
+        let mut k = kernel(&src, engine);
+        assert_eq!(
+            read(
+                k.as_mut(),
+                0,
+                &["s", "w.n", "w.mean", "w.m2", "count", "sum"]
+            ),
+            vec![
+                Value::F64(2.5),
+                Value::U64(3),
+                Value::F64(1.5),
+                Value::F64(0.25),
+                Value::U64(0),
+                Value::F64(0.0),
+            ],
+            "{engine}"
+        );
+        for name in ["mean", "lo"] {
+            if matches!(engine, Engine::PureNative(_)) {
+                let pulled =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull(name)));
+                assert!(pulled.is_err(), "{engine}: `{name}` has no value to serve");
+            } else {
+                assert_eq!(k.pull(name), Value::None, "{engine}: `{name}`");
+            }
+        }
+    }
+}
+
+/// The tuple's elements fill the open parameters by name when every
+/// element's name is an open parameter's, an alias counting, and by
+/// position otherwise; the step's open parameters after the accumulator
+/// take them when there is no map.
+#[test]
+fn elements_fill_open_parameters_by_name_or_by_position() {
+    let src = "input cycle: u64\nextern top: u64 = 3\n\
+               mix(a: u64, b: u64) -> (y: f64) := {\n    y := to_f64(a * 100 + b)\n}\n\
+               add_mix(acc: f64, b: u64, a: u64) -> (acc: f64) := {\n    acc := acc + to_f64(a * 100 + b)\n}\n\
+               named := fold(for a in 0..{top}, b in 10..12, f64_add(_, _), 0.0, map: mix(b: _, a: _))\n\
+               aliased := fold(for a in 0..{top}, b in 10..12, f64_add(_, _), 0.0, map: mix(a: _ as b, b: _ as a))\n\
+               positional := fold(for a in 0..{top}, b in 10..12, f64_add(_, _), 0.0, map: mix(b: _ as x, a: _ as y))\n\
+               stepped := fold(for a in 0..{top}, b in 10..12, add_mix, 0.0)\n";
+    // By name: `a` and `b` are themselves; aliased: `a` is the parameter
+    // `b` and `b` the parameter `a`; by position, the holes in written
+    // order: the first, `b`, takes `a`, and the second, `a`, takes `b`.
+    let by = |f: &dyn Fn(u64, u64) -> u64| -> f64 {
+        let mut s = 0.0;
+        for a in 0..3u64 {
+            for b in 10..12u64 {
+                s += f(a, b) as f64;
+            }
+        }
+        s
+    };
+    let named = by(&|a, b| a * 100 + b);
+    let swapped = by(&|a, b| b * 100 + a);
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        assert_eq!(
+            read(
+                k.as_mut(),
+                0,
+                &["named", "aliased", "positional", "stepped"]
+            ),
+            vec![
+                Value::F64(named),
+                Value::F64(swapped),
+                Value::F64(swapped),
+                Value::F64(named),
+            ],
+            "{engine}"
+        );
+    }
+}
+
+/// A fold inside a module calls the module's function parameter as its
+/// map, and a reducer passes its own on, as the standard library's do;
+/// a tile's projection body inside a module calls one too, where it was
+/// refused as an unknown function.
+#[test]
+fn a_fold_inside_a_module_calls_a_function_parameter() {
+    let src = "input cycle: u64\n\
+               total(f: fn(u64) -> f64, n: u64) -> (t: f64) := {\n    \
+               t := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: f)\n}\n\
+               average(f: fn(...) -> f64, n: u64) -> (m: f64) := {\n    \
+               m := mean_of(for i in 0..{n}, map: f)\n}\n\
+               sq(i: u64) -> (y: f64) := {\n    y := to_f64(i * i)\n}\n\
+               scaled(i: u64, k: f64) -> (y: f64) := {\n    y := to_f64(i) * k\n}\n\
+               render(f: fn(u64) -> u64, x: u64) -> (t: str) := {\n    \
+               tile t := \"@for k in 0..3 sep \\\",\\\" {${f(k + x)}}\"\n}\n\
+               twice(x: u64) -> (y: u64) := {\n    y := x * 2\n}\n\
+               t := total(sq, cycle)\n\
+               m := average(scaled(i: _, k: 0.5), cycle + 1)\n\
+               out := render(twice, cycle)\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        for cycle in [0u64, 1, 4] {
+            let squares: f64 = (0..cycle).map(|i| (i * i) as f64).sum();
+            let (_, mean, _) = welford(&(0..=cycle).map(|i| i as f64 * 0.5).collect::<Vec<_>>());
+            let tile: Vec<String> = (0..3).map(|k| ((k + cycle) * 2).to_string()).collect();
+            assert_eq!(
+                read(k.as_mut(), cycle, &["t", "m", "out"]),
+                vec![
+                    Value::F64(squares),
+                    Value::F64(mean),
+                    Value::Str(tile.join(",").into()),
+                ],
+                "{engine}, cycle {cycle}"
+            );
+        }
+    }
+}
+
+/// A fold over a producer's name folds its tuples, a comprehension of
+/// several clauses folds their product in its order, and a map that
+/// answers a record hands the step a record.
+#[test]
+fn a_fold_over_a_producer_and_a_product() {
+    let src = "input cycle: u64\n\
+               grid := for x in 1..4, y in [2, 3]\n\
+               pair(x: u64, y: u64) -> (x: u64, y: u64) := {\n    x := x\n    y := y\n}\n\
+               area(acc: u64, p: {x: u64, y: u64}) -> (acc: u64) := {\n    acc := acc + p.x * p.y\n}\n\
+               order(acc: u64, x: u64, y: u64) -> (acc: u64) := {\n    acc := acc * 10 + x * y\n}\n\
+               total := fold(grid, area, 0, map: pair)\n\
+               digits := fold(grid, order, cycle)\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        for cycle in [0u64, 2] {
+            let mut digits = cycle;
+            for x in 1..4u64 {
+                for y in [2u64, 3] {
+                    digits = digits * 10 + x * y;
+                }
+            }
+            assert_eq!(
+                read(k.as_mut(), cycle, &["total", "digits"]),
+                vec![Value::U64(30), Value::U64(digits)],
+                "{engine}, cycle {cycle}"
+            );
+        }
+    }
+}
+
+/// The list reductions over every carrier, on every engine: a sum, a
+/// mean and a sample variance, the mean and the variance by the
+/// arithmetic `mean_of` and `variance_of` fold with.
+#[test]
+fn list_reductions_over_every_carrier() {
+    let lists = [
+        ("vec_i8", "[1, 2, 3, 4]"),
+        ("vec_i16", "[1, 2, 3, 4]"),
+        ("vec_i32", "[1, 2, 3, 4]"),
+        ("vec_i64", "[1, 2, 3, 4]"),
+        ("vec_f16", "[1.0, 2.0, 3.0, 4.0]"),
+        ("vec_f32", "[1.0, 2.0, 3.0, 4.0]"),
+        ("vec_f64", "[1.0, 2.0, 3.0, 4.0]"),
+    ];
+    let (_, mean, m2) = welford(&[1.0, 2.0, 3.0, 4.0]);
+    for (ty, list) in lists {
+        let int = !ty.contains('f');
+        let src = format!(
+            "input cycle: u64\nextern v: {ty} = \"{list}\"\nextern e: {ty} = \"[]\"\n\
+             s := vec_sum(v)\nm := vec_mean(v)\nvar := vec_variance(v)\nzero := vec_sum(e)\n\
+             none := vec_mean(e)\nfew := vec_variance(e)\n"
+        );
+        for engine in engines() {
+            let mut k = kernel(&src, engine);
+            let sum = if int {
+                Value::I64(10)
+            } else {
+                Value::F64(10.0)
+            };
+            let zero = if int { Value::I64(0) } else { Value::F64(0.0) };
+            assert_eq!(
+                read(k.as_mut(), 0, &["s", "m", "var", "zero"]),
+                vec![sum, Value::F64(mean), Value::F64(m2 / 3.0), zero],
+                "{ty} on {engine}"
+            );
+            if !matches!(engine, Engine::PureNative(_)) {
+                assert_eq!(k.pull("none"), Value::None, "{ty} on {engine}");
+                assert_eq!(k.pull("few"), Value::None, "{ty} on {engine}");
+            }
+        }
+    }
+    // An integer sum outside `i64` has no `i64`.
+    let src =
+        "input cycle: u64\nextern v: vec_i64 = \"[9223372036854775807, 1]\"\ns := vec_sum(v)\n";
+    let mut k = kernel(src, Engine::Interpreter(JitMode::Off));
+    assert_eq!(k.pull("s"), Value::None);
+}
+
+/// Every refusal of a fold, with its exact text.
+#[test]
+fn every_refusal_by_its_text() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "s := fold(3, f64_add(_, _), 0.0)",
+            "line 2, col 6: `fold`: its source `3` is no comprehension; write a `for` expression (`for i in 0..{n}`) or the name of a producer (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "s := fold(for x in 0.0..1.0, f64_add(_, _), 0.0)",
+            "line 2, col 6: `fold`: its source `for x in 0.0..1.0` ranges over a continuous source, which has no finite tuple set; add `order <strategy>/<count>` (halton, sobol, lhs, or shuffle) to sample that many points (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "s := fold(for i in 0..3, 1.0, 0.0)",
+            "line 2, col 6: `fold`: its step `1.0` is a value, not a function; pass a module or a library node by name, or a partial application with a hole `_` for each open parameter (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "s := fold(for i in 0..3, nope, 0.0)",
+            "line 2, col 6: `fold`: its step `nope` is neither a module nor a library node; the step is a function: a module or a library node by name, or a partial application with a hole `_` for each open parameter (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "s := fold(for i in 0..3, f64_add(_, _), 0.0, map: f64_add(_, _))",
+            "line 2, col 6: `fold`: its map `f64_add(_, _)` has 2 open parameters, and the source's tuples have 1 element (`i`); the map takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "s := fold(for a in 0..2, b in 0..2, u64_add(_, _), 0)",
+            "line 2, col 6: `fold`: its step `u64_add(_, _)` has 2 open parameters, and it takes the accumulator and the tuple's 2 elements (`a`, `b`), one per open parameter in the order the holes are written (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "s := fold(for i in 0..3, u64_add(_, _), 1.5)",
+            "line 2, col 6: `fold`: its starting accumulator `1.5` is a f64, and its step `u64_add(_, _)` answers a u64; the start is a value of the type the step answers (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "p := stability(xs, 0.1, 2)\nkeep(acc: f64, x: u64, w: {level: f64, stable: bool}) -> (acc: f64) := {\n    acc := acc + w.level\n}\ns := fold(for i in 0..3, keep(acc: _, x: _, w: p), 0.0)",
+            "line 7, col 6: `fold`: the argument `p` of `keep` is a record {level: f64, stable: bool}, and a fold's functions take a record of this scope member by member; pass each member it reads (comprehension_forms.md §9.5.5)",
+        ),
+        (
+            "m := mean_of(3, map: to_f64(_))",
+            "line 2, col 14: module `mean_of`: its parameter `source` is the comprehension type `for`, and `3` is no comprehension; pass a `for` expression or the name of a producer (module_system.md §8)",
+        ),
+        (
+            "bad(source: for) -> (s: for) := {\n    s := source\n}\nx := bad(for i in 0..3)",
+            "module 'bad' (line 2): output `s` is the comprehension type `for`; a module answers values, and a comprehension is never returned (module_system.md §8)",
+        ),
+    ];
+    for (body, want) in cases {
+        let src = format!("input cycle: u64\n{body}\n");
+        let src = src.replace("stability(xs", "stability(xs_wire");
+        let src = if src.contains("xs_wire") {
+            format!("extern xs_wire: vec_f64 = \"[1.0, 1.1]\"\n{src}")
+        } else {
+            src
+        };
+        assert_eq!(refusal(&src), *want, "{src}");
+    }
+}
+
+/// A fold holds the accumulator and the body's kernel, never the source:
+/// over ten million positions, on the most native engine the build has,
+/// its thread holds at most a few hundred kilobytes more at its peak
+/// than before it (the positions alone would be 400 MB as a list), and
+/// it allocates as often as a fold over ten positions does. Every engine
+/// shows the same over two hundred thousand positions, a list of which
+/// would be 8 MB.
+#[test]
+fn a_fold_over_ten_million_positions_holds_nothing_per_position() {
+    let src =
+        "input cycle: u64\nextern n: u64 = 10\ns := fold(for i in 0..{n}, u64_add(_, _), 0)\n";
+    let runs = std::iter::once((Engine::default(), 10_000_000u64))
+        .chain(engines().into_iter().map(|e| (e, 200_000)));
+    for (engine, n) in runs {
+        let mut k = kernel(src, engine);
+        // Warm: the body's program and kernel are built on the first
+        // fold.
+        k.set_input("n", Value::U64(10)).expect("n");
+        assert_eq!(read(k.as_mut(), 0, &["s"]), vec![Value::U64(45)]);
+        let measure = |k: &mut dyn Kernel, n: u64, cycle: u64| -> (u64, i64, Value) {
+            k.set_input("n", Value::U64(n)).expect("n");
+            let allocations = ALLOCATIONS.with(Cell::get);
+            let live = LIVE.with(Cell::get);
+            PEAK.with(|p| p.set(live));
+            let v = read(k, cycle, &["s"]).remove(0);
+            (
+                ALLOCATIONS.with(Cell::get) - allocations,
+                PEAK.with(Cell::get) - live,
+                v,
+            )
+        };
+        let (small, _, v) = measure(k.as_mut(), 10, 1);
+        assert_eq!(v, Value::U64(45), "{engine}");
+        let (large, peak, v) = measure(k.as_mut(), n, 2);
+        assert_eq!(v, Value::U64(n * (n - 1) / 2), "{engine}");
+        assert!(
+            peak < 256 * 1024,
+            "{engine}: the fold over {n} positions held {peak} bytes more at its peak"
+        );
+        assert!(
+            large <= small + 16,
+            "{engine}: {n} positions allocated {large} times, ten {small}"
+        );
+    }
+}

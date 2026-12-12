@@ -873,7 +873,20 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
                     TokenKind::Tile
                 }
                 "for" => {
-                    let (text, consumed) = capture_for_text(&chars, pos);
+                    // A comprehension written as an argument of a call,
+                    // or as a parameter's type, is one item of a list:
+                    // it ends at a comma that begins no further clause.
+                    let open = tokens.iter().fold(0i64, |depth, t| match t.kind {
+                        TokenKind::LParen => depth + 1,
+                        TokenKind::RParen => depth - 1,
+                        _ => depth,
+                    });
+                    let in_list = open > 0
+                        && matches!(
+                            tokens.last().map(|t| &t.kind),
+                            Some(TokenKind::LParen | TokenKind::Comma | TokenKind::Colon)
+                        );
+                    let (text, consumed) = capture_for_text(&chars, pos, in_list);
                     // A bracketed union runs across lines: the position keeps
                     // counting them.
                     for c in &chars[pos..pos + consumed] {
@@ -1065,7 +1078,15 @@ fn dedent_block(text: &str) -> String {
 /// commas inside them do not count. Returns the trimmed text and the
 /// number of chars consumed; the `{`, the closer and the newline are
 /// left for the main loop.
-fn capture_for_text(chars: &[char], start: usize) -> (String, usize) {
+///
+/// `in_list` says the comprehension is one item of a list, a call's
+/// argument (`fold(for i in 0..{n}, step, 0.0)`) or a parameter's type
+/// (`source: for`): there it also ends at a comma at depth zero that
+/// does not begin another clause (`, j in 0..3`), and the comma is left
+/// for the main loop. A list source in such a comprehension is written
+/// in brackets, `k in [1, 2, 3]`, since its bare form's commas would
+/// end it.
+fn capture_for_text(chars: &[char], start: usize, in_list: bool) -> (String, usize) {
     let mut pos = start;
     let mut depth = 0usize;
     let mut text = String::new();
@@ -1123,6 +1144,7 @@ fn capture_for_text(chars: &[char], start: usize) -> (String, usize) {
                 continue;
             }
             '(' | '[' => depth += 1,
+            ',' if depth == 0 && in_list && !begins_clause(chars, pos + 1) => break,
             // A closer the text never opened closes a bracket around
             // the `for`, as in `(!for k in 1..3)`, which the printer
             // writes: the comprehension ends before it.
@@ -1134,6 +1156,36 @@ fn capture_for_text(chars: &[char], start: usize) -> (String, usize) {
         pos += 1;
     }
     (text.trim().to_string(), pos - start)
+}
+
+/// Whether a comprehension clause, `name in …`, begins at `at`, after
+/// any whitespace: what a comma inside a comprehension that is one item
+/// of a list must be followed by for the comprehension to go on past it
+/// ([`capture_for_text`]).
+fn begins_clause(chars: &[char], at: usize) -> bool {
+    let mut pos = at;
+    let skip = |pos: &mut usize| {
+        while *pos < chars.len() && chars[*pos].is_whitespace() {
+            *pos += 1;
+        }
+    };
+    skip(&mut pos);
+    let start = pos;
+    while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+        pos += 1;
+    }
+    if pos == start || chars[start].is_ascii_digit() || pos >= chars.len() {
+        return false;
+    }
+    if !chars[pos].is_whitespace() {
+        return false;
+    }
+    skip(&mut pos);
+    chars.get(pos) == Some(&'i')
+        && chars.get(pos + 1) == Some(&'n')
+        && chars
+            .get(pos + 2)
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
 }
 
 /// Length of a placeholder starting at `pos`, if the text there is

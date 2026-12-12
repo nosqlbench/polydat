@@ -419,6 +419,63 @@ compiled slot can say, so the node runs over typed values on every
 engine that keeps a `None` (`NotNative::AnswersNone`), and pure native
 fails by its name when no scale settles. A `reducer` that is a function
 (`fn(vec_f64) -> f64`) is not taken yet.
+### Reducers
+
+The standard library's reductions over a comprehension are polydat
+modules (`polydat-core/stdlib/reducers.polydat`), written with `fold`
+([Comprehension Forms](comprehension_forms.md) §9.5.5), so a program's
+own reducer is the same kind of thing. Each takes the comprehension as
+a parameter of the comprehension type `for` and the map that answers a
+sample per tuple as a function `fn(...) -> f64` ([Module
+System](module_system.md) §8), folds in the comprehension's order, and
+holds only its accumulator:
+
+| Reducer | Answers | For no sample |
+|---|---|---|
+| `sample_count_of(source, map)` | how many samples there are | `0` |
+| `sum_of(source, map)` | their sum, by Kahan's compensated summation | `0.0` |
+| `mean_of(source, map)` | their mean, by Welford's algorithm | `None` |
+| `variance_of(source, map)` | their sample variance, `m2 / (n - 1)`, by Welford's algorithm | `None` (also for one sample) |
+| `min_of(source, map)`, `max_of(source, map)` | the least and the greatest | `None` |
+| `ewma_of(alpha, source, map)` | the exponentially weighted mean of weight `alpha`, the first sample its start | `None` |
+
+A sample that is `None` is skipped, as an SQL aggregate skips a NULL: it
+is not counted and does not move the accumulator. The steps and their
+accumulators are exported with them, for a program that folds them
+itself: `type Welford := {n: u64, mean: f64, m2: f64}` with `welford`,
+`welford_init()` and `welford_step`; `type KahanSum := {sum: f64, c: f64}`
+with `kahan` and `kahan_step`; `type Extremum := {n: u64, m: f64}` with
+`extremum`, `min_step` and `max_step`; `type Ewma := {n: u64, v: f64}`
+with `ewma` and `ewma_step`; and `count_step`. Each skips a `None`
+sample with `has_value(x)`, the one test of absence over a value of any
+type, and each reducer answers `None` with `value_if(cond, value)`,
+which is `value` when `cond` holds and `None` otherwise.
+
+The count is `sample_count_of`, not `count_of`: `count_of` is the
+library node that answers a partition's count of partitions, which a
+module of the standard library does not shadow.
+
+Median, MAD and quantiles are not reducers: they need the window or a
+sketch, so they are nodes over a list.
+
+### List reductions
+
+`vec_sum_<t>`, `vec_mean_<t>` and `vec_variance_<t>` exist for every
+numeric list carrier, `<t>` one of `i8`, `i16`, `i32`, `i64`, `f16`,
+`f32` and `f64`, and `vec_sum`, `vec_mean` and `vec_variance` are their
+one name, resolved by the list's lane as the list families' are. They
+are the companions of the reducers for data that already is a list (an
+extern list, a dataset column), and run the reducers' arithmetic in the
+list's order, so a list's mean is the one `mean_of` answers over its
+elements:
+
+- `vec_sum_<t>` of an integer carrier is the exact sum as an `i64`,
+  `None` when `i64` does not hold it; of a float carrier, the Kahan sum
+  as an `f64`. An empty list's sum is `0`.
+- `vec_mean_<t>` is the Welford mean as an `f64`, `None` for an empty
+  list.
+- `vec_variance_<t>` is the Welford sample variance as an `f64`, `None`
+  for fewer than two elements.
 
 ### Vector identity and facet ordinal lists
 
@@ -1168,6 +1225,12 @@ why:
   (`polydat-core/src/library/assertions.rs`). The macro fixes a node's port types from
   its signature; these take theirs from the value or wire the compiler
   is synthesising for, and are not DSL-callable.
+- **The node a `fold` lowers to** — `FoldNode`
+  (`polydat-core/src/library/fold.rs`). Its outputs are the
+  accumulator's members and its inputs the starting accumulator's, the
+  names its comprehension reads and the wires its body reads, which
+  only the lowering of the `fold` knows; it is not DSL-callable by
+  name ([Comprehension Forms](comprehension_forms.md) §9.5.5).
 - **Rust-internal composition primitives** — `LutSample`
   (`polydat-nodes/src/sampling/lut.rs`), the primitive behind the `dist_*` family, which
   has no DSL surface of its own; the `dist_*` functions are the

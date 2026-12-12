@@ -59,6 +59,15 @@ impl Compiler {
             span: tile.span,
         };
         let pieces = self.splice_tiles(&tile.pieces, &tile.name, &tile.encoding, 0)?;
+        // A tile inside a module that calls one of the module's function
+        // parameters calls the function the parameter is bound to: its
+        // projection bodies compile as programs of their own, which know
+        // nothing of the inlining (module_system.md §8).
+        let pieces = if self.functions.is_empty() {
+            pieces
+        } else {
+            self.resolve_piece_functions(&pieces)?
+        };
         if encoding == "json" && !tile.options.in_string && !tile.name.starts_with("__") {
             Self::validate_json_skeleton_impl(&tile.name, &pieces)?;
         }
@@ -136,6 +145,51 @@ impl Compiler {
         }
         self.tiles.push(tile.clone());
         Ok(())
+    }
+
+    /// `pieces` with each hole's expression and each branch's condition
+    /// written in terms of the functions the enclosing inlining binds
+    /// its function parameters to ([`Self::resolve_functions`]), at any
+    /// depth of projection and branch.
+    fn resolve_piece_functions(&self, pieces: &[TilePiece]) -> Result<Vec<TilePiece>, String> {
+        pieces
+            .iter()
+            .map(|piece| {
+                Ok(match piece {
+                    TilePiece::Static(_) => piece.clone(),
+                    TilePiece::Hole(h) => {
+                        let mut h = h.clone();
+                        h.expr = self.resolve_functions(&h.expr)?;
+                        TilePiece::Hole(h)
+                    }
+                    TilePiece::Branch {
+                        cond,
+                        then,
+                        otherwise,
+                        span,
+                    } => TilePiece::Branch {
+                        cond: self.resolve_functions(cond)?,
+                        then: self.resolve_piece_functions(then)?,
+                        otherwise: otherwise
+                            .as_ref()
+                            .map(|o| self.resolve_piece_functions(o))
+                            .transpose()?,
+                        span: *span,
+                    },
+                    TilePiece::Projection {
+                        source,
+                        sep,
+                        body,
+                        span,
+                    } => TilePiece::Projection {
+                        source: source.clone(),
+                        sep: sep.clone(),
+                        body: self.resolve_piece_functions(body)?,
+                        span: *span,
+                    },
+                })
+            })
+            .collect()
     }
 
     /// polytile.md §5.2: a `json` skeleton must be valid JSON once every
