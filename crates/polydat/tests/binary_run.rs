@@ -1430,3 +1430,44 @@ fn an_unknown_emit_format_names_json_among_the_formats() {
     assert!(ok, "{stderr}");
     assert_eq!(rows(&stdout), [r#"{"z":0}"#]);
 }
+
+/// A spec-parsing node in a `for` body whose spec is the tuple value is
+/// refused at build with the node's own reason, and nothing panics on
+/// the way: the placeholder values the body is typed with fail the
+/// node's `validate`, which returns an error, so no setup panics with a
+/// message the default hook prints to stderr.
+#[test]
+fn a_spec_refused_in_a_for_body_prints_no_panic() {
+    for (node, why) in [
+        (
+            "weighted_pick",
+            "bad constant weighted_pick: malformed entry 'a', expected 'value:weight'",
+        ),
+        (
+            "weighted_u64",
+            "bad constant weighted_u64: expected 'value:weight', got 'a'",
+        ),
+        (
+            "weighted_strings",
+            "bad constant weighted_strings: expected 'value:weight', got 'a'",
+        ),
+    ] {
+        let path = write_temp(
+            &format!("for_spec_{node}"),
+            &format!(
+                "input cycle: u64\nfor s in [\"1:1;2:1\", \"3:1\"] {{\n    p := {node}(cycle, s)\n}}\n"
+            ),
+        );
+        let (ok, stdout, stderr) = run_binary(&["check", path.to_str().unwrap()]);
+        assert!(!ok, "{node}: {stdout}");
+        assert!(!stderr.contains("panicked"), "{node}: {stderr}");
+        assert_eq!(
+            stderr.trim_end(),
+            format!(
+                "error: `for s in [\"1:1;2:1\", \"3:1\"]` at line 2, col 1: body failed to \
+                 compile: {why}"
+            ),
+            "{node}"
+        );
+    }
+}

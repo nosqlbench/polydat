@@ -539,6 +539,7 @@ impl Compiler {
                         &call.func,
                         spec.name,
                         spec.slot_type,
+                        takes_list,
                         spec.const_kind,
                         spec.example,
                         expr,

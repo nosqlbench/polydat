@@ -419,6 +419,7 @@ impl Compiler {
                     &call.func,
                     &param_name(i),
                     slot,
+                    takes_list,
                     kind,
                     example,
                     expr,

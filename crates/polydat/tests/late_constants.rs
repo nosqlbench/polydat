@@ -292,6 +292,39 @@ fn a_build_only_constant_refuses_a_late_value() {
     );
 }
 
+/// A list parameter takes only a list known when the program is built,
+/// whatever the slice form its node declares: its elements are the
+/// node's trailing constants, so the list's length is how many
+/// constants the node is built with. A `Const<&[u64]>` given a `const`
+/// over an extern list is refused at build on every engine, not at
+/// initialization.
+#[test]
+fn a_list_parameter_refuses_a_late_list_at_build() {
+    let why = "takes a value known when the program is built (a list's elements are the \
+               node's trailing constants, so its length is how many constants the node is \
+               built with), and `l` is fixed only when the kernel is initialized";
+    for engine in every_engine() {
+        for (call, at) in [
+            (
+                "assert_one_of(cycle, l)",
+                "line 4, col 27: assert_one_of: allowed",
+            ),
+            (
+                "mixed_radix(cycle, l)",
+                "line 4, col 25: mixed_radix: radixes",
+            ),
+        ] {
+            let source = format!(
+                "input cycle: u64\nextern v: vec_u64 = [2, 3]\nconst l := v\nx := {call}\n"
+            );
+            let err = compile(&source, &options(engine))
+                .err()
+                .unwrap_or_else(|| panic!("{engine}: {call} took a late list"));
+            assert_eq!(err.to_string(), format!("{at} {why}"), "{engine}");
+        }
+    }
+}
+
 /// A `for` body whose constant parameter reads its tuple value builds,
 /// each activation over its own range, from one body program per
 /// engine: the activations compile nothing.

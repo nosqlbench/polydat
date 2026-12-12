@@ -114,8 +114,9 @@ impl Compiler {
     /// [`Self::known_constant`] takes or refuses.
     ///
     /// A build-only parameter (`kind` [`ConstKind::Build`]) refuses it,
-    /// naming why, as does a list parameter, whose elements are the
-    /// node's trailing constants.
+    /// naming why, as does a parameter that takes a list (`takes_list`):
+    /// a list slot, or the repeating last constant of a variadic
+    /// signature, whose elements are the node's trailing constants.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn late_constant(
         &mut self,
@@ -123,6 +124,7 @@ impl Compiler {
         func: &str,
         param: &str,
         slot: SlotType,
+        takes_list: bool,
         kind: ConstKind,
         example: &str,
         expr: &Expr,
@@ -165,10 +167,7 @@ impl Compiler {
         if let ConstKind::Build(why) = kind {
             return refuse(why);
         }
-        if matches!(
-            slot,
-            SlotType::ConstVec | SlotType::ConstVecU64 | SlotType::ConstVecF64
-        ) {
+        if takes_list {
             return refuse(
                 "a list's elements are the node's trailing constants, so its length is how \
                  many constants the node is built with",

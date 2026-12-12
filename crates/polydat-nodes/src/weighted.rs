@@ -31,9 +31,16 @@ use polydat::ast::CompiledU64Op;
 use polydat::compile::fusion::{DecomposedGraph, DecomposedWire};
 use polydat::derive_support::Config;
 
-/// Parse a weighted spec like "alpha:0.3;beta:0.5;gamma:0.2"
-/// into parallel vectors of values and weights.
-fn parse_weighted_str_spec(spec: &str) -> (Vec<String>, Vec<f64>) {
+/// Parse a weighted spec like `"alpha:0.3;beta:0.5;gamma:0.2"` into
+/// parallel vectors of values and weights, each value read by
+/// `value`, or say why it is not one.
+///
+/// Entries are separated by `;` or `,`; a spec with none parses to
+/// two empty vectors.
+fn parse_weighted_spec<T>(
+    spec: &str,
+    value: impl Fn(&str) -> Option<T>,
+) -> Result<(Vec<T>, Vec<f64>), String> {
     let mut values = Vec::new();
     let mut weights = Vec::new();
     for elem in spec.split([';', ',']) {
@@ -41,28 +48,56 @@ fn parse_weighted_str_spec(spec: &str) -> (Vec<String>, Vec<f64>) {
         if elem.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = elem.splitn(2, ':').collect();
-        assert_eq!(parts.len(), 2, "expected 'value:weight', got '{elem}'");
-        values.push(parts[0].to_string());
-        weights.push(parts[1].parse::<f64>().expect("invalid weight"));
+        let Some((v, w)) = elem.split_once(':') else {
+            return Err(format!("expected 'value:weight', got '{elem}'"));
+        };
+        let v = value(v).ok_or_else(|| format!("invalid value '{v}' in '{elem}'"))?;
+        let w: f64 = w
+            .parse()
+            .map_err(|_| format!("invalid weight '{w}' in '{elem}'"))?;
+        values.push(v);
+        weights.push(w);
     }
-    (values, weights)
+    Ok((values, weights))
 }
 
-fn parse_weighted_u64_spec(spec: &str) -> (Vec<u64>, Vec<f64>) {
-    let mut values = Vec::new();
-    let mut weights = Vec::new();
-    for elem in spec.split([';', ',']) {
-        let elem = elem.trim();
-        if elem.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = elem.splitn(2, ':').collect();
-        assert_eq!(parts.len(), 2, "expected 'value:weight', got '{elem}'");
-        values.push(parts[0].parse::<u64>().expect("invalid value"));
-        weights.push(parts[1].parse::<f64>().expect("invalid weight"));
+/// [`parse_weighted_spec`] of a constant spec, which an alias table is
+/// built from once: it names at least one entry, and its weights sum
+/// to a positive total, as the table requires.
+fn parse_constant_weighted_spec<T>(
+    spec: &str,
+    value: impl Fn(&str) -> Option<T>,
+) -> Result<(Vec<T>, Vec<f64>), String> {
+    let (values, weights) = parse_weighted_spec(spec, value)?;
+    if weights.is_empty() {
+        return Err("the spec names no 'value:weight' entry".into());
     }
-    (values, weights)
+    let total: f64 = weights.iter().sum();
+    if total.is_nan() || total <= 0.0 {
+        return Err(format!("the total weight must be positive, got {total}"));
+    }
+    Ok((values, weights))
+}
+
+/// Check the spec a node's only constant names with `parse`, as the
+/// node's `validate`: a spec its setup would not build from is refused
+/// here, as an error, before the setup runs.
+fn validate_spec<T>(
+    consts: &[polydat::dsl::factory::ConstArg],
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<(), String> {
+    let spec: String = polydat::dsl::factory::const_or(consts, 0, "spec", String::new())?;
+    parse(&spec).map(|_| ())
+}
+
+/// `weighted_strings`' spec, parsed by [`parse_constant_weighted_spec`].
+fn parse_weighted_str_spec(spec: &str) -> Result<(Vec<String>, Vec<f64>), String> {
+    parse_constant_weighted_spec(spec, |v| Some(v.to_string()))
+}
+
+/// `weighted_u64`'s spec, parsed by [`parse_constant_weighted_spec`].
+fn parse_weighted_u64_spec(spec: &str) -> Result<(Vec<u64>, Vec<f64>), String> {
+    parse_constant_weighted_spec(spec, |v| v.parse().ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -79,8 +114,10 @@ pub struct WeightedStrCache {
 
 impl polydat::derive_support::PolydatSetup for WeightedStrCache {}
 
+/// `weighted_strings`' setup, from a spec its `validate` accepted.
 fn build_weighted_str_cache(spec: &str) -> WeightedStrCache {
-    let (values, weights) = parse_weighted_str_spec(spec);
+    let (values, weights) =
+        parse_weighted_str_spec(spec).unwrap_or_else(|e| panic!("weighted_strings: {e}"));
     let table = AliasTableU64::from_weights(&weights);
     WeightedStrCache { values, table }
 }
@@ -92,7 +129,7 @@ fn build_weighted_str_cache(spec: &str) -> WeightedStrCache {
 /// Spec format: `"alpha:0.3;beta:0.5;gamma:0.2"`. The input is
 /// expected to be a hashed u64 so the alias-method sampling sees
 /// a uniformly-distributed selector.
-#[polydat::polydat_node(category = Weighted)]
+#[polydat::polydat_node(category = Weighted, validate = weighted_strings_validate)]
 fn weighted_strings(
     input: u64,
     spec: polydat::derive_support::Const<&str>,
@@ -101,6 +138,15 @@ fn weighted_strings(
     let _ = spec; // value baked into `cache` at construction
     let idx = cache.table.sample(input) as usize;
     cache.values[idx].clone()
+}
+
+/// `weighted_strings`' spec must parse: a malformed one is refused as
+/// an error before the node's setup would panic on it.
+fn weighted_strings_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    validate_spec(consts, parse_weighted_str_spec)
 }
 
 // ---------------------------------------------------------------------------
@@ -117,8 +163,10 @@ pub struct WeightedU64Cache {
 
 impl polydat::derive_support::PolydatSetup for WeightedU64Cache {}
 
+/// `weighted_u64`'s setup, from a spec its `validate` accepted.
 fn build_weighted_u64_cache(spec: &str) -> WeightedU64Cache {
-    let (values, weights) = parse_weighted_u64_spec(spec);
+    let (values, weights) =
+        parse_weighted_u64_spec(spec).unwrap_or_else(|e| panic!("weighted_u64: {e}"));
     let table = AliasTableU64::from_weights(&weights);
     WeightedU64Cache { values, table }
 }
@@ -128,7 +176,7 @@ fn build_weighted_u64_cache(spec: &str) -> WeightedU64Cache {
 /// Signature: `weighted_u64(input: u64, spec: &str) -> u64`
 ///
 /// Spec format: `"10:0.5;20:0.3;30:0.2"`.
-#[polydat::polydat_node(category = Weighted)]
+#[polydat::polydat_node(category = Weighted, validate = weighted_u64_validate)]
 fn weighted_u64(
     input: u64,
     spec: polydat::derive_support::Const<&str>,
@@ -137,6 +185,15 @@ fn weighted_u64(
     let _ = spec; // value baked into `cache` at construction
     let idx = cache.table.sample(input) as usize;
     cache.values[idx]
+}
+
+/// `weighted_u64`'s spec must parse: a malformed one is refused as an
+/// error before the node's setup would panic on it.
+fn weighted_u64_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    validate_spec(consts, parse_weighted_u64_spec)
 }
 
 // ---------------------------------------------------------------------------
@@ -167,10 +224,11 @@ impl polydat::derive_support::PolydatSetup for WeightedPickState {}
 
 /// Spec syntax: `"<value>:<weight>;<value>:<weight>;..."` —
 /// e.g. `"100:1.0;200:2.0;300:1.5"` → values `[100, 200, 300]`,
-/// weights `[1.0, 2.0, 1.5]`. Panics on malformed spec;
-/// construction-time failure is the right signal (matches the
-/// `weighted_u64` parser).
-fn parse_weighted_pick_spec(spec: &str) -> WeightedPickState {
+/// weights `[1.0, 2.0, 1.5]`. Each weight is positive and finite, and
+/// the spec names at least one entry; a malformed spec is an `Err`
+/// saying why, which `weighted_pick`'s `validate` refuses the call
+/// with before its setup runs.
+fn try_parse_weighted_pick_spec(spec: &str) -> Result<WeightedPickState, String> {
     let mut weights = Vec::new();
     let mut values = Vec::new();
     for entry in spec.split([';', ',']) {
@@ -178,33 +236,49 @@ fn parse_weighted_pick_spec(spec: &str) -> WeightedPickState {
         if entry.is_empty() {
             continue;
         }
-        let (v, w) = entry.split_once(':').unwrap_or_else(|| {
-            panic!("weighted_pick: malformed entry '{entry}', expected 'value:weight'")
-        });
+        let (v, w) = entry
+            .split_once(':')
+            .ok_or_else(|| format!("malformed entry '{entry}', expected 'value:weight'"))?;
         let value: u64 = v
             .trim()
             .parse()
-            .unwrap_or_else(|_| panic!("weighted_pick: invalid value '{v}' in entry '{entry}'"));
+            .map_err(|_| format!("invalid value '{v}' in entry '{entry}'"))?;
         let weight: f64 = w
             .trim()
             .parse()
-            .unwrap_or_else(|_| panic!("weighted_pick: invalid weight '{w}' in entry '{entry}'"));
-        assert!(
-            weight.is_finite() && weight > 0.0,
-            "weighted_pick: weight must be a positive finite f64, got {weight}",
-        );
+            .map_err(|_| format!("invalid weight '{w}' in entry '{entry}'"))?;
+        if !(weight.is_finite() && weight > 0.0) {
+            return Err(format!(
+                "weight must be a positive finite f64, got {weight}"
+            ));
+        }
         values.push(value);
         weights.push(weight);
     }
-    assert!(
-        !weights.is_empty(),
-        "weighted_pick requires at least one entry in spec",
-    );
-    WeightedPickState {
+    if weights.is_empty() {
+        return Err("the spec names no 'value:weight' entry".into());
+    }
+    Ok(WeightedPickState {
         table: AliasTableU64::from_weights(&weights),
         values,
         weights,
-    }
+    })
+}
+
+/// `weighted_pick`'s setup: [`try_parse_weighted_pick_spec`] of a spec
+/// its `validate` accepted, panicking with the parser's reason for one
+/// it did not (a `WeightedPick::new` called directly).
+fn parse_weighted_pick_spec(spec: &str) -> WeightedPickState {
+    try_parse_weighted_pick_spec(spec).unwrap_or_else(|e| panic!("weighted_pick: {e}"))
+}
+
+/// `weighted_pick`'s spec must parse: a malformed one is refused as an
+/// error before the node's setup would panic on it.
+fn weighted_pick_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    validate_spec(consts, try_parse_weighted_pick_spec)
 }
 
 /// `compiled_u64` override for [`WeightedPick`]. Captures the
@@ -285,6 +359,7 @@ fn weighted_pick_decompose(node: &WeightedPick) -> DecomposedGraph {
 
 #[polydat::polydat_node(
     category = Weighted,
+    validate = weighted_pick_validate,
     compiled_u64 = weighted_pick_jit,
     jit_constants = weighted_pick_jit_constants,
     decompose = weighted_pick_decompose,
@@ -329,7 +404,8 @@ impl DynamicWeightedMemo {
     /// that names no values, which has nothing to pick.
     fn select(&mut self, spec: &str, selector: u64) -> Option<&str> {
         if !self.parsed || self.spec != spec {
-            let (values, weights) = parse_weighted_str_spec(spec);
+            let (values, weights) = parse_weighted_spec(spec, |v| Some(v.to_string()))
+                .unwrap_or_else(|e| panic!("dynamic_weighted_select: {e}"));
             self.table = if values.is_empty() {
                 None
             } else {
@@ -634,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "weighted_pick requires at least one entry in spec")]
+    #[should_panic(expected = "weighted_pick: the spec names no 'value:weight' entry")]
     fn weighted_pick_rejects_empty_spec() {
         // Macro-emitted `new` runs the setup parser eagerly; empty
         // spec panics at construction.
