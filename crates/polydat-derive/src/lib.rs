@@ -52,7 +52,15 @@
 //! - **Const** — `Const<u64 | f64 | bool | &str>`, a workload
 //!   constant captured at construction; `#[poly_default(EXPR)]`
 //!   supplies its default. `Const<Vec<C>>` (last) captures every
-//!   trailing constant of the call.
+//!   trailing constant of the call. A constant is a state constant: a
+//!   value known when the program is built is in the node as built, and
+//!   one fixed only when the kernel is initialized (a `const` over an
+//!   `extern`, a `for` element) builds the node per kernel then, in one
+//!   program for every value (polydat_grammar.md §8). `#[poly_build("why")]`
+//!   marks one the program's code is made from instead, which takes only
+//!   a value known when the program is built and refuses a later one
+//!   saying why: use it only where a state path is impossible or
+//!   unreasonable (`tile_render`'s skeleton, whose bodies are programs).
 //! - **Setup** — a `&T` argument with
 //!   `#[poly_const(setup_fn, from = source)]`: derived state
 //!   computed once in `new()` from the named const arguments
@@ -669,6 +677,11 @@ struct ClassifiedArg {
     /// value with the port type the node was built with for it, and
     /// the port is never an untyped reader.
     reads_declared: bool,
+    /// `#[poly_build("why")]`: a constant the program's code is made
+    /// from, which has to be known when the program is built, with the
+    /// reason a late value's refusal gives. Without it a constant is a
+    /// state constant (polydat_grammar.md §8).
+    build_only: Option<syn::LitStr>,
 }
 
 /// How a `Const` list argument asked for its elements: borrowed from
@@ -1405,6 +1418,26 @@ fn classify_dynamic_outputs(ty: &Type) -> Option<Type> {
     })
 }
 
+/// Extract a `#[poly_build("why")]` attribute: a constant that has to be
+/// known when the program is built, and the reason a late value's
+/// refusal names.
+fn parse_poly_build(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::LitStr>> {
+    for attr in attrs {
+        if !attr.path().is_ident("poly_build") {
+            continue;
+        }
+        let why: syn::LitStr = attr.parse_args().map_err(|_| {
+            syn::Error::new_spanned(
+                attr,
+                "#[poly_build(\"why\")] says why the value has to be known when the program \
+                 is built, as a string",
+            )
+        })?;
+        return Ok(Some(why));
+    }
+    Ok(None)
+}
+
 /// Extract a `#[poly_default(EXPR)]` attribute from an arg's
 /// outer attributes, if present. Returns the inner expression
 /// token stream so the build closure can use it as the
@@ -2107,6 +2140,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 let default_value = parse_poly_default(&pat_ty.attrs)?;
                 let setup_attr = parse_poly_const(&pat_ty.attrs)?;
                 let constraint = parse_constraint(&pat_ty.attrs)?;
+                let build_only = parse_poly_build(&pat_ty.attrs)?;
                 let reads_declared = classify_declared_value(&declared_ty);
                 let is_polywire = classify_polywire(&declared_ty) || reads_declared;
                 let variadic_elem = classify_variadic(&declared_ty);
@@ -2223,6 +2257,15 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                         }
                     }
                 };
+                if build_only.is_some()
+                    && !matches!(kind, ArgKind::Const(_) | ArgKind::ConstVec(..))
+                {
+                    return Err(syn::Error::new_spanned(
+                        pat_ty,
+                        "#[poly_build(\"why\")] marks a constant (`Const<T>`) that has to be known \
+                         when the program is built; a wire or a setup argument is no constant",
+                    ));
+                }
                 args.push(ClassifiedArg {
                     name: ident,
                     declared_ty,
@@ -2230,6 +2273,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     default_value,
                     constraint,
                     reads_declared,
+                    build_only,
                 });
             }
         }
@@ -2675,6 +2719,13 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     .and_then(program_literal)
                     .unwrap_or_default(),
             };
+            // A constant is a state constant unless `#[poly_build]`
+            // says its value has to be known when the program is built
+            // (polydat_grammar.md §8).
+            let const_kind = match &a.build_only {
+                Some(why) => quote!(polydat::dsl::registry::ConstKind::Build(#why)),
+                None => quote!(polydat::dsl::registry::ConstKind::State),
+            };
             // `ParamSpec` is `#[non_exhaustive]`, so the spec starts from
             // its constructor and each field the signature decides is
             // set on it.
@@ -2684,6 +2735,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     spec.required = #required;
                     spec.example = #example;
                     spec.constraint = #constraint;
+                    spec.const_kind = #const_kind;
                     spec
                 }
             })

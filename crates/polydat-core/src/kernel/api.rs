@@ -1370,8 +1370,39 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// cell's lock, so kernels initializing over one register at once
     /// seed it once. A slot a binder bound to a parent's broadcast cell
     /// is never seeded: only the parent's pulls write that cell.
+    ///
+    /// A state constant fixed only at initialization (a node's constant
+    /// parameter fed by a `const` over an `extern`, a `for` body's tuple
+    /// value; polydat_grammar.md §8) is set as soon as what it reads is
+    /// there, and before any const whose expression holds its node: a
+    /// value read from an input a binder wrote before initialization is
+    /// taken first, and one read from a `const` once that const is
+    /// evaluated, from the const's own slot, so the node takes the value
+    /// the const holds (its one evaluation, or the enclosing scope's
+    /// where it gave `None`). The node's state for the value is found or
+    /// built once per distinct value in the program's memo, and the
+    /// kernel's state slots take it. Nothing is compiled. A value the node refuses fails initialization with
+    /// [`KernelError::InitConstant`](crate::KernelError::InitConstant),
+    /// in the words the build-time refusal of the same literal uses.
+    /// Initialized again after those inputs change, the node runs with
+    /// the state for the new value.
     fn init(&mut self) -> Result<(), crate::KernelError> {
+        let mut late = crate::kernel::late::Pending::of(self);
+        let mut evaluated = vec![false; self.const_inits().len()];
+        let done = |evaluated: &[bool]| {
+            let evaluated = evaluated.to_vec();
+            move |k: &Self, name: &str| {
+                k.const_inits()
+                    .iter()
+                    .zip(&evaluated)
+                    .any(|(c, &e)| e && c.name == name)
+            }
+        };
         for i in 0..self.const_inits().len() {
+            // The late nodes whose consts are evaluated, before a const
+            // whose expression may hold one.
+            late.set_ready(self, done(&evaluated))?;
+            evaluated[i] = true;
             let (source, slot, fallback, register) = {
                 let c = &self.const_inits()[i];
                 (c.source_index, c.slot_index, c.fallback_index, c.register)
@@ -1429,7 +1460,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
             self.init_input_at(internals::SEAL, slot, value)
                 .map_err(crate::KernelError::Write)?;
         }
-        Ok(())
+        late.finish(self)
     }
 
     /// The traversals the program declares, in document order.
@@ -2071,6 +2102,16 @@ pub(crate) mod internals {
         /// `(export_name, source_output)` pairs: what a scope module
         /// hands the kernels it instantiates.
         fn set_write_throughs(&mut self, _: Seal, pairs: Vec<(String, String)>);
+
+        /// The program's state constants fixed only at initialization
+        /// ([`LateState`](crate::kernel::late::LateState)), which
+        /// [`Kernel::init`](crate::kernel::Kernel::init) sets before
+        /// the consts; `None` for a program with none.
+        fn late_state(&self, _: Seal) -> Option<&crate::kernel::late::LateState>;
+
+        /// Record the program's late state constants, before the program
+        /// is shared.
+        fn set_late_state(&mut self, _: Seal, late: crate::kernel::late::LateState);
     }
 }
 

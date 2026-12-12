@@ -537,7 +537,14 @@ for p in partitions("*/4", 1000000) {            // program A, compiled once
 ```
 
 Three programs exist for the life of the root program, however many
-tuples the traversal dispenses. The 4 × 20 × 50 = 4000 innermost
+tuples the traversal dispenses.
+
+A body whose node takes a tuple value in a constant parameter,
+`for len in 1024, 4096, 1024 { x := shuffle(cycle, size: len) }`, is
+one program too: the value is a state constant each activation sets
+when it is initialized (polydat_grammar.md §8, engines.md §3.7). The
+node's state is derived once per distinct value and shared, so the
+second `1024` reuses the first's, and no activation compiles anything. The 4 × 20 × 50 = 4000 innermost
 activations share program C. Each activation is a fresh kernel over that
 program with its own tuple bound.
 

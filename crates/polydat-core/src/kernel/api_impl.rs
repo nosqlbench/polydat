@@ -42,6 +42,7 @@ impl Construction for PolydatKernel {
                     options.context = Some(s.label.clone());
                 }
                 crate::dsl::compile::compile_interpreter_with_log(&s.body, &options, log)
+                    .and_then(|mut k| crate::dsl::late::initialized(&mut k).map(|()| k))
                     .map_err(crate::kernel::subcontext::ContractViolation::compile)
             }
             PolydatMatterInner::Statements(s) => {
@@ -56,6 +57,7 @@ impl Construction for PolydatKernel {
                     options.context = Some(s.label.clone());
                 }
                 crate::dsl::compile::compile_interpreter_ast_with_log(&file, "", &options, log)
+                    .and_then(|mut k| crate::dsl::late::initialized(&mut k).map(|()| k))
                     .map_err(crate::kernel::subcontext::ContractViolation::compile)
             }
             PolydatMatterInner::Program(p) => {
@@ -457,6 +459,12 @@ impl crate::kernel::KernelInternals for PolydatKernel {
         producers: Vec<crate::dsl::traversal::Producer>,
     ) {
         PolydatKernel::set_traversals(self, traversals, producers);
+    }
+    fn late_state(&self, _: crate::kernel::Seal) -> Option<&crate::kernel::late::LateState> {
+        self.program().late_state()
+    }
+    fn set_late_state(&mut self, _: crate::kernel::Seal, late: crate::kernel::late::LateState) {
+        PolydatKernel::set_late_state(self, late);
     }
     /// Only for an output fixed for the kernel's life: a computed output's
     /// buffer holds its last pulled value, which is not the scope's.

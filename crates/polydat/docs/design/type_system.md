@@ -569,9 +569,12 @@ below zero is its negated literal, which an `f64` parameter takes as
 `-4` is taken; a `bool` is `true` or `false` for a `bool` parameter and of the
 wrong kind for any other; a value no literal writes (a vector, JSON,
 bytes) is of the wrong kind for every parameter. An expression whose
-value is not known when the program is built (it reads an extern, an
-input, a binding that is not a `const`, or a module) is refused, naming
-what it reads.
+value is fixed only when the kernel is initialized (a `const` over an
+extern, a `for` body's tuple value) fills a state parameter then: the
+node's state is derived from it when the kernel is initialized, checked
+the same way, in one program for every value (polydat_grammar.md §8). An expression whose value may change while
+the kernel lives (it reads an input, an extern directly, a binding that
+is not a `const`, or a module) is refused, naming what it reads.
 
 ### 2.3 Untyped readers of a narrow float
 

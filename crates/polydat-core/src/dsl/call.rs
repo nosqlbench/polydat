@@ -313,6 +313,9 @@ impl Compiler {
         let mut wire_types: Vec<PortType> = Vec::new();
         let mut pending: Vec<(usize, PendingArg<'_>)> = Vec::new();
         let mut const_args: Vec<ConstArg> = Vec::new();
+        // The constants fixed only when the kernel is initialized
+        // (polydat_grammar.md §8), by their index in `const_args`.
+        let mut late: Vec<super::late::LateConst> = Vec::new();
 
         for (i, arg) in matched.iter().enumerate() {
             let Some(expr) = arg.or_else(|| defaults.get(i).and_then(Option::as_ref)) else {
@@ -333,6 +336,28 @@ impl Compiler {
                     SlotType::ConstVec | SlotType::ConstVecU64 | SlotType::ConstVecF64
                 ) || (matches!(sig.arity, registry::Arity::VariadicConsts { .. })
                     && i + 1 >= sig.params.len());
+                // A value fixed only when the kernel is initialized: a
+                // state parameter takes it in each kernel's state slot,
+                // a build-only one refuses it (polydat_grammar.md §8).
+                let declared = sig.params.get(i).or(sig.params.last());
+                let example = sig.params.get(i).map_or("", |p| p.example);
+                let kind =
+                    declared.map_or(crate::dsl::registry::ConstKind::State, |p| p.const_kind);
+                if let Some((constant, taken)) = self.late_constant(
+                    asm,
+                    &call.func,
+                    &param_name(i),
+                    slot,
+                    kind,
+                    example,
+                    expr,
+                    at,
+                    const_args.len(),
+                )? {
+                    const_args.push(constant);
+                    late.push(taken);
+                    continue;
+                }
                 self.const_argument(
                     &call.func,
                     &param_name(i),
@@ -410,13 +435,25 @@ impl Compiler {
         // The build context names the binding under construction
         // (and its enclosing ones) for any node that records it,
         // such as a host's `control_set`.
-        let node = build_node(
-            &self.build_context(),
-            &call.func,
-            &wire_refs,
-            &wire_types,
-            &const_args,
-        )?;
+        let context = self.build_context();
+        let node = self.build_with_late(&mut const_args, &late, |consts| {
+            build_node(&context, &call.func, &wire_refs, &wire_types, consts)
+        })?;
+        // A constant fixed only when the kernel is initialized: the
+        // node the program runs over it (polydat_grammar.md §8).
+        let node = if late.is_empty() {
+            node
+        } else {
+            self.wrap_late(
+                asm,
+                &call.func,
+                node,
+                &late,
+                &mut wire_refs,
+                &wire_types,
+                &const_args,
+            )
+        };
         let outs: Vec<(String, PortType)> = node
             .meta()
             .outs

@@ -133,6 +133,8 @@ mod input_variance;
 mod ir_end_to_end;
 #[path = "language_types.rs"]
 mod language_types;
+#[path = "late_constants.rs"]
+mod late_constants;
 #[path = "library_uniformity.rs"]
 mod library_uniformity;
 #[path = "lint_pragmas.rs"]

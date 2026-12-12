@@ -600,6 +600,10 @@ pub struct PolydatProgram {
     /// canonical hash equal the compiled engines'. `None` for a program
     /// built without the compiler, whose own graph is hashed instead.
     graph_identity: Option<[u8; 32]>,
+    /// The program's state constants fixed only at initialization
+    /// (polydat_grammar.md §8), which every kernel of it sets when it is
+    /// initialized.
+    late: Option<crate::kernel::late::LateState>,
 }
 
 unsafe impl Send for PolydatProgram {}
@@ -695,6 +699,7 @@ impl PolydatProgram {
             ledger,
             resources: crate::resource::ResourceScope::new(),
             graph_identity: None,
+            late: None,
         }
     }
 
@@ -941,6 +946,16 @@ impl PolydatProgram {
     /// scope's own bindings or specs reference it.
     pub fn mark_inherited(&mut self, name: &str) {
         self.inherited_outputs.insert(name.to_string());
+    }
+
+    /// The program's state constants fixed only at initialization.
+    pub(crate) fn late_state(&self) -> Option<&crate::kernel::late::LateState> {
+        self.late.as_ref()
+    }
+
+    /// Record the program's late state constants, before it is shared.
+    pub(crate) fn set_late_state(&mut self, late: crate::kernel::late::LateState) {
+        self.late = Some(late);
     }
 
     /// Is `name` an inherited (cascade-propagated) output? See

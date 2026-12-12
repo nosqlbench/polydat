@@ -869,8 +869,16 @@ impl TileProgram {
                                     }
                                 }
                                 // Each element is a binding of its own, so
-                                // the body's consts are evaluated for it.
-                                if !kernel.const_inits().is_empty()
+                                // the body's consts are evaluated for it,
+                                // and a state constant its elements fix
+                                // takes their values (polydat_grammar.md
+                                // §8).
+                                let late = crate::kernel::KernelInternals::late_state(
+                                    &**kernel,
+                                    crate::kernel::SEAL,
+                                )
+                                .is_some();
+                                if (late || !kernel.const_inits().is_empty())
                                     && let Err(e) = kernel.init()
                                 {
                                     panic!("tile '{}': projection body: {e}", self.spec.name);
@@ -1697,7 +1705,16 @@ impl std::fmt::Write for BytesSink<'_> {
     state = render_state,
     accepts_none
 )]
-fn tile_render(program: Const<Arc<TileProgram>>, values: &[Value]) -> String {
+fn tile_render(
+    // The skeleton's projection bodies are programs, compiled with the
+    // program that holds the tile (`TileProgram::from_json` compiles each
+    // body's `BodySource`); a kernel's initialization compiles nothing.
+    #[poly_build(
+        "a tile's skeleton, whose projection bodies are programs compiled with the program"
+    )]
+    program: Const<Arc<TileProgram>>,
+    values: &[Value],
+) -> String {
     // A render without a state's scratch (a node evaluated on its
     // own): body kernels of the call's own.
     program.render(values, &mut BodyKernels::default())

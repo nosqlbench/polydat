@@ -26,9 +26,16 @@ pub enum ProvMode {
 /// Graph analysis results used by the engine selection heuristic.
 #[derive(Debug, Clone)]
 pub struct GraphAnalysis {
-    /// Nodes in the graph.
+    /// The nodes a read of the program's own outputs runs: the union of
+    /// their cones. An input answered as an output of its name, and a
+    /// const's initialization output, which only `Kernel::init` reads,
+    /// are not the program's own outputs.
     pub total_nodes: usize,
-    /// Inputs.
+    /// The inputs those nodes read that can change while the kernel
+    /// lives: coordinates and externs. A const's slot, which only
+    /// initialization writes, is not counted, nor is an input nothing
+    /// but its own output and initialization read: neither changes what
+    /// a read recomputes.
     pub num_inputs: usize,
     /// Named outputs.
     pub num_outputs: usize,
@@ -40,13 +47,39 @@ pub struct GraphAnalysis {
     pub avg_cone_ratio: f64,
 }
 
-/// Analyze a resolved DAG to compute structural metrics.
+/// Analyze a resolved DAG to compute structural metrics. `inputs` are
+/// the graph's inputs by index, which `wiring` names, and `const_inits`
+/// the consts its kernels evaluate at initialization, whose outputs
+/// (`ConstInit::source`) no per-cycle read runs.
 pub fn analyze_graph(
     nodes: &[Box<dyn PolydatNode>],
     wiring: &[Vec<WireSource>],
     output_map: &HashMap<String, (usize, usize)>,
+    inputs: &[crate::kernel::InputDef],
+    const_inits: &[crate::kernel::ConstInit],
 ) -> GraphAnalysis {
-    let total_nodes = nodes.len();
+    // The cones of the program's own outputs, together.
+    let mut in_cone = vec![false; nodes.len()];
+    let mut stack: Vec<usize> = output_map
+        .iter()
+        .filter(|(name, _)| {
+            !inputs.iter().any(|d| &d.name == *name)
+                && !const_inits.iter().any(|c| &c.source == *name)
+        })
+        .map(|(_, &(node, _))| node)
+        .collect();
+    while let Some(idx) = stack.pop() {
+        if idx >= in_cone.len() || in_cone[idx] {
+            continue;
+        }
+        in_cone[idx] = true;
+        for source in &wiring[idx] {
+            if let WireSource::NodeOutput(upstream, _) = source {
+                stack.push(*upstream);
+            }
+        }
+    }
+    let total_nodes = in_cone.iter().filter(|&&c| c).count();
 
     // Compute per-output cone size: the transitive upstream set, the
     // nodes that can reach the output, found by walking backward from
@@ -79,19 +112,25 @@ pub fn analyze_graph(
         1.0
     };
 
-    // Count distinct inputs
-    let mut max_input = 0usize;
-    for sources in wiring {
+    // The distinct inputs those nodes read that can change while the
+    // kernel lives.
+    let mut read = vec![false; inputs.len()];
+    for (sources, _) in wiring.iter().zip(&in_cone).filter(|(_, c)| **c) {
         for s in sources {
-            if let WireSource::Input(idx) = s {
-                max_input = max_input.max(*idx + 1);
+            if let WireSource::Input(idx) = s
+                && inputs
+                    .get(*idx)
+                    .is_some_and(|d| d.kind != crate::kernel::InputKind::Const)
+            {
+                read[*idx] = true;
             }
         }
     }
+    let num_inputs = read.iter().filter(|&&r| r).count();
 
     GraphAnalysis {
         total_nodes,
-        num_inputs: max_input,
+        num_inputs,
         num_outputs: output_map.len(),
         output_cone_sizes,
         max_cone_ratio,
@@ -584,6 +623,23 @@ pub enum KernelError {
     /// program's resource scope to the parent's
     /// ([`ResourceScope::join`](crate::ResourceScope::join)).
     Resources(crate::resource::ScopeJoinError),
+    /// A node whose state constant is fixed only when the kernel is
+    /// initialized (polydat_grammar.md §8) refused the value it took
+    /// then: `size: n` over `const n := length` with `length` 0. The
+    /// node's state is derived when the kernel is initialized, so the
+    /// refusal a literal meets when the program is built is met there,
+    /// and the kernel is not initialized.
+    InitConstant {
+        /// The node, as the call names it.
+        node: String,
+        /// The constant parameter.
+        parameter: String,
+        /// The value the parameter took, `None` when it had none.
+        value: crate::ast::Value,
+        /// Why the node refused it, in the words the refusal of the
+        /// same literal at build uses.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for KernelError {
@@ -612,6 +668,17 @@ impl std::fmt::Display for KernelError {
                 binding.describe(name)
             ),
             KernelError::Resources(e) => write!(f, "binding under the parent was refused: {e}"),
+            KernelError::InitConstant {
+                node,
+                parameter,
+                value,
+                reason,
+            } => write!(
+                f,
+                "bad constant {node}: {reason} ({parameter} took {} when the kernel was \
+                 initialized)",
+                crate::kernel::late::shown(value)
+            ),
         }
     }
 }
@@ -626,7 +693,8 @@ impl std::error::Error for KernelError {
             KernelError::Source(_)
             | KernelError::Refused { .. }
             | KernelError::ConstantFold { .. }
-            | KernelError::ConstInit { .. } => None,
+            | KernelError::ConstInit { .. }
+            | KernelError::InitConstant { .. } => None,
         }
     }
 }

@@ -56,6 +56,7 @@ pub(crate) mod engines;
 mod fold;
 pub mod intern;
 pub mod interp;
+pub(crate) mod late;
 mod manifest;
 mod opt;
 mod program;

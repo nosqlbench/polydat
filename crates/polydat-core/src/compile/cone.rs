@@ -566,7 +566,7 @@ mod jit_impl {
             }
             if (nd.accepts_none_inputs() && reads_unset[i])
                 || !crate::compile::none_rule_admits(
-                    nd.accepts_none_inputs(),
+                    nd,
                     &dag.wiring[i],
                     &eligible,
                     &dag.nodes,

@@ -693,7 +693,10 @@ impl<P> SubcontextBuilder<P> {
                     ),
                 }
             }
-            crate::dsl::compile::compile_interpreter_logged(&src, &dsl_options, &mut log)
+            // The image, not a kernel to run: one with a late state
+            // constant stays uninitialized, and each instance bound from
+            // it sets the constant as it is initialized.
+            crate::dsl::compile::compile_interpreter_with_log(&src, &dsl_options, Some(&mut log))
                 .map_err(ContractViolation::compile)?
         };
 

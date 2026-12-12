@@ -39,6 +39,10 @@ const CARVEOUT_FILES: &[&str] = &[
     // `dist_*` family; no DSL surface (the `dist_*` functions
     // are the workload-callable wrappers).
     "../polydat-nodes/src/sampling/lut.rs",
+    // Compiler-synthesised: LateNode, the stand-in the compiler builds
+    // over any node whose state constant is fixed only at
+    // initialization, forwarding to the node its memo built.
+    "../polydat-core/src/library/late.rs",
 ];
 
 #[test]

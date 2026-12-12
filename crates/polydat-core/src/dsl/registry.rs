@@ -807,6 +807,30 @@ pub struct ParamSpec {
     /// branch-free at runtime. `None` = no constraint declared
     /// (default for wires and unconstrained constants).
     pub constraint: Option<crate::dsl::const_constraints::ConstConstraint>,
+    /// For a constant parameter, whether it may take a value fixed only
+    /// when the kernel is initialized (polydat_grammar.md §8):
+    /// [`ConstKind::State`], the default, or [`ConstKind::Build`], a
+    /// value the program's code is made from, which a late value is
+    /// refused for when the program is built.
+    pub const_kind: ConstKind,
+}
+
+/// What a constant parameter takes (polydat_grammar.md §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstKind {
+    /// A value the node reads, and derives state from (a polynomial, a
+    /// lookup table, round keys, a bound): known when the program is
+    /// built, it is an immediate the build folds and lowers by; fixed
+    /// only when the kernel is initialized, the node's state is derived
+    /// from it then, per kernel, in one program for every value. The
+    /// default.
+    #[default]
+    State,
+    /// A value the program's code is made from, which has to be known
+    /// when the program is built; the text says why ("the template's
+    /// text", "a strategy name"). A value fixed only at initialization
+    /// is refused, saying so.
+    Build(&'static str),
 }
 
 impl ParamSpec {
@@ -825,6 +849,7 @@ impl ParamSpec {
                 ""
             },
             constraint: None,
+            const_kind: ConstKind::State,
         }
     }
 
@@ -844,6 +869,14 @@ impl ParamSpec {
     /// program text.
     pub const fn with_example(mut self, example: &'static str) -> Self {
         self.example = example;
+        self
+    }
+
+    /// The constant parameter as one whose value has to be known when
+    /// the program is built ([`ConstKind::Build`]), for the reason
+    /// `why`.
+    pub const fn build_only(mut self, why: &'static str) -> Self {
+        self.const_kind = ConstKind::Build(why);
         self
     }
 

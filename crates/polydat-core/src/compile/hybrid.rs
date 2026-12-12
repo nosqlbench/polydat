@@ -1144,7 +1144,7 @@ pub(crate) fn build_hybrid(
             continue;
         }
         if !crate::compile::none_rule_admits(
-            node.accepts_none_inputs(),
+            node.as_ref(),
             &wiring[node_idx],
             &eligible,
             nodes,

@@ -81,15 +81,16 @@ impl Compiler {
     /// argument that is not one: the literal of the value `expr` has
     /// when the program is built ([`Self::constant_value`]), a `const`
     /// binding's or that of any expression of literals, library calls
-    /// and such consts. The factory then checks it by kind and
-    /// constraint exactly as it checks that literal written in the call.
+    /// and such consts ([`Self::literal_of_value`]). The factory then
+    /// checks it by kind and constraint exactly as it checks that
+    /// literal written in the call.
     ///
-    /// An `i64` below zero is the negated literal, which a constant
-    /// parameter reads as a float as it reads `-4`; a `bool` is `true`
-    /// or `false` for a `bool` parameter, and refused for any other, as
-    /// is a value no literal writes (a vector, JSON, bytes, `None`). An
-    /// expression with no value at build is refused, saying what it
-    /// reads that has none ([`Self::unknown_constant_reason`]).
+    /// An argument a state parameter takes fixed only when the kernel
+    /// is initialized never reaches here: the call takes it as a late
+    /// state constant ([`Self::late_constant`], polydat_grammar.md §8).
+    /// Any other expression with no value at build changes while the
+    /// kernel lives and is refused, naming what it reads and why that
+    /// changes ([`Self::unknown_constant_reason`]).
     pub(super) fn known_constant(
         &self,
         func: &str,
@@ -98,7 +99,6 @@ impl Compiler {
         expr: &Expr,
         at: Span,
     ) -> Result<Expr, String> {
-        use crate::ast::Value;
         if let Some(inlined) = self.with_consts_inlined(expr, 0)
             && (is_const_literal(&inlined) || matches!(inlined, Expr::ArrayLit(..)))
         {
@@ -107,15 +107,34 @@ impl Compiler {
         let shown = super::pprint::pp_expr(expr);
         let Some(value) = self.constant_value(expr) else {
             return Err(format!(
-                "line {}, col {}: {func}: {param} expects {}, got `{shown}`, which is not known \
-                 when the program is built: {}; a constant parameter takes a literal, or a \
-                 const whose value is known when the program is built",
+                "line {}, col {}: {func}: {param} takes a value fixed for the kernel's life; \
+                 `{shown}` {}",
                 at.line,
                 at.col,
-                slot.type_name(),
                 self.unknown_constant_reason(expr),
             ));
         };
+        self.literal_of_value(func, param, slot, value, &shown, at)
+    }
+
+    /// The literal a constant parameter of `func` takes for `value`,
+    /// the value of the argument `shown` written at `at`: what
+    /// [`Self::known_constant`] makes of a value known at build.
+    ///
+    /// An `i64` below zero is the negated literal, which a constant
+    /// parameter reads as a float as it reads `-4`; a `bool` is `true`
+    /// or `false` for a `bool` parameter, and refused for any other, as
+    /// is a value no literal writes (a vector, JSON, bytes, `None`).
+    pub(super) fn literal_of_value(
+        &self,
+        func: &str,
+        param: &str,
+        slot: SlotType,
+        value: crate::ast::Value,
+        shown: &str,
+        at: Span,
+    ) -> Result<Expr, String> {
+        use crate::ast::Value;
         Ok(match value {
             Value::U64(v) => Expr::IntLit(v, at),
             Value::I64(v) if v >= 0 => Expr::IntLit(v.unsigned_abs(), at),
@@ -166,14 +185,16 @@ impl Compiler {
         })
     }
 
-    /// What `expr`, an argument with no value when the program is
-    /// built, reads that has none: an input, an extern, a binding that
-    /// is not a `const`, or a module, naming it and the `const`
-    /// bindings it was reached through.
+    /// What `expr`, an argument with no value fixed for the kernel's
+    /// life, reads that changes while the kernel lives, and how: an
+    /// input, which changes every cycle; an extern read directly, which
+    /// a host may set at any time; a binding that is not a `const`; or a
+    /// module, which is not folded. It names the `const` bindings it
+    /// was reached through.
     fn unknown_constant_reason(&self, expr: &Expr) -> String {
         let mut via = Vec::new();
         self.unknown_read(expr, &mut via, 0)
-            .unwrap_or_else(|| "it does not fold to a value".to_string())
+            .unwrap_or_else(|| "does not fold to a value".to_string())
     }
 
     /// The first read of [`Self::unknown_constant_reason`] in `expr`,
@@ -182,7 +203,7 @@ impl Compiler {
         // As deep as `with_consts_inlined` follows a chain of consts.
         const DEPTH: usize = 32;
         if depth > DEPTH {
-            return Some("it reads a chain of consts too deep to follow".to_string());
+            return Some("reads a chain of consts too deep to follow".to_string());
         }
         let through = |via: &[String]| match via {
             [] => String::new(),
@@ -199,7 +220,7 @@ impl Compiler {
             Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) => None,
             Expr::StringLit(text, _) if !text.contains('{') => None,
             Expr::StringLit(..) => Some(format!(
-                "it interpolates text{}, which is built per cycle",
+                "interpolates text{}, which is built per cycle",
                 through(via)
             )),
             Expr::Ident(name, _) => {
@@ -209,30 +230,32 @@ impl Compiler {
                     via.pop();
                     found
                 } else if self.scope_externs.contains(name) {
+                    // Read through a const, an extern is fixed when the
+                    // kernel is initialized and never reaches here.
                     Some(format!(
-                        "it reads the extern `{name}`{}, whose value is set when the kernel \
-                         is initialized",
+                        "reads the extern `{name}`{}, which a host may set at any time; a \
+                         `const` over it is fixed when the kernel is initialized",
                         through(via)
                     ))
                 } else if self.input_names.contains(name) {
                     Some(format!(
-                        "it reads the input `{name}`{}, whose value is set per cycle",
+                        "reads the input `{name}`{}, which changes every cycle",
                         through(via)
                     ))
                 } else {
                     Some(format!(
-                        "it reads `{name}`{}, which is not a const",
+                        "reads `{name}`{}, which is not a const",
                         through(via)
                     ))
                 }
             }
             Expr::Call(call) if self.has_known_module(&call.func) => Some(format!(
-                "it calls the module `{}`{}, which is not folded when the program is built",
+                "calls the module `{}`{}, which is not folded when the program is built",
                 call.func,
                 through(via)
             )),
             Expr::Call(call) if registry::lookup(&call.func).is_none() => Some(format!(
-                "it calls `{}`{}, which is not a library node",
+                "calls `{}`{}, which is not a library node",
                 call.func,
                 through(via)
             )),
@@ -247,7 +270,7 @@ impl Compiler {
             }
             Expr::ArrayLit(items, _) => items.iter().find_map(|e| self.unknown_read(e, via, depth)),
             other => Some(format!(
-                "it reads `{}`{}, which has no value of its own when the program is built",
+                "reads `{}`{}, which has no value fixed for the kernel's life",
                 super::pprint::pp_expr(other),
                 through(via)
             )),

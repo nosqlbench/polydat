@@ -935,6 +935,10 @@ pub struct PolydatAssembler {
     /// `shared` registers whose starting value is computed, as
     /// `(register input, output computing the value)`.
     shared_starts: Vec<(String, String)>,
+    /// The consts each late node reads, by the input that holds the
+    /// node's number ([`Self::mark_late_reads`]): a const whose
+    /// expression holds the node is evaluated after them.
+    late_reads: HashMap<String, Vec<String>>,
     /// Inputs whose starting value, written as a literal, is a number
     /// outside the input's type: `(input, type, the number as written)`.
     /// The build refuses the first as it refuses a default the write
@@ -1053,6 +1057,7 @@ impl PolydatAssembler {
             output_modifiers: HashMap::new(),
             const_inits: Vec::new(),
             shared_starts: Vec::new(),
+            late_reads: HashMap::new(),
             refused_defaults: Vec::new(),
             template: false,
             const_outputs: std::collections::HashSet::new(),
@@ -1190,6 +1195,19 @@ impl PolydatAssembler {
         self.const_outputs.insert(name.to_string());
     }
 
+    /// Whether `name` is an output marked as a const
+    /// ([`Self::mark_const_output`]) that a node computes: one the
+    /// resolver captures into a slot of its own when its value is not
+    /// known at build, as [`crate::kernel::ConstInit`] records.
+    pub(crate) fn is_const_output(&self, name: &str) -> bool {
+        self.const_outputs.contains(name)
+            && match self.outputs.get(name) {
+                Some(WireRef::Node(..)) => true,
+                Some(WireRef::Input(_)) => false,
+                None => self.nodes.iter().any(|n| n.name == name),
+            }
+    }
+
     /// Give the `shared` register at input `name` the starting value
     /// output `source` computes. A kernel's initialization evaluates it
     /// once and writes it through the register, while nothing has
@@ -1198,6 +1216,15 @@ impl PolydatAssembler {
     pub(crate) fn mark_shared_start(&mut self, name: &str, source: &str) {
         self.shared_starts
             .push((name.to_string(), source.to_string()));
+    }
+
+    /// Record that the late node whose number input `key` holds takes
+    /// its state constants from the consts `consts` (polydat_grammar.md
+    /// §8): a kernel's initialization sets the node after they are
+    /// evaluated, so a const whose expression holds the node is ordered
+    /// after them.
+    pub(crate) fn mark_late_reads(&mut self, key: &str, consts: Vec<String>) {
+        self.late_reads.insert(key.to_string(), consts);
     }
 
     /// Refuse input `name`'s starting value: a literal the DSL front end
@@ -1403,9 +1430,18 @@ impl PolydatAssembler {
                      extern or a const instead."
                 )));
             }
+            // A late node in the expression is set from the consts it
+            // reads, which come first.
             let deps: Vec<String> = inputs
                 .iter()
                 .filter_map(|i| slot_owner.get(i))
+                .chain(
+                    inputs
+                        .iter()
+                        .filter_map(|i| self.late_reads.get(i))
+                        .flatten()
+                        .filter(|c| slot_owner.values().any(|owner| owner == *c)),
+                )
                 .filter(|owner| **owner != name)
                 .cloned()
                 .collect();
@@ -1584,6 +1620,15 @@ impl PolydatAssembler {
             .find(|pn| pn.name == name)
             .and_then(|pn| pn.node.meta().outs.first())
             .map(|port| port.typ)
+    }
+
+    /// The value a graph input starts with, by name: its declared
+    /// default, `None` for an input with none.
+    pub(crate) fn input_default(&self, name: &str) -> Option<&crate::ast::Value> {
+        self.input_defs
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| &d.default)
     }
 
     /// Look up the port type of a graph input by name.
@@ -4360,8 +4405,13 @@ impl PolydatAssembler {
     fn provenance_for(prov: Provenance, resolved: &ResolvedDag) -> Provenance {
         match prov {
             Provenance::Auto => {
-                let analysis =
-                    select::analyze_graph(&resolved.nodes, &resolved.wiring, &resolved.output_map);
+                let analysis = select::analyze_graph(
+                    &resolved.nodes,
+                    &resolved.wiring,
+                    &resolved.output_map,
+                    &resolved.input_defs,
+                    &resolved.const_inits,
+                );
                 match select::select_prov_mode(&analysis) {
                     ProvMode::Raw => Provenance::Raw,
                     ProvMode::Pull => Provenance::Pull,

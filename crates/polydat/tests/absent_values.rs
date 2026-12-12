@@ -440,56 +440,64 @@ fn a_known_const_is_judged_as_its_literal() {
     }
 }
 
-/// A constant parameter refuses an expression whose value is not known
-/// when the program is built, naming what it reads and why: an extern,
-/// whose value is set when the kernel is initialized, an input, set per
-/// cycle, a binding that is not a `const`, and a module, directly or
-/// through the consts that read them.
+/// A constant parameter refuses an expression whose value may change
+/// while the kernel lives, naming what it reads and why it changes: an
+/// input, which changes every cycle, an extern read directly, which a
+/// host may set at any time, a binding that is not a `const`, and a
+/// module, which is not folded, directly or through the consts that
+/// read them (polydat_grammar.md §8).
 #[test]
-fn a_const_with_no_value_at_build_is_refused_naming_what_it_reads() {
-    let prefix = "unfair_coin: p expects f64, got `p`, which is not known when the program \
-                  is built: ";
+fn a_const_with_no_value_fixed_for_the_kernel_is_refused_naming_what_it_reads() {
+    let prefix = "unfair_coin: p takes a value fixed for the kernel's life; `p` ";
     for (source, why) in [
         (
-            "extern e: f64 = 0.5\nconst p := e\no := unfair_coin(cycle, p)\n",
-            "it reads the extern `e` through the const `p`, whose value is set when the \
-             kernel is initialized",
-        ),
-        (
-            "extern e: f64 = 0.5\nconst q := f64_mul(e, 2.0)\nconst p := q\n\
-             o := unfair_coin(cycle, p)\n",
-            "it reads the extern `e` through the consts `p`, `q`, whose value is set when \
-             the kernel is initialized",
-        ),
-        (
             "const p := to_f64(cycle)\no := unfair_coin(cycle, p)\n",
-            "it reads the input `cycle` through the const `p`, whose value is set per cycle",
+            "reads the input `cycle` through the const `p`, which changes every cycle",
         ),
         (
             "half(x: f64) -> (y: f64) := {\n    y := f64_mul(x, 0.5)\n}\n\
              const p := half(1.0)\no := unfair_coin(cycle, p)\n",
-            "it calls the module `half` through the const `p`, which is not folded when the \
+            "calls the module `half` through the const `p`, which is not folded when the \
              program is built",
+        ),
+        (
+            "p := 0.9\no := unfair_coin(cycle, p)\n",
+            "reads `p`, which is not a const",
         ),
     ] {
         refused_everywhere(source, &format!("{prefix}{why}"));
     }
     refused_everywhere(
         "extern e: f64 = 0.5\no := unfair_coin(cycle, e)\n",
-        "unfair_coin: p expects f64, got `e`, which is not known when the program is built: \
-         it reads the extern `e`, whose value is set when the kernel is initialized",
+        "unfair_coin: p takes a value fixed for the kernel's life; `e` reads the extern `e`, \
+         which a host may set at any time; a `const` over it is fixed when the kernel is \
+         initialized",
     );
-    refused_everywhere(
-        "p := 0.9\no := unfair_coin(cycle, p)\n",
-        "unfair_coin: p expects f64, got `p`, which is not known when the program is built: \
-         it reads `p`, which is not a const",
+}
+
+/// A const over an extern is fixed when the kernel is initialized, and
+/// a constant parameter takes it then: the node is built from the value
+/// the kernel holds, and answers as it does for that literal, on every
+/// engine (polydat_grammar.md §8). Through one const or a chain of them
+/// and a library call, it is the same.
+#[test]
+fn a_const_over_an_extern_in_a_constant_parameter_is_its_value_at_initialization() {
+    same_as_literal(
+        "extern e: f64 = 0.9\nconst p := e\no := unfair_coin(cycle, p)\n",
+        "o := unfair_coin(cycle, 0.9)\n",
+    );
+    same_as_literal(
+        "extern e: f64 = 0.45\nconst q := f64_mul(e, 2.0)\nconst p := q\n\
+         o := unfair_coin(cycle, p)\n",
+        "o := unfair_coin(cycle, 0.9)\n",
     );
 }
 
 /// A module passes a constant through its parameter: a literal, a
 /// `const` of the caller, and a `const` of the module's own body each
 /// reach the node as the literal of its value; a caller's const that
-/// reads an extern is refused as it is outside a module.
+/// reads an extern reaches it as its value when the kernel is
+/// initialized, as it does outside a module.
 #[test]
 fn a_module_passes_a_known_const_to_a_constant_parameter() {
     let coin = "coin(input: u64, p: f64) -> (c: bool) := {\n    c := unfair_coin(input, p)\n}\n";
@@ -512,10 +520,9 @@ fn a_module_passes_a_known_const_to_a_constant_parameter() {
         &format!("{coin}const k := \"0.9\"\no := coin(cycle, k)\n"),
         "module `coin`: its f64 parameter `p` takes `k`, a str, which does not widen to f64",
     );
-    refused_everywhere(
-        &format!("{coin}extern e: f64 = 0.5\nconst k := e\no := coin(cycle, k)\n"),
-        "unfair_coin: p expects f64, got `k`, which is not known when the program is built: \
-         it reads the extern `e` through the const `k`",
+    same_as_literal(
+        &format!("{coin}extern e: f64 = 0.9\nconst k := e\no := coin(cycle, k)\n"),
+        literal,
     );
 }
 

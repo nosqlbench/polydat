@@ -1072,14 +1072,18 @@ parses. A list literal is a constant list (§[2.5](#sec-array-literals)),
 of the port's list type where the port has one.
 
 A node's **constant parameter** (`div`'s divisor, `hash_range`'s `max`,
-`unfair_coin`'s `p`, any `Const<T>` parameter) is not a wire: its value
-is baked into the node when the program is built. It takes a literal,
-or any expression whose value is known when the program is built: a
-`const` bound to a literal, or an expression of literals, library calls
-and such consts. That expression is replaced by the literal of its
-value, and is checked by kind and constraint exactly as the literal
-written in the call is ([type_system.md](type_system.md) §2.2.1), so
-these build the same node:
+`unfair_coin`'s `p`, any `Const<T>` parameter) is not a wire: the node
+reads it as part of what it is. It takes any **effectively-const**
+value (§[18](#sec-gaxioms), G5): one fixed for the kernel's life,
+computed when the program is built or when the kernel is initialized.
+
+**Known when the program is built:** a literal, a `const` bound to a
+literal, or an expression of literals, library calls and such consts.
+The expression is replaced by the literal of its value, and is
+checked by kind and constraint exactly as the literal written in the
+call is ([type_system.md](type_system.md) §2.2.1). The node is built
+from it, the build folds what it can, and native code takes it as an
+immediate, so these build the same node:
 
 ```polydat compile
 input cycle: u64
@@ -1090,18 +1094,63 @@ b := unfair_coin(cycle, 0.9)
 h := hash_range(cycle, buckets)
 ```
 
+**Known when the kernel is initialized:** a `const` over an `extern`
+(the const captures the extern's value then), an `extern` with no
+default read directly, which a binder writes before initialization
+(a `for` body's tuple value or cascaded value, a tile projection's
+element), or an expression of those, literals, library calls and
+consts. A constant parameter is a **state** constant unless its node
+says otherwise, and a state constant takes such a value without
+changing the program: one program serves every value. When a kernel is
+initialized, the value is computed from what it then holds (each const
+it reads as the const's own value, once that const is evaluated), the
+node's state is derived from it (a polynomial, a lookup table, round
+keys, a bound) once per distinct value per program and shared, and the
+kernel's own state slots take it; native code reads the value and its
+state from those slots where it would bake an immediate. Initialization
+compiles nothing:
+
+```polydat compile
+input cycle: u64
+extern length: u64 = 1000
+const n := length
+lfsr := shuffle(cycle, size: n)
+```
+
+Run with `length=4096`, this answers what `shuffle(cycle, size: 4096)`
+does. A value the node refuses fails the kernel's initialization, in the
+words the literal's refusal uses (`length` 0 is ``bad constant shuffle:
+size must be at least 1: […] (size took 0 when the kernel was
+initialized)``, `KernelError::InitConstant`). An optimization that
+needs the value when the program is built (a division strength-reduced
+by its divisor, a lowering chosen by it) takes the general path for a
+value that arrives at initialization.
+
+A **build-only** constant (`#[poly_build("why")]` on the node, or
+`ParamSpec::build_only`) is one the program's code is made from, and
+takes only a value known when the program is built; a later one is
+refused, saying why (``tile_render: program takes a value known when the
+program is built (a tile's skeleton, whose projection bodies are
+programs compiled with the program), and `k` is fixed only when the
+kernel is initialized``). So is a list parameter, whose elements are the
+node's trailing constants.
+
+**Dynamic** (it may change per cycle or at any read): refused when the
+program is built, naming what it reads and why that changes: an input,
+which changes every cycle; an extern with a default read directly,
+which a host may set at any time; a binding that is not a `const`; or
+a module, which is not folded; directly or through the consts that
+read it (``shuffle: size takes a value fixed for the kernel's life;
+`n` reads the input `cycle` through the const `n`, which changes
+every cycle``).
+
 A const of zero where the parameter refuses zero is refused as the
 literal `0` is (`bad constant hash_range: max must be non-zero`), and a
 const of another kind as that literal is (`unfair_coin: p expects f64,
-got string "0.9"`). An expression whose value is not known when the
-program is built is refused, naming what it reads: an extern, whose
-value is set when the kernel is initialized, an input, set per cycle, a
-binding that is not a `const`, or a module, directly or through the
-consts that read it (``unfair_coin: p expects f64, got `p`, which is not
-known when the program is built: it reads the extern `e` through the
-const `p`, …``). A module passes a constant parameter through: the
-caller's literal, the caller's known const, or a known const of the
-module's own body, each reaches the node as its literal.
+got string "0.9"`). A module passes a constant parameter through: the
+caller's literal, the caller's const, or a const of the module's own
+body, each reaches the node as its literal, or as a value fixed at
+initialization.
 
 <a id="sec-records"></a>
 ### 8.1 Records: members and destructuring
@@ -2423,8 +2472,14 @@ at initialization) or Dynamic (may change per cycle, or at every read
 when volatile) by analysing the wire chain alone — the join of its
 upstream cone's lifecycles, plus the declared modifiers of G2. A
 `const` binding is effectively-const whatever its expression reads,
-because it is evaluated at initialization. The classification does not
-depend on runtime state or evaluation history.*
+because it is evaluated at initialization, and so is an `extern` with
+no default, which a binder writes before initialization (a `for`
+body's tuple value or cascaded value). The classification does not
+depend on runtime state or evaluation history. A node's constant
+parameter takes any effectively-const value: one known at build is an
+immediate the build folds, and one known only at initialization is the
+node's per-kernel state, set then, in the same program
+(§[8](#sec-calls)).*
 
 The compiler relies on G5 to emit a partitioned program: one buffer
 evaluated once at initialization, another per cycle. Without G5,

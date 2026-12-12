@@ -157,7 +157,8 @@ In the body the parameter is of its declared type, so `type_of(x)` of a
 `u8` parameter is `"u8"` whatever the caller passed. An argument whose
 value is known when the program is built (a literal, a known `const`)
 stays known through the parameter, so a constant parameter of a node in
-the body takes it.
+the body takes it, and so does one the caller's `const` over an extern
+fixes when the kernel is initialized (polydat_grammar.md §8).
 
 Parameter and output types are the port-type keywords of the type system
 ([polydat_grammar.md](polydat_grammar.md) §15), one keyword per type: a

@@ -29,6 +29,7 @@ pub mod fixed;
 pub mod format;
 pub mod identity;
 pub mod json;
+pub(crate) mod late;
 pub mod log_levels;
 pub mod polyfill;
 pub mod polyfill_128;

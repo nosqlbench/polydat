@@ -112,6 +112,16 @@ impl ExternSlot {
         self.seen = None;
     }
 
+    /// Whether a step may read the slot: every slot but a const's
+    /// fallback input, which only initialization reads, from Rust (the
+    /// const's readers read its own slot). A const's slot is read, and
+    /// holds `None` after initialization when the const's value is
+    /// `None`; so is a `shared` register's.
+    #[inline]
+    fn stepped(&self) -> bool {
+        !self.init_only || self.is_const || self.register_start
+    }
+
     /// Whether the slot counts toward `Externs::unset_read`.
     #[inline]
     fn counted_unset(&self) -> bool {
@@ -192,6 +202,10 @@ struct ScopeCells {
     /// Cells carried forward for a descendant, held by no slot of this
     /// kernel's own: the interpreter's transit, on the compiled side.
     transit_cells: Vec<crate::kernel::SharedCellEntry>,
+    /// The program's state constants fixed only at initialization
+    /// (polydat_grammar.md §8), which every kernel of it sets when it is
+    /// initialized.
+    late: Option<crate::kernel::late::LateState>,
     /// Keyed by output slot, the broadcast cell a descendant asked for,
     /// made on the first ask and not before (cross_fiber_invalidation.md
     /// §3.1, "compiled kernels, broadcast outputs").
@@ -224,6 +238,10 @@ struct ScopeCells {
 #[derive(Default)]
 pub(crate) struct Externs {
     slots: Vec<ExternSlot>,
+    /// The indices into `slots` of the slots bound to a cell, ascending:
+    /// what a read's check for a published cell walks, so an extern no
+    /// cell is bound to costs that check nothing.
+    celled: Vec<u32>,
     by_name: HashMap<String, usize>,
     /// Every input by name, the coordinates first, as the interpreter
     /// program lists them.
@@ -297,6 +315,7 @@ impl Clone for Externs {
     fn clone(&self) -> Self {
         Self {
             slots: self.slots.clone(),
+            celled: self.celled.clone(),
             by_name: self.by_name.clone(),
             input_names: self.input_names.clone(),
             coordinates: self.coordinates,
@@ -310,6 +329,7 @@ impl Clone for Externs {
             scope: Box::new(ScopeCells {
                 output_modifiers: self.scope.output_modifiers.clone(),
                 transit_cells: self.scope.transit_cells.clone(),
+                late: self.scope.late.clone(),
                 output_cells: std::sync::Mutex::new(Vec::new()),
                 write_throughs: self.scope.write_throughs.clone(),
                 origins: self.scope.origins.clone(),
@@ -376,6 +396,7 @@ impl Externs {
         }
         let mut externs = Self {
             slots,
+            celled: Vec::new(),
             by_name,
             scope: Box::default(),
             input_names: input_defs.iter().map(|d| d.name.clone()).collect(),
@@ -415,7 +436,7 @@ impl Externs {
                 let cell = externs.new_cell(s.ty, s.value.clone());
                 let revision = cell.revision();
                 externs.slots[i].shared = true;
-                externs.slots[i].bind(cell);
+                externs.bind_at(i, cell);
                 externs.slots[i].seen = Some(revision);
             }
         }
@@ -491,6 +512,16 @@ impl Externs {
     /// Record the graph digest of this kernel's program, once, at build.
     pub(crate) fn set_graph_identity(&mut self, digest: [u8; 32]) {
         self.graph_identity = digest;
+    }
+
+    /// The program's state constants fixed only at initialization.
+    pub(crate) fn late_state(&self) -> Option<&crate::kernel::late::LateState> {
+        self.scope.late.as_ref()
+    }
+
+    /// Record the program's late state constants, once, at build.
+    pub(crate) fn set_late_state(&mut self, late: crate::kernel::late::LateState) {
+        self.scope.late = Some(late);
     }
 
     /// The outputs this kernel's program re-exports without owning
@@ -638,13 +669,24 @@ impl Externs {
                 s.cell = None;
                 s.writes = Some(s.ty);
                 s.seen = None;
+                self.celled.retain(|&c| c as usize != i);
                 continue;
             }
             let s = &self.slots[i];
             let cell = self.new_cell(s.ty, s.value.clone());
             let revision = cell.revision();
-            self.slots[i].bind(cell);
+            self.bind_at(i, cell);
             self.slots[i].seen = Some(revision);
+        }
+    }
+
+    /// Bind the slot at index `i` to `cell` ([`ExternSlot::bind`]) and
+    /// list it among the slots a read checks for a published cell.
+    fn bind_at(&mut self, i: usize, cell: crate::kernel::SharedCell) {
+        self.slots[i].bind(cell);
+        let i = i as u32;
+        if let Err(at) = self.celled.binary_search(&i) {
+            self.celled.insert(at, i);
         }
     }
 
@@ -675,7 +717,7 @@ impl Externs {
                     .collect(),
             });
         };
-        let s = &mut self.slots[i];
+        let s = &self.slots[i];
         if !s.shared {
             return Err(crate::kernel::SharedCellError::NotACell {
                 name: name.to_string(),
@@ -693,8 +735,9 @@ impl Externs {
                 name: name.to_string(),
             });
         }
-        s.bind(cell);
-        Ok(s.slot)
+        let slot = s.slot;
+        self.bind_at(i, cell);
+        Ok(slot)
     }
 
     /// Bind an input slot to `cell` whether or not it was built with
@@ -724,10 +767,11 @@ impl Externs {
         let Some(&i) = self.by_name.get(name) else {
             return Ok(None);
         };
-        let s = &mut self.slots[i];
+        let s = &self.slots[i];
         WriteError::check_cell(&s.name, s.ty, cell.port_type())?;
-        s.bind(cell);
-        Ok(Some(s.slot))
+        let slot = s.slot;
+        self.bind_at(i, cell);
+        Ok(Some(slot))
     }
 
     /// The cells this kernel's `shared` bindings are bound to.
@@ -753,11 +797,24 @@ impl Externs {
     }
 
     /// Whether any cell has been published to since this kernel last
-    /// took its value: one Acquire load per cell.
+    /// took its value: one Acquire load per cell, and nothing for a slot
+    /// no cell is bound to.
+    #[inline]
     pub(crate) fn cells_dirty(&self) -> bool {
-        self.slots.iter().any(|s| match (&s.cell, s.seen) {
-            (Some(cell), seen) => Some(cell.revision()) != seen,
-            (None, _) => false,
+        if self.celled.is_empty() {
+            return false;
+        }
+        self.celled_dirty()
+    }
+
+    /// [`Self::cells_dirty`] over the slots bound to a cell.
+    fn celled_dirty(&self) -> bool {
+        self.celled.iter().any(|&i| {
+            let s = &self.slots[i as usize];
+            match &s.cell {
+                Some(cell) => Some(cell.revision()) != s.seen,
+                None => false,
+            }
         })
     }
 
@@ -1070,13 +1127,15 @@ impl Externs {
     }
 
     /// Mark each extern's first slot in `none` as unset or not, as the
-    /// externs now stand, and return whether any is unset. The rest of
-    /// the mask is the caller's: a build and a reset start it clear.
+    /// externs now stand, and return whether any slot a step may read is
+    /// unset: a const's fallback input, which only initialization reads,
+    /// puts no kernel under the mask. The rest of the mask is the
+    /// caller's: a build and a reset start it clear.
     pub(crate) fn mark_unset(&self, none: &mut [bool]) -> bool {
         let mut any_none = false;
         for s in &self.slots {
             let unset = s.value == Value::None;
-            any_none |= unset;
+            any_none |= unset && s.stepped();
             none[s.slot] = unset;
         }
         any_none
@@ -1089,13 +1148,16 @@ impl Externs {
             .any(|s| s.slot == slot && s.value == Value::None)
     }
 
-    /// Whether any extern has no value: a kernel that keeps a `None`
-    /// mask reads the mask only then, and propagates the `None` as the
+    /// Whether any extern a step may read has no value (a const's
+    /// fallback input aside): a kernel that keeps a `None` mask reads the
+    /// mask only then, and propagates the `None` as the
     /// interpreter does (engines.md §3.3). Pure native, which keeps no
     /// mask, uses `any_unset_read` and refuses only the pulls that
     /// depend on an unset extern.
     pub(crate) fn any_unset(&self) -> bool {
-        self.slots.iter().any(|s| s.value == Value::None)
+        self.slots
+            .iter()
+            .any(|s| s.value == Value::None && s.stepped())
     }
 
     /// Whether an extern native code reads has no value: one load, what

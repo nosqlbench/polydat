@@ -403,6 +403,34 @@ ways ([None Semantics](none_semantics.md), Rule 1;
   extern in its cone, is refused with `KernelError::Refused` once
   initialization finds its value still `None`.
 
+### Constant parameters fixed at initialization
+
+A const is fixed for the kernel's life, so a node's constant
+parameter takes one even when its value is known only at
+initialization (polydat_grammar.md §8): `const n := length` with
+`extern length: u64 = 1000`, then `shuffle(cycle, size: n)`. So does
+an extern with no default read directly, which a binder writes before
+initialization: a `for` body's tuple value or cascaded value. Such a
+parameter is a state constant, and the program is one for every value.
+`Kernel::init` sets it as soon as what it reads is there: an extern a
+binder wrote at once, and a const once that const is evaluated, from
+the const's own slot, so the node takes the value the const holds (its
+one evaluation, a nondeterministic one included, or the enclosing
+scope's value where its expression gave `None`, the conditional
+shadow below). A const known when the program is built is inlined. A
+const whose expression holds such a node is evaluated after the consts
+the node reads. Initialization computes the value, finds or builds the
+node for it in the program's memo, and writes the node's number and
+native constants into the kernel's state slots (engines.md §3.7).
+Nothing is compiled.
+
+A value the node refuses fails initialization with
+`KernelError::InitConstant`, naming the node, the parameter and the
+value, with the reason the refusal of the literal at build gives. A
+parameter with no value at initialization (an extern the binder left
+unset) fails it the same way. A kernel initialized again after those
+inputs change runs with the state for the new values.
+
 ### Writing a const slot
 
 Only initialization writes a const slot. `set_input` naming

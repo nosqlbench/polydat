@@ -663,6 +663,13 @@ impl PolydatKernel {
             .set_not_native(not_native);
     }
 
+    /// Record the program's late state constants, before it is shared.
+    pub(crate) fn set_late_state(&mut self, late: crate::kernel::late::LateState) {
+        Arc::get_mut(&mut self.program)
+            .expect("set_late_state must be called before program is shared")
+            .set_late_state(late);
+    }
+
     /// Attach the parsed AST as live program metadata. Called by
     /// every DSL compile entry point immediately after the
     /// assembler produces the kernel, while the program Arc is

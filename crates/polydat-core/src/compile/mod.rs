@@ -566,15 +566,23 @@ pub(crate) fn note_answer(
 /// node's producers are decided before it is. The first `coordinates`
 /// inputs are the coordinates.
 #[cfg(feature = "jit")]
+///
+/// A node whose state constants are fixed at initialization reads its
+/// state's slots on wires of its own after its node's (`late_template`):
+/// initialization writes each with a number, so none is ever `None`, and
+/// only the node's own wires are judged.
 pub(crate) fn none_rule_admits(
-    accepts_none: bool,
+    node: &dyn crate::ast::PolydatNode,
     wiring: &[crate::kernel::WireSource],
     eligible: &[bool],
     nodes: &[Box<dyn crate::ast::PolydatNode>],
     coordinates: usize,
 ) -> bool {
-    !accepts_none
-        || wiring.iter().all(|src| {
+    let own = node
+        .late_template()
+        .map_or(wiring.len(), |(_, base)| base.saturating_sub(1));
+    !node.accepts_none_inputs()
+        || wiring.iter().take(own).all(|src| {
             matches!(src, crate::kernel::WireSource::NodeOutput(j, _) if eligible[*j])
                 || never_none(src, nodes, coordinates)
         })
@@ -1693,6 +1701,19 @@ macro_rules! impl_kernel_trait {
             }
             fn set_inherited_outputs(&mut self, _: crate::kernel::Seal, names: Vec<String>) {
                 self.core.externs.set_inherited_outputs(names);
+            }
+            fn late_state(
+                &self,
+                _: crate::kernel::Seal,
+            ) -> Option<&crate::kernel::late::LateState> {
+                self.core.externs.late_state()
+            }
+            fn set_late_state(
+                &mut self,
+                _: crate::kernel::Seal,
+                late: crate::kernel::late::LateState,
+            ) {
+                self.core.externs.set_late_state(late);
             }
             /// A compiled kernel keeps the traversals; each carries the
             /// comprehension its producer resolved to at compile time.

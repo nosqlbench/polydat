@@ -608,8 +608,11 @@ test at all.
 
 The mask costs nothing while no slot holds `None`. Each closure-tier
 and P3 kernel counts the steps whose last answer was `None`
-(`compile::note_answer`); while the count is zero and no extern is
-unset, every step runs on the none-free path, which reads and writes no
+(`compile::note_answer`); while the count is zero and no extern a step
+may read is unset (a const's fallback input, the input named after a
+const that holds the enclosing scope's value, is read only by
+initialization, and its `None` puts no kernel under the mask), every
+step runs on the none-free path, which reads and writes no
 bit, and an answer of a value is the closure's `true` and native code's
 one test of it. The first `None` answered sets the answering step's
 bits, the steps after it in that run run under the mask, and so does
@@ -1162,6 +1165,65 @@ exposes it, so `for n in names` over an unset `names` yields no tuple on
 every engine, pure native included, by the None rule
 (none_semantics.md).
 
+### 3.7 Constants fixed at initialization
+
+A node reads its constant parameters (polydat_grammar.md §8) as part of
+what it is. A constant known when the program is built is in the node
+as it is built: the build folds what it can, the closure tier closes
+over it, and native code takes it as an immediate.
+
+A state constant whose value arrives only when the kernel is
+initialized (a `const` over an `extern`, a `for` body's tuple value or
+cascaded value, a tile projection's element) leaves the program as it
+is: one program image serves every value, on every engine.
+- The program holds a stand-in for the node (`LateNode`) over a memo
+  that builds the node for a tuple of values once and keeps it in an
+  `Arc` under a number, so the node's derived state (a `#[poly_const]`
+  setup's output: `shuffle`'s polynomial, `dist_zipf`'s table,
+  `cycle_walk`'s round keys) is built once per distinct value per
+  program.
+- `Kernel::init` computes the value from what the kernel holds: a
+  `const` the value reads is read from the const's own slot once that
+  const is evaluated, so the node takes the value every other reader of
+  the const sees (its one evaluation, a nondeterministic one included,
+  or the enclosing scope's value where its expression gave `None`), and
+  an extern with no default that a binder wrote before initialization
+  is read directly. A const whose expression holds a late node is
+  evaluated after the consts that node reads. Initialization then finds
+  or builds the node, writes its number into an input slot of the
+  kernel's own, and, on native and pure native, each of the node's
+  native constants (`jit_constants`) into a slot after it. A value the
+  node refuses fails `Kernel::init` with `KernelError::InitConstant`.
+  Initialization compiles nothing.
+- The interpreter and the closure tier run the node of the kernel's
+  number, kept in the stand-in's state entry, which a read checks
+  against the number in the slot. On the closure tier the entry holds
+  the node's own closure, and for a node whose closure is a plain `u64`
+  op the op itself, which the read calls directly. A step kind of its
+  own, bound into each kernel at initialization, was built and measured:
+  it ran a late node in fewer instructions, but holding the kernel's
+  bindings in the step loop cost every closure-tier read of several
+  steps about nine instructions a step, so the stand-in's closure stays.
+  Native code runs the node's own lowering with
+  each constant read from its slot (`JitOp::Late`): one load where it
+  would bake an immediate. A lowering that computes from a constant when
+  it is built (a span, a reciprocal, `buckets - 1`) computes it from the
+  loaded value instead, and one that declines a value (an inverted
+  clamp) relies on the node refusing it at initialization. A node whose
+  lowering takes no slot form runs its closure from native code, as any
+  node with a kit does.
+- On the interpreter a late node joins no native cone: a cone reads
+  each boundary input as a value on every evaluation, and reading the
+  number's slot and each constant's that way cost more than the cone
+  saved (measured on `clamp_f64(to_f64(cycle), 0.0, k)`).
+- The slots a late node's initialization writes are inputs only
+  initialization writes, as a const's slot is: they cost a read
+  nothing, and `Provenance::Auto` does not count them (§5).
+
+A build-only constant (`#[poly_build]`) takes only a value known when
+the program is built, and refuses a later one when the program is
+built.
+
 ## 4. Provenance modes
 
 A compiled engine is built in one provenance mode, named by
@@ -1244,7 +1306,15 @@ amount of work performed.
 ## 5. The selector
 
 `analyze_graph` records total node count, input count, output count, and exact
-per-output upstream-cone sizes. `select_prov_mode` applies this fixed rule:
+per-output upstream-cone sizes. The node count is the nodes a read of the
+program's own outputs runs, the union of their cones: an input answered as an
+output of its name and a const's initialization output (`ConstInit::source`)
+are not the program's own outputs. The input count is the inputs those nodes
+read that can change while the kernel lives: a const's slot, which only
+initialization writes, does not count, nor does an extern nothing but its own
+output and initialization reads, so declaring such an extern, or a const over
+one, leaves the choice the program without it gets. `select_prov_mode` applies
+this fixed rule:
 
 ```text
 if total_nodes < 15 and num_inputs <= 1:

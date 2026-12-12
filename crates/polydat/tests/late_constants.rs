@@ -1,0 +1,765 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+//! Constants fixed when the kernel is initialized (polydat_grammar.md
+//! §8, engines.md §3.7). A node's state constant takes a value fixed for
+//! the kernel's life that arrives only at initialization — a `const`
+//! over an `extern`, a `for` body's tuple value, a tile projection's
+//! element — without changing the program: one program image serves
+//! every value, each kernel holds the node's state for its own value,
+//! and native code reads it from a slot. A value the node refuses fails
+//! initialization; a value that changes per cycle is still refused when
+//! the program is built, and so is a late value for a build-only
+//! constant.
+
+use polydat::ast::Value;
+use polydat::dsl::compile::{CompileOptions, compile};
+use polydat::kernel::{Kernel, KernelProgram};
+use polydat::{Engine, KernelError};
+
+/// Every engine in every provenance mode it builds, pure native
+/// included where the build has it.
+fn every_engine() -> Vec<Engine> {
+    use polydat::{JitMode, Provenance};
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+    ];
+    all.extend(
+        [
+            Provenance::Raw,
+            Provenance::Push,
+            Provenance::Pull,
+            Provenance::PushPull,
+        ]
+        .iter()
+        .map(|&p| Engine::Closures(p)),
+    );
+    if cfg!(feature = "jit") {
+        // Native has no push-only kernel (engines.md §4).
+        all.extend(
+            [Provenance::Raw, Provenance::Pull, Provenance::PushPull]
+                .iter()
+                .map(|&p| Engine::Native(p)),
+        );
+        all.push(Engine::PureNative(Provenance::Auto));
+    }
+    all
+}
+
+const EXTERN_LENGTH: &str = "input cycle: u64\nextern length: u64 = 1000\nconst n := length\nlfsr := shuffle(cycle, size: n)\n";
+
+fn literal(size: u64) -> String {
+    format!("input cycle: u64\nlfsr := shuffle(cycle, size: {size})\n")
+}
+
+fn options(engine: Engine) -> CompileOptions {
+    CompileOptions::default().engine(engine)
+}
+
+fn build(source: &str, options: &CompileOptions) -> Box<dyn Kernel> {
+    compile(source, options).unwrap_or_else(|e| panic!("{e}\n{source}"))
+}
+
+/// `output` at each of `cycles` on `kernel`.
+fn trace(kernel: &mut dyn Kernel, output: &str, cycles: std::ops::Range<u64>) -> Vec<Value> {
+    cycles
+        .map(|c| {
+            kernel.put_coordinates(&[c]);
+            kernel.pull(output)
+        })
+        .collect()
+}
+
+/// A kernel of `program` with `length` set before it is initialized.
+fn with_length(program: &std::sync::Arc<dyn KernelProgram>, length: u64) -> Box<dyn Kernel> {
+    let mut kernel = program.clone().create_uninitialized();
+    kernel
+        .set_input("length", Value::U64(length))
+        .expect("length is an extern");
+    kernel.init().expect("initializes");
+    kernel
+}
+
+/// The reported case: a `const` over an `extern` builds, answers as the
+/// literal of the extern's default, and, with the extern set before the
+/// kernel is initialized, as the literal of that value: a permutation of
+/// its range, on every engine, from one program.
+#[test]
+fn a_const_over_an_extern_is_a_state_constant_set_at_initialization() {
+    for engine in every_engine() {
+        let options = options(engine);
+        let mut kernel = build(EXTERN_LENGTH, &options);
+        let mut thousand = build(&literal(1000), &options);
+        assert_eq!(
+            trace(kernel.as_mut(), "lfsr", 0..256),
+            trace(thousand.as_mut(), "lfsr", 0..256),
+            "{engine}: the default, 1000"
+        );
+        let program = kernel.into_program();
+        let ledger = program.ledger().clone();
+        let before = ledger.programs();
+        let mut wide = with_length(&program, 4096);
+        let mut four_k = build(&literal(4096), &options);
+        let got = trace(wide.as_mut(), "lfsr", 0..4096);
+        assert_eq!(got, trace(four_k.as_mut(), "lfsr", 0..4096), "{engine}");
+        let mut seen: Vec<u64> = got.iter().map(Value::as_u64).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (0..4096).collect::<Vec<_>>(),
+            "{engine}: a permutation"
+        );
+        // Initialization compiled nothing: the kernel runs the program.
+        assert_eq!(ledger.programs(), before, "{engine}: nothing built");
+        assert_eq!(wide.program_id(), program.program_id(), "{engine}");
+    }
+}
+
+/// A kernel initialized again after its extern changed runs with the
+/// state for the new value.
+#[test]
+fn initializing_again_after_the_extern_changes_sets_the_new_state() {
+    for engine in every_engine() {
+        let options = options(engine);
+        let mut kernel = build(EXTERN_LENGTH, &options);
+        kernel.set_input("length", Value::U64(4096)).unwrap();
+        kernel.init().expect("initializes again");
+        let mut four_k = build(&literal(4096), &options);
+        assert_eq!(
+            trace(kernel.as_mut(), "lfsr", 0..512),
+            trace(four_k.as_mut(), "lfsr", 0..512),
+            "{engine}"
+        );
+    }
+}
+
+/// A value the node refuses fails initialization with the refusal the
+/// literal meets when the program is built, naming the node, the
+/// parameter and the value.
+#[test]
+fn a_refused_value_fails_initialization_in_the_literals_words() {
+    for engine in every_engine() {
+        let program = build(EXTERN_LENGTH, &options(engine)).into_program();
+        let mut kernel = program.create_uninitialized();
+        kernel.set_input("length", Value::U64(0)).unwrap();
+        match kernel.init() {
+            Err(KernelError::InitConstant {
+                node,
+                parameter,
+                value,
+                reason,
+            }) => {
+                assert_eq!(node, "shuffle", "{engine}");
+                assert_eq!(parameter, "size", "{engine}");
+                assert_eq!(value, Value::U64(0), "{engine}");
+                assert!(
+                    reason.starts_with("size must be at least 1"),
+                    "{engine}: {reason}"
+                );
+            }
+            other => panic!("{engine}: {other:?}"),
+        }
+        // A default the node refuses fails the build, which initializes.
+        let zero = EXTERN_LENGTH.replace("= 1000", "= 0");
+        let err = compile(&zero, &options(engine)).err().expect("refused");
+        assert!(
+            err.to_string()
+                .contains("bad constant shuffle: size must be at least 1"),
+            "{engine}: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("size took 0 when the kernel was initialized"),
+            "{engine}: {err}"
+        );
+    }
+}
+
+/// A value that changes while the kernel lives is still refused when
+/// the program is built, naming the lifecycle.
+#[test]
+fn a_per_cycle_value_is_refused_at_build_naming_its_lifecycle() {
+    for engine in every_engine() {
+        for (source, want) in [
+            (
+                "input cycle: u64\nlfsr := shuffle(cycle, size: cycle)\n",
+                "shuffle: size takes a value fixed for the kernel's life; `cycle` reads the \
+                 input `cycle`, which changes every cycle",
+            ),
+            (
+                "input cycle: u64\nextern length: u64 = 8\nlfsr := shuffle(cycle, size: length)\n",
+                "`length` reads the extern `length`, which a host may set at any time",
+            ),
+            (
+                "input cycle: u64\nm := cycle + 1\nlfsr := shuffle(cycle, size: m)\n",
+                "`m` reads `m`, which is not a const",
+            ),
+        ] {
+            let err = compile(source, &options(engine)).err().expect("refused");
+            assert!(err.to_string().contains(want), "{engine}: {err}");
+        }
+    }
+}
+
+/// Every build-only constant of the library refuses a value fixed only
+/// at initialization, saying why it has to be known when the program is
+/// built.
+#[test]
+fn a_build_only_constant_refuses_a_late_value() {
+    // Each node of the repository with a build-only constant, found by
+    // its declaration, is refused with the reason it declares.
+    let mut refused = Vec::new();
+    for sig in polydat::dsl::registry::registry() {
+        for p in sig.params {
+            let polydat::dsl::registry::ConstKind::Build(why) = p.const_kind else {
+                continue;
+            };
+            let ty = match p.slot_type {
+                polydat::ast::SlotType::ConstStr => ("str", format!("{:?}", p.example)),
+                polydat::ast::SlotType::ConstU64 => ("u64", "1".to_string()),
+                polydat::ast::SlotType::ConstF64 => ("f64", "1.0".to_string()),
+                _ => continue,
+            };
+            let source = format!(
+                "input cycle: u64\nextern e: {} = {}\nconst c := e\no := {}({}: c)\n",
+                ty.0, ty.1, sig.name, p.name
+            );
+            let err = compile(&source, &CompileOptions::default())
+                .err()
+                .unwrap_or_else(|| panic!("{}: {} took a late value\n{source}", sig.name, p.name));
+            let text = err.to_string();
+            assert!(
+                text.contains("takes a value known when the program is built")
+                    && text.contains(why),
+                "{}.{}: {text}",
+                sig.name,
+                p.name
+            );
+            refused.push(format!("{}.{}", sig.name, p.name));
+        }
+    }
+    assert!(
+        refused.contains(&"tile_render.program".to_string()),
+        "{refused:?}"
+    );
+}
+
+/// A `for` body whose constant parameter reads its tuple value builds,
+/// each activation over its own range, from one body program per
+/// engine: the activations compile nothing.
+#[test]
+fn a_for_body_runs_every_tuple_value_on_one_program() {
+    let source =
+        "input cycle: u64\nfor len in 1024, 4096, 1024 {\n    x := shuffle(cycle, size: len)\n}\n";
+    for engine in every_engine() {
+        let options = options(engine);
+        let mut root = build(source, &options);
+        let ledger = root.ledger().clone();
+        let mut stream = root.traverse(0).expect("opens");
+        let body = stream.body_program().expect("the body's program");
+        let before = ledger.programs();
+        for (index, size) in [1024u64, 4096, 1024].into_iter().enumerate() {
+            let mut act = stream.activation(index).expect("activates");
+            assert_eq!(act.kernel.program_id(), body.program_id(), "{engine}");
+            let mut want = build(&literal(size), &options);
+            let wanted = trace(want.as_mut(), "lfsr", 0..256);
+            // Two literal builds for the check, and none for the body.
+            assert_eq!(
+                trace(act.kernel.as_mut(), "x", 0..256),
+                wanted,
+                "{engine}: activation {index}"
+            );
+        }
+        assert_eq!(ledger.programs(), before, "{engine}: no program per value");
+        stream = root.traverse(0).expect("opens again");
+        while let Some(mut act) = stream.advance().expect("activates") {
+            act.kernel.put_coordinates(&[3]);
+            let _ = act.kernel.pull("x");
+        }
+        assert_eq!(ledger.programs(), before, "{engine}");
+    }
+}
+
+/// A tile projection body whose constant parameter reads its element
+/// renders each element with the state for it, on every engine.
+#[test]
+fn a_tile_projection_body_takes_each_elements_state() {
+    let source = "input cycle: u64\ntile t : text := \"@for len in [1024, 4096] { ${shuffle(cycle, size: len)} }\"\n";
+    for engine in every_engine() {
+        let options = options(engine);
+        let mut tile = build(source, &options);
+        let mut small = build(&literal(1024), &options);
+        let mut large = build(&literal(4096), &options);
+        for cycle in 0..64 {
+            tile.put_coordinates(&[cycle]);
+            small.put_coordinates(&[cycle]);
+            large.put_coordinates(&[cycle]);
+            let want = format!(
+                "{}{}",
+                small.pull("lfsr").as_u64(),
+                large.pull("lfsr").as_u64()
+            );
+            assert_eq!(
+                tile.pull("t"),
+                Value::Str(want.into()),
+                "{engine} at {cycle}"
+            );
+        }
+    }
+}
+
+/// A child bound under a parent takes the parent's value into the
+/// extern its const reads, and its state is set for it when the binder
+/// initializes it, on every engine.
+#[test]
+fn a_child_bound_under_a_parent_takes_the_parents_value() {
+    for engine in every_engine() {
+        let options = options(engine);
+        let parent = build(
+            "input cycle: u64\nextern length: u64 = 4096\nshown := length\n",
+            &options,
+        );
+        let child = build(EXTERN_LENGTH, &options).into_program();
+        let mut bound = polydat::kernel::bind_under(parent.as_ref(), child, &[])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut four_k = build(&literal(4096), &options);
+        assert_eq!(
+            trace(bound.as_mut(), "lfsr", 0..256),
+            trace(four_k.as_mut(), "lfsr", 0..256),
+            "{engine}"
+        );
+    }
+}
+
+/// A late constant takes the value its const holds, from the const's one
+/// evaluation at initialization: a const that reads a nondeterministic
+/// node gives the node the reading the const took, not a reading of its
+/// own, on every engine, and initializing again gives both the next
+/// reading.
+#[test]
+fn a_late_constant_takes_the_reading_its_nondeterministic_const_took() {
+    let source = "input cycle: u64\nextern e: u64 = 0\n\
+                  const n := e + random_range(1, 1000000000)\n\
+                  x := const_u64(n)\nk := n\n";
+    for engine in every_engine() {
+        let mut kernel = build(source, &options(engine));
+        for round in 0..3 {
+            if round > 0 {
+                kernel.init().expect("initializes again");
+            }
+            kernel.put_coordinates(&[round]);
+            assert_eq!(
+                kernel.pull("x"),
+                kernel.pull("k"),
+                "{engine}: round {round}"
+            );
+        }
+    }
+}
+
+/// A const whose expression gives `None` falls back to the enclosing
+/// scope's value of its name (none_semantics.md, "Conditional-shadow
+/// semantics for `const`"), and a late constant over it takes that
+/// value, as every other reader of the const does, on every engine
+/// that carries a `None`.
+#[test]
+fn a_late_constant_over_a_none_const_takes_the_enclosing_scopes_value() {
+    // Alone, the child's `n` is 4096; under the parent, `gate` is 0, the
+    // quotient has no value, and `n` is the parent's 1024.
+    let parent_src = "input cycle: u64\nconst gate := 0\nconst n := 1024\n";
+    let child_src = "input cycle: u64\nextern gate: u64 = 1\nconst n := 4096 / gate\n\
+                     lfsr := shuffle(cycle, size: n)\nshown := n\n";
+    for engine in every_engine() {
+        // Pure native carries no `None`, so a const with none is refused
+        // there (engines.md §8).
+        if matches!(engine, Engine::PureNative(_)) {
+            continue;
+        }
+        let options = options(engine);
+        let parent = build(parent_src, &options);
+        let child = build(child_src, &options).into_program();
+        let mut bound = polydat::kernel::bind_under(parent.as_ref(), child, &[])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(bound.pull("shown"), Value::U64(1024), "{engine}");
+        let mut small = build(&literal(1024), &options);
+        assert_eq!(
+            trace(bound.as_mut(), "lfsr", 0..256),
+            trace(small.as_mut(), "lfsr", 0..256),
+            "{engine}"
+        );
+    }
+}
+
+/// The provenance `Auto` selects counts the inputs a per-cycle read can
+/// see change (engines.md §5): an extern only its own output reads, an
+/// extern only a const's initialization reads, and the slots a late
+/// constant's initialization writes leave the choice the literal program
+/// gets, so they cost a read nothing.
+#[test]
+fn inputs_no_read_sees_change_leave_the_selected_provenance_alone() {
+    use polydat::Provenance;
+    let mut engines = vec![Engine::Closures(Provenance::Auto)];
+    if cfg!(feature = "jit") {
+        engines.push(Engine::Native(Provenance::Auto));
+        engines.push(Engine::PureNative(Provenance::Auto));
+    }
+    let literal = "input cycle: u64\no := div(cycle, 7)\n";
+    let others = [
+        "input cycle: u64\nextern x1: u64 = 1\nextern x2: u64 = 2\no := div(cycle, 7)\n",
+        "input cycle: u64\nextern e: u64 = 7\nconst k := e\nq := k\no := div(cycle, 7)\n",
+        "input cycle: u64\nextern e: u64 = 7\nconst k := e\no := div(cycle, k)\n",
+    ];
+    for engine in engines {
+        let want = build(literal, &options(engine)).engine();
+        for source in others {
+            assert_eq!(
+                build(source, &options(engine)).engine(),
+                want,
+                "{engine}\n{source}"
+            );
+        }
+        // An extern another node reads still counts.
+        let read = "input cycle: u64\nextern x: u64 = 1\no := div(cycle + x, 7)\n";
+        assert_ne!(build(read, &options(engine)).engine(), want, "{engine}");
+    }
+}
+
+/// A side channel downstream of a late constant sees the node's answer
+/// for the value the kernel holds, never one for a stand-in: nothing a
+/// late constant feeds is folded or run when the program is built.
+#[cfg(feature = "cli")]
+#[test]
+fn a_side_channel_downstream_of_a_late_constant_sees_only_its_value() {
+    let source = "input cycle: u64\nextern length: u64 = 1000\nconst n := length\n\
+                  x := shuffle(5, size: n)\ny := inspect(x)\n";
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("late_constants");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("inspect.polydat");
+    std::fs::write(&path, source).unwrap();
+    let mut want = build(
+        "input cycle: u64\nx := shuffle(5, size: 4096)\n",
+        &CompileOptions::default(),
+    );
+    let want = format!("[inspect:inspect] U64({})", want.pull("x").as_u64());
+    for engine in ["interpreter", "closures", "native", "pure-native"] {
+        if !cfg!(feature = "jit") && engine.contains("native") {
+            continue;
+        }
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_polydat"))
+            .args([
+                "run",
+                &path.display().to_string(),
+                "--cycles",
+                "3",
+                "--engine",
+                engine,
+                "--emit-outputs",
+                "y",
+                "length=4096",
+            ])
+            .output()
+            .expect("polydat runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{engine}: {stderr}");
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("[inspect"))
+            .collect();
+        assert!(!lines.is_empty(), "{engine}: {stderr}");
+        assert!(
+            lines.iter().all(|l| *l == want),
+            "{engine}: {lines:?}, want {want}"
+        );
+    }
+}
+
+/// `length=4096` on the command line changes the permutation's range,
+/// as the literal does.
+#[cfg(feature = "cli")]
+#[test]
+fn the_command_line_value_reaches_the_node() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("late_constants");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |name: &str, source: &str, extra: &[&str]| {
+        let path = dir.join(name);
+        std::fs::write(&path, source).unwrap();
+        let mut args = vec![
+            "run".to_string(),
+            path.display().to_string(),
+            "--cycles".into(),
+            "64".into(),
+            "--emit".into(),
+            "jsonl".into(),
+            "--emit-outputs".into(),
+            "lfsr".into(),
+        ];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_polydat"))
+            .args(&args)
+            .output()
+            .expect("polydat runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let assigned = run("extern.polydat", EXTERN_LENGTH, &["length=4096"]);
+    let written = run("literal.polydat", &literal(4096), &[]);
+    let default = run("extern.polydat", EXTERN_LENGTH, &[]);
+    assert_eq!(assigned, written);
+    assert_ne!(assigned, default);
+}
+
+/// The literal a program writes for `c`.
+#[cfg(feature = "jit")]
+fn literal_of(c: &polydat::dsl::factory::ConstArg) -> Option<String> {
+    use polydat::dsl::factory::ConstArg;
+    Some(match c {
+        ConstArg::Int(v) => v.to_string(),
+        ConstArg::Float(x) if x.is_finite() => format!("{x:?}"),
+        ConstArg::Str(s) if !s.contains(['"', '\\', '{']) => format!("\"{s}\""),
+        ConstArg::Bool(b) => b.to_string(),
+        _ => return None,
+    })
+}
+
+/// A value of `slot` the parameter's example gives, or one of a few a
+/// node commonly takes.
+#[cfg(feature = "jit")]
+fn candidates(p: &polydat::dsl::registry::ParamSpec) -> Vec<polydat::dsl::factory::ConstArg> {
+    use polydat::dsl::factory::ConstArg;
+    let mut out = Vec::new();
+    if let Ok(v) = p.example.parse::<u64>() {
+        out.push(ConstArg::Int(v));
+    } else if let Ok(x) = p.example.parse::<f64>() {
+        out.push(ConstArg::Float(x));
+    } else if let Some(s) = p
+        .example
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+    {
+        out.push(ConstArg::Str(s.to_string()));
+    } else if p.example == "true" || p.example == "false" {
+        out.push(ConstArg::Bool(p.example == "true"));
+    }
+    out.extend([
+        ConstArg::Int(3),
+        ConstArg::Int(16),
+        ConstArg::Int(1),
+        ConstArg::Float(0.25),
+        ConstArg::Float(2.0),
+        ConstArg::Str("a".to_string()),
+        ConstArg::Str("1:0.5;2:0.5".to_string()),
+        ConstArg::Bool(true),
+    ]);
+    out.retain(|c| c.fits(p.slot_type));
+    out
+}
+
+/// For every node of the library whose literal call runs in native code,
+/// its native lowering embedding its constants or its kit closing over
+/// them, a value fixed only at initialization for each of its state
+/// constants builds, answers as the literal does, and stays in native
+/// code on native and pure native: no state constant's late value falls
+/// out of native code or is refused.
+#[cfg(feature = "jit")]
+#[test]
+fn every_native_lowering_keeps_a_late_state_constant_native() {
+    use polydat::ast::{PortType, SlotType};
+    use polydat::compile::assembly::WireRef;
+    use polydat::dsl::factory::{BuildContext, build_node};
+    use polydat::dsl::registry::{Arity, ConstKind};
+    use polydat::{Provenance, RegionKind};
+    let scalar = |s: SlotType| {
+        matches!(
+            s,
+            SlotType::ConstU64 | SlotType::ConstF64 | SlotType::ConstStr | SlotType::ConstBool
+        )
+    };
+    let mut failures = Vec::new();
+    let mut checked = 0usize;
+    for sig in polydat::dsl::registry::registry() {
+        if !matches!(sig.arity, Arity::Fixed) || sig.params.is_empty() {
+            continue;
+        }
+        if sig
+            .params
+            .iter()
+            .any(|p| p.slot_type.is_const() && !scalar(p.slot_type))
+        {
+            continue;
+        }
+        let consts: Vec<_> = sig
+            .params
+            .iter()
+            .filter(|p| p.slot_type.is_const())
+            .collect();
+        if consts.is_empty() {
+            continue;
+        }
+        // The node's wire types, read from a build with u64 wires.
+        let wire_count = sig.params.iter().filter(|p| p.slot_type.is_wire()).count();
+        let wires: Vec<WireRef> = (0..wire_count)
+            .map(|i| WireRef::input(format!("w{i}")))
+            .collect();
+        let mut chosen = Vec::new();
+        let mut node = None;
+        'search: for k in 0..8 {
+            chosen = consts
+                .iter()
+                .map(|p| {
+                    let c = candidates(p);
+                    c.get(k).or(c.last()).cloned()
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            if chosen.len() != consts.len() {
+                break;
+            }
+            for wire_ty in [PortType::U64, PortType::F64] {
+                // A node that reads a resource at construction (a data
+                // file) panics on a made-up constant: it is not one
+                // this walk can build.
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build_node(
+                        &BuildContext::default(),
+                        sig.name,
+                        &wires,
+                        &vec![wire_ty; wire_count],
+                        &chosen,
+                    )
+                }));
+                if let Ok(Ok(n)) = built {
+                    node = Some(n);
+                    break 'search;
+                }
+            }
+        }
+        let Some(node) = node else { continue };
+        let ports: Vec<PortType> = node.meta().wire_inputs().iter().map(|p| p.typ).collect();
+        let keyword = |t: PortType| match t {
+            PortType::Dyn => PortType::U64.to_keyword(),
+            other => other.to_keyword(),
+        };
+        let default_of = |t: PortType| match t {
+            PortType::F64 | PortType::F32 => Some("0.5"),
+            PortType::Bool => Some("true"),
+            PortType::Str => Some("\"a\""),
+            PortType::U64 | PortType::U32 | PortType::U16 | PortType::U8 | PortType::Dyn => {
+                Some("7")
+            }
+            PortType::I64 | PortType::I32 | PortType::I16 | PortType::I8 => Some("7"),
+            _ => None,
+        };
+        let Some(defaults) = ports
+            .iter()
+            .map(|t| default_of(*t))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(literals) = chosen.iter().map(literal_of).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let source = |late: Option<usize>| -> String {
+            let mut text = String::from("input cycle: u64\n");
+            let mut args = Vec::new();
+            let mut w = 0;
+            let mut c = 0;
+            for p in sig.params {
+                if p.slot_type.is_wire() {
+                    let ty = ports.get(w).copied().unwrap_or(PortType::U64);
+                    if matches!(ty, PortType::U64 | PortType::Dyn) && w == 0 {
+                        args.push(format!("{}: cycle", p.name));
+                    } else {
+                        text.push_str(&format!("extern w{w}: {} = {}\n", keyword(ty), defaults[w]));
+                        args.push(format!("{}: w{w}", p.name));
+                    }
+                    w += 1;
+                } else {
+                    if late == Some(c) {
+                        let ty = match chosen[c] {
+                            polydat::dsl::factory::ConstArg::Int(_) => "u64",
+                            polydat::dsl::factory::ConstArg::Float(_) => "f64",
+                            polydat::dsl::factory::ConstArg::Bool(_) => "bool",
+                            _ => "str",
+                        };
+                        text.push_str(&format!("extern e: {ty} = {}\nconst k := e\n", literals[c]));
+                        args.push(format!("{}: k", p.name));
+                    } else {
+                        args.push(format!("{}: {}", p.name, literals[c]));
+                    }
+                    c += 1;
+                }
+            }
+            text.push_str(&format!("o := {}({})\n", sig.name, args.join(", ")));
+            text
+        };
+        let literal_source = source(None);
+        for engine in [
+            Engine::Native(Provenance::Auto),
+            Engine::PureNative(Provenance::Auto),
+        ] {
+            let Ok(mut lit) = compile(&literal_source, &options(engine)) else {
+                continue;
+            };
+            let native = |k: &dyn Kernel| {
+                k.regions()
+                    .region_of_output("o")
+                    .is_some_and(|(_, r)| r.kind == RegionKind::NativeSegment)
+            };
+            if !native(lit.as_ref()) {
+                continue;
+            }
+            for (c, p) in consts.iter().enumerate() {
+                if matches!(p.const_kind, ConstKind::Build(_)) {
+                    continue;
+                }
+                checked += 1;
+                let late_source = source(Some(c));
+                let mut late = match compile(&late_source, &options(engine)) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        failures.push(format!("{} {}.{}: refused: {e}", engine, sig.name, p.name));
+                        continue;
+                    }
+                };
+                if !native(late.as_ref()) {
+                    failures.push(format!(
+                        "{} {}.{}: left native code\n{late_source}",
+                        engine, sig.name, p.name
+                    ));
+                }
+                // A nondeterministic node answers differently on every
+                // build; its placement is what is checked.
+                if matches!(node.purity(), polydat::ast::Purity::Nondeterministic { .. }) {
+                    continue;
+                }
+                for cycle in [0u64, 1, 7, 1000] {
+                    // A node that refuses the input (an assertion) fails
+                    // both reads alike.
+                    let read = |k: &mut Box<dyn Kernel>| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            k.put_coordinates(&[cycle]);
+                            k.pull("o")
+                        }))
+                        .ok()
+                    };
+                    let (a, b) = (read(&mut lit), read(&mut late));
+                    if a != b {
+                        failures.push(format!(
+                            "{} {}.{} at {cycle}: literal {a:?}, late {b:?}",
+                            engine, sig.name, p.name
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 20, "only {checked} constants checked");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

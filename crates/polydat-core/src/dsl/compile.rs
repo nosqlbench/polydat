@@ -315,7 +315,9 @@ pub fn compile_ast(
     source: &str,
     options: &CompileOptions,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    compile_ast_with_log(ast, source, options, None)
+    let mut kernel = compile_ast_with_log(ast, source, options, None)?;
+    super::late::initialized(kernel.as_mut())?;
+    Ok(kernel)
 }
 
 /// [`compile_ast`], recording the compile's events in `log`.
@@ -325,7 +327,9 @@ pub fn compile_ast_logged(
     options: &CompileOptions,
     log: &mut super::events::CompileEventLog,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
-    compile_ast_with_log(ast, source, options, Some(log))
+    let mut kernel = compile_ast_with_log(ast, source, options, Some(log))?;
+    super::late::initialized(kernel.as_mut())?;
+    Ok(kernel)
 }
 
 /// [`compile`] returning the interpreter's concrete kernel.
@@ -350,7 +354,9 @@ pub fn compile_interpreter(
     source: &str,
     options: &CompileOptions,
 ) -> Result<PolydatKernel, crate::KernelError> {
-    compile_interpreter_with_log(source, options, None)
+    let mut kernel = compile_interpreter_with_log(source, options, None)?;
+    super::late::initialized(&mut kernel)?;
+    Ok(kernel)
 }
 
 /// [`compile_interpreter`], recording the compile's events in `log`.
@@ -359,7 +365,9 @@ pub fn compile_interpreter_logged(
     options: &CompileOptions,
     log: &mut super::events::CompileEventLog,
 ) -> Result<PolydatKernel, crate::KernelError> {
-    compile_interpreter_with_log(source, options, Some(log))
+    let mut kernel = compile_interpreter_with_log(source, options, Some(log))?;
+    super::late::initialized(&mut kernel)?;
+    Ok(kernel)
 }
 
 /// [`compile_interpreter`] from a parsed, possibly transformed,
@@ -370,7 +378,9 @@ pub fn compile_interpreter_ast(
     source: &str,
     options: &CompileOptions,
 ) -> Result<PolydatKernel, crate::KernelError> {
-    compile_interpreter_ast_with_log(ast, source, options, None)
+    let mut kernel = compile_interpreter_ast_with_log(ast, source, options, None)?;
+    super::late::initialized(&mut kernel)?;
+    Ok(kernel)
 }
 
 /// [`compile_interpreter_ast`], recording the compile's events in `log`.
@@ -380,7 +390,9 @@ pub fn compile_interpreter_ast_logged(
     options: &CompileOptions,
     log: &mut super::events::CompileEventLog,
 ) -> Result<PolydatKernel, crate::KernelError> {
-    compile_interpreter_ast_with_log(ast, source, options, Some(log))
+    let mut kernel = compile_interpreter_ast_with_log(ast, source, options, Some(log))?;
+    super::late::initialized(&mut kernel)?;
+    Ok(kernel)
 }
 
 /// Parse Polydat source into the program tree, the form every
@@ -791,7 +803,10 @@ pub(crate) fn compile_interpreter_ast_with_log(
     let cones = options.interpreter_cones()?;
     let mut prepared = Prepared::new(source, ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
-    compiler.compile_interpreter(ast, filter, log, cones)
+    compiler.late_ok = true;
+    let mut kernel = compiler.compile_interpreter(ast, filter, log, cones)?;
+    compiler.mark_late(&mut kernel);
+    Ok(kernel)
 }
 
 /// Record one event per pragma in `set`: `PragmaAcknowledged`
@@ -2212,6 +2227,24 @@ pub(super) struct Compiler {
     /// The `extern` names of the scope being assembled, so a refusal of
     /// a constant that reads one can say what it reads.
     pub(super) scope_externs: HashSet<String>,
+    /// The externs of the scope declared with no default
+    /// ([`InputKind::IterationExtern`](crate::kernel::InputKind::IterationExtern)):
+    /// written by a binder or a traversal before the kernel is
+    /// initialized and fixed for its life, so a constant parameter may
+    /// read one directly (polydat_grammar.md §8).
+    pub(super) fixed_externs: HashSet<String>,
+    /// The nodes whose state constants are fixed only at
+    /// initialization, met so far: what the kernel's initialization
+    /// sets before anything reads them (polydat_grammar.md §8).
+    pub(super) state_sites: Vec<crate::kernel::late::StateSite>,
+    /// Whether a constant fixed only at initialization can be taken:
+    /// true where an entry point that builds and initializes a kernel
+    /// lowers the program, false for an assembler handed to a host.
+    pub(super) late_ok: bool,
+    /// The engine the program is being built for, once the build has
+    /// named it: whether a late state constant's node carries its native
+    /// constants in slots (`library::late::native_constants`).
+    pub(super) target_engine: Option<crate::Engine>,
     /// Whether this compiles a body of another scope (a `for` body, a
     /// tile's projection body, a generator probed for its type), whose
     /// names are its parent's or refused, rather than a program, whose
@@ -2463,6 +2496,10 @@ impl Compiler {
         fresh.template = self.template;
         fresh.nested = self.nested;
         fresh.type_aliases = self.type_aliases.clone();
+        // A compile assembled again meets its late constants again as
+        // it lowers.
+        fresh.late_ok = self.late_ok;
+        fresh.target_engine = self.target_engine;
         fresh
     }
 
@@ -2515,6 +2552,10 @@ impl Compiler {
             template: false,
             const_exprs: std::collections::HashMap::new(),
             scope_externs: HashSet::new(),
+            fixed_externs: HashSet::new(),
+            state_sites: Vec::new(),
+            late_ok: false,
+            target_engine: None,
             nested: false,
             type_aliases: std::collections::HashMap::new(),
             records: std::collections::HashMap::new(),
@@ -3126,6 +3167,7 @@ impl Compiler {
         log: Option<&mut super::events::CompileEventLog>,
         cones: crate::JitMode,
     ) -> Result<PolydatKernel, crate::KernelError> {
+        self.target_engine = Some(crate::Engine::Interpreter(cones));
         let (mut kernel, parent) = compile_file_with(self, file, filter, log, |mut asm, log| {
             asm.set_jit_mode(cones);
             asm.build_interpreter(log).map_err(crate::KernelError::from)
@@ -3303,7 +3345,8 @@ impl Compiler {
             for pragma in super::pragmas::declared_in(&f.body) {
                 self.pending_events.push(pragma_event(&pragma));
             }
-            let child_kernel = child_compiler
+            child_compiler.late_ok = true;
+            let mut child_kernel = child_compiler
                 .compile_interpreter(&child, None, None, crate::JitMode::Auto)
                 .map_err(|e| {
                     format!(
@@ -3330,6 +3373,10 @@ impl Compiler {
                 resources: self.resources.clone(),
                 folds: child_compiler.folds.clone(),
             };
+            // A state constant the body's tuple values fix is set in each
+            // activation's slots when it is initialized; the program is
+            // one (for_traversal.md §5.1).
+            child_compiler.mark_late(&mut child_kernel);
             out.push(Traversal {
                 span: f.span,
                 source_text: f.source.to_text(),
@@ -3403,7 +3450,10 @@ impl Compiler {
         compiler.folds = body.folds.clone();
         compiler.template = true;
         compiler.nested = true;
-        compile_file_on_engine(&mut compiler, &body.file, None, engine, None)
+        compiler.late_ok = true;
+        let mut kernel = compile_file_on_engine(&mut compiler, &body.file, None, engine, None)?;
+        compiler.mark_late(kernel.as_mut());
+        Ok(kernel)
     }
 
     /// Lower one statement of the parent program, the statement at
@@ -3674,6 +3724,14 @@ impl Compiler {
                 _ => None,
             })
             .collect();
+        self.fixed_externs = file
+            .statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Statement::ExternPort(p) if p.default.is_none() => Some(p.name.clone()),
+                _ => None,
+            })
+            .collect();
         // First pass: collect explicit `input` declarations, dedup by name.
         for stmt in &file.statements {
             if let Statement::InputDecl(d) = stmt
@@ -3925,7 +3983,9 @@ fn compile_with_log(
             statements: ast.statements.len(),
         });
     }
-    compile_ast_with_log(&ast, source, options, log)
+    let mut kernel = compile_ast_with_log(&ast, source, options, log)?;
+    super::late::initialized(kernel.as_mut())?;
+    Ok(kernel)
 }
 
 /// The one path from a parsed file to a kernel of any engine: the
@@ -3943,7 +4003,10 @@ pub(crate) fn compile_ast_with_log(
     let engine = options.engine_or_default();
     let mut prepared = Prepared::new(source, ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
-    compile_file_on_engine(compiler, ast, filter, engine, log)
+    compiler.late_ok = true;
+    let mut kernel = compile_file_on_engine(compiler, ast, filter, engine, log)?;
+    compiler.mark_late(kernel.as_mut());
+    Ok(kernel)
 }
 
 /// [`compile_ast`] for a template, a module image whose inputs a binder
@@ -3959,7 +4022,10 @@ pub(crate) fn compile_template(
     let mut prepared = Prepared::new("", ast, options, log.as_deref_mut());
     let (compiler, filter) = prepared.parts();
     compiler.template = true;
-    compile_file_on_engine(compiler, ast, filter, engine, log)
+    compiler.late_ok = true;
+    let mut kernel = compile_file_on_engine(compiler, ast, filter, engine, log)?;
+    compiler.mark_late(kernel.as_mut());
+    Ok(kernel)
 }
 
 /// Everything an entry point sets up before a program assembles: the
@@ -4146,6 +4212,12 @@ fn compile_file_with<K: Built>(
             log.push(e);
         }
     }
+    // A program with a state constant fixed only at initialization is
+    // built without initializing it: its kernels set those values before
+    // they evaluate any const (polydat_grammar.md §8).
+    if !compiler.state_sites.is_empty() {
+        asm.template = true;
+    }
     let mut built = build(asm, log.as_deref_mut())?;
     let kernel: &mut dyn crate::Kernel = built.kernel();
     if !for_stmts.is_empty() || !producers.is_empty() {
@@ -4235,6 +4307,7 @@ pub(super) fn compile_file_on_engine(
     engine: crate::Engine,
     log: Option<&mut super::events::CompileEventLog>,
 ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
+    compiler.target_engine = Some(engine);
     if let crate::Engine::Interpreter(cones) = engine {
         return compiler
             .compile_interpreter(file, filter, log, cones)

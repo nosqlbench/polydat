@@ -1384,6 +1384,9 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
     };
     let meta = node.meta();
     let named = match meta.name.as_str() {
+        // A node whose state constants arrive at initialization is
+        // never classified by its name (`classify_node`).
+        _ if node.late_template().is_some() => classify_node(node),
         // The string producers with a lowering that writes straight
         // into the step's entry (compiled_handles.md §6).
         "__u64_to_string" => JitOp::U64ToStr { scratch_base: 0 },
@@ -1497,6 +1500,18 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
 /// bit representation. Cranelift `bitcast` converts between i64/f64.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitOp {
+    /// `op` with each of its constants read from a slot, the `k`th from
+    /// the step's input `base + k`, where `op` itself embeds the
+    /// constant as an immediate: the lowering of a node whose state
+    /// constants take a value only when the kernel is initialized
+    /// (polydat_grammar.md §8). `op` is one [`late_slot_capable`]
+    /// accepts.
+    Late {
+        /// The lowering the constants' values take.
+        op: Box<JitOp>,
+        /// The step input that carries the first constant.
+        base: usize,
+    },
     // --- u64 integer ops ---
     /// `output[i] = input[i]` for every slot the port spans  (identity / copy)
     Identity,
@@ -1884,11 +1899,117 @@ pub enum JitOp {
 
 // ── Node classification ────────────────────────────────────
 
+/// Whether `op`'s emission can read each of its constants from a slot
+/// in place of the immediate it bakes: the lowerings that embed a
+/// constant as data (a size, a polynomial, a bound, a table's pointer
+/// and length, round keys, a scale factor), which a node's late state
+/// constants take ([`JitOp::Late`]). A lowering whose code depends on a
+/// constant's value, an instruction's encoding (`RegShuffleConst`) or
+/// a list's length (`MixedRadixConst`), is not among them.
+pub fn late_slot_capable(op: &JitOp) -> bool {
+    matches!(
+        op,
+        JitOp::AddConst(_)
+            | JitOp::MulConst(_)
+            | JitOp::DivConst(_)
+            | JitOp::ModConst(_)
+            | JitOp::ClampConst(..)
+            | JitOp::ClampI64Const(..)
+            | JitOp::CoinFlipConst(_)
+            | JitOp::UnfairCoinConst(_)
+            | JitOp::ChanceConst(_)
+            | JitOp::ShuffleConst(..)
+            | JitOp::ClampF64Const(..)
+            | JitOp::LerpConst(..)
+            | JitOp::ScaleRangeConst(..)
+            | JitOp::QuantizeConst(_)
+            | JitOp::LutSampleConst(..)
+            | JitOp::DiscretizeConst(..)
+            | JitOp::WeightedPickConst(..)
+            | JitOp::InRangeCheck(..)
+            | JitOp::ConstU64(_)
+            | JitOp::ConstF64(_)
+            | JitOp::HashRangeConst(_)
+            | JitOp::HashIntervalConst(..)
+            | JitOp::InvLerpConst(..)
+            | JitOp::RemapConst(..)
+            | JitOp::EpochOffsetConst(_)
+            | JitOp::EpochScaleConst(_)
+            | JitOp::Perlin1dConst(..)
+            | JitOp::Perlin2dConst(..)
+            | JitOp::Simplex2dConst(..)
+            | JitOp::FractalNoise1dConst(..)
+            | JitOp::FractalNoise2dConst(..)
+            | JitOp::CycleWalkConst(..)
+            | JitOp::BlendConst(_)
+            | JitOp::LfsrStepConst(_)
+            | JitOp::PcgConst(..)
+            | JitOp::PcgStreamConst(_)
+            | JitOp::NOfConst(..)
+    )
+}
+
+/// Whether `node`, built from placeholders for state constants that
+/// arrive at initialization, lowers to native code that reads its
+/// constants from slots ([`late_slot_capable`]).
+pub fn late_slot_form(node: &dyn PolydatNode) -> bool {
+    late_slot_capable(&classify_node(node))
+}
+
+/// Where a step's constants come from: the immediates its `JitOp`
+/// holds, or, for a [`JitOp::Late`] step, the slots of its inputs from
+/// `base` on.
+#[derive(Clone, Copy)]
+struct Operands<'a> {
+    late: Option<(&'a [usize], usize)>,
+    buffer: ir::Value,
+}
+
+impl Operands<'_> {
+    /// Constant `k` as a word: its slot, or the immediate `v`.
+    fn int(self, builder: &mut FunctionBuilder, k: usize, v: u64) -> ir::Value {
+        match self.late {
+            Some((slots, base)) => load_slot(builder, self.buffer, slots[base + k]),
+            None => builder.ins().iconst(types::I64, v as i64),
+        }
+    }
+
+    /// Constant `k` as an `f64`: its slot, or the immediate of `bits`.
+    fn float(self, builder: &mut FunctionBuilder, k: usize, bits: u64) -> ir::Value {
+        match self.late {
+            Some((slots, base)) => load_slot_f64(builder, self.buffer, slots[base + k]),
+            None => builder.ins().f64const(f64::from_bits(bits)),
+        }
+    }
+
+    fn is_late(self) -> bool {
+        self.late.is_some()
+    }
+}
+
 /// Classify a Polydat node into a JIT-able operation.
 ///
 /// Uses `jit_constants()` to extract assembly-time constants
 /// directly from the node — no probing hacks needed.
 pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
+    // A node whose state constants arrive at initialization: the
+    // lowering its placeholder-built node takes, with every constant
+    // read from the slot of the `const` the kernel captured it in. A
+    // lowering that cannot read its constants so leaves the node to
+    // its closure. Never classified by its name alone.
+    if let Some((template, base)) = node.late_template() {
+        let carried = node.meta().wire_inputs().len().saturating_sub(base);
+        let op = classify_node(template);
+        return if carried > 0 && carried == template.jit_constants().len() && late_slot_capable(&op)
+        {
+            JitOp::Late {
+                op: Box::new(op),
+                base,
+            }
+        } else {
+            JitOp::Fallback
+        };
+    }
     if let Some(op) = conversion_op(node) {
         return op;
     }
@@ -3539,7 +3660,25 @@ fn compile_jit_module(
                         let inst = store_slot(&mut builder, buffer_ptr, t, idx);
                         (inst, builder.func.dfg.num_insts())
                     });
+                    // A late step's constants are its inputs from `base` on.
+                    let (jit_op, ops) = match jit_op {
+                        JitOp::Late { op, base } => (
+                            &**op,
+                            Operands {
+                                late: Some((input_slots.as_slice(), *base)),
+                                buffer: buffer_ptr,
+                            },
+                        ),
+                        other => (
+                            other,
+                            Operands {
+                                late: None,
+                                buffer: buffer_ptr,
+                            },
+                        ),
+                    };
                     match jit_op {
+                        JitOp::Late { .. } => unreachable!("a late step holds one lowering"),
                         JitOp::Identity => {
                             // A copy of every slot the port spans: one for a
                             // carrier or handle, two for a 128-bit immediate.
@@ -3550,13 +3689,13 @@ fn compile_jit_module(
                         }
                         JitOp::AddConst(c) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let c_val = builder.ins().iconst(types::I64, *c as i64);
+                            let c_val = ops.int(&mut builder, 0, *c);
                             let result = builder.ins().iadd(val, c_val);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::MulConst(c) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let c_val = builder.ins().iconst(types::I64, *c as i64);
+                            let c_val = ops.int(&mut builder, 0, *c);
                             let result = builder.ins().imul(val, c_val);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
@@ -3565,13 +3704,15 @@ fn compile_jit_module(
                             // constant fails at every evaluation as it does.
                             let is_div = matches!(jit_op, JitOp::DivConst(_));
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            if *c == 0 {
+                            if *c == 0 && !ops.is_late() {
                                 let kind =
                                     builder.ins().iconst(types::I64, if is_div { 0 } else { 1 });
                                 let _ = builder.ins().call(div_zero_fail_ref, &[kind]);
                                 store_slot(&mut builder, buffer_ptr, output_slots[0], val);
                             } else {
-                                let c_val = builder.ins().iconst(types::I64, *c as i64);
+                                // A late divisor is one the node accepted
+                                // when the kernel was initialized: not 0.
+                                let c_val = ops.int(&mut builder, 0, *c);
                                 let result = if is_div {
                                     builder.ins().udiv(val, c_val)
                                 } else {
@@ -3582,8 +3723,8 @@ fn compile_jit_module(
                         }
                         JitOp::ClampI64Const(min, max) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let min_val = builder.ins().iconst(types::I64, *min as i64);
-                            let max_val = builder.ins().iconst(types::I64, *max as i64);
+                            let min_val = ops.int(&mut builder, 0, *min);
+                            let max_val = ops.int(&mut builder, 1, *max);
                             let clamped_lo = builder.ins().smax(val, min_val);
                             let clamped = builder.ins().smin(clamped_lo, max_val);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], clamped);
@@ -3595,8 +3736,8 @@ fn compile_jit_module(
                         }
                         JitOp::ClampConst(min, max) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let min_val = builder.ins().iconst(types::I64, *min as i64);
-                            let max_val = builder.ins().iconst(types::I64, *max as i64);
+                            let min_val = ops.int(&mut builder, 0, *min);
+                            let max_val = ops.int(&mut builder, 1, *max);
                             let clamped_lo = builder.ins().umax(val, min_val);
                             let clamped = builder.ins().umin(clamped_lo, max_val);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], clamped);
@@ -3682,7 +3823,7 @@ fn compile_jit_module(
                         }
                         JitOp::CoinFlipConst(threshold) => {
                             let x = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let thr = builder.ins().iconst(types::I64, *threshold as i64);
+                            let thr = ops.int(&mut builder, 0, *threshold);
                             let cmp =
                                 builder
                                     .ins()
@@ -3716,7 +3857,7 @@ fn compile_jit_module(
                             let fval = builder.ins().fcvt_from_uint(types::F64, h);
                             let max_f = builder.ins().f64const(u64::MAX as f64);
                             let unit = builder.ins().fdiv(fval, max_f);
-                            let p_f = builder.ins().f64const(f64::from_bits(*p_bits));
+                            let p_f = ops.float(&mut builder, 0, *p_bits);
                             let cmp =
                                 builder
                                     .ins()
@@ -3750,7 +3891,7 @@ fn compile_jit_module(
                             let fval = builder.ins().fcvt_from_uint(types::F64, h);
                             let max_f = builder.ins().f64const(u64::MAX as f64);
                             let unit = builder.ins().fdiv(fval, max_f);
-                            let p_f = builder.ins().f64const(f64::from_bits(*p_bits));
+                            let p_f = ops.float(&mut builder, 0, *p_bits);
                             let cmp =
                                 builder
                                     .ins()
@@ -3764,9 +3905,9 @@ fn compile_jit_module(
                         }
                         JitOp::ShuffleConst(feedback, size, min) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let fb = builder.ins().iconst(types::I64, *feedback as i64);
-                            let sz = builder.ins().iconst(types::I64, *size as i64);
-                            let mn = builder.ins().iconst(types::I64, *min as i64);
+                            let fb = ops.int(&mut builder, 0, *feedback);
+                            let sz = ops.int(&mut builder, 1, *size);
+                            let mn = ops.int(&mut builder, 2, *min);
                             let call = builder.ins().call(shuffle_func_ref, &[val, fb, sz, mn]);
                             let result = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
@@ -3804,16 +3945,16 @@ fn compile_jit_module(
                         }
                         JitOp::ClampF64Const(min_bits, max_bits) => {
                             let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let fmin = builder.ins().f64const(f64::from_bits(*min_bits));
-                            let fmax = builder.ins().f64const(f64::from_bits(*max_bits));
+                            let fmin = ops.float(&mut builder, 0, *min_bits);
+                            let fmax = ops.float(&mut builder, 1, *max_bits);
                             let clamped = clamp_ir(&mut builder, fval, fmin, fmax);
                             store_slot_f64(&mut builder, buffer_ptr, output_slots[0], clamped);
                         }
                         JitOp::LerpConst(a_bits, b_bits) => {
                             // a + t * (b - a)
                             let t = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let a = builder.ins().f64const(f64::from_bits(*a_bits));
-                            let b = builder.ins().f64const(f64::from_bits(*b_bits));
+                            let a = ops.float(&mut builder, 0, *a_bits);
+                            let b = ops.float(&mut builder, 1, *b_bits);
                             let diff = builder.ins().fsub(b, a);
                             let scaled = builder.ins().fmul(t, diff);
                             let result = builder.ins().fadd(a, scaled);
@@ -3825,8 +3966,8 @@ fn compile_jit_module(
                             let fval = builder.ins().fcvt_from_uint(types::F64, val);
                             let max_f = builder.ins().f64const(u64::MAX as f64);
                             let t = builder.ins().fdiv(fval, max_f);
-                            let fmin = builder.ins().f64const(f64::from_bits(*min_bits));
-                            let frange = builder.ins().f64const(f64::from_bits(*range_bits));
+                            let fmin = ops.float(&mut builder, 0, *min_bits);
+                            let frange = ops.float(&mut builder, 1, *range_bits);
                             let scaled = builder.ins().fmul(t, frange);
                             let result = builder.ins().fadd(fmin, scaled);
                             store_slot_f64(&mut builder, buffer_ptr, output_slots[0], result);
@@ -3834,7 +3975,7 @@ fn compile_jit_module(
                         JitOp::QuantizeConst(step_bits) => {
                             // round(val / step) * step
                             let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let step = builder.ins().f64const(f64::from_bits(*step_bits));
+                            let step = ops.float(&mut builder, 0, *step_bits);
                             let divided = builder.ins().fdiv(fval, step);
                             let rounded = round_half_away(&mut builder, divided);
                             let result = builder.ins().fmul(rounded, step);
@@ -3844,8 +3985,8 @@ fn compile_jit_module(
                         JitOp::LutSampleConst(lut_ptr, lut_len) => {
                             // Extern call: jit_lut_sample(input_bits, lut_ptr, lut_len) -> f64 bits
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let ptr_val = builder.ins().iconst(types::I64, *lut_ptr as i64);
-                            let len_val = builder.ins().iconst(types::I64, *lut_len as i64);
+                            let ptr_val = ops.int(&mut builder, 0, *lut_ptr);
+                            let len_val = ops.int(&mut builder, 1, *lut_len);
                             let call = builder
                                 .ins()
                                 .call(lut_sample_func_ref, &[input, ptr_val, len_val]);
@@ -3858,16 +3999,23 @@ fn compile_jit_module(
                             // range positive and `buckets` at least one, so the
                             // `- 1` below cannot underflow.
                             let fval = load_slot_f64(&mut builder, buffer_ptr, input_slots[0]);
-                            let range = f64::from_bits(*range_bits);
                             let fzero = builder.ins().f64const(0.0);
-                            let frange = builder.ins().f64const(range);
-                            let fbuckets = builder.ins().f64const(*buckets as f64);
+                            let frange = ops.float(&mut builder, 0, *range_bits);
+                            let (fbuckets, max_bucket) = if ops.is_late() {
+                                let n = ops.int(&mut builder, 1, *buckets);
+                                let f = builder.ins().fcvt_from_uint(types::F64, n);
+                                let last = builder.ins().iadd_imm(n, -1);
+                                (f, last)
+                            } else {
+                                (
+                                    builder.ins().f64const(*buckets as f64),
+                                    builder.ins().iconst(types::I64, (*buckets - 1) as i64),
+                                )
+                            };
                             let clamped = clamp_ir(&mut builder, fval, fzero, frange);
                             let divided = builder.ins().fdiv(clamped, frange);
                             let scaled = builder.ins().fmul(divided, fbuckets);
                             let as_u64 = builder.ins().fcvt_to_uint_sat(types::I64, scaled);
-                            let max_bucket =
-                                builder.ins().iconst(types::I64, (*buckets - 1) as i64);
                             let result = builder.ins().umin(as_u64, max_bucket);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
@@ -3881,11 +4029,11 @@ fn compile_jit_module(
                         ) => {
                             // Extern call: jit_weighted_pick(input, values_ptr, biases_ptr, primaries_ptr, aliases_ptr, n)
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let v_ptr = builder.ins().iconst(types::I64, *values_ptr as i64);
-                            let b_ptr = builder.ins().iconst(types::I64, *biases_ptr as i64);
-                            let p_ptr = builder.ins().iconst(types::I64, *primaries_ptr as i64);
-                            let a_ptr = builder.ins().iconst(types::I64, *aliases_ptr as i64);
-                            let n_val = builder.ins().iconst(types::I64, *n as i64);
+                            let v_ptr = ops.int(&mut builder, 0, *values_ptr);
+                            let b_ptr = ops.int(&mut builder, 1, *biases_ptr);
+                            let p_ptr = ops.int(&mut builder, 2, *primaries_ptr);
+                            let a_ptr = ops.int(&mut builder, 3, *aliases_ptr);
+                            let n_val = ops.int(&mut builder, 4, *n);
                             let call = builder.ins().call(
                                 weighted_pick_func_ref,
                                 &[input, v_ptr, b_ptr, p_ptr, a_ptr, n_val],
@@ -4180,8 +4328,8 @@ fn compile_jit_module(
                             // jit_in_range_fail (panics); else store
                             // input → output.
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let lo_v = builder.ins().iconst(types::I64, *lo as i64);
-                            let hi_v = builder.ins().iconst(types::I64, *hi as i64);
+                            let lo_v = ops.int(&mut builder, 0, *lo);
+                            let hi_v = ops.int(&mut builder, 1, *hi);
                             let below = builder.ins().icmp(
                                 ir::condcodes::IntCC::UnsignedLessThan,
                                 val,
@@ -4347,7 +4495,7 @@ fn compile_jit_module(
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::ConstU64(v) | JitOp::ConstF64(v) => {
-                            let result = builder.ins().iconst(types::I64, *v as i64);
+                            let result = ops.int(&mut builder, 0, *v);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::HashRangeConst(max) => {
@@ -4371,7 +4519,7 @@ fn compile_jit_module(
                             let s31 = builder.ins().ushr_imm(x5, 31);
                             let h = builder.ins().bxor(x5, s31);
                             // `max` is not zero (`classify_node`).
-                            let m = builder.ins().iconst(types::I64, *max as i64);
+                            let m = ops.int(&mut builder, 0, *max);
                             let rem = builder.ins().urem(h, m);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], rem);
                         }
@@ -4399,10 +4547,18 @@ fn compile_jit_module(
                             let h_f = builder.ins().fcvt_from_uint(types::F64, h);
                             let denom = builder.ins().f64const(u64::MAX as f64);
                             let unit = builder.ins().fdiv(h_f, denom);
-                            let min_f = f64::from_bits(*min_bits);
-                            let max_f = f64::from_bits(*max_bits);
-                            let span = builder.ins().f64const(max_f - min_f);
-                            let min_val = builder.ins().f64const(min_f);
+                            let (span, min_val) = if ops.is_late() {
+                                let lo = ops.float(&mut builder, 0, *min_bits);
+                                let hi = ops.float(&mut builder, 1, *max_bits);
+                                (builder.ins().fsub(hi, lo), lo)
+                            } else {
+                                let min_f = f64::from_bits(*min_bits);
+                                let max_f = f64::from_bits(*max_bits);
+                                (
+                                    builder.ins().f64const(max_f - min_f),
+                                    builder.ins().f64const(min_f),
+                                )
+                            };
                             let scaled = builder.ins().fmul(unit, span);
                             let res_f = builder.ins().fadd(min_val, scaled);
                             let res = builder
@@ -4416,13 +4572,23 @@ fn compile_jit_module(
                                 builder
                                     .ins()
                                     .bitcast(types::F64, ir::MemFlags::new(), input);
-                            let a_f = f64::from_bits(*a_bits);
-                            let b_f = f64::from_bits(*b_bits);
-                            let a_val = builder.ins().f64const(a_f);
                             // The body's operations in its order: the reciprocal
                             // of the span (infinite for an empty one), the
                             // product, the clamp.
-                            let inv_span = builder.ins().f64const(1.0 / (b_f - a_f));
+                            let (a_val, inv_span) = if ops.is_late() {
+                                let a = ops.float(&mut builder, 0, *a_bits);
+                                let b = ops.float(&mut builder, 1, *b_bits);
+                                let span = builder.ins().fsub(b, a);
+                                let one = builder.ins().f64const(1.0);
+                                (a, builder.ins().fdiv(one, span))
+                            } else {
+                                let a_f = f64::from_bits(*a_bits);
+                                let b_f = f64::from_bits(*b_bits);
+                                (
+                                    builder.ins().f64const(a_f),
+                                    builder.ins().f64const(1.0 / (b_f - a_f)),
+                                )
+                            };
                             let diff = builder.ins().fsub(in_f, a_val);
                             let t = builder.ins().fmul(diff, inv_span);
                             let zero = builder.ins().f64const(0.0);
@@ -4439,17 +4605,33 @@ fn compile_jit_module(
                                 builder
                                     .ins()
                                     .bitcast(types::F64, ir::MemFlags::new(), input);
-                            let in_min = f64::from_bits(*in_min_bits);
-                            let in_max = f64::from_bits(*in_max_bits);
-                            let out_min = f64::from_bits(*out_min_bits);
-                            let out_max = f64::from_bits(*out_max_bits);
                             // The body's operations in its order: a division by
                             // the span (not a product with its reciprocal, which
                             // differs in the last bit), then the affine step.
-                            let in_span_val = builder.ins().f64const(in_max - in_min);
-                            let in_min_val = builder.ins().f64const(in_min);
-                            let out_min_val = builder.ins().f64const(out_min);
-                            let out_span_val = builder.ins().f64const(out_max - out_min);
+                            let (in_span_val, in_min_val, out_min_val, out_span_val) =
+                                if ops.is_late() {
+                                    let in_min = ops.float(&mut builder, 0, *in_min_bits);
+                                    let in_max = ops.float(&mut builder, 1, *in_max_bits);
+                                    let out_min = ops.float(&mut builder, 2, *out_min_bits);
+                                    let out_max = ops.float(&mut builder, 3, *out_max_bits);
+                                    (
+                                        builder.ins().fsub(in_max, in_min),
+                                        in_min,
+                                        out_min,
+                                        builder.ins().fsub(out_max, out_min),
+                                    )
+                                } else {
+                                    let in_min = f64::from_bits(*in_min_bits);
+                                    let in_max = f64::from_bits(*in_max_bits);
+                                    let out_min = f64::from_bits(*out_min_bits);
+                                    let out_max = f64::from_bits(*out_max_bits);
+                                    (
+                                        builder.ins().f64const(in_max - in_min),
+                                        builder.ins().f64const(in_min),
+                                        builder.ins().f64const(out_min),
+                                        builder.ins().f64const(out_max - out_min),
+                                    )
+                                };
                             let diff = builder.ins().fsub(in_f, in_min_val);
                             let t = builder.ins().fdiv(diff, in_span_val);
                             let scaled = builder.ins().fmul(t, out_span_val);
@@ -4461,13 +4643,13 @@ fn compile_jit_module(
                         }
                         JitOp::EpochOffsetConst(base) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let b = builder.ins().iconst(types::I64, *base as i64);
+                            let b = ops.int(&mut builder, 0, *base);
                             let res = builder.ins().iadd(val, b);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
                         }
                         JitOp::EpochScaleConst(factor) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let f = builder.ins().iconst(types::I64, *factor as i64);
+                            let f = ops.int(&mut builder, 0, *factor);
                             let res = builder.ins().imul(val, f);
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
                         }
@@ -4483,8 +4665,8 @@ fn compile_jit_module(
                         }
                         JitOp::Perlin1dConst(perm_ptr, freq_bits) => {
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let p = builder.ins().iconst(types::I64, *perm_ptr as i64);
-                            let fb = builder.ins().iconst(types::I64, *freq_bits as i64);
+                            let p = ops.int(&mut builder, 0, *perm_ptr);
+                            let fb = ops.int(&mut builder, 1, *freq_bits);
                             let call = builder.ins().call(perlin_1d_func_ref, &[input, p, fb]);
                             let res = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
@@ -4492,8 +4674,8 @@ fn compile_jit_module(
                         JitOp::Perlin2dConst(perm_ptr, freq_bits) => {
                             let x = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let y = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let p = builder.ins().iconst(types::I64, *perm_ptr as i64);
-                            let fb = builder.ins().iconst(types::I64, *freq_bits as i64);
+                            let p = ops.int(&mut builder, 0, *perm_ptr);
+                            let fb = ops.int(&mut builder, 1, *freq_bits);
                             let call = builder.ins().call(perlin_2d_func_ref, &[x, y, p, fb]);
                             let res = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
@@ -4501,17 +4683,17 @@ fn compile_jit_module(
                         JitOp::Simplex2dConst(perm_ptr, freq_bits) => {
                             let x = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let y = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let p = builder.ins().iconst(types::I64, *perm_ptr as i64);
-                            let fb = builder.ins().iconst(types::I64, *freq_bits as i64);
+                            let p = ops.int(&mut builder, 0, *perm_ptr);
+                            let fb = ops.int(&mut builder, 1, *freq_bits);
                             let call = builder.ins().call(simplex_2d_func_ref, &[x, y, p, fb]);
                             let res = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
                         }
                         JitOp::FractalNoise1dConst(perm_ptr, freq_bits, octaves) => {
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let p = builder.ins().iconst(types::I64, *perm_ptr as i64);
-                            let fb = builder.ins().iconst(types::I64, *freq_bits as i64);
-                            let oct = builder.ins().iconst(types::I64, *octaves as i64);
+                            let p = ops.int(&mut builder, 0, *perm_ptr);
+                            let fb = ops.int(&mut builder, 1, *freq_bits);
+                            let oct = ops.int(&mut builder, 2, *octaves);
                             let call = builder
                                 .ins()
                                 .call(fractal_noise_1d_func_ref, &[input, p, fb, oct]);
@@ -4521,9 +4703,9 @@ fn compile_jit_module(
                         JitOp::FractalNoise2dConst(perm_ptr, freq_bits, octaves) => {
                             let x = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let y = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let p = builder.ins().iconst(types::I64, *perm_ptr as i64);
-                            let fb = builder.ins().iconst(types::I64, *freq_bits as i64);
-                            let oct = builder.ins().iconst(types::I64, *octaves as i64);
+                            let p = ops.int(&mut builder, 0, *perm_ptr);
+                            let fb = ops.int(&mut builder, 1, *freq_bits);
+                            let oct = ops.int(&mut builder, 2, *octaves);
                             let call = builder
                                 .ins()
                                 .call(fractal_noise_2d_func_ref, &[x, y, p, fb, oct]);
@@ -4532,9 +4714,9 @@ fn compile_jit_module(
                         }
                         JitOp::CycleWalkConst(range, seed, inc) => {
                             let pos = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let r = builder.ins().iconst(types::I64, *range as i64);
-                            let s = builder.ins().iconst(types::I64, *seed as i64);
-                            let i = builder.ins().iconst(types::I64, *inc as i64);
+                            let r = ops.int(&mut builder, 0, *range);
+                            let s = ops.int(&mut builder, 1, *seed);
+                            let i = ops.int(&mut builder, 2, *inc);
                             let call = builder.ins().call(cycle_walk_func_ref, &[pos, r, s, i]);
                             let res = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
@@ -4744,8 +4926,7 @@ fn compile_jit_module(
                             let b = load_slot(&mut builder, buffer_ptr, input_slots[1]);
                             let fa = builder.ins().bitcast(types::F64, ir::MemFlags::new(), a);
                             let fb = builder.ins().bitcast(types::F64, ir::MemFlags::new(), b);
-                            let mix_f64 = f64::from_bits(*mix_bits);
-                            let mix_val = builder.ins().f64const(mix_f64);
+                            let mix_val = ops.float(&mut builder, 0, *mix_bits);
                             let one = builder.ins().f64const(1.0);
                             let one_minus_mix = builder.ins().fsub(one, mix_val);
                             let a_part = builder.ins().fmul(fa, one_minus_mix);
@@ -4757,7 +4938,7 @@ fn compile_jit_module(
                         }
                         JitOp::LfsrStepConst(feedback) => {
                             let val = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let feedback = builder.ins().iconst(types::I64, *feedback as i64);
+                            let feedback = ops.int(&mut builder, 0, *feedback);
                             let one = builder.ins().iconst(types::I64, 1);
                             let zero = builder.ins().iconst(types::I64, 0);
                             let shifted = builder.ins().ushr(val, one);
@@ -4772,8 +4953,8 @@ fn compile_jit_module(
                         }
                         JitOp::PcgConst(seed, stream) => {
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let s = builder.ins().iconst(types::I64, *seed as i64);
-                            let st = builder.ins().iconst(types::I64, *stream as i64);
+                            let s = ops.int(&mut builder, 0, *seed);
+                            let st = ops.int(&mut builder, 1, *stream);
                             let call = builder.ins().call(pcg_func_ref, &[input, s, st]);
                             let result = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
@@ -4781,15 +4962,15 @@ fn compile_jit_module(
                         JitOp::PcgStreamConst(seed) => {
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
                             let st = load_slot(&mut builder, buffer_ptr, input_slots[1]);
-                            let s = builder.ins().iconst(types::I64, *seed as i64);
+                            let s = ops.int(&mut builder, 0, *seed);
                             let call = builder.ins().call(pcg_stream_func_ref, &[input, st, s]);
                             let result = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);
                         }
                         JitOp::NOfConst(n, m) => {
                             let input = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let n_val = builder.ins().iconst(types::I64, *n as i64);
-                            let m_val = builder.ins().iconst(types::I64, *m as i64);
+                            let n_val = ops.int(&mut builder, 0, *n);
+                            let m_val = ops.int(&mut builder, 1, *m);
                             let call = builder.ins().call(n_of_func_ref, &[input, n_val, m_val]);
                             let result = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], result);

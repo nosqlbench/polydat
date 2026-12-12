@@ -2139,6 +2139,16 @@ impl NodeState {
     pub fn get<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
         self.0.as_ref().and_then(|b| b.downcast_ref::<T>())
     }
+
+    /// The state as `T`, mutably, if the node has filled it with one.
+    pub fn get_mut<T: std::any::Any + Send + Sync>(&mut self) -> Option<&mut T> {
+        self.0.as_mut().and_then(|b| b.downcast_mut::<T>())
+    }
+
+    /// Fill the entry with `value`, whatever it held.
+    pub fn replace<T: std::any::Any + Send + Sync>(&mut self, value: T) {
+        self.0 = Some(Box::new(value));
+    }
 }
 
 impl Clone for NodeState {
@@ -2773,6 +2783,16 @@ pub trait PolydatNode: Send + Sync {
         _wire_types: &[PortType],
         _engine: crate::compile::select::Engine,
     ) -> Option<CompiledSlotKit> {
+        None
+    }
+
+    /// For the stand-in of a node whose state constants take a value
+    /// only when the kernel is initialized (polydat_grammar.md §8): the
+    /// node built from placeholders, whose native lowering the stand-in
+    /// takes with each constant read from its slot, and the index of
+    /// the first of its wires that carry those constants. `None` for
+    /// every other node.
+    fn late_template(&self) -> Option<(&dyn PolydatNode, usize)> {
         None
     }
 

@@ -550,6 +550,38 @@ partition and narrows the cursor to it; the call is the same on all
 four engines. [Cursor Partitions](../design/cursor_partitions.md) §7.2
 has the rules.
 
+### A constant parameter from an extern
+
+A node's constant parameter takes a const over an extern
+(polydat_grammar.md §8). The program is the same for every value: each
+kernel of it derives the node's state from the value it holds when it
+is initialized, and runs at about the per-cycle cost of the program
+written with the literal. Set the extern before the kernel is
+initialized, or initialize it again after:
+
+```rust,no_run
+use polydat::ast::Value;
+use polydat::dsl::compile::{CompileOptions, compile};
+
+let source = "input cycle: u64\nextern length: u64 = 1000\n\
+              const n := length\nlfsr := shuffle(cycle, size: n)\n";
+// The build initializes the kernel at the default, 1000.
+let program = compile(source, &CompileOptions::default())?.into_program();
+let mut kernel = program.clone().create_uninitialized();
+kernel.set_input("length", Value::U64(4096))?;
+kernel.init()?; // `shuffle(cycle, size: 4096)`'s answers; nothing compiled
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The node's derived state is built once per distinct value per program
+and shared by every kernel and fiber with that value. A value the node
+refuses fails `Kernel::init` with `KernelError::InitConstant`, in the
+words the refusal of the literal at build uses; a default it refuses
+fails the build, which initializes the kernel. A build-only parameter
+(`ParamSpec::build_only`, `#[poly_build]`) refuses such a value when the
+program is built; a host factory's parameters are state constants
+unless it says so.
+
 ## 4. Share a program across threads
 
 A compiled program does not change and is shared through an `Arc`.
