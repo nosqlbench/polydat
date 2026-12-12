@@ -1,0 +1,1023 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+//! Function parameters and partial application (module_system.md §8),
+//! resolved at build.
+//!
+//! A module parameter of a function type, `f: fn(f64) -> f64`, takes a
+//! function when the program is built: a formal module or a library node
+//! by name, or a partial application, a call that leaves each open
+//! parameter as the hole `_`. It is never a value. Inlining the module
+//! binds the parameter to the function ([`BoundFn`]), and each call of
+//! the parameter in the body is the call of the function with the
+//! body's arguments in its holes, which then inlines or builds as any
+//! call does. Nothing is dispatched at run time, so a function argument
+//! runs where its body would, native code included.
+//!
+//! What this module holds:
+//!
+//! - [`FnArg`]: a function argument resolved: its callee, its arguments
+//!   with their holes, and its shape, the open parameters and the
+//!   result;
+//! - the checks of the boundary that keeps functions second class: a
+//!   call with a hole only where a function-typed parameter takes it,
+//!   the argument's shape against the parameter's type, a function
+//!   parameter called or passed on and never read as a value, and no
+//!   module that reaches itself, through a call or a function argument;
+//! - the substitution of a call of a function parameter.
+
+use std::collections::BTreeSet;
+
+use crate::ast::PortType;
+use crate::compile::assembly::{PolydatAssembler, WireRef};
+use crate::dsl::ast::{Arg, CallExpr, Expr, Statement, TilePiece};
+use crate::dsl::lexer::Span;
+
+use super::compile::Compiler;
+use super::records::{FnType, Shape};
+
+/// A function argument resolved (module_system.md §8): the call it is,
+/// with its holes, and its shape.
+#[derive(Debug, Clone)]
+pub(crate) struct FnArg {
+    /// The module or library node the function calls.
+    pub(crate) callee: String,
+    /// The call's arguments as written, holes included; each filled one
+    /// an expression of the scope that wrote it.
+    pub(crate) args: Vec<Arg>,
+    /// The open parameters, in the order their holes are written.
+    pub(crate) open: Vec<OpenParam>,
+    /// What the callee answers.
+    pub(crate) result: Shape,
+    /// The function as a refusal shows it: the callee's name for a
+    /// function by name, the call for a partial application.
+    pub(crate) text: String,
+}
+
+/// One open parameter of a [`FnArg`]: a hole.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenParam {
+    /// The name the function's parameter is called by: the hole's
+    /// alias, else the callee's parameter it leaves open.
+    pub(crate) name: String,
+    /// The type the callee's parameter takes.
+    pub(crate) shape: Shape,
+    /// The hole's index among [`FnArg::args`].
+    pub(crate) arg: usize,
+}
+
+impl FnArg {
+    /// The function's own type: its open parameters' and its result's.
+    fn shape_text(&self) -> String {
+        FnType {
+            params: self.open.iter().map(|o| o.shape.clone()).collect(),
+            result: Box::new(self.result.clone()),
+        }
+        .to_text()
+    }
+}
+
+/// A function parameter of a module being inlined, bound to the function
+/// its call passes (module_system.md §8).
+#[derive(Debug, Clone)]
+pub(crate) struct BoundFn {
+    /// The function.
+    pub(crate) fun: FnArg,
+    /// The parameter's declared type, which the body's calls are checked
+    /// against.
+    pub(crate) ty: FnType,
+    /// The parameter's name, as the body writes it.
+    pub(crate) param: String,
+    /// The module whose parameter it is.
+    pub(crate) module: String,
+}
+
+/// Whether `call` has a hole among its arguments, which makes it a
+/// partial application.
+pub(crate) fn has_hole(call: &CallExpr) -> bool {
+    call.args.iter().any(|a| {
+        matches!(
+            a,
+            Arg::Positional(Expr::Hole { .. }) | Arg::Named(_, Expr::Hole { .. })
+        )
+    })
+}
+
+/// The expression of an argument, named or not.
+fn arg_expr(arg: &Arg) -> &Expr {
+    match arg {
+        Arg::Positional(e) | Arg::Named(_, e) => e,
+    }
+}
+
+/// The text a function argument is shown by: the callee's name for one
+/// whose arguments are all named holes with no alias, as a function by
+/// name is canonically written ([`Compiler::canonical_function_args`]),
+/// and the call as written otherwise.
+fn function_text(call: &CallExpr) -> String {
+    let by_name = !call.args.is_empty()
+        && call
+            .args
+            .iter()
+            .all(|a| matches!(a, Arg::Named(_, Expr::Hole { alias: None, .. })));
+    if by_name {
+        call.func.clone()
+    } else {
+        super::pprint::pp_expr(&Expr::Call(call.clone()))
+    }
+}
+
+impl Compiler {
+    /// Refuse `call` when it has a hole (module_system.md §8): a call
+    /// with a hole is a function, which only a function-typed module
+    /// parameter takes, and a call compiled here is a value.
+    pub(super) fn refuse_hole_call(&self, call: &CallExpr) -> Result<(), String> {
+        if !has_hole(call) {
+            return Ok(());
+        }
+        Err(format!(
+            "line {}, col {}: `{}` has a hole `_`, so it is a function, and only a \
+             function-typed module parameter takes one; fill every parameter to call it here \
+             (module_system.md §8)",
+            call.span.line,
+            call.span.col,
+            super::pprint::pp_expr(&Expr::Call(call.clone()))
+        ))
+    }
+
+    /// Bind the function parameter named `name` (the inlining's name for
+    /// it) to `bound`, so the body's calls of it are calls of its
+    /// function.
+    pub(super) fn bind_function(&mut self, name: String, bound: BoundFn) {
+        self.functions.insert(name, bound);
+    }
+
+    /// The declared result of the function parameter `name`, when `name`
+    /// is one: what a call of it answers.
+    pub(super) fn function_result(&self, name: &str) -> Option<&Shape> {
+        self.functions.get(name).map(|b| b.ty.result.as_ref())
+    }
+
+    /// Whether `name` is a function parameter of a module being inlined.
+    pub(super) fn is_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+    }
+
+    /// Resolve the argument `expr` of the function parameter `param` of
+    /// `module`, declared `declared`, and check its shape
+    /// (module_system.md §8). The argument is a function parameter of an
+    /// enclosing inlining passed on by name, or a call with holes: a
+    /// partial application, or a module or library node by name, which
+    /// [`Self::canonical_function_args`] writes as a call with a hole
+    /// for each parameter. Anything else is a value, and refused.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn function_argument(
+        &mut self,
+        asm: &PolydatAssembler,
+        module: &str,
+        param: &str,
+        span: Span,
+        declared: &FnType,
+        expr: &Expr,
+    ) -> Result<FnArg, String> {
+        let at = match super::binding::expr_span(expr) {
+            Span { line: 0, .. } => span,
+            s => s,
+        };
+        let fun = match expr {
+            Expr::Ident(name, _) if self.is_function(name) => self.functions[name].fun.clone(),
+            Expr::Call(call) if has_hole(call) => self.partial_application(asm, declared, call)?,
+            other => {
+                let what = match other {
+                    Expr::Call(_) => "a call with no hole, so it is a value".to_string(),
+                    _ => format!(
+                        "a {}",
+                        super::binding::infer_expr_type(other, asm, self).to_keyword()
+                    ),
+                };
+                return Err(format!(
+                    "line {}, col {}: module `{module}`: its parameter `{param}` is the function \
+                     type {}, and `{}` is {what}; pass a module or a library node by name, or a \
+                     partial application with a hole `_` for each open parameter \
+                     (module_system.md §8)",
+                    at.line,
+                    at.col,
+                    declared.to_text(),
+                    super::pprint::pp_expr(other)
+                ));
+            }
+        };
+        let fits = fun.open.len() == declared.params.len()
+            && declared
+                .params
+                .iter()
+                .zip(&fun.open)
+                .all(|(given, open)| given.reaches(&open.shape))
+            && fun.result.reaches(&declared.result);
+        if !fits {
+            return Err(format!(
+                "line {}, col {}: module `{module}`: its parameter `{param}` is {}, and `{}` is {}; \
+                 a function argument takes the parameter's arguments in order, each widening to \
+                 its open parameter's type, and answers a result that widens to the parameter's \
+                 (module_system.md §8)",
+                at.line,
+                at.col,
+                declared.to_text(),
+                fun.text,
+                fun.shape_text()
+            ));
+        }
+        Ok(fun)
+    }
+
+    /// The function a call with holes is (module_system.md §8): its
+    /// callee, a formal module or a library node; its open parameters,
+    /// one per hole in the order written, each named by its alias or its
+    /// parameter; and its result. Refused: a hole whose alias is a type,
+    /// two holes of one name, a hole on a parameter that is itself a
+    /// function or a library node's constant, a callee that is no formal
+    /// module or library node, and a variadic node.
+    fn partial_application(
+        &mut self,
+        asm: &PolydatAssembler,
+        declared: &FnType,
+        call: &CallExpr,
+    ) -> Result<FnArg, String> {
+        let text = function_text(call);
+        let at = |what: String| {
+            format!(
+                "line {}, col {}: `{text}`: {what} (module_system.md §8)",
+                call.span.line, call.span.col
+            )
+        };
+        let found = super::registry::lookup(&call.func);
+        let node = found.filter(|_| !self.has_known_module(&call.func));
+        let mut names: Vec<(String, Span)> = Vec::new();
+        let mut open: Vec<OpenParam> = Vec::new();
+        let mut hole_name = |arg: usize, param: &str, shape: Shape| -> Result<(), String> {
+            let Expr::Hole { alias, span } = arg_expr(&call.args[arg]) else {
+                return Ok(());
+            };
+            let name = alias.clone().unwrap_or_else(|| param.to_string());
+            if let Some((_, first)) = names.iter().find(|(n, _)| *n == name) {
+                return Err(at(format!(
+                    "two holes are named `{name}`, at line {}, col {} and at line {}, col {}; \
+                     each open parameter of a partial application has a name of its own",
+                    first.line, first.col, span.line, span.col
+                )));
+            }
+            names.push((name.clone(), *span));
+            open.push(OpenParam { name, shape, arg });
+            Ok(())
+        };
+        for a in &call.args {
+            if let Expr::Hole {
+                alias: Some(alias),
+                span,
+            } = arg_expr(a)
+                && (PortType::from_keyword(alias).is_some() || self.alias_type(alias).is_some())
+            {
+                return Err(at(format!(
+                    "the hole `_ as {alias}` at line {}, col {} is named `{alias}`, which is a \
+                     type; `as` after `_` names the open parameter and never casts, so its name \
+                     is no type",
+                    span.line, span.col
+                )));
+            }
+        }
+        let holes = |matched: &[Option<&Expr>]| -> Vec<(usize, usize)> {
+            // (arg index, parameter index) of each hole, in written order.
+            call.args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(arg_expr(a), Expr::Hole { .. }))
+                .filter_map(|(i, a)| {
+                    let e = arg_expr(a);
+                    matched
+                        .iter()
+                        .position(|m| m.is_some_and(|m| std::ptr::eq(m, e)))
+                        .map(|p| (i, p))
+                })
+                .collect()
+        };
+        if let Some(sig) = node {
+            if sig.is_variadic() {
+                return Err(at(format!(
+                    "`{}` takes any number of arguments, so it has no one shape, and a function \
+                     argument has one; write a module that calls it with the arguments the \
+                     function takes",
+                    call.func
+                )));
+            }
+            let params: Vec<super::call_args::Param<'_>> = sig
+                .params
+                .iter()
+                .map(|p| super::call_args::Param {
+                    name: p.name,
+                    required: p.required,
+                    default: (p.slot_type.is_const() && !p.required && !p.example.is_empty())
+                        .then_some(p.example),
+                })
+                .collect();
+            let matched = super::call_args::match_args(
+                &call.func, call.span, &params, false, false, &call.args,
+            )?;
+            let hole_params = holes(&matched);
+            // The types the node's wires take, with each hole of the type
+            // the function parameter's argument has.
+            let mut wire_types: Vec<PortType> = Vec::new();
+            let mut wire_of: Vec<Option<usize>> = vec![None; sig.params.len()];
+            let mut consts: Vec<super::factory::ConstArg> = Vec::new();
+            let last_given = matched.iter().rposition(Option::is_some);
+            for (p, spec) in sig.params.iter().enumerate() {
+                let given = matched[p];
+                let hole = hole_params.iter().position(|(_, hp)| *hp == p);
+                if spec.slot_type.is_const() {
+                    if hole.is_some() {
+                        return Err(at(format!(
+                            "the hole leaves the constant `{}` of `{}` open, and a constant is \
+                             fixed when the program is built; fill it",
+                            spec.name, call.func
+                        )));
+                    }
+                    let text;
+                    let expr = match given {
+                        Some(e) => e,
+                        None if last_given.is_some_and(|l| l > p) && !spec.example.is_empty() => {
+                            text = super::lexer::lex(spec.example)
+                                .and_then(super::parser::parse_expression)?;
+                            &text
+                        }
+                        None => continue,
+                    };
+                    let takes_list = matches!(
+                        spec.slot_type,
+                        crate::ast::SlotType::ConstVec
+                            | crate::ast::SlotType::ConstVecU64
+                            | crate::ast::SlotType::ConstVecF64
+                    );
+                    let at_span = match super::binding::expr_span(expr) {
+                        Span { line: 0, .. } => call.span,
+                        s => s,
+                    };
+                    self.const_argument(
+                        &call.func,
+                        spec.name,
+                        spec.slot_type,
+                        takes_list,
+                        expr,
+                        at_span,
+                        &mut consts,
+                    )?;
+                    continue;
+                }
+                let ty = match (hole, given) {
+                    (Some(k), _) => match declared.params.get(k) {
+                        Some(Shape::Value(t)) => *t,
+                        Some(other) => {
+                            return Err(at(format!(
+                                "the hole on `{}` of `{}` takes {}, and a node's wire takes one \
+                                 value",
+                                spec.name,
+                                call.func,
+                                other.described()
+                            )));
+                        }
+                        None => PortType::Dyn,
+                    },
+                    (None, Some(e)) => super::binding::infer_expr_type(e, asm, self),
+                    (None, None) => continue,
+                };
+                wire_of[p] = Some(wire_types.len());
+                wire_types.push(ty);
+            }
+            let wires: Vec<WireRef> = (0..wire_types.len())
+                .map(|i| WireRef::node(format!("__probe_{i}")))
+                .collect();
+            let probe = super::factory::build_node(
+                &self.build_context(),
+                &call.func,
+                &wires,
+                &wire_types,
+                &consts,
+            )
+            .map_err(|e| {
+                at(format!(
+                    "`{}` does not build over these types: {e}",
+                    call.func
+                ))
+            })?;
+            let meta = probe.meta();
+            let ports: Vec<PortType> = meta
+                .ins
+                .iter()
+                .filter_map(|s| match s {
+                    crate::ast::Slot::Wire(port) => Some(port.typ),
+                    crate::ast::Slot::Const { .. } => None,
+                })
+                .collect();
+            for (arg, p) in hole_params {
+                let ty = wire_of[p]
+                    .and_then(|w| ports.get(w).copied())
+                    .or_else(|| wire_of[p].map(|w| wire_types[w]))
+                    .unwrap_or(PortType::Dyn);
+                hole_name(arg, sig.params[p].name, Shape::Value(ty))?;
+            }
+            let result = match meta.outs.as_slice() {
+                [one] => Shape::Value(one.typ),
+                many => Shape::Record(super::records::RecordType::new(
+                    many.iter()
+                        .map(|o| (o.name.clone(), Shape::Value(o.typ)))
+                        .collect(),
+                )),
+            };
+            return Ok(FnArg {
+                callee: call.func.clone(),
+                args: call.args.clone(),
+                open,
+                result,
+                text,
+            });
+        }
+        let Some(module) = self.resolve_module(&call.func)?.cloned() else {
+            return Err(match found {
+                Some(_) => at(format!("`{}` is not a function", call.func)),
+                None => at(format!(
+                    "`{}` is neither a module nor a library node",
+                    call.func
+                )),
+            });
+        };
+        if !module.is_formal {
+            return Err(at(format!(
+                "`{}` has no typed signature, and a function argument is a formal module \
+                 (`{}(x: u64) -> (y: u64) := {{ … }}`) or a library node",
+                call.func, call.func
+            )));
+        }
+        let shapes = self
+            .module_shapes(&module)
+            .map_err(|e| format!("module '{}': {e}", call.func))?;
+        let params: Vec<super::call_args::Param<'_>> = module
+            .inputs
+            .iter()
+            .map(|name| super::call_args::Param {
+                name,
+                required: true,
+                default: None,
+            })
+            .collect();
+        let matched =
+            super::call_args::match_args(&call.func, call.span, &params, false, true, &call.args)?;
+        for (arg, p) in holes(&matched) {
+            let shape = shapes.inputs[p]
+                .clone()
+                .unwrap_or(Shape::Value(PortType::Dyn));
+            if let Shape::Function(f) = &shape {
+                return Err(at(format!(
+                    "the hole leaves the function parameter `{}` of `{}` ({}) open; a function \
+                     argument's parameters are values, so fill it",
+                    module.inputs[p],
+                    call.func,
+                    f.to_text()
+                )));
+            }
+            hole_name(arg, &module.inputs[p], shape)?;
+        }
+        let result = self.module_result_shape(&call.func).ok_or_else(|| {
+            at(format!(
+                "`{}` answers no typed result, and a function answers one",
+                call.func
+            ))
+        })?;
+        Ok(FnArg {
+            callee: call.func.clone(),
+            args: call.args.clone(),
+            open,
+            result,
+            text,
+        })
+    }
+
+    /// Compile `call`, a call of the function parameter `call.func`, to
+    /// `targets` (module_system.md §8): the body's arguments fill the
+    /// function's holes, by position in the order the holes are written
+    /// and by the holes' names, aliases included; each is checked
+    /// against the parameter's declared type; and the call of the
+    /// function's callee is compiled as any call is, its answer reaching
+    /// the declared result's type. Refused, naming the parameter's type:
+    /// the wrong number of arguments, a name no hole has, and an argument
+    /// that does not reach its parameter's type.
+    pub(super) fn compile_function_call(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        targets: &[String],
+        call: &CallExpr,
+    ) -> Result<(), String> {
+        let bound = self.functions[&call.func].clone();
+        let whose = || {
+            format!(
+                "`{}` is the function parameter {} of `{}`",
+                bound.param,
+                bound.ty.to_text(),
+                bound.module
+            )
+        };
+        let params: Vec<super::call_args::Param<'_>> = bound
+            .fun
+            .open
+            .iter()
+            .map(|o| super::call_args::Param {
+                name: &o.name,
+                required: true,
+                default: None,
+            })
+            .collect();
+        let matched = super::call_args::match_args(
+            &bound.param,
+            call.span,
+            &params,
+            false,
+            false,
+            &call.args,
+        )
+        .map_err(|e| format!("{e}; {} (module_system.md §8)", whose()))?;
+        let mut args = bound.fun.args.clone();
+        for ((open, given), declared) in bound.fun.open.iter().zip(&matched).zip(&bound.ty.params) {
+            let Some(value) = *given else { continue };
+            let reaches = match declared {
+                Shape::Value(t) => match super::literal::SlotLiteral::of(value) {
+                    Some(literal) => literal.value_as(*t).is_ok(),
+                    None => {
+                        super::family::widens(super::binding::infer_expr_type(value, asm, self), *t)
+                    }
+                },
+                Shape::Record(r) => self.record_type_of(value).as_ref() == Some(r),
+                Shape::Function(_) => false,
+            };
+            if !reaches {
+                let given = match self.record_type_of(value) {
+                    Some(r) => Shape::Record(r).described(),
+                    None => format!(
+                        "a {}",
+                        super::binding::infer_expr_type(value, asm, self).to_keyword()
+                    ),
+                };
+                let at = match super::binding::expr_span(value) {
+                    Span { line: 0, .. } => call.span,
+                    s => s,
+                };
+                return Err(format!(
+                    "line {}, col {}: {}, and its parameter `{}` takes `{}`, {given}, which does \
+                     not reach {} (module_system.md §8)",
+                    at.line,
+                    at.col,
+                    whose(),
+                    open.name,
+                    super::pprint::pp_expr(value),
+                    declared.text()
+                ));
+            }
+            args[open.arg] = match &args[open.arg] {
+                Arg::Named(name, _) => Arg::Named(name.clone(), value.clone()),
+                Arg::Positional(_) => Arg::Positional(value.clone()),
+            };
+        }
+        let substituted = Expr::Call(CallExpr {
+            func: bound.fun.callee.clone(),
+            args,
+            span: call.span,
+        });
+        let value = match (&bound.fun.result, bound.ty.result.as_ref()) {
+            (Shape::Value(given), Shape::Value(declared)) if given != declared => {
+                Expr::Cast(Box::new(substituted), *declared, call.span)
+            }
+            _ => substituted,
+        };
+        self.compile_binding(asm, targets, &value)
+    }
+
+    /// The indices among `call`'s arguments of those a function-typed
+    /// parameter of its callee takes, when the callee is a formal module
+    /// with one (module_system.md §8). Empty for any other callee, and
+    /// for a call whose arguments do not match, which its compile
+    /// refuses.
+    pub(super) fn function_positions(&mut self, call: &CallExpr) -> Vec<usize> {
+        if call.func == "if"
+            || self.is_function(&call.func)
+            || (!self.has_known_module(&call.func) && super::registry::lookup(&call.func).is_some())
+        {
+            return Vec::new();
+        }
+        let Ok(Some(module)) = self.resolve_module(&call.func).map(|m| m.cloned()) else {
+            return Vec::new();
+        };
+        if !module.is_formal
+            || !module
+                .input_types
+                .iter()
+                .any(|t| matches!(t, Some(t) if t.keyword().is_none()))
+        {
+            return Vec::new();
+        }
+        let Ok(shapes) = self.module_shapes(&module) else {
+            return Vec::new();
+        };
+        let params: Vec<super::call_args::Param<'_>> = module
+            .inputs
+            .iter()
+            .map(|name| super::call_args::Param {
+                name,
+                required: false,
+                default: None,
+            })
+            .collect();
+        let Ok(matched) =
+            super::call_args::match_args(&call.func, call.span, &params, false, true, &call.args)
+        else {
+            return Vec::new();
+        };
+        call.args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                let e = arg_expr(a);
+                matched.iter().enumerate().any(|(p, m)| {
+                    m.is_some_and(|m| std::ptr::eq(m, e))
+                        && matches!(shapes.inputs.get(p), Some(Some(Shape::Function(_))))
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// `statements` with each function argument written by name in the
+    /// canonical form of a call with a hole for each parameter
+    /// (module_system.md §8): `twice(scale, v)` is `twice(scale(k: _, x:
+    /// _), v)`, the function of all of `scale`'s parameters in order, and
+    /// a library node's are its wire parameters, so one with a constant
+    /// is a partial application that fills it. A name in a function
+    /// position is a function, not a wire the scope reads, so the
+    /// canonical form reads nothing of the scope. A name among `params`,
+    /// a function parameter of the module whose body this is, is passed
+    /// on as written, and so is any other name the scope declares, a
+    /// value its compile refuses there.
+    pub(super) fn canonical_function_args(
+        &mut self,
+        statements: &[Statement],
+        params: &[String],
+    ) -> Vec<Statement> {
+        let mut own: Vec<String> = params.to_vec();
+        for s in statements {
+            match s {
+                Statement::Binding(b) => own.extend(b.targets.iter().cloned()),
+                Statement::InputDecl(d) => own.push(d.name.clone()),
+                Statement::ExternPort(p) => own.push(p.name.clone()),
+                Statement::Tile(t) => own.push(t.name.clone()),
+                Statement::Cursor(c) => own.push(c.name.clone()),
+                _ => {}
+            }
+        }
+        let params = own.as_slice();
+        statements
+            .iter()
+            .map(|s| match s {
+                Statement::Binding(b) => {
+                    let mut b = b.clone();
+                    b.value = self.canonical_expr(&b.value, params);
+                    Statement::Binding(b)
+                }
+                other => other.clone(),
+            })
+            .collect()
+    }
+
+    fn canonical_expr(&mut self, expr: &Expr, params: &[String]) -> Expr {
+        let mut walk = |e: &Expr| self.canonical_expr(e, params);
+        match expr {
+            Expr::Call(call) => {
+                let mut call = call.clone();
+                for a in call.args.iter_mut() {
+                    let inner = match a {
+                        Arg::Positional(e) | Arg::Named(_, e) => e,
+                    };
+                    *inner = walk(inner);
+                }
+                for i in self.function_positions(&call) {
+                    let inner = match &mut call.args[i] {
+                        Arg::Positional(e) | Arg::Named(_, e) => e,
+                    };
+                    if let Expr::Ident(name, span) = inner
+                        && !params.contains(name)
+                        && let Some(canonical) = self.function_by_name(name, *span)
+                    {
+                        *inner = canonical;
+                    }
+                }
+                Expr::Call(call)
+            }
+            Expr::BinOp(l, op, r) => {
+                let l = walk(l);
+                Expr::BinOp(Box::new(l), *op, Box::new(walk(r)))
+            }
+            Expr::UnaryNeg(e, s) => Expr::UnaryNeg(Box::new(walk(e)), *s),
+            Expr::UnaryBitNot(e, s) => Expr::UnaryBitNot(Box::new(walk(e)), *s),
+            Expr::Cast(e, t, s) => Expr::Cast(Box::new(walk(e)), *t, *s),
+            Expr::ArrayLit(items, s) => Expr::ArrayLit(items.iter().map(&mut walk).collect(), *s),
+            Expr::Member { base, member, span } => Expr::Member {
+                base: Box::new(walk(base)),
+                member: member.clone(),
+                span: *span,
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// The canonical call of the function named `name`, when it names a
+    /// module or a library node (module_system.md §8): a hole, by name,
+    /// for each of a formal module's parameters and each of a node's
+    /// wire parameters. `None` for a name that is neither.
+    fn function_by_name(&mut self, name: &str, span: Span) -> Option<Expr> {
+        let hole = |p: &str| Arg::Named(p.to_string(), Expr::Hole { alias: None, span });
+        let node = super::registry::lookup(name).filter(|_| !self.has_known_module(name));
+        let args: Vec<Arg> = match node {
+            Some(sig) => sig
+                .params
+                .iter()
+                .filter(|p| !p.slot_type.is_const())
+                .map(|p| hole(p.name))
+                .collect(),
+            None => {
+                let module = self.resolve_module(name).ok()??.clone();
+                if !module.is_formal {
+                    return None;
+                }
+                module.inputs.iter().map(|p| hole(p)).collect()
+            }
+        };
+        if args.is_empty() {
+            return None;
+        }
+        Some(Expr::Call(CallExpr {
+            func: name.to_string(),
+            args,
+            span,
+        }))
+    }
+
+    /// Refuse a body of `module` that reads one of its function
+    /// parameters `fn_params` as a value (module_system.md §8): a
+    /// function parameter is called, or passed by name to a module's
+    /// function parameter, and is never stored in a wire, an output, a
+    /// list or a cell.
+    pub(super) fn refuse_function_values(
+        &mut self,
+        module: &str,
+        line: Option<usize>,
+        fn_params: &[String],
+        statements: &[Statement],
+    ) -> Result<(), String> {
+        if fn_params.is_empty() {
+            return Ok(());
+        }
+        let refusal = |param: &str, statement: String, at: Span| {
+            let declared = line.map(|l| format!(" (line {l})")).unwrap_or_default();
+            format!(
+                "line {}, col {}: module `{module}`{declared}: its parameter `{param}` is a \
+                 function, and `{statement}` reads it as a value; a function is called, or passed \
+                 to a module's function parameter, and is never stored in a wire, an output, a \
+                 list or a cell (module_system.md §8)",
+                at.line, at.col
+            )
+        };
+        for stmt in statements {
+            match stmt {
+                Statement::Binding(b) => {
+                    if let Some(param) = self.value_use(&b.value, fn_params, false) {
+                        let shown = format!(
+                            "{} := {}",
+                            b.targets.join(", "),
+                            super::pprint::pp_expr(&b.value)
+                        );
+                        return Err(refusal(&param, shown, b.span));
+                    }
+                }
+                Statement::Tile(t) => {
+                    let mut reads = BTreeSet::new();
+                    tile_names(&t.pieces, &mut reads);
+                    if let Some(param) = fn_params.iter().find(|p| reads.contains(*p)) {
+                        return Err(refusal(param, format!("tile {}", t.name), t.span));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The function parameter among `fn_params` that `expr` reads as a
+    /// value, if any: a name anywhere but as the argument of a module's
+    /// function parameter (`taken`).
+    fn value_use(&mut self, expr: &Expr, fn_params: &[String], taken: bool) -> Option<String> {
+        match expr {
+            Expr::Ident(name, _) if !taken && fn_params.contains(name) => Some(name.clone()),
+            Expr::FieldAccess { source, .. } => {
+                let root = source.split("__").next().unwrap_or(source);
+                fn_params.iter().find(|p| *p == root).cloned()
+            }
+            Expr::Call(call) => {
+                let positions = self.function_positions(call);
+                call.args.iter().enumerate().find_map(|(i, a)| {
+                    self.value_use(arg_expr(a), fn_params, positions.contains(&i))
+                })
+            }
+            Expr::BinOp(l, _, r) => self
+                .value_use(l, fn_params, false)
+                .or_else(|| self.value_use(r, fn_params, false)),
+            Expr::UnaryNeg(e, _)
+            | Expr::UnaryBitNot(e, _)
+            | Expr::Cast(e, _, _)
+            | Expr::Member { base: e, .. } => self.value_use(e, fn_params, false),
+            Expr::ArrayLit(items, _) => items
+                .iter()
+                .find_map(|e| self.value_use(e, fn_params, false)),
+            Expr::StringLit(..) => {
+                let mut reads = BTreeSet::new();
+                super::refs::collect_expr_refs(expr, &mut reads);
+                fn_params.iter().find(|p| reads.contains(*p)).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// Refuse the module `module`, called at `span`, when it reaches
+    /// itself (module_system.md §8): through the modules its body calls,
+    /// or through a module it passes as a function argument, a call with
+    /// holes. A module is inlined where it is called, and a function
+    /// argument where its parameter is called, so either kind of
+    /// recursion has no end. A module found to reach nothing of itself is
+    /// remembered, so each is walked once per compile.
+    pub(super) fn refuse_recursion(&mut self, module: &str, span: Span) -> Result<(), String> {
+        if self.acyclic_modules.contains(module) {
+            return Ok(());
+        }
+        let mut path: Vec<(String, bool)> = vec![(module.to_string(), false)];
+        if let Some(cycle) = self.cycle_from(module, module, &mut path, &mut BTreeSet::new()) {
+            let through_function = cycle.iter().any(|(_, f)| *f);
+            let shown = cycle
+                .iter()
+                .map(|(m, f)| {
+                    if *f {
+                        format!("`{m}` (as a function)")
+                    } else {
+                        format!("`{m}`")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" → ");
+            let line = self
+                .module_cache
+                .get(module)
+                .and_then(|m| m.line)
+                .map(|l| format!(" (line {l})"))
+                .unwrap_or_default();
+            return Err(if through_function {
+                format!(
+                    "line {}, col {}: module `{module}`{line} reaches itself through a function \
+                     argument: {shown}; a function argument is inlined where its parameter is \
+                     called, so recursion through function parameters has no end, as a module's \
+                     through its calls has none (module_system.md §8)",
+                    span.line, span.col
+                )
+            } else {
+                format!(
+                    "line {}, col {}: module `{module}`{line} calls itself: {shown}; a module is \
+                     inlined where it is called, so one that reaches itself has no end \
+                     (module_system.md §5)",
+                    span.line, span.col
+                )
+            });
+        }
+        self.acyclic_modules.insert(module.to_string());
+        Ok(())
+    }
+
+    /// The path from `from` back to `target` through the modules `from`'s
+    /// body calls or passes as functions, each step marked whether it is
+    /// a function argument; `None` when there is none.
+    fn cycle_from(
+        &mut self,
+        from: &str,
+        target: &str,
+        path: &mut Vec<(String, bool)>,
+        seen: &mut BTreeSet<String>,
+    ) -> Option<Vec<(String, bool)>> {
+        if !seen.insert(from.to_string()) {
+            return None;
+        }
+        let module = self.resolve_module(from).ok()??.clone();
+        let mut callees: Vec<(String, bool)> = Vec::new();
+        let own: BTreeSet<String> = module
+            .statements
+            .iter()
+            .flat_map(|s| match s {
+                Statement::Binding(b) => b.targets.clone(),
+                _ => Vec::new(),
+            })
+            .chain(module.inputs.iter().cloned())
+            .collect();
+        for stmt in &module.statements {
+            if let Statement::Binding(b) = stmt {
+                called_modules(&b.value, &module.inputs, &own, false, &mut callees);
+            }
+        }
+        for (callee, as_function) in callees {
+            if self.acyclic_modules.contains(&callee) {
+                continue;
+            }
+            let is_module = self.has_known_module(&callee)
+                || (super::registry::lookup(&callee).is_none()
+                    && matches!(self.resolve_module(&callee), Ok(Some(_))));
+            if !is_module {
+                continue;
+            }
+            path.push((callee.clone(), as_function));
+            if callee == target {
+                return Some(path.clone());
+            }
+            if let Some(found) = self.cycle_from(&callee, target, path, seen) {
+                return Some(found);
+            }
+            path.pop();
+        }
+        None
+    }
+}
+
+/// The names `expr` calls, or passes where a function may be taken (a
+/// call with holes, or a bare name as a call's argument that is not one
+/// of the scope's own `own` names), each marked whether it is passed as
+/// a function. `params` are the module's parameters, whose calls are of
+/// a function parameter, not of a module.
+fn called_modules(
+    expr: &Expr,
+    params: &[String],
+    own: &BTreeSet<String>,
+    as_function: bool,
+    out: &mut Vec<(String, bool)>,
+) {
+    match expr {
+        Expr::Call(call) => {
+            let partial = has_hole(call);
+            if !params.contains(&call.func) {
+                out.push((call.func.clone(), as_function || partial));
+            }
+            for a in &call.args {
+                match arg_expr(a) {
+                    Expr::Ident(name, _) if !own.contains(name) => out.push((name.clone(), true)),
+                    // A filled argument is a value of the scope, its
+                    // calls ordinary ones.
+                    e => called_modules(e, params, own, false, out),
+                }
+            }
+        }
+        Expr::BinOp(l, _, r) => {
+            called_modules(l, params, own, false, out);
+            called_modules(r, params, own, false, out);
+        }
+        Expr::UnaryNeg(e, _)
+        | Expr::UnaryBitNot(e, _)
+        | Expr::Cast(e, _, _)
+        | Expr::Member { base: e, .. } => called_modules(e, params, own, false, out),
+        Expr::ArrayLit(items, _) => {
+            for e in items {
+                called_modules(e, params, own, false, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names a tile's holes, branch conditions and projection sources
+/// read, into `out`.
+fn tile_names(pieces: &[TilePiece], out: &mut BTreeSet<String>) {
+    for piece in pieces {
+        match piece {
+            TilePiece::Static(_) => {}
+            TilePiece::Hole(h) => super::refs::collect_expr_refs(&h.expr, out),
+            TilePiece::Branch {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                super::refs::collect_expr_refs(cond, out);
+                tile_names(then, out);
+                if let Some(o) = otherwise {
+                    tile_names(o, out);
+                }
+            }
+            TilePiece::Projection { body, .. } => tile_names(body, out),
+        }
+    }
+}

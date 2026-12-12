@@ -593,6 +593,7 @@ fn expr_form(e: &Expr) -> &'static str {
         Expr::Cast(..) => "cast",
         Expr::For(_) => "for expression",
         Expr::Member { .. } => "member access",
+        Expr::Hole { .. } => "hole",
     }
 }
 
@@ -654,6 +655,7 @@ fn every_form() -> Vec<&'static str> {
         "cast",
         "for expression",
         "member access",
+        "hole",
         "for over a producer",
         "for over a comprehension",
         "for over a derived producer",
@@ -698,7 +700,8 @@ fn walk_expr(e: &Expr, seen: &mut std::collections::BTreeSet<&'static str>) {
         | Expr::FloatLit(..)
         | Expr::StringLit(..)
         | Expr::BoolLit(..)
-        | Expr::FieldAccess { .. } => {}
+        | Expr::FieldAccess { .. }
+        | Expr::Hole { .. } => {}
     }
 }
 

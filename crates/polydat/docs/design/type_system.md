@@ -1561,7 +1561,53 @@ Sharing changes no value, only the number of nodes.
 
 ---
 
-## 9. Cross-references
+## 9. Function types
+
+A **function type**, `fn(T, …) -> T`, is the type of a module parameter
+that takes a function when the program is built
+([module_system.md](module_system.md) §8). Its parameters' and its
+result's types are any types of one value or records; its result is one
+type, a record for several values:
+
+```text
+fn(f64, f64) -> f64
+fn(Welford, f64) -> Welford
+fn(u64) -> {jump: f64, ascent: bool}
+```
+
+`type Name := fn(…) -> …` names one, as `type` names a record type
+(§8.2), and the alias is usable wherever a module parameter's type is
+written. Function types are structural: two are one type when their
+parameters and results are.
+
+A function is never a value, so a function type is no `PortType` and no
+`Value`, and no engine knows it: the function is substituted where its
+parameter is called, and the call runs as any call does. It is refused
+everywhere but a module parameter:
+
+| Written | Refusal |
+| --- | --- |
+| a module output, `-> (y: fn(f64) -> f64)` | ``output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned`` |
+| a record's member, `{f: fn(f64) -> f64}` | ``its member `f` is the function type `fn(f64) -> f64`; a record's members are values, and a function is never stored`` |
+| a function type's parameter or result, `fn(fn(f64) -> f64) -> f64` | ``its parameter is the function type `fn(f64) -> f64`; a function type's parameters and result are values, since a function is passed only to a module parameter`` |
+| no parameter, `fn() -> f64` | ``a function type takes at least one parameter; a function of nothing is a value, which a parameter of its result's type takes`` |
+| a `shared` annotation | ``a cell holds a value, and a function is never stored`` |
+
+A function argument's shape reaches its parameter's type when it has the
+type's number of open parameters, each of the type's parameter types
+reaches the open parameter's by the widening relation (§3, "The
+widening relation"), a record only the same record type, and the
+argument's result reaches the type's result the same way.
+
+**Implementation.** `polydat-core/src/dsl/records.rs` (`Shape::Function`,
+`FnType`, resolving function types and their refusals),
+`polydat-core/src/dsl/functions.rs` (function arguments, their shape,
+and the substitution), `polydat-grammar/src/ast.rs`
+(`TypeExpr::Function`, `Expr::Hole`).
+
+---
+
+## 10. Cross-references
 
 - [composition_substrate.md](composition_substrate.md) §T1,
   §T2, §T3 — the typed-slot axioms this catalog enforces.

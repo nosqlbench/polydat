@@ -102,7 +102,8 @@ pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::StringLit(s, _) => {
             collect_string_interpolation_refs(s, out);
         }
-        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) => {}
+        // A hole is no value, and reads nothing.
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::Hole { .. } => {}
     }
 }
 
@@ -196,7 +197,8 @@ pub fn collect_projection_refs(expr: &Expr, out: &mut Vec<ProjectionRef>) {
         | Expr::StringLit(..)
         | Expr::IntLit(..)
         | Expr::BoolLit(..)
-        | Expr::FloatLit(..) => {}
+        | Expr::FloatLit(..)
+        | Expr::Hole { .. } => {}
     }
 }
 

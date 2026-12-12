@@ -817,7 +817,7 @@ fn collect_expr_idents(expr: &Expr, out: &mut std::collections::HashSet<String>)
         Expr::Ident(name, _) => {
             out.insert(name.clone());
         }
-        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) => {}
+        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) | Expr::Hole { .. } => {}
         Expr::StringLit(_, _) => {
             // String interpolation `{name}` references aren't
             // expanded at the AST level — they're resolved by

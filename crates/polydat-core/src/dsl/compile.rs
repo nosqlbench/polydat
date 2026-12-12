@@ -1079,7 +1079,8 @@ fn substitute_operands<'a>(
         | Expr::StringLit(..)
         | Expr::BoolLit(..)
         | Expr::FieldAccess { .. }
-        | Expr::For(_) => {}
+        | Expr::For(_)
+        | Expr::Hole { .. } => {}
     }
 }
 
@@ -2254,7 +2255,7 @@ pub(super) struct Compiler {
     /// The `type` aliases this scope sees, by name: each one's record
     /// members (type_system.md §8). A scope's own declarations, over
     /// those of the scopes around it.
-    pub(super) type_aliases: std::collections::HashMap<String, Vec<crate::dsl::ast::RecordMember>>,
+    pub(super) type_aliases: std::collections::HashMap<String, crate::dsl::ast::TypeExpr>,
     /// The records of the scope being assembled, by flattened name
     /// (`p`, and `p__a` for a member of `p` that is a record): where each
     /// member's value is (type_system.md §8).
@@ -2267,6 +2268,13 @@ pub(super) struct Compiler {
     /// the scope (type_system.md §8.6): false while a `const`, `shared`
     /// or `volatile` binding compiles, whose calls are its own.
     pub(super) share_calls: bool,
+    /// The function parameters of the modules being inlined, by the name
+    /// each inlining gives its parameter, each bound to the function its
+    /// call passes (module_system.md §8).
+    pub(super) functions: std::collections::HashMap<String, super::functions::BoundFn>,
+    /// The modules found to reach nothing of themselves, through calls
+    /// or function arguments, in this compile (module_system.md §8).
+    pub(super) acyclic_modules: HashSet<String>,
 }
 
 /// Records a cursor whose `range(...)` bounds reference const
@@ -2561,6 +2569,8 @@ impl Compiler {
             records: std::collections::HashMap::new(),
             record_outputs: std::collections::HashMap::new(),
             share_calls: true,
+            functions: std::collections::HashMap::new(),
+            acyclic_modules: HashSet::new(),
         }
     }
 
@@ -3713,6 +3723,12 @@ impl Compiler {
     ) -> Result<PolydatAssembler, String> {
         self.declare_types(&file.statements)?;
         self.register_local_modules(file)?;
+        // A function argument written by name is a function, not a wire
+        // the scope reads (module_system.md §8).
+        let canonical = PolydatFile {
+            statements: self.canonical_function_args(&file.statements, &[]),
+        };
+        let file = &canonical;
         self.records.clear();
         self.record_outputs.clear();
         self.const_exprs = scope_consts(&file.statements);

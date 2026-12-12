@@ -155,6 +155,15 @@ a binding may still be named `if` (`if := …`). An expression cannot
 read it by that name, since `if` in expression position opens the
 intrinsic.
 
+`_` alone is a **reserved token**, the hole of a partial application
+(§[8.2](#sec-holes)): it names nothing, so no binding, parameter or
+wire is called `_` (`` `_` at line 2, col 1 is reserved: it is the hole
+of a partial application (`m(a: 1, b: _)`), and names nothing; choose
+another name ``), and it is written only as a call's argument. A name
+that begins with it, `_tmp`, is an ordinary name. `fn` is an ordinary
+identifier that opens a function type where a type is written and is
+followed by `(` (§[15.2](#sec-function-types)).
+
 <a id="sec-operators"></a>
 ### 1.3 Operator and punctuation tokens
 
@@ -166,6 +175,7 @@ intrinsic.
 :=                         binding
 =                          only after `extern …: T` and `cursor …`
 :  ->  .  ,                annotation, module arrow, field access, separator
+_                          the hole of a partial application (§8.2)
 ( ) [ ] { }               grouping, arrays, module bodies
 ```
 
@@ -1204,6 +1214,71 @@ are one node (type_system.md §8.6), so `f(xs).a + f(xs).b` evaluates
 `f` once per cycle; a node with a side channel or nondeterminism, and a
 call in a `const`, `shared` or `volatile` binding, is never shared.
 
+<a id="sec-holes"></a>
+### 8.2 Holes and function arguments
+
+A module parameter of a function type (§[15.2](#sec-function-types))
+takes a **function argument** when the program is built
+([module_system.md](module_system.md) §8): a formal module or a library
+node by name, or a **partial application**, a call that marks each
+parameter it leaves open with the **hole** `_`, by name (`k: 1.5, x:
+_`) or by position (`1.5, _`). The holes, not the position, make a call
+partial: a call with no hole is an ordinary call everywhere, a value. A
+partial application is a function of its holes, in the order they are
+written.
+
+A hole may rename the parameter it leaves open, `lo: _ as extrema`: the
+partial function's parameter is then called `extrema` wherever the
+function is applied. A hole is never a value, so `as` after `_` is
+always an alias, never a cast, and the hole is the whole argument:
+nothing computes with it (`_ + 1` is refused).
+
+```polydat compile
+input cycle: u64
+type Pick := fn(f64, f64) -> f64
+twice(f: fn(f64) -> f64, x: f64) -> (y: f64) := {
+    y := f(f(x))
+}
+quad(g: fn(f64) -> f64, x: f64) -> (y: f64) := {
+    y := twice(g, twice(f: g, x: x))
+}
+blend(step: Pick, a: f64, b: f64) -> (y: f64) := {
+    y := step(extrema: a, weight: b)
+}
+scale(k: f64, x: f64) -> (y: f64) := {
+    y := k * x
+}
+mix(lo: f64, hi: f64, w: f64) -> (y: f64) := {
+    y := lo + w * (hi - lo)
+}
+v := cycle as f64
+a := twice(scale(k: 1.5, x: _), v)
+b := twice(f64_neg, v)
+c := quad(scale(2.0, _), v)
+d := blend(mix(lo: _ as extrema, hi: 10.0, w: _ as weight), v, 0.25)
+```
+
+Inlining `twice` substitutes its argument where the body calls `f`:
+`f(x)` is `scale(k: 1.5, x: x)`, the body's arguments filling the holes,
+by position in their order and by name by the holes' names, aliases
+included (`blend` calls `step(extrema: a, weight: b)`). A function
+parameter is passed on by name to another module's function parameter
+(`quad`). Nothing is dispatched at run time. These are refused:
+
+```text
+a := scale(k: 1.5, x: _)                      # `scale(k: 1.5, x: _)` has a hole `_`, so it is a function, and only a function-typed module parameter takes one; fill every parameter to call it here
+a := twice(scale(k: _ as z, x: _ as z), v)    # two holes are named `z`, at …; each open parameter of a partial application has a name of its own
+a := twice(scale(k: 1.5, x: _ as f64), v)     # the hole `_ as f64` at … is named `f64`, which is a type; `as` after `_` names the open parameter and never casts, so its name is no type
+a := twice(scale(k: 1.5 as extrema, x: _), v) # unknown type `extrema` in `... as extrema` cast; `as` names a type, and renames a parameter only after a hole (`b: _ as extrema`)
+a := twice(scale, v)                          # module `twice`: its parameter `f` is fn(f64) -> f64, and `scale` is fn(f64, f64) -> f64; …
+```
+
+A body that calls a function parameter with the wrong number of
+arguments, or one of a type that does not reach the parameter type's,
+is refused naming the parameter's type; so is a body that reads a
+function parameter as a value, a function output, and recursion through
+function parameters ([module_system.md](module_system.md) §8).
+
 ---
 
 <a id="sec-interpolation"></a>
@@ -1515,6 +1590,10 @@ comparison's `bool` for `-> (c: u64)`, a `u8` for `u64`, a `u64` for
 line, the output and both types ([module_system.md](module_system.md)
 §4).
 
+A parameter, never an output, may have a function type
+(§[15.2](#sec-function-types)), and takes a function when the program
+is built (§[8.2](#sec-holes)).
+
 A parameter or an output may have a record type (§[15.1](#sec-record-types)),
 written out or by its alias. A record argument must be a record of the
 parameter's type; the body reads its members (`w.n`). A record output
@@ -1775,6 +1854,25 @@ the scope sees, its own or one a library file exports, is refused where
 the module is defined or the binding compiled (`` `strr` is not a type:
 neither a type keyword nor a `type` declared in this scope or exported
 by a library module ``). `extern` and `input` take type keywords only.
+
+<a id="sec-function-types"></a>
+### 15.2 Function types
+
+Where a module parameter's type is written, a type may also be a
+**function type**, `fn(T, …) -> T`, or the name of one declared with
+`type` ([type_system.md](type_system.md) §9):
+
+```polydat
+type Step := fn(f64, f64) -> f64
+type Reach := fn(u64) -> {jump: f64, ascent: bool}
+```
+
+A function type has at least one parameter, each a type of one value or
+a record, and one result, a record for several values. Function types
+are structural, as record types are. A function type anywhere but a
+module parameter is refused: as an output (a function is never
+returned), a record's member or a `shared` annotation (a function is
+never stored), and a function type's parameter or result.
 
 ---
 
@@ -2610,6 +2708,16 @@ The parser/compiler reject, with diagnostics:
   (§[8.1](#sec-records), §[13](#sec-modules)); a `type` declared twice in
   a scope, with no members, or with a member twice, and a type name that
   names nothing (§[15.1](#sec-record-types)).
+- `_` as a name, and a hole anywhere but as a call's argument; a call
+  with a hole outside a function-typed parameter; two holes of one name,
+  a hole's alias that is a type; a function argument whose shape does
+  not reach its parameter's type, and a value or a call with no hole
+  where a function is taken; a function parameter read as a value, a
+  function output, a function type as a member, a parameter or a result
+  of a function type; a call of a function parameter with the wrong
+  number or types of arguments; and a module that reaches itself,
+  through its calls or a function argument (§[8.2](#sec-holes),
+  §[15.2](#sec-function-types)).
 - An `if` block without `else`, or with anything but `{` or `if` after
   `else` (§[7.1](#sec-if-block)).
 - A `for` statement whose `{` is not on the comprehension's line; a bare
@@ -2626,7 +2734,7 @@ The parser/compiler reject, with diagnostics:
   compile reports one as a warning.
 
 > There is **no** “reserved word used as a name” error beyond the eight
-> hard-unusable keywords, and **no** “chained dot rejected” error —
+> hard-unusable keywords and the reserved `_`, and **no** “chained dot rejected” error —
 > chained field access is accepted (§[11.1](#sec-field-access)). Do not
 > assume rejections this spec does not list.
 
@@ -2692,14 +2800,16 @@ modifier       ::= "const" | "shared" | "volatile"
 module_def     ::= ident "(" typed_param_list ")"
                    "->" "(" typed_param_list ")"
                    ":=" "{" statement* "}"
-typed_param    ::= ident ":" type
+typed_param    ::= ident ":" type             (* a function type: parameters only *)
 
-type_def       ::= "type" ident ":=" record_type
+type_def       ::= "type" ident ":=" (record_type | function_type)
 type           ::= type_keyword
                 |  ident                      (* a `type` alias *)
                 |  record_type
+                |  function_type              (* §15.2 *)
 record_type    ::= "{" member_decl ("," member_decl)* ","? "}"
 member_decl    ::= ident ":" type
+function_type  ::= "fn" "(" type ("," type)* ")" "->" type
 
 pragma         ::= "pragma" ident
 ```
@@ -2728,8 +2838,11 @@ expr           ::= ident
 
 call_expr      ::= ident "(" arg_list? ")"
 arg_list       ::= arg ("," arg)*
-arg            ::= expr                       (* positional *)
-                |  ident ":" expr             (* named *)
+arg            ::= arg_value                  (* positional *)
+                |  ident ":" arg_value        (* named *)
+arg_value      ::= expr
+                |  hole                       (* §8.2: a function position only *)
+hole           ::= "_" ("as" ident)?          (* the alias renames the open parameter *)
 
 cast_expr      ::= expr "as" type_keyword     (* postfix; binds to the atom *)
 field_access   ::= ident ("." ident)+         (* flattened: the wire a__b__c *)
@@ -2749,10 +2862,10 @@ string_literal ::= ("\"" | "'") ( char | "{" expr "}" | "{{" | "}}" )* (matching
 array_literal  ::= "[" (expr ("," expr)*)? "]"
 ```
 
-Fourteen expression constructors, matching the AST: eleven that survive
+Fifteen expression constructors, matching the AST: twelve that survive
 parse as themselves (`Ident`, `IntLit`, `FloatLit`, `StringLit`,
-`BoolLit`, `ArrayLit`, `Call`, `FieldAccess`, `Member`, `Cast`, `For`)
-and three sugar forms
+`BoolLit`, `ArrayLit`, `Call`, `FieldAccess`, `Member`, `Cast`, `For`,
+and `Hole`, only as a call's argument) and three sugar forms
 (`BinOp`, `UnaryNeg`, `UnaryBitNot`) that desugar to calls. The block
 form of `if` is not a constructor: the parser rewrites it to the
 `if(…)` call before anything else sees it

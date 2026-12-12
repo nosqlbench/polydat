@@ -1718,11 +1718,9 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                             f.source.to_text(),
                             f.body.len()
                         ),
-                        Statement::TypeDef(t) => println!(
-                            "  type      {} := {}",
-                            t.name,
-                            polydat::dsl::ast::record_text(&t.members)
-                        ),
+                        Statement::TypeDef(t) => {
+                            println!("  type      {} := {}", t.name, t.ty.to_text())
+                        }
                         Statement::Tile(t) => println!(
                             "  tile      {} : {} ({} pieces)",
                             t.name,

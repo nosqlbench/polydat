@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 use crate::ast::PortType;
 use crate::compile::assembly::{PolydatAssembler, WireRef};
-use crate::dsl::ast::{Arg, Expr, RecordMember, Statement, TypeExpr};
+use crate::dsl::ast::{Arg, Expr, RecordMember, Statement, TypeExpr, record_text};
 use crate::dsl::lexer::Span;
 
 use super::compile::Compiler;
@@ -38,29 +38,74 @@ pub(crate) struct RecordType {
 }
 
 /// What a declared type is once its names are resolved: one value of a
-/// port type, or a record.
+/// port type, a record, or a function type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Shape {
     /// One value of a port type.
     Value(PortType),
     /// A record of members.
     Record(RecordType),
+    /// A function type (type_system.md §9): only a module parameter has
+    /// one, and it takes a function at build.
+    Function(FnType),
+}
+
+/// A function type resolved (type_system.md §9): its parameters' types,
+/// in order, and its result's. Each is a value or a record, never a
+/// function: functions are second class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FnType {
+    /// The parameters' types, in order.
+    pub(crate) params: Vec<Shape>,
+    /// The result's type.
+    pub(crate) result: Box<Shape>,
+}
+
+impl FnType {
+    /// The type as source text: `fn(f64, f64) -> f64`.
+    pub(crate) fn to_text(&self) -> String {
+        format!(
+            "fn({}) -> {}",
+            self.params
+                .iter()
+                .map(Shape::text)
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.result.text()
+        )
+    }
 }
 
 impl Shape {
-    /// The type as source text: a keyword, or `{name: type, …}`.
+    /// The type as source text: a keyword, `{name: type, …}`, or
+    /// `fn(T, …) -> T`.
     pub(crate) fn text(&self) -> String {
         match self {
             Shape::Value(t) => t.to_keyword().to_string(),
             Shape::Record(r) => r.to_text(),
+            Shape::Function(f) => f.to_text(),
         }
     }
 
-    /// The type as a refusal names it: `a u64`, `a record {a: u64}`.
+    /// The type as a refusal names it: `a u64`, `a record {a: u64}`, `a
+    /// function fn(f64) -> f64`.
     pub(crate) fn described(&self) -> String {
         match self {
             Shape::Value(t) => format!("a {}", t.to_keyword()),
             Shape::Record(r) => format!("a record {}", r.to_text()),
+            Shape::Function(f) => format!("a function {}", f.to_text()),
+        }
+    }
+
+    /// Whether a value of type `self` reaches type `to` (type_system.md
+    /// §9): a value by the language's one widening relation
+    /// ([`super::family::widens`]), a record when the two are one record
+    /// type. No function reaches anything: none is a value.
+    pub(crate) fn reaches(&self, to: &Shape) -> bool {
+        match (self, to) {
+            (Shape::Value(a), Shape::Value(b)) => super::family::widens(*a, *b),
+            (Shape::Record(a), Shape::Record(b)) => a == b,
+            _ => false,
         }
     }
 }
@@ -116,6 +161,8 @@ impl RecordType {
                         out.push((format!("{name}__{path}"), t));
                     }
                 }
+                // A member is never a function (type_system.md §9).
+                Shape::Function(_) => {}
             }
         }
         out
@@ -151,10 +198,11 @@ impl RecordValue {
             .map(|(name, shape)| {
                 let wire = format!("{base}__{name}");
                 match shape {
-                    Shape::Value(_) => MemberValue::Wire(WireRef::node(wire)),
                     Shape::Record(inner) => {
                         MemberValue::Record(RecordValue::of_named(&wire, inner))
                     }
+                    // A member is never a function (type_system.md §9).
+                    Shape::Value(_) | Shape::Function(_) => MemberValue::Wire(WireRef::node(wire)),
                 }
             })
             .collect();
@@ -191,12 +239,12 @@ impl RecordValue {
 }
 
 /// The `type` declarations among `statements`, by name: each one's
-/// members. A name declared twice in one scope is refused, naming both
-/// lines.
+/// type, a record or a function type. A name declared twice in one scope
+/// is refused, naming both lines.
 pub(crate) fn declared_types(
     statements: &[Statement],
-) -> Result<HashMap<String, (Vec<RecordMember>, Span)>, String> {
-    let mut out: HashMap<String, (Vec<RecordMember>, Span)> = HashMap::new();
+) -> Result<HashMap<String, (TypeExpr, Span)>, String> {
+    let mut out: HashMap<String, (TypeExpr, Span)> = HashMap::new();
     for stmt in statements {
         if let Statement::TypeDef(t) = stmt {
             if let Some((_, first)) = out.get(&t.name) {
@@ -206,20 +254,21 @@ pub(crate) fn declared_types(
                     t.name, t.span.line, t.span.col, t.name, first.line
                 ));
             }
-            out.insert(t.name.clone(), (t.members.clone(), t.span));
+            out.insert(t.name.clone(), (t.ty.clone(), t.span));
         }
     }
     Ok(out)
 }
 
-/// The members of the `type` alias `name` that a library file declares:
+/// The type of the `type` alias `name` that a library file declares:
 /// the program's directory and library paths, then the embedded standard
 /// library, in module-resolution order. A standard-library module exports
-/// the record types it declares this way (type_system.md §8).
-pub(crate) fn library_type(dirs: &[std::path::PathBuf], name: &str) -> Option<Vec<RecordMember>> {
+/// the record and function types it declares this way (type_system.md
+/// §8, §9).
+pub(crate) fn library_type(dirs: &[std::path::PathBuf], name: &str) -> Option<TypeExpr> {
     let from = |statements: &[Statement]| {
         statements.iter().find_map(|s| match s {
-            Statement::TypeDef(t) if t.name == name => Some(t.members.clone()),
+            Statement::TypeDef(t) if t.name == name => Some(t.ty.clone()),
             _ => None,
         })
     };
@@ -244,18 +293,22 @@ pub(crate) fn library_type(dirs: &[std::path::PathBuf], name: &str) -> Option<Ve
 }
 
 /// Resolve `ty` to its [`Shape`]: a keyword is a value of its port type,
-/// a record its members resolved, and any other name the alias `aliases`
-/// gives it. A name that is neither a keyword nor an alias is refused.
+/// a record its members resolved, a function type its parameters and
+/// result resolved, and any other name the alias `aliases` gives it. A
+/// name that is neither a keyword nor an alias is refused, and so is a
+/// function type where a value is (type_system.md §9): as a record's
+/// member, or as a function type's parameter or result, since functions
+/// are second class.
 pub(crate) fn resolve_type(
     ty: &TypeExpr,
-    aliases: &dyn Fn(&str) -> Option<Vec<RecordMember>>,
+    aliases: &dyn Fn(&str) -> Option<TypeExpr>,
 ) -> Result<Shape, String> {
     resolve_at(ty, aliases, 0)
 }
 
 fn resolve_at(
     ty: &TypeExpr,
-    aliases: &dyn Fn(&str) -> Option<Vec<RecordMember>>,
+    aliases: &dyn Fn(&str) -> Option<TypeExpr>,
     depth: usize,
 ) -> Result<Shape, String> {
     // Deeper than this, an alias names itself through others.
@@ -271,26 +324,63 @@ fn resolve_at(
             if let Some(t) = PortType::from_keyword(name) {
                 return Ok(Shape::Value(t));
             }
-            let Some(members) = aliases(name) else {
+            let Some(aliased) = aliases(name) else {
                 return Err(format!(
                     "`{name}` is not a type: neither a type keyword nor a `type` declared in \
                      this scope or exported by a library module"
                 ));
             };
-            resolve_members(&members, aliases, depth + 1)
+            resolve_at(&aliased, aliases, depth + 1)
         }
         TypeExpr::Record(members) => resolve_members(members, aliases, depth + 1),
+        TypeExpr::Function { params, result } => {
+            let value = |t: &TypeExpr, role: &str| match resolve_at(t, aliases, depth + 1)? {
+                Shape::Function(f) => Err(format!(
+                    "`{}`: its {role} is the function type `{}`; a function type's parameters \
+                     and result are values, since a function is passed only to a module \
+                     parameter (type_system.md §9)",
+                    ty.to_text(),
+                    f.to_text()
+                )),
+                shape => Ok(shape),
+            };
+            let params = params
+                .iter()
+                .map(|p| value(p, "parameter"))
+                .collect::<Result<Vec<_>, String>>()?;
+            if params.is_empty() {
+                return Err(format!(
+                    "`{}`: a function type takes at least one parameter; a function of nothing \
+                     is a value, which a parameter of its result's type takes (type_system.md §9)",
+                    ty.to_text()
+                ));
+            }
+            let result = value(result, "result")?;
+            Ok(Shape::Function(FnType {
+                params,
+                result: Box::new(result),
+            }))
+        }
     }
 }
 
 fn resolve_members(
     members: &[RecordMember],
-    aliases: &dyn Fn(&str) -> Option<Vec<RecordMember>>,
+    aliases: &dyn Fn(&str) -> Option<TypeExpr>,
     depth: usize,
 ) -> Result<Shape, String> {
     let resolved = members
         .iter()
-        .map(|m| Ok((m.name.clone(), resolve_at(&m.ty, aliases, depth)?)))
+        .map(|m| match resolve_at(&m.ty, aliases, depth)? {
+            Shape::Function(f) => Err(format!(
+                "`{}`: its member `{}` is the function type `{}`; a record's members are \
+                 values, and a function is never stored (type_system.md §9)",
+                record_text(members),
+                m.name,
+                f.to_text()
+            )),
+            shape => Ok((m.name.clone(), shape)),
+        })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Shape::Record(RecordType::new(resolved)))
 }
@@ -328,7 +418,7 @@ pub(crate) fn scope_records(
                         .zip(ty.members())
                         .filter_map(|(t, (_, shape))| match shape {
                             Shape::Record(r) => Some((t.clone(), r.clone())),
-                            Shape::Value(_) => None,
+                            Shape::Value(_) | Shape::Function(_) => None,
                         })
                         .collect(),
                 };
@@ -402,12 +492,12 @@ impl ScalarRole<'_> {
 }
 
 impl Compiler {
-    /// The members of the `type` alias `name` as this scope sees it: one
+    /// The type of the `type` alias `name` as this scope sees it: one
     /// the scope declares, else one a library file exports
     /// ([`library_type`]).
-    pub(super) fn alias_members(&self, name: &str) -> Option<Vec<RecordMember>> {
-        if let Some(members) = self.type_aliases.get(name) {
-            return Some(members.clone());
+    pub(super) fn alias_type(&self, name: &str) -> Option<TypeExpr> {
+        if let Some(ty) = self.type_aliases.get(name) {
+            return Some(ty.clone());
         }
         let mut dirs: Vec<std::path::PathBuf> = self.source_dir.iter().cloned().collect();
         dirs.extend(self.polydat_lib_paths.iter().cloned());
@@ -417,15 +507,15 @@ impl Compiler {
     /// Resolve a declared type against this scope's aliases
     /// ([`resolve_type`]).
     pub(super) fn resolve_scope_type(&self, ty: &TypeExpr) -> Result<Shape, String> {
-        resolve_type(ty, &|name| self.alias_members(name))
+        resolve_type(ty, &|name| self.alias_type(name))
     }
 
     /// Record this scope's `type` declarations, refusing a name declared
     /// twice ([`declared_types`]). An inner scope's declaration shadows an
     /// outer one of the same name.
     pub(super) fn declare_types(&mut self, statements: &[Statement]) -> Result<(), String> {
-        for (name, (members, _)) in declared_types(statements)? {
-            self.type_aliases.insert(name, members);
+        for (name, (ty, _)) in declared_types(statements)? {
+            self.type_aliases.insert(name, ty);
         }
         Ok(())
     }
@@ -449,7 +539,7 @@ impl Compiler {
                 .map(|r| r.ty.clone()),
             Expr::Member { base, member, .. } => match self.record_type_of(base)?.member(member)? {
                 Shape::Record(inner) => Some(inner.clone()),
-                Shape::Value(_) => None,
+                Shape::Value(_) | Shape::Function(_) => None,
             },
             Expr::Call(call) if call.func == "if" && call.args.len() == 3 => {
                 let branch = |i: usize| match &call.args[i] {
@@ -457,10 +547,18 @@ impl Compiler {
                 };
                 branch(1).or_else(|| branch(2))
             }
+            // A call of a function parameter answers its declared result
+            // (module_system.md §8).
+            Expr::Call(call) if self.is_function(&call.func) => {
+                match self.function_result(&call.func)? {
+                    Shape::Record(r) => Some(r.clone()),
+                    Shape::Value(_) | Shape::Function(_) => None,
+                }
+            }
             Expr::Call(call) if self.has_known_module(&call.func) => {
                 match self.module_result_shape(&call.func)? {
                     Shape::Record(r) => Some(r),
-                    Shape::Value(_) => None,
+                    Shape::Value(_) | Shape::Function(_) => None,
                 }
             }
             Expr::Call(call) => node_record_type(super::registry::lookup(&call.func)?),
@@ -810,6 +908,13 @@ impl Compiler {
                     .map_err(|e| format!("shared binding '{name}: {}': {e}", t.to_text()))
             })
             .transpose()?;
+        if let Some(Shape::Function(f)) = &annotated {
+            return Err(format!(
+                "shared binding '{name}: {}': a cell holds a value, and a function is never \
+                 stored (module_system.md §8)",
+                f.to_text()
+            ));
+        }
         let given = self.record_type_of(&b.value);
         let shown = super::pprint::pp_expr(&b.value);
         let ty = match (annotated, given) {
@@ -870,10 +975,11 @@ impl Compiler {
                     .map(|(m, shape)| {
                         let name = format!("{base}__{m}");
                         match shape {
-                            Shape::Value(_) => {
+                            Shape::Record(inner) => MemberValue::Record(cells(&name, inner)),
+                            // A member is never a function (type_system.md §9).
+                            Shape::Value(_) | Shape::Function(_) => {
                                 MemberValue::Wire(WireRef::node(format!("__port_{name}")))
                             }
-                            Shape::Record(inner) => MemberValue::Record(cells(&name, inner)),
                         }
                     })
                     .collect(),

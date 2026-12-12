@@ -46,7 +46,7 @@ pub(super) struct ResolvedModule {
     /// The `type` declarations of the file that defines the module, by
     /// name, which its signature's aliases resolve against first
     /// (type_system.md §8).
-    pub(super) aliases: std::collections::HashMap<String, Vec<RecordMember>>,
+    pub(super) aliases: std::collections::HashMap<String, TypeExpr>,
     /// Whether this module has a formal typed signature.
     pub(super) is_formal: bool,
     /// The line of the module's definition in the source that defines
@@ -93,7 +93,7 @@ impl Compiler {
                 .aliases
                 .get(name)
                 .cloned()
-                .or_else(|| self.alias_members(name))
+                .or_else(|| self.alias_type(name))
         };
         let resolve = |types: &[Option<TypeExpr>]| {
             types
@@ -105,9 +105,19 @@ impl Compiler {
                 })
                 .collect::<Result<Vec<_>, String>>()
         };
+        let outputs = resolve(&module.output_types)?;
+        for (name, shape) in module.outputs.iter().zip(&outputs) {
+            if let Some(Shape::Function(f)) = shape {
+                return Err(format!(
+                    "output `{name}` is the function type `{}`; a module answers values, and a \
+                     function is never returned (module_system.md §8)",
+                    f.to_text()
+                ));
+            }
+        }
         Ok(SignatureShapes {
             inputs: resolve(&module.input_types)?,
-            outputs: resolve(&module.output_types)?,
+            outputs,
         })
     }
 
@@ -285,10 +295,24 @@ impl Compiler {
         let module_output_types = module.output_types.clone();
         let module_line = module.line;
         let module_is_formal = module.is_formal;
+        // A module that reaches itself, through its calls or a function
+        // argument, has no end (module_system.md §8).
+        self.refuse_recursion(func_name, span)?;
         // A body binding that reads one declared below it reads it
-        // lowered first, as the program's own bindings do.
+        // lowered first, as the program's own bindings do. A function
+        // argument the body writes by name is a function, not a wire it
+        // reads (module_system.md §8).
         let module_stmts = super::compile::in_read_order(&module.statements)
             .map_err(|e| format!("module '{func_name}': {e}"))?;
+        let module_stmts = self.canonical_function_args(&module_stmts, &module_inputs);
+        // The parameters that take a function, which the body calls or
+        // passes on and never reads as a value.
+        let fn_params: Vec<String> = module_inputs
+            .iter()
+            .zip(&input_shapes)
+            .filter(|(_, s)| matches!(s, Some(Shape::Function(_))))
+            .map(|(n, _)| n.clone())
+            .collect();
 
         // Module inlining is the *flatten* combinator
         // (module_system.md §5): the module's `Statement`s splice into
@@ -356,6 +380,16 @@ impl Compiler {
         // that calls it.
         if module_is_formal {
             closed_body_check(func_name, module_line, span, &module_inputs, &module_stmts)?;
+            self.refuse_function_values(func_name, module_line, &fn_params, &module_stmts)?;
+        }
+        // A call with a hole is a function, which only a function-typed
+        // parameter takes (module_system.md §8).
+        for (i, input_name) in module_inputs.iter().enumerate() {
+            if let Some(Arg::Positional(Expr::Call(call))) = arg_map.get(input_name)
+                && !matches!(input_shapes.get(i), Some(Some(Shape::Function(_))))
+            {
+                self.refuse_hole_call(call)?;
+            }
         }
 
         // What the call answers: its one output, or a record of its
@@ -390,6 +424,29 @@ impl Compiler {
                 let Some(Arg::Positional(expr)) = arg_map.get(input_name).cloned() else {
                     continue;
                 };
+                // A function parameter takes a function at build
+                // (module_system.md §8): the body's calls of it are calls
+                // of the function, under the name the inlining binds it
+                // to.
+                if let Some(Some(Shape::Function(declared))) = input_shapes.get(i) {
+                    let fun =
+                        self.function_argument(asm, func_name, input_name, span, declared, &expr)?;
+                    let bound = format!("{prefix}{input_name}");
+                    self.bind_function(
+                        bound.clone(),
+                        super::functions::BoundFn {
+                            fun,
+                            ty: declared.clone(),
+                            param: input_name.clone(),
+                            module: func_name.to_string(),
+                        },
+                    );
+                    arg_map.insert(
+                        input_name.clone(),
+                        Arg::Positional(Expr::Ident(bound, span)),
+                    );
+                    continue;
+                }
                 // A record parameter is passed as its members: the
                 // argument is a record of the same type, which the body
                 // reads under the parameter's name (type_system.md §8).
@@ -872,10 +929,10 @@ fn declared_output_type(
 /// ([`super::records::declared_types`]).
 fn file_aliases(
     statements: &[Statement],
-) -> Result<std::collections::HashMap<String, Vec<RecordMember>>, String> {
+) -> Result<std::collections::HashMap<String, TypeExpr>, String> {
     Ok(super::records::declared_types(statements)?
         .into_iter()
-        .map(|(name, (members, _))| (name, members))
+        .map(|(name, (ty, _))| (name, ty))
         .collect())
 }
 
@@ -1385,6 +1442,16 @@ impl Compiler {
                 }
             }
             Expr::Call(call) => {
+                // A call of a function parameter calls the name the
+                // inlining binds it under (module_system.md §8).
+                let func = match arg_map.get(&call.func) {
+                    Some(Arg::Positional(Expr::Ident(bound, _)))
+                        if module_inputs.contains(&call.func) && self.is_function(bound) =>
+                    {
+                        bound.clone()
+                    }
+                    _ => call.func.clone(),
+                };
                 let rewritten_args: Vec<Arg> = call
                     .args
                     .iter()
@@ -1402,7 +1469,7 @@ impl Compiler {
                     })
                     .collect();
                 Expr::Call(CallExpr {
-                    func: call.func.clone(),
+                    func,
                     args: rewritten_args,
                     span: call.span,
                 })
@@ -1559,7 +1626,7 @@ impl Compiler {
 
     fn resolved_from_def(
         mdef: &crate::dsl::ast::ModuleDef,
-        aliases: std::collections::HashMap<String, Vec<RecordMember>>,
+        aliases: std::collections::HashMap<String, TypeExpr>,
     ) -> ResolvedModule {
         ResolvedModule {
             inputs: mdef.params.iter().map(|p| p.name.clone()).collect(),

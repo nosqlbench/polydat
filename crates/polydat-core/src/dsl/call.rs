@@ -120,6 +120,11 @@ impl Compiler {
         targets: &[String],
         call: &CallExpr,
     ) -> Result<(), String> {
+        // A call of a function parameter is a call of its function
+        // (module_system.md §8).
+        if self.is_function(&call.func) {
+            return self.compile_function_call(asm, targets, call);
+        }
         let found = registry::lookup(&call.func);
         let Some(sig) = found.filter(|_| !self.has_known_module(&call.func)) else {
             if self.try_inline_module(asm, &call.func, &call.args, targets, call.span)? {
@@ -239,6 +244,7 @@ impl Compiler {
         call: &CallExpr,
         single: Option<&str>,
     ) -> Result<PlacedCall, String> {
+        self.refuse_hole_call(call)?;
         let params: Vec<super::call_args::Param<'_>> = sig
             .params
             .iter()
@@ -608,7 +614,7 @@ impl Compiler {
     /// is built ([`Self::known_constant`]). The factory checks each by
     /// kind and constraint.
     #[allow(clippy::too_many_arguments)]
-    fn const_argument(
+    pub(super) fn const_argument(
         &self,
         func: &str,
         param: &str,

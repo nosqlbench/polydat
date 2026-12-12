@@ -103,6 +103,8 @@ mod for_syntax;
 mod free_widening;
 #[path = "function_coverage.rs"]
 mod function_coverage;
+#[path = "functions.rs"]
+mod functions;
 #[path = "fused_none.rs"]
 mod fused_none;
 #[path = "fuzz_conversions.rs"]

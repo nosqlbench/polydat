@@ -39,6 +39,7 @@ pub(crate) mod call;
 mod call_args;
 mod comparison;
 pub(crate) mod family;
+mod functions;
 pub(crate) mod late;
 mod literal;
 mod modules;

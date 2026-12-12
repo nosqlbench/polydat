@@ -40,6 +40,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
             _ => None,
         })
         .collect();
+    let functions = function_params(file);
     for stmt in &file.statements {
         match stmt {
             Statement::InputDecl(d) => {
@@ -80,7 +81,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
             | Statement::TypeDef(_) => continue,
             Statement::Binding(b) => &b.value,
         };
-        validate_expr(expr, &modules, &mut referenced, report);
+        validate_expr(expr, &modules, &functions, &mut referenced, report);
     }
 
     // A name read and declared nowhere is an input the host writes,
@@ -131,7 +132,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
         match stmt {
             Statement::InputDecl(_) => {}
             Statement::Binding(b) => {
-                check_forward_refs(&b.value, &seen_defs, report);
+                check_forward_refs(&b.value, &seen_defs, &functions, report);
                 for t in &b.targets {
                     seen_defs.insert(t.clone());
                 }
@@ -151,11 +152,83 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
     }
 }
 
+/// The program's modules that take a function (module_system.md §8),
+/// each with its parameters, in order, and whether each is of a function
+/// type: written `fn(…) -> …`, or a `type` alias of the file that is one.
+fn function_params(file: &PolydatFile) -> std::collections::HashMap<String, Vec<(String, bool)>> {
+    let function_aliases: HashSet<&str> = file
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            Statement::TypeDef(t) if matches!(t.ty, TypeExpr::Function { .. }) => {
+                Some(t.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let is_function = |t: &TypeExpr| match t {
+        TypeExpr::Function { .. } => true,
+        TypeExpr::Named(name) => function_aliases.contains(name.as_str()),
+        TypeExpr::Record(_) => false,
+    };
+    file.statements
+        .iter()
+        .filter_map(|s| match s {
+            Statement::ModuleDef(m) if m.params.iter().any(|p| is_function(&p.typ)) => Some((
+                m.name.clone(),
+                m.params
+                    .iter()
+                    .map(|p| (p.name.clone(), is_function(&p.typ)))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the argument `index` of `call` is taken by a function-typed
+/// parameter of a module of `functions`: one named so, or the positional
+/// argument that fills it.
+fn in_function_position(
+    call: &CallExpr,
+    index: usize,
+    functions: &std::collections::HashMap<String, Vec<(String, bool)>>,
+) -> bool {
+    let Some(params) = functions.get(&call.func) else {
+        return false;
+    };
+    match &call.args[index] {
+        Arg::Named(name, _) => params.iter().any(|(p, f)| p == name && *f),
+        Arg::Positional(_) => {
+            let named: HashSet<&str> = call
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    Arg::Named(n, _) => Some(n.as_str()),
+                    Arg::Positional(_) => None,
+                })
+                .collect();
+            let position = call.args[..index]
+                .iter()
+                .filter(|a| matches!(a, Arg::Positional(_)))
+                .count();
+            params
+                .iter()
+                .filter(|(p, _)| !named.contains(p.as_str()))
+                .nth(position)
+                .is_some_and(|(_, f)| *f)
+        }
+    }
+}
+
 /// Validate an expression: check function names against the registry and
-/// collect all wire references into `referenced`.
+/// collect all wire references into `referenced`. A name passed where a
+/// module of `functions` takes a function is a function, not a wire
+/// (module_system.md §8), and is not collected.
 pub(crate) fn validate_expr(
     expr: &Expr,
     modules: &HashSet<String>,
+    functions: &std::collections::HashMap<String, Vec<(String, bool)>>,
     referenced: &mut HashSet<String>,
     report: &mut DiagnosticReport,
 ) {
@@ -178,27 +251,30 @@ pub(crate) fn validate_expr(
             }
 
             // Validate arguments recursively
-            for arg in &call.args {
+            for (i, arg) in call.args.iter().enumerate() {
                 let inner = match arg {
                     Arg::Positional(e) => e,
                     Arg::Named(_, e) => e,
                 };
-                validate_expr(inner, modules, referenced, report);
+                if matches!(inner, Expr::Ident(..)) && in_function_position(call, i, functions) {
+                    continue;
+                }
+                validate_expr(inner, modules, functions, referenced, report);
             }
         }
         Expr::BinOp(lhs, _, rhs) => {
-            validate_expr(lhs, modules, referenced, report);
-            validate_expr(rhs, modules, referenced, report);
+            validate_expr(lhs, modules, functions, referenced, report);
+            validate_expr(rhs, modules, functions, referenced, report);
         }
         Expr::UnaryNeg(inner, _)
         | Expr::UnaryBitNot(inner, _)
         | Expr::Cast(inner, _, _)
         | Expr::Member { base: inner, .. } => {
-            validate_expr(inner, modules, referenced, report);
+            validate_expr(inner, modules, functions, referenced, report);
         }
         Expr::ArrayLit(elems, _) => {
             for e in elems {
-                validate_expr(e, modules, referenced, report);
+                validate_expr(e, modules, functions, referenced, report);
             }
         }
         Expr::StringLit(s, _) => {
@@ -296,10 +372,13 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
 }
 
 /// Check for forward references within an expression relative to the set of
-/// already-defined names at the statement's position.
+/// already-defined names at the statement's position. A name passed where
+/// a module of `functions` takes a function is a function, not a wire
+/// (module_system.md §8), and is not checked.
 pub(crate) fn check_forward_refs(
     expr: &Expr,
     seen: &HashSet<String>,
+    functions: &std::collections::HashMap<String, Vec<(String, bool)>>,
     report: &mut DiagnosticReport,
 ) {
     match expr {
@@ -313,24 +392,27 @@ pub(crate) fn check_forward_refs(
             }
         }
         Expr::Call(call) => {
-            for arg in &call.args {
+            for (i, arg) in call.args.iter().enumerate() {
                 let inner = match arg {
                     Arg::Positional(e) => e,
                     Arg::Named(_, e) => e,
                 };
-                check_forward_refs(inner, seen, report);
+                if matches!(inner, Expr::Ident(..)) && in_function_position(call, i, functions) {
+                    continue;
+                }
+                check_forward_refs(inner, seen, functions, report);
             }
         }
         Expr::BinOp(lhs, _, rhs) => {
-            check_forward_refs(lhs, seen, report);
-            check_forward_refs(rhs, seen, report);
+            check_forward_refs(lhs, seen, functions, report);
+            check_forward_refs(rhs, seen, functions, report);
         }
         Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
-            check_forward_refs(inner, seen, report);
+            check_forward_refs(inner, seen, functions, report);
         }
         Expr::ArrayLit(elems, _) => {
             for e in elems {
-                check_forward_refs(e, seen, report);
+                check_forward_refs(e, seen, functions, report);
             }
         }
         _ => {}

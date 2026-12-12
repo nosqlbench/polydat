@@ -361,7 +361,9 @@ pub(super) fn expr_span(expr: &Expr) -> Span {
         | Expr::Cast(_, _, s) => *s,
         Expr::For(source) => source.span,
         Expr::Call(c) => c.span,
-        Expr::FieldAccess { span, .. } | Expr::Member { span, .. } => *span,
+        Expr::FieldAccess { span, .. } | Expr::Member { span, .. } | Expr::Hole { span, .. } => {
+            *span
+        }
         Expr::BinOp(lhs, _, rhs) => match expr_span(lhs) {
             Span { line: 0, .. } => expr_span(rhs),
             s => s,
@@ -523,6 +525,14 @@ pub(super) fn infer_expr_type(
                 Arg::Positional(e) | Arg::Named(_, e) => infer_expr_type(e, asm, compiler),
             };
             if_select_type(branch(1), branch(2))
+        }
+        // A call of a function parameter answers its declared result
+        // (module_system.md §8).
+        Expr::Call(call) if compiler.is_function(&call.func) => {
+            match compiler.function_result(&call.func) {
+                Some(super::records::Shape::Value(t)) => *t,
+                _ => PortType::U64,
+            }
         }
         // A module the program names takes the call before the
         // registry does, as the lowering gives it the call.
@@ -694,6 +704,9 @@ pub(super) fn infer_expr_type(
             Some(super::records::Shape::Value(t)) => t,
             _ => PortType::U64,
         },
+        // A hole is no value (polydat_grammar.md §8.4); it is refused
+        // before anything reads its type.
+        Expr::Hole { .. } => PortType::Dyn,
     }
 }
 
@@ -794,6 +807,9 @@ impl Compiler {
         }
         match value {
             Expr::Call(call) => {
+                // A call with a hole is a function, which no binding
+                // holds (module_system.md §8).
+                self.refuse_hole_call(call)?;
                 // A quotient or remainder by a divisor known at compile
                 // time is the node with a constant divisor, which cannot
                 // answer `None`.
@@ -1453,6 +1469,18 @@ impl Compiler {
                     source.span.line,
                     source.span.col,
                     "a `for` producer compiles only as the whole value of a binding (for_traversal.md §4)"
+                ));
+            }
+            // A hole is the argument of a partial application, and never
+            // a value (module_system.md §8).
+            Expr::Hole { span, .. } => {
+                return Err(format!(
+                    "line {}, col {}: `{}` is a hole, the argument of a partial application, \
+                     and no value; only a function-typed module parameter takes a call with a \
+                     hole (module_system.md §8)",
+                    span.line,
+                    span.col,
+                    super::pprint::pp_expr(value)
                 ));
             }
             Expr::Cast(inner, target, span) => {

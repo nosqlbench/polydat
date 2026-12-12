@@ -82,6 +82,11 @@ pub enum TokenKind {
     Tile,
     /// A raw tile body and how it was written.
     TileBody(String, crate::ast::TileBodyKind),
+    /// `_`, the hole (polydat_grammar.md §8.2): it marks a parameter a
+    /// partial application leaves open, `scale(k: 1.5, x: _)`. A reserved
+    /// token, so nothing is named `_`; a name that begins with it
+    /// (`_tmp`) is an ordinary name.
+    Underscore,
     /// `.` (field access: `base.ordinal`)
     Dot,
     /// Integer literal: `1000`, `0xFF`
@@ -177,6 +182,7 @@ impl std::fmt::Display for TokenKind {
             TokenKind::For(text) => format!("for {text}").into(),
             TokenKind::Tile => "tile".into(),
             TokenKind::TileBody(..) => return f.write_str("a tile body"),
+            TokenKind::Underscore => "_".into(),
             TokenKind::Dot => ".".into(),
             TokenKind::IntLit(v) => v.to_string().into(),
             TokenKind::FloatLit(v) => format!("{v:?}").into(),
@@ -861,6 +867,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
                 "type" => TokenKind::Type,
                 "over" => TokenKind::Over,
                 "pragma" => TokenKind::Pragma,
+                "_" => TokenKind::Underscore,
                 "tile" => {
                     tile_pending = true;
                     TokenKind::Tile

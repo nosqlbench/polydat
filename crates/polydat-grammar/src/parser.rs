@@ -131,6 +131,14 @@ impl Parser {
                 self.advance();
                 Ok("over".to_string())
             }
+            // `_` is reserved (polydat_grammar.md §8.2): it is the hole
+            // of a partial application, and names nothing.
+            TokenKind::Underscore => Err(format!(
+                "`_` at line {}, col {} is reserved: it is the hole of a partial application \
+                 (`m(a: 1, b: _)`), and names nothing; choose another name",
+                self.span().line,
+                self.span().col
+            )),
             _ => Err(format!(
                 "expected identifier, got {} at line {}, col {}",
                 self.peek(),
@@ -169,6 +177,9 @@ impl Parser {
         if matches!(self.peek(), TokenKind::LBrace) {
             return Ok(TypeExpr::Record(self.expect_record_members()?));
         }
+        if self.at_function_type() {
+            return self.expect_function_type();
+        }
         let span = self.span();
         let name = self.expect_ident()?;
         if crate::PortType::from_keyword(&name).is_none()
@@ -180,6 +191,48 @@ impl Parser {
             ));
         }
         Ok(TypeExpr::Named(name))
+    }
+
+    /// Whether a function type starts here: `fn` followed by `(`.
+    fn at_function_type(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == "fn")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::LParen)
+            )
+    }
+
+    /// Expect a function type, `fn(T, …) -> T` (type_system.md §9), the
+    /// parser on `fn`. Its result is one type: a record type for several
+    /// values.
+    fn expect_function_type(&mut self) -> Result<TypeExpr, String> {
+        self.advance(); // consume `fn`
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
+            params.push(self.expect_type()?);
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        if !matches!(self.peek(), TokenKind::Arrow) {
+            return Err(format!(
+                "a function type takes its result after `->`, `fn(f64) -> f64`; got {} at \
+                 line {}, col {}",
+                self.peek(),
+                self.span().line,
+                self.span().col
+            ));
+        }
+        self.advance(); // consume `->`
+        let result = self.expect_type()?;
+        Ok(TypeExpr::Function {
+            params,
+            result: Box::new(result),
+        })
     }
 
     /// Expect a record type's members, `{name: type, …}`, the parser on
@@ -301,6 +354,8 @@ fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), 
             out.push(parse_modified_binding(p)?);
         }
         TokenKind::LParen => out.push(parse_destructuring_binding(p)?),
+        // A binding of `_`, refused as the reserved name it is.
+        TokenKind::Underscore => out.push(parse_cycle_binding(p)?),
         TokenKind::Ident(_) => {
             // Lookahead to distinguish:
             //   name := expr              → cycle binding
@@ -325,8 +380,9 @@ fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), 
     Ok(())
 }
 
-/// `type Name := {member: type, …}` (type_system.md §8): a name for a
-/// record type.
+/// `type Name := {member: type, …}` (type_system.md §8) or
+/// `type Name := fn(T, …) -> T` (type_system.md §9): a name for a record
+/// type or a function type.
 fn parse_type_def(p: &mut Parser) -> Result<Statement, String> {
     let span = p.span();
     p.expect(&TokenKind::Type)?;
@@ -339,21 +395,20 @@ fn parse_type_def(p: &mut Parser) -> Result<Statement, String> {
         ));
     }
     p.expect(&TokenKind::ColonEq)?;
-    if !matches!(p.peek(), TokenKind::LBrace) {
+    let ty = if matches!(p.peek(), TokenKind::LBrace) {
+        TypeExpr::Record(p.expect_record_members()?)
+    } else if p.at_function_type() {
+        p.expect_function_type()?
+    } else {
         return Err(format!(
             "`type {name}` at line {}, col {}: expected a record type `{{name: type, …}}` \
-             after `:=`, got {}",
+             or a function type `fn(T, …) -> T` after `:=`, got {}",
             span.line,
             span.col,
             p.peek()
         ));
-    }
-    let members = p.expect_record_members()?;
-    Ok(Statement::TypeDef(TypeDef {
-        name,
-        members,
-        span,
-    }))
+    };
+    Ok(Statement::TypeDef(TypeDef { name, ty, span }))
 }
 
 /// `for <source> { statements }` (for_traversal.md §2).
@@ -665,7 +720,7 @@ fn is_module_def(p: &Parser) -> bool {
     }
     let third_is_param_name = matches!(
         &p.tokens[p.pos + 2].kind,
-        TokenKind::Ident(_) | TokenKind::Input,
+        TokenKind::Ident(_) | TokenKind::Input | TokenKind::Underscore,
     );
     matches!(&p.tokens[p.pos].kind, TokenKind::Ident(_))
         && matches!(&p.tokens[p.pos + 1].kind, TokenKind::LParen)
@@ -1069,8 +1124,12 @@ fn parse_postfix_as(p: &mut Parser, mut expr: Expr) -> Result<Expr, String> {
         };
         p.advance(); // consume the type name
         let port_type = crate::PortType::from_keyword(&ty_name).ok_or_else(|| {
-            crate::PortType::retired_keyword_message(&ty_name)
-                .unwrap_or_else(|| format!("unknown type `{ty_name}` in `... as {ty_name}` cast"))
+            crate::PortType::retired_keyword_message(&ty_name).unwrap_or_else(|| {
+                format!(
+                    "unknown type `{ty_name}` in `... as {ty_name}` cast; `as` names a type, \
+                     and renames a parameter only after a hole (`b: _ as {ty_name}`)"
+                )
+            })
         })?;
         expr = Expr::Cast(Box::new(expr), port_type, span);
     }
@@ -1226,6 +1285,13 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
             Ok(Expr::FloatLit(v, span))
         }
         TokenKind::LBracket => parse_array_lit(p),
+        // A hole is a call's argument (polydat_grammar.md §8.2), parsed
+        // there; anywhere else `_` is reserved.
+        TokenKind::Underscore => Err(format!(
+            "`_` at line {}, col {} is reserved: it is the hole of a partial application, \
+             written only as a call's argument (`m(a: 1, b: _)`), and is no value",
+            span.line, span.col
+        )),
         TokenKind::For(text) => {
             p.advance();
             let source = for_source_from_text(&text, span, false)?;
@@ -1556,11 +1622,37 @@ fn parse_arg(p: &mut Parser) -> Result<Arg, String> {
     {
         p.advance(); // consume ident/keyword
         p.advance(); // consume ':'
-        let value = parse_expr(p)?;
+        let value = parse_arg_value(p)?;
         return Ok(Arg::Named(name, value));
     }
-    let expr = parse_expr(p)?;
+    let expr = parse_arg_value(p)?;
     Ok(Arg::Positional(expr))
+}
+
+/// Parse an argument's value: an expression, or a hole `_`, `_ as name`
+/// (polydat_grammar.md §8.2). A hole stands alone as the argument: `as`
+/// after it is an alias, never a cast, and nothing else follows it.
+fn parse_arg_value(p: &mut Parser) -> Result<Expr, String> {
+    if !matches!(p.peek(), TokenKind::Underscore) {
+        return parse_expr(p);
+    }
+    let span = p.span();
+    p.advance(); // consume `_`
+    let mut alias = None;
+    if matches!(p.peek(), TokenKind::Ident(s) if s == "as") {
+        p.advance(); // consume `as`
+        alias = Some(p.expect_ident()?);
+    }
+    if !matches!(p.peek(), TokenKind::Comma | TokenKind::RParen) {
+        return Err(format!(
+            "the hole `_` at line {}, col {} is the whole argument, `b: _` or `b: _ as name`, \
+             and got {} after it; a hole is no value, so nothing computes with it",
+            span.line,
+            span.col,
+            p.peek()
+        ));
+    }
+    Ok(Expr::Hole { alias, span })
 }
 
 /// Parse `[expr, expr, ...]`

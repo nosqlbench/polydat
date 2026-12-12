@@ -57,7 +57,7 @@ pub fn pp_statement(stmt: &Statement) -> String {
         Statement::For(f) => pp_for_stmt(f, 0),
         Statement::Tile(t) => pp_tile(t),
         Statement::TypeDef(t) => {
-            format!("type {} := {}", t.name, crate::ast::record_text(&t.members))
+            format!("type {} := {}", t.name, t.ty.to_text())
         }
     }
 }
@@ -148,6 +148,10 @@ pub fn pp_expr(expr: &Expr) -> String {
         Expr::Cast(e, ty, _) => format!("({} as {})", pp_expr(e), ty.to_keyword()),
         Expr::For(source) => format!("for {}", source.to_text()),
         Expr::Member { base, member, .. } => format!("{}.{member}", pp_expr(base)),
+        Expr::Hole { alias: None, .. } => "_".to_string(),
+        Expr::Hole {
+            alias: Some(alias), ..
+        } => format!("_ as {alias}"),
     }
 }
 

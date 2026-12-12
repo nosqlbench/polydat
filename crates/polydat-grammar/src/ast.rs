@@ -83,33 +83,39 @@ pub enum Statement {
     /// `tile name : encoding (options) := body` — a compiled variate
     /// template (polytile.md §2).
     Tile(TileDef),
-    /// `type Name := {member: type, …}` — a named record type
-    /// (type_system.md §8), declared once per scope and usable
-    /// wherever a type is written.
+    /// `type Name := {member: type, …}` or `type Name := fn(T, …) -> T`
+    /// — a named record type (type_system.md §8) or function type
+    /// (type_system.md §9), declared once per scope and usable wherever
+    /// a type is written.
     TypeDef(TypeDef),
 }
 
-/// A `type` declaration: a name for a record type (type_system.md §8).
+/// A `type` declaration: a name for a record type (type_system.md §8)
+/// or a function type (type_system.md §9).
 ///
 /// ```text
 /// type Welford := {n: u64, mean: f64, m2: f64}
+/// type Step := fn(Welford, f64) -> Welford
 /// ```
 ///
-/// Record types are structural, so the name is an alias: two record
-/// types with the same members, in the same order, of the same types,
-/// are one type whatever they are called.
+/// Types are structural, so the name is an alias: two record types with
+/// the same members, in the same order, of the same types, are one type
+/// whatever they are called, and so are two function types with the same
+/// parameter and result types.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeDef {
     /// The alias.
     pub name: String,
-    /// The members of the record type it names, in order.
-    pub members: Vec<RecordMember>,
+    /// The type it names: a [`TypeExpr::Record`] or a
+    /// [`TypeExpr::Function`].
+    pub ty: TypeExpr,
     /// Where the declaration appears.
     pub span: Span,
 }
 
-/// A type as a declaration writes it (type_system.md §8): a type
-/// keyword, the name of a `type` alias, or a record type written out.
+/// A type as a declaration writes it (type_system.md §8, §9): a type
+/// keyword, the name of a `type` alias, a record type written out, or a
+/// function type.
 ///
 /// The parser accepts any name here; the compiler resolves a name that
 /// is not a keyword against the scope's `type` declarations, and
@@ -120,6 +126,15 @@ pub enum TypeExpr {
     Named(String),
     /// `{name: type, …}`: a record type, its members in order.
     Record(Vec<RecordMember>),
+    /// `fn(T, …) -> T`: a function type (type_system.md §9), the type of
+    /// a module parameter that takes a function at build. Its result is
+    /// one type, a record for several values.
+    Function {
+        /// The parameters' types, in order.
+        params: Vec<TypeExpr>,
+        /// The result's type.
+        result: Box<TypeExpr>,
+    },
 }
 
 impl TypeExpr {
@@ -133,11 +148,20 @@ impl TypeExpr {
     }
 
     /// The type as source text: a name as written, a record as
-    /// `{name: type, …}`.
+    /// `{name: type, …}`, a function type as `fn(T, …) -> T`.
     pub fn to_text(&self) -> String {
         match self {
             TypeExpr::Named(name) => name.clone(),
             TypeExpr::Record(members) => record_text(members),
+            TypeExpr::Function { params, result } => format!(
+                "fn({}) -> {}",
+                params
+                    .iter()
+                    .map(TypeExpr::to_text)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                result.to_text()
+            ),
         }
     }
 }
@@ -838,6 +862,19 @@ pub enum Expr {
         /// Where the access appears.
         span: Span,
     },
+    /// `_`, or `_ as name`: a hole (polydat_grammar.md §8.2), the
+    /// argument of a parameter a partial application leaves open. It is
+    /// written only as a call's argument, and is never a value: a call
+    /// with a hole is a function, which only a function-typed module
+    /// parameter takes. `as` after `_` is always an alias, the name the
+    /// open parameter is called by wherever the function is applied.
+    Hole {
+        /// The name the open parameter takes, `extrema` in
+        /// `b: _ as extrema`; `None` keeps the parameter's own name.
+        alias: Option<String>,
+        /// Where the hole appears.
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -937,8 +974,9 @@ pub enum BinOpKind {
 pub struct TypedParam {
     /// The parameter's name.
     pub name: String,
-    /// The declared type: a keyword (`u64`), a `type` alias, or a
-    /// record type (type_system.md §8).
+    /// The declared type: a keyword (`u64`), a `type` alias, a record
+    /// type (type_system.md §8), or, for a module parameter, a function
+    /// type (type_system.md §9).
     pub typ: TypeExpr,
 }
 

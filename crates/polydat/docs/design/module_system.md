@@ -255,6 +255,13 @@ compiler:
    caller's target names, the assembler inserting the exact widening
    between a body's answer and a wider declared type.
 
+A module that reaches itself, calling itself directly or through other
+modules, has no end to inline, and is refused when the program is built,
+naming the cycle: ``module `ping` (line 2) calls itself: `ping` →
+`pong` → `ping`; a module is inlined where it is called, so one that
+reaches itself has no end``. Recursion through a function argument
+(§8) is refused the same way.
+
 Input declarations are satisfied by the caller and are not copied into the
 host graph. Nested module definitions, extern declarations, and cursor
 declarations are not inlined as body nodes. A module body is a pragma
@@ -309,3 +316,107 @@ call's prefix, as every other statement of the body is, and compiles
 under the module's pragmas (§5). A producer bound
 in a module body (`name := for ...`) is bound under the prefix as the
 `streamer` constant the `for` expression lowers to.
+
+## 8. Function parameters
+
+A module parameter may have a function type
+([type_system.md](type_system.md) §9): `f: fn(f64) -> f64`, or the name
+of one declared with `type`. It takes a function **when the program is
+built**, one of:
+
+1. a formal module, by name: `welford_step`;
+2. a library node by name, with no constant left open: `f64_add`,
+   `f64_neg`; its parameters are its wire parameters, and a node with an
+   optional constant takes its default;
+3. a **partial application**: a call that leaves each open parameter as
+   the hole `_` ([polydat_grammar.md §8.2](polydat_grammar.md#sec-holes)),
+   by name (`scale(k: 1.5, x: _)`) or by position (`scale(1.5, _)`). It
+   is a function of its holes, in the order they are written. Its filled
+   arguments are expressions of the calling scope, wires included,
+   evaluated there as a module's arguments are; a library node's
+   constant is filled, never left open (`hash_range(_, 100)` is
+   `fn(u64) -> u64`).
+
+A hole may rename its parameter: `lo: _ as extrema`. The partial
+function's parameter is then called `extrema` wherever the function is
+applied, so a body that calls it by name writes `step(extrema: …)`. The
+alias renames only the open parameter, and binds nothing in any scope.
+
+```polydat compile
+input cycle: u64
+type Pick := fn(f64, f64) -> f64
+twice(f: fn(f64) -> f64, x: f64) -> (y: f64) := {
+    y := f(f(x))
+}
+quad(g: fn(f64) -> f64, x: f64) -> (y: f64) := {
+    y := twice(g, twice(f: g, x: x))
+}
+blend(step: Pick, a: f64, b: f64) -> (y: f64) := {
+    y := step(extrema: a, weight: b)
+}
+scale(k: f64, x: f64) -> (y: f64) := {
+    y := k * x
+}
+mix(lo: f64, hi: f64, w: f64) -> (y: f64) := {
+    y := lo + w * (hi - lo)
+}
+v := cycle as f64
+a := twice(scale(k: 1.5, x: _), v)
+b := twice(f64_neg, v)
+c := quad(scale(2.0, _), v)
+d := blend(mix(lo: _ as extrema, hi: 10.0, w: _ as weight), v, 0.25)
+```
+
+`a` is `1.5 * (1.5 * v)`, `b` is `v`, `c` is `16.0 * v`, and `d` is
+`v + 0.25 * (10.0 - v)`.
+
+**Substitution at build.** A function parameter is not a value at run
+time. Inlining a module that takes one binds the parameter to its
+argument, and each call of the parameter in the body is the call of the
+function with the body's arguments in its holes: `f(x)` above is
+`scale(k: 1.5, x: x)`. Positional arguments fill the holes in the order
+they are written, named ones the holes of their names, aliases included.
+The call then inlines or builds as any call does, its answer reaching
+the parameter type's result by widening. Nothing is dispatched at run
+time, so the function runs where its body would, in native code like
+any other inlined call, and every engine answers what the program
+written out by hand answers.
+
+**The shape is checked** when the module is inlined: the argument's
+open parameters, in order, then its result, against the parameter's
+type, each parameter type reaching its open parameter's and the
+argument's result reaching the type's by the widening relation
+(type_system.md §9). A mismatch is refused, naming both: ``module
+`twice`: its parameter `f` is fn(f64) -> f64, and `scale` is fn(f64,
+f64) -> f64``. A value where a function is taken is refused, and so is
+a call with no hole: a call with no hole is an ordinary call everywhere,
+a value, so a missing required argument is refused as in any call.
+
+**Functions are second class.** A function is passed to a module
+parameter and passed on to another module's function parameter (`quad`
+above), and is never stored in a wire, an output, a list or a cell, and
+never returned. This is the boundary that keeps it free at run time.
+These are refused when the program is built:
+
+| Written | Refusal |
+| --- | --- |
+| a hole outside a function position, `a := scale(k: 1.5, x: _)` | ``line 7, col 6: `scale(k: 1.5, x: _)` has a hole `_`, so it is a function, and only a function-typed module parameter takes one; fill every parameter to call it here`` |
+| two holes of one name, alias or not | ``two holes are named `z`, at line 7, col 21 and at line 7, col 32; each open parameter of a partial application has a name of its own`` |
+| an alias that is a type keyword or a `type` alias, `_ as f64` | ``the hole `_ as f64` at line 7, col 29 is named `f64`, which is a type; `as` after `_` names the open parameter and never casts, so its name is no type`` |
+| an alias on a filled argument, `k: 1.5 as extrema` | the cast to a type there is not: ``unknown type `extrema` in `... as extrema` cast; `as` names a type, and renames a parameter only after a hole`` |
+| a body that reads a function parameter as a value, `g := f` | ``module `keep` (line 2): its parameter `f` is a function, and `g := f` reads it as a value; a function is called, or passed to a module's function parameter, and is never stored in a wire, an output, a list or a cell`` |
+| a function output | ``output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned`` |
+| a call of a function parameter with the wrong number of arguments | ``line 3, col 10: `f` takes 1 argument (`x`), and got 2; `f` is the function parameter fn(f64) -> f64 of `twice` `` |
+| an argument of a type that does not reach the parameter type's | ``line 3, col 12: `f` is the function parameter fn(f64) -> f64 of `twice`, and its parameter `x` takes `"text"`, a str, which does not reach f64`` |
+| recursion through a function parameter | ``module `walk` (line 3) reaches itself through a function argument: `walk` → `walk` (as a function); a function argument is inlined where its parameter is called, so recursion through function parameters has no end, as a module's through its calls has none`` |
+| a hole on a node's constant, or on a module's function parameter | ``the hole leaves the constant `max` of `hash_range` open, and a constant is fixed when the program is built; fill it`` |
+| a variadic node by name, or a compatibility module | ``takes any number of arguments, so it has no one shape``; ``has no typed signature`` |
+
+A name in a function position is a function, not a wire: `twice(f64_neg,
+v)` reads `v` and nothing named `f64_neg`, so no input is inferred for
+it.
+
+**Implementation.** `polydat-core/src/dsl/functions.rs` (function
+arguments, their shape, the substitution and the refusals),
+`polydat-core/src/dsl/modules.rs` (binding a function parameter while a
+module inlines).
