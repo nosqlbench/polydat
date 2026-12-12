@@ -11,7 +11,7 @@ tags: [language, host]
 This document shows how to build a program in Rust from the public AST
 types, without writing a source string, for a selection of the examples in
 the grammar specification. Each example links to its section of the
-grammar specification. Every paired example (§2 to §9) is
+grammar specification. Every paired example (§2 to §9a) is
 **machine-verified**: the test suite checks that the hand-built AST and the
 grammar specification's source **project to identical canonical syntax**,
 where projecting means printing an AST back as `.polydat` source with
@@ -53,7 +53,7 @@ or multi-target binding, and a file), and every example uses them:
 ```rust
 use polydat::dsl::ast::{
     Arg, Binding, BindingModifier, BinOpKind, CallExpr, CursorDecl, Expr,
-    ExternPort, InputDecl, ModuleDef, PolydatFile, Statement, TypedParam,
+    ExternPort, InputDecl, ModuleDef, PolydatFile, Statement, TypeExpr, TypedParam,
 };
 use polydat::dsl::lexer::Span;
 use polydat::ast::PortType;
@@ -106,7 +106,7 @@ code passes `pp_file(&file)`.
 
 Mirrors [spec §3 “Bindings”](polydat_grammar.md#sec-bindings):
 
-```text
+```polydat compile
 input cycle: u64
 hashed := hash(cycle)
 user_id := mod(hashed, 1000000)
@@ -219,10 +219,10 @@ fn build_module() -> PolydatFile {
     file(vec![Statement::ModuleDef(ModuleDef {
         name: "sine_wave".into(),
         params: vec![
-            TypedParam { name: "input".into(), typ: "u64".into() },
-            TypedParam { name: "period".into(), typ: "u64".into() },
+            TypedParam { name: "input".into(), typ: TypeExpr::Named("u64".into()) },
+            TypedParam { name: "period".into(), typ: TypeExpr::Named("u64".into()) },
         ],
-        outputs: vec![TypedParam { name: "value".into(), typ: "f64".into() }],
+        outputs: vec![TypedParam { name: "value".into(), typ: TypeExpr::Named("f64".into()) }],
         body,
         span: sp(),
     })])
@@ -247,9 +247,10 @@ from it; the text is never stored beside the tree.
 
 A producer binding is an `Expr::For` bound to a name. A traversal is a
 `Statement::For` holding the source and a body of ordinary statements,
-which may contain traversals of their own.
+which may contain traversals of their own. (The block is not compiled:
+`myfunc` and `otherfunc` are not defined here.)
 
-```text
+```polydat
 sweep := for k in 1..4, limit in 10, 20, 30 order halton/5
 for sweep {
     f := myfunc(k)
@@ -414,6 +415,123 @@ written; for a heredoc, the text between `<<<` and `>>>`; and for a
 literal, the text inside the quotes. The options hold the hole
 delimiters, the directive sigil, and the strict flag, and the pieces are
 parsed from the body under them.
+
+<a id="p-records-functions"></a>
+## 9a. Records, function parameters, holes, and `fold`
+
+Mirrors [spec §15.2 "Function types"](polydat_grammar.md#sec-function-types),
+which uses each form of [§8.1](polydat_grammar.md#sec-records),
+[§8.2](polydat_grammar.md#sec-holes), [§15.1](polydat_grammar.md#sec-record-types)
+and [§16.1a](polydat_grammar.md#sec-for-fold):
+
+```polydat compile
+input cycle: u64
+type Point := {x: f64, y: f64}
+point(x: f64, y: f64) -> (x: f64, y: f64) := {
+    x := x
+    y := y
+}
+scale(k: f64, p: Point) -> (q: Point) := {
+    q := point((k * p.x), (k * p.y))
+}
+twice(f: fn(Point) -> Point, p: Point) -> (q: Point) := {
+    q := f(f(p))
+}
+v := to_f64(cycle)
+b := twice(scale(k: 2.0, p: _), point(v, 1.0))
+bx := b.x
+y := point(v, 2.0).y
+(px, py) := b
+s := fold(for i in 0..4, f64_add(_, _), 0.0, map: to_f64(_ as i))
+```
+
+- A `type` declaration is a `Statement::TypeDef`, its type a
+  `TypeExpr::Record` of `RecordMember`s or a `TypeExpr::Function`.
+- A module's parameters and outputs are `TypedParam`s whose `typ` is a
+  `TypeExpr`: `TypeExpr::Named` for a keyword or an alias, or a record
+  or function type written out.
+- A member of a name, `b.x` and `p.x`, is an `Expr::FieldAccess`; a member
+  of any other expression, `point(v, 2.0).y`, is an `Expr::Member`.
+- A hole is `Expr::Hole`, with the alias `_ as i` in its `alias`, and is
+  only ever a call's argument; `fold`'s `map:` is an `Arg::Named`.
+
+```rust
+use polydat::dsl::ast::{RecordMember, TypeDef, TypeExpr};
+
+fn call_args(func: &str, args: Vec<Arg>) -> Expr {
+    Expr::Call(CallExpr { func: func.into(), args, span: sp() })
+}
+fn hole(alias: Option<&str>) -> Expr {
+    Expr::Hole { alias: alias.map(str::to_string), span: sp() }
+}
+fn member(source: &str, field: &str) -> Expr {
+    Expr::FieldAccess { source: source.into(), field: field.into(), span: sp() }
+}
+fn typed(name: &str, typ: TypeExpr) -> TypedParam {
+    TypedParam { name: name.into(), typ }
+}
+fn named(t: &str) -> TypeExpr {
+    TypeExpr::Named(t.into())
+}
+
+fn build_records_functions() -> PolydatFile {
+    let point = TypeExpr::Record(vec![
+        RecordMember { name: "x".into(), ty: named("f64") },
+        RecordMember { name: "y".into(), ty: named("f64") },
+    ]);
+    let module = |name: &str, params, outputs, body| {
+        Statement::ModuleDef(ModuleDef { name: name.into(), params, outputs, body, span: sp() })
+    };
+    let to_point = TypeExpr::Function {
+        params: vec![named("Point")],
+        variadic: false,
+        result: Box::new(named("Point")),
+    };
+    file(vec![
+        input("cycle", "u64"),
+        Statement::TypeDef(TypeDef { name: "Point".into(), ty: point, span: sp() }),
+        module(
+            "point",
+            vec![typed("x", named("f64")), typed("y", named("f64"))],
+            vec![typed("x", named("f64")), typed("y", named("f64"))],
+            vec![bind("x", id("x")), bind("y", id("y"))],
+        ),
+        module(
+            "scale",
+            vec![typed("k", named("f64")), typed("p", named("Point"))],
+            vec![typed("q", named("Point"))],
+            vec![bind("q", call("point", vec![
+                binop(id("k"), BinOpKind::Mul, member("p", "x")),
+                binop(id("k"), BinOpKind::Mul, member("p", "y")),
+            ]))],
+        ),
+        module(
+            "twice",
+            vec![typed("f", to_point), typed("p", named("Point"))],
+            vec![typed("q", named("Point"))],
+            vec![bind("q", call("f", vec![call("f", vec![id("p")])]))],
+        ),
+        bind("v", call("to_f64", vec![id("cycle")])),
+        bind("b", call("twice", vec![
+            call_args("scale", vec![Arg::Named("k".into(), flt(2.0)), Arg::Named("p".into(), hole(None))]),
+            call("point", vec![id("v"), flt(1.0)]),
+        ])),
+        bind("bx", member("b", "x")),
+        bind("y", Expr::Member {
+            base: Box::new(call("point", vec![id("v"), flt(2.0)])),
+            member: "y".into(),
+            span: sp(),
+        }),
+        bind_multi(&["px", "py"], id("b")),
+        bind("s", call_args("fold", vec![
+            Arg::Positional(Expr::For(Box::new(comprehension("i in 0..4")))),
+            Arg::Positional(call("f64_add", vec![hole(None), hole(None)])),
+            Arg::Positional(flt(0.0)),
+            Arg::Named("map".into(), call("to_f64", vec![hole(Some("i"))])),
+        ])),
+    ])
+}
+```
 
 <a id="sec-driving"></a>
 ## 10. Driving a kernel (reference)

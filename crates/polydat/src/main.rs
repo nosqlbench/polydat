@@ -723,6 +723,22 @@ fn run(args: RunArgs) -> Result<(), String> {
             }
             selected
         }
+        // `--keep` keeps the outputs it names and drops the rest, so a
+        // run selects the kept ones (a record's name keeps each of its
+        // members), never one the compile dropped.
+        None if !args.compile.flags.keep.is_empty() => declared
+            .root
+            .names
+            .iter()
+            .filter(|n| {
+                args.compile.flags.keep.iter().any(|k| {
+                    *n == k
+                        || n.strip_prefix(k.as_str())
+                            .is_some_and(|m| m.starts_with('.'))
+                })
+            })
+            .cloned()
+            .collect(),
         None => declared.root.names.clone(),
     };
     // Selected outputs must exist where they will be pulled: in every

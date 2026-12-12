@@ -820,6 +820,29 @@ fn render_cycles(src: &str, cycles: &[u64]) -> String {
     rendered.expect("at least one engine")
 }
 
+/// A projection whose source has a `{name}` placeholder in it, a range
+/// over a computed bound, reads the wire it names, as a `for` over the
+/// same source does (polytile.md §2.2): an extern, a `const`, and a
+/// per-cycle wire, written before the tile or after it, on every engine.
+#[test]
+fn a_projection_over_a_range_with_a_placeholder_bound_reads_the_wire() {
+    assert_eq!(
+        render("input cycle: u64\nextern n: u64 = 3\ntile t := \"@for k in 0..{n} {${k},}\"\n"),
+        "0,1,2,"
+    );
+    assert_eq!(
+        render("input cycle: u64\ntile t := \"@for k in 1..={m} {${k};}\"\nconst m := 2\n"),
+        "1;2;"
+    );
+    assert_eq!(
+        render_cycles(
+            "input cycle: u64\nm := cycle % 4\ntile t := \"@for k in 0..{m} {${k}.}\"\n",
+            &[0, 1, 3]
+        ),
+        "|0.|0.1.2."
+    );
+}
+
 /// A projection over a composed name reads the wire the name composes
 /// to, as a `for` over the same source does (polytile.md §5.4): its
 /// leaves and every wire it can spell are read per render, written

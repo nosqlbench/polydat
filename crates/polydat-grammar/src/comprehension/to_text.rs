@@ -83,11 +83,11 @@ impl Source {
 
 /// A literal list as the text writes it: the bare comma list the
 /// grammar's own examples use when every value reads back from it, and
-/// the bracketed, quoted form otherwise. `None` when neither reads
-/// back: a JSON value, or a string carrying a brace.
+/// the bracketed, quoted form otherwise, `[]` for no value. `None` when
+/// neither reads back: a JSON value, or a string carrying a brace.
 fn literal_list_text(values: &[LiteralValue]) -> Option<String> {
     if values.is_empty() {
-        return None;
+        return bracketed_list_text(values);
     }
     // A bare single string is an identifier, which reads back as a
     // generator call, so one string takes the bracketed form; one
@@ -101,6 +101,14 @@ fn literal_list_text(values: &[LiteralValue]) -> Option<String> {
             .collect::<Option<Vec<_>>>()?;
         return Some(items.join(", "));
     }
+    bracketed_list_text(values)
+}
+
+/// A literal list in its bracketed, quoted form, which reads back
+/// wherever a list stands, a zip's operand among them: `[]` for no
+/// value. `None` when it does not: a JSON value, or a string carrying a
+/// brace.
+fn bracketed_list_text(values: &[LiteralValue]) -> Option<String> {
     let items = values
         .iter()
         .map(quoted_value_text)
@@ -254,7 +262,13 @@ impl Comprehension {
                         return None;
                     };
                     names.push(name.clone());
-                    sources.push(source.to_text()?);
+                    // A zip's operands are separated by commas, so a
+                    // list among them is written bracketed: a bare
+                    // list's commas would read as more operands.
+                    sources.push(match source {
+                        Source::Literal { values } => bracketed_list_text(values)?,
+                        other => other.to_text()?,
+                    });
                 }
                 let inner = sources.join(", ");
                 let rhs = match mode {
@@ -448,6 +462,9 @@ mod tests {
             "(a, b) in (1..4, 10..13)",
             "(a, b) in zip_truncate(1..4, 10..20)",
             "(a, b) in zip_cycle(1..4, 10..20)",
+            "(a, b) in (1..4, [7, 8, 9])",
+            "(a, b) in zip_cycle(1..4, [load, verify])",
+            "k in []",
             "k in 1..9 where {k} > 2",
             "k in 1..9 order lex",
             "k in 1..9 order halton/3",

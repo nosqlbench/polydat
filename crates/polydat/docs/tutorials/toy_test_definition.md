@@ -29,8 +29,14 @@ cargo run -p polydat -- run crates/polydat/examples/toy_test_definition.polydat 
 ## The grammar
 
 ```polydat
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
 // Toy test definition: a self-describing, hierarchic, parameterized
-// dataset and test flow in one Polydat grammar file.
+// dataset and test flow in one Polydat grammar file
+// (docs/tutorials/toy_test_definition.md). Run it with:
+//
+//     polydat run examples/toy_test_definition.polydat --cycles 2 --emit map
 //
 // Hierarchy:  cycle -> row -> (tenant, device, reading)
 // Parameters: externs with defaults; a host may override any of them.

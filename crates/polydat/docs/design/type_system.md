@@ -113,7 +113,45 @@ stores them:
 
 The sections below specify each family. A slot's declared `PortType`
 is always the type contract; the runtime [`Value`] variant (§2) is how
-the value is stored.
+the value is stored. Every type keyword of the table, each on an
+`extern` but the 128-bit integers, which a cast makes here, and the
+register views (§1.5):
+
+```polydat compile
+input cycle: u64
+extern a: u8
+extern b: u16
+extern c: u32
+extern d: i8
+extern e: i16
+extern f: i32
+extern g: i64
+extern j: f16
+extern k: f32
+extern l: f64
+extern o: bool
+extern p: str
+extern q: bytes
+extern r: json
+extern s: ext
+extern t: handle
+extern u: vec_f32
+extern v: vec_f64
+extern w: vec_f16
+extern x: vec_i8
+extern y: vec_i16
+extern z: vec_i32
+extern aa: vec_i64
+extern ab: vec_u64
+extern ac: vec_bool
+extern ad: vec_str
+extern ae: forms
+extern af: fragment
+extern ag: admitted_rows
+extern ah: dyn
+wide := cycle as u128
+signed := cycle as i128
+```
 
 ### 1.1 Integer widths — `U8`/`U16`/`U32`/`U64`, `I8`/`I16`/`I32`/`I64`
 
@@ -253,6 +291,23 @@ read for its truth.
   tile hole, `printf`, a string interpolation and `str` concatenation,
   and `type_of` names it `bool`.
 
+The literals, a comparison counted as a number, a truth read with `as
+bool`, and nodes named `is_…` and `has_…`, which answer `bool`
+([library_catalog.md](library_catalog.md), "Truth-valued nodes answer
+`bool`"):
+
+```polydat compile
+input cycle: u64
+extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+yes := true
+no := !yes
+both := (cycle > 1) && yes
+count := (cycle > 1) + (cycle > 5)
+t := cycle as bool
+steady := is_stable(xs, 0.1, 2)
+present := has_value(cycle)
+```
+
 ### 1.5 SIMD register plane — `Reg128` + lane views
 
 A `Reg128` is a **128-bit SIMD register word** carried as
@@ -302,6 +357,19 @@ word:
   the zero word. Every pair of limbs is a valid word under every view,
   so the write needs no check. The 128-bit integers are not coordinate
   types.
+
+A register coordinate read under every view:
+
+```polydat compile
+input (cycle: u64, packet: reg_i32x4)
+raw := packet as reg128
+a := packet as reg_i8x16
+b := packet as reg_i16x8
+c := packet as reg_i64x2
+d := packet as reg_f16x8
+e := packet as reg_f32x4
+f := packet as reg_f64x2
+```
 
 ### 1.6 Strings, bytes, JSON — `Str` / `Bytes` / `Json`
 
@@ -382,6 +450,13 @@ string copied.
   ([Compiled By-Reference Slots](compiled_handles.md) §2). Not a narrow
   type: it has its own variant and no range to hold a value to.
 
+```polydat compile
+input cycle: u64
+names := ["a", "b"]
+n := vec_len_str(names)
+first := vec_at_str(names, 0)
+```
+
 ### 1.7.2 Lists of counts and of verdicts — `VecU64`, `VecBool`
 
 `VecU64` (keyword `vec_u64`) holds `u64`s, the type a program counts,
@@ -415,6 +490,23 @@ typed-slice handle of the lanes.
 - **Literals** — a list literal of integers none negated is a `vec_u64`
   and one of `bool`s a `vec_bool` where nothing declares its type
   (polydat_grammar.md §2.5); a declared list type types it as that.
+
+The two literals, their families and reductions, and the widenings of
+a list:
+
+```polydat compile
+input cycle: u64
+extern v: vec_i32 = "[1, 2, 3]"
+counts := [3, 1, 4]
+flags := [true, false, true]
+held := vec_count_true(flags)
+total := vec_sum_u64(counts)
+third := vec_at_u64(counts, 2)
+ones := vec_sum_u64(flags)
+mean := vec_mean_f64(counts)
+as_counts := flags as vec_u64
+wide := v as vec_f64
+```
 
 ### 1.8 Type-erased — `Ext` / `Handle`
 
@@ -614,6 +706,31 @@ value may change while the kernel lives (it reads an input, an extern
 with a default directly, a binding that is not a `const`, or a module)
 is refused, naming what it reads.
 
+A `const` of a float, of an integer widened into an `f64` slot, and of
+an extern, fixed when the kernel is initialized:
+
+```polydat compile
+input cycle: u64
+extern length: u64 = 1000
+const p := 0.9
+const q := 1
+const n := length
+a := unfair_coin(cycle, p)
+b := unfair_coin(cycle, q)
+c := shuffle(cycle, size: n)
+```
+
+A list parameter's elements are the node's trailing constants, so it
+takes only a list known when the program is built (polydat_grammar.md
+§8). The refusals, the late list after `extern v: vec_u64 = [2, 3]`
+and `const l := v`:
+
+```text
+const p := "0.9"            # (as `unfair_coin(cycle, p)`) bad constant unfair_coin: p expects f64, got string "0.9"
+const n := cycle            # (as `shuffle(cycle, size: n)`) shuffle: size takes a value fixed for the kernel's life; `n` reads the input `cycle` through the const `n`, which changes every cycle
+x := mixed_radix(cycle, l)  # mixed_radix: radixes takes a value known when the program is built (a list's elements are the node's trailing constants, so its length is how many constants the node is built with), and `l` is fixed only when the kernel is initialized
+```
+
 ### 2.3 Untyped readers of a narrow float
 
 Most ports read a value under their declared type, and a node reading
@@ -746,6 +863,21 @@ and returns the adapter node that converts a `from` value to `to`, or
   the program's to make; a lossy numeric narrowing is not here, since
   `as` does not choose a rounding (`f as u64` is refused and names
   `trunc_u64`, `round_u64`, `floor_u64` and `ceil_u64`).
+
+```polydat compile
+input cycle: u64
+f := cycle as f64
+s := cycle as str
+j := cycle as json
+n := "5" as u8
+i := "-5" as i64
+r := "2.5" as f64
+v := "[1,2]" as vec_i32
+```
+
+```text
+n := f as u64   # `(f as u64)`: `as u64` does not narrow an f64, whose rounding is the program's to choose: write `trunc_u64(x)` (toward zero), `round_u64(x)`, `floor_u64(x)` or `ceil_u64(x)`. `as` only widens and aligns (polydat_grammar.md §10).
+```
 
 When any of these returns `Some(node)`, that adapter node is
 inserted into the wire chain. When it returns `None`, a bind fails
@@ -1004,6 +1136,32 @@ relation and also a value rendered to the text, JSON or bytes it reads
 parameter or output declared `str` takes a `str`. A pair outside the
 relation is refused where it is written, naming both types.
 
+```polydat compile
+input cycle: u64
+extern small: u8 = 7
+extern lanes: vec_i32 = "[1, 2, 3]"
+as_f64(x: f64) -> (y: f64) := {
+    y := x
+}
+as_i64(x: i64) -> (y: i64) := {
+    y := x
+}
+total(v: vec_f64) -> (y: f64) := {
+    y := vec_sum_f64(v)
+}
+a := as_f64(cycle)
+b := as_i64(small)
+c := as_f64(cycle > 2)
+d := total(lanes)
+```
+
+After `text(x: str)` and `flag(x: bool)`:
+
+```text
+a := text(cycle)   # module `text`: its str parameter `x` takes `cycle`, a u64, which does not widen to str; convert it with the node that says how
+a := flag(cycle)   # module `flag`: its bool parameter `x` takes `cycle`, a u64, which does not widen to bool; convert it with the node that says how
+```
+
 ### 3.1 Bytes conventions
 
 | Axis | Convention |
@@ -1161,7 +1319,12 @@ Wire validation inside a graph is **strict**. When an author writes
 compile time instead of inserting a parser that panics at runtime on
 "LATENCY". The intra-graph catalog (`auto_adapter`) therefore holds
 only the **class A** adapters of §3, whose `eval` is total over the
-input domain.
+input domain:
+
+```text
+s := "LATENCY"
+overscan := s << 2   # type mismatch: cannot connect str output to u64 input
+```
 
 The host boundary (`adapt_boundary_value`) is **permissive**.
 Workload parameter values arrive as `Value::Str` (from YAML
@@ -1306,6 +1469,18 @@ Defined in `polydat-core/src/library/convert.rs`:
 | `format_u64` | `(u64, radix) → str` | Binary, octal, decimal or hex rendering with its prefix; the radix is 2, 8, 10 or 16 |
 | `format_f64` | `(f64, precision) → str` | Fixed-precision decimal |
 
+```polydat compile
+input cycle: u64
+x := (cycle as f64) / 3.0
+a := trunc_u64(x)
+b := round_u64(x)
+c := floor_u64(x)
+d := ceil_u64(x)
+e := discretize(x, 100.0, 10)
+f := format_u64(cycle, 16)
+g := format_f64(x, 2)
+```
+
 The principle: **if the user has to choose a rounding
 mode, a base, a precision, a base unit, or a
 truncation policy, the node is explicit**. The
@@ -1431,6 +1606,15 @@ turns every interpolated string literal into a
 | `"{a}-{b}"`         | `printf("{}-{}", a, b)` |
 | `"{eh}"`            | `printf("{}", eh)`  ← **always Str** |
 
+```polydat compile
+input cycle: u64
+name := "ada"
+a := "hello"
+b := "hello {name}"
+c := "{cycle}-{name}"
+d := "{cycle}"
+```
+
 The string quotes are semantically decisive: `"{eh}"`
 requests textual formatting and therefore produces `Str`.
 A typed passthrough is written as the bare expression `eh`.
@@ -1501,17 +1685,39 @@ A node with several outputs has the record type of its outputs, in
 order: `stability → {level: f64, stable: bool}`. A module's call has
 its one output's type, or, with several outputs, the record of them.
 
-```polydat
+```polydat compile
+input cycle: u64
 type Welford := {n: u64, mean: f64, m2: f64}
 extern samples: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
 p := stability(samples, 0.1, 2)
 ```
 
+A member that is a record, and an alias no file of the program
+declares, `Ewma`, which the standard library's `reducers.polydat`
+exports:
+
+```polydat compile
+input cycle: u64
+type Tagged := {stats: Ewma, label: str}
+tag(stats: Ewma, label: str) -> (stats: Ewma, label: str) := {
+    stats := stats
+    label := label
+}
+t := tag(ewma(1, cycle as f64), "first")
+v := t.stats.v
+```
+
+```text
+type T := {a: u64}
+type T := {b: u64}                     # `type T` at line …, col 1: `T` is declared at line … as well; a type is declared once in a scope
+type L := {next: L}                    # (as `u(a: L)`) module 'u' (line …): `{next: L}`: the type names itself through its members, so it has no end
+```
+
 ### 8.3 Binding, members, destructuring
 
-```polydat
+```polydat compile
+input cycle: u64
 extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
-input cycle
 p := stability(xs, 0.1, 2)               // p is a record
 level := p.level                         // a member: the wire p__level
 ok := stability(xs, 0.1, 2).stable       // a member of a call
@@ -1539,6 +1745,27 @@ q := if(cycle > 0, p, stability(xs, 0.2, 2))  // member by member
   starting value) is one cell per member, `shared w__n: u64` for the
   member `n`, starting at that member of the starting value.
 
+A member of a member and of a parenthesized call, a shorter target
+list, a destructured `if`, and a `shared` record:
+
+```polydat compile
+input cycle: u64
+extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+type Day := {year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64, millis: u64}
+tag(d: Day, n: u64) -> (d: Day, n: u64) := {
+    d := d
+    n := n
+}
+t := tag(date_components(cycle), 7)
+h := t.d.hour
+m := tag(date_components(cycle), 9).d.month
+hour := (date_components(cycle)).hour
+(year, month) := date_components(cycle)
+(y2, m2, d2) := if cycle > 0 { t.d } else { date_components(0) }
+shared w: {level: f64, stable: bool} := stability(xs, 0.1, 2)
+up := w.level + 1.0
+```
+
 These are refused, each naming the expression and the members it has:
 
 | Written | Refusal |
@@ -1552,6 +1779,22 @@ These are refused, each naming the expression and the members it has:
 | a record converted, `p as f64` | `…, and ``as f64`` converts one value; …` |
 | an `if` over a record and a value, or two record types | `` `if(…)`: its branches are a record {…} and a u64; an `if` over records takes two records of one type `` |
 
+In full, after `p := stability(xs, 0.1, 2)` and `d := date_components(cycle)`:
+
+```text
+n := stability(xs).nope     # `stability(xs).nope` at line …, col 19: `stability(xs)` has members `level`, `stable`, and no member `nope`
+m := cycle.m                # `cycle.m` at line …, col 6: `cycle` is a u64, not a record, so it has no member `m`
+s := p + 1                  # `p` is a record with members `level`, `stable`, and an operand of `+` is one value; read one of its members, such as `p.level`
+e := p == p                 # `p` is a record with members `level`, `stable`, and records are not compared with `==`; read one of its members, such as `p.level`
+e := !p                     # `p` is a record with members `level`, `stable`, and `!` negates a truth, and a record has none; read one of its members, such as `p.level`
+g := hash(p)                # `p` is a record with members `level`, `stable`, and the parameter `input` of `hash` takes one value; read one of its members, such as `p.level`
+n := p as f64               # `p` is a record with members `level`, `stable`, and `as f64` converts one value; read one of its members, such as `p.level`
+(a, b, c) := p              # `p` has 2 members (`level`, `stable`), and 3 targets bind it
+q := if(cycle > 0, p, 3)    # `if((cycle > 0), p, 3)`: its branches are a record {level: f64, stable: bool} and a u64; an `if` over records takes two records of one type
+q := if(cycle > 0, p, d)    # `if((cycle > 0), p, d)`: its branches are a record {level: f64, stable: bool} and a record {year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64, millis: u64}; an `if` over records takes two records of one type
+shared w: {n: u64} := p     # shared binding 'w: {n: u64}': the starting value `p` is a record {level: f64, stable: bool}, and a cell of a record {n: u64} starts from a value of its type
+```
+
 ### 8.4 Records in modules
 
 A module parameter or output may have a record type. A record parameter
@@ -1562,6 +1805,22 @@ types. A record output is the body's record binding of that name, which
 must be of the declared type. The closed-body rule (module_system.md
 §4) covers members: a body reads members of its parameters and its own
 bindings only.
+
+```polydat compile
+input cycle: u64
+type Window := {level: f64, stable: bool}
+extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+lift(w: Window, by: f64) -> (w: Window, lifted: f64) := {
+    w := w
+    lifted := w.level + by
+}
+r := lift(stability(xs, 0.1, 2), 1.0)
+s := r.w.stable
+```
+
+```text
+s(w: {a: u64}) -> (o: u64) := { o := w.a }   # (called as `s(p)`) module `s`: its parameter `w` is a record {a: u64}, and `p` is a record {level: f64, stable: bool}; a record parameter takes a record of its type
+```
 
 ### 8.5 Records at the host
 
@@ -1597,7 +1856,17 @@ evaluates `f` once per generation, on every engine.
   over two arguments each computed in place (`f(x + 1)` twice) are two
   calls; bind the argument once to share them.
 
-Sharing changes no value, only the number of nodes.
+Sharing changes no value, only the number of nodes. The two calls
+below build one `date_components` node, and the two `stability` calls
+two, since their constants differ:
+
+```polydat compile
+input cycle: u64
+extern xs: vec_f64 = "[1.0, 1.1, 0.9, 1.0]"
+when := date_components(cycle).hour + date_components(cycle).minute
+p := stability(xs, 0.1, 2)
+q := stability(xs, 0.2, 2)
+```
 
 ---
 
@@ -1621,7 +1890,30 @@ fn(u64) -> {jump: f64, ascent: bool}
 `type Name := fn(…) -> …` names one, as `type` names a record type
 (§8.2), and the alias is usable wherever a module parameter's type is
 written. Function types are structural: two are one type when their
-parameters and results are.
+parameters and results are. Function types of records by alias, one
+answering a record written out, and the variadic type:
+
+```polydat compile
+input cycle: u64
+type Step := fn(Welford, f64) -> Welford
+type Reach := fn(u64) -> {jump: f64, ascent: bool}
+reach(x: u64) -> (jump: f64, ascent: bool) := {
+    jump := to_f64(x) * 0.5
+    ascent := x > 10
+}
+run(step: Step, x: f64) -> (m: f64) := {
+    m := step(welford_init(), x).mean
+}
+leap(f: Reach, x: u64) -> (j: f64) := {
+    j := f(x).jump
+}
+any(f: fn(...) -> f64, x: f64) -> (y: f64) := {
+    y := f(x)
+}
+m := run(welford_step, cycle as f64)
+j := leap(reach, cycle)
+y := any(f64_neg, 2.0)
+```
 
 `fn(...) -> T` is the variadic function type: it takes a function of any
 parameters whose result reaches `T`, and declares no parameter types of
@@ -1648,6 +1940,17 @@ as a module parameter's, and is refused everywhere else:
 | a function type's parameter or result, `fn(fn(f64) -> f64) -> f64` | ``its parameter is the function type `fn(f64) -> f64`; a function type's parameters and result are values, since a function is passed only to a module parameter`` |
 | no parameter, `fn() -> f64` | ``a function type takes at least one parameter; a function of nothing is a value, which a parameter of its result's type takes`` |
 | a `shared` annotation | ``a cell holds a value, and a function is never stored`` |
+
+In full:
+
+```text
+mk(x: f64) -> (y: fn(f64) -> f64) := { y := x }        # module 'mk' (line …): output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned (module_system.md §8)
+m(r: {f: fn(f64) -> f64}) -> (y: f64) := { y := 1.0 }  # module 'm' (line …): `{f: fn(f64) -> f64}`: its member `f` is the function type `fn(f64) -> f64`; a record's members are values, and a function is never stored (type_system.md §9)
+m(g: fn(fn(f64) -> f64) -> f64) -> (y: f64) := { y := 1.0 }   # module 'm' (line …): `fn(fn(f64) -> f64) -> f64`: its parameter is the function type `fn(f64) -> f64`; a function type's parameters and result are values, since a function is passed only to a module parameter (type_system.md §9)
+m(g: fn() -> f64) -> (y: f64) := { y := 1.0 }          # module 'm' (line …): `fn() -> f64`: a function type takes at least one parameter; a function of nothing is a value, which a parameter of its result's type takes (type_system.md §9)
+shared g: fn(f64) -> f64 := 1.0                        # shared binding 'g: fn(f64) -> f64': a cell holds a value, and a function is never stored (module_system.md §8)
+u(a: u64) -> (o: for) := { o := for i in 0..3 }        # module 'u' (line …): output `o` is the comprehension type `for`; a module answers values, and a comprehension is never returned (module_system.md §8)
+```
 
 A function argument's shape reaches its parameter's type when it has the
 type's number of open parameters, each of the type's parameter types

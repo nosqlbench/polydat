@@ -165,6 +165,34 @@ serialized exactly whatever float it holds: a finite end as a number,
 and in JSON, which has no number for them, `inf`, `-inf` and `NaN` as
 those strings.
 
+A clause over a discrete range, one over a uniform interval, and one
+over each measure, each continuous space sampled by an order (V8):
+
+```polydat compile
+input cycle: u64
+for k in 1..10 {
+    x := hash(k)
+}
+for u in 0.0..1.0, g in normal(0, 1), e in exponential(1) on 0.0..1.0 order halton/8 {
+    y := f64_add(u, g)
+}
+for b in beta(2, 5), l in log_normal(0, 1), m in gamma(2, 1), p in pareto(1, 3), z in uniform01() order sobol/4 {
+    w := f64_add(b, z)
+}
+```
+
+The refused intervals and measure parameters, each with its message:
+
+```text
+for x in 1.0..0.0 order halton/4 { … }                   # V8: continuous source: clause `x`: the interval [1.0, 0.0) is inverted: its lower end is above its upper end
+for x in 1.0..1.0 order halton/4 { … }                   # V8: continuous source: clause `x`: the interval [1.0, 1.0) has no width: a continuous source needs a lower end below its upper end (one value is written as a list, `[1.0]`)
+for x in normal(0, 1) on 1.0..0.0 order halton/4 { … }   # V8: continuous source: clause `x`: the interval [1.0, 0.0) is inverted: its lower end is above its upper end
+for x in exponential(-2.0) order halton/4 { … }          # clause "x" source "exponential(-2.0)" failed to parse: the measure `exponential`'s parameter rate is a finite number greater than 0; found -2.0
+for x in normal(0, 0) order halton/4 { … }               # clause "x" source "normal(0, 0)" failed to parse: the measure `normal`'s parameter stddev is a finite number greater than 0; found 0.0
+for x in normal(1, 2, 3) order halton/3 { … }            # clause "x" source "normal(1, 2, 3)" failed to parse: the measure `normal` takes 2 parameters (mean, stddev), each a finite number; found `normal(1, 2, 3)`. Write `normal()` for the standard measure or `normal(mean, stddev)`
+for x in uniform01 on 0.0..1.0 order halton/3 { … }      # clause "x" source "uniform01 on 0.0..1.0" failed to parse: `uniform01` is the name of a measure, and a measure is written as a call: write `uniform01()`
+```
+
 **Streaming is the default.** A clause does NOT pre-materialize
 its source. Discrete sources are stream producers; a clause's
 per-tuple cost is one `advance()` call plus the cost of
@@ -254,6 +282,23 @@ runs.
 | `x in 'a, b; c'` (single-quoted) | `["a, b; c"]` | the whole string, once (atomic) |
 | `x in S` (relaxed / bare) | infers: if `S` has an iteration interior → as `[S…]`; else → as `[S]` | each interior element, or `S` whole |
 
+Every form of the table, over a `vec_u64` wire `xs` and a string wire
+`s`, and a `vec_u64` and a `vec_bool` wire as bare sources, each peeled
+to its elements:
+
+```polydat compile
+input cycle: u64
+extern xs: vec_u64 = "[1, 2, 3]"
+extern s: str = "a, b; c"
+extern flags: vec_bool = "[true, false]"
+for a in [xs], b in [xs…], c in [0, xs..., 9], d in [1, 2, 3], e in "a, b; c", f in 'a, b; c', g in xs, h in s {
+    y := hash(cycle)
+}
+for f in flags, z in xs {
+    w := u64_add(z, cycle)
+}
+```
+
 **String-comprehension striping**
 (`polydat_grammar::comprehension::source::split_string_comprehension`
 / `polydat_core::iteration::comprehension::source_values::strip_string_tokens`,
@@ -303,7 +348,13 @@ no integer type holds beside a negative, and the list is refused; a
 float makes the list `f64` (`5m, 1` is 0.005 and 1.0); a `bool` among
 numbers is the number `0` or `1` (`true, 2` is `u64`); `bool`s alone
 are `bool` and strings alone `str`. A string beside a value of
-another kind is refused (`the list mixes str and u64 values`).
+another kind is refused (`the list mixes u64 and str values`, naming
+the kinds in the order the list holds them).
+
+```text
+for k in 1, "a" { … }                        # element 'k': the list mixes u64 and str values; a comprehension element has one type
+for k in [-1, 18446744073709551615] { … }    # element 'k': the list holds -1 and 18446744073709551615, and no integer type holds every value of both: 18446744073709551615 is past i64::MAX
+```
 
 **Ranges.** A range of integer literals, `lo..hi`, `lo..=hi`,
 `lo..hi..step` or `lo..hi step s`, yields `lo, lo + step, …` while
@@ -320,6 +371,25 @@ computed (`0..{n}`, `1..(2 * {k})`, `0.0..{f} step 0.5`) is evaluated
 when the traversal opens, by the same rules over the bounds' types: a
 float makes it `f64`, a signed integer `i64`, and it is `u64`
 otherwise; a float bound or step that is not finite is refused.
+
+Each range form, with literals the expression lexer reads, a bound read
+from the scope, and bounds read from an earlier clause:
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 6
+for a in 1..10, b in 1..=10, c in 0..20..5, d in 10..0 step -3, e in -2..1, f in 0..{n}, g in 0x10..1K {
+    y := hash(a)
+}
+for k in 1..4, j in 0..{k}, r in 1..(2 * {k}) {
+    z := u64_add(k, j)
+}
+```
+
+```text
+for k in 1..4 step 0 { … }     # clause "k" source "1..4 step 0" failed to parse: the range `1..4 step 0` has a step of 0, which never reaches its end; a step is a nonzero number
+for k in 0..{n} step 0 { … }   # clause "k" source "0..{n} step 0" failed to parse: the range `0..{n} step 0` has a step of 0, which never reaches its end; a step is a nonzero number
+```
 
 **Named generators.** A *named generator* is a call in source
 position that expands its arguments into a finite list of values
@@ -352,6 +422,19 @@ compile's literal of it is unsigned (§10.7.7), and a stream dispenses
 it as `U64`. A `start` greater than `end` yields a descending sequence
 (`linear_starts(1, 0, 4)` → 1, 0.75, 0.5, 0.25). A count of 0 yields
 nothing, and the clause is empty.
+
+Every named generator, and one whose argument a placeholder reads:
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 6
+for a in fib(8), b in fib_until(50), c in pow2(6), d in pow2_until(100), e in binomial(4) {
+    y := u64_add(a, e)
+}
+for f in geometric(1, 10, 4), g in geometric_until(1, 10, 1000), h in linear_starts(0, 1, 4), i in linear_steps(0, 1, 4), j in log_steps(1, 1000, 4), k in fib({n}) {
+    z := f64_add(f, j)
+}
+```
 
 The limits of `fib`, `pow2`, and `binomial` are where their terms
 leave `u64`. Term 93 of the Fibonacci sequence,
@@ -389,6 +472,22 @@ A call is an error when:
   expected a positive number, got 0`);
 - the count cannot be allocated (`geometric(1, 2, 99999999999999)`).
 
+Each refusal whose arguments are constants, as the compile reports it:
+
+```text
+for k in fib(1, 2) { … }                  # fib(n): expected 1 argument, got 2
+for k in fib(-1) { … }                    # fib.n: expected non-negative integer, got '-1' (i64)
+for k in fib(true) { … }                  # fib.n: expected non-negative integer, got 'true' (bool)
+for k in geometric("a", 2, 3) { … }       # geometric.start: expected numeric, got 'a' (str)
+for k in fib(94) { … }                    # fib(94): term 94 is past u64::MAX; fib.n is at most 93
+for k in pow2(65) { … }                   # pow2(65): term 65, 2^64, is past u64::MAX; pow2.n is at most 64
+for k in binomial(70) { … }               # binomial(70): term C(70, 28) is past u64::MAX; binomial.n is at most 67
+for k in geometric(1, 0, 4) { … }         # geometric.factor: expected a positive, finite number, got 0
+for k in geometric_until(1, 1, 10) { … }  # geometric_until.factor: expected a finite number greater than 1, got 1
+for k in log_steps(0, 10, 4) { … }        # log_steps.start: expected a positive number, got 0
+for k in concat(1..3, pow2(65)) { … }     # pow2(65): term 65, 2^64, is past u64::MAX; pow2.n is at most 64
+```
+
 When the error is reported depends on where the arguments come from. A
 call whose arguments are constants once the compile's scope has
 interpolated them is evaluated when the comprehension compiles, and a
@@ -411,6 +510,25 @@ and a bare word is never coerced to a string. `mnc in mnc_values`
 resolves `mnc_values` against the kernel exactly as
 `mnc in {mnc_values}` would (§3.1.5), then peels/wraps via
 `iteration_interior`. The only string literal is a quoted string.
+
+```polydat compile
+input cycle: u64
+extern mnc_values: vec_u64 = "[310, 311]"
+for mnc in mnc_values, m2 in {mnc_values} {
+    y := u64_add(mnc, m2)
+}
+for p in a, b, c, q in [10, 20] {
+    z := hash(q)
+}
+```
+
+The same bare source with nothing to resolve it, under `pragma strict`
+and outside it (the warning is a compile event):
+
+```text
+for mnc in mnc_values { … }   # pragma strict: V3: `mnc_values` read by clause 'mnc' in `mnc_values` is bound neither by the comprehension nor by the scope it is evaluated in
+for mnc in mnc_values { … }   # otherwise, warning: V3: `mnc_values` read by clause 'mnc' in `mnc_values` is bound neither by the comprehension nor by the scope it is evaluated in, so it reads None, as a name nothing binds does outside `pragma strict`
+```
 
 A single bare-identifier source that resolves to no
 wire/const/param/outer-iter-var is never bound as its own name. In a
@@ -506,6 +624,31 @@ takes one too: when its traversal opens, every wire of the enclosing
 scope that the composition can spell is captured with the names the
 comprehension reads outright (for_traversal.md §3.1).
 
+Whole operands (a generator's argument, a range's bound, a list
+element and its expression, a source that is one expression, a whole
+source), text substitution inside quotes, an escaped brace, and a
+composed name:
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 4
+extern size: str = "30m"
+extern region: str = "us"
+extern x: str = "q"
+extern k_values: vec_u64 = "[1, 2]"
+extern k_1_limits: vec_u64 = "[10, 20]"
+extern k_2_limits: vec_u64 = "[30]"
+for a in fib({n}), b in 0..{n}, c in [{n} + 1], d in [{n}], i in 1..3, e in {i} + 1, s in {size} {
+    y := u64_add(a, b)
+}
+for t in 'table_{region}', u in "a_{x}, b_{x}", v in 'a_\{b\}' {
+    z := hash(cycle)
+}
+for k in k_values, limit in {k_{k}_limits} {
+    w := u64_add(k, limit)
+}
+```
+
 So `x in {name}` and `x in name` are the same source, and `[{name}]`
 and `[name]` the same list. A source value is peeled or wrapped by
 `iteration_interior` (§3.1.2) either way, so a string still yields its
@@ -552,6 +695,28 @@ references a prior child's variable.
   the free cross-product (Π). The classical Π semantics emerge
   automatically when children's sources contain no
   cross-references.
+
+An independent and a dependent product in the text form, each clause
+after a comma:
+
+```polydat compile
+input cycle: u64
+extern profiles: str = "small, large"
+for k in 1..10, profile in {profiles} {
+    x := hash(k)
+}
+for outer in 1..4, inner in 0..{outer} {
+    y := u64_add(outer, inner)
+}
+```
+
+The text form writes no cartesian that repeats a name: a repeated name
+starts another member of an inferred union (§8.4), so the shapes differ
+and V2 refuses it:
+
+```text
+for k in 1..4, j in 1..3, k in 5..8 { … }   # V2: tuple shape (k) does not match (k, j)
+```
 
 **Tuple shape:** disjoint union of children's tuple shapes, in
 declaration order.
@@ -644,6 +809,33 @@ is buffered. In `zip_cycle({ticks}, 1..1000, [a, b, c])` the range and
 the list are indexed, the unknown-count `{ticks}` streams, and nothing
 is buffered.
 
+The three modes in the text form, the last the operand plan's example:
+
+```polydat compile
+input cycle: u64
+extern ticks: vec_u64 = "[1, 2, 3, 4]"
+for (x, y) in (1..10, 11..20) {
+    a := u64_add(x, y)
+}
+for (x, y) in zip_truncate(1..10, 11..30) {
+    b := u64_add(x, y)
+}
+for (t, x, c) in zip_cycle({ticks}, 1..1000, [a, b, c]) {
+    d := u64_add(t, x)
+}
+```
+
+The zips refused when they compile, and a Strict mismatch found where
+the shorter child ends (here by a fold evaluated when the program is
+built, §9.5.5):
+
+```text
+for (x, x) in (1..3, 1..3) { … }                    # V1: `zip` binds the name `x` more than once
+for (x, y) in (0.0..1.0, 1..3) { … }                # V7: zip in Strict mode: zip children must all be discrete; a continuous source was found
+for (t, x) in ({ticks}, 1..10) { … }                # V6: `zip` cannot materialize a Unbounded stream
+s := fold(for (x, y) in (1..4, 1..5), add3, 0)      # a value this program computes at build could not be computed: fold at line …: the source failed: zip strict: child lengths differ ([3, 4])
+```
+
 **Tuple shape:** disjoint union of children's tuple shapes.
 **Cardinality:** `min`, `min`, or `max` of children's
 cardinalities respectively per mode, and 0 under every mode when a
@@ -676,6 +868,23 @@ shape.
 any child is unbounded; if a child appearing before another is
 unbounded, the later children are unreachable (compile warning).
 
+The bracketed union of the text form, one member per line:
+
+```polydat compile
+input cycle: u64
+for [
+    for k in 10, limit in 10..20,
+    for k in 100, limit in 100..200,
+] {
+    y := u64_add(k, limit)
+}
+```
+
+```text
+for [ for k in 10, limit in 10..20, for limit in 100..200, k in 100 ] { … }   # V2: tuple shape (limit, k) does not match (k, limit)
+for [ for k in 10, limit in 10..20, for j in 100, limit in 100..200 ] { … }   # V2: tuple shape (j, limit) does not match (k, limit)
+```
+
 ### 3.5 `filter(c, predicate)` — selection modifier
 
 ```text
@@ -695,6 +904,15 @@ etc.) are runtime errors.
   enclosing parent scope.
 - Predicate evaluates **per-tuple**, not per-batch — `filter` is
   inherently streaming.
+
+The text form writes the predicate after `where`:
+
+```polydat compile
+input cycle: u64
+for k in 1..10, limit in 1..10 where {k} * {limit} <= 50 {
+    y := u64_add(k, limit)
+}
+```
 
 **Tuple shape:** equal to the input comprehension's tuple shape.
 **Cardinality:** `BoundedAtMost(N)` if input was `Bounded(N)`;
@@ -747,9 +965,12 @@ can compute the tuple at a position computes only the selected
 ones. `apply(input, truncation)` is that selection looked up against
 an `EvaluatedInput { tuples, cardinality, index_fn }` that already
 holds its tuples (each source's own `EvaluatedSource` is §10.7.6).
-A zip and a union are one axis for every strategy: the strategy
-selects positions `0..|input|` of the zip's or union's own
-enumeration.
+A zip and a union are one axis for every strategy that takes them: the
+strategy selects positions `0..|input|` of the zip's or union's own
+enumeration. The geometric strategies (`extrema`, `shells`,
+`diagonal`, `antidiagonal`) take a zip as a degenerate one-axis input
+and refuse a union, whose segments are no one lattice (V4, the table
+below).
 
 **An order's output is index-addressable.** Its selection is a list of
 positions into its input, so position `i` of the output is the input's
@@ -780,9 +1001,9 @@ generator, or workload-param).
 | `Halton` | any non-`None` | K-D Halton over Lattice; 1-D Halton sequence over Lockstep / Modular / Concatenation. `n` distinct tuples in the order the sequence first visits them, and untruncated a permutation of the input (below) | **Native** — K-D Halton over `[0,1)^K` mapped to the input's interval(s); the canonical use case |
 | `Sobol` | any non-`None` | K-D Sobol over Lattice; 1-D Sobol over single-axis index spaces. Distinct tuples and an untruncated permutation, as `Halton` | **Native** — same shape as Halton, Sobol generator |
 | `Lhs` | any non-`None` | K-D Latin hypercube over Lattice: `n` distinct tuples with each axis's values used evenly, and untruncated a permutation of the lattice (below); uniform random over single-axis index spaces (degenerate) | **Native** — K-D Latin Hypercube over `[0,1)^K` mapped to the input's interval(s) |
-| `Extrema` | any non-`None` | The lattice index space stratified by interior count, corners first (stratum 0 the 2^N corners, 1 the edges, 2 the faces, …); `/k` keeps the first k complete strata, never part of one, so `extrema/1` is every corner. {first, last} over 1-D (degenerate) | K-D box corners over a Continuous Lattice (interval endpoints on each axis); 2K extrema for K-D |
-| `Shells` | any non-`None` discrete | Concentric shells around lattice center, outermost first: a shell is the points at one L∞ distance from the center, and within a shell the order is lexicographic. That is the strategy's one origin, `outer`; the text form refuses any other (`shells(origin=center)` is a parse error). Concentric pairs over 1-D (degenerate) | Rejected — "shells" in continuous space is ill-defined without a discretization parameter |
-| `Diagonal` / `Antidiagonal` | any non-`None` discrete | Diagonal walk over Lattice with N≥2 axes; trivial over 1-D (degenerate) | Rejected — continuous diagonal would emit uncountably many points; no canonical "step" |
+| `Extrema` | any non-`None` but a union's | The lattice index space stratified by interior count, corners first (stratum 0 the 2^N corners, 1 the edges, 2 the faces, …); `/k` keeps the first k complete strata, never part of one, so `extrema/1` is every corner. {first, last} over 1-D (degenerate) | K-D box corners over a Continuous Lattice (interval endpoints on each axis); 2K extrema for K-D |
+| `Shells` | any non-`None` discrete but a union's | Concentric shells around lattice center, outermost first: a shell is the points at one L∞ distance from the center, and within a shell the order is lexicographic. That is the strategy's one origin, `outer`; the text form refuses any other (`shells(origin=center)` is a parse error). Concentric pairs over 1-D (degenerate) | Rejected — "shells" in continuous space is ill-defined without a discretization parameter |
+| `Diagonal` / `Antidiagonal` | any non-`None` discrete but a union's | Diagonal walk over Lattice with N≥2 axes; trivial over 1-D (degenerate) | Rejected — continuous diagonal would emit uncountably many points; no canonical "step" |
 
 Strategies marked "Native" for Continuous (Halton, Sobol, Lhs)
 are the canonical sampling strategies for continuous parameter
@@ -790,6 +1011,63 @@ sweeps — these are precisely the low-discrepancy quasi-random
 sequences whose mathematical definition lives in continuous
 space, and discretization is the special case. Workloads that
 sample real-valued ranges should default to one of these three.
+
+Every strategy in the text form, in the terse `name/N`, bare, and
+keyword spellings, with a seed for the seeded strategies and the
+`space_filling` meta-form:
+
+```polydat compile
+input cycle: u64
+for k in 1..10, limit in 1..10 order lex/4 {
+    a := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order reverse_lex {
+    b := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order diagonal/5 {
+    c := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order antidiagonal/5 {
+    d := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order extrema(strata=2) {
+    e := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order shells(origin=outer, depth=3) {
+    f := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order halton/20 {
+    g := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order sobol/20 {
+    h := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order lhs(count=20, seed=7) {
+    i := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order shuffle(seed=3) {
+    j := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order space_filling(sobol, count=8) {
+    m := u64_add(k, limit)
+}
+```
+
+The order specifications the parser refuses, and the inputs V4 refuses
+(§5):
+
+```text
+for k in 1..10, limit in 1..10 order shells(origin=center) { … }              # order shells: unknown origin 'center' — the only origin is outer, the shells around the lattice center from the outermost inward
+for k in 1..10, limit in 1..10 order halton(seed=3) { … }                     # order halton: takes no seed; a seed applies to shuffle and lhs
+for k in 1..10, limit in 1..10 order space_filling(halton, seed=3) { … }      # order space_filling: takes no seed; a seed applies to shuffle and lhs
+for k in 1..10, limit in 1..10 order zigzag { … }                             # order spec: unknown strategy 'zigzag' — expected one of lex/reverse_lex/diagonal/antidiagonal/extrema/shells/halton/sobol/lhs/shuffle, or space_filling(halton|sobol|lhs, …). The set is closed: no form names a function of your own.
+for k in 1..10, limit in 1..10 order halton(count=3, count=4) { … }           # order halton: 'count' is given more than once; give each argument once
+for k in 1..10, limit in 1..10 order halton(depth=3) { … }                    # order halton: takes no 'depth' argument; it takes count
+for k in 1..10, limit in 1..10 order halton(count=x) { … }                    # order halton: count takes a whole number, got 'x'
+for x in 0.0..1.0 order reverse_lex/3 { … }                                   # V4: strategy `ReverseLex` cannot take this input: reverse_lex does not accept continuous input
+for x in 0.0..1.0, y in 0.0..1.0 order shells/3 { … }                         # V4: strategy `Shells` cannot take this input: shells does not accept continuous input
+for [ for k in 10, limit in 1..=5, for k in 100, limit in 1..=5 ] order extrema/1 { … }   # V4: strategy `Extrema` cannot take this input: extrema requires a cartesian input; got union
+```
 
 **`Lhs` over a lattice never repeats a tuple.** `lhs/n` draws `n`
 distinct tuples, or every tuple when the lattice has fewer, and uses
@@ -903,6 +1181,27 @@ order; un-truncated reorder produces the original stream.)
 These five identities make the AST canonicalizable: any well-
 formed AST has a unique normal form under repeated identity
 elimination.
+
+The three the text form can write, a one-member union (I1), a `where
+true` (I4) and an untruncated `order lex` (I5), each traversing what
+`for k in 1..4` does; the text has no one-clause zip (`(k) in (1..4)`
+is refused, a tuple clause binding two names or more), and a
+one-clause cartesian is the clause:
+
+```polydat compile
+input cycle: u64
+for [
+    for k in 1..4,
+] {
+    a := hash(k)
+}
+for k in 1..4 where true {
+    b := hash(k)
+}
+for k in 1..4 order lex {
+    c := hash(k)
+}
+```
 
 ---
 
@@ -1061,7 +1360,10 @@ The §3.6 table is the per-strategy reference. The summary:
 - Every other named strategy requires the input's `IndexFn` to
   be non-`None` — i.e. the input must be a `cartesian`, a `zip`
   (any mode), a `union` of index-addressable children, a
-  `clause` (which is a 1-axis `Lattice`), or an `order`.
+  `clause` (which is a 1-axis `Lattice`), or an `order`. The
+  geometric strategies (`Extrema`, `Shells`, `Diagonal`,
+  `Antidiagonal`) also refuse a `union`'s `Concatenation`, which is no
+  one lattice (`extrema requires a cartesian input; got union`).
 - An untruncated `Lex` order passes its input's `IndexFn` through.
   Every other order's output is a one-axis `Lattice` of its selection
   (§3.6), except a truncated `Lex` over an input with none, which
@@ -1273,6 +1575,59 @@ both keep the discrete-combinators free of the measure-theoretic
 complexity that arises only when continuous sources are first-
 class operands.
 
+Forms each axiom accepts: a name of the scope a source and a predicate
+read (V3), an order over one filter (V5, the edge midpoints above), a
+cycle zip of two unknown counts (V6's exception), a hybrid space
+sampled by an order (V8), and a union of sampled continuous spaces
+(V9):
+
+```polydat compile
+input cycle: u64
+extern limit: u64 = 4
+extern ticks: vec_u64 = "[1, 2, 3]"
+for k in 1..10, j in 0..{limit} where {k} > {limit} {
+    a := u64_add(k, j)
+}
+for a in 0..3, b in 0..3 where {a} == 1 || {b} == 1 order extrema/1 {
+    b2 := u64_add(a, b)
+}
+for (t, u) in zip_cycle({ticks}, {ticks}) {
+    c := u64_add(t, u)
+}
+for k in [1, 2, 4, 8], theta in 0.0..6.283 order lhs/50 {
+    d := f64_add(to_f64(k), theta)
+}
+for [
+    for x in 0.0..1.0 order halton/4,
+    for x in 2.0..3.0 order halton/4,
+] {
+    e := f64_add(x, 1.0)
+}
+```
+
+Each axiom's refusal from the text form, as the compile reports it (V3
+under `pragma strict`; V7's Strict mismatch is the run-time error of
+§3.3):
+
+```text
+for (x, x) in (1..3, 1..3) { … }                                      # V1: `zip` binds the name `x` more than once
+for [ for k in 10, limit in 10..20, for limit in 100..200, k in 100 ] { … }   # V2: tuple shape (limit, k) does not match (k, limit)
+for k in 1..10, j in {nowhere} { … }                                  # V3: `nowhere` read by clause 'j' in `{nowhere}` is bound neither by the comprehension nor by the scope it is evaluated in
+for k in 1..10 where {k} > {zz} { … }                                 # V3: `zz` read by predicate `{k} > {zz}` is bound neither by the comprehension nor by the scope it is evaluated in
+for k in 1..4, j in 0..{k} order halton/3 { … }                       # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
+for t in {ticks} order shuffle { … }                                  # V4: strategy `Shuffle` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
+for k in 1..10, limit in 1..10 where {k} * {limit} <= 50 order lex/3 order halton/2 { … }   # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
+for (t, x) in zip_truncate({ticks}, 1..10) { … }                      # V6: `zip` cannot materialize a Unbounded stream
+for (x, y) in (0.0..1.0, 1..3) { … }                                  # V7: zip in Strict mode: zip children must all be discrete; a continuous source was found
+for x in 0.0..1.0 { … }                                               # V8: continuous source: it has no tuples to dispense until it is sampled; end it with a sampling order and a count, such as `order halton/16`
+for [ for a in 0.0..1.0, for a in 2.0..3.0 ] order halton/4 { … }     # V9: union children differ in class: union children must all be discrete; a continuous source was found
+```
+
+The text form writes no filter over a filter: `where p where q`, and a
+derivation's `where` over a producer that already filters, conjoin
+into one filter (F1, §7.2), so V5's one-layer limit is met by every
+text.
+
 ### 5.8 Validation modes
 
 V1 – V9 are about **mathematical validity** — failing any of
@@ -1322,6 +1677,24 @@ The degenerate-composition catalog:
 | `filter(c, "false")` | Empty dispense sequence | If intentional, use an empty literal source; if not, the predicate is bug-shaped |
 | A clause whose source is provably empty (`x in []`, `x in 5..5`) | It empties every cartesian it takes part in, so the whole traversal dispenses nothing | Usually a typo in the source; fix the source |
 | `zip([c], _)` / `cartesian(c)` / `union(c)` | Singleton variant is identity (I1 – I3) | The optimizer's R0 elides these; the warning surfaces the redundancy at the source AST |
+
+Each entry the text form writes compiles with a warning, and a strict
+compile (`polydat check --strict`) refuses it:
+
+```text
+for k in 1..5 order extrema/1 { … }    # strict mode: `Extrema` over a one-axis input collapses to its ends; use `Lex` with a truncation, or restate over a multi-axis cartesian
+for k in 1..5 order lhs/2 { … }        # strict mode: `Lhs` over a one-axis input is `Shuffle`; say `Shuffle`
+for k in 1..10 where true { … }        # strict mode: the filter is always true; drop it
+for k in 1..10 where false { … }       # strict mode: the filter is always false; the comprehension dispenses nothing
+for k in 5..5 { … }                    # strict mode: `k in 5..5` has no values; every composition it takes part in dispenses nothing
+for [ for k in 1..4 ] { … }            # strict mode: `union` over one child is that child; the wrapper adds nothing
+```
+
+The empty list is the exception: it has no element to say its
+element's type, so `for k in []` is refused in every mode, as an empty
+literal list is where nothing declares its type (polydat_grammar.md
+§2.5): `` `for k in []` at line 2, col 1: element 'k': literal list is
+empty ``.
 
 An entry is added to the catalog together with its suggestion and a
 test that exercises both permissive and strict modes. The catalog
@@ -1637,6 +2010,34 @@ five tuples of `c`. A strategy that selects from the sequence over an
 untruncated inner order selects over the same axis, and a strategy that
 selects from the shape over one reads through it (O1).
 
+Chained orders in the text form: O1's two lines, and O2's two
+examples:
+
+```polydat compile
+input cycle: u64
+for k in 1..10, limit in 1..10 order shuffle order halton/4 {
+    a := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order shuffle order lex/2 {
+    b := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order halton/50 order shuffle {
+    c := u64_add(k, limit)
+}
+for k in 1..10, limit in 1..10 order lex/5 order reverse_lex {
+    d := u64_add(k, limit)
+}
+```
+
+The inner orders refused as nodes of their own (O1), and a non-`Lex`
+order over a truncated `Lex` over a filter (O2's exception):
+
+```text
+for x in 0.0..1.0 order shuffle order halton/3 { … }                                              # V8: continuous source: continuous comprehension requires order(_, sampling-strategy, Some(n)) with finite truncation
+for [ for k in 10, limit in 1..=5, for k in 100, limit in 1..=5 ] order shells order halton/2 { … }   # V4: strategy `Shells` cannot take this input: shells requires a cartesian input; got union
+for k in 1..10, limit in 1..10 where {k} * {limit} <= 50 order lex/3 order halton/2 { … }        # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
+```
+
 **O3 — order does NOT distribute over union.** Reordering the
 concatenation is a different operation than reordering each
 piece independently. Both forms are user-writable and have
@@ -1716,6 +2117,39 @@ The trailing modifiers append `filter` and `order` nodes:
 `where` and `order` chain in source order, producing nested
 filter/order nodes per F1/O1 chaining rules.
 
+Each row of both tables as a traversal:
+
+```polydat compile
+input cycle: u64
+for k in 1..4 {
+    a := hash(k)
+}
+for k in 1..4, limit in 10, 20 {
+    b := u64_add(k, limit)
+}
+for (x, y) in (1..4, 4..7) {
+    c := u64_add(x, y)
+}
+for (x, y) in zip_truncate(1..4, 4..9) {
+    d := u64_add(x, y)
+}
+for (x, y) in zip_cycle(1..9, 4..7) {
+    e := u64_add(x, y)
+}
+for [
+    for k in 1..4,
+    for k in 7..9,
+] {
+    f := hash(k)
+}
+for k in 1..9 where {k} > 3 order halton/3 {
+    g := hash(k)
+}
+for k in 1..9 where {k} > 3 where {k} != 5 order shuffle order lex/2 {
+    h := hash(k)
+}
+```
+
 The `source` on the right of `in` is itself a small surface — list
 sugar `[…]`, string comprehension `"…"`/`'…'`, the relaxed bare
 form, spreads — resolved to the clause's bound sequence by the
@@ -1738,6 +2172,25 @@ The strings-as-sub-spaces shorthand (`for ["k in 10, ..."]`)
 is not part of the text grammar: every member of a bracketed union is
 introduced by `for`, and a member written as a quoted string is
 refused ("union: members are introduced by `for`").
+
+The union above as a traversal, and the refused string member:
+
+```polydat compile
+input cycle: u64
+for [
+    for k in 10, limit in 10..20 where {limit} > 15,
+    for k in 100, limit in 100..200 order halton/5,
+] {
+    y := u64_add(k, limit)
+}
+```
+
+```text
+for [
+    "k in 10",
+    for k in 100,
+] { … }   # union: members are introduced by `for`; found `"k in 10",` before the first
+```
 
 <a id="sec-canonical-text"></a>
 ### 8.2.1 Canonical text
@@ -1806,6 +2259,29 @@ stream opened from any of them builds independent evaluation state
 with its own dispense cursor (its position in the tuple sequence);
 derived comprehensions do not share a mutable evaluation cursor.
 
+The four producers, two of them traversed:
+
+```polydat compile
+input cycle: u64
+base := for k in 1..100, limit in 1..100
+boundary := for base where {k} == 1 || {k} == 100 || {limit} == 1 || {limit} == 100
+sampled := for base order halton/50
+fast_corner := for boundary order extrema/1
+for fast_corner {
+    a := u64_add(k, limit)
+}
+for sampled {
+    b := u64_add(k, limit)
+}
+```
+
+A derivation modifies its producer, so a producer's name alone is
+refused:
+
+```text
+x := for base   # a producer expression needs comprehension text such as `k in 1..10`, or a derivation such as `base where {k} > 1` or `base order halton/5`
+```
+
 ### 8.4 Inferred union (special case)
 
 The parser supports `for k in 10, limit in ..., k in 100,
@@ -1814,6 +2290,20 @@ regular algebra this is a parser convenience — the disambiguation
 runs after clause-list parsing and lifts to `union(cartesian(...),
 cartesian(...))`. The canonical form is the explicit bracketed
 union.
+
+```polydat compile
+input cycle: u64
+for k in 10, limit in 10..20, k in 100, limit in 100..200 {
+    y := u64_add(k, limit)
+}
+```
+
+Each member is a cartesian of its own, so members of different shapes
+are refused by V2:
+
+```text
+for k in 1..4, k in 5..8, j in 1..3 { … }   # V2: tuple shape (k, j) does not match (k)
+```
 
 ---
 
@@ -2336,6 +2826,99 @@ m := fold(for i in 0..{n}, welford_step, welford_init(), map: sample).mean
   once per fold evaluation on a wire the body reads. A record there is
   refused; pass the members the function reads.
 
+A module as the step, a library node with holes and a map, a producer
+as the source, and a step whose holes the elements fill by name (`x`
+and `y` are its open parameters' names) and by position (`p` and `q`
+are not, so they fill `y` and then `x`, the order the holes are
+written):
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 8
+sum_sq(acc: u64, i: u64) -> (acc: u64) := {
+    acc := acc + i * i
+}
+area(acc: u64, i: u64, j: u64) -> (acc: u64) := {
+    acc := acc + i * j
+}
+blend(acc: u64, x: u64, y: u64) -> (acc: u64) := {
+    acc := acc * 100 + x * 10 + y
+}
+s := fold(for i in 0..{n}, sum_sq, 0)
+f := fold(for i in 0..8, f64_add(_, _), 0.0, map: to_f64(_))
+sweep := for i in 1..5, j in 1..3
+a := fold(sweep, area, 0)
+named := fold(for x in 1..3, y in 5..6, blend(acc: _, y: _, x: _), 0)
+positional := fold(for p in 1..3, q in 5..6, blend(acc: _, y: _, x: _), 0)
+```
+
+A record accumulator, the standard library's Welford step and its
+starting record, read whole, by member, and destructured:
+
+```polydat compile
+input cycle: u64
+sample(i: u64) -> (x: f64) := {
+    x := to_f64(i) * 0.5
+}
+w := fold(for i in 0..8, welford_step, welford_init(), map: sample)
+spread := w.m2
+m := fold(for i in 0..8, welford_step, welford_init(), map: sample).mean
+(count, mean, m2) := fold(for i in 0..8, welford_step, welford_init(), map: sample)
+```
+
+The standard reducers, and a map that answers `None` for every odd
+`i`: a step of the author's own receives the `None` and counts it, and
+each reducer skips it, so `count` is 5 and `mean` is the mean of the
+five even samples:
+
+```polydat compile
+input cycle: u64
+sample(i: u64) -> (x: f64) := {
+    x := to_f64(i) * 0.5
+}
+even(i: u64) -> (x: f64) := {
+    x := value_if(i % 2 == 0, to_f64(i))
+}
+missing(m: u64, x: f64) -> (m: u64) := {
+    m := if(has_value(x), m, m + 1)
+}
+sum := sum_of(for i in 0..8, map: sample)
+mean := mean_of(for i in 0..8, map: sample)
+var := variance_of(for i in 0..8, map: sample)
+c := count_of(for i in 0..8, map: sample)
+lo := min_of(for i in 0..8, map: sample)
+hi := max_of(for i in 0..8, map: sample)
+e := ewma_of(0.25, for i in 0..8, map: sample)
+nones := fold(for i in 0..10, missing, 0, map: even)
+count := count_of(for i in 0..10, map: even)
+even_mean := mean_of(for i in 0..10, map: even)
+```
+
+A module whose parameter is the comprehension type `for` folds the
+comprehension its caller passes ([Module System](module_system.md)
+§8.1). A comprehension written as a call's argument ends at the comma
+that begins no clause, so its list source is bracketed (polydat_grammar.md
+§16.1). A `vec_u64` and a `vec_bool` wire are sources like any list:
+
+```polydat compile
+input cycle: u64
+extern sizes: vec_u64 = "[4, 8, 16]"
+extern flags: vec_bool = "[true, false, true]"
+total(source: for, f: fn(...) -> f64) -> (s: f64) := {
+    s := fold(source, f64_add(_, _), 0.0, map: f)
+}
+scaled(i: u64, k: f64) -> (y: f64) := {
+    y := to_f64(i) * k
+}
+truth(b: bool) -> (n: u64) := {
+    n := if(b, 1, 0)
+}
+t := total(for i in 0..4, scaled(i: _, k: 0.5))
+u := mean_of(for k in [1, 2, 3], map: to_f64(_))
+sz := sum_of(for z in sizes, map: to_f64(_))
+trues := fold(for b in flags, u64_add(_, _), 0, map: truth)
+```
+
 **Memory and evaluation.** The source is never materialized. The
 comprehension is evaluated by position (`runtime::evaluate_indexed`): a
 range keeps its bounds, a range whose bounds are read from the scope
@@ -2377,6 +2960,25 @@ record of one member, at the top or nested, which a fold does not carry
 (make it that member's value, or a record of two members or more); a
 starting accumulator that is not a value of the step's result type; and
 a filled argument that is a record.
+
+```text
+s := fold(3, f64_add(_, _), 0.0)                                   # `fold`: its source `3` is no comprehension; write a `for` expression (`for i in 0..{n}`) or the name of a producer (comprehension_forms.md §9.5.5)
+s := fold(for x in 0.0..1.0, f64_add(_, _), 0.0)                   # `fold`: its source `for x in 0.0..1.0` ranges over a continuous source, which has no finite tuple set; add `order <strategy>/<count>` (halton, sobol, lhs, or shuffle) to sample that many points (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, 1.0, 0.0)                                 # `fold`: its step `1.0` is a value, not a function; pass a module or a library node by name, or a partial application with a hole `_` for each open parameter (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, nope, 0.0)                                # `fold`: its step `nope` is neither a module nor a library node; the step is a function: a module or a library node by name, or a partial application with a hole `_` for each open parameter (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, f64_add(_, _), 0.0, map: f64_add(_, _))   # `fold`: its map `f64_add(_, _)` has 2 open parameters, and the source's tuples have 1 element (`i`); the map takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)
+s := fold(for a in 0..2, b in 0..2, u64_add(_, _), 0)              # `fold`: its step `u64_add(_, _)` has 2 open parameters, and it takes the accumulator and the tuple's 2 elements (`a`, `b`), one per open parameter in the order the holes are written (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, widen, 0)                                 # `fold`: its step `widen` answers a f64, and its first open parameter `acc`, the accumulator, takes a u64; a step takes back what it answers (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, u64_add(_, _), 1.5)                       # `fold`: its starting accumulator `1.5` is a f64, and its step `u64_add(_, _)` answers a u64; the start is a value of the type the step answers (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, keep(acc: _, x: _, w: p), 0.0)            # `fold`: the argument `p` of `keep` is a record {level: f64, stable: bool}, and a fold's functions take a record of this scope member by member; pass each member it reads (comprehension_forms.md §9.5.5)
+m := mean_of(3, map: to_f64(_))                                    # module `mean_of`: its parameter `source` is the comprehension type `for`, and `3` is no comprehension; pass a `for` expression or the name of a producer (module_system.md §8)
+v := mean_of(for k in 1, 2, 3, map: to_f64(_))                     # `mean_of` takes 2 arguments (`source`, `map`), and got 4
+```
+
+Here `widen(acc: u64, i: u64) -> (r: f64)` answers an `f64`, and `p`
+is a record of the scope (`p := stability(xs, 0.1, 2)`) that `keep`'s
+parameter `w` takes. The last line is the bracketing rule above: in a
+call's argument, `, 2` begins no clause and ends the comprehension.
 
 ### 9.6 Core invariants
 
@@ -3642,6 +4244,36 @@ same way (`predicate::CompiledPredicate`), per tuple:
 | `{k} == 1 \|\| {k} > {zz}` | `k = 1` | true; `{zz}` is never read |
 | `{k} == 1 \|\| {k} > {zz}` | `k = 2` | None; the tuple is not kept |
 
+Each construct of the predicate in a traversal: `!`, `||`, `&&`,
+arithmetic, `%`, the comparisons, membership with a hex literal, a
+single-quoted string, a call reading a scope's string as a whole
+operand, a bitwise operator, and an element read for its truth:
+
+```polydat compile
+input cycle: u64
+extern size: str = "1m"
+for k in 1..10, done in true, false where !{done} || {k} * 2 + 1 > 3 && {k} % 3 != 0 {
+    a := hash(k)
+}
+for k in 1..10, region in ["us-east", "eu-west"] where {k} in [1, 0x2, 5] || {region} == 'eu-west' {
+    b := hash(k)
+}
+for k in 1..10 where regex_match({size}, "^1m$") && f64_add({k}, 0.5) > 2 && ({k} & 1) == 1 {
+    c := hash(k)
+}
+for k in 1..10, region in ["us-east", ""] where {region} {
+    d := hash(k)
+}
+```
+
+A bare word under `pragma strict`, and outside it, where the compile
+warns and the predicate reads None:
+
+```text
+for k in 1..10, region in ["us-east", "eu-west"] where {region} == us-east { … }   # pragma strict: V3: `east` read by predicate `{region} == us-east`, `us` read by predicate `{region} == us-east` are bound neither by the comprehension nor by the scope it is evaluated in; a bare word in a predicate is a name, which nothing supplies: a string in a predicate is quoted, as in `"east"`, and a scope's name is read as `{east}`
+for k in 1..10, region in ["us-east", "eu-west"] where {region} == us-east { … }   # otherwise, warning: V3: … are bound neither by the comprehension nor by the scope it is evaluated in, so each reads None, as a name nothing binds does outside `pragma strict`; a bare word in a predicate is a name, which nothing supplies: …
+```
+
 A predicate is **total** over tuples whose elements have known kinds
 when no evaluation of it can fail; R5 moves only total predicates
 (§10.2), and reads totality off this tree.
@@ -3805,6 +4437,36 @@ tests; there is no runtime registration surface.
 | `{a} in [K1, K2, K3]` (Polydat `in` form), each `K` held exactly | `PerAxis({a}: <the membership as written>)` | None | `Discrete([K1, K2, K3])` |
 | `true` (the literal, lowercase) | `PerAxis` with no axis | no claim | no claim |
 | `false` (the literal, lowercase) | `Conjunctive(["false"])` | no claim | no claim |
+
+Each pattern of the catalog as a traversal's predicate:
+
+```polydat compile
+input cycle: u64
+for a in 1..10, b in 1..10 where {a} >= 3 && {b} < 7 {
+    p1 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where {a} > {b} {
+    p2 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where {a} == 1 || {b} != 2 {
+    p3 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where !({a} <= 4) {
+    p4 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where 2 <= {a} && {a} <= 5 {
+    p5 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where {a} in [1, 7, 9] {
+    p6 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where true {
+    p7 := u64_add(a, b)
+}
+for a in 1..10, b in 1..10 where false {
+    p8 := u64_add(a, b)
+}
+```
 
 The patterns are matched on the predicate's parsed tree, the one
 the runtime evaluates (§10.9.1), never on a second reading of its
@@ -4148,12 +4810,22 @@ optimize(C)`.
 ## 11. Examples gallery
 
 Each example shows the surface form, the desugared AST, and
-notable properties (cardinality, footprint, validity hits).
+notable properties (cardinality, footprint, validity hits). Each
+surface form that the text grammar writes is followed by a program
+that traverses it.
 
 ### 11.1 Single Cartesian
 
 ```text
 for k in 1..=10, profile in {profiles}
+```
+
+```polydat compile
+input cycle: u64
+extern profiles: str = "small, large"
+for k in 1..=10, profile in {profiles} {
+    x := hash(k)
+}
 ```
 
 AST: `cartesian(clause(k, 1..=10), clause(profile, {profiles}))`
@@ -4175,6 +4847,13 @@ AST: `cartesian(clause(k, 1..=10), clause(profile, {profiles}))`
 for k in 1..100, limit in 1..100
   where {k} * {limit} <= 1000
   order extrema/1
+```
+
+```polydat compile
+input cycle: u64
+for k in 1..100, limit in 1..100 where {k} * {limit} <= 1000 order extrema/1 {
+    x := u64_add(k, limit)
+}
 ```
 
 AST: `order(filter(cartesian(clause(k, 1..100), clause(limit, 1..100)), "{k} * {limit} <= 1000"), Extrema, Some(1))`
@@ -4212,6 +4891,16 @@ for [
 ]
 ```
 
+```polydat compile
+input cycle: u64
+for [
+    for k in 10, limit in 1..=50 where {limit} > 10,
+    for k in 100, limit in 1..=500 order halton/20,
+] {
+    x := u64_add(k, limit)
+}
+```
+
 AST: `union(filter(cartesian(clause(k, 10), clause(limit, 1..=50)), "{limit} > 10"), order(cartesian(clause(k, 100), clause(limit, 1..=500)), Halton, Some(20)))`
 
 - Cardinality: `BoundedAtMost(50 + 20)`: a filter's bound is its
@@ -4247,6 +4936,16 @@ for [
     for k in 10, limit in 1..=50,
     for k in 100, limit in 1..=50,
 ] order lex/30
+```
+
+```polydat compile
+input cycle: u64
+for [
+    for k in 10, limit in 1..=50,
+    for k in 100, limit in 1..=50,
+] order lex/30 {
+    x := u64_add(k, limit)
+}
 ```
 
 AST: `order(union(cartesian(clause(k, 10), clause(limit, 1..=50)), cartesian(clause(k, 100), clause(limit, 1..=50))), Lex, Some(30))`
@@ -4301,16 +5000,48 @@ for [
 ]
 ```
 
+Both forms as traversals:
+
+```polydat compile
+input cycle: u64
+for [
+    for k in 10, limit in 1..=50,
+    for k in 100, limit in 1..=50,
+] order halton/30 {
+    x := u64_add(k, limit)
+}
+for [
+    for k in 10, limit in 1..=50 order halton/15,
+    for k in 100, limit in 1..=50 order halton/15,
+] {
+    y := u64_add(k, limit)
+}
+```
+
 ### 11.6 Filter then order vs order then filter
 
 ```text
 // Form A — order, then filter
-fast_corner := for k in 1..=10, limit in 1..=10 order extrema/1
+fast_corner := for k in 1..10, limit in 1..10 order extrema/1
 filtered    := for fast_corner where {k} * {limit} > 50 && {k} * {limit} < 80
 
 // Form B — filter, then order
-mid_product   := for k in 1..=10, limit in 1..=10 where {k} * {limit} > 50 && {k} * {limit} < 80
+mid_product   := for k in 1..10, limit in 1..10 where {k} * {limit} > 50 && {k} * {limit} < 80
 corner_of_mid := for mid_product order extrema/1
+```
+
+```polydat compile
+input cycle: u64
+fast_corner := for k in 1..10, limit in 1..10 order extrema/1
+filtered := for fast_corner where {k} * {limit} > 50 && {k} * {limit} < 80
+mid_product := for k in 1..10, limit in 1..10 where {k} * {limit} > 50 && {k} * {limit} < 80
+corner_of_mid := for mid_product order extrema/1
+for filtered {
+    a := u64_add(k, limit)
+}
+for corner_of_mid {
+    b := u64_add(k, limit)
+}
 ```
 
 AST A: `filter(order(cartesian(...), Extrema, Some(1)), "{k} * {limit} > 50 && {k} * {limit} < 80")`
@@ -4334,6 +5065,13 @@ AST B: `order(filter(cartesian(...), "{k} * {limit} > 50 && {k} * {limit} < 80")
 for (x, y) in (1..=10, 100..200..10)
 ```
 
+```polydat compile
+input cycle: u64
+for (x, y) in (1..=10, 100..200..10) {
+    a := u64_add(x, y)
+}
+```
+
 AST: `zip([clause(x, 1..=10), clause(y, 100..200..10)], Strict)`
 
 - Cardinality: `Bounded(10)` (both children cardinality 10, V7
@@ -4348,6 +5086,14 @@ AST: `zip([clause(x, 1..=10), clause(y, 100..200..10)], Strict)`
 
 ```text
 for (tick, color) in zip_cycle({tick_stream}, [red, green, blue])
+```
+
+```polydat compile
+input cycle: u64
+extern tick_stream: vec_u64 = "[1, 2, 3, 4, 5]"
+for (tick, color) in zip_cycle({tick_stream}, [red, green, blue]) {
+    a := hash(tick)
+}
 ```
 
 AST: `zip([clause(tick, {tick_stream}), clause(color, [red, green, blue])], Cycle)`
@@ -4368,6 +5114,20 @@ base       := for k in 1..100, limit in 1..100
 sampled    := for base order halton/50
 boundary   := for base where {k} == 1 || {k} == 100 || {limit} == 1 || {limit} == 100
 hot_corner := for boundary order extrema/1
+```
+
+```polydat compile
+input cycle: u64
+base := for k in 1..100, limit in 1..100
+sampled := for base order halton/50
+boundary := for base where {k} == 1 || {k} == 100 || {limit} == 1 || {limit} == 100
+hot_corner := for boundary order extrema/1
+for sampled {
+    a := u64_add(k, limit)
+}
+for hot_corner {
+    b := u64_add(k, limit)
+}
 ```
 
 ASTs:
@@ -4401,6 +5161,18 @@ integer set and `theta` over a continuous angle:
 
 ```text
 for k in [1, 2, 4, 8], theta in 0.0..6.283 order lhs/50
+```
+
+Both forms as traversals:
+
+```polydat compile
+input cycle: u64
+for alpha in 0.0..1.0, beta in 0.0..1.0 order halton/100 {
+    a := f64_add(alpha, beta)
+}
+for k in [1, 2, 4, 8], theta in 0.0..6.283 order lhs/50 {
+    b := f64_add(to_f64(k), theta)
+}
 ```
 
 AST: `order(cartesian(clause(k, [1, 2, 4, 8]), clause(theta, 0.0..6.283)), Lhs, Some(50))`
@@ -4467,7 +5239,17 @@ let paired = Comprehension::zip(vec![samples("alpha"), samples("beta")], ZipMode
 In text, two sampled spaces combine as a union
 (`for [ for a in 0.0..1.0 order halton/100, for a in 2.0..3.0 order
 halton/100 ]`), and two continuous axes are sampled jointly as §11.10
-does.
+does:
+
+```polydat compile
+input cycle: u64
+for [
+    for a in 0.0..1.0 order halton/100,
+    for a in 2.0..3.0 order halton/100,
+] {
+    b := f64_add(a, 1.0)
+}
+```
 
 ASTs:
 - `samples_alpha`: `order(clause(alpha, 0.0..1.0), Halton, Some(100))` → cardinality `Bounded(100)`
@@ -4491,6 +5273,19 @@ closed-form `IndexFn`:
 for k in 1..10, replicas in 1..(2 * {k})
 ```
 
+The dependent form, and the wider independent form with a filter that
+the Optimizer bullet below suggests for Halton sampling:
+
+```polydat compile
+input cycle: u64
+for k in 1..10, replicas in 1..(2 * {k}) {
+    a := u64_add(k, replicas)
+}
+for k in 1..10, rep in 1..18 where {rep} <= 2 * {k} order halton/20 {
+    b := u64_add(k, rep)
+}
+```
+
 AST: `cartesian(clause(k, 1..10), clause(replicas, 1..(2 * {k})))`
 
 - Cardinality: depends on `k`. For each `k` value the second axis has `2*k - 1` elements (range 1 to 2*k exclusive). Total: Σ(i=1..9) (2i-1) = 81 tuples. The metadata does not evaluate the dependent expression and never reports a dependent count as exact (§6.1): it reports `Unbounded` for this text, whose second source declares no count, and `BoundedAtMost(product)` for a tree whose dependent source declares one. The traversal counts the 81 when it opens.
@@ -4510,6 +5305,14 @@ advance the other.
 
 ```text
 sweep := for k in 1..10, profile in ["small", "large"]
+```
+
+```polydat compile
+input cycle: u64
+sweep := for k in 1..10, profile in ["small", "large"]
+for sweep {
+    a := hash(k)
+}
 ```
 
 AST: `cartesian(clause(k, 1..10), clause(profile, ["small", "large"]))`.

@@ -1,0 +1,76 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// records.polydat — records (polydat_grammar.md §8.1, §15.1;
+// type_system.md §8; module_system.md §4.1): `type` aliases of record
+// types, modules whose parameters and outputs are records, a module
+// with no parameters, record bindings, members of a binding, of a
+// member and of a call, destructuring of any record expression, `if`
+// over two records of one type, and a `shared` record.
+//
+// A record is a fixed, ordered set of named members, each a wire of its
+// own: `b` below is the wires `b.x` and `b.y`, and a host reads them by
+// those names.
+//
+// Run it with:
+//
+//     polydat run examples/records.polydat --cycles 4 --emit jsonl
+//
+// Cycle 3 answers `mid_x` 1.5, `mid_y` 3.0, `top_y` 6.0, `span` 6.0,
+// `dx` 3.0, `dy` 6.0, `ahead` 4.0, `pick_x` 3.0 and `home_y` 2.0.
+
+input cycle: u64
+
+type Point := {x: f64, y: f64}
+type Segment := {from: Point, to: Point}
+
+// A module with several outputs answers the record of them.
+point(x: f64, y: f64) -> (x: f64, y: f64) := {
+    x := x
+    y := y
+}
+
+// A record output of a record type, from a module with no parameters.
+origin() -> (p: Point) := {
+    p := point(0.0, 0.0)
+}
+
+segment(from: Point, to: Point) -> (from: Point, to: Point) := {
+    from := from
+    to := to
+}
+
+// A record parameter: the body reads its members, and the members of
+// its members.
+midpoint(s: Segment) -> (m: Point) := {
+    m := point((s.from.x + s.to.x) / 2.0, (s.from.y + s.to.y) / 2.0)
+}
+
+t := cycle as f64
+a := origin()
+b := point(t, t * 2.0)
+s := segment(a, b)
+
+// A member of a record binding, and of a call.
+mid := midpoint(s)
+mid_x := mid.x
+mid_y := midpoint(s).y
+
+// A member of a member.
+top_y := s.to.y
+span := top_y - s.from.y
+
+// Destructuring binds members by position, of a call, a binding or a
+// member alike.
+(dx, dy) := s.to
+(fx, fy) := a
+(ahead, level) := point(t + 1.0, 1.0)
+
+// `if` over two records of one type selects member by member.
+pick := if(cycle % 2 == 1, b, a)
+pick_x := pick.x
+
+// A `shared` record is one cell per member, each starting at its
+// member of the starting value.
+shared home: Point := point(1.0, 2.0)
+home_y := home.y

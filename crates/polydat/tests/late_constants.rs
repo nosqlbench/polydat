@@ -361,6 +361,41 @@ fn a_for_body_runs_every_tuple_value_on_one_program() {
     }
 }
 
+/// A traversal body reads the root's `const` over an extern as the
+/// value the const took when the root was initialized, as a value and
+/// as a constant parameter, on every engine.
+#[test]
+fn a_body_reads_the_roots_const_over_an_extern() {
+    let source = "input cycle: u64\nextern length: u64 = 1000\nconst n := length\n\
+                  const half := n / 2\nfor len in 16, 64 {\n    h := half + len\n    \
+                  b := hash_range(cycle, half)\n}\n";
+    for engine in every_engine() {
+        let program = build(source, &options(engine)).into_program();
+        for length in [1000u64, 4096] {
+            let mut root = with_length(&program, length);
+            let mut want = build(
+                &format!("input cycle: u64\nb := hash_range(cycle, {})\n", length / 2),
+                &options(engine),
+            );
+            let stream = root.traverse(0).expect("opens");
+            for (index, len) in [16u64, 64].into_iter().enumerate() {
+                let mut act = stream.activation(index).expect("activates");
+                act.kernel.put_coordinates(&[1]);
+                assert_eq!(
+                    act.kernel.pull("h"),
+                    Value::U64(length / 2 + len),
+                    "{engine}: length {length}, len {len}"
+                );
+                assert_eq!(
+                    trace(act.kernel.as_mut(), "b", 0..64),
+                    trace(want.as_mut(), "b", 0..64),
+                    "{engine}: length {length}, len {len}"
+                );
+            }
+        }
+    }
+}
+
 /// A tile projection body whose constant parameter reads its element
 /// renders each element with the state for it, on every engine.
 #[test]

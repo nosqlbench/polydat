@@ -162,3 +162,28 @@ fn a_bracketed_union_keeps_line_numbers_after_it() {
     );
     assert!(err.contains("line 5"), "{err}");
 }
+
+/// A zip's operand may be a bracketed list of numbers or a quoted
+/// string comprehension, as a clause's source may (comprehension_forms.md
+/// §3.3): the text parses, writes back, and reads back as the same tree.
+#[test]
+fn a_zip_operand_may_be_a_list() {
+    for text in [
+        "(x, y) in (1..4, [7, 8, 9])",
+        "(x, y) in zip_truncate(1..10, [7, 8, 9])",
+        "(x, y) in zip_cycle(1..10, [7, 8, 9])",
+        "(x, y) in zip_cycle(1..10, \"a, b, c\")",
+    ] {
+        let tree = polydat::iteration::comprehension::spec::parse_comprehension_algebra(text)
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+        let written = tree.to_text();
+        let reread = written
+            .as_deref()
+            .map(polydat::iteration::comprehension::spec::parse_comprehension_algebra);
+        assert!(
+            matches!(&reread, Some(Ok(t)) if *t == tree),
+            "{text}: writes {written:?}, which reads back as {reread:?}\n{tree:?}"
+        );
+        parse(&format!("for {text} {{\n    z := hash(x)\n}}\n"));
+    }
+}

@@ -153,6 +153,41 @@ fn polytile_bindings_in_source_with_string_and_heredoc_bodies() {
     assert_eq!(render(src, 2, "up"), "HELLO 2");
 }
 
+/// `polytile`'s `strict` and `instring` options take the literals
+/// `true` and `false`, and refuse anything else, naming the option.
+#[test]
+fn polytile_bool_options_take_true_and_false() {
+    let options = |src: &str| -> Vec<(bool, bool)> {
+        parse_polydat(src)
+            .expect("it parses")
+            .statements
+            .iter()
+            .filter_map(|s| match s {
+                polydat::dsl::ast::Statement::Tile(t) => {
+                    Some((t.options.strict, t.options.in_string))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        options(
+            "input cycle: u64\n\
+             a := polytile(\"text\", \"n=${cycle}\", strict: true)\n\
+             b := polytile(\"json\", \"{\\\"n\\\": ${cycle}}\", instring: true, strict: false)\n\
+             c := polytile(\"text\", \"n=${cycle}\")\n"
+        ),
+        vec![(true, false), (false, true), (false, false)]
+    );
+    let err = parse_polydat("input cycle: u64\na := polytile(\"text\", \"x\", strict: yes)\n")
+        .expect_err("refused");
+    assert!(
+        err.to_string()
+            .contains("option `strict` takes `true` or `false`"),
+        "{err}"
+    );
+}
+
 #[test]
 fn heredoc_string_literals_work_as_ordinary_strings_too() {
     let src = "input cycle: u64\nnote := <<<\nline one\nline two {cycle}\n>>>\n";

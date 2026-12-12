@@ -193,6 +193,8 @@ mod scope_trees;
 mod scoped_expr;
 #[path = "shared_tiers.rs"]
 mod shared_tiers;
+#[path = "shipped_examples.rs"]
+mod shipped_examples;
 #[path = "side_channel_parity.rs"]
 mod side_channel_parity;
 #[path = "slot_state_axioms.rs"]

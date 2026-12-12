@@ -1,0 +1,55 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// lists.polydat — `vec_u64` and `vec_bool` lists (type_system.md §1.7;
+// polydat_grammar.md §2.5): list literals and list externs, the list
+// families over each, and the reductions. A list literal is a constant
+// of the list of its elements' type: `[3, 1, 7]` a `vec_u64`, as no
+// element is negated, and `[true, false]` a `vec_bool`. Where a list
+// type is declared, as an extern's, the literal is of that type.
+//
+// A `vec_bool` has no order, so it has no least, greatest or rank of
+// its own, and a count of trues where a numeric list has a sum; the
+// families that order or add reach it by its widening to `vec_u64`,
+// each `true` a `1`.
+//
+// Run it with:
+//
+//     polydat run examples/lists.polydat --cycles 4 --emit jsonl
+//
+// Every cycle answers `len` 4, `lo` 3, `hi` 9, `has_nine` true, `pos`
+// 1, `below` 2, `both` 2, `sum` 22, `mean` 5.5, `variance` 9.0,
+// `trues` 2 and `ones` 2; `at` is the element at the cycle, 7, 3, 9,
+// 3, and `flag` reads the `vec_bool` the same way. Past the end, from
+// cycle 4, both are `None`, which pure native code does not carry
+// (engines.md §3.3): run those cycles on another engine.
+
+input cycle: u64
+extern a: vec_u64 = [7, 3, 9, 3]
+extern flags: vec_bool = [true, false, true, false]
+
+sizes := [3, 1, 7]
+verdicts := [true, false]
+
+// The families over a `vec_u64`.
+len := vec_len(a)
+at := vec_at(a, cycle)
+lo := vec_min(a)
+hi := vec_max(a)
+has_nine := vec_contains(a, 9)
+pos := vec_position(a, 3)
+below := vec_count_below(a, 7)
+both := vec_intersect_count(a, sizes)
+same_set := vec_set_eq(a, [3, 7, 9])
+same := vec_eq(sizes, [3, 1, 7])
+
+// Its reductions: the sum exact, the mean and variance as `f64`.
+sum := vec_sum(a)
+mean := vec_mean(a)
+variance := vec_variance(a)
+
+// The families over a `vec_bool`.
+flag := vec_at(flags, cycle)
+trues := vec_count_true(flags)
+any_false := vec_contains(verdicts, false)
+ones := vec_sum(flags)

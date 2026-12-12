@@ -1,0 +1,73 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// functions.polydat — function parameters (polydat_grammar.md §8.2,
+// §15.2; module_system.md §8; type_system.md §9): a module parameter of
+// a function type, `fn(T, …) -> T` written out or named by a `type`
+// alias, takes a function when the program is built: a module or a
+// library node by name, or a partial application whose holes `_` mark
+// the parameters it leaves open, by name or by position. A hole may
+// rename its parameter (`_ as name`), and a function parameter is
+// passed on to another module's by name.
+//
+// Nothing is dispatched at run time: the build inlines each module with
+// its function argument in place, so `a` below is `scale(1.5,
+// scale(1.5, t))`.
+//
+// Run it with:
+//
+//     polydat run examples/functions.polydat --cycles 3 --emit jsonl
+//
+// Cycle 2 answers `a` 4.5, `b` 2.0, `c` 32.0, `d` 4.0, `e` 2.0 and
+// `f` 1.0.
+
+input cycle: u64
+
+type Unary := fn(f64) -> f64
+type Blend := fn(f64, f64) -> f64
+
+// `f` applied twice.
+twice(f: Unary, x: f64) -> (y: f64) := {
+    y := f(f(x))
+}
+
+// A function parameter passed on, by position and by name.
+quad(g: fn(f64) -> f64, x: f64) -> (y: f64) := {
+    y := twice(g, twice(f: g, x: x))
+}
+
+// A body calls its function parameter by the names of the function's
+// open parameters, aliases included.
+blend(step: Blend, a: f64, b: f64) -> (y: f64) := {
+    y := step(extrema: a, weight: b)
+}
+
+scale(k: f64, x: f64) -> (y: f64) := {
+    y := k * x
+}
+
+mix(lo: f64, hi: f64, w: f64) -> (y: f64) := {
+    y := lo + w * (hi - lo)
+}
+
+half(x: f64) -> (y: f64) := {
+    y := x / 2.0
+}
+
+t := cycle as f64
+
+// A partial application by name: `x` is left open.
+a := twice(scale(k: 1.5, x: _), t)
+
+// A library node by name.
+b := twice(f64_neg, t)
+
+// A partial application by position, passed on by `quad`.
+c := quad(scale(2.0, _), t)
+
+// Two holes renamed, so `blend`'s body fills them by those names.
+d := blend(mix(lo: _ as extrema, hi: 10.0, w: _ as weight), t, 0.25)
+
+// A module by name.
+e := twice(half, t * 4.0)
+f := quad(half, t * 8.0)

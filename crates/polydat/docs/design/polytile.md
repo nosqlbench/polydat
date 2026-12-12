@@ -101,7 +101,35 @@ for a one-line text tile. `:=` is mandatory in every body form, and a
 header without it is an error naming the tile, because a tile is a wire
 binding like every other: `:=` assigns a wire that can be named
 symbolically and wired wherever a wire is accepted, which neither `:`
-nor `=` means.
+nor `=` means:
+
+```text
+tile t "n=${cycle}"    # tile 't' at line 2, col 1: expected `:=` before the body; a tile binds a wire, as in `tile t : json := { ... }` or `tile t := "..."`, got `"n=${cycle}"`
+```
+
+Every encoding, every option, and every body form, with the two binding
+forms of §5.6:
+
+```polydat compile
+input cycle: u64
+const keyspace := "toy"
+id := hash(cycle)
+label := "row"
+tile greeting := "hello ${cycle}"
+tile reading : json := {
+    "id": ${id},
+    "label": "${label}"
+}
+tile load : text := <<<
+INSERT INTO ${keyspace}.t (id, doc) VALUES (${id}, '${reading!}')
+>>>
+tile row : csv := "${id},${label}"
+tile odd : text (delims "<%" "%>", sigil "#") := "<%cycle%> #if cycle { on } #else { off }"
+tile tight : text (strict) := "n=${cycle}"
+tile inside : json (instring) := "id ${id}"
+doc := polytile("json", "{\"n\": ${cycle}}")
+line := polytile("text", "<%cycle%>", open: "<%", close: "%>")
+```
 
 The lexer captures a tile body raw after `:=`, as it does the text
 after `for`. A `json` body is a brace- or bracket-balanced block,
@@ -217,8 +245,52 @@ VALUES (${tenant_id}, '${device_id}', ${ts}, '${reading!}')
 tile row : csv := "${tenant_id},${device_id},${ts},${status}"
 ```
 
+The same three tiles compiled, with the wires they read:
+
+```polydat compile
+input cycle: u64
+const keyspace := "toy"
+const table := "readings"
+tenant_id := hashed_id(input: cycle, bound: 1000000)
+device_id := hashed_uuid(cycle)
+ts := (1700000000000 + cycle)
+temp_c := normal_sample(input: hash(cycle), mean: 21.5, stddev: 2.0)
+status := weighted_strings(hash(hash(cycle)), "ok:0.97;error:0.03")
+tile reading : json := {
+    "meta": { "schema": 3, "source": "polydat", "units": { "temp": "C", "rh": "%" } },
+    "tenant": ${tenant_id},
+    "device": "${device_id}",
+    "ts": ${ts: u64},
+    "samples": [ @for s in 0..4 { { "n": ${s}, "temp": ${temp_c + s | .2} } } ],
+    "status": "${status}"
+}
+tile load := <<<
+INSERT INTO ${keyspace}.${table} (tenant_id, device_id, ts, doc)
+VALUES (${tenant_id}, '${device_id}', ${ts}, '${reading!}')
+>>>
+tile row : csv := "${tenant_id},${device_id},${ts},${status}"
+```
+
+Every production of the template grammar in one tile: a splice
+(`${head}`), a declared type, a format, a raw hole, a projection with
+`sep`, a branch with an `@else`, and an escape (`${${` renders `${`).
+At cycle 2 `line` renders `n=2; 2.0; 2.50; dev; 1|2 hot; ${cycle}`:
+
+```polydat compile
+input cycle: u64
+temp := (to_f64(cycle) + 0.5)
+name := "dev"
+hot := (cycle > 1)
+tile head := "n=${cycle}"
+tile line := "${head}; ${cycle: f64}; ${temp | .2}; ${name!}; @for k in 1..3 sep \"|\" { ${k} } @if hot { hot } @else { cold }; ${${cycle}"
+```
+
 `tile` is a hard keyword. Directives and delimiters have no meaning
-outside a tile body.
+outside a tile body:
+
+```text
+tile := 1    # expected identifier, got `:=` at line 2, col 6
+```
 
 ### 2.3 Containment: living inside another grammar
 
@@ -255,6 +327,21 @@ make a tile portable into those places.
 
 A tile body never needs a construct outside its own hole and directive
 syntax, so no carrier ever has to understand Polydat to carry one.
+
+Declared delimiters and sigils, the escape, and the binding form a host
+lowers a carried string to. `erb` renders `${literal}` and
+`{{ jinja }}` as written, `hashy` leaves `@for` as text, and `escaped`
+renders `${tenant_id} is ` and the number:
+
+```polydat compile
+input cycle: u64
+tenant_id := hash(cycle)
+tile erb : text (delims "<%" "%>") := "id <%tenant_id%> keeps ${literal} and {{ jinja }}"
+tile hashy : text (sigil "#") := "#for k in 1..3 sep \",\" {${k}} @for stays"
+tile escaped := "${${tenant_id} is ${tenant_id}"
+body := polytile("json", "{\"tenant\": ${tenant_id}}")
+page := polytile("text", "<%cycle%> #if cycle { on } #else { off }", open: "<%", close: "%>", sigil: "#")
+```
 
 ## 3. The structural form
 
@@ -312,6 +399,31 @@ object shapes:
 Arrays and objects without a leading directive are static structure with
 holes inside.
 
+Every row of §3.1 and every directive shape above, carried by
+`polytile_json` (§5.6). At cycle 1 `doc` renders `"tenant"` as a bare
+number, `"row": "row-1"`, `"ts": "1"`, four `samples`, `"audit":
+[{"by": "ops"}]` and `"tags": {"a": true,"b": true}`:
+
+```polydat compile
+input cycle: u64
+tenant_id := hash(cycle)
+temp_c := (to_f64(cycle) + 20.5)
+verbose := (cycle > 0)
+operator := "ops"
+tags := ["a", "b"]
+doc := polytile_json(<<<
+{
+  "meta": { "schema": 3, "units": { "temp": "C" } },
+  "tenant": "${tenant_id}",
+  "row": "row-${cycle}",
+  "ts": "${cycle: str}",
+  "samples": [ "@for s in 0..4", { "n": "${s}", "temp": "${temp_c + to_f64(s) | .2}" } ],
+  "audit": [ "@if verbose", { "by": "${operator}" }, "@else", { "by": null } ],
+  "tags": { "@for t in tags": { "${t}": true } }
+}
+>>>)
+```
+
 **Structural commas.** A directive member beside static members includes
 its own separating comma inside each repetition, leading or trailing as
 its position requires, so a projection that renders zero tuples or a
@@ -353,6 +465,13 @@ and it wins over everything else.
 Type keywords are the port-type keywords of the type system: `u64`,
 `i64`, `f64`, `str`, `bool`, `json`, `bytes`, and the rest.
 
+A conversion the adapters do not make is refused at the hole:
+
+```text
+label := "row"
+tile t := "${label: u64}"    # tile 't': hole `label: u64`: no conversion from the wire type str to the declared type u64; write the conversion explicitly in the expression
+```
+
 ### 4.2 Wire type
 
 Without a declaration, the hole takes the compile-time type of its
@@ -378,6 +497,38 @@ A comparison, `&&` and `||` are `bool`s
 ([polydat_grammar.md](polydat_grammar.md) §7), so `${x > 1}` renders
 `true` or `false` in every encoding, a JSON boolean at a JSON value
 position; `${(x > 1): u64}` renders the number `1` or `0`.
+
+A hole's expression is any expression of the scope: a member of a
+record binding (`p.hour`) or of a call (`date_components(t).day`), a
+node whose constant parameter takes a `const` known when the kernel is
+initialized (`shuffle(cycle, size: n)`), `true` and `false`, and a list
+literal. At cycle 0 `doc` renders `"hour": 0`, `"day": 1`, `"big":
+false`, `"bit": 0`, `"f": 0.1`, `"ids": [1,2,3]`, `"flags":
+[true,false]` and `"list": [1,2]`:
+
+```polydat compile
+input cycle: u64
+extern size: u64 = 8
+extern small: f32 = 0.1
+const n := size
+t := (cycle * 3600000)
+p := date_components(t)
+ids := [1, 2, 3]
+flags := [true, false]
+tile doc : json := {
+    "hour": ${p.hour},
+    "day": ${date_components(t).day},
+    "slot": ${shuffle(cycle, size: n)},
+    "big": ${cycle > 1},
+    "bit": ${(cycle > 1): u64},
+    "f": ${small},
+    "on": ${true},
+    "off": ${false},
+    "ids": ${ids},
+    "flags": ${flags},
+    "list": ${[1, 2]}
+}
+```
 
 ### 4.3 Contextual type
 
@@ -452,6 +603,25 @@ escaped or quoted as the position requires: inside a JSON string
 the same text. A projection over a list of strings (`@for k in names`)
 binds each string, a `str`.
 
+Every row of the table, and `None` at each position, with `u` unset.
+`j` renders `{ "dev": "dev", "in": "[\"a\",\"b\"] {\"k\":[1]}",
+"names": ["a","b"], "big": "0", "doc": {"k":[1]}, "none": null,
+"raw_none": null }` at cycle 0, `row` renders
+`dev,"[""a"",""b""]","{""k"":[1]}"`, and `text_none` renders
+`[][][]["a","b"]`:
+
+```polydat compile
+input cycle: u64
+extern u: u64
+name := "dev"
+names := ["a", "b"]
+big := (cycle as u128)
+doc := str_to_json("{\"k\": [1]}")
+tile j : json := { "${name}": ${name}, "in": "${names} ${doc}", "names": ${names}, "big": ${big}, "doc": ${doc}, "none": ${u}, "raw_none": ${u!} }
+tile row : csv := "${name},${names},${doc}"
+tile text_none := "[${u | 05}][${u | .2}][${u: bool}]${names}"
+```
+
 ### 4.4 Diagnostics and strict mode
 
 A hole whose declared type cannot be reached from its wire type, or whose
@@ -459,7 +629,11 @@ wire type is unknown, is a compile error naming the tile, the hole's
 position in the template, the expression, and both types. Under
 `(strict)` or the compiler's strict mode, implicit adapters at holes are
 rejected exactly as implicit adapters on wires are, so every conversion
-is written down.
+is written down:
+
+```text
+tile t (strict) := "${cycle: f64}"    # tile 't': hole `cycle: f64`: strict mode rejects the implicit u64 -> f64 adapter the declaration needs; write the conversion explicitly in the expression
+```
 
 `explain tiles` prints each hole with its expression, its wire type, its
 declared type if any, its contextual expectation, and the encoder that
@@ -499,7 +673,11 @@ each branch showing its first arm must parse as JSON. `0` is a value in
 value position and text inside a string or a key, so the check accepts
 every well-placed hole and rejects a missing comma, an unquoted key, or
 a hole where no value may go. A tile that fails is a compile error
-naming the tile, serde's position, and the placeholder skeleton.
+naming the tile, serde's position, and the placeholder skeleton:
+
+```text
+tile t : json := { "a": ${cycle} "b": 1 }    # tile 't': the json body is not valid JSON once every hole is a placeholder: expected `,` or `}` at line 1 column 10; with holes as `0`, one repetition per projection, and each branch's first arm, the skeleton reads: { "a": 0 "b": 1 }
+```
 Author tiles are checked; the body tiles the compiler makes for nested
 projections are fragments and are not. An `instring` tile begins inside
 a string literal and is not a document, so it is not checked either.
@@ -531,6 +709,19 @@ the tile keeps its own place among the outputs of its scope. A binding
 that reads a tile is an ordinary binding: it reads the tile's wire by
 name wherever the tile is lowered.
 
+```polydat compile
+input cycle: u64
+tile early := "${later} @if flag { on } @for k in names {${k}}"
+same := str_eq(early, "x")
+later := hash(cycle)
+flag := (cycle > 2)
+names := ["a", "b"]
+for k in 1..3 {
+    tile body := "${k}:${late}"
+    late := (k * 2)
+}
+```
+
 ### 5.4 Projections
 
 A projection's comprehension must have bounded cardinality; an unbounded
@@ -555,8 +746,9 @@ partition list, from `partitions(...)`, `subdivide(...)` or a cursor's
 the partition it is; a source that is one name of the scope, written
 bare (`k in words`) or as a whole placeholder (`k in {words}`), the
 type its wire gives its values, which is the wire's own for a scalar,
-`f64` for the lanes of a float vector, `i64` for the lanes of an
-integer vector, `str` for the strings of a list of strings (`vec_str`),
+`f64` for the lanes of a float vector, `i64` for the lanes of a
+`vec_i64`, `u64` for those of a `vec_u64`, `bool` for those of a
+`vec_bool`, `str` for the strings of a list of strings (`vec_str`),
 and `dyn` for a string, whose tokens are each typed as
 they are read, a number as a number and a word as a string. A `dyn`
 element is encoded by the value it holds. Any other generator call is
@@ -624,6 +816,35 @@ clause beside a continuous one is sampled by position in the same draw.
 A projection over a bound producer dispenses the producer's stream at
 render time. Two renders of the same tile never share dispense state.
 
+The source forms above in one tile: a negative range, a literal list
+read as an expression reads it, integers among floats, a string's
+tokens bare and as a placeholder, a composed name, a clause over an
+earlier element, a union, a sampled continuous source, a producer, a
+nested projection, a known `const` in a constant parameter, and a
+filter. At cycle 0 `t` renders
+`-2,-1,0|-1,2,1000|1.0,2.5|a,b,3|a,b,3|one|1,2|1,2,7,8|0.500,0.250,0.750|00,01,10,11|00011011|515,0,516|7,8`:
+
+```polydat compile
+input cycle: u64
+const n := 1000
+words := "a b 3"
+a_1 := "one"
+a_2 := "two"
+b := ((cycle % 2) + 1)
+grid := for r in 0..2, c in 0..2
+tile t := <<<
+@for k in -2..1 sep "," {${k}}|@for k in -1, 0x2, 1K sep "," {${k}}|@for k in 1, 2.5 sep "," {${k}}|@for k in words sep "," {${k}}|@for k in {words} sep "," {${k}}|@for k in {a_{b}} {${k}}|@for a in 1..3, j in a sep "," {${j}}|@for [for x in 1..3, for x in 7..9] sep "," {${x}}|@for x in 0.0..1.0 order halton/3 sep "," {${x | .3}}|@for grid sep "," {${r}${c}}|@for i in 0..2 {@for j in 0..2 {${i}${j}}}|@for i in 0..3 sep "," {${shuffle(i, size: n)}}|@for k in 1..9 where {k} > 6 sep "," {${k}}
+>>>
+```
+
+The refusals this section states, as the compiler words them:
+
+```text
+tile t := "@for k in 0.0..1.0 {${k}}"    # tile 't': projection `for k in 0.0..1.0` ranges over a continuous source, which has no finite tuple set; add `order <strategy>/<count>` (halton, sobol, lhs, or shuffle) to sample that many points
+tile t := "@for k in 1..9 where {k} > {lim} {${k}}"    # tile 't': projection `for k in 1..9 where {k} > {lim}`: predicate placeholder `{lim}` names a wire outside the comprehension; a projection's predicate sees only its elements
+tile t := "@for [for k in 1..3, for k in ys] {${k}}"    # tile 't': projection `for [ for k in 1..3, for k in ys ]`: element 'k' is u64, the type the union's first arm gives it, and arm 2 yields i64 values, which a u64 element never takes; a `for` over this comprehension fails every activation of that arm, so give the arms one element type
+```
+
 ### 5.5 Splicing
 
 `${name}` where `name` is a tile in scope, written before this tile or
@@ -641,6 +862,30 @@ inside a string, bind it first (`s := inner`) and use the binding,
 which is an ordinary string wire. A `json` document carried in a
 `text` statement is `'${doc!}'`; a `text` message carried in a `json`
 document is `"body": ${msg}` and arrives quoted and escaped.
+
+A splice of a tile written before and of one written after, a
+same-encoding tile carried in a string through a binding, a `text`
+tile in a `json` document, and a `json` document carried raw in a
+`text` statement. At cycle 0 `outer` renders
+`{ "inner": { "n": 0 }, "later": [ 0 ] }` and `carried` renders
+`{ "text": "{ \"n\": 0 }", "msg": "cycle 0" }`:
+
+```polydat compile
+input cycle: u64
+tile inner : json := { "n": ${cycle} }
+tile outer : json := { "inner": ${inner}, "later": ${after} }
+tile after : json := [ ${cycle} ]
+s := inner
+tile carried : json := { "text": "${s}", "msg": ${msg} }
+tile msg := "cycle ${cycle}"
+tile stmt := "INSERT '${outer!}'"
+```
+
+A same-encoding splice inside a string literal fails the check of §5.2:
+
+```text
+tile outer : json := { "s": "${inner}" }    # tile 'outer': the json body is not valid JSON once every hole is a placeholder: expected `,` or `}` at line 1 column 12; with holes as `0`, one repetition per projection, and each branch's first arm, the skeleton reads: { "s": "{ "n": 0 }" }
+```
 
 ### 5.6 Host APIs
 
@@ -686,6 +931,14 @@ only strings, such as a YAML workload runner, lowers
 as a program transform, not as a runtime decorator. The body is taken
 raw and never evaluated. Options `open`, `close`, `sigil`, `strict`, and
 `instring` are named arguments.
+
+```polydat compile
+input cycle: u64
+tenant_id := hash(cycle)
+body := polytile("json", "{\"tenant\": ${tenant_id}}")
+page := polytile("text", "<%cycle%> #if cycle { on } #else { off }", open: "<%", close: "%>", sigil: "#")
+doc := polytile_json("{\"tenant\": \"${tenant_id}\", \"n\": [\"@for k in 0..2\", \"${k}\"]}")
+```
 
 To give every tile in a program its own default delimiters, a host
 parses the program with `parse_with_tile_defaults` instead of `parse`.
@@ -755,6 +1008,20 @@ vector or list of strings is true whatever it holds, so `[0]` and `{"k": null}` 
 A `None` takes the else-arm, as it writes nothing at a hole in text
 (§4.3); Rule 1 of [None Semantics](none_semantics.md) does not make the
 whole tile `None`, because the render node takes a `None` itself.
+
+One branch per row of the table, with `unset` unset. At cycle 0 `t`
+renders `F|F|F|F|F|F|T|T|`, and at cycle 1 `F|F|T|F|F|F|T|T|T`:
+
+```polydat compile
+input cycle: u64
+extern unset: u64
+z := 0.0
+s := "false"
+empty := str_to_json("[]")
+held := str_to_json("{\"k\": null}")
+ids := [0]
+tile t := "@if unset {T} @else {F}|@if false {T} @else {F}|@if cycle {T} @else {F}|@if z {T} @else {F}|@if s {T} @else {F}|@if empty {T} @else {F}|@if held {T} @else {F}|@if ids {T} @else {F}|@if if(cycle, 1, 0) {T}"
+```
 
 `explain tiles` lists a branch's condition as the hole `${if cond}`,
 with the encoder `truth value as 1 or 0`: the `cond` encoding the

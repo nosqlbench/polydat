@@ -34,6 +34,40 @@ link in the documentation resolves.
   for coordinates, a workload, and the documents it emits, run by the
   binary.
 
+## Example programs
+
+Programs under `examples/` that the binary runs (`polydat run
+examples/<file> --emit jsonl`). Each header says what it shows, how to
+run it and what it answers, and `tests/shipped_examples.rs` runs each on
+every engine and checks those answers.
+
+- [`records.polydat`](../examples/records.polydat): record bindings,
+  members, destructuring, `type` aliases, record module parameters and
+  outputs, `if` over records, and a `shared` record.
+- [`functions.polydat`](../examples/functions.polydat): function
+  parameters, partial application with holes, hole aliases, and passing
+  a function on.
+- [`fold_reducers.polydat`](../examples/fold_reducers.polydat): `fold`
+  with a step of the program's own and with the standard library's
+  reducers, a record accumulator, and `None` samples skipped.
+- [`late_constants.polydat`](../examples/late_constants.polydat): a
+  `const` over an extern feeding constant parameters, and a `for` sweep
+  over values, run with `name=value`.
+- [`lists.polydat`](../examples/lists.polydat): `vec_u64` and `vec_bool`
+  lists and literals, their families, and the list reductions.
+- [`stability.polydat`](../examples/stability.polydat): `is_stable`,
+  `stability` and `stability_profile` over a window of samples.
+- [`engine_ladder.polydat`](../examples/engine_ladder.polydat): the
+  typed graph the [performance guide](guides/performance.md) measures
+  on every engine.
+- [`permutation_compare.polydat`](../examples/permutation_compare.polydat):
+  two permutations' throughput and randomness, a module passed each as
+  a function.
+- [`polytile_demo.polydat`](../examples/polytile_demo.polydat): a JSON
+  document and the statement that carries it, rendered by tiles.
+- [`toy_test_definition.polydat`](../examples/toy_test_definition.polydat):
+  the [toy test definition](tutorials/toy_test_definition.md)'s grammar.
+
 ## Guides
 
 How the parts work and how to use them from a host program.

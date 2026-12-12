@@ -1,5 +1,13 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
 // Polytile demo: a JSON document and the statement that carries it,
-// both rendered per cycle by the polydat binary.
+// both rendered per cycle by the polydat binary (polytile.md;
+// docs/tutorials/polytile_tutorial.md walks through it).
+//
+// Run it with:
+//
+//     polydat run examples/polytile_demo.polydat --cycles 3 --emit tile:doc
 
 input cycle: u64
 

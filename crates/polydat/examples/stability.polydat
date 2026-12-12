@@ -1,0 +1,44 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// stability.polydat — whether a window of samples has settled
+// (docs/reference/nodes.md, "Math"). `is_stable` answers the verdict
+// alone, a `bool`, as every `is_…`, `has_…` and `can_…` node does;
+// `stability` answers the record `{level: f64, stable: bool}`, the
+// window's median beside the verdict; and `stability_profile` answers
+// the stability of the window at several scales, a record of lists
+// aligned with the scales, and the smallest scale that has settled.
+//
+// The window here is a host's list, an extern with a default: eight
+// samples, settling from a ramp onto 10.0. A host writes a window of
+// its own measurements the same way (`xs=[…]`).
+//
+// Run it with:
+//
+//     polydat run examples/stability.polydat --cycles 1 --emit jsonl
+//
+// The last four samples have settled and the whole window has not:
+// `settled` and `whole.stable` are false and `whole.level` is 9.7, the
+// window's median; `steady` is true and `level` 10.0; `profile.stable`
+// is `[true,false]`, and `profile.settled_scale` is 4, with
+// `profile.settled_value` 10.0; `bucketed.settled_value` is 10.05, the
+// median of the last four samples' two bucket maxima.
+
+input cycle: u64
+extern xs: vec_f64 = [4.0, 6.0, 8.0, 9.5, 10.0, 10.1, 9.9, 10.0]
+extern recent: vec_f64 = [9.9, 10.0, 10.1, 10.0]
+
+// The verdict over the whole window, and over its tail.
+settled := is_stable(xs, 0.05, 4)
+steady := is_stable(recent, 0.05, 4)
+
+// The level and the verdict, as a record and by member.
+whole := stability(xs, 0.05, 4)
+level := stability(recent, 0.05, 4).level
+
+// The window at the scales of its last 4 and last 8 samples.
+profile := stability_profile(xs, [4, 8], margin: 0.05, min_samples: 4)
+
+// The same, over two buckets per scale, each reduced by a library node
+// passed by name.
+bucketed := stability_profile(xs, [4, 8], buckets: 2, reducer: vec_max, min_samples: 2)

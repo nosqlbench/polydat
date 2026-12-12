@@ -26,7 +26,7 @@ composition semantics use the inline mode in
 A formal module is a typed, function-shaped definition inside a `.polydat`
 source file:
 
-```polydat
+```polydat compile
 hash_range(input: u64, max: u64) -> (value: u64) := {
     h := hash(input)
     value := mod(h, max)
@@ -48,7 +48,27 @@ bounded := hash_range(input: cycle, max: 1000000)
 ```
 
 Tuple destructuring binds multiple declared outputs in declaration order.
-Requesting more targets than the module declares is an error.
+Requesting more targets than the module declares is an error. A call
+by name, a call by position, and a destructuring of two outputs:
+
+```polydat compile
+input cycle: u64
+hash_range(input: u64, max: u64) -> (value: u64) := {
+    h := hash(input)
+    value := mod(h, max)
+}
+split(x: u64) -> (hi: u64, lo: u64) := {
+    hi := x / 1000
+    lo := x % 1000
+}
+bounded := hash_range(input: cycle, max: 1000000)
+small := hash_range(cycle, 100)
+(hi, lo) := split(cycle)
+```
+
+```text
+(a, b, c) := split(cycle)   # module `split` has 2 outputs, and 3 targets bind it
+```
 
 ## 2. Resolution
 
@@ -95,6 +115,21 @@ The public construction surfaces select the available lookup roots:
 - `compile_interpreter` with `CompileOptions::source_dir`
   additionally supplies a source directory, and with
   `CompileOptions::lib_paths` (the binary's `--lib`) ordered library paths.
+
+A program compiled with `compile` alone calls the standard library's
+modules and names the types its files export: `welford_init`, a module
+with no parameters, `welford_step`, and the record type `Welford`
+(`reducers.polydat`):
+
+```polydat compile
+input cycle: u64
+count(w: Welford) -> (n: u64) := {
+    n := w.n
+}
+w := welford_step(welford_init(), cycle as f64)
+m := w.mean
+n := count(w)
+```
 
 ## 3. Formal and compatibility modules
 
@@ -143,7 +178,8 @@ body as a value of the declared type.
   `u8` for a `u64`, a `u64` for an `f64`, a `bool` for a `u64`. Any
   other is refused, naming the module, the parameter, the argument and
   both types: `mt(x: u8)` called with `cycle` is ``module `mt`: its u8
-  parameter `x` takes `cycle`, a u64, which does not widen to u8``.
+  parameter `x` takes `cycle`, a u64, which does not widen to u8;
+  convert it with the node that says how``.
 - A literal argument is a value of the declared type by the rule of a
   call's literal ([polydat_grammar.md](polydat_grammar.md) §8): `mu8(5)`
   passes the `u8` `5`, `mi(2)` the `i64` `2`, `mf(2)` the `f64` `2.0`.
@@ -160,6 +196,35 @@ stays known through the parameter, so a constant parameter of a node in
 the body takes it, and so does one the caller's `const` over an extern
 fixes when the kernel is initialized (polydat_grammar.md §8).
 
+Literals of each parameter's type, a `u64` wire and a comparison's
+`bool` widened to an `f64`, a list literal, and a `dyn` parameter:
+
+```polydat compile
+input cycle: u64
+mu8(x: u8) -> (t: str) := {
+    t := type_of(x)
+}
+mi(x: i64) -> (y: i64) := {
+    y := x
+}
+mf(x: f64) -> (y: f64) := {
+    y := x
+}
+first(v: vec_u64) -> (y: u64) := {
+    y := vec_at_u64(v, 0)
+}
+show(x: dyn) -> (t: str) := {
+    t := type_of(x)
+}
+a := mu8(5)
+b := mi(2)
+c := mf(2)
+d := mf(cycle)
+e := mf(cycle > 3)
+f := first([4, 5, 6])
+g := show("x")
+```
+
 Parameter and output types are the port-type keywords of the type system
 ([polydat_grammar.md](polydat_grammar.md) §15), one keyword per type: a
 caller's `Str` wire satisfies a parameter declared `str`; or record
@@ -168,7 +233,19 @@ module's file, the program, or a library file declares
 ([type_system.md](type_system.md) §8.2). A name that is neither a type
 keyword nor such an alias is refused where the module is defined,
 naming the module, and a retired spelling such as `String` is refused
-with the keyword to write.
+with the keyword to write. Each refusal of this section, after the
+modules `m(x: u64) -> (y: u64) := { y := x }`, `mt(x: u8)`, `mu(x:
+u64)` and `mu8(x: u8)`, where the call is written:
+
+```text
+a := m(cycle, 2)                                # `m` takes 1 argument (`x`), and got 2
+m(x: u64) -> (y: u64) := { y := x + cycle }     # (called as `m(5)`) module `m` (line …) reads `cycle`, which is neither one of its parameters nor a binding of its body; a module reads only what its call passes it: declare `cycle` a parameter and pass it
+a := mt(cycle)                                  # module `mt`: its u8 parameter `x` takes `cycle`, a u64, which does not widen to u8; convert it with the node that says how
+a := mu(1.5)                                    # module `mu`: its parameter `x` is u64, and a float literal is not a value of type u64
+a := mu8(300)                                   # module `mu8`: the literal 300 is no value of its u8 parameter `x`: value 300 exceeds u8::MAX (255)
+u(a: u64) -> (o: Nope) := { o := a }            # module 'u' (line …): `Nope` is not a type: neither a type keyword nor a `type` declared in this scope or exported by a library module
+u(a: String) -> (o: u64) := { o := 1 }          # `String` is no longer a type keyword; write `str` (at …)
+```
 
 ### 4.1 Record parameters and outputs
 
@@ -196,6 +273,42 @@ The closed-body rule above covers members: a body reads members of its
 parameters and of its own bindings, and a dotted name whose first level
 is neither is refused as any name the module does not have.
 
+A record parameter by alias and written out, a record output, a call
+destructured by the record's members, and an output that widens its
+body's `bool` (below):
+
+```polydat compile
+input cycle: u64
+type Span := {lo: u64, hi: u64}
+span(lo: u64, hi: u64) -> (lo: u64, hi: u64) := {
+    lo := lo
+    hi := hi
+}
+grow(s: Span, by: u64) -> (s: Span) := {
+    s := span(s.lo, s.hi + by)
+}
+width(s: {lo: u64, hi: u64}) -> (w: u64) := {
+    w := s.hi - s.lo
+}
+is_big(x: u64) -> (c: u64) := {
+    c := x > 3
+}
+r := grow(span(cycle, cycle + 1), 10)
+w := width(r)
+(lo, hi) := grow(r, 5)
+big := is_big(cycle)
+```
+
+The refusals, with `p := stability(xs, 0.1, 2)`, a record `{level:
+f64, stable: bool}`:
+
+```text
+s(w: {a: u64}) -> (o: u64) := { o := w.a }            # (called as `s(p)`) module `s`: its parameter `w` is a record {a: u64}, and `p` is a record {level: f64, stable: bool}; a record parameter takes a record of its type
+s(v: f64) -> (o: f64) := { o := v }                   # (called as `s(p)`) `p` is a record with members `level`, `stable`, and the parameter `v` of `s` takes one value; read one of its members, such as `p.level`
+s(v: f64) -> (o: {level: u64}) := { o := v }          # module 's' (line …): output 'o' is declared a record {level: u64}, and its body binds no record `o`
+half(x: u64) -> (c: u64) := { c := (x as f64) / 2.0 } # module 'half' (line …): output 'c' is declared u64 but its body answers f64, which does not widen to u64. Declare the output f64, or convert the answer in the body with the node that says how
+```
+
 An output's declared type is the module's contract with its caller, who
 reads the output as that type whatever the body computes it with:
 
@@ -212,7 +325,8 @@ reads the output as that type whatever the body computes it with:
 - a body that answers any other type is refused when the program is
   built, naming the module, its line, the output and both types:
   ``module 'half' (line 3): output 'c' is declared u64 but its body
-  answers f64, which does not widen to u64``. That covers a narrowing
+  answers f64, which does not widen to u64. Declare the output f64, or
+  convert the answer in the body with the node that says how``. That covers a narrowing
   (an `f64` for `u64`, an `i64` for `u64`), a truth (a `u64` for
   `bool`, which `as bool` reads), and a conversion that is not a
   widening (a `str` for `u64`, a `u64` for `str`). Declare the output
@@ -261,6 +375,10 @@ naming the cycle: ``module `ping` (line 2) calls itself: `ping` →
 `pong` → `ping`; a module is inlined where it is called, so one that
 reaches itself has no end``. Recursion through a function argument
 (§8) is refused the same way.
+
+```text
+ping(x: u64) -> (y: u64) := { y := pong(x) }   # with `pong(x: u64) -> (y: u64) := { y := ping(x) }`, called as `ping(cycle)`: module `ping` (line …) calls itself: `ping` → `pong` → `ping`; a module is inlined where it is called, so one that reaches itself has no end (module_system.md §5)
+```
 
 Input declarations are satisfied by the caller and are not copied into the
 host graph. Nested module definitions, extern declarations, and cursor
@@ -315,7 +433,28 @@ A tile declared inside a module body is inlined with the call under the
 call's prefix, as every other statement of the body is, and compiles
 under the module's pragmas (§5). A producer bound
 in a module body (`name := for ...`) is bound under the prefix as the
-`streamer` constant the `for` expression lowers to.
+`streamer` constant the `for` expression lowers to. A tile in a module
+body, a producer a module binds and its tile projects over, and a
+program's module called in a `for` body:
+
+```polydat compile
+input cycle: u64
+bump(x: u64) -> (y: u64) := {
+    y := x + 1
+}
+card(n: u64) -> (doc: str) := {
+    tile doc : json := {"n": ${n}, "next": ${bump(n)}}
+}
+grid(n: u64) -> (cells: str) := {
+    axes := for r in 0..2, c in 0..2
+    tile cells : text := "@for axes sep \",\" {${r * n + c}}"
+}
+d := card(cycle)
+g := grid(cycle + 10)
+for k in 1..3 {
+    z := bump(k)
+}
+```
 
 ## 8. Function parameters
 
@@ -375,6 +514,25 @@ d := blend(mix(lo: _ as extrema, hi: 10.0, w: _ as weight), v, 0.25)
 `a` is `1.5 * (1.5 * v)`, `b` is `v`, `c` is `16.0 * v`, and `d` is
 `v + 0.25 * (10.0 - v)`.
 
+A library node's constant filled in a partial application, one fixed
+when the kernel is initialized, a node by name, and a function
+parameter passed on by name and by a named argument:
+
+```polydat compile
+input cycle: u64
+extern length: u64 = 1000
+const n := length
+apply(f: fn(u64) -> u64, x: u64) -> (y: u64) := {
+    y := f(x)
+}
+both(f: fn(u64) -> u64, x: u64) -> (y: u64) := {
+    y := apply(f, x) + apply(f: f, x: x + 1)
+}
+bucket := apply(hash_range(_, 100), cycle)
+perm := apply(shuffle(_, size: n), cycle)
+pair := both(hash, cycle)
+```
+
 **Substitution at build.** A function parameter is not a value at run
 time. Inlining a module that takes one binds the parameter to its
 argument, and each call of the parameter in the body is the call of the
@@ -417,6 +575,27 @@ These are refused when the program is built:
 | a hole on a node's constant, or on a module's function parameter | ``the hole leaves the constant `max` of `hash_range` open, and a constant is fixed when the program is built; fill it`` |
 | a variadic node by name, or a compatibility module | ``takes any number of arguments, so it has no one shape``; ``has no typed signature`` |
 
+The compiler's words for each, in full, over the modules of the first
+example (`twice`, `scale`, `v`), `apply(f: fn(u64) -> u64, x: u64)`,
+`keep(f: fn(f64) -> f64, x: f64)` and `half(x: f64)`:
+
+```text
+a := scale(k: 1.5, x: _)                    # `scale(k: 1.5, x: _)` has a hole `_`, so it is a function, and only a function-typed module parameter takes one; fill every parameter to call it here (module_system.md §8)
+a := twice(scale(k: _ as z, x: _ as z), v)  # `scale(k: _ as z, x: _ as z)`: two holes are named `z`, at line …, col 21 and at line …, col 32; each open parameter of a partial application has a name of its own (module_system.md §8)
+a := twice(scale(k: 1.5, x: _ as f64), v)   # `scale(k: 1.5, x: _ as f64)`: the hole `_ as f64` at … is named `f64`, which is a type; `as` after `_` names the open parameter and never casts, so its name is no type (module_system.md §8)
+a := twice(scale, v)                        # module `twice`: its parameter `f` is fn(f64) -> f64, and `scale` is fn(f64, f64) -> f64; a function argument takes the parameter's arguments in order, each widening to its open parameter's type, and answers a result that widens to the parameter's (module_system.md §8)
+a := twice(v, v)                            # module `twice`: its parameter `f` is the function type fn(f64) -> f64, and `v` is a f64; pass a module or a library node by name, or a partial application with a hole `_` for each open parameter (module_system.md §8)
+a := twice(scale(k: 1.5, x: 2.0), v)        # module `twice`: its parameter `f` is the function type fn(f64) -> f64, and `scale(k: 1.5, x: 2.0)` is a call with no hole, so it is a value; pass a module or a library node by name, or a partial application with a hole `_` for each open parameter (module_system.md §8)
+g := f                                      # (in `keep`) module `keep` (line …): its parameter `f` is a function, and `g := f` reads it as a value; a function is called, or passed to a module's function parameter, and is never stored in a wire, an output, a list or a cell (module_system.md §8)
+mk(x: f64) -> (y: fn(f64) -> f64) := { y := x }   # module 'mk' (line …): output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned (module_system.md §8)
+y := f(x, x)                                # (in `twice`, called as `twice(half, 1.0)`) `f` takes 1 argument (`x`), and got 2; `f` is the function parameter fn(f64) -> f64 of `twice` (module_system.md §8)
+y := f("text")                              # (in `twice`, called as `twice(f64_neg, 1.0)`) `f` is the function parameter fn(f64) -> f64 of `twice`, and its parameter `input` takes `"text"`, a str, which does not reach f64 (module_system.md §8)
+walk(x: u64) -> (y: u64) := { y := apply(walk, x) }   # (called as `walk(cycle)`) module `walk` (line …) reaches itself through a function argument: `walk` → `walk` (as a function); a function argument is inlined where its parameter is called, so recursion through function parameters has no end, as a module's through its calls has none (module_system.md §8)
+a := apply(hash_range(cycle, _), cycle)     # `hash_range(cycle, _)`: the hole leaves the constant `max` of `hash_range` open, and a constant is fixed when the program is built; fill it (module_system.md §8)
+a := apply(sum(_), cycle)                   # `sum(_)`: `sum` takes any number of arguments, so it has no one shape, and a function argument has one; write a module that calls it with the arguments the function takes (module_system.md §8)
+y := apply(shuffle(_, size: cycle), cycle)  # shuffle: size takes a value fixed for the kernel's life; `cycle` reads the input `cycle`, which changes every cycle
+```
+
 A name in a function position is a function, not a wire: `twice(f64_neg,
 v)` reads `v` and nothing named `f64_neg`, so no input is inferred for
 it.
@@ -444,10 +623,33 @@ scaled(i: u64, k: f64) -> (y: f64) := {
 m := average(for i in 0..{cycle}, scaled(i: _, k: 0.5))
 ```
 
+A producer passed by name, a `for` parameter and a variadic function
+parameter passed on to the library's reducers, by a named argument and
+by position, and `fold` taking a node and a partial application:
+
+```polydat compile
+input cycle: u64
+scaled(i: u64, k: f64) -> (y: f64) := {
+    y := to_f64(i) * k
+}
+spread(source: for, f: fn(...) -> f64) -> (lo: f64, hi: f64) := {
+    lo := min_of(source, map: f)
+    hi := max_of(source, f)
+}
+window := for i in 0..{cycle}
+r := spread(window, scaled(i: _, k: 0.5))
+total := fold(for i in 0..4, f64_add(_, _), 0.0, map: scaled(_, 2.0))
+```
+
 An argument of a `for` parameter that is no comprehension is refused
 (``module `mean_of`: its parameter `source` is the comprehension type
 `for`, and `3` is no comprehension; pass a `for` expression or the name
-of a producer``), and so is a `for` output.
+of a producer``), and so is a `for` output:
+
+```text
+m := mean_of(3, f64_neg)                              # module `mean_of`: its parameter `source` is the comprehension type `for`, and `3` is no comprehension; pass a `for` expression or the name of a producer (module_system.md §8)
+u(a: u64) -> (o: for) := { o := for i in 0..3 }       # module 'u' (line …): output `o` is the comprehension type `for`; a module answers values, and a comprehension is never returned (module_system.md §8)
+```
 
 A body whose own comprehension reads a parameter through a placeholder
 (`for i in 0..{n}`) reads it by name, so an argument the caller wrote as
@@ -475,12 +677,17 @@ of the module whose body the call is in, checked against the declared
 type as above:
 
 ```polydat compile
+input cycle: u64
 extern xs: vec_f64
 scaled_sum(v: vec_f64, k: f64) -> (s: f64) := {
     s := vec_sum_f64(v) * k
 }
+profile(xs: vec_f64, f: fn(vec_f64) -> f64) -> (n: vec_u64) := {
+    n := stability_profile(xs, [8], buckets: 2, reducer: f, min_samples: 2).n
+}
 p := stability_profile(xs, [8], buckets: 2, reducer: scaled_sum(_, 2.0), min_samples: 2)
 q := stability_profile(xs, [8], buckets: 2, reducer: vec_max_f64, min_samples: 2)
+r := profile(xs, vec_mean_f64)
 ```
 
 The node is no inlining, so the function cannot be substituted into it.
@@ -498,7 +705,12 @@ with a value computed per cycle; the function is compiled with the
 program, so its filled arguments are constants (module_system.md
 §8)``). A function whose shape does not fit is refused naming both
 types, and a function type whose parameters or result are not values
-is refused where the node is called.
+is refused where the node is called:
+
+```text
+p := stability_profile(xs, [8], buckets: 2, reducer: scaled_sum(_, to_f64(cycle)), min_samples: 2)   # `stability_profile`: its parameter `reducer` takes the function type fn(vec_f64) -> f64, and `scaled_sum(_, to_f64(cycle))` fills a parameter with a value computed per cycle; the function is compiled with the program, so its filled arguments are constants (module_system.md §8)
+p := stability_profile(xs, [8], buckets: 2, reducer: f64_neg, min_samples: 2)                        # `stability_profile`: its parameter `reducer` takes the function type fn(vec_f64) -> f64, and `f64_neg` is fn(f64) -> f64; a function argument takes the parameter's arguments in order, each widening to its open parameter's type, and answers a result that widens to the parameter's (module_system.md §8)
+```
 
 **Implementation.** `polydat-core/src/dsl/functions.rs` (function
 arguments, their shape, the substitution and the refusals, and a

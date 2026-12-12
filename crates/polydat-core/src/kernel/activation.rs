@@ -565,8 +565,14 @@ fn spells(parts: &[String], name: &str) -> bool {
 /// reads such a wire as the `None` it is, without pulling it, so a
 /// source that is an unset extern yields no tuple on every engine, by
 /// the None rule (none_semantics.md), rather than failing on one.
+///
+/// A `const` that captures a value at initialization is the exception:
+/// its input of the same name is the fallback a binder copies from an
+/// enclosing scope (`ConstInit`), unset in a root, and its output is
+/// the value the const took, which is what the traversal reads.
 fn unset_input(parent: &dyn Kernel, name: &str) -> bool {
     matches!(parent.input_value(name), Some(Value::None))
+        && !parent.output_modifier(name).is_some_and(|m| m.is_const())
 }
 
 /// Open `traversal` against `parent`'s current values, on any engine

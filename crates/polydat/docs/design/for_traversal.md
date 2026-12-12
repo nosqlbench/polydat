@@ -106,8 +106,39 @@ for phase in load,verify, p in partitions("*/4", 1000000) {
 }
 ```
 
+The same forms as one compiled program, with a zip clause
+(`(k, color) in …`) and a bracketed union under a keyword order:
+
+```polydat compile
+input cycle: u64
+sweep := for k in 1..4, limit in 10, 20, 30 order halton/5
+edges := for sweep where {k} == 1 || {k} == 3
+for sweep {
+    f := hash(k)
+    g := u64_add(limit, k)
+}
+for edges {
+    e := hash(k)
+}
+for phase in load, verify, p in partitions("*/4", 1000000) {
+    cursor rows = range(0, 1000000) over p
+    row := mod_in(cycle, rows.cursor)
+    stmt := select_str(str_eq(phase, "load"), "L", "V")
+}
+for (k, color) in zip_cycle(1..5, [red, green]) {
+    z := hash(k)
+}
+for [for x in 1..3, for x in 7..9] order shuffle(seed=7) {
+    u := hash(x)
+}
+```
+
 `for` is a hard keyword. Programs cannot use it as an identifier, because
-the comprehension parser already reserves it.
+the comprehension parser already reserves it:
+
+```text
+for := 1    # `for := 1` at line 2, col 1: invalid for_each clause: ':= 1' (expected 'var in expr')
+```
 
 The lexer captures the comprehension text as one token: everything after
 `for` up to whichever comes first of the end of the line at bracket depth
@@ -148,7 +179,33 @@ derivation of a derivation is a comprehension like any other, and a
 traversal over a derivation resolves its element names from the base. A
 producer expression is comprehension text or a derivation. A bare
 producer name alone (`x := for sweep`) is an error, since only a
-traversal may name a producer without modifying it.
+traversal may name a producer without modifying it:
+
+```text
+x := for sweep    # `for sweep` at line 3, col 6: a producer expression needs comprehension text such as `k in 1..10`, or a derivation such as `sweep where {k} > 1` or `sweep order halton/5`
+```
+
+Producers, derivations of derivations, a source and a predicate that
+read enclosing wires through `{name}`, and `streamer` called directly:
+
+```polydat compile
+input cycle: u64
+extern total: u64 = 1000
+extern limit: u64 = 50
+base := for k in 1..100, limit in 1..100
+boundary := for base where {k} == 1 || {k} == 100
+sampled := for base order halton/50
+corner := for boundary order lex
+parts := for p in partitions("*/4", {total})
+small := for k in 1..100 where {k} < {limit}
+direct := streamer("k in 1..4")
+for corner {
+    f := hash(k)
+}
+for parts {
+    n := cardinality(p)
+}
+```
 
 Each derived wire is a distinct comprehension, and streams obtained from
 them never share dispense state (the position of the next tuple to
@@ -185,7 +242,12 @@ otherwise a warning on the compile ledger, with the name read as None
 when the traversal opens. The producer's
 `StreamerValue` records the enclosing names its comprehension reads and
 the scope has (`outer`); a stream has none of them, so `coordinate_stream` refuses the
-comprehension, naming them.
+comprehension, naming them. Under `pragma strict`, with no `limit` in
+the scope:
+
+```text
+for k in 1..4 where {k} < {limit} {    # `for k in 1..4 where {k} < {limit}` at line 3, col 1: V3: `limit` read by predicate `{k} < {limit}` is bound neither by the comprehension nor by the scope it is evaluated in
+```
 
 ### 3.2 Traversal
 
@@ -221,6 +283,27 @@ Inside the body:
 - **Outputs are the body's named bindings.** A host reads them by
   pulling from the activation's kernel.
 
+A body with a known outer `const` in a constant parameter, a module of
+the parent, a cascaded extern, a body `const`, a nested producer and a
+tile:
+
+```polydat compile
+input cycle: u64
+extern base: u64 = 7
+const n := 1000
+scale(x: u64) -> (y: u64) := {
+    y := (x * 3)
+}
+for k in 0..2 {
+    x := shuffle(cycle, size: n)
+    y := scale(k)
+    z := (base + k)
+    const c := hash(k)
+    inner := for j in 0..{k}
+    tile line := "k=${k} z=${z}"
+}
+```
+
 A traversal over a bound producer, `for sweep { ... }`, is identical to a
 traversal over the producer's inline text. The body sees the producer's
 element names. Traversing the same producer twice creates two independent
@@ -243,11 +326,54 @@ Element types are determined at compile time from the source:
 | Any other projection as the whole source, `<cursor>.cursor.idx` | As a reference to the projection's wire: its own type for `u64`, `i64`, `f64` and `bool`, else `dyn` |
 | A named generator call ([comprehension_forms.md](comprehension_forms.md) §3.1.3) | `u64` for `fib`, `fib_until`, `pow2`, `pow2_until`, and `binomial`; `f64` for the others |
 | A range with computed bounds, `0..{n}`, `1..(2 * {k})` or `0.0..{f} step 0.5` | `f64` when a bound or the step is a float, else `i64` when one is a signed integer, else `u64`; a bound that is one name, bare or a whole placeholder, has its wire's type, and one that is an earlier clause's element has that element's type |
-| One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `u128`, `i128`, `f64` and `bool`; `f64` for a float vector's lanes and `i64` for an integer vector's; `str` for a list of strings (`vec_str`), each string shared with the list; `json` for a `json` wire, each element of an array or the value whole; `dyn` for a string wire and a `dyn` wire |
+| One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `u128`, `i128`, `f64` and `bool`; `f64` for a float vector's lanes, `i64` for a signed integer vector's (`vec_i64`), `u64` for a `vec_u64`'s and `bool` for a `vec_bool`'s; `str` for a list of strings (`vec_str`), each string shared with the list; `json` for a `json` wire, each element of an array or the value whole; `dyn` for a string wire and a `dyn` wire |
 | An element an earlier clause of the same comprehension binds, bare (`q in p`) or as a whole placeholder (`{p}`) | What a wire of the earlier element's type yields, by the row above: an `i64` element yields itself, a `json` element `json`, a string element's tokens `dyn`; an element of another type yields its own type |
 | A composed name (`{a_{b}}`) and a name the scope does not have | `dyn` |
 | A generator node call | The node's declared return type |
 | A generator expression naming a `Streamer` wire | `ext` (the probe's type) |
+
+Every row of the table, clause by clause (`xs` is a `vec_f64`, `ys` a
+`vec_i64`, `names` a `vec_str`, `ids` a `vec_u64`, `flags` a
+`vec_bool`, `doc` a `json` array and `words` a string; the last
+traversal's generator calls are a node, `hash_range`, and the
+`Streamer` wire `grid`):
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 4
+extern f: f64 = 2.5
+extern words: str = "a b 3"
+xs := [1.5, 2.5]
+ys := [-1, 2]
+names := ["x", "y"]
+ids := [1, 2, 3]
+flags := [true, false]
+doc := str_to_json("[1, [2, 3]]")
+a_4 := 10
+grid := for g in 1..3
+cursor rows = range(0, 100) over "*/4"
+for a in 1..4, b in -2..1, c in -1, 2, d in 1.5, 2.5, e in x, y, g in true, false {
+    v1 := hash(a)
+}
+for h in [{f}, 1.0], i in [xs..., 3], j in concat(1..3, 7..9), m in take(ys, {n}) {
+    v2 := h
+}
+for p in partitions("*/4", 100), q in subdivide(p, 2), r in rows.partitions, o in rows.cursor.idx {
+    v3 := cardinality(q)
+}
+for s in fib(8), t in 0..{n}, u in 0.0..{f} step 0.5 {
+    v4 := (s + 1)
+}
+for w in n, x in {xs}, y in names, z in doc, tok in words, l in ids, fl in flags {
+    v5 := w
+}
+for p in ys, q in p, r in 0..{p}, cn in {a_{n}} {
+    v6 := q
+}
+for hr in hash_range(cycle, 10), st in grid {
+    v7 := hr
+}
+```
 
 A literal list's numbers are read by the expression lexer's rules
 (`0x10`, `1K`, `5m`, `-1`; comprehension_forms.md §3.1.3), and the
@@ -315,6 +441,18 @@ for p in rows.partitions {
 }
 ```
 
+As a compiled program, with a binding that reads the wire:
+
+```polydat compile
+input cycle: u64
+cursor rows = range(0, 1000000) over "*/4"
+n := partition_count(rows.partitions)
+for p in rows.partitions {
+    cursor part = range(0, 1000000) over p
+    row := part.ordinal
+}
+```
+
 The four activations walk `[0, 250000)`, `[250000, 500000)`,
 `[500000, 750000)` and `[750000, 1000000)`, so every ordinal of `rows`
 is visited once. A program that does not read the wire does not carry
@@ -322,7 +460,12 @@ its node.
 
 Only a cursor over `range(start, end)` has the projection. An extending
 cursor (`until_elapsed` and the rest) has an extent that grows as it
-runs and no list to resolve, so `partitions` of one is a compile error.
+runs and no list to resolve, so `partitions` of one is a compile error:
+
+```text
+cursor rows = until_elapsed(10, 5)
+for p in rows.partitions {    # `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: cursor `rows` is an extending cursor, whose extent grows as it runs, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`
+```
 
 A body reads a projection of a cursor the scope around it declares, in
 its own expressions and in the sources of its nested traversals; the
@@ -344,7 +487,11 @@ scope has or does not have. The error says which:
 A source reads a projection only as the whole source. One inside a
 source expression, `p in subdivide(rows.cursor, 2)`, is refused with a
 message that says to bind it to a name first (`c := rows.cursor`) and
-read the name.
+read the name:
+
+```text
+for p in subdivide(rows.cursor, 2) {    # `for p in subdivide(rows.cursor, 2)` at line 3, col 1: the projection `rows.cursor` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name
+```
 
 ### 3.4 Cursors and cycles inside a traversal
 
@@ -364,6 +511,19 @@ is:
 - **A body with no cursor** has exactly one cycle per activation. The
   tuple is the complete coordinate.
 
+A cursor narrowed by an element, and a body with no cursor:
+
+```polydat compile
+input cycle: u64
+for p in partitions("*/4", 1000) {
+    cursor rows = range(0, 1000) over p
+    row := mod_in(cycle, rows.cursor)
+}
+for phase in load, verify {
+    once := str_eq(phase, "load")
+}
+```
+
 A traversal therefore has a two-level coordinate: the tuple selects the
 activation, and the cursor ordinal selects the cycle. Both are pure
 functions of position, so any activation and any cycle can be
@@ -380,7 +540,22 @@ The names a nested comprehension's sources and predicates read from a
 scope outside the body it is written in cascade through that body, so
 the nested traversal finds them when it opens from the activation.
 Coordinate paths compose root-first, matching
-[Scope Model](scope_model.md) §7.
+[Scope Model](scope_model.md) §7. Here the innermost body reads `total`
+from the program, two scopes out:
+
+```polydat compile
+input cycle: u64
+extern total: u64 = 1000000
+cursor rows = range(0, 1000000) over "*/4"
+for p in rows.partitions {
+    cursor part = range(0, 1000000) over p
+    row := part.ordinal
+    for inner in subdivide(p, 4) {
+        cursor leaf = range(0, 1000000) over inner
+        r := (leaf.ordinal + total)
+    }
+}
+```
 
 ### 3.6 Consumption surfaces
 
@@ -429,6 +604,28 @@ every tuple. The standard library's reducers (`mean_of`, `variance_of`,
 `sum_of`, `count_of`, `min_of`, `max_of`, `ewma_of`) are modules
 written with it (library_catalog.md, "Reducers").
 
+A `fold` over a bound producer and over an inline comprehension, a
+module whose parameter has the comprehension type `for`
+([Module System](module_system.md) §8.1), called with a producer and
+with a derivation's text, and a library reducer:
+
+```polydat compile
+input cycle: u64
+extern n: u64 = 8
+sq(i: u64) -> (y: f64) := {
+    y := to_f64((i * i))
+}
+total(source: for) -> (s: f64) := {
+    s := fold(source, f64_add(_, _), 0.0, map: sq(i: _))
+}
+grid := for i in 0..{n}
+a := fold(grid, f64_add(_, _), 0.0, map: sq(i: _))
+b := fold(for i in [1, 2, 3], f64_add(_, _), 0.0, map: sq(i: _))
+c := total(grid)
+d := total(for i in 0..{n} where {i} > 2)
+m := mean_of(for i in 0..{n}, map: sq(i: _))
+```
+
 ## 4. Compilation
 
 <a id="sec-placement"></a>
@@ -444,6 +641,33 @@ in a `for` body, and never in a module body.
 | Argument of a module's `for` parameter, `mean_of(for k in 1..4, map: f)` | yes | yes | yes |
 | Traversal, `for k in 1..4 { … }` | yes | yes | refused |
 
+Each accepted cell of the table (`spread` is the module body; the
+`for sweep` body is the `for` body):
+
+```polydat compile
+input cycle: u64
+sq(i: u64) -> (y: f64) := {
+    y := to_f64((i * i))
+}
+spread(k: u64) -> (s: f64, m: f64) := {
+    grid := for i in 0..{k}
+    s := fold(grid, f64_add(_, _), 0.0, map: sq(i: _))
+    m := mean_of(for i in 0..{k}, map: sq(i: _))
+}
+sweep := for k in 1..4
+top := fold(for k in 1..4, f64_add(_, _), 0.0, map: sq(i: _))
+mean := mean_of(for k in 1..4, map: sq(i: _))
+for sweep {
+    inner := for j in 0..{k}
+    s := fold(for j in 0..{k}, f64_add(_, _), 0.0, map: sq(i: _))
+    m := mean_of(inner, map: sq(i: _))
+    (a, b) := spread(k)
+    for j in 0..2 {
+        z := (j + k)
+    }
+}
+```
+
 A comprehension that is the source of a `fold` (§3.7), or the argument
 of a module parameter of the comprehension type `for`
 ([Module System](module_system.md) §8), is consumed where it is written
@@ -456,13 +680,14 @@ value of a binding":
 
 ```text
 x := hash(
-    for k in 1..4
+    for k in 1..4    # line 3, col 5: `for k in 1..4`: a `for` producer compiles only as the whole value of a binding (for_traversal.md §4)
 )
+x := hash(for k in 1..4)    # line 2, col 11: `for k in 1..4`: a `for` producer compiles only as the whole value of a binding (for_traversal.md §4)
 ```
 
-The comprehension text runs to the end of its line (§2), so the
-one-line form `x := hash(for k in 1..4)` fails earlier, when `1..4)` does
-not parse as a source. The strip step below rewrites a producer binding to a named `const` wire,
+As a call's argument the comprehension ends at the `)` that closes the
+call, as it ends at a comma, so the one-line form is refused with the
+same message. The strip step below rewrites a producer binding to a named `const` wire,
 `const name := streamer("<payload>")`. Traversals, derivations, and
 tiles reach the producer through that name. A `for` nested in a larger
 expression has no binding to rewrite and no name to be reached by. A
@@ -470,8 +695,18 @@ module body's producer binding is rewritten the same way, under the
 call's prefix.
 
 A traversal is refused in a module body with the message "a `for`
-traversal statement does not compile inside a module body". A traversal
-is a child program that the parent stores by the `for` statement's
+traversal statement does not compile inside a module body":
+
+```text
+m(a: u64) -> (y: u64) := {
+    for k in 1..4 {    # `for k in 1..4` inside module 'm': a `for` traversal statement does not compile inside a module body (for_traversal.md §4)
+        z := hash(k)
+    }
+    y := a
+}
+```
+
+A traversal is a child program that the parent stores by the `for` statement's
 lexical position (§5.1). A module does not compile to a program of its
 own: its statements splice into each caller's graph and its boundary
 disappears ([Module System](module_system.md) §5). An inlined module
@@ -570,6 +805,16 @@ one program too: the value is a state constant each activation sets
 when it is initialized (polydat_grammar.md §8, engines.md §3.7). The
 node's state is derived once per distinct value and shared, so the
 second `1024` reuses the first's, and no activation compiles anything.
+
+```polydat compile
+input cycle: u64
+for len in 1024, 4096, 1024 {
+    x := shuffle(cycle, size: len)
+}
+for n in 4, 8 {
+    lfsr := shuffle(cycle, size: n)
+}
+```
 
 A host can verify this. Every program built for a tree (the root program
 and its bodies at every depth) is recorded in the tree's `CompileLedger`,
@@ -799,6 +1044,18 @@ accepted:
   which is read as a spec, nor an extension value, which carries a
   `Partition`. A string that is not a valid spec is reported when the
   traversal activates and the spec is parsed.
+
+The first and the last, as the compiler reports them:
+
+```text
+for k in 0..2 {    # `for k in 0..2` at line 2, col 1: a traversal body cannot declare input 'other'; only `cycle` is a coordinate inside a body, and the comprehension supplies the rest
+    input other: u64
+}
+w := 1.5
+for k in 0..2 {    # `for k in 0..2` at line 3, col 1: body failed to compile: cursor 'rows': `over` names a f64 wire; expected a spec string or a partition-typed value
+    cursor rows = range(0, 100) over w
+}
+```
 
 ## 8. Worked example
 

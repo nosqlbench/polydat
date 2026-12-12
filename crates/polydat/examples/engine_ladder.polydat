@@ -1,4 +1,11 @@
-// A small workload-binding graph used to compare P1, P2, and P3.
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// A small workload-binding graph used to compare P1, P2, and P3
+// (docs/guides/performance.md). Run it on each engine with:
+//
+//     polydat perf examples/engine_ladder.polydat --engine interpreter,closures,native
+//
 //
 // Three request coordinates feed shared identity, routing, payload, and token
 // paths. Every node is deterministic, u64-typed, and supported by all three

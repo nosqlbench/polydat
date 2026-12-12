@@ -1,0 +1,81 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// fold_reducers.polydat — `fold` and the standard library's reducers
+// (polydat_grammar.md §16.1a; comprehension_forms.md §9.5.5;
+// module_system.md §8.1). `fold(source, step, init, map: f)` runs
+// `acc := step(acc, f(tuple…))` per tuple of a comprehension, in its
+// order, from `init`, and answers the last accumulator. The step and
+// the map are function arguments: a module or a library node by name,
+// or a partial application with holes. The accumulator may be a record.
+//
+// The reducers `count_of`, `sum_of`, `mean_of`, `variance_of`,
+// `min_of`, `max_of` and `ewma_of` are folds the standard library
+// defines, with the accumulators `Welford`, `KahanSum`, `Extremum` and
+// `Ewma` it exports. They skip a sample that is `None`, as an SQL
+// aggregate skips a NULL: `even` below answers `None` at every odd
+// position, and those are neither counted nor summed.
+//
+// Run it with:
+//
+//     polydat run examples/fold_reducers.polydat --cycles 2 --emit jsonl
+//
+// Cycle 1 folds the samples 1 to 8: `total` and `sum` 36.0, `mean`
+// 4.5, `variance` 6.0, `count` 8, `lo` 1.0, `hi` 8.0, `width` 7.0, the
+// Welford record's `w.n` 8 and `w.m2` 42.0, and of the even positions,
+// `evens` 4, `evens_sum` 12.0 and `nones` 4. Run with `n=0` for the
+// empty fold: `count` 0, `sum` 0.0, and `mean` and `lo` `None`.
+
+input cycle: u64
+extern n: u64 = 8
+
+// The sample at position `i` of cycle `c`.
+sample(i: u64, c: u64) -> (x: f64) := {
+    x := to_f64(i + c)
+}
+
+// The position itself where it is even, and `None` where it is odd.
+even(i: u64) -> (x: f64) := {
+    x := value_if(i % 2 == 0, to_f64(i))
+}
+
+// A record accumulator, and a step of the program's own.
+type Span := {lo: f64, hi: f64}
+
+span(lo: f64, hi: f64) -> (lo: f64, hi: f64) := {
+    lo := lo
+    hi := hi
+}
+
+widen(s: Span, x: f64) -> (s: Span) := {
+    s := span(min(s.lo, x), max(s.hi, x))
+}
+
+// A step that sees each `None` and counts it.
+missing(m: u64, x: f64) -> (m: u64) := {
+    m := if(has_value(x), m, m + 1)
+}
+
+// A library node with two holes as the step.
+total := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: sample(i: _, c: cycle))
+
+// A record accumulator: the result is a record, read by member.
+range := fold(for i in 0..{n}, widen, span(1000.0, -1000.0), map: sample(i: _, c: cycle))
+width := range.hi - range.lo
+
+// The standard library's Welford step and accumulator, folded directly.
+w := fold(for i in 0..{n}, welford_step, welford_init(), map: sample(i: _, c: cycle))
+
+// The reducers.
+count := count_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+sum := sum_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+mean := mean_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+variance := variance_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+lo := min_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+hi := max_of(for i in 0..{n}, map: sample(i: _, c: cycle))
+smooth := ewma_of(0.25, for i in 0..{n}, map: sample(i: _, c: cycle))
+
+// `None` samples are skipped by the reducers, and seen by a step.
+evens := count_of(for i in 0..{n}, map: even)
+evens_sum := sum_of(for i in 0..{n}, map: even)
+nones := fold(for i in 0..{n}, missing, 0, map: even)

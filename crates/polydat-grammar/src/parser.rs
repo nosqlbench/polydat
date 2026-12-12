@@ -645,14 +645,8 @@ fn parse_polytile_binding(p: &mut Parser) -> Result<Statement, String> {
             "open" => options.open = expect_string(p, "open").map_err(|m| at(&m))?,
             "close" => options.close = expect_string(p, "close").map_err(|m| at(&m))?,
             "sigil" => options.sigil = expect_string(p, "sigil").map_err(|m| at(&m))?,
-            "strict" => {
-                let v = p.expect_ident().map_err(|m| at(&m))?;
-                options.strict = v == "true";
-            }
-            "instring" => {
-                let v = p.expect_ident().map_err(|m| at(&m))?;
-                options.in_string = v == "true";
-            }
+            "strict" => options.strict = expect_bool(p, "strict").map_err(|m| at(&m))?,
+            "instring" => options.in_string = expect_bool(p, "instring").map_err(|m| at(&m))?,
             other => {
                 return Err(at(&format!(
                     "unknown option '{other}'; options are open, close, sigil, strict, instring"
@@ -669,6 +663,23 @@ fn parse_polytile_binding(p: &mut Parser) -> Result<Statement, String> {
         None => super::tile_structural::tile_from_json_text(&name, &body, &options, span)?,
     };
     Ok(Statement::Tile(tile))
+}
+
+/// The value of a `bool` option, the literal `true` or `false`
+/// (polydat_grammar.md §2.6); anything else is refused, naming the
+/// option, rather than read as `false`.
+fn expect_bool(p: &mut Parser, what: &str) -> Result<bool, String> {
+    match p.peek().clone() {
+        TokenKind::Ident(v) if v == "true" || v == "false" => {
+            p.advance();
+            Ok(v == "true")
+        }
+        other => Err(format!(
+            "option `{what}` takes `true` or `false`, and got {other} at line {}, col {}",
+            p.span().line,
+            p.span().col
+        )),
+    }
 }
 
 fn expect_string(p: &mut Parser, what: &str) -> Result<String, String> {

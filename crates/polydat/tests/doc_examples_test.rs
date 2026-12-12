@@ -31,8 +31,8 @@
 use polydat::ast::PortType;
 use polydat::dsl::ast::{
     Arg, BinOpKind, Binding, BindingModifier, CallExpr, CursorDecl, Expr, ExternPort, ForSource,
-    ForSourceKind, ForStmt, InputDecl, ModuleDef, PolydatFile, Statement, TileBodyKind, TileDef,
-    TileOptions, TilePiece, TypeExpr, TypedParam,
+    ForSourceKind, ForStmt, InputDecl, ModuleDef, PolydatFile, RecordMember, Statement,
+    TileBodyKind, TileDef, TileOptions, TilePiece, TypeDef, TypeExpr, TypedParam,
 };
 use polydat::dsl::lexer::Span;
 use polydat::dsl::pprint::pp_file;
@@ -42,6 +42,34 @@ use polydat::iteration::comprehension::spec::parse_comprehension_algebra;
 
 const GRAMMAR_DOC: &str = include_str!("../docs/design/polydat_grammar.md");
 const PROG_DOC: &str = include_str!("../docs/design/polydat_grammar_programmatic.md");
+
+/// Every design document that specifies a grammar, by name: the
+/// statement language, the comprehension forms and their predicates,
+/// `for` traversals, tiles, modules, the types a program names, and the
+/// programmatic builders. Each one's ` ```polydat ` blocks round-trip,
+/// its ` ```polydat compile ` blocks compile, and each carries at least
+/// one compiled example.
+const GRAMMAR_DOCS: &[(&str, &str)] = &[
+    ("polydat_grammar.md", GRAMMAR_DOC),
+    (
+        "comprehension_forms.md",
+        include_str!("../docs/design/comprehension_forms.md"),
+    ),
+    (
+        "for_traversal.md",
+        include_str!("../docs/design/for_traversal.md"),
+    ),
+    ("polytile.md", include_str!("../docs/design/polytile.md")),
+    (
+        "module_system.md",
+        include_str!("../docs/design/module_system.md"),
+    ),
+    (
+        "type_system.md",
+        include_str!("../docs/design/type_system.md"),
+    ),
+    ("polydat_grammar_programmatic.md", PROG_DOC),
+];
 
 // ── Fenced-block extraction ───────────────────────────────────────
 
@@ -107,14 +135,22 @@ fn project(src: &str, label: &str) -> String {
 
 #[test]
 fn polydat_blocks_round_trip_idempotently() {
-    let blocks = extract_blocks(GRAMMAR_DOC, "polydat");
+    for (doc, md) in GRAMMAR_DOCS {
+        round_trip_blocks(doc, md);
+    }
+}
+
+/// Every ` ```polydat ` block of `md` projects to the same text a second
+/// time, and there is at least one.
+fn round_trip_blocks(doc: &str, md: &str) {
+    let blocks = extract_blocks(md, "polydat");
     assert!(
         !blocks.is_empty(),
-        "no ```polydat blocks found in polydat_grammar.md — the spec must \
+        "no ```polydat blocks found in {doc} — the spec must \
          carry at least one verifiable example"
     );
     for b in &blocks {
-        let loc = format!("```polydat block at line {}", b.start_line);
+        let loc = format!("{doc}: ```polydat block at line {}", b.start_line);
         let p1 = project(&b.body, &loc);
         let p2 = project(&p1, &format!("re-projection of {loc}"));
         assert_eq!(
@@ -131,8 +167,16 @@ fn polydat_blocks_round_trip_idempotently() {
 
 #[test]
 fn polydat_compile_blocks_compile() {
+    for (doc, md) in GRAMMAR_DOCS {
+        compile_blocks(doc, md);
+    }
+}
+
+/// Every ` ```polydat compile ` block of `md` compiles, and there is at
+/// least one.
+fn compile_blocks(doc: &str, md: &str) {
     let mut compiled = 0;
-    for b in extract_blocks(GRAMMAR_DOC, "polydat") {
+    for b in extract_blocks(md, "polydat") {
         if !b.directives.iter().any(|d| d == "compile") {
             continue;
         }
@@ -141,7 +185,7 @@ fn polydat_compile_blocks_compile() {
         }
         compile(&b.body, &CompileOptions::default()).unwrap_or_else(|e| {
             panic!(
-                "```polydat compile block at line {} failed to compile: {e}\n\
+                "{doc}: ```polydat compile block at line {} failed to compile: {e}\n\
                  --- source ---\n{}",
                 b.start_line, b.body
             )
@@ -150,7 +194,7 @@ fn polydat_compile_blocks_compile() {
     }
     assert!(
         compiled > 0,
-        "expected at least one ```polydat compile block to compile"
+        "{doc}: expected at least one ```polydat compile block to compile"
     );
 }
 
@@ -496,6 +540,137 @@ fn build_tile() -> PolydatFile {
     ])
 }
 
+fn call_args(func: &str, args: Vec<Arg>) -> Expr {
+    Expr::Call(CallExpr {
+        func: func.into(),
+        args,
+        span: sp(),
+    })
+}
+fn hole(alias: Option<&str>) -> Expr {
+    Expr::Hole {
+        alias: alias.map(str::to_string),
+        span: sp(),
+    }
+}
+fn member(source: &str, field: &str) -> Expr {
+    Expr::FieldAccess {
+        source: source.into(),
+        field: field.into(),
+        span: sp(),
+    }
+}
+fn typed(name: &str, typ: TypeExpr) -> TypedParam {
+    TypedParam {
+        name: name.into(),
+        typ,
+    }
+}
+fn named(t: &str) -> TypeExpr {
+    TypeExpr::Named(t.into())
+}
+
+fn build_records_functions() -> PolydatFile {
+    let point = TypeExpr::Record(vec![
+        RecordMember {
+            name: "x".into(),
+            ty: named("f64"),
+        },
+        RecordMember {
+            name: "y".into(),
+            ty: named("f64"),
+        },
+    ]);
+    let module = |name: &str, params, outputs, body| {
+        Statement::ModuleDef(ModuleDef {
+            name: name.into(),
+            params,
+            outputs,
+            body,
+            span: sp(),
+        })
+    };
+    let to_point = TypeExpr::Function {
+        params: vec![named("Point")],
+        variadic: false,
+        result: Box::new(named("Point")),
+    };
+    file(vec![
+        input("cycle", "u64"),
+        Statement::TypeDef(TypeDef {
+            name: "Point".into(),
+            ty: point,
+            span: sp(),
+        }),
+        module(
+            "point",
+            vec![typed("x", named("f64")), typed("y", named("f64"))],
+            vec![typed("x", named("f64")), typed("y", named("f64"))],
+            vec![bind("x", id("x")), bind("y", id("y"))],
+        ),
+        module(
+            "scale",
+            vec![typed("k", named("f64")), typed("p", named("Point"))],
+            vec![typed("q", named("Point"))],
+            vec![bind(
+                "q",
+                call(
+                    "point",
+                    vec![
+                        binop(id("k"), BinOpKind::Mul, member("p", "x")),
+                        binop(id("k"), BinOpKind::Mul, member("p", "y")),
+                    ],
+                ),
+            )],
+        ),
+        module(
+            "twice",
+            vec![typed("f", to_point), typed("p", named("Point"))],
+            vec![typed("q", named("Point"))],
+            vec![bind("q", call("f", vec![call("f", vec![id("p")])]))],
+        ),
+        bind("v", call("to_f64", vec![id("cycle")])),
+        bind(
+            "b",
+            call(
+                "twice",
+                vec![
+                    call_args(
+                        "scale",
+                        vec![
+                            Arg::Named("k".into(), flt(2.0)),
+                            Arg::Named("p".into(), hole(None)),
+                        ],
+                    ),
+                    call("point", vec![id("v"), flt(1.0)]),
+                ],
+            ),
+        ),
+        bind("bx", member("b", "x")),
+        bind(
+            "y",
+            Expr::Member {
+                base: Box::new(call("point", vec![id("v"), flt(2.0)])),
+                member: "y".into(),
+                span: sp(),
+            },
+        ),
+        bind_multi(&["px", "py"], id("b")),
+        bind(
+            "s",
+            call_args(
+                "fold",
+                vec![
+                    Arg::Positional(Expr::For(Box::new(comprehension("i in 0..4")))),
+                    Arg::Positional(call("f64_add", vec![hole(None), hole(None)])),
+                    Arg::Positional(flt(0.0)),
+                    Arg::Named("map".into(), call("to_f64", vec![hole(Some("i"))])),
+                ],
+            ),
+        ),
+    ])
+}
+
 fn paired_examples() -> Vec<Paired> {
     vec![
         Paired {
@@ -545,6 +720,12 @@ fn paired_examples() -> Vec<Paired> {
             grammar_src: "tile doc : json := {\n    \"tenant\": ${tenant_id},\n    \"samples\": [ @for s in 0..4 { { \"n\": ${s} } } ]\n}\ntile load : text := <<<\nINSERT ${keyspace} '${doc!}'\n>>>\ntile row : csv := \"${a},${b}\"\ntile odd : text (delims \"<%\" \"%>\", sigil \"#\", strict) := \"<%x%> #if c { y }\"\n",
             doc_snippet: "TileDef::from_body(",
             build: build_tile,
+        },
+        Paired {
+            anchor: "p-records-functions",
+            grammar_src: "input cycle: u64\ntype Point := {x: f64, y: f64}\npoint(x: f64, y: f64) -> (x: f64, y: f64) := {\n    x := x\n    y := y\n}\nscale(k: f64, p: Point) -> (q: Point) := {\n    q := point((k * p.x), (k * p.y))\n}\ntwice(f: fn(Point) -> Point, p: Point) -> (q: Point) := {\n    q := f(f(p))\n}\nv := to_f64(cycle)\nb := twice(scale(k: 2.0, p: _), point(v, 1.0))\nbx := b.x\ny := point(v, 2.0).y\n(px, py) := b\ns := fold(for i in 0..4, f64_add(_, _), 0.0, map: to_f64(_ as i))\n",
+            doc_snippet: "Arg::Named(\"map\".into(), call(\"to_f64\", vec![hole(Some(\"i\"))])),",
+            build: build_records_functions,
         },
     ]
 }
@@ -788,6 +969,374 @@ fn every_surface_form_has_an_example_in_the_spec() {
     assert!(
         missing.is_empty(),
         "polydat_grammar.md has no worked example of: {}",
+        missing.join(", ")
+    );
+}
+
+// ── The 0.15.0 forms: each has a compiled example ──────────────────
+
+/// The forms 0.15.0 added to the language, each of which a
+/// ` ```polydat compile ` block of some grammar document must show.
+///
+/// The surface enums above name each AST variant; these name the uses
+/// of them a reader looks for, which the variants alone do not tell
+/// apart: a hole by name or by position, a module passed by name, a
+/// `const` over an extern, a `for` element in a constant parameter.
+fn forms_of_0_15_0() -> Vec<&'static str> {
+    vec![
+        "record type",
+        "type alias of a record",
+        "type alias of a function type",
+        "function type",
+        "variadic function type",
+        "comprehension parameter type",
+        "record module parameter",
+        "record module output",
+        "module with no parameters",
+        "shared record",
+        "record binding",
+        "member of a record binding",
+        "member of a call",
+        "member of a member",
+        "destructuring of a record that is not a call",
+        "if over records",
+        "hole by position",
+        "hole by name",
+        "hole alias",
+        "module passed by name",
+        "library node passed by name",
+        "function parameter passed on",
+        "fold",
+        "fold with a map",
+        "sum_of",
+        "mean_of",
+        "variance_of",
+        "count_of",
+        "min_of",
+        "max_of",
+        "ewma_of",
+        "welford_step",
+        "stability",
+        "stability_profile",
+        "is_stable",
+        "predicate node",
+        "vec_u64 list literal",
+        "vec_bool list literal",
+        "const over an extern",
+        "for element into a constant parameter",
+    ]
+}
+
+/// What a compiled block declares that its forms are read against:
+/// its `type` aliases, modules, externs, and record bindings.
+#[derive(Default)]
+struct Declared {
+    aliases: std::collections::HashMap<String, TypeExpr>,
+    modules: std::collections::HashSet<String>,
+    externs: std::collections::HashSet<String>,
+    records: std::collections::HashSet<String>,
+}
+
+impl Declared {
+    /// Whether `t` is a record type, written out or by its alias.
+    fn is_record(&self, t: &TypeExpr) -> bool {
+        match t {
+            TypeExpr::Record(_) => true,
+            TypeExpr::Named(n) => self.aliases.get(n).is_some_and(|t| self.is_record(t)),
+            TypeExpr::Function { .. } => false,
+        }
+    }
+
+    /// Whether `t` is a function type, written out or by its alias.
+    fn is_function(&self, t: &TypeExpr) -> bool {
+        match t {
+            TypeExpr::Function { .. } => true,
+            TypeExpr::Named(n) => self.aliases.get(n).is_some_and(|t| self.is_function(t)),
+            TypeExpr::Record(_) => false,
+        }
+    }
+}
+
+fn walk_type(t: &TypeExpr, seen: &mut std::collections::BTreeSet<&'static str>) {
+    match t {
+        TypeExpr::Named(n) if n == "for" => {
+            seen.insert("comprehension parameter type");
+        }
+        TypeExpr::Named(_) => {}
+        TypeExpr::Record(members) => {
+            seen.insert("record type");
+            for m in members {
+                walk_type(&m.ty, seen);
+            }
+        }
+        TypeExpr::Function {
+            params,
+            variadic,
+            result,
+        } => {
+            seen.insert("function type");
+            if *variadic {
+                seen.insert("variadic function type");
+            }
+            for p in params {
+                walk_type(p, seen);
+            }
+            walk_type(result, seen);
+        }
+    }
+}
+
+/// The 0.15.0 forms `e` shows. `fn_params` are the function parameters
+/// of the module whose body `e` is in, and `elements` the element
+/// names of the `for` body it is in.
+fn walk_new_expr(
+    e: &Expr,
+    d: &Declared,
+    fn_params: &[String],
+    elements: &[String],
+    seen: &mut std::collections::BTreeSet<&'static str>,
+) {
+    let recurse = |x: &Expr, seen: &mut std::collections::BTreeSet<&'static str>| {
+        walk_new_expr(x, d, fn_params, elements, seen)
+    };
+    match e {
+        Expr::Call(c) => {
+            if let Some(form) = forms_of_0_15_0()
+                .into_iter()
+                .find(|f| *f == c.func && !f.contains(' '))
+            {
+                seen.insert(form);
+            }
+            if c.func == "fold"
+                && c.args
+                    .iter()
+                    .any(|a| matches!(a, Arg::Named(n, _) if n == "map"))
+            {
+                seen.insert("fold with a map");
+            }
+            if ["is_", "has_", "can_"]
+                .iter()
+                .any(|p| c.func.starts_with(p))
+            {
+                seen.insert("predicate node");
+            }
+            let sig = polydat::dsl::registry::lookup(&c.func);
+            for (i, a) in c.args.iter().enumerate() {
+                let (name, value) = match a {
+                    Arg::Positional(x) => (None, x),
+                    Arg::Named(n, x) => (Some(n.as_str()), x),
+                };
+                match value {
+                    Expr::Hole { alias, .. } => {
+                        seen.insert(if name.is_some() {
+                            "hole by name"
+                        } else {
+                            "hole by position"
+                        });
+                        if alias.is_some() {
+                            seen.insert("hole alias");
+                        }
+                    }
+                    Expr::Ident(n, _) if d.modules.contains(n) => {
+                        seen.insert("module passed by name");
+                    }
+                    Expr::Ident(n, _) if fn_params.contains(n) => {
+                        seen.insert("function parameter passed on");
+                    }
+                    Expr::Ident(n, _) if elements.contains(n) => {
+                        let param = sig.and_then(|s| match name {
+                            Some(name) => s.params.iter().find(|p| p.name == name),
+                            None => s.params.get(i),
+                        });
+                        if param.is_some_and(|p| p.slot_type != polydat::ast::SlotType::Wire) {
+                            seen.insert("for element into a constant parameter");
+                        }
+                    }
+                    Expr::Ident(n, _) if polydat::dsl::registry::lookup(n).is_some() => {
+                        seen.insert("library node passed by name");
+                        if let Some(form) = forms_of_0_15_0().into_iter().find(|f| f == n) {
+                            seen.insert(form);
+                        }
+                    }
+                    Expr::Ident(n, _) if n == "welford_step" => {
+                        seen.insert("welford_step");
+                    }
+                    _ => {}
+                }
+                recurse(value, seen);
+            }
+        }
+        Expr::Member { base, .. } => {
+            match base.as_ref() {
+                Expr::Call(_) => {
+                    seen.insert("member of a call");
+                }
+                Expr::Member { .. } | Expr::FieldAccess { .. } => {
+                    seen.insert("member of a member");
+                }
+                _ => {}
+            }
+            recurse(base, seen);
+        }
+        Expr::FieldAccess { source, .. } => {
+            if source.contains("__") {
+                seen.insert("member of a member");
+            } else if d.records.contains(source) {
+                seen.insert("member of a record binding");
+            }
+        }
+        Expr::ArrayLit(items, _) if !items.is_empty() => {
+            if items.iter().all(|i| matches!(i, Expr::BoolLit(..))) {
+                seen.insert("vec_bool list literal");
+            }
+            if items.iter().all(|i| matches!(i, Expr::IntLit(..))) {
+                seen.insert("vec_u64 list literal");
+            }
+        }
+        Expr::BinOp(l, _, r) => {
+            recurse(l, seen);
+            recurse(r, seen);
+        }
+        Expr::UnaryNeg(i, _) | Expr::UnaryBitNot(i, _) | Expr::Cast(i, _, _) => recurse(i, seen),
+        _ => {}
+    }
+}
+
+/// Whether `e` reads one of `names`.
+fn reads_any(e: &Expr, names: &std::collections::HashSet<String>) -> bool {
+    match e {
+        Expr::Ident(n, _) => names.contains(n),
+        Expr::Call(c) => c.args.iter().any(|a| {
+            let (Arg::Positional(x) | Arg::Named(_, x)) = a;
+            reads_any(x, names)
+        }),
+        Expr::BinOp(l, _, r) => reads_any(l, names) || reads_any(r, names),
+        Expr::UnaryNeg(i, _) | Expr::UnaryBitNot(i, _) | Expr::Cast(i, _, _) => reads_any(i, names),
+        _ => false,
+    }
+}
+
+fn walk_new_statements(
+    statements: &[Statement],
+    d: &Declared,
+    fn_params: &[String],
+    elements: &[String],
+    seen: &mut std::collections::BTreeSet<&'static str>,
+) {
+    for s in statements {
+        match s {
+            Statement::TypeDef(t) => {
+                seen.insert(match &t.ty {
+                    TypeExpr::Function { .. } => "type alias of a function type",
+                    _ => "type alias of a record",
+                });
+                walk_type(&t.ty, seen);
+            }
+            Statement::ModuleDef(m) => {
+                if m.params.is_empty() {
+                    seen.insert("module with no parameters");
+                }
+                let mut fns = Vec::new();
+                for p in &m.params {
+                    walk_type(&p.typ, seen);
+                    if d.is_record(&p.typ) {
+                        seen.insert("record module parameter");
+                    }
+                    if d.is_function(&p.typ) {
+                        fns.push(p.name.clone());
+                    }
+                }
+                for o in &m.outputs {
+                    walk_type(&o.typ, seen);
+                    if d.is_record(&o.typ) {
+                        seen.insert("record module output");
+                    }
+                }
+                walk_new_statements(&m.body, d, &fns, &[], seen);
+            }
+            Statement::Binding(b) => {
+                if let Some(t) = &b.type_annotation {
+                    walk_type(t, seen);
+                    if b.modifier.has(polydat::dsl::ast::WireModifier::Shared) && d.is_record(t) {
+                        seen.insert("shared record");
+                    }
+                }
+                if b.targets.len() > 1 && !matches!(b.value, Expr::Call(_)) {
+                    seen.insert("destructuring of a record that is not a call");
+                }
+                if b.targets.len() == 1 && d.records.contains(&b.targets[0]) {
+                    seen.insert("record binding");
+                }
+                if b.modifier.is_const() && reads_any(&b.value, &d.externs) {
+                    seen.insert("const over an extern");
+                }
+                walk_new_expr(&b.value, d, fn_params, elements, seen);
+            }
+            Statement::For(f) => {
+                let names = f.source.element_names();
+                walk_new_statements(&f.body, d, fn_params, &names, seen);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every form 0.15.0 added has a compiled example in a grammar
+/// document: a form missing from every ` ```polydat compile ` block
+/// fails here, naming it.
+#[test]
+fn every_0_15_0_form_has_a_compiled_example() {
+    let mut seen: std::collections::BTreeSet<&'static str> = Default::default();
+    for (doc, md) in GRAMMAR_DOCS {
+        for block in extract_blocks(md, "polydat") {
+            if !block.directives.iter().any(|d| d == "compile")
+                || (block.directives.iter().any(|d| d == "vectordata")
+                    && !cfg!(feature = "vectordata"))
+            {
+                continue;
+            }
+            let at = |e: String| format!("{doc}: block at line {}: {e}", block.start_line);
+            let file = parse(&block.body).unwrap_or_else(|e| panic!("{}", at(e)));
+            let kernel = compile(&block.body, &CompileOptions::default())
+                .unwrap_or_else(|e| panic!("{}", at(e.to_string())));
+            let outputs: Vec<String> = kernel.output_names();
+            let mut d = Declared::default();
+            for s in &file.statements {
+                match s {
+                    Statement::TypeDef(t) => {
+                        d.aliases.insert(t.name.clone(), t.ty.clone());
+                    }
+                    Statement::ModuleDef(m) => {
+                        d.modules.insert(m.name.clone());
+                    }
+                    Statement::ExternPort(p) => {
+                        d.externs.insert(p.name.clone());
+                    }
+                    Statement::Binding(b) => {
+                        // A record binding is the wires of its members.
+                        for t in &b.targets {
+                            let prefix = format!("{t}.");
+                            if outputs.iter().any(|o| o.starts_with(&prefix)) {
+                                d.records.insert(t.clone());
+                                if matches!(&b.value, Expr::Call(c) if c.func == "if") {
+                                    seen.insert("if over records");
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk_new_statements(&file.statements, &d, &[], &[], &mut seen);
+        }
+    }
+    let missing: Vec<&str> = forms_of_0_15_0()
+        .into_iter()
+        .filter(|f| !seen.contains(f))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no ```polydat compile block of the grammar documents shows: {}",
         missing.join(", ")
     );
 }

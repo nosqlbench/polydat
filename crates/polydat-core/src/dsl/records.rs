@@ -446,6 +446,11 @@ pub(crate) fn scope_records(
                 let Statement::Binding(b) = stmt else {
                     continue;
                 };
+                // A module the compile resolves as it meets it, the
+                // standard library's or a library file's, is resolved
+                // here too, or a record it answers would read as no
+                // record at all (`w := welford_init()`).
+                let _ = compiler.resolve_record_modules(&b.value);
                 let Some(ty) = compiler.record_type_of(&b.value) else {
                     continue;
                 };
@@ -622,6 +627,41 @@ impl Compiler {
             self.resolve_module(&call.func)?;
         }
         Ok(())
+    }
+
+    /// Resolve every module [`Self::record_type_of`] reads to type
+    /// `expr`, as the compile resolves each where it meets it: the
+    /// module `expr` calls, the starting accumulator of a `fold`
+    /// (comprehension_forms.md §9.5.5), the branches of an `if`, and the
+    /// base of a member read.
+    pub(super) fn resolve_record_modules(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Member { base, .. } => self.resolve_record_modules(base),
+            Expr::Call(call) if call.func == "if" && call.args.len() == 3 => {
+                for arg in &call.args[1..] {
+                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                    self.resolve_record_modules(e)?;
+                }
+                Ok(())
+            }
+            Expr::Call(call) if self.is_fold(call) => {
+                match super::call_args::match_args(
+                    "fold",
+                    call.span,
+                    &super::fold::fold_params(),
+                    false,
+                    false,
+                    &call.args,
+                ) {
+                    Ok(matched) => match matched[2] {
+                        Some(init) => self.resolve_record_modules(init),
+                        None => Ok(()),
+                    },
+                    Err(_) => Ok(()),
+                }
+            }
+            _ => self.resolve_called_module(expr),
+        }
     }
 
     /// The type a member read `source.field` has, when `source` is a

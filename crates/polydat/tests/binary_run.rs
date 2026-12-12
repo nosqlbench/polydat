@@ -39,6 +39,25 @@ fn rows(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+/// A run that keeps some outputs pulls those, and none the compile
+/// dropped: `--keep t` over a program whose `xs` only `t` reads runs,
+/// with or without `--emit`.
+#[test]
+fn a_kept_run_pulls_only_the_kept_outputs() {
+    let path = write_temp(
+        "keep",
+        "input cycle: u64\nxs := [1.5, 2.5]\ntile t := \"@for x in xs {${x} }\"\nn := cycle + 1\n",
+    );
+    let file = path.to_str().unwrap();
+    let (ok, _, stderr) = run_binary(&["run", file, "--cycles", "1", "--keep", "t", "-q"]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = run_binary(&[
+        "run", file, "--cycles", "1", "--keep", "t", "--emit", "map", "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(rows(&stdout), vec!["t=1.52.5"], "{stdout}");
+}
+
 #[test]
 fn an_assigned_input_keeps_its_value_across_cycles() {
     let path = write_temp("assign", "input cycle: u64\nn := cycle * 2\n");

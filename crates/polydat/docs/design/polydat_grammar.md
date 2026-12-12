@@ -1636,8 +1636,12 @@ step(w: Welford, x: f64) -> (w: Welford) := {
     mean := w.mean + d / (n as f64)
     w := triple(n, mean, w.m2 + d * (x - mean))
 }
+empty() -> (w: Welford) := {
+    w := triple(0, 0.0, 0.0)
+}
 s := step(start(0.0), 2.0)
 avg := s.mean
+first := step(empty(), 4.0).mean
 ```
 
 > **Projection note.** Module bodies project with four-space-indented
@@ -1861,7 +1865,8 @@ written, a type may also be a **record type**, `{name: type, …}`, or
 the name of one declared with `type`
 ([type_system.md](type_system.md) §8.2):
 
-```polydat
+```polydat compile
+input cycle: u64
 type Welford := {n: u64, mean: f64, m2: f64}
 type Summary := {stats: Welford, label: str}
 ```
@@ -1877,6 +1882,14 @@ the module is defined or the binding compiled (`` `strr` is not a type:
 neither a type keyword nor a `type` declared in this scope or exported
 by a library module ``). `extern` and `input` take type keywords only.
 
+```text
+type T := {a: u64}                         # `type T` at line 3, col 1: `T` is declared at line 2 as well; a type is declared once in a scope
+type T := {b: u64}
+type L := {next: L}                        # module 'u' (line 3): `{next: L}`: the type names itself through its members, so it has no end
+u(a: L) -> (o: u64) := { o := 1 }
+u(a: u64) -> (o: Nope) := { o := a }       # module 'u' (line 2): `Nope` is not a type: neither a type keyword nor a `type` declared in this scope or exported by a library module
+```
+
 <a id="sec-function-types"></a>
 ### 15.2 Function types
 
@@ -1884,7 +1897,8 @@ Where a module parameter's type is written, a type may also be a
 **function type**, `fn(T, …) -> T`, or the name of one declared with
 `type` ([type_system.md](type_system.md) §9):
 
-```polydat
+```polydat compile
+input cycle: u64
 type Step := fn(f64, f64) -> f64
 type Reach := fn(u64) -> {jump: f64, ascent: bool}
 ```
@@ -1907,6 +1921,43 @@ are structural, as record types are. A function type anywhere but a
 module parameter is refused: as an output (a function is never
 returned), a record's member or a `shared` annotation (a function is
 never stored), and a function type's parameter or result.
+
+A program with each form: a record alias, modules whose parameters and
+outputs are of it, a function parameter of a function type over it, a
+partial application, a member of a binding and of a call,
+destructuring of a record binding, and a `fold` whose map renames its
+hole. It is built from the AST types in
+[the programmatic guide](polydat_grammar_programmatic.md#p-records-functions):
+
+```polydat compile
+input cycle: u64
+type Point := {x: f64, y: f64}
+point(x: f64, y: f64) -> (x: f64, y: f64) := {
+    x := x
+    y := y
+}
+scale(k: f64, p: Point) -> (q: Point) := {
+    q := point((k * p.x), (k * p.y))
+}
+twice(f: fn(Point) -> Point, p: Point) -> (q: Point) := {
+    q := f(f(p))
+}
+v := to_f64(cycle)
+b := twice(scale(k: 2.0, p: _), point(v, 1.0))
+bx := b.x
+y := point(v, 2.0).y
+(px, py) := b
+s := fold(for i in 0..4, f64_add(_, _), 0.0, map: to_f64(_ as i))
+```
+
+A function type and the type `for` anywhere but a module parameter are
+refused, where the module or the record is used:
+
+```text
+f(x: f64) -> (g: fn(f64) -> f64) := { … }   # module 'f' (line 2): output `g` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned (module_system.md §8)
+type T := {g: fn(f64) -> f64}               # module 'm' (line 3): `{g: fn(f64) -> f64}`: its member `g` is the function type `fn(f64) -> f64`; a record's members are values, and a function is never stored (type_system.md §9)
+f(x: f64) -> (g: for) := { … }              # module 'f' (line 2): output `g` is the comprehension type `for`; a module answers values, and a comprehension is never returned (module_system.md §8)
+```
 
 ---
 
@@ -1991,6 +2042,19 @@ s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: sample(i: _, c: cycle))
 m := mean_of(for i in 0..{n}, map: sample(i: _, c: cycle))
 w := fold(for i in 0..{n}, welford_step, welford_init(), map: sample(i: _, c: cycle))
 spread := w.m2
+```
+
+A fold is refused, naming the argument, when its source is no
+comprehension, its step or map is no function or takes another number
+of values than it is given, and when its start is not of the type its
+step answers:
+
+```text
+s := fold(3, f64_add(_, _), 0.0)                                # line 2, col 6: `fold`: its source `3` is no comprehension; write a `for` expression (`for i in 0..{n}`) or the name of a producer (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, 1.0, 0.0)                              # line 2, col 6: `fold`: its step `1.0` is a value, not a function; pass a module or a library node by name, or a partial application with a hole `_` for each open parameter (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, f64_add(_, _), 0.0, map: f64_add(_, _)) # line 2, col 6: `fold`: its map `f64_add(_, _)` has 2 open parameters, and the source's tuples have 1 element (`i`); the map takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)
+s := fold(for a in 0..2, b in 0..2, u64_add(_, _), 0)          # line 2, col 6: `fold`: its step `u64_add(_, _)` has 2 open parameters, and it takes the accumulator and the tuple's 2 elements (`a`, `b`), one per open parameter in the order the holes are written (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, u64_add(_, _), 1.5)                    # line 2, col 6: `fold`: its starting accumulator `1.5` is a f64, and its step `u64_add(_, _)` answers a u64; the start is a value of the type the step answers (comprehension_forms.md §9.5.5)
 ```
 
 <a id="sec-for-sources"></a>
@@ -2337,7 +2401,8 @@ declarations. A **projection** repeats its body once per tuple of a
 comprehension; `for_source` is the `for` construct's source surface
 (§[16](#sec-for)), inline text or a bound producer, and the element
 names are wires inside the body. A **branch** renders one of two bodies
-by a `u64` condition. A **splice** names another tile of the same
+by a condition of any type, read for its truth by the rule of
+§[7.2](#sec-truth) ([Polytile](polytile.md) §5.8). A **splice** names another tile of the same
 encoding and inlines its skeleton at compile time. A doubled open
 delimiter is a literal open delimiter. The braces of a directive block
 delimit it and whitespace padding them is not body; braces inside body
@@ -2863,19 +2928,22 @@ binding        ::= modifier* ident (":" type)? ":=" expr   (* type: `shared` onl
                 |  "(" ident ("," ident)* ")" ":=" expr
 modifier       ::= "const" | "shared" | "volatile"
 
-module_def     ::= ident "(" typed_param_list ")"
+module_def     ::= ident "(" typed_param_list? ")"   (* a module may have no parameters *)
                    "->" "(" typed_param_list ")"
                    ":=" "{" statement* "}"
-typed_param    ::= ident ":" type             (* a function type: parameters only *)
+typed_param_list ::= typed_param ("," typed_param)*
+typed_param    ::= ident ":" type             (* a function type and `for`: parameters only *)
 
 type_def       ::= "type" ident ":=" (record_type | function_type)
 type           ::= type_keyword
                 |  ident                      (* a `type` alias *)
                 |  record_type
                 |  function_type              (* §15.2 *)
+                |  "for"                      (* the comprehension type, §15.2 *)
 record_type    ::= "{" member_decl ("," member_decl)* ","? "}"
 member_decl    ::= ident ":" type
 function_type  ::= "fn" "(" type ("," type)* ")" "->" type
+                |  "fn" "(" "..." ")" "->" type    (* variadic *)
 
 pragma         ::= "pragma" ident
 ```

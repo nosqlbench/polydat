@@ -1,0 +1,49 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// late_constants.polydat — constants fixed when the kernel is
+// initialized (polydat_grammar.md §8, "Known when the kernel is
+// initialized"; evaluation_model.md "Const Binding Contract"). A node's
+// constant parameter, `shuffle`'s `size` or `hash_range`'s `max`, takes
+// a value fixed for the kernel's life: a literal, a `const` known when
+// the program is built, or one known only when the kernel is
+// initialized, a `const` that captures an extern, or a `for` element.
+// One program serves every value: the node's state (the LFSR's
+// polynomial, a bound) is derived from the value at initialization, and
+// nothing is compiled then.
+//
+// Run it with the extern's default, or set it before initialization
+// with `name=value`:
+//
+//     polydat run examples/late_constants.polydat --emit jsonl
+//     polydat run examples/late_constants.polydat --emit jsonl length=4096
+//
+// The run traverses the `for` sweep, one activation for each `len`, 16
+// and then 64, and an activation with no cursor runs one cycle
+// (for_traversal.md §3.4), cycle 0. `p` permutes `[0, len)` with the
+// state for its own length, and `b` buckets the cycle by `half`, the
+// root's const, which is 500 by default and 2048 with `length=4096`.
+// The default answers `{"p":8,"b":35}` and `{"p":62,"b":35}`, and
+// `length=4096` gives `b` 1455.
+//
+// A per-cycle value is refused where a constant is taken, naming what
+// changes: `shuffle(cycle, size: cycle)` is ``shuffle: size takes a
+// value fixed for the kernel's life; `cycle` reads the input `cycle`,
+// which changes every cycle``.
+
+input cycle: u64
+extern length: u64 = 1000
+
+// The const captures the extern's value when the kernel is
+// initialized, and feeds the constant parameters from it.
+const n := length
+const half := n / 2
+lfsr := shuffle(cycle, size: n)
+bucket := hash_range(cycle, n)
+
+// Each element of the sweep is a constant of its own activation, and
+// the body reads the root's const as the value it took.
+for len in 16, 64 {
+    p := shuffle(cycle, size: len)
+    b := hash_range(cycle, half)
+}

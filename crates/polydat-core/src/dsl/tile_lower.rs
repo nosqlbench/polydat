@@ -725,6 +725,7 @@ impl TileLowering {
                     // one that names nothing here is left to the
                     // evaluator, which reads it as None.
                     let mut generators = Vec::new();
+                    let mut placeholder_reads: Vec<String> = Vec::new();
                     for ScopeClause {
                         ordinal,
                         expr: expr_text,
@@ -734,13 +735,22 @@ impl TileLowering {
                         if placeholder && scope_wire_type(asm, &expr_text).is_none() {
                             continue;
                         }
+                        // A source with `{name}` placeholders in it
+                        // (`0..{n}`) is comprehension text, as in a
+                        // `for`: the evaluator reads each name from the
+                        // scope, so each reaches the render node as an
+                        // input it reads by name.
                         if expr_text.contains('{') {
-                            return Err(format!(
-                                "{}: projection `for {}`: generator `{expr_text}` uses a `{{name}}` placeholder; \
-                                 in a tile the generator is an expression over the scope's wires, so name the wire directly",
-                                self.shown,
-                                source.to_text()
-                            ));
+                            let elements = comprehension.coordinate_names();
+                            for leaf in placeholder_names(&expr_text) {
+                                if !elements.contains(&leaf)
+                                    && scope_wire_type(asm, &leaf).is_some()
+                                    && !placeholder_reads.contains(&leaf)
+                                {
+                                    placeholder_reads.push(leaf);
+                                }
+                            }
+                            continue;
                         }
                         let expr = super::tile::parse_hole_expr(&expr_text).map_err(|e| {
                             format!(
@@ -770,7 +780,13 @@ impl TileLowering {
                     // reach the render node as inputs and the
                     // comprehension reads them by name, as a `for`
                     // captures them when it opens.
-                    let reads = composed_reads(compiler, asm, &comprehension)
+                    let mut read_names = composed_reads(compiler, asm, &comprehension);
+                    for name in placeholder_reads {
+                        if !read_names.contains(&name) {
+                            read_names.push(name);
+                        }
+                    }
+                    let reads = read_names
                         .into_iter()
                         .map(|name| ScopeRead {
                             input: self.push_input(name.clone()),

@@ -18,7 +18,9 @@ use polydat::dsl::parse_polydat;
 use polydat::dsl::transform::declared_wires;
 
 /// The compiler's answer for the root scope: the outputs a program
-/// declares, less the inputs it declares and the compiler's own.
+/// declares, less the inputs it declares and the compiler's own, whose
+/// names carry `__` (an adapter, the record a member is read from,
+/// `m__anon_0.mean`).
 fn compiled_root_names(src: &str) -> Vec<String> {
     let kernel = compile_interpreter(src, &CompileOptions::default()).expect("it compiles");
     let program = kernel.program();
@@ -26,7 +28,7 @@ fn compiled_root_names(src: &str) -> Vec<String> {
     program
         .own_output_names()
         .into_iter()
-        .filter(|n| !n.starts_with("__") && !inputs.iter().any(|i| i == n))
+        .filter(|n| !n.contains("__") && !inputs.iter().any(|i| i == n))
         .map(str::to_string)
         .collect()
 }
@@ -62,6 +64,44 @@ fn the_root_scope_reads_the_same_from_source_as_from_the_compiler() {
         "a producer binding",
         "input cycle: u64\nsweep := for k in 1..4\nn := hash(cycle)\n",
     );
+}
+
+/// A record binding binds its members, whichever module answers the
+/// record: one of the program's own, or one of the standard library's,
+/// which the compile resolves only where it meets it, directly, as a
+/// `fold`'s starting accumulator, as an `if`'s branch, or under a
+/// member read.
+#[test]
+fn a_record_binding_reads_its_members_from_a_library_module() {
+    check(
+        "a module of the program's own",
+        "input cycle: u64\npair(a: u64, b: u64) -> (a: u64, b: u64) := {\n    a := a\n    b := b\n}\n\
+         p := pair(cycle, 2)\n",
+    );
+    check(
+        "a standard library module",
+        "input cycle: u64\nw := welford_init()\n",
+    );
+    check(
+        "a member of a standard library module's record",
+        "input cycle: u64\nm := welford_init().mean\n",
+    );
+    check(
+        "a standard library module over another's record",
+        "input cycle: u64\nw := welford_step(welford_init(), 2.0)\n",
+    );
+    check(
+        "a fold from a standard library accumulator",
+        "input cycle: u64\nw := fold(for i in 0..4, welford_step, welford_init(), map: to_f64(_))\n",
+    );
+    check(
+        "an if over standard library records",
+        "input cycle: u64\nw := if(cycle > 1, welford_init(), welford(1, 2.0, 0.0))\n",
+    );
+    let declared = declared_wires(
+        &parse_polydat("input cycle: u64\nw := welford_init()\n").expect("it parses"),
+    );
+    assert_eq!(declared.root.names, ["w.n", "w.mean", "w.m2"]);
 }
 
 /// A traversal body's wires include the element names its source
@@ -103,8 +143,9 @@ fn a_traversal_body_reads_its_element_names() {
 }
 
 /// The example programs the repository ships, which are the largest
-/// real ones available: every traversal body's wires must cover what
-/// the compiler resolves for it.
+/// real ones available: each compiles, its root scope reads the same
+/// from the source as from the compiler, and every traversal body's
+/// wires must cover what the compiler resolves for it.
 #[test]
 fn the_shipped_examples_agree() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
@@ -115,14 +156,37 @@ fn the_shipped_examples_agree() {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("readable");
-        let Ok(file) = parse_polydat(&src) else {
-            continue;
-        };
+        let file = parse_polydat(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let declared = declared_wires(&file);
-        let Ok(kernel) = compile_interpreter(&src, &CompileOptions::default()) else {
-            continue;
-        };
+        let kernel = compile_interpreter(&src, &CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let program = kernel.program();
+        // The root scope too: the names `run --emit` selects by default.
+        // A `const` captured at initialization has an input of its name,
+        // the fallback a binder fills, and is a binding all the same.
+        let inputs = program.input_names();
+        // The names are compared as a set: the compiler lists a
+        // `shared` record's cells where it makes them, and `run` emits
+        // in the source's order.
+        let mut root: Vec<&str> = program
+            .own_output_names()
+            .into_iter()
+            .filter(|n| {
+                !n.contains("__")
+                    && (!inputs.iter().any(|i| i == n)
+                        || polydat::kernel::Kernel::output_modifier(&kernel, n)
+                            .is_some_and(|m| m.is_const()))
+            })
+            .collect();
+        root.sort_unstable();
+        let mut source: Vec<&str> = declared.root.names.iter().map(String::as_str).collect();
+        source.sort_unstable();
+        assert_eq!(
+            source,
+            root,
+            "{}: the source's reading of the root scope and the compiler's disagree",
+            path.display()
+        );
         for (i, t) in program.traversals().iter().enumerate() {
             let body = &declared.traversal_bodies[i];
             for name in t.program.own_output_names() {
