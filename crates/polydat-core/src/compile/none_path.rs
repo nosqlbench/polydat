@@ -35,7 +35,7 @@
 //! closure or its native code.
 
 use crate::ast::{PolydatNode, PortType, ScratchBuf, SlotColor, SlotShape, Value};
-use crate::compile::fold::{carrier_bits, limbs_of, scratch_holds};
+use crate::compile::fold::{carrier_bits, limbs_of, write_held};
 
 /// Where one output port's value goes.
 #[derive(Clone, Copy)]
@@ -208,8 +208,7 @@ impl NonePath {
                     scatter[at] = limbs[0];
                     scatter[at + 1] = limbs[1];
                 }),
-                Home::Scratch(entry) => scratch_holds(&scratch[entry], ty, value).then(|| {
-                    scratch[entry].set_from_value(value);
+                Home::Scratch(entry) => write_held(&mut scratch[entry], ty, value).then(|| {
                     (scatter[at], scatter[at + 1]) = scratch[entry].ptr_len();
                 }),
             };

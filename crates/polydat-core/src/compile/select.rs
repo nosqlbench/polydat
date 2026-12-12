@@ -634,8 +634,15 @@ pub enum KernelError {
         node: String,
         /// The constant parameter.
         parameter: String,
-        /// The value the parameter took, `None` when it had none.
-        value: crate::ast::Value,
+        /// The value the parameter took, as the message shows it: a
+        /// number or `true`/`false` as written, a string quoted, `None`
+        /// when it had none, and `a <type>` for a value of another kind.
+        /// Text, not a [`Value`](crate::ast::Value): no kernel error holds a
+        /// `Value`, so handling one adds no drop of a `Value` to a host's
+        /// code. Where the drop of each value a host pulls is the only
+        /// one in its code, the compiler keeps it inline in the read
+        /// loop; a second one makes it a call at every pull.
+        value: String,
         /// Why the node refused it, in the words the refusal of the
         /// same literal at build uses.
         reason: String,
@@ -675,9 +682,8 @@ impl std::fmt::Display for KernelError {
                 reason,
             } => write!(
                 f,
-                "bad constant {node}: {reason} ({parameter} took {} when the kernel was \
-                 initialized)",
-                crate::kernel::late::shown(value)
+                "bad constant {node}: {reason} ({parameter} took {value} when the kernel was \
+                 initialized)"
             ),
         }
     }

@@ -1982,7 +1982,12 @@ macro_rules! shared_core_methods {
             Ok(())
         }
 
-        #[inline]
+        /// Start a new round. Inlined into every evaluation and every
+        /// pull that begins a round: it is a few stores and two checks,
+        /// and a call to it out of line costs as much as its body, which
+        /// `#[inline]` alone left to the inliner's budget for its callers
+        /// (`pull_at` grows with every lane its decode handles).
+        #[inline(always)]
         fn begin_epoch(&mut self) {
             if self.externs.cells_dirty() {
                 self.externs.refresh_cells(&mut self.buffer);

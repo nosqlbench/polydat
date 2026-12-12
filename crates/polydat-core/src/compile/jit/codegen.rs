@@ -479,6 +479,12 @@ impl Drop for JmpBufGuard {
 /// panic from inside `f()` that isn't a JIT violation still
 /// restores the outer slot correctly. Returns what `f` returns: where
 /// a segment's code left ([`NativeFn`]).
+///
+/// Kept out of line: inlined into the `catch_unwind` around it, the
+/// setjmp frame and the call through `f` grow the closure the unwinder
+/// calls, and a fallible cone on the interpreter paid about 20
+/// instructions per evaluation more than with this one call.
+#[inline(never)]
 pub(crate) fn invoke_with_catch<R, F: FnOnce() -> R>(f: F) -> R {
     use std::mem::MaybeUninit;
     let mut buf: MaybeUninit<JitJmpBuf> = MaybeUninit::uninit();

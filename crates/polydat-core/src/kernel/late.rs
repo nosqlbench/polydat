@@ -109,6 +109,20 @@ impl LateState {
         &self.sites
     }
 
+    /// The names of the inputs the program's late constants read
+    /// directly, each as often as a constant reads it; a `const` they
+    /// read is not followed to what it reads.
+    pub(crate) fn input_reads(&self) -> impl Iterator<Item = &str> {
+        self.sites
+            .iter()
+            .flat_map(|s| &s.sites)
+            .flat_map(|s| &s.reads)
+            .filter_map(|r| match r {
+                SiteRead::Input(name) => Some(name.as_str()),
+                SiteRead::Const(_) => None,
+            })
+    }
+
     /// The names of the inputs only initialization writes for the
     /// program's late nodes: each node's number, then its native
     /// constants.
@@ -213,7 +227,7 @@ fn site_values(
         let refused = |reason: String, value: Value| crate::KernelError::InitConstant {
             node: site.node.clone(),
             parameter: site.parameter.clone(),
-            value,
+            value: shown(&value),
             reason,
         };
         let value = match operands.as_slice() {

@@ -624,6 +624,11 @@ impl Compiler {
             wire_types.push(*ty);
         }
         let identity = format!("fold(for {})\n{src}", source.to_text());
+        let written: Vec<String> = names.iter().chain(&acc_inputs).cloned().collect();
+        let init_per_tuple = interpreted
+            .clone()
+            .as_interpreter()
+            .is_none_or(|p| crate::library::fold::FoldProgram::init_reads_tuple(&p, &written));
         let program = std::sync::Arc::new(crate::library::fold::FoldProgram {
             label,
             comprehension,
@@ -633,6 +638,7 @@ impl Compiler {
             acc_types: acc_leaves.iter().map(|(_, t)| *t).collect(),
             reads,
             cascade: cascade.iter().map(|(n, _)| n.clone()).collect(),
+            init_per_tuple,
             body: std::sync::Arc::new(body),
             interpreted,
             programs: std::sync::Mutex::new(std::collections::HashMap::new()),

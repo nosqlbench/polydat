@@ -415,6 +415,39 @@ fn a_fold_inside_a_module_calls_a_function_parameter() {
     }
 }
 
+/// A state constant in a fold's body that the tuple fixes takes each
+/// tuple's value, and one fixed by the enclosing scope takes its one
+/// value for every tuple: `size: i + 1` reads the element, so the body
+/// is initialized per tuple, and `size: m` reads a value the scope
+/// fixes, so it is initialized once per evaluation. Each answers what
+/// the calls with the values as literals answer.
+#[test]
+fn a_body_constant_the_tuple_fixes_takes_each_tuples_value() {
+    let src = "input cycle: u64\nextern n: u64 = 6\nconst m := n\n\
+               perm(i: u64) -> (p: u64) := {\n    p := shuffle(i, size: i + 1)\n}\n\
+               s := fold(for i in 0..{m}, u64_add(_, _), 0, map: perm)\n\
+               t := fold(for i in 0..{m}, u64_add(_, _), 0, map: shuffle(_, size: m))\n";
+    let literal = |i: u64, size: u64, engine: Engine| -> u64 {
+        let src = format!("input cycle: u64\nv := shuffle({i}, size: {size})\n");
+        match read(kernel(&src, engine).as_mut(), 0, &["v"])[0] {
+            Value::U64(v) => v,
+            ref other => panic!("{engine}: shuffle answered {other:?}"),
+        }
+    };
+    for engine in engines() {
+        let per_tuple: u64 = (0..6).map(|i| literal(i, i + 1, engine)).sum();
+        let mut k = kernel(src, engine);
+        for cycle in [0u64, 1] {
+            assert_eq!(
+                read(k.as_mut(), cycle, &["s", "t"]),
+                // `t` sums a permutation of [0, 6).
+                vec![Value::U64(per_tuple), Value::U64(15)],
+                "{engine}, cycle {cycle}"
+            );
+        }
+    }
+}
+
 /// A fold over a producer's name folds its tuples, a comprehension of
 /// several clauses folds their product in its order, and a map that
 /// answers a record hands the step a record.

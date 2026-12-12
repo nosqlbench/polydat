@@ -71,6 +71,13 @@ pub struct FoldProgram {
     /// The body inputs that take the enclosing scope's wires: the
     /// node's last inputs.
     pub(crate) cascade: Vec<String>,
+    /// Whether initializing the body reads a value a tuple writes: a
+    /// constant or a state constant of the body computed from an
+    /// element or the accumulator, which each tuple then fixes anew
+    /// ([`Self::init_reads_tuple`]). When it reads only the enclosing
+    /// scope's wires, which are the same for every tuple, the body is
+    /// initialized once per evaluation.
+    pub(crate) init_per_tuple: bool,
     /// The body as the parent compiled it, compiled per engine on use.
     pub(crate) body: Arc<crate::dsl::traversal::BodySource>,
     /// The body's program on the interpreter, built with the program
@@ -113,6 +120,31 @@ impl Lookup for FoldScope<'_> {
 }
 
 impl FoldProgram {
+    /// Whether initializing a kernel of `program`, the body's program
+    /// on the interpreter, reads one of `written`, the inputs each
+    /// tuple writes (its elements and the accumulator's members): a
+    /// state constant fixed at initialization that reads one, directly
+    /// or through a `const`, or a `const` whose expression depends on
+    /// one (polydat_grammar.md §8).
+    pub(crate) fn init_reads_tuple(
+        program: &crate::kernel::PolydatProgram,
+        written: &[String],
+    ) -> bool {
+        let inputs = program.input_names();
+        let writes = |index: usize| inputs.get(index).is_some_and(|n| written.contains(n));
+        let const_reads = program.const_inits().iter().any(|c| {
+            program
+                .output_map_lookup(&c.source)
+                .and_then(|&(node, _)| program.input_provenance.get(node))
+                .is_some_and(|prov| prov.iter_ones().any(writes))
+        });
+        let late_reads = program.late_state().is_some_and(|late| {
+            late.input_reads()
+                .any(|name| written.iter().any(|w| w == name))
+        });
+        const_reads || late_reads
+    }
+
     /// How many of the node's inputs start the accumulator.
     fn acc_len(&self) -> usize {
         self.acc_types.len()
@@ -206,11 +238,13 @@ impl FoldProgram {
                             .unwrap_or_else(|e| fail(name, e));
                     }
                 }
-                // A body with a constant, or with a state constant its
-                // tuple fixes, initializes for each tuple, as a tile's
-                // projection body does: each tuple is a binding of its
-                // own (polydat_grammar.md §8).
-                let reinit = crate::kernel::KernelInternals::late_state(kernel, SEAL).is_some()
+                // A body with a constant or a state constant initializes
+                // for each tuple when one reads a value the tuple writes,
+                // as a tile's projection body does: each tuple is a
+                // binding of its own (polydat_grammar.md §8). One that
+                // reads only the enclosing scope's wires, set above for
+                // every tuple, initializes once, at the first tuple.
+                let init = crate::kernel::KernelInternals::late_state(kernel, SEAL).is_some()
                     || !kernel.const_inits().is_empty();
                 let mut values: Vec<Value> = Vec::with_capacity(self.elements.len());
                 for position in 0..count {
@@ -231,7 +265,10 @@ impl FoldProgram {
                                 .unwrap_or_else(|e| fail(name, e));
                         }
                     }
-                    if reinit && let Err(e) = kernel.init() {
+                    if init
+                        && (position == 0 || self.init_per_tuple)
+                        && let Err(e) = kernel.init()
+                    {
                         panic!("{}: body: {e}", self.label);
                     }
                     for (slot, index) in out.iter_mut().zip(acc_out) {

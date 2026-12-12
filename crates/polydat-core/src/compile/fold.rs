@@ -444,3 +444,49 @@ pub(crate) fn scratch_holds(buf: &ScratchBuf, ty: PortType, value: &Value) -> bo
         _ => false,
     }
 }
+
+/// Write `value` into the scratch entry `buf`, which backs a
+/// by-reference port of type `ty`, when the entry holds it (as
+/// [`scratch_holds`] says): `false`, and the entry untouched, when it
+/// does not.
+///
+/// One match over the entry and the value both checks and writes, so
+/// a step evaluated over typed values (`none_path::NonePath`) makes one
+/// dispatch per output, not one to check and two more to write
+/// (`ScratchBuf::set_from_value`, then `set_vector`), each of which
+/// the inliner leaves out of line once enough carriers are listed.
+#[inline]
+pub(crate) fn write_held(buf: &mut ScratchBuf, ty: PortType, value: &Value) -> bool {
+    macro_rules! fill {
+        ($v:expr, $src:expr) => {{
+            $v.clear();
+            $v.extend_from_slice($src);
+        }};
+    }
+    match (buf, value) {
+        (_, Value::None) => return false,
+        (ScratchBuf::Str(v), Value::Str(s)) => fill!(v, s.as_bytes()),
+        (ScratchBuf::Bytes(v), Value::Bytes(b)) => fill!(v, b),
+        (ScratchBuf::F32(v), Value::VecF32(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::F64(v), Value::VecF64(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::F16(v), Value::VecF16(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::I8(v), Value::VecI8(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::I16(v), Value::VecI16(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::I32(v), Value::VecI32(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::I64(v), Value::VecI64(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::U64(v), Value::VecU64(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::Bool(v), Value::VecBool(s)) => fill!(v, s.as_slice()),
+        (ScratchBuf::VecStr(v), Value::VecStr(s)) => {
+            v.clear();
+            v.extend(s.iter().cloned());
+        }
+        (entry @ ScratchBuf::Value(_), value) => {
+            if !scratch_holds(entry, ty, value) {
+                return false;
+            }
+            entry.set_value(value.clone());
+        }
+        _ => return false,
+    }
+    true
+}

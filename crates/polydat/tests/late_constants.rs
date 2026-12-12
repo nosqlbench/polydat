@@ -152,7 +152,7 @@ fn a_refused_value_fails_initialization_in_the_literals_words() {
             }) => {
                 assert_eq!(node, "shuffle", "{engine}");
                 assert_eq!(parameter, "size", "{engine}");
-                assert_eq!(value, Value::U64(0), "{engine}");
+                assert_eq!(value, "0", "{engine}");
                 assert!(
                     reason.starts_with("size must be at least 1"),
                     "{engine}: {reason}"

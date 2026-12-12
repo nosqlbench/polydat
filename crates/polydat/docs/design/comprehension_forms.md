@@ -2351,7 +2351,14 @@ refuses it, as a tile's projection body falls back, in one body kernel
 per program and engine that the evaluating state keeps. Per tuple the
 fold puts the tuple's values and the accumulator on the body's inputs
 and reads the new accumulator from its outputs: the tile renderer's
-repeat loop, with the text sink replaced by the accumulator.
+repeat loop, with the text sink replaced by the accumulator. A body
+with a `const` or a state constant fixed at initialization
+(polydat_grammar.md §8) is initialized once per evaluation, at its
+first tuple, when what initialization reads is the enclosing scope's
+(a filled argument's wire, the same for every tuple), and at every
+tuple when it reads a tuple's element or the accumulator (`size: i +
+1` in a map over `i`), which each tuple fixes anew. The build decides
+which from the body program's graph (`FoldProgram::init_reads_tuple`).
 
 `fold` is pure. It runs again only when an input it reads changes: the
 starting accumulator, a name the comprehension reads, or a wire a

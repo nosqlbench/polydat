@@ -153,7 +153,7 @@ impl LateMemo {
             crate::KernelError::InitConstant {
                 node: func.clone(),
                 parameter: parameter.to_string(),
-                value: value.clone(),
+                value: crate::kernel::late::shown(value),
                 reason: reason.strip_prefix(&prefix).unwrap_or(&reason).to_string(),
             }
         };
