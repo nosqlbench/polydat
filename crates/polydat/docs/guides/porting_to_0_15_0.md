@@ -108,7 +108,7 @@ The release makes one thing true that a host builds on:
 | `PolydatNode` gained `compiled_u64_maybe`, `None` by default: the u64 closure of a node that may answer `None`, `ast::CompiledU64MaybeOp`, which returns `false`, having written nothing, for a `None`. The closure tier and native's closure steps run it in place of the slot kit, which carries scratch it does not need. A `#[polydat_node]` whose body returns `Option` of a carrier over carrier arguments gets one, so a division by a wire costs on the closure tier what it did in 0.14.0 but for the test of the answer | nothing; a hand-written node that may answer `None` over carriers can implement it | return `Option<u64>` (or another carrier) from a `#[polydat_node]` |
 | `numeric::round_numbers::floor_fibonacci_val` returns `Option<f64>`, `None` below 1, where it returned `0.0`; `numeric::round_numbers` gained the twelve selectors (`floor_base10` to `closest_binomial`), each `Option<f64>`, the one copy the nodes and native code run | a host that called `floor_fibonacci_val` | handle the `None` |
 | The `FuncSig` of `min` and `max` has no `identity` and `Arity::VariadicWires { min_wires: 1 }`, where they declared `u64::MAX` and `0` and a minimum of 0 | a host that read their identity | nothing: neither has an answer for no values |
-| `NotNative` gained `AnswersNone` ([engines.md](../design/engines.md) §3.3): a node that declares `may_answer_none` and has no kit that can say `None`. No library node is one. The enum is `#[non_exhaustive]` | nothing | give the node a `CompiledSlotKit::may_answer_none` kit, which places it in native code |
+| `NotNative` gained `AnswersNone` ([engines.md](../design/engines.md) §3.3): a node that declares `may_answer_none` and has no kit that can say `None`. `stability_profile`, whose `settled_*` members may be `None` alone, is the one library node that is one. The enum is `#[non_exhaustive]` | nothing | give the node a `CompiledSlotKit::may_answer_none` kit, which places it in native code |
 | A reference to an input or an output is its kernel's, by type ([engines.md](../design/engines.md) §3.5). `Kernel::put(CoordinateRef, u64)`, `Kernel::put_register(RegisterCoordinateRef, Bits128)`, `Kernel::set(ExternRef, Value)`, `Kernel::assign(&[Assignment])` and `Kernel::read(OutputRef)` are removed, with `Assignment` and the `to` methods of `CoordinateRef`, `RegisterCoordinateRef` and `ExternRef`. A reference describes an input or an output (`index`, `slot`, `lanes`, `port_type`) and writes or reads nothing by itself; an `Assigner` or an `Accessor` writes and reads through the references it resolves on the kernel it holds. Through 0.14.0 a reference resolved on a kernel of one program and used on a kernel of another wrote or read whatever was at its position there (Part 2) | a host that resolves a reference with `coordinate`, `register_coordinate`, `extern_ref` or `output` and writes or reads through the kernel | bind the inputs once and write through the binding: `kernel.put(cycle, v)` is `let mut drive = Assigner::bind(kernel.as_mut(), &["cycle"], &["packet"], &["region"])?;` then `drive.put_at(0, v)`; `put_register(packet, w)` is `drive.put_register_at(0, w)`; `set(region, value)` is `drive.set_at(0, value)?`; `assign(&[…])` is `drive.put(&[…])`, `drive.put_registers(&[…])` and `drive.set([…])?`. `kernel.read(output)` is `Accessor::bind(kernel.as_mut(), &["label"])?` then `read_at(0)`, or `pull_into` for the set. A host that kept a reference beside its kernel in a struct keeps an owned binding there instead (`Assigner<Box<dyn Kernel>>`, below) |
 | `Assigner<'k>` and `Accessor<'k>` are `Assigner<K>` and `Accessor<K>`, generic over how they hold the kernel (`kernel::HeldKernel`, sealed): `&mut dyn Kernel`, as before, or `Box<dyn Kernel>`, which the binding owns and `into_kernel` gives back. Both gained `fork()`, the binding on a fork of its kernel, and `into_kernel()`. `Assigner::put_at` and `put_register_at` are the single puts `Kernel::put` and `Kernel::put_register` made, with the same meaning | a type written `Assigner<'k>` or `Accessor<'k>`; a `&mut dyn Kernel` variable given to `bind` and used after it, which a generic parameter takes by move rather than reborrowing | write `Assigner<&'k mut dyn Kernel>` or `Assigner<Box<dyn Kernel>>`; give `bind` `&mut *kernel`, or `kernel.as_mut()` for a box |
 | `PolydatKernel::put` and `PolydatKernel::put_register`, the interpreter kernel's own single puts, are no longer public | a host that put a coordinate on the concrete interpreter kernel | bind an `Assigner` on it (`&mut kernel as &mut dyn Kernel`) |
@@ -495,8 +495,76 @@ The release makes one thing true that a host builds on:
   function parameter with the wrong number or types of arguments, and
   recursion through function parameters are each refused, naming what
   they refuse.
+- **`stability_profile`** (issue #2,
+  [library_catalog.md](../design/library_catalog.md), "Stability over
+  several scales"). `stability_profile(samples, scales, unit =
+  "elements", timestamps = [], buckets = 0, reducer = "mean", margin =
+  0.05, min_samples = 4, floor = 1.0)` answers a record of lists aligned
+  with `scales` (`n`, `covered`, `center`, `mean`, `stddev`, `cv`,
+  `mad_rel`, `min`, `max`, `range_rel`, `slope_rel`, `drift_rel`,
+  `stable`) and `settled_scale` and `settled_value`, the smallest stable
+  scale and its center, `None` when no scale is stable. A scale is a
+  trailing window in samples or in milliseconds, its statistics taken
+  over the raw samples or over `buckets` equal sub-windows each reduced
+  by a built-in reducer (`mean`, `median`, `sum`, `count`, `min`, `max`,
+  `rate`, `pNN`, `pNN.N`), an empty bucket skipped. `stable[i]` holds
+  when `n[i] >= min_samples`, `cv[i] <= margin` and `|drift_rel[i]| <=
+  margin`. It is a pure function of the host's window, linear in it per
+  scale, with the median, the MAD and the quantiles by selection. A
+  constant with no answer is refused when the program is built (an
+  unknown unit or reducer, `rate` with elements, scales empty, not
+  ascending or not above 0, an element scale below `buckets`, with `ms`
+  timestamps missing, out of order or not one per sample), and a
+  computed one with no answer makes every member `None`. It differs
+  from the issue where polydat's conventions decide: `settled_scale` and
+  `settled_value` are `None` rather than `0` and NaN, a bad constant is
+  a build refusal rather than a warning, and the node keeps no state.
+  The issue's `vec_u64` lists are `vec_i64` and its `stable` is a
+  `vec_i8` of `0` and `1`, since polydat has neither a `vec_u64` nor a
+  `vec_bool` list carrier (Part 4). It runs over typed values on every
+  engine that keeps a `None` (its `settled_*` members may be `None`
+  alone), and on pure native, which keeps none, it fails by name where
+  no scale settles.
+- **A wire parameter with a default.** `#[polydat_node]` takes
+  `#[poly_default(<literal>)]` on a wire argument, a number, a string,
+  `true`/`false` or a list of them (`[]`): a call that leaves the wire
+  out compiles the literal in its place, wherever the wire is among the
+  parameters (`stability_profile`'s `timestamps`). The default is
+  `ParamSpec::wire_default`, which `ParamSpec::with_wire_default` sets
+  for a hand-made signature. Through 0.14.0 the attribute on a wire was
+  refused; a default that is not such a literal still is.
+- **A node's rule over the inputs the build knows.**
+  `PolydatNode::check_constant_inputs` (`#[polydat_node(constant_inputs
+  = path)]`) refuses a call whose compile-time constant wire inputs,
+  with the node's constants, have no answer, as a port constraint does
+  for one port ([graph_compiler.md](../design/graph_compiler.md) §2.3),
+  in the same words, `port 'scales' of '<node>' (stability_profile)
+  must be ascending, but its source is the constant [8,4]: the call has
+  no answer for any input`, on every engine and in every scope. The refusal
+  is `ast::ConstantInputRefusal`. It defaults to refusing nothing.
+- **A tuple member that may be `None` alone.** A `#[polydat_node]`
+  tuple may have `Option<T>` members over one-slot carriers, each `None`
+  on its own output. The node declares `may_answer_none`, its kit says
+  no `None`, so the interpreter, the closure tier and native evaluate it
+  over typed values, and the kit fails by the node's name on pure native
+  where a member is `None`.
 
 ## Part 4: known issues
+
+- **`stability_profile` takes no function reducer yet.** Its `reducer`
+  is a built-in name; a `fn(vec_f64) -> f64` argument (a module or a
+  partial application, spec Part 6.2) is a follow-up.
+- **`stability_profile`'s lists are `vec_i64` and `vec_i8`.** polydat
+  has no `vec_u64` or `vec_bool` list carrier, so `scales`, `n` and
+  `covered` are `vec_i64`, and `stable` is a `vec_i8` of `0` and `1`
+  where the spec asks for `vec_bool`. A program reads a verdict with
+  `vec_at_i8(p.stable, i) == 1`. Adding the two carriers is a change to
+  the type system and every engine's list handling, not to this node.
+- **A refusal of a record-valued call names its node internally.** A
+  call with several outputs is a node the compiler names
+  (`__destruct_4`), so `port 'scales' of '__destruct_4'
+  (stability_profile) …` names it so, where a call with one output names
+  its binding.
 
 - **A constant fixed at initialization costs a little per cycle on the
   interpreter and the closure tier.** Native and pure native run a

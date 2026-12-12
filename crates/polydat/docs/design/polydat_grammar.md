@@ -1030,7 +1030,10 @@ constants are positional, so an optional parameter it leaves out before
 one it gives takes its default, where the parameter has a literal one:
 `shuffle(x, size: 1000)` leaves `feedback` at its default and is
 `shuffle(x, 0, 1000)`. An optional parameter with no literal default is
-left out only with every one after it. Each refusal is in one form:
+left out only with every one after it. A library node's wire may have a
+default too, a literal that a call leaving the wire out takes wherever
+the wire is: `stability_profile(xs, [10, 20])` leaves `timestamps` at
+`[]`. Each refusal is in one form:
 
 ```text
 to_f64(u, 2)               # `to_f64` takes 1 argument (`input`), and got 2

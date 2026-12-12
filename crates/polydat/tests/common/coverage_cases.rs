@@ -101,6 +101,10 @@ pub fn overrides(csv: &str, jsonl: &str, txt: &str) -> HashMap<&'static str, Str
             "input cycle: u64\nout := str_to_vec_f32(\"[1.5, 2.5]\")".into()),
         ("stability",
             "input cycle: u64\n(v, out) := stability(str_to_vec_f64(\"[5.0, 5.0, 5.0, 5.0]\"), 0.05, 2)".into()),
+        // A window that settles at every cycle, so pure native, which
+        // keeps no `None`, runs it too.
+        ("stability_profile",
+            "input cycle: u64\np := stability_profile(str_to_vec_f64(printf(\"[5.0, 5.0, 5.0, 5.0{}]\", mod(cycle, 2))), [2, 4], min_samples: 2)\nout := p.settled_value".into()),
         ("is_stable",
             "input cycle: u64\nout := is_stable(str_to_vec_f64(\"[5.0, 5.0, 5.0, 5.0]\"), 0.05, 2)".into()),
         ("thread_id", "input cycle: u64\nout := thread_id()".into()),

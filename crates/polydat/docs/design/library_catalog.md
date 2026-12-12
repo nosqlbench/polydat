@@ -330,6 +330,96 @@ steps: extract the unary value with `exactly_one_value`, then apply
 the body is a structural value wide enough to round-trip through
 the JSON representation.
 
+### Stability over several scales
+
+`stability(samples, margin, min_samples)` answers whether one window
+has settled, and its level. `stability_profile` characterizes a window
+at several scales in one evaluation (issue #2):
+
+```text
+stability_profile(samples: vec_f64, scales: vec_i64, unit: str = "elements",
+                  timestamps: vec_i64 = [], buckets: u64 = 0, reducer: str = "mean",
+                  margin: f64 = 0.05, min_samples: u64 = 4, floor: f64 = 1.0)
+  -> {n: vec_i64, covered: vec_i64, center: vec_f64, mean: vec_f64, stddev: vec_f64,
+      cv: vec_f64, mad_rel: vec_f64, min: vec_f64, max: vec_f64, range_rel: vec_f64,
+      slope_rel: vec_f64, drift_rel: vec_f64, stable: vec_i8,
+      settled_scale: u64, settled_value: f64}
+```
+
+Every list member is aligned with `scales`, position `i` describing
+`scales[i]`:
+
+- **Windows.** Each scale `S` is a trailing window of `samples`, oldest
+  first. With `unit = "elements"` it is the last `S` samples, or all of
+  them when there are fewer (`covered[i] < S` shows the shortfall).
+  With `unit = "ms"` it is the samples whose timestamp is in `(t_last -
+  S, t_last]`, `t_last` the newest; `timestamps` holds one per sample,
+  in non-decreasing order.
+- **Buckets.** With `buckets = B > 0` a window is split into `B` equal
+  sub-windows, runs of its samples or spans of its time, each reduced to
+  one value by `reducer`, and the statistics are taken over those
+  values; an empty bucket is skipped, so `n[i]` counts the buckets that
+  carried data. With `B = 0` they are taken over the samples, `n[i] =
+  covered[i]`. The reducers are `mean`, `median`, `sum`, `count`, `min`,
+  `max`, `rate` (a bucket's sum over its duration in milliseconds, `ms`
+  only), and the quantiles `pNN` and `pNN.N` from `p0` to `p100`, linear
+  between the two nearest ranks.
+- **Statistics.** With `d = max(|center|, floor)`: `center` is the
+  median, `mean`, `stddev` (population), `min` and `max`; `cv = stddev /
+  d`; `mad_rel` is the median absolute deviation from `center` over `d`;
+  `range_rel = (max - min) / d`; `slope_rel` is the least-squares slope
+  per sample or per millisecond (a bucket at its midpoint) over `d`; and
+  `drift_rel` is the mean of the last `⌊n/2⌋` values less the mean of
+  the first `⌊n/2⌋`, over `d`. One value has no slope and no drift: both
+  are 0.
+- **Verdict.** `stable[i]` is `1` when `n[i] >= min_samples`, `cv[i] <=
+  margin` and `|drift_rel[i]| <= margin`, each tested as a spread within
+  `margin · d` as `stability` tests it, and `0` otherwise: the drift
+  term keeps a slow ramp from passing on low dispersion alone.
+  `settled_scale` is the smallest stable scale and `settled_value` its
+  center, and both are `None` when no scale is stable, not `0` and NaN.
+  A host that needs the verdict alone reads `p.settled_scale > 0`, which
+  is `None` when nothing has settled.
+
+With one scale equal to the number of samples, no buckets and the drift
+ignored, `center` is `stability`'s `level` and the spread test is its
+`stable`.
+
+The node is a pure function of the window the host owns, as `stability`
+is: it keeps nothing between evaluations, and every member comes from
+one evaluation. The cost is linear in the window's length per scale per
+evaluation, the median, the MAD and the quantiles taken by selection.
+
+A constant argument with no answer is refused when the program is built:
+an unknown `unit` (`bad constant stability_profile: unit: unknown unit
+"bogus"; the units are "elements" and "ms"`) or `reducer`, `rate` with
+`elements`, a `margin` below 0, `min_samples` below 2, a `floor` that is
+not a positive finite number; and, through the node's rule over the
+inputs the build knows ("Parameter resolution and validation"), `scales`
+that are empty, not above 0 or not ascending, an element scale below
+`buckets`, and with `ms` timestamps that are missing (`port 'timestamps'
+of '<node>' (stability_profile) must be one timestamp per sample when
+unit is "ms", but its source is the constant []: the call has no answer
+for any input`), out of order, or not one per sample. A computed
+argument with no answer, and an empty window, make every member `None`.
+
+The example from the issue, per-second samples over the last 15 s to
+300 s in 6 buckets reduced by their mean:
+
+```text
+profile := stability_profile(xs, [15000, 30000, 60000, 120000, 300000], "ms", ts, 6, "mean", 0.10, 6)
+settled := profile.settled_scale > 0
+```
+
+Two departures from the issue are the type system's: `scales`, `n` and
+`covered` are `vec_i64`, and `stable` is a `vec_i8` of `0` and `1`,
+because polydat has no `vec_u64` or `vec_bool` list carrier. Its
+`settled_*` members may be `None` while the rest have values, which no
+compiled slot can say, so the node runs over typed values on every
+engine that keeps a `None` (`NotNative::AnswersNone`), and pure native
+fails by its name when no scale settles. A `reducer` that is a function
+(`fn(vec_f64) -> f64`) is not taken yet.
+
 ### Vector identity and facet ordinal lists
 
 `vec_eq_<t>(a, b)` exists for every vector carrier and for a list of
@@ -728,6 +818,22 @@ violation panics with `<assertion>: <error>`, where `<param>` reads
 `value` and `<assertion>` is the node's name, such as
 `assert_u64_range`.
 
+A rule that relates a wire to the node's constants, or two wires, is no
+one port's constraint. A node states it in
+`PolydatNode::check_constant_inputs` (`#[polydat_node(constant_inputs =
+<path>)]`, a `fn(&Node, &dyn Fn(usize) -> Option<Value>) -> Result<(),
+ConstantInputRefusal>`): once a node's wires are resolved, the
+assembler asks it of the node with the value of each wire input that is
+a compile-time constant, and refuses the call, on every engine and in
+every scope, in the words a port constraint's refusal uses: `port
+'<port>' of '<node>' (<function>) must be <what the refusal says>, but
+its source is the constant <value>: the call has no answer for any
+input`. A wire whose value is known only when the program runs is the
+node's to answer for, as `None` where it has no answer.
+`stability_profile` states its scales' order, its buckets against an
+element scale, and its timestamps against its unit and its samples so
+(below).
+
 <a id="partition-values"></a>
 ### Partition values
 
@@ -811,8 +917,20 @@ the kit plans):
 | `Config<T>` | A carrier declared a configuration wire (`WIRE_COST = Config`). |
 | `Resolved<R, T>` | A value supplied by the default resolver `R` (`FuncSig.default_resolver`, read from `Wire::RESOLVER`) when the workload names none: a `Str` wire into the port compiles to the resolver call ([Type System](type_system.md#source-string-resolution) §1.8). |
 
+A wire argument may declare `#[poly_default(<literal>)]`: a number, a
+string, `true` or `false`, or a list of them (`[]`). A call that leaves
+the wire out compiles the literal in its place, wherever the wire is
+among the parameters, so the node always has the wire
+(`ParamSpec::wire_default`); `stability_profile`'s `timestamps` is
+`#[poly_default([])] timestamps: &[i64]`. A default that is not such a
+literal is refused when the crate compiles.
+
 **Return shapes:** a single `T: Wire`; a tuple with
-`output_names(...)` naming each element; `Value` (polymorphic);
+`output_names(...)` naming each element, where a member `Option<T>` over
+a one-slot carrier is `None` on its own output alone (a node with one
+declares `may_answer_none`, and its kit says no `None`, so every engine
+that keeps one evaluates it over typed values and pure native fails by
+its name where a member is `None`); `Value` (polymorphic);
 `DynamicOutputs<T>` (one output port per element, the count fixed at
 construction from the node's one `Const<Vec<C>>` argument);
 `Result<T, E>` (a fallible body over const arguments
@@ -946,9 +1064,11 @@ Engines: `compiled_u64 = <path>`,
 `fn(&str, &[ConstArg]) -> Result<(), String>` the factory calls with
 the node's constant arguments after every per-parameter constraint has
 passed, for a rule that relates two of them — `n_of`'s `n <= m`, or
-`assert_in_range`'s `lo <= hi`. Per argument: `#[constraint(...)]` on a wire
-argument, `#[poly_default(...)]` on a const argument, and
-`#[poly_const(...)]` as above.
+`assert_in_range`'s `lo <= hi`; and `constant_inputs = <path>`, the
+node's rule over the wire inputs the build knows ("Parameter resolution
+and validation"). Per argument: `#[constraint(...)]` on a wire
+argument, `#[poly_default(...)]` on a const argument or, as a literal, on
+a wire argument, and `#[poly_const(...)]` as above.
 
 A rule over constants belongs in one of those two places rather than
 in the body. A body assertion runs only on the engines that run the

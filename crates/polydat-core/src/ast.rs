@@ -2636,6 +2636,32 @@ impl SimdVariant {
     }
 }
 
+/// Why a node refuses a call over wire inputs the build knows
+/// ([`PolydatNode::check_constant_inputs`]): the wire input whose
+/// constant breaks the node's rule, and what it must be. The assembler
+/// writes it in the words a port constraint's refusal uses,
+/// `port '<port>' of '<binding>' (<node>) must be <must_be>, but its
+/// source is the constant <value>: the call has no answer for any input`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConstantInputRefusal {
+    /// The wire input, by its position among the node's wire inputs.
+    pub input: usize,
+    /// What its value must be, as the sentence above reads it
+    /// (`ascending`, `one per sample (3) when unit is "ms"`).
+    pub must_be: String,
+}
+
+impl ConstantInputRefusal {
+    /// A refusal of wire input `input`, which must be `must_be`.
+    pub fn new(input: usize, must_be: impl Into<String>) -> Self {
+        Self {
+            input,
+            must_be: must_be.into(),
+        }
+    }
+}
+
 /// Runtime evaluation interface for a Polydat node.
 ///
 /// Every engine drives this trait: the interpreter through `eval`,
@@ -2736,9 +2762,36 @@ pub trait PolydatNode: Send + Sync {
     /// answers one.
     ///
     /// A `#[polydat_node]` whose body returns `Option<T>` declares it,
-    /// and its kit is a [`SlotOp::MayAnswerNone`] closure.
+    /// and its kit is a [`SlotOp::MayAnswerNone`] closure. One whose
+    /// tuple has an `Option<T>` member declares it too, and has no kit,
+    /// since a closure's `None` marks every output.
     fn may_answer_none(&self) -> bool {
         false
+    }
+
+    /// Refuse the call when the wire inputs the build knows have no
+    /// answer for any other input, as a constraint on one port does for
+    /// one value (graph_compiler.md §2.3), but for a rule a node states
+    /// over several of its inputs and its constants:
+    /// `stability_profile`'s scales must ascend, and its timestamps must
+    /// be one per sample when its unit is time.
+    ///
+    /// `constant(i)` is the value of wire input `i` when it is a
+    /// compile-time constant (a literal, a `const`, or a pure node over
+    /// them), and `None` when it is not known until the program runs.
+    /// The assembler asks this of every node once its wires are
+    /// resolved, on every engine and in every scope, and fails the build
+    /// with the refusal's text. A value not known at build is the node's
+    /// to answer for when it arrives, as `None` where it has no answer.
+    /// Default: nothing is refused.
+    ///
+    /// A `#[polydat_node]` states it with `constant_inputs = <path>`.
+    fn check_constant_inputs(
+        &self,
+        constant: &dyn Fn(usize) -> Option<Value>,
+    ) -> Result<(), ConstantInputRefusal> {
+        let _ = constant;
+        Ok(())
     }
 
     /// Return a compiled u64-only evaluation closure, if this node

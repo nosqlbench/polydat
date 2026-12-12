@@ -1,5 +1,5 @@
-error: #[poly_default(...)] only applies to const args (`Const<T>`); bare-type wire args don't have assembly-time defaults.
- --> tests/ui/fail/poly_default_on_wire_arg.rs:2:14
+error: a wire's #[poly_default(...)] is the value a call that leaves it out takes, so it is a literal a program writes: a number, a string, `true` or `false`, or a list of them (`[]`)
+ --> tests/ui/fail/poly_default_on_wire_arg.rs:2:29
   |
-2 | fn f(a: u64, #[poly_default(8u64)] size: u64) -> u64 { a + size }
-  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2 | fn f(a: u64, #[poly_default(SIZE)] size: u64) -> u64 { a + size }
+  |                             ^^^^

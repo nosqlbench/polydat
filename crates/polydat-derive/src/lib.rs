@@ -26,7 +26,9 @@
 //!   handles, and host `Ext` types. `Option<T>` marks an input that
 //!   may be unset; `Config<T>` marks a configuration-cost wire.
 //!   `#[constraint(Variant)]` attaches a `ConstConstraint` to a
-//!   wire input.
+//!   wire input. `#[poly_default(<literal>)]` (a number, a string,
+//!   `true`/`false`, or a list of them, `[]`) is the value a call that
+//!   leaves the wire out takes in its place (`ParamSpec::wire_default`).
 //! - **PolyWire** — a `Value` argument: any runtime type; the output
 //!   type of a `Value` return tracks the first PolyWire input. A
 //!   `Value` argument or `&[Value]` element that a `Value` return does
@@ -83,7 +85,9 @@
 //! form that says so (`compiled_u64_maybe`), which a compiled step runs
 //! with no scratch. `Option` of a tuple is a multi-output body that
 //! answers `None` on every output at once (a closure's `false` marks
-//! every output); `Result<T, E>` for a
+//! every output), and a tuple member `Option<T>` is `None` on its own
+//! output alone, which no compiled form can say, so such a node runs
+//! over typed values on every engine; `Result<T, E>` for a
 //! body that runs once at construction and caches its value; or a
 //! dynamic-output list over a `Const<Vec<C>>` argument.
 //!
@@ -100,6 +104,10 @@
 //! - `jit_constants = <path>` — `fn(&Node) -> Vec<u64>`.
 //! - `validate = <path>` — a node-level check the factory runs when
 //!   the node is built.
+//! - `constant_inputs = <path>` — `fn(&Node, &dyn Fn(usize) ->
+//!   Option<Value>) -> Result<(), ConstantInputRefusal>`, the node's
+//!   rule over the wire inputs the build knows
+//!   (`PolydatNode::check_constant_inputs`).
 //! - `decompose = <path>` — `fn(&Node) -> DecomposedGraph`, emitting
 //!   `impl FusedNode`.
 //! - `simd = "<node>"`, `simd_total` — an exact register-typed
@@ -205,6 +213,12 @@ struct NodeAttrs {
     /// Free-fn signature: `fn(&Node) -> Vec<u64>`. Macro emits
     /// `jit_constants(&self) -> <path>(self)`.
     jit_constants_override: Option<syn::ExprPath>,
+    /// `constant_inputs = <path>`: the node's rule over the wire
+    /// inputs the build knows. Free-fn signature: `fn(&Node, &dyn
+    /// Fn(usize) -> Option<Value>) -> Result<(), ConstantInputRefusal>`.
+    /// Macro emits `check_constant_inputs(&self, constant) ->
+    /// <path>(self, constant)`.
+    constant_inputs: Option<syn::ExprPath>,
     /// `state = <path>`: the node keeps state of its own per
     /// evaluating kernel state (axiom S3: storage belongs to the
     /// state, never to the shared node). The macro emits
@@ -307,6 +321,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
     let mut validate_fn: Option<syn::ExprPath> = None;
     let mut compiled_slot_override: Option<syn::ExprPath> = None;
     let mut jit_constants_override: Option<syn::ExprPath> = None;
+    let mut constant_inputs: Option<syn::ExprPath> = None;
     let mut decompose: Option<syn::ExprPath> = None;
     let mut purity: Option<syn::Expr> = None;
     let mut simd: Option<syn::LitStr> = None;
@@ -448,6 +463,17 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                         };
                         jit_constants_override = Some(p.clone());
                     }
+                    "constant_inputs" => {
+                        let syn::Expr::Path(p) = &nv.value else {
+                            return Err(syn::Error::new_spanned(
+                                &nv.value,
+                                "`constant_inputs` value must be a path to a free \
+                                 function with signature `fn(&Node, &dyn Fn(usize) -> \
+                                 Option<Value>) -> Result<(), ConstantInputRefusal>`.",
+                            ));
+                        };
+                        constant_inputs = Some(p.clone());
+                    }
                     "decompose" => {
                         let syn::Expr::Path(p) = &nv.value else {
                             return Err(syn::Error::new_spanned(
@@ -560,6 +586,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                                  `compiled_slot = <path>`, `state = <path>`, \
                                  `jit_constants = <path>`, `decompose = <path>`, \
                                  `simd = \"<node>\"`, `simd_total`. \
+                                 Validation: `validate = <path>`, `constant_inputs = <path>`. \
                                  Semantics: `purity = <Purity>`, `identity = <expr>`, \
                                  `commutativity = <Commutativity>`, `variadic_min = <int>`. \
                                  Shapes: `output_names(...)`, `same_type(...)`.",
@@ -636,6 +663,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
         compiled_slot_override,
         validate_fn,
         jit_constants_override,
+        constant_inputs,
         state,
         decompose,
         purity,
@@ -1176,6 +1204,13 @@ fn program_literal(e: &syn::Expr) -> Option<String> {
         syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
             program_literal(&u.expr).map(|v| format!("-{v}"))
         }
+        // A list, the default of a wire of a list type: `[]`, `[1, 2]`.
+        syn::Expr::Array(a) => a
+            .elems
+            .iter()
+            .map(program_literal)
+            .collect::<Option<Vec<_>>>()
+            .map(|elems| format!("[{}]", elems.join(", "))),
         syn::Expr::Group(g) => program_literal(&g.expr),
         syn::Expr::Paren(p) => program_literal(&p.expr),
         _ => None,
@@ -2245,12 +2280,18 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     match classify_type(&declared_ty) {
                         Some(shape) => ArgKind::Const(shape),
                         None => {
-                            if default_value.is_some() {
+                            // A wire's default is the program text a
+                            // call that leaves the wire out compiles
+                            // in its place, so it is a literal.
+                            if let Some(d) = &default_value
+                                && program_literal(d).is_none()
+                            {
                                 return Err(syn::Error::new_spanned(
-                                    pat_ty,
-                                    "#[poly_default(...)] only applies to const args \
-                                     (`Const<T>`); bare-type wire args don't have \
-                                     assembly-time defaults.",
+                                    d,
+                                    "a wire's #[poly_default(...)] is the value a call that \
+                                     leaves it out takes, so it is a literal a program writes: \
+                                     a number, a string, `true` or `false`, or a list of them \
+                                     (`[]`)",
                                 ));
                             }
                             ArgKind::Wire
@@ -2726,6 +2767,12 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                 Some(why) => quote!(polydat::dsl::registry::ConstKind::Build(#why)),
                 None => quote!(polydat::dsl::registry::ConstKind::State),
             };
+            // A wire with a default: the value a call that leaves it
+            // out takes, as program text.
+            let wire_default = match (&a.kind, a.default_value.as_ref().and_then(program_literal)) {
+                (ArgKind::Wire, Some(text)) => quote!(Some(#text)),
+                _ => quote!(None),
+            };
             // `ParamSpec` is `#[non_exhaustive]`, so the spec starts from
             // its constructor and each field the signature decides is
             // set on it.
@@ -2736,6 +2783,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
                     spec.example = #example;
                     spec.constraint = #constraint;
                     spec.const_kind = #const_kind;
+                    spec.wire_default = #wire_default;
                     spec
                 }
             })
@@ -2827,6 +2875,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         syn::Type::Tuple(t) => Some(t.elems.iter().cloned().collect()),
         _ => None,
     };
+    // A tuple member `Option<T>` is `None` on its own output alone,
+    // which no closure can say: the node declares `may_answer_none`, its
+    // kit says no `None` (so an engine that keeps one evaluates the node
+    // over typed values), and the kit fails by name where it would
+    // write one, on pure native.
+    let member_answers_none = tuple_ret_elems
+        .as_ref()
+        .is_some_and(|elems| elems.iter().any(is_option_arg));
 
     // Dynamic-output shape — detect `DynamicOutputs<T>`
     // return and locate the `Const<Vec<C>>` arg whose length
@@ -3912,6 +3968,12 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     #[derive(Clone, Copy)]
     enum SlotElem {
         Jit(JitType),
+        /// An `Option<T>` member over a one-slot carrier. A slot cannot
+        /// say that one output alone is `None`, so an engine that keeps
+        /// `None` evaluates such a node over typed values, and the kit,
+        /// which runs only where none is kept (pure native), fails by
+        /// the node's name when the member is `None`.
+        Maybe(JitType),
         Vec(&'static str),
         /// A `SliceArc<T>`, its elements copied into the scratch
         /// vector.
@@ -3929,17 +3991,17 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     }
     impl SlotElem {
         fn is_ref(self) -> bool {
-            !matches!(self, SlotElem::Jit(_))
+            !matches!(self, SlotElem::Jit(_) | SlotElem::Maybe(_))
         }
         fn width(self) -> usize {
             match self {
-                SlotElem::Jit(jt) => jt.width(),
+                SlotElem::Jit(jt) | SlotElem::Maybe(jt) => jt.width(),
                 _ => 2,
             }
         }
         fn scratch_elem(self) -> Option<TokenStream2> {
             let name = match self {
-                SlotElem::Jit(_) => return None,
+                SlotElem::Jit(_) | SlotElem::Maybe(_) => return None,
                 SlotElem::Vec(e) | SlotElem::VecShared(e) => e,
                 SlotElem::Str => "Str",
                 SlotElem::Bytes => "Bytes",
@@ -4016,6 +4078,15 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         }
     };
     let classify_elem = |ty: &Type| -> Option<SlotElem> {
+        // A member that may be `None` alone: a closure's `false` marks
+        // every output `None`, never one, so it is written as its value
+        // and fails where it is `None` (`SlotElem::Maybe`).
+        if is_option_arg(ty) {
+            return classify_option_return(ty)
+                .as_ref()
+                .and_then(wire_type_to_jit_type)
+                .map(SlotElem::Maybe);
+        }
         if classify_wrapper_wire(ty) == Some(WrapperWire::Json) {
             Some(SlotElem::Json)
         } else if classify_wrapper_wire(ty) == Some(WrapperWire::Handle) {
@@ -4163,6 +4234,20 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         let publish = publish(k, o);
         match e {
             SlotElem::Jit(jt) => jt.write_to_u64_buffer_at(o, value),
+            SlotElem::Maybe(jt) => {
+                let write = jt.write_to_u64_buffer_at(o, quote!(__member));
+                quote! {
+                    match #value {
+                        Some(__member) => { #write }
+                        None => panic!(
+                            "{} answered None on one of its outputs, and a compiled slot \
+                             cannot carry a `None` for one output alone: run this program \
+                             on an engine that keeps `None` (docs/design/engines.md §3.3)",
+                            #func_name_str,
+                        ),
+                    }
+                }
+            }
             SlotElem::Vec(elem) => {
                 let se = syn::Ident::new(elem, proc_macro2::Span::call_site());
                 quote! {
@@ -4651,7 +4736,26 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         // A body that may answer `None` gets a closure that says so: it
         // writes the value and returns `true`, or writes nothing and
         // returns `false` (`SlotOp::MayAnswerNone`).
-        let kit = if answers_none {
+        let kit = if answers_none && member_answers_none {
+            // `None` on every output, or on one member alone: the
+            // closure says neither (see `member_answers_none`).
+            quote! {
+                polydat::ast::CompiledSlotKit::new(__scratch, move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| {
+                    let mut __i: usize = 0;
+                    let mut __p: usize = 0;
+                    #( #arg_reads )*
+                    match Self::__polydat_body_opt( #( #arg_names ),* ) {
+                        Some(result) => { #write }
+                        None => panic!(
+                            "{} answered None on its outputs, and this compiled slot does \
+                             not carry a `None`: run this program on an engine that keeps \
+                             `None` (docs/design/engines.md §3.3)",
+                            #func_name_str,
+                        ),
+                    }
+                })
+            }
+        } else if answers_none {
             quote! {
                 polydat::ast::CompiledSlotKit::may_answer_none(__scratch, move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [polydat::ast::ScratchBuf]| -> bool {
                     let mut __i: usize = 0;
@@ -4748,6 +4852,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         })
         .collect();
 
+    // The lint allowances the function itself declares hold for the
+    // body it is written as (`#[allow(clippy::too_many_arguments)]` on a
+    // node with many parameters).
+    let body_allows: Vec<&syn::Attribute> = func
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident("allow"))
+        .collect();
     let body_fn_def: TokenStream2 = if is_fallible {
         // Fallible body. Body returns the
         // declared Result<T, E>; try_new runs it once at
@@ -4756,6 +4868,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #[inline(always)]
             #[allow(unused_variables)]
             #[allow(clippy::ptr_arg)]
+            #( #body_allows )*
             fn __polydat_body( #( #body_params ),* ) -> #declared_ret_ty #block
         }
     } else if use_shared_body && answers_none {
@@ -4767,6 +4880,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #[inline(always)]
             #[allow(unused_variables)]
             #[allow(clippy::ptr_arg)]
+            #( #body_allows )*
             fn __polydat_body_opt( #( #body_params ),* ) -> Option<#ret_ty> #block
         }
     } else if use_shared_body {
@@ -4774,6 +4888,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #[inline(always)]
             #[allow(unused_variables)]
             #[allow(clippy::ptr_arg)]
+            #( #body_allows )*
             fn __polydat_body( #( #body_params ),* ) -> #ret_ty #block
         }
     } else {
@@ -5132,6 +5247,19 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     //       built from const fields in declaration order,
     //       bit-reinterpreting f64 and 0/1-encoding bool.
     //   (c) Otherwise → don't override the trait default.
+    // `constant_inputs = <path>`: the node's rule over the wire inputs
+    // the build knows.
+    let constant_inputs_impl: TokenStream2 = match &attrs.constant_inputs {
+        Some(path) => quote! {
+            fn check_constant_inputs(
+                &self,
+                constant: &dyn Fn(usize) -> Option<polydat::ast::Value>,
+            ) -> Result<(), polydat::ast::ConstantInputRefusal> {
+                #path(self, constant)
+            }
+        },
+        None => quote!(),
+    };
     let jit_constants_impl: TokenStream2 = if let Some(path) = &attrs.jit_constants_override {
         quote! {
             fn jit_constants(&self) -> Vec<u64> {
@@ -5310,8 +5438,9 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         quote!()
     };
     // A body returning `Option<T>` may answer `None` for inputs that
-    // all have a value.
-    let answers_none_impl: TokenStream2 = if answers_none {
+    // all have a value, and so may one whose tuple has an `Option<T>`
+    // member, which is `None` on that output alone.
+    let answers_none_impl: TokenStream2 = if answers_none || member_answers_none {
         quote! {
             fn may_answer_none(&self) -> bool { true }
         }
@@ -5539,6 +5668,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #compiled_u64_impl
             #compiled_slot_impl
             #jit_constants_impl
+            #constant_inputs_impl
             #purity_impl
             #simd_variant_impl
             #accepts_none_impl

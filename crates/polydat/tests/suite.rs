@@ -201,6 +201,8 @@ mod source_values;
 mod spec_section_11_worked_examples;
 #[path = "spec_surface_parity.rs"]
 mod spec_surface_parity;
+#[path = "stability_profile.rs"]
+mod stability_profile;
 #[path = "stdlib_modules.rs"]
 mod stdlib_modules;
 #[path = "string_lists.rs"]

@@ -315,8 +315,11 @@ impl Compiler {
                 .map(|p| super::call_args::Param {
                     name: p.name,
                     required: p.required,
-                    default: (p.slot_type.is_const() && !p.required && !p.example.is_empty())
-                        .then_some(p.example),
+                    default: if p.slot_type.is_const() {
+                        (!p.required && !p.example.is_empty()).then_some(p.example)
+                    } else {
+                        p.wire_default
+                    },
                 })
                 .collect();
             let matched = super::call_args::match_args(
@@ -386,7 +389,15 @@ impl Compiler {
                         None => PortType::Dyn,
                     },
                     (None, Some(e)) => super::binding::infer_expr_type(e, asm, self),
-                    (None, None) => continue,
+                    // A wire left out takes its default, of its own type.
+                    (None, None) => match spec.wire_default {
+                        Some(text) => {
+                            let default = super::lexer::lex(text)
+                                .and_then(super::parser::parse_expression)?;
+                            super::binding::infer_expr_type(&default, asm, self)
+                        }
+                        None => continue,
+                    },
                 };
                 wire_of[p] = Some(wire_types.len());
                 wire_types.push(ty);

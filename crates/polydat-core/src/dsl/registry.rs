@@ -813,6 +813,12 @@ pub struct ParamSpec {
     /// value the program's code is made from, which a late value is
     /// refused for when the program is built.
     pub const_kind: ConstKind,
+    /// For a wire parameter a call may leave out, the value it takes
+    /// then, as program text (`[]`, `0`): the call compiles it in the
+    /// wire's place, as if it had written it, so the node always has
+    /// the wire. `None` for a required wire and for every constant,
+    /// whose default is its [`Self::example`].
+    pub wire_default: Option<&'static str>,
 }
 
 /// What a constant parameter takes (polydat_grammar.md §8).
@@ -850,12 +856,22 @@ impl ParamSpec {
             },
             constraint: None,
             const_kind: ConstKind::State,
+            wire_default: None,
         }
     }
 
     /// A required wire parameter `name`.
     pub const fn wire(name: &'static str) -> Self {
         Self::new(name, SlotType::Wire)
+    }
+
+    /// The wire parameter, but one a call may leave out, taking
+    /// `default`, program text such as `[]`, in its place
+    /// ([`Self::wire_default`]).
+    pub const fn with_wire_default(mut self, default: &'static str) -> Self {
+        self.required = false;
+        self.wire_default = Some(default);
+        self
     }
 
     /// The parameter, but one a call may leave out: a constant with a

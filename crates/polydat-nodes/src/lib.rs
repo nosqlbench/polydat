@@ -43,6 +43,7 @@ pub mod register;
 pub mod round_numbers;
 pub mod sampling;
 pub mod stability;
+pub mod stability_profile;
 pub mod streamer;
 pub mod string;
 pub mod vector_math;

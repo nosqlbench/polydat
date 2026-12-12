@@ -233,7 +233,10 @@ impl Compiler {
     ///   ([`super::literal`]); a number outside the port's range is
     ///   refused. A list literal is a constant list, of the port's list
     ///   type where the port has one. A record is refused there, naming
-    ///   it and its members (type_system.md §8).
+    ///   it and its members (type_system.md §8). A wire the call leaves
+    ///   out takes its declared default
+    ///   ([`ParamSpec::wire_default`](registry::ParamSpec::wire_default)),
+    ///   compiled as if the call had written it.
     /// - the condition of a selection (`select`, `select_u64`, …) is
     ///   read for its truth when it is not an unsigned integer or a
     ///   `bool` ([`Self::compile_truth`]).
@@ -252,9 +255,13 @@ impl Compiler {
                 name: p.name,
                 required: p.required,
                 // An optional constant's example is its declared
-                // default, as program text (`ParamSpec::example`).
-                default: (p.slot_type.is_const() && !p.required && !p.example.is_empty())
-                    .then_some(p.example),
+                // default, as program text (`ParamSpec::example`); an
+                // optional wire's is its `wire_default`.
+                default: if p.slot_type.is_const() {
+                    (!p.required && !p.example.is_empty()).then_some(p.example)
+                } else {
+                    p.wire_default
+                },
             })
             .collect();
         let matched = super::call_args::match_args(
@@ -302,13 +309,17 @@ impl Compiler {
         };
         // A constant the call leaves out before one it gives takes its
         // default, compiled as if the call had written it, so every
-        // later constant keeps its position.
+        // later constant keeps its position. A wire the call leaves out
+        // takes its default wherever it is, since the node has the wire.
         let last_given = matched.iter().rposition(Option::is_some);
         let defaults: Vec<Option<Expr>> = params
             .iter()
             .enumerate()
             .map(|(i, p)| match (matched.get(i), p.default) {
-                (Some(None), Some(text)) if last_given.is_some_and(|last| last > i) => {
+                (Some(None), Some(text))
+                    if last_given.is_some_and(|last| last > i)
+                        || sig.params[i].slot_type.is_wire() =>
+                {
                     parse_default(p.name, text).map(Some)
                 }
                 _ => Ok(None),

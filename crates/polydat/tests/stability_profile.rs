@@ -1,0 +1,579 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+//! `stability_profile` on every engine and provenance mode (issue #2,
+//! library_catalog.md "Stability over several scales"): element and time
+//! windows, with and without buckets, every built-in reducer, the issue's
+//! acceptance series (steady, a step change, a slow ramp, empty time
+//! buckets), agreement with `stability`, `None` where there is no answer,
+//! and every refusal by its text.
+
+use polydat::ast::{SliceArc, Value};
+use polydat::dsl::compile::{CompileOptions, compile};
+use polydat::{Engine, JitMode, Provenance};
+
+/// Every engine that keeps a `None`, in every provenance mode it has:
+/// the interpreter with each cone mode, the closure tier in all four
+/// modes, native in all but push alone.
+fn engines_with_none() -> Vec<Engine> {
+    let mut all = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for provenance in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+    ] {
+        all.push(Engine::Closures(provenance));
+    }
+    if cfg!(feature = "jit") {
+        for provenance in [Provenance::Raw, Provenance::Pull, Provenance::PushPull] {
+            all.push(Engine::Native(provenance));
+        }
+    }
+    all
+}
+
+/// Pure native, in both its modes, where the build has it.
+fn pure_native() -> Vec<Engine> {
+    if cfg!(feature = "jit") {
+        vec![
+            Engine::PureNative(Provenance::Raw),
+            Engine::PureNative(Provenance::PushPull),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Every engine, pure native among them.
+fn every_engine() -> Vec<Engine> {
+    let mut all = engines_with_none();
+    all.extend(pure_native());
+    all
+}
+
+const MEMBERS: [&str; 15] = [
+    "n",
+    "covered",
+    "center",
+    "mean",
+    "stddev",
+    "cv",
+    "mad_rel",
+    "min",
+    "max",
+    "range_rel",
+    "slope_rel",
+    "drift_rel",
+    "stable",
+    "settled_scale",
+    "settled_value",
+];
+
+fn f64s(v: &[f64]) -> Value {
+    Value::VecF64(SliceArc::from_vec(v.to_vec()))
+}
+
+fn i64s(v: &[i64]) -> Value {
+    Value::VecI64(SliceArc::from_vec(v.to_vec()))
+}
+
+/// The program reading `p := stability_profile(<args>)` over the host's
+/// window `xs`, timestamps `ts` and scales `sc`.
+fn program(args: &str) -> String {
+    format!(
+        "extern xs: vec_f64\nextern ts: vec_i64\nextern sc: vec_i64\np := stability_profile({args})\n"
+    )
+}
+
+/// Every member of `p` on `engine`, for the window `xs` with timestamps
+/// `ts` and scales `sc`, in [`MEMBERS`] order.
+fn members(engine: Engine, args: &str, xs: &[f64], ts: &[i64], sc: &[i64]) -> Vec<Value> {
+    let src = program(args);
+    let mut k = compile(&src, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+    k.set_input("xs", f64s(xs)).unwrap();
+    k.set_input("ts", i64s(ts)).unwrap();
+    k.set_input("sc", i64s(sc)).unwrap();
+    MEMBERS.iter().map(|m| k.pull(&format!("p.{m}"))).collect()
+}
+
+/// The members on every engine that keeps a `None`, which all agree;
+/// pure native agrees too when no member is `None`.
+fn profile(args: &str, xs: &[f64], ts: &[i64], sc: &[i64]) -> Vec<Value> {
+    let mut engines = engines_with_none().into_iter();
+    let first = engines.next().expect("an engine");
+    let want = members(first, args, xs, ts, sc);
+    for engine in engines {
+        assert_eq!(
+            members(engine, args, xs, ts, sc),
+            want,
+            "{engine} against {first}: {args}"
+        );
+    }
+    if !want.contains(&Value::None) {
+        for engine in pure_native() {
+            assert_eq!(members(engine, args, xs, ts, sc), want, "{engine}: {args}");
+        }
+    }
+    want
+}
+
+fn member<'a>(p: &'a [Value], name: &str) -> &'a Value {
+    &p[MEMBERS.iter().position(|m| *m == name).expect("a member")]
+}
+
+fn f64_list(p: &[Value], name: &str) -> Vec<f64> {
+    match member(p, name) {
+        Value::VecF64(v) => v.as_slice().to_vec(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn i64_list(p: &[Value], name: &str) -> Vec<i64> {
+    match member(p, name) {
+        Value::VecI64(v) => v.as_slice().to_vec(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn stable(p: &[Value]) -> Vec<i8> {
+    match member(p, "stable") {
+        Value::VecI8(v) => v.as_slice().to_vec(),
+        other => panic!("stable: {other:?}"),
+    }
+}
+
+fn close(got: f64, want: f64) -> bool {
+    (got - want).abs() <= 1e-9 * want.abs().max(1.0)
+}
+
+/// A steady series is stable at every scale, so it settles at the
+/// smallest, at its level; every list is aligned with the scales.
+#[test]
+fn a_steady_series_settles_at_the_smallest_scale() {
+    let xs: Vec<f64> = (0..60)
+        .map(|i| 50.0 + if i % 2 == 0 { 0.1 } else { -0.1 })
+        .collect();
+    let p = profile("xs, sc", &xs, &[], &[10, 20, 60]);
+    assert_eq!(stable(&p), vec![1, 1, 1]);
+    assert_eq!(i64_list(&p, "n"), vec![10, 20, 60]);
+    assert_eq!(i64_list(&p, "covered"), vec![10, 20, 60]);
+    assert_eq!(*member(&p, "settled_scale"), Value::U64(10));
+    assert_eq!(*member(&p, "settled_value"), Value::F64(50.0));
+    for name in ["center", "mean"] {
+        assert!(f64_list(&p, name).iter().all(|&v| close(v, 50.0)), "{name}");
+    }
+    assert!(f64_list(&p, "stddev").iter().all(|&v| close(v, 0.1)));
+    assert!(f64_list(&p, "cv").iter().all(|&v| close(v, 0.1 / 50.0)));
+    assert!(
+        f64_list(&p, "range_rel")
+            .iter()
+            .all(|&v| close(v, 0.2 / 50.0))
+    );
+    assert!(f64_list(&p, "min").iter().all(|&v| close(v, 49.9)));
+    assert!(f64_list(&p, "max").iter().all(|&v| close(v, 50.1)));
+}
+
+/// A step change: the scales after the step are stable, the one that
+/// spans it is not, and the profile settles at the smallest.
+#[test]
+fn a_step_change_is_unstable_only_where_a_scale_spans_it() {
+    let xs: Vec<f64> = (0..40).map(|i| if i < 20 { 10.0 } else { 20.0 }).collect();
+    let p = profile("xs, sc", &xs, &[], &[10, 20, 40]);
+    assert_eq!(stable(&p), vec![1, 1, 0]);
+    assert_eq!(*member(&p, "settled_scale"), Value::U64(10));
+    assert_eq!(*member(&p, "settled_value"), Value::F64(20.0));
+    let drift = f64_list(&p, "drift_rel");
+    assert_eq!(drift[0], 0.0);
+    // Over all 40: the last half's mean less the first's, 10, over the
+    // center, 15.
+    assert!(close(drift[2], 10.0 / 15.0), "{drift:?}");
+    assert!(close(f64_list(&p, "range_rel")[2], 10.0 / 15.0));
+}
+
+/// A slow ramp has a low `cv` but drifts beyond the margin, so it is not
+/// stable; with the drift in the band it would be.
+#[test]
+fn a_slow_ramp_drifts_out_of_the_band() {
+    // 100 → 115 over 100 samples: stddev / center about 0.040, drift
+    // 7.5 / 107.5 about 0.070.
+    let xs: Vec<f64> = (0..100).map(|i| 100.0 + 15.0 * i as f64 / 99.0).collect();
+    let p = profile("xs, sc", &xs, &[], &[100]);
+    let cv = f64_list(&p, "cv")[0];
+    let drift = f64_list(&p, "drift_rel")[0];
+    assert!(cv <= 0.05, "cv {cv}");
+    assert!(drift > 0.05, "drift {drift}");
+    assert_eq!(stable(&p), vec![0]);
+    // The least-squares slope is the ramp's, per sample, over the center.
+    let slope = f64_list(&p, "slope_rel")[0];
+    assert!(close(slope, (15.0 / 99.0) / 107.5), "slope {slope}");
+    // Not settled: `None` on every engine that keeps one.
+    assert_eq!(*member(&p, "settled_scale"), Value::None);
+    assert_eq!(*member(&p, "settled_value"), Value::None);
+}
+
+/// Pure native keeps no `None`: reading a profile that has not settled
+/// fails there by name, and every other member answers as elsewhere.
+#[test]
+fn pure_native_refuses_an_unsettled_profile_by_name() {
+    let xs: Vec<f64> = (0..8).map(|i| i as f64 * 10.0).collect();
+    for engine in pure_native() {
+        let mut k = compile(
+            &program("xs, sc"),
+            &CompileOptions::default().engine(engine),
+        )
+        .unwrap();
+        k.set_input("xs", f64s(&xs)).unwrap();
+        k.set_input("ts", i64s(&[])).unwrap();
+        k.set_input("sc", i64s(&[8])).unwrap();
+        let failure =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("p.settled_scale")))
+                .expect_err("pure native cannot answer None");
+        let text = failure
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            text.contains("stability_profile answered None"),
+            "{engine}: {text}"
+        );
+    }
+}
+
+/// Fewer samples than a scale: the window is all of them, and `covered`
+/// shows the shortfall.
+#[test]
+fn a_short_window_shows_its_shortfall() {
+    let p = profile("xs, sc", &[3.0; 5], &[], &[4, 10]);
+    assert_eq!(i64_list(&p, "covered"), vec![4, 5]);
+    assert_eq!(i64_list(&p, "n"), vec![4, 5]);
+    assert_eq!(stable(&p), vec![1, 1]);
+}
+
+/// Time windows: the samples whose timestamp is in `(t_last - S,
+/// t_last]`.
+#[test]
+fn a_time_window_takes_the_samples_of_its_span() {
+    let ts: Vec<i64> = (1..=10).map(|i| i * 100).collect();
+    let xs: Vec<f64> = (1..=10).map(|i| i as f64).collect();
+    let p = profile("xs, sc, \"ms\", ts, min_samples: 2", &xs, &ts, &[250, 1000]);
+    // (750, 1000] holds 800, 900 and 1000.
+    assert_eq!(i64_list(&p, "covered"), vec![3, 10]);
+    assert_eq!(f64_list(&p, "center"), vec![9.0, 5.5]);
+    // Per millisecond: one per 100 ms.
+    assert!(close(f64_list(&p, "slope_rel")[0], 0.01 / 9.0));
+}
+
+/// A time window split into buckets skips the empty ones: `n` counts the
+/// buckets that carried data, `covered` the samples.
+#[test]
+fn empty_time_buckets_are_skipped() {
+    // Samples at 100..=1000 and 2100..=3000 every 100 ms: of the six
+    // 500 ms buckets of (0, 3000], the third and the fourth are empty.
+    let ts: Vec<i64> = (1..=10).chain(21..=30).map(|i| i * 100).collect();
+    let xs = vec![7.0; ts.len()];
+    let p = profile("xs, sc, \"ms\", ts, 6, \"mean\", 0.1, 4", &xs, &ts, &[3000]);
+    assert_eq!(i64_list(&p, "covered"), vec![20]);
+    assert_eq!(i64_list(&p, "n"), vec![4]);
+    assert_eq!(stable(&p), vec![1]);
+    assert_eq!(*member(&p, "settled_value"), Value::F64(7.0));
+    // Count reduces each bucket to its size: 5 samples in each.
+    let p = profile(
+        "xs, sc, \"ms\", ts, 6, \"count\", 0.1, 4",
+        &xs,
+        &ts,
+        &[3000],
+    );
+    assert_eq!(f64_list(&p, "mean"), vec![5.0]);
+}
+
+/// Every built-in reducer, over two element buckets of known values;
+/// the members are then the statistics of the two reduced values.
+#[test]
+fn every_reducer_reduces_each_bucket() {
+    let xs = [1.0, 2.0, 3.0, 10.0, 10.0, 20.0, 30.0, 100.0];
+    let ts: Vec<i64> = (1..=8).collect();
+    let cases: [(&str, f64, f64); 10] = [
+        ("mean", 4.0, 40.0),
+        ("median", 2.5, 25.0),
+        ("sum", 16.0, 160.0),
+        ("count", 4.0, 4.0),
+        ("min", 1.0, 10.0),
+        ("max", 10.0, 100.0),
+        ("p50", 2.5, 25.0),
+        ("p0", 1.0, 10.0),
+        ("p100", 10.0, 100.0),
+        ("p99.9", 3.0 + 0.997 * 7.0, 30.0 + 0.997 * 70.0),
+    ];
+    for (reducer, a, b) in cases {
+        let args = format!("xs, sc, buckets: 2, reducer: \"{reducer}\", min_samples: 2");
+        let p = profile(&args, &xs, &ts, &[8]);
+        assert_eq!(i64_list(&p, "n"), vec![2], "{reducer}");
+        let (lo, hi) = (f64_list(&p, "min")[0], f64_list(&p, "max")[0]);
+        assert!(
+            close(lo, a.min(b)) && close(hi, a.max(b)),
+            "{reducer}: {lo} {hi}"
+        );
+        assert!(close(f64_list(&p, "mean")[0], (a + b) / 2.0), "{reducer}");
+    }
+    // `rate` is a bucket's sum over its duration: (0, 4] and (4, 8] ms.
+    let p = profile(
+        "xs, sc, \"ms\", ts, 2, \"rate\", min_samples: 2",
+        &xs,
+        &ts,
+        &[8],
+    );
+    assert_eq!(f64_list(&p, "min"), vec![4.0]);
+    assert_eq!(f64_list(&p, "max"), vec![40.0]);
+}
+
+/// Element buckets are equal runs of the window, and the statistics are
+/// over their reduced values: noisy samples with steady local means are
+/// stable bucketed and not raw.
+#[test]
+fn buckets_measure_the_spread_of_local_means() {
+    let xs: Vec<f64> = (0..60)
+        .map(|i| if i % 2 == 0 { 8.0 } else { 12.0 })
+        .collect();
+    let raw = profile("xs, sc", &xs, &[], &[60]);
+    assert_eq!(stable(&raw), vec![0]);
+    let bucketed = profile("xs, sc, buckets: 6", &xs, &[], &[60]);
+    assert_eq!(stable(&bucketed), vec![1]);
+    assert_eq!(i64_list(&bucketed, "n"), vec![6]);
+    assert_eq!(f64_list(&bucketed, "stddev"), vec![0.0]);
+}
+
+/// With one scale equal to the sample count, no buckets and the drift
+/// ignored, `center` is `stability`'s `level` and the spread test is its
+/// `stable`, on every engine; on pure native, which keeps no `None`, over
+/// the windows that settle.
+#[test]
+fn one_full_scale_agrees_with_stability() {
+    for engine in engines_with_none() {
+        agrees_with_stability(engine, &AGREEMENT_WINDOWS);
+    }
+    for engine in pure_native() {
+        agrees_with_stability(engine, &AGREEMENT_WINDOWS[..1]);
+        agrees_with_stability(engine, &AGREEMENT_WINDOWS[3..4]);
+    }
+}
+
+const AGREEMENT_WINDOWS: [&[f64]; 6] = [
+    &[5.0; 8],
+    &[0.0, 1.0, 3.0, 4.5, 5.0, 5.0, 5.0, 5.0],
+    &[100.0, 101.0, 99.5, 100.2, 100.4, 99.9, 100.1],
+    &[0.0; 8],
+    &[0.01, -0.02, 0.03, 0.0, 0.01],
+    &[5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 0.0],
+];
+
+/// `stability_profile`'s center and spread test against `stability` on
+/// `engine`, window by window.
+fn agrees_with_stability(engine: Engine, windows: &[&[f64]]) {
+    let src = "extern xs: vec_f64\nextern sc: vec_i64\n\
+               p := stability_profile(xs, sc, margin: 0.05, min_samples: 4)\n\
+               q := stability(xs, 0.05, 4)\n";
+    {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for &w in windows {
+            k.set_input("xs", f64s(w)).unwrap();
+            k.set_input("sc", i64s(&[w.len() as i64])).unwrap();
+            let Value::VecF64(center) = k.pull("p.center") else {
+                panic!("{engine}: center");
+            };
+            assert_eq!(
+                Value::F64(center.as_slice()[0]),
+                k.pull("q.level"),
+                "{engine} {w:?}"
+            );
+            let Value::VecF64(sd) = k.pull("p.stddev") else {
+                panic!("{engine}: stddev");
+            };
+            let level = center.as_slice()[0];
+            let spread_ok = w.len() >= 4 && sd.as_slice()[0] <= 0.05 * level.abs().max(1.0);
+            assert_eq!(Value::Bool(spread_ok), k.pull("q.stable"), "{engine} {w:?}");
+        }
+    }
+}
+
+/// The arguments of a call, then the window, timestamps and scales the
+/// host writes.
+type Case<'a> = (&'a str, &'a [f64], &'a [i64], &'a [i64]);
+
+/// A computed argument with no answer makes every member `None`, as an
+/// empty window does: no samples, scales that are empty, not ascending
+/// or not above 0, an element scale below the bucket count, and with
+/// `ms` timestamps that are not one per sample in order.
+#[test]
+fn a_computed_argument_with_no_answer_is_none_on_every_member() {
+    let xs = [1.0, 2.0, 3.0, 4.0];
+    let cases: [Case; 7] = [
+        ("xs, sc", &[], &[], &[4]),
+        ("xs, sc", &xs, &[], &[]),
+        ("xs, sc", &xs, &[], &[4, 2]),
+        ("xs, sc", &xs, &[], &[0, 4]),
+        ("xs, sc, buckets: 3", &xs, &[], &[2, 4]),
+        ("xs, sc, \"ms\", ts", &xs, &[1, 2, 3], &[4]),
+        ("xs, sc, \"ms\", ts", &xs, &[1, 3, 2, 4], &[4]),
+    ];
+    for (args, xs, ts, sc) in cases {
+        let p = profile(args, xs, ts, sc);
+        assert!(
+            p.iter().all(|v| *v == Value::None),
+            "{args} {xs:?} {ts:?} {sc:?}: {p:?}"
+        );
+    }
+}
+
+/// A call of `stability_profile` writing `call`, as the refusal names it.
+fn refused(call: &str, want: &str) {
+    let src = format!("extern s: vec_f64\np := {call}\n");
+    for engine in every_engine() {
+        match compile(&src, &CompileOptions::default().engine(engine)) {
+            Ok(_) => panic!("{engine}: built {call}"),
+            Err(e) => assert_eq!(e.to_string(), want, "{engine}: {call}"),
+        }
+    }
+}
+
+/// Every constant that has no answer is refused when the program is
+/// built, on every engine, in its own words.
+#[test]
+fn every_refusal_by_its_text() {
+    let bad = "bad constant stability_profile";
+    refused(
+        "stability_profile(s, [4], \"bogus\")",
+        &format!("{bad}: unit: unknown unit \"bogus\"; the units are \"elements\" and \"ms\""),
+    );
+    refused(
+        "stability_profile(s, [4], reducer: \"avg\")",
+        &format!(
+            "{bad}: reducer: unknown reducer \"avg\"; the reducers are \"mean\", \"median\", \
+             \"sum\", \"count\", \"min\", \"max\", \"rate\" and a quantile \"pNN\" or \"pNN.N\" \
+             from \"p0\" to \"p100\""
+        ),
+    );
+    refused(
+        "stability_profile(s, [4], buckets: 2, reducer: \"rate\")",
+        &format!(
+            "{bad}: reducer \"rate\" divides by a bucket's duration, so it needs unit \"ms\", \
+             got unit \"elements\""
+        ),
+    );
+    refused(
+        "stability_profile(s, [4], margin: -0.1)",
+        &format!("{bad}: margin must be a finite f64 >= 0, got -0.1"),
+    );
+    refused(
+        "stability_profile(s, [4], min_samples: 1)",
+        &format!("{bad}: min_samples must be >= 2, got 1"),
+    );
+    refused(
+        "stability_profile(s, [4], floor: 0.0)",
+        &format!("{bad}: floor must be a positive finite f64, got 0"),
+    );
+    let port = |port: &str, node: &str, must: &str, value: &str| {
+        format!(
+            "port '{port}' of '{node}' (stability_profile) must be {must}, but its source is \
+             the constant {value}: the call has no answer for any input"
+        )
+    };
+    refused(
+        "stability_profile(s, [])",
+        &port("scales", "__destruct_4", "a non-empty list", "[]"),
+    );
+    refused(
+        "stability_profile(s, [0, 4])",
+        &port(
+            "scales",
+            "__destruct_4",
+            "a list of scales above 0",
+            "[0,4]",
+        ),
+    );
+    refused(
+        "stability_profile(s, [8, 4])",
+        &port("scales", "__destruct_4", "ascending", "[8,4]"),
+    );
+    refused(
+        "stability_profile(s, [2, 8], buckets: 4)",
+        &port(
+            "scales",
+            "__destruct_4",
+            "at least buckets (4) at every scale when unit is \"elements\"",
+            "[2,8]",
+        ),
+    );
+    refused(
+        "stability_profile(s, [10], \"ms\")",
+        &port(
+            "timestamps",
+            "__destruct_4",
+            "one timestamp per sample when unit is \"ms\"",
+            "[]",
+        ),
+    );
+    refused(
+        "stability_profile(s, [10], \"ms\", [3, 1])",
+        &port(
+            "timestamps",
+            "__destruct_4",
+            "in non-decreasing order",
+            "[3,1]",
+        ),
+    );
+    refused(
+        "stability_profile([1.0, 2.0], [10], \"ms\", [1, 2, 3])",
+        &port(
+            "timestamps",
+            "__destruct_6",
+            "one timestamp per sample (2) when unit is \"ms\"",
+            "[1,2,3]",
+        ),
+    );
+}
+
+/// A `const` scale list is refused as its literal is, and a module that
+/// passes one on is refused the same way.
+#[test]
+fn a_known_const_is_judged_as_its_literal() {
+    let src = "extern s: vec_f64\nconst sc := [8, 4]\np := stability_profile(s, sc)\n";
+    let e = compile(src, &CompileOptions::default())
+        .err()
+        .expect("refused");
+    assert!(
+        e.to_string()
+            .contains("must be ascending, but its source is the constant [8,4]"),
+        "{e}"
+    );
+}
+
+/// The issue's example: per-second samples over 15 s to 300 s, each
+/// window in 6 buckets reduced by their mean, read as one verdict.
+#[test]
+fn the_issues_example_reads_one_verdict() {
+    let src = "extern xs: vec_f64\nextern ts: vec_i64\n\
+               profile := stability_profile(xs, [15000, 30000, 60000, 120000, 300000], \
+               \"ms\", ts, 6, \"mean\", 0.10, 6)\n\
+               settled := profile.settled_scale > 0\n";
+    let ts: Vec<i64> = (1..=300).map(|i| i * 1000).collect();
+    let xs: Vec<f64> = (0..300).map(|i| 40.0 + (i % 3) as f64).collect();
+    for engine in every_engine() {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.set_input("xs", f64s(&xs)).unwrap();
+        k.set_input("ts", i64s(&ts)).unwrap();
+        assert_eq!(k.pull("settled"), Value::Bool(true), "{engine}");
+        assert_eq!(
+            k.pull("profile.settled_scale"),
+            Value::U64(15000),
+            "{engine}"
+        );
+    }
+}

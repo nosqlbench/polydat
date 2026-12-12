@@ -115,7 +115,7 @@ is run.
 | Bind | `dsl::compile::assemble_parent` | One lowering for every entry point: bindings become assembler nodes; every referenced name not defined locally becomes an input slot (the conditional-shadow rule of [none_semantics.md](none_semantics.md)); tiles are typed. `for` statements are lifted out first and their bodies compiled as traversals. |
 | Const capture | `compile::assembly::resolve_with_log` (`capture_consts`), first | Every output marked `const`, whether written in source or marked through `PolydatAssembler::mark_const_output`, is classified by its cone. A const whose cone reads no input and no nondeterministic node stays in the graph and folds at build. Any other const is rewritten into a capture: its expression becomes the output `__init_<name>`, its value the `InputKind::Const` slot `__const_<name>`, and a `ConstInit` record orders it for `Kernel::init` ([evaluation_model.md](evaluation_model.md), "Const Binding Contract"). A `shared` register's computed starting value gets a `ConstInit` record here too. A capture that reads a coordinate, or consts that read each other in a cycle, fail the build. The pass runs once, before every other resolve step, so the result is the same on all four engines. |
 | Wire resolution + adapter insertion | `compile::assembly::resolve_with_log` | Arity is checked. Each wire's producer type is compared with the consumer's declared input type; a mismatch is either healed through `auto_adapter` (the adapter node is inserted and `TypeAdapterInserted` logged) or fails as `AssemblyError::TypeMismatch`. Strict mode refuses the implicit conversion instead. |
-| Strict-wire checks | same pass | A compile-time constant source of a constrained wire input is checked at build in every scope, where a violation fails the build (§2.3); under `strict_values` any other source is checked through an inserted `AssertValue` node (`AssertionInserted` / `AssertionSkipped`). |
+| Strict-wire checks | same pass | A compile-time constant source of a constrained wire input is checked at build in every scope, where a violation fails the build, and so are a node's constant wire inputs against its own rule over them (§2.3); under `strict_values` any other source is checked through an inserted `AssertValue` node (`AssertionInserted` / `AssertionSkipped`). |
 | Node Fusion | same pass, `compile::fusion::apply_fusions` | `fusion::default_rules` (every rule the linked node crates register, in priority order) applied to a fixpoint; `FusionApplied` logged. |
 | Dead-code elimination | same pass | Nodes not reachable from a declared output are dropped; the side-channel `log_*` nodes are always kept. |
 | Topological sort | same pass | Kahn's algorithm over the live nodes; a cycle is `CycleDetected`. |
@@ -254,6 +254,18 @@ port 'divisor' of 'b' (mod_wire) must be non-zero, but its source is the constan
 Under `strict_values` the message names the pragma instead:
 `strict_values: port 'divisor' of 'b' (mod_wire) must be non-zero, but
 its source is the constant 0`.
+
+A rule over several of a node's inputs and constants is the node's own
+(`PolydatNode::check_constant_inputs`, library_catalog.md "Parameter
+resolution and validation"): once a node's wires are resolved, the pass
+hands it the value of each wire input that is a compile-time constant,
+followed as above, and a break fails the build in every scope in the
+same words, naming the wire input the node names. `stability_profile(s,
+[8, 4])` is refused as `port 'scales' of '<node>' (stability_profile)
+must be ascending, but its source is the constant [8,4]: the call has
+no answer for any input`. No guard is inserted for such a rule under
+`strict_values`: a value that arrives at cycle time is the node's to
+answer for.
 
 Each wire that gets no guard is logged as `AssertionSkipped` with the
 reason, and each inserted guard as `AssertionInserted`. A round trip

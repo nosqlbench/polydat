@@ -625,7 +625,10 @@ could say, keeps it in the mask of every kernel the program creates,
 counted for the kernel's life, and so do the steps downstream of it. A node that declares it may answer `None` and has no
 kit that can say so is evaluated over typed values on every run
 (`compile::none_path`), stays out of native code
-(`NotNative::AnswersNone`), and keeps its kernel under the mask. Pure
+(`NotNative::AnswersNone`), and keeps its kernel under the mask: a
+`#[polydat_node]` with an `Option<T>` tuple member, `None` on that
+output alone (`stability_profile`'s `settled_scale`), is one, since a
+closure's `None` marks every output. Pure
 native keeps no `None`: a kit's `None` there fails by name (§3.4), and a
 constant that folds to `None` is refused at build (§3.1).
 

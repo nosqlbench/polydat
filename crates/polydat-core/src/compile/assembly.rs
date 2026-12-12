@@ -2976,6 +2976,42 @@ impl PolydatAssembler {
                 }
             }
 
+            // === A node's rule over the inputs the build knows ===
+            //
+            // A node may state a rule over several of its inputs and
+            // constants (`PolydatNode::check_constant_inputs`); the
+            // wires that are compile-time constants are checked now,
+            // in every scope, and a break is refused in the words a
+            // port constraint's refusal uses.
+            {
+                let constant = |w: usize| match node_wiring.get(w) {
+                    Some(WireSource::NodeOutput(idx, port)) => constant_output(
+                        &all_nodes,
+                        &resolved_wiring,
+                        &inserted_guards,
+                        &volatile_nodes,
+                        *idx,
+                        *port,
+                        CONSTANT_DEPTH,
+                    ),
+                    _ => None,
+                };
+                let sink = &all_nodes[node_idx];
+                if let Err(refusal) = sink.node.check_constant_inputs(&constant) {
+                    let ports = sink.node.meta().wire_inputs();
+                    let port = ports.get(refusal.input).map_or("?", |p| p.name.as_str());
+                    let value = constant(refusal.input)
+                        .map_or_else(|| "?".to_string(), |v| v.to_display_string());
+                    return Err(AssemblyError::Other(format!(
+                        "port '{port}' of '{}' ({}) must be {}, but its source is the \
+                         constant {value}: the call has no answer for any input",
+                        sink.name,
+                        sink.node.meta().name,
+                        refusal.must_be,
+                    )));
+                }
+            }
+
             while resolved_wiring.len() <= node_idx {
                 resolved_wiring.push(Vec::new());
             }
