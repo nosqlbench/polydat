@@ -1034,7 +1034,44 @@ impl Compiler {
                     b.value = self.canonical_expr(&b.value, params);
                     Statement::Binding(b)
                 }
+                // A tile's holes and branch conditions are expressions of
+                // the scope the tile stands in, so a function argument
+                // there is written the same way (polytile.md §4).
+                Statement::Tile(t) => {
+                    let mut t = t.clone();
+                    t.pieces = self.canonical_pieces(&t.pieces, params);
+                    Statement::Tile(t)
+                }
                 other => other.clone(),
+            })
+            .collect()
+    }
+
+    /// `pieces` with each hole's expression and each branch's condition
+    /// in the tile's own scope written as [`Self::canonical_expr`]
+    /// writes a binding's value. A projection body is a program of its
+    /// own, whose compile writes its pieces in its own scope.
+    fn canonical_pieces(&mut self, pieces: &[TilePiece], params: &[String]) -> Vec<TilePiece> {
+        pieces
+            .iter()
+            .map(|piece| match piece {
+                TilePiece::Hole(h) => {
+                    let mut h = h.clone();
+                    h.expr = self.canonical_expr(&h.expr, params);
+                    TilePiece::Hole(h)
+                }
+                TilePiece::Branch {
+                    cond,
+                    then,
+                    otherwise,
+                    span,
+                } => TilePiece::Branch {
+                    cond: self.canonical_expr(cond, params),
+                    then: self.canonical_pieces(then, params),
+                    otherwise: otherwise.as_ref().map(|o| self.canonical_pieces(o, params)),
+                    span: *span,
+                },
+                TilePiece::Static(_) | TilePiece::Projection { .. } => piece.clone(),
             })
             .collect()
     }

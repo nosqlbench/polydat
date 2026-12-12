@@ -1834,7 +1834,13 @@ binds a record expression, reads a member with `member`, and refuses
 `pull` and `is_true` of the record, naming its members (embedding.md).
 A traversal body that reads a member of a record of the scope around
 it (`p.day` in a `for` body) receives it as an input of the member's
-dotted name, which the binder copies from the output of that name.
+dotted name, which the binder copies from the output of that name. A
+body, or a tile's hole or projection body, reads an outer record by its
+members only: reading it whole (`${p}`, `x := p` in a body) is refused
+naming the record and its members, and so is a member it does not have.
+A record the compiler names for a value written in place (a `fold`'s
+starting record, an `if` over records destructured where it is written)
+is not among the host's outputs; only records the program binds are.
 
 ### 8.6 Identical pure calls are shared
 

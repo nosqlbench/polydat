@@ -446,11 +446,11 @@ pub(crate) fn scope_records(
                 let Statement::Binding(b) = stmt else {
                     continue;
                 };
-                // A module the compile resolves as it meets it, the
-                // standard library's or a library file's, is resolved
-                // here too, or a record it answers would read as no
-                // record at all (`w := welford_init()`).
-                let _ = compiler.resolve_record_modules(&b.value);
+                // A library module the value calls, the standard
+                // library's among them, is resolved first, so that what
+                // it answers is known: `w := welford_init()`, and a fold
+                // whose start is `kahan(0.0, 0.0)`.
+                resolve_called_modules(&mut compiler, &b.value);
                 let Some(ty) = compiler.record_type_of(&b.value) else {
                     continue;
                 };
@@ -473,6 +473,23 @@ pub(crate) fn scope_records(
             found
         })
         .collect()
+}
+
+/// Resolve every module `expr` and its arguments call that `compiler`
+/// has not met yet ([`Compiler::resolve_called_module`]). A module that
+/// does not resolve is left for the compile to refuse.
+fn resolve_called_modules(compiler: &mut Compiler, expr: &Expr) {
+    let _ = compiler.resolve_called_module(expr);
+    match expr {
+        Expr::Call(call) => {
+            for arg in &call.args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                resolve_called_modules(compiler, e);
+            }
+        }
+        Expr::Member { base, .. } => resolve_called_modules(compiler, base),
+        _ => {}
+    }
 }
 
 /// The record type of a library node's outputs, for a node with several
@@ -507,6 +524,8 @@ pub(crate) enum ScalarRole<'a> {
     Argument { func: &'a str, param: &'a str },
     /// The operand of `as <type>`.
     Cast(&'a str),
+    /// A tile's hole.
+    Hole,
     /// Any other place one value is read.
     Value,
 }
@@ -529,6 +548,7 @@ impl ScalarRole<'_> {
                 format!("the parameter `{param}` of `{func}` takes one value")
             }
             ScalarRole::Cast(ty) => format!("`as {ty}` converts one value"),
+            ScalarRole::Hole => "a tile's hole writes one value".to_string(),
             ScalarRole::Value => "one value is read here".to_string(),
         }
     }
@@ -629,41 +649,6 @@ impl Compiler {
         Ok(())
     }
 
-    /// Resolve every module [`Self::record_type_of`] reads to type
-    /// `expr`, as the compile resolves each where it meets it: the
-    /// module `expr` calls, the starting accumulator of a `fold`
-    /// (comprehension_forms.md §9.5.5), the branches of an `if`, and the
-    /// base of a member read.
-    pub(super) fn resolve_record_modules(&mut self, expr: &Expr) -> Result<(), String> {
-        match expr {
-            Expr::Member { base, .. } => self.resolve_record_modules(base),
-            Expr::Call(call) if call.func == "if" && call.args.len() == 3 => {
-                for arg in &call.args[1..] {
-                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                    self.resolve_record_modules(e)?;
-                }
-                Ok(())
-            }
-            Expr::Call(call) if self.is_fold(call) => {
-                match super::call_args::match_args(
-                    "fold",
-                    call.span,
-                    &super::fold::fold_params(),
-                    false,
-                    false,
-                    &call.args,
-                ) {
-                    Ok(matched) => match matched[2] {
-                        Some(init) => self.resolve_record_modules(init),
-                        None => Ok(()),
-                    },
-                    Err(_) => Ok(()),
-                }
-            }
-            _ => self.resolve_called_module(expr),
-        }
-    }
-
     /// The type a member read `source.field` has, when `source` is a
     /// record and the member is one value: the type of the wire it is
     /// on.
@@ -698,6 +683,77 @@ impl Compiler {
             ty.listed(),
             role.text()
         )
+    }
+
+    /// The names `expr` reads bare, as a whole value: every
+    /// [`Expr::Ident`] outside a callee, never the base of a member read
+    /// (`p` of `p.day`), which reads one member.
+    pub(super) fn bare_names(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        match expr {
+            Expr::Ident(name, _) => {
+                out.insert(name.clone());
+            }
+            Expr::Call(call) => {
+                for arg in &call.args {
+                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                    Self::bare_names(e, out);
+                }
+            }
+            Expr::BinOp(l, _, r) => {
+                Self::bare_names(l, out);
+                Self::bare_names(r, out);
+            }
+            Expr::UnaryNeg(e, _) | Expr::UnaryBitNot(e, _) | Expr::Cast(e, _, _) => {
+                Self::bare_names(e, out)
+            }
+            Expr::ArrayLit(items, _) => items.iter().for_each(|e| Self::bare_names(e, out)),
+            _ => {}
+        }
+    }
+
+    /// The refusal of a body's read `base.path`, at `at`, where `base`
+    /// is a record of the scope around the body and `path` names no
+    /// member of it, or reads into a member that is one value: the
+    /// refusal the same read gets in the scope itself, rather than the
+    /// body's, which knows `base` by its members only. `None` when
+    /// `base` is no record of this scope or `path` reads a member.
+    pub(super) fn outer_member_refusal(&self, base: &str, path: &str, at: Span) -> Option<String> {
+        let mut ty = self.records.get(base)?.ty.clone();
+        let mut shown = base.to_string();
+        let mut value: Option<PortType> = None;
+        for member in path.split('.') {
+            if let Some(what) = value {
+                return Some(self.member_refusal(&shown, member, None, Some(what), at));
+            }
+            match ty.member(member) {
+                Some(Shape::Record(inner)) => ty = inner.clone(),
+                Some(Shape::Value(t)) => value = Some(*t),
+                Some(Shape::Function(_) | Shape::Source) => return None,
+                None => return Some(self.member_refusal(&shown, member, Some(&ty), None, at)),
+            }
+            shown = format!("{shown}.{member}");
+        }
+        None
+    }
+
+    /// The refusal of a body, a `for` statement's or a tile
+    /// projection's, that reads `name` whole where `name` is a record of
+    /// the scope around it: a body receives an outer record by its
+    /// members, each under its dotted name (§8.5). `None` when `name` is
+    /// no record of this scope.
+    pub(super) fn outer_record_refusal(&self, name: &str) -> Option<String> {
+        let record = self.records.get(name)?;
+        let example = record
+            .ty
+            .members()
+            .first()
+            .map(|(m, _)| format!("`{name}.{m}`"))
+            .unwrap_or_default();
+        Some(format!(
+            "`{name}` is a record of the scope around the body, with members {}, and a body \
+             receives such a record by its members; read one of its members, such as {example}",
+            record.ty.listed()
+        ))
     }
 
     /// Refuse `expr` in `role` when it is a record expression
@@ -933,9 +989,14 @@ impl Compiler {
                 Box::new(crate::library::identity::Identity::new(ty)),
                 vec![wire],
             );
-            self.all_names.push(node.clone());
-            self.record_outputs
-                .insert(node, format!("{target}.{}", path.replace("__", ".")));
+            // A record the compiler names for a value nested in an
+            // expression (a fold's start, `k__anon_2`) is read through
+            // its wires and is no output of the program.
+            if !target.contains("__anon_") {
+                self.all_names.push(node.clone());
+                self.record_outputs
+                    .insert(node, format!("{target}.{}", path.replace("__", ".")));
+            }
         }
         self.register_record(target, RecordValue::of_named(target, &value.ty));
         Ok(())
@@ -1158,8 +1219,12 @@ impl Compiler {
                 span: at,
             });
             self.compile_binding(asm, std::slice::from_ref(&node), &select)?;
-            self.record_outputs
-                .insert(node, format!("{base}.{}", path.replace("__", ".")));
+            // A record destructured on the spot is the compiler's, and a
+            // host reads it by the targets, not by its members.
+            if !base.contains("__anon_") {
+                self.record_outputs
+                    .insert(node, format!("{base}.{}", path.replace("__", ".")));
+            }
         }
         let record = RecordValue::of_named(&base, &ty);
         self.register_record(&base, record.clone());

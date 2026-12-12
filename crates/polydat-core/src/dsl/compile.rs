@@ -3309,6 +3309,34 @@ impl Compiler {
             // An outer const known when the program is built is declared
             // in the body as itself rather than cascaded.
             let known = |name: &str| self.known_const_expr(name);
+            // A record of this scope reaches the body by its members
+            // only; one the body reads whole is refused here, by name,
+            // rather than as an unknown wire of the body.
+            for name in super::traversal::bare_outer_names(f, &elements) {
+                if outer_type(&name).is_none()
+                    && let Some(refusal) = self.outer_record_refusal(&name)
+                {
+                    return Err(format!(
+                        "`for {}` at line {}, col {}: {refusal}",
+                        f.source.to_text(),
+                        f.span.line,
+                        f.span.col
+                    ));
+                }
+            }
+            // So is a member read of one that names no member of it,
+            // which the body would otherwise take for a projection.
+            for read in super::traversal::outer_dotted_reads(f, &elements) {
+                if let Some(refusal) = self.outer_member_refusal(&read.base, &read.path, read.span)
+                {
+                    return Err(format!(
+                        "`for {}` at line {}, col {}: {refusal}",
+                        f.source.to_text(),
+                        f.span.line,
+                        f.span.col
+                    ));
+                }
+            }
             let (mut child, mut cascade) =
                 child_file(f, &comprehension, &elements, &outer_type, &known)?;
             for (name, _) in cascade.iter_mut() {

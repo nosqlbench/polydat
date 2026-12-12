@@ -2217,8 +2217,13 @@ fn run_hybrid_step<const MASKED: bool>(
                     scatter,
                     scratch,
                 );
-                // Every output of a node is `None` together.
-                return Some(cs.output_slots.first().is_some_and(|&s| none[s]));
+                // The answer is `None` when any output is: a node may
+                // answer `None` on some outputs and values on others
+                // (`stability_profile`'s `settled_scale`), and a step
+                // whose answer holds a `None` keeps the mask, so the bit
+                // stands while the step is current and does not run
+                // again.
+                return Some(cs.output_slots.iter().any(|&s| none[s]));
             }
             for (i, &slot) in cs.input_slots.iter().enumerate() {
                 gather[i] = buffer[slot];

@@ -816,6 +816,71 @@ fn range_parts(text: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
+/// Visit every expression of `body` a binding, a tile's hole or branch
+/// condition, or a nested traversal's body holds, in statement order.
+fn visit_body_exprs(body: &[Statement], visit: &mut dyn FnMut(&Expr)) {
+    fn pieces(ps: &[super::ast::TilePiece], visit: &mut dyn FnMut(&Expr)) {
+        use super::ast::TilePiece;
+        for p in ps {
+            match p {
+                TilePiece::Hole(h) => visit(&h.expr),
+                TilePiece::Branch {
+                    cond,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    visit(cond);
+                    pieces(then, visit);
+                    if let Some(o) = otherwise {
+                        pieces(o, visit);
+                    }
+                }
+                TilePiece::Static(_) | TilePiece::Projection { .. } => {}
+            }
+        }
+    }
+    for stmt in body {
+        match stmt {
+            Statement::Binding(b) => visit(&b.value),
+            Statement::Tile(t) => pieces(&t.pieces, visit),
+            Statement::For(f) => visit_body_exprs(&f.body, visit),
+            _ => {}
+        }
+    }
+}
+
+/// The names the body of `f` reads bare, as whole values, in its
+/// bindings, its tiles' holes and branch conditions and its nested
+/// traversals' bodies, and does not declare itself: the ones
+/// [`child_file`] looks for whole in the scope around it. The base of a
+/// member read (`p` of `p.day`) is not among them.
+pub(super) fn bare_outer_names(f: &ForStmt, elements: &[(String, PortType)]) -> BTreeSet<String> {
+    let declared = body_declared(&f.body, elements);
+    let mut read = BTreeSet::new();
+    visit_body_exprs(&f.body, &mut |e| {
+        super::compile::Compiler::bare_names(e, &mut read)
+    });
+    read.retain(|n| !declared.contains(n));
+    read
+}
+
+/// The dotted reads (`p.day`, `rows.partitions`) the body of `f` makes,
+/// in the same places as [`bare_outer_names`], of a name it does not
+/// declare itself.
+pub(super) fn outer_dotted_reads(
+    f: &ForStmt,
+    elements: &[(String, PortType)],
+) -> Vec<super::refs::ProjectionRef> {
+    let declared = body_declared(&f.body, elements);
+    let mut read = Vec::new();
+    visit_body_exprs(&f.body, &mut |e| {
+        super::refs::collect_projection_refs(e, &mut read)
+    });
+    read.retain(|r| !declared.contains(&r.base));
+    read
+}
+
 /// Names a body declares itself, so they are not cascaded from the
 /// parent: binding targets, element names, declared inputs and externs,
 /// module names, and cursors with their projection sources.

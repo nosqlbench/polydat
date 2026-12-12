@@ -629,3 +629,176 @@ for k in 1..3 {
         );
     }
 }
+
+/// A module's refusals inside an inlined body are written in the
+/// program's names: a record parameter given one value names the
+/// argument by its position, an argument that does not compile is
+/// refused for its own reason, and an output the body never binds is
+/// named as written. Before the fix each named the inlining's wires
+/// (`__obs_0_s__span.lo`, `__span_0_lo`), and the first called an
+/// unknown function's call a `u64`.
+#[test]
+fn a_modules_refusals_inside_its_body_are_in_the_programs_names() {
+    let head = "input cycle: u64
+type Span := {lo: f64, hi: f64}
+stats(span: Span, n: u64) -> (span: Span, n: u64) := {
+    span := span
+    n := n
+}
+span(lo: f64, hi: f64) -> (lo: f64, hi: f64) := {
+    lo := lo
+    hi := hi
+}
+";
+    let cases = [
+        (
+            "obs(s: {span: Span, n: u64}, x: f64) -> (s: {span: Span, n: u64}) := {\n    \
+             s := stats(min(s.span.lo, x), s.n + 1)\n}\ny := obs(stats(span(1.0, 2.0), 0), 3.0)",
+            "line 12, col 16: module `stats`: its parameter `span` is a record {lo: f64, hi: \
+             f64}, and the argument is a f64; a record parameter takes a record of its type",
+        ),
+        (
+            "obs(s: {span: Span, n: u64}, x: f64) -> (s: {span: Span, n: u64}) := {\n    \
+             s := stats(nospan(s.span.lo, x), s.n + 1)\n}\ny := obs(stats(span(1.0, 2.0), 0), 3.0)",
+            "unknown function: 'nospan'",
+        ),
+        (
+            "half(lo: f64, hi: f64) -> (lo: f64, hi: f64) := {\n    lo_ := lo\n    hi := hi\n}\n\
+             y := half(1.0, 2.0)",
+            "module 'half' (line 11): output 'lo' is declared, and its body binds no `lo`; bind \
+             it in the body (`lo := …`)",
+        ),
+    ];
+    for (body, want) in cases {
+        let src = format!("{head}{body}\n");
+        let got = refusal(&src);
+        assert!(got.starts_with(want), "{src}\n  got: {got}\n want: {want}");
+        assert!(!got.contains("__"), "{got}");
+    }
+}
+
+/// A host reads the members of the records the program names, and of no
+/// record the compiler names for a value nested in an expression: an
+/// `if` over records destructured on the spot, and a fold's start.
+/// Before the fix each was listed as a record of its own
+/// (`qy__anon_3.month`, `k__anon_2.sum`).
+#[test]
+fn a_record_the_compiler_names_is_no_hosts_record() {
+    let src = "input cycle: u64
+a := date_components(86400000 * 40)
+b := date_components(0)
+(qy, qm, qd) := if cycle > 0 { a } else { b }
+k := fold(for i in 0..3, kahan_step, kahan(0.0, 0.0), map: to_f64(_))
+";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        let made_up: Vec<String> = k
+            .output_names()
+            .into_iter()
+            .filter(|n| n.split_once('.').is_some_and(|(r, _)| r.contains("__")))
+            .collect();
+        assert!(made_up.is_empty(), "{engine}: {made_up:?}");
+        assert_eq!(
+            read(k.as_mut(), 1, &["qm", "qd", "k.sum"]),
+            vec![Value::U64(2), Value::U64(10), Value::F64(3.0)],
+            "{engine}"
+        );
+    }
+}
+
+/// A record read whole where one value is wanted is refused naming its
+/// members in a tile's hole and branch condition, and in a `for` body or
+/// a tile projection body, which receive an outer record by its members
+/// only, and a member read there that names no member is refused as
+/// the scope refuses it. Before the fix a hole named the internal wire
+/// (`unknown wire: '__tile_t_h0'`), a body called the record an unknown
+/// wire, and its unknown member a projection of no cursor.
+#[test]
+fn a_record_read_whole_by_a_tile_or_a_body_is_refused_by_name() {
+    let head = "input cycle: u64\nrec := date_components(cycle)\n";
+    let members = "`year`, `month`, `day`, `hour`, `minute`, `second`, `millis`";
+    let cases = [
+        (
+            "tile t : text := \"${rec}\"",
+            format!(
+                "tile 't': hole `rec`: line 1, col 1: `rec` is a record with members {members}, \
+                 and a tile's hole writes one value; read one of its members, such as `rec.year`"
+            ),
+        ),
+        (
+            "tile t : text := \"@if rec { x }\"",
+            format!(
+                "tile 't': hole `if rec`: line 1, col 1: `rec` is a record with members {members}, \
+                 and the condition of `if` is a truth, and a record has none; read one of its \
+                 members, such as `rec.year`"
+            ),
+        ),
+        (
+            "tile t : text := \"@for k in 1..3 { ${rec} }\"",
+            format!(
+                "tile 't': projection body: hole `rec`: `rec` is a record of the scope around the \
+                 body, with members {members}, and a body receives such a record by its members; \
+                 read one of its members, such as `rec.year`"
+            ),
+        ),
+        (
+            "tile t : text := \"@for k in 1..3 { ${date_components(k)} }\"",
+            format!(
+                "tile 't': projection body: hole `date_components(k)`: line 1, col 1: \
+                 `date_components(k)` is a record with members {members}, and a tile's hole writes \
+                 one value; read one of its members, such as `date_components(k).year`"
+            ),
+        ),
+        (
+            "tile t : text := \"@for k in 1..3 { ${rec.nope} }\"",
+            format!(
+                "tile 't': projection body: hole `rec.nope`: `rec.nope` at line 1, col 1: `rec` \
+                 has members {members}, and no member `nope`"
+            ),
+        ),
+        (
+            "for k in 1..3 {\n    y := rec.nope + k\n}",
+            format!(
+                "`for k in 1..3` at line 3, col 1: `rec.nope` at line 4, col 10: `rec` has \
+                 members {members}, and no member `nope`"
+            ),
+        ),
+        (
+            "for k in 1..3 {\n    y := rec.day.x + k\n}",
+            "`for k in 1..3` at line 3, col 1: `rec.day.x` at line 4, col 10: `rec.day` is a \
+             u64, not a record, so it has no member `x`"
+                .to_string(),
+        ),
+        (
+            "for k in 1..3 {\n    y := rec + k\n}",
+            format!(
+                "`for k in 1..3` at line 3, col 1: `rec` is a record of the scope around the body, \
+                 with members {members}, and a body receives such a record by its members; read \
+                 one of its members, such as `rec.year`"
+            ),
+        ),
+    ];
+    for (line, want) in cases {
+        let src = format!("{head}{line}\n");
+        for engine in engines() {
+            let got = match compile(&src, &CompileOptions::default().engine(engine)) {
+                Ok(_) => panic!("{engine}: expected a refusal of:\n{src}"),
+                Err(e) => e.to_string(),
+            };
+            assert_eq!(got, want, "{engine}:\n{src}");
+        }
+    }
+    // A member is read in each of those places.
+    let src = format!(
+        "{head}tile t : text := \"${{rec.year}} @for k in 1..3 {{ ${{rec.month}} }}\"\n\
+         for k in 1..3 {{\n    y := rec.day + k\n}}\n"
+    );
+    for engine in engines() {
+        let mut k = kernel(&src, engine);
+        assert_eq!(
+            read(k.as_mut(), 0, &["t"]),
+            [Value::Str("1970 11".into())],
+            "{engine}"
+        );
+    }
+}

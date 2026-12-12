@@ -30,7 +30,9 @@
 //! keywords, commas, brackets and escaped quotes, and a composed name),
 //! a separator or none, an else or none, the hole expressions
 //! of [`EXPRS`] (coordinates, computed wires, literal constants, a
-//! `const`, and externs with no value), no type or each of six, no
+//! `const`, externs with no value, members of a record binding and of
+//! a call, a constant fixed at initialization into a constant
+//! parameter, a `fold` and a stdlib reducer), no type or each of six, no
 //! format or each of six, raw or not, the nine static words (one of
 //! multi-byte text), a
 //! doubled-open escape or none, the layout of [`LAYOUTS`] (free text,
@@ -160,8 +162,12 @@ const FORMATS: &[&str] = &[".2", "05", ">8", "<4", ".3", "x"];
 /// Hole expressions over the wires [`Gen::program`] declares: the
 /// coordinate, computed wires, a string and a number literal, a
 /// `const`, a projection's element, externs with no value, bare and
-/// under a node that takes a `None` itself, and a signed number, the
-/// one wire a hole declared `i64` takes.
+/// under a node that takes a `None` itself, a signed number, the
+/// one wire a hole declared `i64` takes, and the forms 0.15.0 added: a
+/// member of a record binding and of a call, a constant fixed at
+/// initialization (an extern captured by a `const`) feeding a node's
+/// constant parameter, a `fold` with a partial-application step, and a
+/// stdlib reducer over a `for` with a hole in its map.
 const EXPRS: &[&str] = &[
     "cycle",
     "hash(cycle)",
@@ -178,6 +184,11 @@ const EXPRS: &[&str] = &[
     UNSET_STR,
     "default_or(unset, 9)",
     "to_i64(cycle)",
+    "rec.hour",
+    "date_components(cycle * 3600000).day",
+    "shuffle(cycle, size: late_n)",
+    "fold(for i in 0..3, u64_add(_, _), cycle)",
+    "sum_of(for i in 1..4, map: to_f64(_)) + 0.5",
 ];
 /// The hole that reads a `u64` extern with no value.
 const UNSET: &str = "unset";
@@ -288,6 +299,15 @@ const REFUSALS: &[(bool, &str, &str)] = &[
     (true, "bogus", "unknown type 'bogus'"),
     (false, "nowhere", "unknown wire"),
     (false, "nofn(cycle)", "unknown function"),
+    // A record where a hole wants one value, and a hole outside a
+    // function position.
+    (false, "rec", "`rec` is a record"),
+    (
+        false,
+        "f64_add(1.0, _)",
+        "has a hole `_`, so it is a function, and only a function-typed module parameter takes one",
+    ),
+    (false, "rec.nope", "and no member `nope`"),
 ];
 /// The conditions a branch draws: a comparison, an extern with no value,
 /// and a wire of each kind [`PREAMBLE`] declares, empty or zero and
@@ -836,13 +856,17 @@ impl Gen {
 /// that each expression of [`EXPRS`] and each comprehension of
 /// [`COMPREHENSIONS`] and each branch condition of [`CONDITIONS`]
 /// resolves: the two externs with no value, a string wire, a `const`,
-/// the operands, a producer, and the conditions' wires. A projection
+/// a record, an extern captured by a `const`, the operands, a
+/// producer, and the conditions' wires. A projection
 /// that binds `k` or `s` shadows the wire of that name.
 const PREAMBLE: &str = "input cycle: u64\n\
     extern unset: u64\n\
     extern unset_s: str\n\
     extern words: str = \"a, b\"\n\
     const limit := 42\n\
+    rec := date_components(cycle * 3600000)\n\
+    extern late_e: u64 = 64\n\
+    const late_n := late_e\n\
     a := mod(cycle, 7)\n\
     b := 3\n\
     s := 2\n\
@@ -887,10 +911,10 @@ const FOLLOWING: &str = "x := hash(cycle)\na_3 := cycle + 1\n";
 /// [`FOLLOWING`]'s.
 const DECLARED: &[&str] = &[
     "cycle", "unset", "unset_s", "words", "limit", "a", "b", "a_3", "s", "temp_c", "k", "sweep",
-    "x", "cond_es", "cond_s", "cond_ej", "cond_j", "cond_eo", "cond_o", "cond_eb", "cond_b",
-    "cond_ev", "cond_v", "cond_zi", "cond_zf", "cond_s0", "cond_sf", "cond_jn", "cond_jz",
-    "cond_js", "cond_jt", "cond_zu", "cond_u", "cond_i", "cond_nz", "cond_f", "cond_nan",
-    "cond_zw", "cond_w", "cond_bf", "cond_bt",
+    "rec", "late_e", "late_n", "x", "cond_es", "cond_s", "cond_ej", "cond_j", "cond_eo", "cond_o",
+    "cond_eb", "cond_b", "cond_ev", "cond_v", "cond_zi", "cond_zf", "cond_s0", "cond_sf",
+    "cond_jn", "cond_jz", "cond_js", "cond_jt", "cond_zu", "cond_u", "cond_i", "cond_nz", "cond_f",
+    "cond_nan", "cond_zw", "cond_w", "cond_bf", "cond_bt",
 ];
 
 fn parse(src: &str) -> Result<PolydatFile, String> {

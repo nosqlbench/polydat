@@ -577,7 +577,7 @@ impl Compiler {
             .map_err(|e| refuse(format!("its body: {e}")))?;
         let interpreted = body
             .program_on(crate::Engine::Interpreter(crate::JitMode::Auto))
-            .map_err(|e| refuse(format!("its body does not compile: {e}\n{src}")))?;
+            .map_err(|e| refuse(format!("its body does not compile: {e}")))?;
 
         // The node's inputs: the starting accumulator's members, the
         // names the comprehension reads, the wires the body reads.

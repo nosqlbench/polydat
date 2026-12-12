@@ -113,6 +113,8 @@ mod fused_none;
 mod fuzz_conversions;
 #[path = "fuzz_for_syntax.rs"]
 mod fuzz_for_syntax;
+#[path = "fuzz_statement_syntax.rs"]
+mod fuzz_statement_syntax;
 #[path = "fuzz_tile_syntax.rs"]
 mod fuzz_tile_syntax;
 #[path = "fuzz_type_adapters.rs"]

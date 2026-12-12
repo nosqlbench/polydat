@@ -32,6 +32,7 @@ use crate::library::tile_render::{
 
 use super::ast::{Expr, ForSource, ForSourceKind, Statement, TileDef, TileOptions, TilePiece};
 use super::compile::Compiler;
+use super::records::ScalarRole;
 use super::refs::{ProjectionRef, collect_expr_refs, collect_projection_refs};
 use super::tile::render_template;
 
@@ -1092,6 +1093,15 @@ impl TileLowering {
         expr: &Expr,
         mut enc: HoleEncoding,
     ) -> Result<HoleSource, String> {
+        // A record is no one value to write (type_system.md §8).
+        let role = if enc.cond {
+            ScalarRole::Condition
+        } else {
+            ScalarRole::Hole
+        };
+        compiler
+            .one_value(expr, role)
+            .map_err(|e| format!("{}: hole `{text}`: {e}", self.shown))?;
         let wire = self.infer_type(compiler, asm, expr, None);
         let typing = self.type_hole(text, wire, enc.ty.as_deref(), enc.position, enc.cond)?;
         enc.ty = Some(typing.effective.to_keyword().to_string());
@@ -1164,8 +1174,48 @@ impl TileLowering {
         let mut refs = BTreeSet::new();
         collect_expr_refs(expr, &mut refs);
         refs.extend(projection_wires(expr));
+        let mut bare = BTreeSet::new();
+        Compiler::bare_names(expr, &mut bare);
         for r in refs {
+            // A record of the enclosing scope reaches the body by its
+            // members only (type_system.md §8.5).
+            if bare.contains(&r)
+                && !ctx.elements.iter().any(|(n, _)| *n == r)
+                && scope_wire_type(asm, &r).is_none()
+                && let Some(refusal) = compiler.outer_record_refusal(&r)
+            {
+                return Err(format!(
+                    "{}: projection body: hole `{text}`: {refusal}",
+                    self.shown
+                ));
+            }
             self.cascade_ref(asm, r, ctx);
+        }
+        // A member read of such a record that names no member of it is
+        // refused as the scope refuses it, not taken for a projection.
+        let mut dotted = Vec::new();
+        collect_projection_refs(expr, &mut dotted);
+        for read in dotted {
+            if !ctx.elements.iter().any(|(n, _)| *n == read.base)
+                && let Some(refusal) =
+                    compiler.outer_member_refusal(&read.base, &read.path, read.span)
+            {
+                return Err(format!(
+                    "{}: projection body: hole `{text}`: {refusal}",
+                    self.shown
+                ));
+            }
+        }
+        // A call that answers a record is no one value to write.
+        if !matches!(expr, Expr::Ident(..)) {
+            let role = if enc.cond {
+                ScalarRole::Condition
+            } else {
+                ScalarRole::Hole
+            };
+            compiler
+                .one_value(expr, role)
+                .map_err(|e| format!("{}: projection body: hole `{text}`: {e}", self.shown))?;
         }
         let wire = self.infer_type(compiler, asm, expr, Some(ctx));
         let typing = self.type_hole(text, wire, enc.ty.as_deref(), enc.position, enc.cond)?;

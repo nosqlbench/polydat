@@ -628,3 +628,22 @@ fn a_fold_over_ten_million_positions_holds_nothing_per_position() {
         );
     }
 }
+
+/// A fold whose body does not compile is refused for the body's reason,
+/// in the program's names: before the fix the refusal ended with the
+/// body program the compiler writes for the fold, its `__fold_…` wires
+/// and all.
+#[test]
+fn a_body_that_does_not_compile_is_refused_in_the_programs_names() {
+    let src = "input cycle: u64\n\
+               sample(i: u64) -> (x: f64) := {\n    x := to_sf64(i) / 7.0\n}\n\
+               s := fold(for i in 0..3, f64_add(_, _), 0.0, map: sample)\n";
+    let got = refusal(src);
+    assert!(
+        got.starts_with(
+            "line 5, col 6: `fold`: its body does not compile: unknown function: 'to_sf64'"
+        ),
+        "{got}"
+    );
+    assert!(!got.contains("__"), "{got}");
+}

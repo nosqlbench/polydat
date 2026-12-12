@@ -1294,8 +1294,12 @@ fn run_step(
             scatter,
             scratch,
         );
-        // Every output of a node is `None` together.
-        return (!any_none).then(|| step.output_slots.first().is_some_and(|&s| none[s]));
+        // The answer is `None` when any output is: a node may answer
+        // `None` on some outputs and values on others
+        // (`stability_profile`'s `settled_scale`), and a step whose
+        // answer holds a `None` keeps the mask, so the bit stands while
+        // the step is current and does not run again.
+        return (!any_none).then(|| step.output_slots.iter().any(|&s| none[s]));
     }
     if matches!(step.op, StepOp::Copy) {
         for (&i, &o) in step.input_slots.iter().zip(&step.output_slots) {

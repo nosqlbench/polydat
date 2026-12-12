@@ -64,6 +64,16 @@ fn the_root_scope_reads_the_same_from_source_as_from_the_compiler() {
         "a producer binding",
         "input cycle: u64\nsweep := for k in 1..4\nn := hash(cycle)\n",
     );
+    // A record a standard-library module answers, called directly and
+    // as a fold's start, is its members, as a node's is. Before the fix
+    // the source's reading listed `w` and `k` whole, which `--emit`
+    // then refused to write.
+    check(
+        "records of library modules",
+        "input cycle: u64\nw := welford_init()\n\
+         k := fold(for i in 0..3, kahan_step, kahan(0.0, 0.0), map: to_f64(_))\n\
+         p := stability([1.0, 1.0], 0.1, 2)\n",
+    );
 }
 
 /// A record binding binds its members, whichever module answers the

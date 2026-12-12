@@ -48,7 +48,8 @@
 //!   and each keyword form of [`KEYWORD_ORDERS`];
 //! - `chain`: how the trailing modifiers chain, one of [`CHAINS`];
 //! - `derive`: a derivation's clauses, one of [`DERIVES`];
-//! - `body`: the seven body statement kinds;
+//! - `body`: the nine body statement kinds, a `fold` and a stdlib
+//!   reducer over a `for` expression among them;
 //! - `trivia`: plain or commented layout;
 //! - `refusal`: none, or one of [`REFUSALS`].
 //!
@@ -422,9 +423,12 @@ const DERIVE_CHAIN: usize = 4;
 /// The deepest `for` nesting the generator emits.
 const MAX_DEPTH: usize = 2;
 /// Body statement kinds, as arms of [`Gen::body_statement_kind`]: hash,
-/// string, extern, const, cursor, producer binding, `mod`. A nested
-/// traversal is the depth dimension.
-const BODY_KINDS: &[usize] = &[0, 2, 3, 4, 5, 6, 8];
+/// string, extern, const, cursor, producer binding, `mod`, a `fold`
+/// over a `for` expression with a partial-application step, and a
+/// stdlib reducer, whose `source` parameter has the comprehension type
+/// `for`, with a hole in its map. A nested traversal is the depth
+/// dimension.
+const BODY_KINDS: &[usize] = &[0, 2, 3, 4, 5, 6, 8, 9, 10];
 
 const STRATEGIES: &[&str] = &[
     "lex",
@@ -681,6 +685,20 @@ const REFUSALS: &[(&str, &str)] = &[
         "`Ext` is no longer a type keyword; write `ext`",
     ),
     ("extern fzt: bogus = 3", "`bogus` is not a type keyword"),
+    // A fold's source, a `for` parameter's argument, and a per-cycle
+    // value into a constant parameter of a fold's map.
+    (
+        "fzq := fold(3, u64_add(_, _), 0)",
+        "`fold`: its source `3` is no comprehension",
+    ),
+    (
+        "fzq := mean_of(3, map: to_f64(_))",
+        "its parameter `source` is the comprehension type `for`, and `3` is no comprehension",
+    ),
+    (
+        "fzq := fold(for fzi in 0..3, u64_add(_, _), 0, map: shuffle(_, size: cycle))",
+        "shuffle: size takes a value fixed for the kernel's life",
+    ),
 ];
 
 /// The tuples a generated comprehension holds before it stops taking
@@ -1382,7 +1400,7 @@ impl Gen {
     /// A random body statement that references the scope's elements.
     /// `depth` bounds nesting of further `for` blocks.
     fn body_statement(&mut self, elems: &[Elem], depth: usize, out: &mut Vec<Expected>) -> String {
-        let kind = self.rng.range(9);
+        let kind = self.rng.range(11);
         self.body_statement_kind(kind, elems, depth, out)
     }
 
@@ -1446,6 +1464,27 @@ impl Gen {
                 line
             }
             7 if depth > 0 => self.traversal(depth - 1, out),
+            9 => {
+                // A fold in the body over a `for` expression of its own,
+                // starting from an element of the body's tuple.
+                let n = self.name("fold");
+                let a = self.number(elems);
+                format!(
+                    "{n} := fold(for fzi in 0..{}, u64_add(_, _), mod({a}, 97))",
+                    1 + self.rng.range(5)
+                )
+            }
+            10 => {
+                // A stdlib reducer: its `source` is a `for` parameter and
+                // its map a function with a hole.
+                let n = self.name("red");
+                let a = self.number(elems);
+                let reducer = ["sum_of", "mean_of", "count_of", "max_of"][self.rng.range(4)];
+                format!(
+                    "{n} := {reducer}(for fzi in 1..{}, map: to_f64(_)) + to_f64(mod({a}, 5))",
+                    2 + self.rng.range(4)
+                )
+            }
             _ => {
                 let n = self.name("w");
                 let a = self.number(elems);

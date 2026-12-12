@@ -785,14 +785,9 @@ impl Compiler {
             // widens a body's answer of a narrower type to it. This
             // makes `target` available as a node name for downstream
             // wiring.
-            let body_type = self.output_type_of(asm, &prefixed).ok_or_else(|| {
-                format!(
-                    "module '{func_name}': declared output '{output_name}' \
-                     resolves to internal node '{prefixed}' but that node \
-                     is not present in the assembler — module body did not \
-                     produce the declared output."
-                )
-            })?;
+            let body_type = self
+                .output_type_of(asm, &prefixed)
+                .ok_or_else(|| unbound_output(func_name, module_line, &output_name))?;
             let declared = module_output_types
                 .get(i)
                 .cloned()
@@ -850,13 +845,28 @@ impl Compiler {
             )),
         };
         if let Some(given) = given {
+            // An argument that does not compile is refused for its own
+            // reason (an unknown function, say), not for the type its
+            // inference fell back to.
+            if self.record_type_of(expr).is_none() {
+                let probe = format!("{prefix}{param}__argument");
+                self.compile_binding(asm, std::slice::from_ref(&probe), expr)?;
+            }
+            // Inside an inlined body the argument is written in the
+            // inlining's names, which are not the program's: the
+            // position names it then.
+            let shown = super::pprint::pp_expr(expr);
+            let argument = if shown.contains("__") {
+                "the argument".to_string()
+            } else {
+                format!("`{shown}`")
+            };
             return Err(format!(
                 "line {}, col {}: module `{module}`: its parameter `{param}` is a record {}, \
-                 and `{}` is {given}; a record parameter takes a record of its type",
+                 and {argument} is {given}; a record parameter takes a record of its type",
                 at.line,
                 at.col,
                 declared.to_text(),
-                super::pprint::pp_expr(expr)
             ));
         }
         let record = self.compile_record(asm, expr)?;
@@ -908,12 +918,9 @@ impl Compiler {
                     values.push(MemberValue::Record(body));
                 }
                 _ => {
-                    let body_type = self.output_type_of(asm, &prefixed).ok_or_else(|| {
-                        format!(
-                            "module '{module}': declared output '{output}' resolves to internal \
-                 node '{prefixed}' but that node is not present in the assembler —                              module body did not produce the declared output."
-                        )
-                    })?;
+                    let body_type = self
+                        .output_type_of(asm, &prefixed)
+                        .ok_or_else(|| unbound_output(module, line, output))?;
                     let declared = output_types.get(i).cloned().flatten().map(|t| t.to_text());
                     let ty = declared_output_type(module, line, output, declared, body_type)?;
                     let wire = if ty == body_type {
@@ -942,6 +949,17 @@ impl Compiler {
             members: values,
         })
     }
+}
+
+/// The refusal of a module whose body binds no wire of the output
+/// `output` it declares: the body's statements must bind every output by
+/// name.
+fn unbound_output(module: &str, line: Option<usize>, output: &str) -> String {
+    let at = line.map(|l| format!(" (line {l})")).unwrap_or_default();
+    format!(
+        "module '{module}'{at}: output '{output}' is declared, and its body binds no \
+         `{output}`; bind it in the body (`{output} := …`)"
+    )
 }
 
 /// The type a module's output `output` reaches its caller as, where the

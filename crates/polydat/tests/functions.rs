@@ -572,3 +572,31 @@ h := apply({arg}, cycle)
          function is passed only to a module parameter (type_system.md §9)"
     );
 }
+
+/// A tile's hole and branch condition are expressions of the scope the
+/// tile stands in: a function argument there is passed by name as in a
+/// binding, and a library module's call answers its declared type, so
+/// `sum_of(…) + 0.5` is an `f64` sum, on every engine. Before the fix a
+/// name in a function position of a hole was read as a wire (`f64_neg`
+/// "is a u64"), and a stdlib reducer no binding had called yet was
+/// typed `u64` under an operator.
+#[test]
+fn a_tile_hole_passes_a_function_by_name_and_calls_a_library_module() {
+    let src = format!(
+        "{TWICE}tile t : text := \"${{twice(f64_neg, v)}} ${{sum_of(for i in 1..4, map: to_f64(_)) + 0.5}} \
+         @if twice(f64_neg, v) > 1.0 {{ big }} @for k in 1..3 {{ ${{twice(f64_neg, to_f64(k))}} }}\"\n"
+    );
+    for engine in engines() {
+        let mut k = kernel(&src, engine);
+        assert_eq!(
+            read(k.as_mut(), 2, &["t"]),
+            [Value::Str("2.0 6.5 big 1.02.0".into())],
+            "{engine}"
+        );
+        assert_eq!(
+            read(k.as_mut(), 0, &["t"]),
+            [Value::Str("0.0 6.5  1.02.0".into())],
+            "{engine}"
+        );
+    }
+}

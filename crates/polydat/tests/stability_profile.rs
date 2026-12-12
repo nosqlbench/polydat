@@ -730,3 +730,42 @@ fn a_refusal_names_the_call_not_an_internal_node() {
         }
     }
 }
+
+/// A profile whose window never changes answers `None` on
+/// `settled_scale` and `settled_value` and values on its other members,
+/// and keeps them on every cycle while another wire's `None` comes and
+/// goes. Before the fix the push modes (the closure tier's push and
+/// push-pull, native push-pull) took a step's answer to be `None` only
+/// when its first output was, so the last other `None` leaving cleared
+/// the profile's bits while its step stayed current, and its `None`
+/// members read `0` and `0.0` from then on.
+#[test]
+fn a_partial_none_answer_stays_while_another_none_comes_and_goes() {
+    let src = "input cycle: u64\nextern xs: vec_f64 = \"[1.0, 1.1, 0.9, 1.0]\"\n\
+               a := vec_at([1, 2, 3], cycle % 5)\np := stability_profile(xs, [2, 4])\n";
+    for engine in engines_with_none() {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for cycle in 0..8u64 {
+            k.put_coordinates(&[cycle]);
+            let a = k.pull("a");
+            let want_a = if cycle % 5 < 3 {
+                Value::U64(cycle % 5 + 1)
+            } else {
+                Value::None
+            };
+            assert_eq!(a, want_a, "{engine}, cycle {cycle}");
+            assert_eq!(
+                k.pull("p.settled_scale"),
+                Value::None,
+                "{engine}, cycle {cycle}"
+            );
+            assert_eq!(
+                k.pull("p.settled_value"),
+                Value::None,
+                "{engine}, cycle {cycle}"
+            );
+            assert_eq!(k.pull("p.n"), u64s(&[2, 4]), "{engine}, cycle {cycle}");
+        }
+    }
+}
