@@ -1022,10 +1022,11 @@ fn type_mismatch_error_carries_binding_name() {
     );
 }
 
-/// Type-mismatch errors involving anonymous compiler-generated
-/// nodes name the user-level binding that owns them: rather than a
-/// bare `__anon_14 ──(String)──▶ __anon_13`, the prefix is the LHS
-/// binding (`overscan__anon_*`).
+/// Type-mismatch errors involving compiler-generated nodes name the
+/// user-level binding that owns them: rather than a bare
+/// `__anon_14 ──(str)──▶ __anon_13`, a node is named as the program
+/// wrote it, `'overscan' (u64_shl)`, or a part of it at its position,
+/// `` in 'overscan' ``.
 #[test]
 fn type_mismatch_error_names_user_binding_via_prefix() {
     // Bitwise-shift a String — u64_shl wants u64 on both sides;

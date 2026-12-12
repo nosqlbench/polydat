@@ -70,12 +70,18 @@ struct PendingNode {
 /// `func`, names the node: what the program wrote for it, as the DSL
 /// compiler labelled it ([`PolydatAssembler::label_call`]), or else the
 /// node's name and its function, `'r' (mod_wire)`, as a host that adds a
-/// node names it.
+/// node names it. A node the assembler or a compiler placed with no
+/// label, whose name begins `__` or holds `__anon_`, is named by its
+/// function alone (`` a `to_f64` the compiler placed ``): its name is
+/// no name the program wrote.
 fn sink_shown(labels: &HashMap<String, String>, name: &str, func: &str) -> String {
-    labels
-        .get(name)
-        .cloned()
-        .unwrap_or_else(|| format!("'{name}' ({func})"))
+    match labels.get(name) {
+        Some(label) => label.clone(),
+        None if name.starts_with("__") || name.contains("__anon_") => {
+            format!("a `{func}` the compiler placed")
+        }
+        None => format!("'{name}' ({func})"),
+    }
 }
 
 /// Errors that can occur during assembly.
@@ -86,13 +92,18 @@ pub enum AssemblyError {
     UnknownWire(String),
     /// A wire's type does not match the port it feeds and no adapter heals it.
     TypeMismatch {
-        /// The producing node.
+        /// The producing node, as the program wrote it: an input as
+        /// `'x'`, a node by the label the DSL compiler gave it,
+        /// `` `to_json(…)` at line 2, col 11 `` for a part of an
+        /// expression, or else as `'r' (hash)`, and an unlabelled node
+        /// the compiler placed by its function alone, never by a name
+        /// the compiler made up.
         from_node: String,
         /// Its output port index.
         from_port: usize,
         /// The output's type.
         from_type: PortType,
-        /// The consuming node.
+        /// The consuming node, named as `from_node` is.
         to_node: String,
         /// Its input port index.
         to_port: usize,
@@ -105,7 +116,7 @@ pub enum AssemblyError {
     CycleDetected,
     /// A node was wired with the wrong number of inputs.
     ArityMismatch {
-        /// The node.
+        /// The node, named as [`Self::TypeMismatch`] names one.
         node_name: String,
         /// Inputs its signature takes.
         expected: usize,
@@ -184,9 +195,15 @@ impl std::fmt::Display for AssemblyError {
                     "type mismatch: cannot connect {from_type} output to {to_type} input"
                 )?;
                 writeln!(f)?;
+                // A node of several outputs names the one that feeds
+                // the port; an input, and a node of one, is the value.
+                let from = match from_port {
+                    0 => from_node.clone(),
+                    p => format!("output {p} of {from_node}"),
+                };
                 writeln!(
                     f,
-                    "  {from_node} [{from_port}]  ──({from_type})──▶  {to_node} [{to_port}] expects {to_type}"
+                    "  {from}  ──({from_type})──▶  input {to_port} of {to_node}, which expects {to_type}"
                 )?;
                 writeln!(f)?;
                 // Suggest auto-adapters that exist
@@ -204,7 +221,7 @@ impl std::fmt::Display for AssemblyError {
                         Some("Add u64_to_bytes() between them to convert.")
                     }
                     (PortType::Str, PortType::Bytes) => {
-                        Some("String cannot be directly used as bytes.")
+                        Some("A string cannot be used directly as bytes.")
                     }
                     (PortType::U64, PortType::Json) => {
                         Some("Add to_json() between them to wrap as JSON.")
@@ -216,7 +233,7 @@ impl std::fmt::Display for AssemblyError {
                         Some("Add to_hex() or to_base64() to convert bytes to string.")
                     }
                     (PortType::Bytes, PortType::U64) => {
-                        Some("Bytes cannot be directly converted to u64.")
+                        Some("bytes cannot be converted directly to a u64.")
                     }
                     _ => None,
                 };
@@ -242,7 +259,7 @@ impl std::fmt::Display for AssemblyError {
                 expected,
                 got,
             } => {
-                write!(f, "wrong number of inputs for '{node_name}'\n\n")?;
+                write!(f, "wrong number of inputs for {node_name}\n\n")?;
                 writeln!(f, "  Expected {expected} input(s), but got {got}.")?;
                 if *got < *expected {
                     write!(f, "  Connect more wires to this node's input ports.")
@@ -2653,7 +2670,7 @@ impl PolydatAssembler {
             let got = pn.inputs.len();
             if expected != got {
                 return Err(AssemblyError::ArityMismatch {
-                    node_name: pn.name.clone(),
+                    node_name: sink_shown(&self.call_labels, &pn.name, &pn.node.meta().name),
                     expected,
                     got,
                 });
@@ -2824,9 +2841,13 @@ impl PolydatAssembler {
                     if strict {
                         return Err(AssemblyError::Other(format!(
                             "strict mode: implicit type coercion {source_type} → {expected_type} \
-                             into '{}'. Use an explicit conversion function (e.g., to_f64, \
+                             into {}. Use an explicit conversion function (e.g., to_f64, \
                              to_i64, trunc_u64).",
-                            all_nodes[node_idx].name
+                            sink_shown(
+                                &self.call_labels,
+                                &all_nodes[node_idx].name,
+                                &all_nodes[node_idx].node.meta().name
+                            )
                         )));
                     }
                     // A widening whose carrier word is the same in both
@@ -2885,9 +2906,13 @@ impl PolydatAssembler {
                     }
                 } else {
                     let from_name = match wire_ref {
-                        WireRef::Input(n) => n.clone(),
-                        WireRef::Node(n, _) => n.clone(),
+                        WireRef::Input(n) => format!("'{n}'"),
+                        WireRef::Node(n, _) => {
+                            let source = &all_nodes[all_name_to_idx[n]];
+                            sink_shown(&self.call_labels, n, &source.node.meta().name)
+                        }
                     };
+                    let sink = &all_nodes[node_idx];
                     return Err(AssemblyError::TypeMismatch {
                         from_node: from_name,
                         from_port: match wire_ref {
@@ -2895,7 +2920,7 @@ impl PolydatAssembler {
                             WireRef::Node(_, p) => *p,
                         },
                         from_type: source_type,
-                        to_node: all_nodes[node_idx].name.clone(),
+                        to_node: sink_shown(&self.call_labels, &sink.name, &sink.node.meta().name),
                         to_port: port_idx,
                         to_type: expected_type,
                     });

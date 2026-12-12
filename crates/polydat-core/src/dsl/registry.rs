@@ -970,7 +970,10 @@ pub enum OutputType {
     /// `mod`, …) whose I/O contract is type-fixed.
     Fixed,
     /// The function's single output port has the same type as the
-    /// input wire at the given index. The build dispatch resolves
+    /// argument that fills the parameter at the given index of
+    /// [`FuncSig::params`]. The DSL's type inference reads that
+    /// argument's type for the call's, so `default_or(x, 0.0) * k`
+    /// over an `f64` `x` is an `f64` product. The build dispatch resolves
     /// the wire's type from the assembler and the module's
     /// `build_node` reads it from the supplied `wire_types` slice
     /// to construct a port-typed node. Used by pass-through
@@ -1280,13 +1283,16 @@ pub fn by_category() -> Vec<(FuncCategory, Vec<FuncSig>)> {
 }
 
 /// Find the closest function name to a misspelling, among the
-/// registered functions and the [`Overload`] names.
+/// registered functions and the [`Overload`] names. A function whose
+/// name begins `__`, the catalog's adapters (`__f64_to_i64`), is the
+/// compiler's and is never suggested.
 pub fn suggest_function(name: &str) -> Option<&'static str> {
     let reg = registry();
     let names = reg
         .iter()
         .map(|sig| sig.name)
-        .chain(overloads().map(|o| o.name));
+        .chain(overloads().map(|o| o.name))
+        .filter(|candidate| !candidate.starts_with("__"));
     let mut best: Option<(&str, usize)> = None;
     for candidate in names {
         let dist = edit_distance(name, candidate);

@@ -134,7 +134,7 @@ impl LateMemo {
     /// The node built for `values`, one per late constant in order, and
     /// its number: built on the first ask for them, the same `Arc` and
     /// number on every ask after. A value the node refuses is the
-    /// [`KernelError::Specialization`](crate::KernelError::InitConstant)
+    /// [`KernelError::InitConstant`](crate::KernelError::InitConstant)
     /// the kernel's initialization reports, in the words the refusal of
     /// the literal at build uses.
     pub(crate) fn node_for(
@@ -316,9 +316,8 @@ pub(crate) fn bind_values(scratch: &mut [ScratchBuf], id: u64, node: Arc<dyn Pol
 
 /// Run the `u64` op `entry` binds over `own`, the node's own input
 /// slots, when it binds the node numbered `id`: `false`, running
-/// nothing, when it binds another number or no `u64` op. The closure
-/// tier's step runs this inline (`StepOp::Late`), and the stand-in's
-/// closure first.
+/// nothing, when it binds another number or no `u64` op. The stand-in's
+/// closure runs this first, on the closure tier.
 #[inline(always)]
 pub(crate) fn run_bound_u64(entry: &ScratchBuf, id: u64, own: &[u64], outputs: &mut [u64]) -> bool {
     if let ScratchBuf::Late(crate::ast::LateBinding(Some(bound))) = entry

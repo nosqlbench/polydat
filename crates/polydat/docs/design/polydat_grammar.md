@@ -680,6 +680,11 @@ through the catalog's widening to `f64`. `+` with a `str` operand on
 either side is concatenation (`str_concat`), and a chain of them is one
 call. `**` is always `pow` (`f64`).
 
+A call operand is of the type its node answers. A pass-through, whose
+answer is the argument it hands on (`default_or`, `log_info`), is of
+that argument's type, so `default_or(vec_mean(s), 0.0) * k` over an
+`f64` `k` is an `f64` product.
+
 No integer type holds every value of both a `u64` and a signed integer,
 so an operator over the two is refused when the program is built,
 naming the expression and both types: `a + cycle` over an `i64` `a` is
@@ -1233,7 +1238,10 @@ parameter it leaves open with the **hole** `_`, by name (`k: 1.5, x:
 _`) or by position (`1.5, _`). The holes, not the position, make a call
 partial: a call with no hole is an ordinary call everywhere, a value. A
 partial application is a function of its holes, in the order they are
-written.
+written. `fold`'s step and map (§[16.1a](#sec-for-fold)) and a library
+node's constant parameter that declares a function type
+(`stability_profile`'s `reducer`, module_system.md §8.2) take the same
+arguments.
 
 A hole may rename the parameter it leaves open, `lo: _ as extrema`: the
 partial function's parameter is then called `extrema` wherever the
@@ -1808,6 +1816,7 @@ json
 ext
 handle
 vec_f32 vec_i32 vec_f64 vec_i64 vec_f16 vec_i16 vec_i8
+vec_u64 vec_bool
 vec_str
 forms fragment admitted_rows
 ```

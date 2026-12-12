@@ -108,17 +108,29 @@ fn const_key(c: &ConstArg) -> String {
 /// (stability_profile)` or `'a, b' (f)`, where each is a name the program
 /// wrote, and otherwise, for a call nested in an expression, written in a
 /// module's body or answering a record within an expression, the call at
-/// its position, `` `stability_profile(…)` at line 2, col 6 ``.
+/// its position, `` `stability_profile(…)` at line 2, col 6 ``
+/// ([`expr_label`]).
 fn call_label(call: &CallExpr, targets: &[String]) -> String {
-    let written = |name: &String| !name.starts_with("__") && !name.contains("__anon_");
-    if !targets.is_empty() && targets.iter().all(written) {
+    if !targets.is_empty() && targets.iter().all(|t| is_written(t)) {
         format!("'{}' ({})", targets.join(", "), call.func)
     } else {
-        format!(
-            "`{}(…)` at line {}, col {}",
-            call.func, call.span.line, call.span.col
-        )
+        expr_label(&format!("{}(…)", call.func), call.span)
     }
+}
+
+/// Whether `name` is one the program wrote, not one the compiler made
+/// up for a value nested in an expression (`r__anon_0`), for a module
+/// body's binding (`__m_0_o`) or for another internal node
+/// (`__destruct_3`).
+pub(super) fn is_written(name: &str) -> bool {
+    !name.starts_with("__") && !name.contains("__anon_")
+}
+
+/// How a refusal names a node the compiler placed for a part of an
+/// expression, `shown` as written at `span`: `` `hash(…)` at line 2,
+/// col 6 ``.
+pub(super) fn expr_label(shown: &str, span: Span) -> String {
+    format!("`{shown}` at line {}, col {}", span.line, span.col)
 }
 
 impl Compiler {

@@ -866,7 +866,10 @@ pub(crate) fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String
 
 /// Build the rich diagnostic message for a node-level eval panic, on
 /// every engine (engines.md §3.4): the original payload, the node's
-/// function name, every output it feeds, the program's diagnostic
+/// function name, every output it feeds that the program names (an
+/// output named for a part of an expression, `n__anon_0`, is left out,
+/// and a node that feeds only such outputs is "a part of an
+/// expression"), the program's diagnostic
 /// context (typically the source path / scope label), and the input
 /// values, already formatted (the interpreter's `Value`s through
 /// [`format_value_for_diag`], a compiled kernel's slots through its
@@ -887,9 +890,19 @@ pub(crate) fn enrich_panic(
     inputs: &[String],
 ) -> String {
     let original = panic_payload_text(payload.as_ref());
+    // A name the compiler made up for a part of an expression
+    // (`n__anon_0`) is no name the program wrote, so it is not shown.
+    let written: Vec<&str> = output_names
+        .iter()
+        .copied()
+        .filter(|n| !n.starts_with("__") && !n.contains("__anon_"))
+        .collect();
     let outputs_label = if output_names.is_empty() {
         "no declared output".to_string()
+    } else if written.is_empty() {
+        "a part of an expression".to_string()
     } else {
+        let output_names = &written;
         format!(
             "output{} {}",
             if output_names.len() == 1 { "" } else { "s" },

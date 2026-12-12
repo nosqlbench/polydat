@@ -842,8 +842,9 @@ same messages (`const z := 0` then `hash_range(x, z)` is
 `bad constant hash_range: max must be non-zero`). A `bool` value is `1`
 or `0` for a `bool` parameter and refused for any other
 (`<param> expects u64, got bool true`). An expression whose value is
-fixed only when the kernel is initialized (a `const` over an extern, a
-`for` body's tuple value) fills a state constant then: the node is
+fixed only when the kernel is initialized (a `const` over an extern, an
+extern with no default read directly, such as a `for` body's tuple
+value) fills a state constant then: the node is
 built from the value the kernel holds, once per distinct value per
 program, and the factory checks it then exactly as it checks the
 literal, failing `Kernel::init` with `KernelError::InitConstant` in the
@@ -854,8 +855,8 @@ refuses a later one saying why. An expression
 whose value may change while the kernel lives is refused before the
 factory runs, naming what it reads and why: `<function>: <param> takes
 a value fixed for the kernel's life; `<expr>` reads the input `cycle`,
-which changes every cycle`, and likewise for an extern read directly
-(`which a host may set at any time`), a binding that is not a `const`,
+which changes every cycle`, and likewise for an extern with a default
+read directly (`which a host may set at any time`), a binding that is not a `const`,
 and a module call. Through a module the same holds for the caller's
 consts and for the module body's own.
 

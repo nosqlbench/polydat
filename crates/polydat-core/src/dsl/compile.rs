@@ -87,11 +87,12 @@ pub enum EmbeddingError {
     /// auto-adapters cannot heal. Produced by the assembly
     /// pass during compilation.
     TypeMismatch {
-        /// The producing node.
+        /// The producing node, as the assembler's refusal names it
+        /// ([`AssemblyError::TypeMismatch`](crate::compile::assembly::AssemblyError::TypeMismatch)).
         from_node: String,
         /// Its output type.
         from_type: crate::ast::PortType,
-        /// The consuming node.
+        /// The consuming node, named as `from_node` is.
         to_node: String,
         /// The type its port requires.
         to_type: crate::ast::PortType,
@@ -174,8 +175,8 @@ impl std::fmt::Display for EmbeddingError {
                 write!(
                     f,
                     "type mismatch in '{source}': cannot connect \
-                     {from_type} output of '{from_node}' to {to_type} \
-                     input of '{to_node}'"
+                     {from_type} output of {from_node} to {to_type} \
+                     input of {to_node}"
                 )
             }
             EmbeddingError::NodeEvalPanic {

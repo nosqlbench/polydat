@@ -625,34 +625,51 @@ fn a_list_literal_is_a_constant_typed_list() {
     );
 }
 
+/// The refusal corpus: a program body, after `input cycle: u64`, of each
+/// kind of refusal the compiler gives, among them a type mismatch at a
+/// call, inside an expression, at an operator, in a module's body, at a
+/// record's member and in an `if`, a misspelled function, a starting
+/// value no conversion takes and a nested tile's hole.
+const REFUSALS: &[&str] = &[
+    "extern d: u8 = 1 + 1\n",
+    "extern v: vec_i32 = [cycle]\n",
+    "extern j: json = 5\n",
+    "shared c: u64 := \"x\" + \"y\"\n",
+    "shared c: u8 := 1.5\n",
+    "r := hash(-2)\n",
+    "r := to_f64(cycle, 2)\n",
+    "r := \"7\" == 7\n",
+    "r := cycle as u8\n",
+    "r := 1.5 as u64\n",
+    "r := [cycle, 2]\n",
+    "r := if(cycle, 1)\n",
+    "m(x: u8) -> (o: u8) := { o := x }\nr := m(cycle)\n",
+    "m(x: json) -> (o: json) := { o := x }\nr := m(\"[1]\")\n",
+    "m(x: u64) -> (o: bool) := { o := x }\nr := m(cycle)\n",
+    "r := unfair_coin(cycle, cycle)\n",
+    "r := min()\n",
+    "r := bool_not(cycle)\n",
+    "r := to_json(cycle) < to_json(cycle)\n",
+    "shared d: i64 := 2 - 7\n",
+    "r := if(cycle, to_json(cycle), u64_to_bytes(cycle))\n",
+    "r := hash(to_json(cycle))\n",
+    "r := hash(to_json(cycle)) + 1\n",
+    "r := to_json(cycle) * 2\n",
+    "r := hash(u64_to_bytes(cycle)) * 3\n",
+    "m(x: u64) -> (o: u64) := { o := hash(to_json(x)) + 1 }\nr := m(cycle) + 1\n",
+    "r := stability(to_json(cycle)).level\n",
+    "r := if(cycle > 1, hash(u64_to_bytes(cycle)), 2)\n",
+    "extern s: vec_f64\nr := default_or(vec_mean(s), 0.0) * to_json(cycle)\n",
+    "r := f64_to_u64(cycle)\n",
+    "extern d: u8 = \"soon\"\n",
+    "shared d: u8 := \"soon\"\n",
+    "tile t : text := \"@for a in 0..2 {@for b in 0..2 {${b: i64}}}\"\n",
+];
+
 /// No refusal shows a Rust form: no `Span {`, no syntax-tree variant, no
-/// `Value` variant and no type variant, over a refusal of each kind the
-/// statement compiler gives (L13).
+/// `Value` variant and no type variant, over the refusal corpus (L13).
 #[test]
 fn no_refusal_shows_a_rust_form() {
-    let programs = [
-        "extern d: u8 = 1 + 1\n",
-        "extern v: vec_i32 = [cycle]\n",
-        "extern j: json = 5\n",
-        "shared c: u64 := \"x\" + \"y\"\n",
-        "shared c: u8 := 1.5\n",
-        "r := hash(-2)\n",
-        "r := to_f64(cycle, 2)\n",
-        "r := \"7\" == 7\n",
-        "r := cycle as u8\n",
-        "r := 1.5 as u64\n",
-        "r := [cycle, 2]\n",
-        "r := if(cycle, 1)\n",
-        "m(x: u8) -> (o: u8) := { o := x }\nr := m(cycle)\n",
-        "m(x: json) -> (o: json) := { o := x }\nr := m(\"[1]\")\n",
-        "m(x: u64) -> (o: bool) := { o := x }\nr := m(cycle)\n",
-        "r := unfair_coin(cycle, cycle)\n",
-        "r := min()\n",
-        "r := bool_not(cycle)\n",
-        "r := to_json(cycle) < to_json(cycle)\n",
-        "shared d: i64 := 2 - 7\n",
-        "r := if(cycle, to_json(cycle), u64_to_bytes(cycle))\n",
-    ];
     let variants = [
         "Span {",
         "IntLit(",
@@ -680,7 +697,7 @@ fn no_refusal_shows_a_rust_form() {
     let types = [
         "U8", "U16", "U32", "U64", "I64", "F64", "Str", "Json", "Bytes", "Bool",
     ];
-    for body in programs {
+    for body in REFUSALS {
         let src = format!("input cycle: u64\n{body}");
         let text = refusal(&src);
         for v in variants {
@@ -692,5 +709,50 @@ fn no_refusal_shows_a_rust_form() {
                 .any(|word| word == t);
             assert!(!shown, "the variant `{t}` in: {text}\n{src}");
         }
+    }
+}
+
+/// No refusal names a node, a function or a tile the compiler made up:
+/// nothing in the refusal corpus's text holds `__` (`__destruct_3`,
+/// `r__anon_0`, `__m_0_o`, the catalog's `__str_to_u8`, a nested tile's
+/// `__b0`), nor does the failure of a `const` whose node fails at
+/// initialization, which names the outputs the node feeds. A node is
+/// named as the program wrote it, `'r' (hash)`, or a part of an
+/// expression at its position, `` `to_json(…)` at line 2, col 11 ``.
+#[test]
+fn no_refusal_shows_an_internal_name() {
+    let init = "extern text: str = \"x\"\nconst n := vec_len_i32(str_to_vec_i32(text))\n";
+    for body in REFUSALS.iter().chain([&init]) {
+        let src = format!("input cycle: u64\n{body}");
+        let text = refusal(&src);
+        assert!(!text.contains("__"), "an internal name in: {text}\n{src}");
+    }
+}
+
+/// A type mismatch names both ends as the program wrote them, a nested
+/// call and an operator at their positions, and a module body's call at
+/// its position in the module's text.
+#[test]
+fn a_type_mismatch_names_what_the_program_wrote() {
+    let cases = [
+        (
+            "r := hash(to_json(cycle))\n",
+            "`to_json(…)` at line 2, col 11  ──(json)──▶  input 0 of 'r' (hash), which expects u64",
+        ),
+        (
+            "r := hash(to_json(cycle)) + 1\n",
+            "`to_json(…)` at line 2, col 11  ──(json)──▶  input 0 of `hash(…)` at line 2, col 6, \
+             which expects u64",
+        ),
+        (
+            "m(x: u64) -> (o: u64) := { o := hash(to_json(x)) + 1 }\nr := m(cycle) + 1\n",
+            "`to_json(…)` at line 2, col 38  ──(json)──▶  input 0 of `hash(…)` at line 2, col 33, \
+             which expects u64",
+        ),
+    ];
+    for (body, want) in cases {
+        let src = format!("input cycle: u64\n{body}");
+        let text = refusal(&src);
+        assert!(text.contains(want), "want `{want}` in: {text}\n{src}");
     }
 }

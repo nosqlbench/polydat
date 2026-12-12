@@ -48,6 +48,7 @@ impl Compiler {
         let encoding = tile.encoding.clone().unwrap_or_else(|| "text".to_string());
         let mut lowering = TileLowering {
             tile_name: tile.name.clone(),
+            shown: shown_tile(&tile.name),
             encoding: encoding.clone(),
             options: tile.options.clone(),
             inputs: Vec::new(),
@@ -99,7 +100,7 @@ impl Compiler {
         let bodies = lowering.bodies.clone();
         let program = std::sync::Arc::new(
             crate::library::tile_render::TileProgram::from_parts(spec, bodies)
-                .map_err(|e| format!("tile '{}': {e}", tile.name))?,
+                .map_err(|e| format!("{}: {e}", shown_tile(&tile.name)))?,
         );
         let wires: Vec<crate::compile::assembly::WireRef> = lowering
             .inputs
@@ -131,7 +132,7 @@ impl Compiler {
             &wire_types,
             &[super::factory::ConstArg::Opaque(program)],
         )
-        .map_err(|e| format!("tile '{}': {e}", tile.name))?;
+        .map_err(|e| format!("{}: {e}", shown_tile(&tile.name)))?;
         asm.add_node(&tile.name, node, wires);
         // The tile's name joins the binding targets, which the output
         // pass declares in the order they were bound. Registering the
@@ -532,9 +533,23 @@ impl Compiler {
     }
 }
 
+/// How a refusal names the tile `name`: `tile 't'`, or, for a tile the
+/// lowering named for a tile nested in another's projection body
+/// (`__b0`), `a nested tile`, which the outer tile's refusal names
+/// around it.
+fn shown_tile(name: &str) -> String {
+    if name.starts_with("__") {
+        "a nested tile".to_string()
+    } else {
+        format!("tile '{name}'")
+    }
+}
+
 /// State for one tile's lowering.
 struct TileLowering {
     tile_name: String,
+    /// The tile as a refusal names it ([`shown_tile`]).
+    shown: String,
     encoding: String,
     options: TileOptions,
     /// Wire names passed to `tile_render`, in input order.
@@ -678,7 +693,7 @@ impl TileLowering {
                         compiler.validation_mode(),
                         &compiler.source_scope(),
                     )
-                    .map_err(|e| format!("tile '{}': projection: {e}", self.tile_name))?;
+                    .map_err(|e| format!("{}: projection: {e}", self.shown))?;
                     compiler
                         .pending_events
                         .extend(super::traversal::warning_events(source, &warnings));
@@ -696,8 +711,8 @@ impl TileLowering {
                             })
                             .map_err(|e| {
                                 format!(
-                                    "tile '{}': projection `for {}`: {e}",
-                                    self.tile_name,
+                                    "{}: projection `for {}`: {e}",
+                                    self.shown,
                                     source.to_text()
                                 )
                             })?;
@@ -721,16 +736,16 @@ impl TileLowering {
                         }
                         if expr_text.contains('{') {
                             return Err(format!(
-                                "tile '{}': projection `for {}`: generator `{expr_text}` uses a `{{name}}` placeholder; \
+                                "{}: projection `for {}`: generator `{expr_text}` uses a `{{name}}` placeholder; \
                                  in a tile the generator is an expression over the scope's wires, so name the wire directly",
-                                self.tile_name,
+                                self.shown,
                                 source.to_text()
                             ));
                         }
                         let expr = super::tile::parse_hole_expr(&expr_text).map_err(|e| {
                             format!(
-                                "tile '{}': projection `for {}`: generator `{expr_text}`: {e}",
-                                self.tile_name,
+                                "{}: projection `for {}`: generator `{expr_text}`: {e}",
+                                self.shown,
                                 source.to_text()
                             )
                         })?;
@@ -739,8 +754,8 @@ impl TileLowering {
                             .compile_binding(asm, std::slice::from_ref(&wire), &expr)
                             .map_err(|e| {
                                 format!(
-                                    "tile '{}': projection `for {}`: generator `{expr_text}`: {e}",
-                                    self.tile_name,
+                                    "{}: projection `for {}`: generator `{expr_text}`: {e}",
+                                    self.shown,
                                     source.to_text()
                                 )
                             })?;
@@ -813,16 +828,12 @@ impl TileLowering {
                     let body = compiler
                         .body_source_for(
                             &src,
-                            &format!("tile '{}' :: projection body", self.tile_name),
-                            &format!(
-                                "tile '{}' projection body {}",
-                                self.tile_name,
-                                self.children.len()
-                            ),
+                            &format!("{} :: projection body", self.shown),
+                            &format!("{} projection body {}", self.shown, self.children.len()),
                         )
-                        .map_err(|e| format!("tile '{}': projection body: {e}", self.tile_name))?;
+                        .map_err(|e| format!("{}: projection body: {e}", self.shown))?;
                     body.program_on(crate::Engine::Interpreter(crate::JitMode::Auto))
-                        .map_err(|e| format!("tile '{}': projection body: {e}", self.tile_name))?;
+                        .map_err(|e| format!("{}: projection body: {e}", self.shown))?;
                     self.bodies.push(std::sync::Arc::new(body));
                     self.children.push(ChildSpec {
                         source: src,
@@ -930,7 +941,7 @@ impl TileLowering {
         position: HolePosition,
         cond: bool,
     ) -> Result<HoleTyping, String> {
-        let tile = &self.tile_name;
+        let tile = &self.shown;
         let expectation = if cond {
             "a truth value"
         } else {
@@ -958,14 +969,14 @@ impl TileLowering {
                 | PortType::RegF64x2
         ) {
             return Err(format!(
-                "tile '{tile}': hole `{text}`: a {} wire has no text form and cannot fill a hole",
+                "{tile}: hole `{text}`: a {} wire has no text form and cannot fill a hole",
                 wire.to_keyword()
             ));
         }
         let declared_ty = match declared {
             Some(kw) => Some(
                 PortType::from_keyword(kw)
-                    .ok_or_else(|| format!("tile '{tile}': hole `{text}`: unknown type '{kw}'"))?,
+                    .ok_or_else(|| format!("{tile}: hole `{text}`: unknown type '{kw}'"))?,
             ),
             None => None,
         };
@@ -980,7 +991,7 @@ impl TileLowering {
         {
             if crate::compile::assembly::auto_adapter(wire, to).is_none() {
                 return Err(format!(
-                    "tile '{tile}': hole `{text}`: no conversion from the wire type {} to the declared type {}; \
+                    "{tile}: hole `{text}`: no conversion from the wire type {} to the declared type {}; \
                      write the conversion explicitly in the expression",
                     wire.to_keyword(),
                     to.to_keyword()
@@ -988,7 +999,7 @@ impl TileLowering {
             }
             if self.strict {
                 return Err(format!(
-                    "tile '{tile}': hole `{text}`: strict mode rejects the implicit {} -> {} adapter the declaration needs; \
+                    "{tile}: hole `{text}`: strict mode rejects the implicit {} -> {} adapter the declaration needs; \
                      write the conversion explicitly in the expression",
                     wire.to_keyword(),
                     to.to_keyword()
@@ -1069,7 +1080,7 @@ impl TileLowering {
         let typing = self.type_hole(text, wire, enc.ty.as_deref(), enc.position, enc.cond)?;
         enc.ty = Some(typing.effective.to_keyword().to_string());
         let name = self.next_name("h");
-        let err = |e: String| format!("tile '{}': hole `{text}`: {e}", self.tile_name);
+        let err = |e: String| format!("{}: hole `{text}`: {e}", self.shown);
         let value = match typing.adapter {
             // A truth is the `as bool` reading, which the lowering
             // builds as `if` reads a condition.
@@ -1209,9 +1220,9 @@ impl TileLowering {
             )
         {
             return Err(format!(
-                "tile '{}': projection `for {text}` orders a continuous source with `{strategy}`; \
+                "{}: projection `for {text}` orders a continuous source with `{strategy}`; \
                  a continuous source needs a sampling strategy: halton, sobol, lhs, shuffle, or extrema",
-                self.tile_name
+                self.shown
             ));
         }
         match c.metadata().cardinality {
@@ -1222,15 +1233,15 @@ impl TileLowering {
             // it is for the `for` construct, so it projects.
             C::Unbounded if has_unhinted_source(c) => Ok(()),
             C::Unbounded => Err(format!(
-                "tile '{}': projection `for {text}` has unbounded cardinality; a projection renders once per tuple and needs a finite source",
-                self.tile_name
+                "{}: projection `for {text}` has unbounded cardinality; a projection renders once per tuple and needs a finite source",
+                self.shown
             )),
             // A continuous interval has no finite tuple set of its own;
             // an order strategy with a count samples one.
             C::Continuous { .. } | C::ContinuousAtMost { .. } | C::Hybrid(_) => Err(format!(
-                "tile '{}': projection `for {text}` ranges over a continuous source, which has no finite tuple set; \
+                "{}: projection `for {text}` ranges over a continuous source, which has no finite tuple set; \
                  add `order <strategy>/<count>` (halton, sobol, lhs, or shuffle) to sample that many points",
-                self.tile_name
+                self.shown
             )),
         }
     }
@@ -1246,17 +1257,17 @@ impl TileLowering {
         for pred in filter_predicates(c) {
             if let Some(composed) = composed_names(&pred).first() {
                 return Err(format!(
-                    "tile '{}': projection `for {text}`: predicate placeholder `{{{}}}` composes the name of a wire outside the comprehension; \
+                    "{}: projection `for {text}`: predicate placeholder `{{{}}}` composes the name of a wire outside the comprehension; \
                      a projection's predicate sees only its elements",
-                    self.tile_name, composed.text
+                    self.shown, composed.text
                 ));
             }
             for name in placeholder_names(&pred) {
                 if !elements.contains(&name) {
                     return Err(format!(
-                        "tile '{}': projection `for {text}`: predicate placeholder `{{{name}}}` names a wire outside the comprehension; \
+                        "{}: projection `for {text}`: predicate placeholder `{{{name}}}` names a wire outside the comprehension; \
                          a projection's predicate sees only its elements",
-                        self.tile_name
+                        self.shown
                     ));
                 }
             }
@@ -1287,7 +1298,7 @@ impl TileLowering {
             compiler.validation_mode(),
             &compiler.source_scope(),
         )
-        .map_err(|e| format!("tile '{}': nested projection: {e}", self.tile_name))?;
+        .map_err(|e| format!("{}: nested projection: {e}", self.shown))?;
         compiler
             .pending_events
             .extend(super::traversal::warning_events(source, &warnings));
@@ -1303,8 +1314,8 @@ impl TileLowering {
                 })
                 .map_err(|e| {
                     format!(
-                        "tile '{}': nested projection `for {}`: {e}",
-                        self.tile_name,
+                        "{}: nested projection `for {}`: {e}",
+                        self.shown,
                         source.to_text()
                     )
                 })?;
@@ -1340,8 +1351,8 @@ impl TileLowering {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "tile '{}': producer '{name}' is not bound before this tile",
-                        self.tile_name
+                        "{}: producer '{name}' is not bound before this tile",
+                        self.shown
                     )
                 })?;
             for r in placeholder_names(&p.source_text) {

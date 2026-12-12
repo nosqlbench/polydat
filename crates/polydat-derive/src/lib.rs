@@ -3017,9 +3017,11 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
     // When the return type is `Value`, the
     // output port type tracks the first PolyWire arg's runtime
     // port type (SameAsInput). Otherwise it's the primitive's
-    // fixed PortType.
+    // fixed PortType. The index is the argument's position among the
+    // FuncSig's params, which leave the Setup args out.
     let first_polywire_idx: Option<usize> = args
         .iter()
+        .filter(|a| !matches!(a.kind, ArgKind::Setup(_)))
         .enumerate()
         .find(|(_, a)| matches!(a.kind, ArgKind::PolyWire))
         .map(|(i, _)| i);

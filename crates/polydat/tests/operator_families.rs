@@ -1018,3 +1018,63 @@ fn a_module_named_after_a_library_node_is_typed_as_the_module() {
         }
     }
 }
+
+/// A pass-through answers the type of the argument it hands on, so an
+/// operator over `default_or` or `log_info` is of that argument's
+/// family: `default_or(vec_mean(s), 0.0) * k` is an `f64` product, and
+/// a named argument types the call as a positional one does, on every
+/// engine. Where the argument answers `None`, an empty list's mean or a
+/// one-element list's variance, the fallback stands for it before the
+/// operator, on every engine that keeps a `None`.
+#[test]
+fn an_operator_over_a_pass_through_is_of_its_arguments_family() {
+    let src = "input cycle: u64\n\
+               extern s: vec_f64 = [1.0, 2.0, 4.0]\n\
+               extern si: vec_i64 = [3, -5]\n\
+               extern k: f64 = 2.0\n\
+               a := default_or(vec_mean(s), 0.0) * k\n\
+               b := default_or(vec_min(s), 0.0) + k\n\
+               c := default_or(vec_variance(s), 0.0) - k\n\
+               d := default_or(vec_sum(si), 0) * 2\n\
+               e := default_or(vec_mean(s), 0.0) < k\n\
+               f := log_info(vec_mean(si)) / 2.0\n\
+               g := default_or(value: vec_max(s), fallback: 0.0) * k\n\
+               h := default_or(to_f64(cycle), 0.0) * 0.5\n";
+    for engine in engines() {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        for cycle in 0..3u64 {
+            k.put_coordinates(&[cycle]);
+            assert_eq!(k.pull("a"), Value::F64(7.0 / 3.0 * 2.0), "{engine}");
+            assert_eq!(k.pull("b"), Value::F64(3.0), "{engine}");
+            // Welford's variance of `[1, 2, 4]`, `7/3` to the last
+            // bit it rounds to, less `2.0`.
+            assert_eq!(
+                k.pull("c"),
+                Value::F64(0.333_333_333_333_333_04),
+                "{engine}"
+            );
+            assert_eq!(k.pull("d"), Value::I64(-4), "{engine}");
+            assert_eq!(k.pull("e"), Value::Bool(false), "{engine}");
+            assert_eq!(k.pull("f"), Value::F64(-0.5), "{engine}");
+            assert_eq!(k.pull("g"), Value::F64(8.0), "{engine}");
+            assert_eq!(k.pull("h"), Value::F64(cycle as f64 * 0.5), "{engine}");
+        }
+    }
+    let src = "input cycle: u64\n\
+               extern empty: vec_f64 = []\n\
+               extern one: vec_f64 = [1.0]\n\
+               extern k: f64 = 2.0\n\
+               a := default_or(vec_mean(empty), 0.5) * k\n\
+               c := default_or(vec_variance(one), 0.25) - k\n";
+    for engine in engines()
+        .into_iter()
+        .filter(|e| !matches!(e, Engine::PureNative(_)))
+    {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.put_coordinates(&[0]);
+        assert_eq!(k.pull("a"), Value::F64(1.0), "{engine}");
+        assert_eq!(k.pull("c"), Value::F64(0.25 - 2.0), "{engine}");
+    }
+}

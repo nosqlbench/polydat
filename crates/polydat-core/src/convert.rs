@@ -135,9 +135,18 @@ pub fn to_port(value: Value, to: PortType) -> Result<Value, ConvertError> {
             }
         }
         Ok(converted) => Ok(converted),
+        // An adapter's failure names the adapter (`__str_to_u8: cannot
+        // parse …`), a node no program writes; the refusal names the
+        // two types instead, so the adapter's name is left out.
         Err(reason) => Err(refused(match RefusedValue::outside(&value, to) {
             Some(given) => ConvertRefusal::OutOfRange(given),
-            None => ConvertRefusal::Failed(reason),
+            None => {
+                let named = format!("{}: ", adapter.meta().name);
+                ConvertRefusal::Failed(match reason.strip_prefix(&named) {
+                    Some(rest) => rest.to_string(),
+                    None => reason,
+                })
+            }
         })),
     }
 }

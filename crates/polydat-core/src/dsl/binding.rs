@@ -468,6 +468,32 @@ fn flatten_str_add(expr: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
+/// The argument of `call` that fills its parameter `i` of `params`: the
+/// `i`th positional argument, or else the argument named for it. A
+/// pass-through's output is of this argument's type
+/// ([`registry::OutputType::SameAsInput`]).
+fn same_as_input_arg<'e>(
+    call: &'e CallExpr,
+    params: &[crate::dsl::registry::ParamSpec],
+    i: usize,
+) -> Option<&'e Expr> {
+    let name = params.get(i)?.name;
+    let positional = call
+        .args
+        .iter()
+        .filter_map(|arg| match arg {
+            Arg::Positional(e) => Some(e),
+            Arg::Named(..) => None,
+        })
+        .nth(i);
+    positional.or_else(|| {
+        call.args.iter().find_map(|arg| match arg {
+            Arg::Named(n, e) if n == name => Some(e),
+            _ => None,
+        })
+    })
+}
+
 /// Infer the output `PortType` of an expression without compiling it.
 ///
 /// Uses heuristics to infer the output port type (u64, f64, str, a
@@ -490,7 +516,9 @@ fn flatten_str_add(expr: &Expr, out: &mut Vec<Expr>) {
 /// module's, as `u64`), so a module `min` or `sin` is typed as itself
 /// and not as the library node of its name; and otherwise by the
 /// registry, a variadic overload such as `min` by its arguments'
-/// family ([`registry::Overload::variadic`]).
+/// family ([`registry::Overload::variadic`]), and a pass-through whose
+/// output is of its argument's type (`default_or`, `log_info`,
+/// [`registry::OutputType::SameAsInput`]) by that argument's type.
 pub(super) fn infer_expr_type(
     expr: &Expr,
     asm: &PolydatAssembler,
@@ -598,8 +626,18 @@ pub(super) fn infer_expr_type(
                 }
                 None => call.func.as_str(),
             };
-            if let Some(port) = crate::dsl::registry::lookup(f).and_then(|sig| sig.output_port) {
+            let sig = crate::dsl::registry::lookup(f);
+            if let Some(port) = sig.and_then(|sig| sig.output_port) {
                 return port;
+            }
+            // A pass-through (`default_or`, `log_info`) answers the
+            // type of the argument it hands on, so
+            // `default_or(vec_mean(s), 0.0) * k` is an `f64` product.
+            if let Some(sig) = sig
+                && let crate::dsl::registry::OutputType::SameAsInput(i) = sig.output_type
+                && let Some(arg) = same_as_input_arg(call, sig.params, i)
+            {
+                return infer_expr_type(arg, asm, compiler);
             }
             // Heuristic based on function name prefix/membership.
             if f.starts_with("f64_")
@@ -782,6 +820,16 @@ impl Compiler {
             }
             _ => false,
         };
+        // A node the compiler names for a part of an expression is
+        // labelled with what the program wrote there, so a refusal of
+        // one of its inputs never names the made-up node; a call's own
+        // lowering labels it the same way ([`super::call::expr_label`]).
+        if let [target] = targets
+            && !super::call::is_written(target)
+        {
+            let label = super::call::expr_label(&super::pprint::pp_expr(value), expr_span(value));
+            asm.label_call(target, label);
+        }
         let result = self.compile_binding_inner(asm, targets, value);
         if pushed {
             self.binding_chain.pop();

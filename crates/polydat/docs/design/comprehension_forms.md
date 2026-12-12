@@ -2365,9 +2365,11 @@ function, or that names neither a module nor a library node; a map
 whose open parameters are not one per element; a step whose open
 parameters are not the accumulator and one per element (or the map's
 answer); a step whose result is no one type, or whose first open
-parameter does not take back what it answers; a starting accumulator
-that is not a value of the step's result type; and a filled argument
-that is a record.
+parameter does not take back what it answers; an accumulator holding a
+record of one member, at the top or nested, which a fold does not carry
+(make it that member's value, or a record of two members or more); a
+starting accumulator that is not a value of the step's result type; and
+a filled argument that is a record.
 
 ### 9.6 Core invariants
 

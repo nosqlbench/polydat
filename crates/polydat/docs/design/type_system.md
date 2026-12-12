@@ -606,11 +606,13 @@ below zero is its negated literal, which an `f64` parameter takes as
 wrong kind for any other; a value no literal writes (a vector, JSON,
 bytes) is of the wrong kind for every parameter. An expression whose
 value is fixed only when the kernel is initialized (a `const` over an
-extern, a `for` body's tuple value) fills a state parameter then: the
-node's state is derived from it when the kernel is initialized, checked
-the same way, in one program for every value (polydat_grammar.md §8). An expression whose value may change while
-the kernel lives (it reads an input, an extern directly, a binding that
-is not a `const`, or a module) is refused, naming what it reads.
+extern, an extern with no default read directly, such as a `for` body's
+tuple value) fills a state parameter then: the node's state is derived
+from it when the kernel is initialized, checked the same way, in one
+program for every value (polydat_grammar.md §8). An expression whose
+value may change while the kernel lives (it reads an input, an extern
+with a default directly, a binding that is not a `const`, or a module)
+is refused, naming what it reads.
 
 ### 2.3 Untyped readers of a narrow float
 
@@ -1603,7 +1605,10 @@ Sharing changes no value, only the number of nodes.
 
 A **function type**, `fn(T, …) -> T`, is the type of a module parameter
 that takes a function when the program is built
-([module_system.md](module_system.md) §8). Its parameters' and its
+([module_system.md](module_system.md) §8), and of a library node's
+constant parameter that declares one (`ParamSpec::function`,
+module_system.md §8.2); `fold`'s step and map take functions the same
+way (comprehension_forms.md §9.5.5). Its parameters' and its
 result's types are any types of one value or records; its result is one
 type, a record for several values:
 
@@ -1629,8 +1634,12 @@ function type's parameter or result.
 
 A function is never a value, so a function type is no `PortType` and no
 `Value`, and no engine knows it: the function is substituted where its
-parameter is called, and the call runs as any call does. It is refused
-everywhere but a module parameter:
+parameter is called, and the call runs as any call does. A library node
+cannot have a function substituted into it, so the compiler compiles the
+function once with the program, as a body program of one-value
+parameters and a one-value result, which the node calls; its filled
+arguments are constants. In a program a function type is written only
+as a module parameter's, and is refused everywhere else:
 
 | Written | Refusal |
 | --- | --- |
@@ -1649,7 +1658,9 @@ argument's result reaches the type's result the same way.
 **Implementation.** `polydat-core/src/dsl/records.rs` (`Shape::Function`,
 `FnType`, resolving function types and their refusals),
 `polydat-core/src/dsl/functions.rs` (function arguments, their shape,
-and the substitution), `polydat-grammar/src/ast.rs`
+the substitution, and a library node's function argument),
+`polydat-core/src/library/function.rs` (`CompiledFunction`, the
+function a node calls), `polydat-grammar/src/ast.rs`
 (`TypeExpr::Function`, `Expr::Hole`).
 
 ---
