@@ -2943,6 +2943,53 @@ tuple when it reads a tuple's element or the accumulator (`size: i +
 1` in a map over `i`), which each tuple fixes anew. The build decides
 which from the body program's graph (`FoldProgram::init_reads_tuple`).
 
+**Rounds.** On the compiled engines a fold whose tuple elements and
+accumulator members are each one 64-bit carrier (`u64`, `i64`, `f64`,
+`bool`), and whose body initializes once per evaluation, runs its body
+as **rounds** over the body's slots (`kernel::SlotRounds`): the first
+tuple and the starting accumulator are put through the typed write, and
+each round after writes the tuple's elements and the accumulator as
+bits into the slots they were written to, runs every step, and reads
+the new accumulator's bits back. No `Value` is made and no port is
+looked up per tuple, and a range's element is the last one plus the
+step. Native and pure native run the body's pure native program, built
+with a second function that runs every step straight, which a round
+enters once (bare, or every round under one catch when the body calls a
+helper); the closure tier runs its raw closure program. A body that is
+not all native code (a node with no lowering), that has a kit which may
+answer `None`, or a side channel, folds over typed values as above.
+Every engine folds the same tuples in the same order through the same
+steps, so it answers what the typed fold answers, bit for bit:
+
+- A round whose native code meets a step's `None` (a division by zero)
+  stops there, and that tuple and the rest are folded over typed
+  values on the engine's own program, which carries the `None` on
+  native (the step receives it) and names the node that answered it on
+  pure native.
+- A round on the closure tier that leaves a `None` in the accumulator
+  is read through the typed surface, and the rest are folded over typed
+  values on the same kernel.
+- A step that fails in a round is reported as any evaluation reports
+  one (engines.md §3.4): the round is run again through the program's
+  ordinary entry, whose failure path names the node and its inputs.
+
+Release build, the CLI, one evaluation, instructions per tuple on the
+interpreter, the closure tier, native and pure native:
+`fold(for i in 0..{n}, f64_add(_, _), to_f64(cycle), map: to_f64(_))`
+runs in about 1,890, 460, 60 and 60, and `mean_of(for i in 0..{n},
+map: to_f64(_))`, a Welford record of three members, in about 7,100,
+2,440, 180 and 180 (the interpreter's figure is its own typed fold; a
+fold the interpreter reaches through a native cone runs its rounds).
+
+**Accumulators of any type.** The fold's compiled form carries every
+accumulator member as its type rides: a number or a `bool` as its bits,
+a 128-bit value as its limbs, and a string, a list or any other
+by-reference value in a scratch entry of the evaluating state's own,
+whose pair the member's slots publish. A fold over a string or list
+accumulator (`fold(for i in 0..{n}, join, "")`, a record with a string
+member) runs on every engine, pure native included, over typed values
+per tuple; only the one-slot accumulators run as rounds.
+
 `fold` is pure. It runs again only when an input it reads changes: the
 starting accumulator, a name the comprehension reads, or a wire a
 filled argument reads. A fold that reads none of these is a constant,

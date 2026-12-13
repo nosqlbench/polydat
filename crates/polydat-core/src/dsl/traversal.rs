@@ -78,8 +78,11 @@ pub struct BodySource {
     /// lowered, its own definitions included, so the body sees them
     /// wherever it compiles, as the parent did.
     pub(super) modules: HashMap<String, super::modules::ResolvedModule>,
-    /// The body's program per engine, built on first use.
-    pub(crate) programs: Mutex<HashMap<crate::Engine, Arc<dyn crate::kernel::KernelProgram>>>,
+    /// The body's program per engine, built on first use, and whether
+    /// it was built to run as rounds over its slots
+    /// ([`Self::rounds_program_on`]).
+    pub(crate) programs:
+        Mutex<HashMap<(crate::Engine, bool), Arc<dyn crate::kernel::KernelProgram>>>,
     /// The compile ledger of the tree, for the body's programs on every
     /// engine.
     pub(crate) ledger: Arc<crate::kernel::CompileLedger>,
@@ -120,15 +123,39 @@ impl BodySource {
         &self,
         engine: crate::Engine,
     ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
+        self.program_built(engine, false)
+    }
+
+    /// The body's program on `engine` built to run as rounds over its
+    /// slots, as a `fold` runs its body (comprehension_forms.md
+    /// §9.5.5): the program [`Self::program_on`] builds, whose raw pure
+    /// native kernel also holds a function that runs every unit of a
+    /// run as one. Compiled on the first call for that engine, and
+    /// folded once with every other program of the body.
+    pub(crate) fn rounds_program_on(
+        &self,
+        engine: crate::Engine,
+    ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
+        self.program_built(engine, true)
+    }
+
+    /// The body's program on `engine`, built for rounds or not, on the
+    /// first call and shared after.
+    fn program_built(
+        &self,
+        engine: crate::Engine,
+        rounds: bool,
+    ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
         let mut programs = self
             .programs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(program) = programs.get(&engine) {
+        if let Some(program) = programs.get(&(engine, rounds)) {
             return Ok(program.clone());
         }
-        let program = super::compile::Compiler::compile_body_on(self, engine)?.into_program();
-        programs.insert(engine, program.clone());
+        let program =
+            super::compile::Compiler::compile_body_on(self, engine, rounds)?.into_program();
+        programs.insert((engine, rounds), program.clone());
         Ok(program)
     }
 

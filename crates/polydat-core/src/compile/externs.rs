@@ -956,6 +956,22 @@ impl Externs {
         matches!(self.by_index.get(index), Some(Some(i)) if self.slots[*i].is_const)
     }
 
+    /// The buffer slot of the input at `index` when a round may write
+    /// it as bits ([`SlotRounds`](crate::kernel::SlotRounds)), and its
+    /// type: an extern of one 64-bit carrier (`u64`, `i64`, `f64`,
+    /// `bool`) that no const and no cell owns and native code reads as
+    /// declared. `None` for a coordinate and for any other extern,
+    /// which only the typed write writes.
+    pub(crate) fn round_slot(&self, index: usize) -> Option<(usize, PortType)> {
+        let s = &self.slots[(*self.by_index.get(index)?)?];
+        let carrier = matches!(
+            s.ty,
+            PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool
+        );
+        (carrier && s.reported == s.ty && s.cell.is_none() && !s.is_const && !s.init_only)
+            .then_some((s.slot, s.ty))
+    }
+
     /// [`Self::is_const_index`] by name.
     pub(crate) fn is_const_name(&self, name: &str) -> bool {
         self.by_name

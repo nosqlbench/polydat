@@ -734,6 +734,7 @@ impl Compiler {
             label,
             comprehension,
             elements: names.clone(),
+            element_types: elements.iter().map(|(_, t)| *t).collect(),
             acc_inputs,
             acc_outputs: acc_outputs.clone(),
             acc_types: acc_leaves.iter().map(|(_, t)| *t).collect(),
@@ -743,6 +744,7 @@ impl Compiler {
             body: std::sync::Arc::new(body),
             interpreted,
             programs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            rounds: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let out_names: Vec<String> = acc_leaves
             .iter()

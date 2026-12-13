@@ -23,6 +23,22 @@
 //! fold, falling back to the interpreter's program where that engine
 //! refuses it, as a tile's projection body does.
 //!
+//! On the compiled engines, a fold whose elements and accumulator
+//! members are each one 64-bit carrier runs its body as rounds over the
+//! body's slots (`kernel::SlotRounds`): per tuple,
+//! the element's and the accumulator's bits are written into the body's
+//! slots, every step runs, and the new accumulator's bits are read
+//! back, with no `Value` made and nothing looked up. Native and pure
+//! native run the body's pure native program, whose rounds enter one
+//! straight function per tuple; the closure tier runs its raw closure
+//! program. A tuple a round cannot carry (a `None` the body meets, an
+//! element not of its one-slot type) and every tuple after it is
+//! folded over typed values as above, so every engine answers alike.
+//!
+//! The node's kit carries an accumulator of any type: a by-reference
+//! member (a string, a list) is written into a scratch entry of the
+//! evaluating state's own, so a fold over one runs on every engine.
+//!
 //! The node is the compiler's, never a program's: its outputs are the
 //! accumulator's members, which only the lowering knows, so it is
 //! written by hand rather than through `#[polydat_node]`, as the other
@@ -38,7 +54,7 @@ use crate::ast::{
 };
 use crate::derive_support::DeclaredValue;
 use crate::iteration::comprehension::Validated;
-use crate::iteration::comprehension::runtime::evaluate_indexed;
+use crate::iteration::comprehension::runtime::{IndexedTuples, evaluate_indexed};
 use crate::kernel::interp::Lookup;
 use crate::kernel::{KernelProgram, SEAL};
 use crate::library::tile_render::BodyKernels;
@@ -58,6 +74,8 @@ pub struct FoldProgram {
     pub(crate) comprehension: Validated,
     /// The body inputs that take the tuple's elements, in tuple order.
     pub(crate) elements: Vec<String>,
+    /// The elements' types, in tuple order.
+    pub(crate) element_types: Vec<PortType>,
     /// The body inputs that take the accumulator's members, in the
     /// accumulator type's leaf order.
     pub(crate) acc_inputs: Vec<String>,
@@ -87,6 +105,11 @@ pub struct FoldProgram {
     /// own, or the interpreter's where the engine refused the body. An
     /// entry is settled by the first evaluation on its engine.
     pub(crate) programs: Mutex<HashMap<crate::Engine, Arc<dyn KernelProgram>>>,
+    /// The program a fold on each compiled engine runs as rounds over
+    /// its slots ([`Self::rounds_engine`]), by the engine the rounds
+    /// run on; `None` where that engine refused the body. Settled by
+    /// the first evaluation that asks.
+    pub(crate) rounds: Mutex<HashMap<crate::Engine, Option<Arc<dyn KernelProgram>>>>,
 }
 
 impl std::fmt::Debug for FoldProgram {
@@ -175,12 +198,103 @@ impl FoldProgram {
             .clone()
     }
 
+    /// The engine a fold on `engine` runs its body on as rounds over
+    /// its slots ([`SlotRounds`](crate::kernel::SlotRounds)), when the
+    /// body may be run so: every element and accumulator member a
+    /// 64-bit carrier, and an initialization that reads no tuple's
+    /// value. Native and pure native run the body's pure native
+    /// program, which holds native code alone; the closure tier, and
+    /// native in a build without native code, whose steps are all
+    /// closures, run its raw closure program. Each is the raw mode,
+    /// which runs every step once per round. The interpreter runs its
+    /// own body program over typed values.
+    fn rounds_engine(&self, engine: crate::Engine) -> Option<crate::Engine> {
+        use crate::Provenance::Raw;
+        let carrier = |t: &PortType| {
+            matches!(
+                t,
+                PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool
+            )
+        };
+        if self.init_per_tuple
+            || !self.acc_types.iter().all(carrier)
+            || !self.element_types.iter().all(carrier)
+        {
+            return None;
+        }
+        match engine {
+            crate::Engine::Interpreter(_) => None,
+            crate::Engine::Closures(_) => Some(crate::Engine::Closures(Raw)),
+            crate::Engine::Native(_) if cfg!(feature = "jit") => {
+                Some(crate::Engine::PureNative(Raw))
+            }
+            crate::Engine::Native(_) => Some(crate::Engine::Closures(Raw)),
+            crate::Engine::PureNative(_) => Some(crate::Engine::PureNative(Raw)),
+        }
+    }
+
+    /// The body program a fold on `engine` runs as rounds, and the
+    /// engine it runs on; `None` when the body is not run as rounds
+    /// there, or that engine refuses it (a node with no native
+    /// lowering, for pure native), which is said once.
+    fn rounds_program_on(
+        &self,
+        engine: crate::Engine,
+    ) -> Option<(Arc<dyn KernelProgram>, crate::Engine)> {
+        let on = self.rounds_engine(engine)?;
+        let mut rounds = self
+            .rounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let program = rounds
+            .entry(on)
+            .or_insert_with(|| match self.body.rounds_program_on(on) {
+                Ok(program) => Some(program),
+                Err(e) => {
+                    crate::library::support::audit::debug(&format!(
+                        "{}: the body is not run as rounds on {on}: {e}",
+                        self.label
+                    ));
+                    None
+                }
+            })
+            .clone()?;
+        Some((program, on))
+    }
+
+    /// The body's ports by position on `kernel`: the elements', the
+    /// accumulator's and the cascade's inputs, then the accumulator's
+    /// outputs.
+    fn port_indices(&self, kernel: &dyn crate::kernel::Kernel) -> Vec<Option<usize>> {
+        self.elements
+            .iter()
+            .chain(&self.acc_inputs)
+            .chain(&self.cascade)
+            .map(|n| kernel.input_index(SEAL, n))
+            .chain(
+                self.acc_outputs
+                    .iter()
+                    .map(|n| kernel.output_index(SEAL, n)),
+            )
+            .collect()
+    }
+
     /// Fold the comprehension over `inputs`, the node's inputs, on
     /// `engine`, in a body kernel of `bodies`, into `out`, the
     /// accumulator's members after the last tuple; the starting members
     /// for an empty comprehension. An accumulator with a member that has
     /// no value at the end is `None` on every member: the fold's answer
     /// is one value, a record's members together.
+    ///
+    /// Where the body may run as rounds over its slots
+    /// (`FoldProgram::rounds_engine`), each tuple is one round: its elements'
+    /// and the accumulator's bits are written into the body's slots,
+    /// every step runs, and the new accumulator's bits are read back,
+    /// with no `Value` made per tuple. From a tuple whose element is not
+    /// a value of its type, or a round that ends with a `None` in the
+    /// accumulator, the fold goes on over typed values, as every other
+    /// fold runs: the same tuples, in the same order, through the same
+    /// steps.
     pub fn fold(
         &self,
         inputs: &[Value],
@@ -200,89 +314,461 @@ impl FoldProgram {
         for (slot, init) in out.iter_mut().zip(&inputs[..acc_len]) {
             *slot = init.clone();
         }
-        let count = tuples.len();
-        if count > 0 {
-            let program = self.body_program_on(engine);
-            let fail = |name: &str, e: crate::kernel::WriteError| -> ! {
-                panic!("{}: body input `{name}`: {e}", self.label)
+        if !tuples.is_empty() {
+            let cascade = &inputs[reads_end..];
+            let typed_from = match self.rounds_program_on(engine) {
+                Some((program, on)) => {
+                    self.fold_rounds(&program, on, engine, cascade, &tuples, bodies, out)
+                }
+                None => Some(0),
             };
-            bodies.with_indexed(&program, engine, |kernel, indices| {
-                // The body's ports by position, resolved on the first
-                // fold and kept with the kernel: the elements', the
-                // accumulator's and the cascade's inputs, then the
-                // accumulator's outputs.
-                let indices = indices.get_or_insert_with(|| {
-                    self.elements
-                        .iter()
-                        .chain(&self.acc_inputs)
-                        .chain(&self.cascade)
-                        .map(|n| kernel.input_index(SEAL, n))
-                        .chain(
-                            self.acc_outputs
-                                .iter()
-                                .map(|n| kernel.output_index(SEAL, n)),
-                        )
-                        .collect()
+            if let Some(from) = typed_from {
+                let program = self.body_program_on(engine);
+                bodies.with_indexed(&program, engine, |kernel, ports| {
+                    let ports = ports
+                        .get_or_insert_with(|| Box::new(FoldPorts::new(self.port_indices(kernel))));
+                    // A typed fold may leave an input a round writes with
+                    // no value, on a kernel that also runs rounds.
+                    ports.seeded = false;
+                    self.put_cascade(kernel, &ports.indices, cascade);
+                    self.typed_tuples(kernel, &ports.indices, &tuples, from, true, out);
                 });
-                let (elements, rest) = indices.split_at(self.elements.len());
-                let (acc_in, rest) = rest.split_at(acc_len);
-                let (cascade, acc_out) = rest.split_at(self.cascade.len());
-                // The enclosing scope's wires are the same for every
-                // tuple: set once.
-                for ((name, index), value) in
-                    self.cascade.iter().zip(cascade).zip(&inputs[reads_end..])
-                {
-                    if let Some(i) = *index {
-                        kernel
-                            .set_input_at(SEAL, i, value.clone())
-                            .unwrap_or_else(|e| fail(name, e));
-                    }
-                }
-                // A body with a constant or a state constant initializes
-                // for each tuple when one reads a value the tuple writes,
-                // as a tile's projection body does: each tuple is a
-                // binding of its own (polydat_grammar.md §8). One that
-                // reads only the enclosing scope's wires, set above for
-                // every tuple, initializes once, at the first tuple.
-                let init = crate::kernel::KernelInternals::late_state(kernel, SEAL).is_some()
-                    || !kernel.const_inits().is_empty();
-                let mut values: Vec<Value> = Vec::with_capacity(self.elements.len());
-                for position in 0..count {
-                    tuples.values_at(position, &mut values);
-                    for ((name, index), value) in
-                        self.elements.iter().zip(elements).zip(values.drain(..))
-                    {
-                        if let Some(i) = *index {
-                            kernel
-                                .set_input_at(SEAL, i, value)
-                                .unwrap_or_else(|e| fail(name, e));
-                        }
-                    }
-                    for ((name, index), value) in self.acc_inputs.iter().zip(acc_in).zip(&*out) {
-                        if let Some(i) = *index {
-                            kernel
-                                .set_input_at(SEAL, i, value.clone())
-                                .unwrap_or_else(|e| fail(name, e));
-                        }
-                    }
-                    if init
-                        && (position == 0 || self.init_per_tuple)
-                        && let Err(e) = kernel.init()
-                    {
-                        panic!("{}: body: {e}", self.label);
-                    }
-                    for (slot, index) in out.iter_mut().zip(acc_out) {
-                        *slot = match *index {
-                            Some(i) => kernel.pull_at(SEAL, i),
-                            None => Value::None,
-                        };
-                    }
-                }
-            });
+            }
         }
         if out.iter().any(|v| matches!(v, Value::None)) {
             out.iter_mut().for_each(|v| *v = Value::None);
         }
+    }
+
+    /// The body input `name` refused a value: the fold fails, naming it.
+    fn refused(&self, name: &str, e: crate::kernel::WriteError) -> ! {
+        panic!("{}: body input `{name}`: {e}", self.label)
+    }
+
+    /// Put the enclosing scope's wires, `cascade`, on the body's
+    /// inputs: the same for every tuple, so set once per evaluation.
+    fn put_cascade(
+        &self,
+        kernel: &mut dyn crate::kernel::Kernel,
+        indices: &[Option<usize>],
+        cascade: &[Value],
+    ) {
+        let at = self.elements.len() + self.acc_len();
+        let ports = &indices[at..at + self.cascade.len()];
+        for ((name, index), value) in self.cascade.iter().zip(ports).zip(cascade) {
+            if let Some(i) = *index {
+                kernel
+                    .set_input_at(SEAL, i, value.clone())
+                    .unwrap_or_else(|e| self.refused(name, e));
+            }
+        }
+    }
+
+    /// Put the tuple's `values` and the accumulator `acc` on the
+    /// body's inputs through the kernel's typed write, which admits
+    /// each as a value of its input's type.
+    fn put_tuple(
+        &self,
+        kernel: &mut dyn crate::kernel::Kernel,
+        indices: &[Option<usize>],
+        values: &mut Vec<Value>,
+        acc: &[Value],
+    ) {
+        let (elements, rest) = indices.split_at(self.elements.len());
+        let acc_in = &rest[..self.acc_len()];
+        for ((name, index), value) in self.elements.iter().zip(elements).zip(values.drain(..)) {
+            if let Some(i) = *index {
+                kernel
+                    .set_input_at(SEAL, i, value)
+                    .unwrap_or_else(|e| self.refused(name, e));
+            }
+        }
+        for ((name, index), value) in self.acc_inputs.iter().zip(acc_in).zip(acc) {
+            if let Some(i) = *index {
+                kernel
+                    .set_input_at(SEAL, i, value.clone())
+                    .unwrap_or_else(|e| self.refused(name, e));
+            }
+        }
+    }
+
+    /// Whether the body's kernel initializes at all: a body with a
+    /// constant or a state constant fixed at initialization.
+    fn initializes(kernel: &dyn crate::kernel::Kernel) -> bool {
+        crate::kernel::KernelInternals::late_state(kernel, SEAL).is_some()
+            || !kernel.const_inits().is_empty()
+    }
+
+    /// Initialize the body's kernel, which [`Self::initializes`],
+    /// before a tuple when it initializes there: for each tuple when
+    /// initialization reads a value the tuple writes, as a tile's
+    /// projection body does, since each tuple is a binding of its own
+    /// (polydat_grammar.md §8); once, at the `first` tuple the kernel
+    /// folds in an evaluation, when it reads only the enclosing scope's
+    /// wires, which are the same for every tuple.
+    fn init_before(&self, kernel: &mut dyn crate::kernel::Kernel, first: bool) {
+        if (first || self.init_per_tuple)
+            && let Err(e) = kernel.init()
+        {
+            panic!("{}: body: {e}", self.label);
+        }
+    }
+
+    /// Fold the tuples from `from` on over typed values: each tuple's
+    /// values and the accumulator, `out`, put on the body's inputs
+    /// through the kernel's typed write, and the new accumulator read
+    /// through its pull. `fresh` when the kernel folds no tuple before
+    /// `from` in this evaluation, so it initializes at `from`.
+    #[inline(always)]
+    fn typed_tuples(
+        &self,
+        kernel: &mut dyn crate::kernel::Kernel,
+        indices: &[Option<usize>],
+        tuples: &IndexedTuples,
+        from: u64,
+        fresh: bool,
+        out: &mut [Value],
+    ) {
+        let (elements, rest) = indices.split_at(self.elements.len());
+        let (acc_in, rest) = rest.split_at(self.acc_len());
+        let acc_out = &rest[self.cascade.len()..];
+        let initializes = Self::initializes(kernel);
+        let mut values: Vec<Value> = Vec::with_capacity(self.elements.len());
+        for position in from..tuples.len() {
+            tuples.values_at(position, &mut values);
+            for ((name, index), value) in self.elements.iter().zip(elements).zip(values.drain(..)) {
+                if let Some(i) = *index {
+                    kernel
+                        .set_input_at(SEAL, i, value)
+                        .unwrap_or_else(|e| self.refused(name, e));
+                }
+            }
+            for ((name, index), value) in self.acc_inputs.iter().zip(acc_in).zip(&*out) {
+                if let Some(i) = *index {
+                    kernel
+                        .set_input_at(SEAL, i, value.clone())
+                        .unwrap_or_else(|e| self.refused(name, e));
+                }
+            }
+            if initializes {
+                self.init_before(kernel, fresh && position == from);
+            }
+            for (slot, index) in out.iter_mut().zip(acc_out) {
+                *slot = match *index {
+                    Some(i) => kernel.pull_at(SEAL, i),
+                    None => Value::None,
+                };
+            }
+        }
+    }
+
+    /// Fold the tuples as rounds over the body's slots, on a kernel of
+    /// `program` on `on`, the engine [`Self::rounds_program_on`] chose
+    /// for the fold's `engine`. `None` when every tuple was folded;
+    /// otherwise the position from which the caller folds over typed
+    /// values on the engine's own program:
+    ///
+    /// - `0` when the kernel keeps no rounds, a port of the body is not
+    ///   one a round writes or reads, or the first tuple or the starting
+    ///   accumulator is not of the one-slot types the rounds write;
+    /// - the round's position when a round left pure native code at a
+    ///   step's `None` ([`RoundsEnd::Left`](crate::kernel::RoundsEnd)),
+    ///   which the engine's own program carries (native) or refuses
+    ///   naming the node (pure native);
+    /// - the position of a tuple not of the one-slot types, when the
+    ///   rounds ran on pure native for a native fold, whose own program
+    ///   carries a `None` the pure native one does not.
+    ///
+    /// Otherwise the typed fold goes on on this kernel: from such a
+    /// tuple, and after a round that left a `None` in the accumulator on
+    /// the closure tier, whose outputs the typed surface reads.
+    ///
+    /// The cascade, the first tuple's values and the starting
+    /// accumulator are put through the typed write, which admits each
+    /// as a value of its input's type and leaves every input holding
+    /// one, and the body initializes then if it does. Each round writes
+    /// bits of the same types over them.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_rounds(
+        &self,
+        program: &Arc<dyn KernelProgram>,
+        on: crate::Engine,
+        engine: crate::Engine,
+        cascade: &[Value],
+        tuples: &IndexedTuples,
+        bodies: &mut BodyKernels,
+        out: &mut [Value],
+    ) -> Option<u64> {
+        let mut typed_from = Some(0);
+        bodies.with_indexed(program, on, |kernel, ports| {
+            let ports =
+                ports.get_or_insert_with(|| Box::new(FoldPorts::new(self.port_indices(kernel))));
+            if ports.rounds.is_none() {
+                ports.rounds = Some(RoundPlan::of(self, kernel, &ports.indices));
+            }
+            let FoldPorts {
+                indices,
+                rounds: Some(Some(plan)),
+                seeded,
+            } = &mut **ports
+            else {
+                return;
+            };
+            // The starting accumulator and the first tuple, each of the
+            // one-slot types the rounds write.
+            plan.acc.clear();
+            for (v, &ty) in out.iter().zip(&self.acc_types) {
+                match crate::compile::fold::carrier_bits(ty, v) {
+                    Some(bits) => plan.acc.push(bits),
+                    None => return,
+                }
+            }
+            if !tuples.carrier_bits_at(0, &self.element_types, &mut plan.bits) {
+                return;
+            }
+            typed_from = None;
+            self.put_cascade(kernel, indices, cascade);
+            if !*seeded {
+                // The inputs the rounds write, through the typed write,
+                // so each holds a value of its type.
+                let mut values: Vec<Value> = Vec::with_capacity(self.elements.len());
+                tuples.values_at(0, &mut values);
+                self.put_tuple(kernel, indices, &mut values, out);
+                *seeded = true;
+            }
+            if Self::initializes(kernel) {
+                self.init_before(kernel, true);
+            }
+            let RoundPlan {
+                writes,
+                elements,
+                accumulator,
+                reads,
+                acc_out,
+                carry,
+                acc,
+                bits,
+            } = plan;
+            let Some(rounds) = kernel.slot_rounds(SEAL) else {
+                unreachable!("the plan was made on the kernel's rounds")
+            };
+            let count = tuples.len();
+            let mut position = 0u64;
+            let mut not_carried = false;
+            let end = match tuples.range_bits() {
+                // One range's values: each round writes the next, and
+                // reads the accumulator the last one answered.
+                Some((first, step)) => {
+                    let range = crate::kernel::RangeRounds {
+                        element: (!elements.is_empty()).then(|| writes[0].0),
+                        first,
+                        step,
+                        count,
+                    };
+                    rounds.range_rounds(&range, carry, reads, acc)
+                }
+                None => {
+                    let mut feed = |writes: &mut [(usize, u64)], acc: &[u64]| -> bool {
+                        if position >= count {
+                            return false;
+                        }
+                        if !tuples.carrier_bits_at(position, &self.element_types, bits) {
+                            not_carried = true;
+                            return false;
+                        }
+                        let (element_writes, acc_writes) = writes.split_at_mut(elements.len());
+                        for (write, &k) in element_writes.iter_mut().zip(elements.iter()) {
+                            write.1 = bits[k];
+                        }
+                        for (write, &k) in acc_writes.iter_mut().zip(accumulator.iter()) {
+                            write.1 = acc[k];
+                        }
+                        position += 1;
+                        true
+                    };
+                    rounds.rounds(writes, reads, acc, &mut feed)
+                }
+            };
+            // The accumulator after the last round that ended whole, as
+            // typed values.
+            for ((slot, bits), &ty) in out.iter_mut().zip(acc.iter()).zip(&self.acc_types) {
+                *slot = carrier_value(ty, *bits);
+            }
+            // A native fold whose rounds ran on pure native code goes on
+            // on its own program, which carries a `None`; any other on
+            // this kernel, whose engine is the fold's own tier. A typed
+            // fold on this kernel may leave an input it writes with no
+            // value, so the next rounds seed them again.
+            let other_tier = matches!(
+                (on, engine),
+                (crate::Engine::PureNative(_), crate::Engine::Native(_))
+            );
+            match end {
+                // Every tuple, or up to one whose element is not of its
+                // one-slot type: it, and the tuples after it, are folded
+                // over typed values, whose write admits it or refuses it
+                // as any fold does.
+                crate::kernel::RoundsEnd::Done if !not_carried => {}
+                crate::kernel::RoundsEnd::Done if other_tier => typed_from = Some(position),
+                crate::kernel::RoundsEnd::Done => {
+                    *seeded = false;
+                    self.typed_tuples(kernel, indices, tuples, position, false, out);
+                }
+                // The round left a `None` in the accumulator: it is read
+                // through the typed surface, which the round left
+                // current, and the rest are folded over typed values.
+                crate::kernel::RoundsEnd::NoneRead(round) => {
+                    for (slot, &i) in out.iter_mut().zip(acc_out.iter()) {
+                        *slot = kernel.pull_at(SEAL, i);
+                    }
+                    *seeded = false;
+                    self.typed_tuples(kernel, indices, tuples, round + 1, false, out);
+                }
+                // The round left pure native code at a step's `None`: it,
+                // and the rest, are folded on the engine's own program,
+                // which carries the `None` on native and names the node
+                // that answered it on pure native.
+                crate::kernel::RoundsEnd::Left(round) => typed_from = Some(round),
+            }
+        });
+        typed_from
+    }
+}
+
+/// The value of a 64-bit carrier's bits as its type `ty` names it,
+/// one of the types a round carries (`FoldProgram::rounds_engine`): what
+/// [`decode_slot`](crate::compile::marshal::decode_slot) answers for
+/// them.
+fn carrier_value(ty: PortType, bits: u64) -> Value {
+    match ty {
+        PortType::F64 => Value::F64(f64::from_bits(bits)),
+        PortType::I64 => Value::I64(bits as i64),
+        PortType::Bool => Value::Bool(bits != 0),
+        _ => Value::U64(bits),
+    }
+}
+
+/// What a fold keeps with each body kernel of an evaluating state
+/// ([`BodyKernels::with_indexed`]): the body's ports, found once, and
+/// how its rounds run on the kernel.
+pub(crate) struct FoldPorts {
+    /// The body's ports by position: the elements', the accumulator's
+    /// and the cascade's inputs, then the accumulator's outputs.
+    indices: Vec<Option<usize>>,
+    /// The plan of the rounds on the kernel, found by the first
+    /// evaluation that runs rounds on it; `Some(None)` for a kernel
+    /// that runs none.
+    rounds: Option<Option<RoundPlan>>,
+    /// Every input a round writes holds a value of its type: the typed
+    /// write the first rounds make of the first tuple and the starting
+    /// accumulator holds from then on, until a typed fold on the
+    /// kernel, which may write a `None`.
+    seeded: bool,
+}
+
+impl FoldPorts {
+    /// The ports of a body kernel, before any rounds.
+    fn new(indices: Vec<Option<usize>>) -> Self {
+        FoldPorts {
+            indices,
+            rounds: None,
+            seeded: false,
+        }
+    }
+}
+
+/// Where each round of a fold writes and reads on one body kernel
+/// ([`FoldProgram::fold_rounds`]), and the buffers the rounds use, kept
+/// with the kernel so an evaluation allocates nothing.
+struct RoundPlan {
+    /// Each round's writes, `(slot, bits)`: the elements the body reads,
+    /// then the accumulator's members it reads.
+    writes: Vec<(usize, u64)>,
+    /// Per element write, the element's position in the tuple.
+    elements: Vec<usize>,
+    /// Per accumulator write, the member's position.
+    accumulator: Vec<usize>,
+    /// The slots of the accumulator's members after a round, in order.
+    reads: Vec<usize>,
+    /// The accumulator's outputs by position, for a read through the
+    /// typed surface.
+    acc_out: Vec<usize>,
+    /// Per accumulator member the body reads, `(member, from, to)`: the
+    /// member's position, the slot a round answers it in, and the slot
+    /// the next round reads it from
+    /// ([`SlotRounds::range_rounds`](crate::kernel::SlotRounds::range_rounds)).
+    carry: Vec<(usize, usize, usize)>,
+    /// The accumulator's bits, by member.
+    acc: Vec<u64>,
+    /// A tuple's elements' bits, by position.
+    bits: Vec<u64>,
+}
+
+impl RoundPlan {
+    /// The plan for `fold`'s body on `kernel`, whose ports by position
+    /// are `indices`: `None` when the kernel keeps no rounds, or a port
+    /// the body reads or answers is not one a round writes or reads as
+    /// the type the fold gives it.
+    fn of(
+        fold: &FoldProgram,
+        kernel: &mut dyn crate::kernel::Kernel,
+        indices: &[Option<usize>],
+    ) -> Option<Self> {
+        let rounds = kernel.slot_rounds(SEAL)?;
+        let (element_ports, rest) = indices.split_at(fold.elements.len());
+        let (acc_in, rest) = rest.split_at(fold.acc_len());
+        let acc_out = rest[fold.cascade.len()..]
+            .iter()
+            .copied()
+            .collect::<Option<Vec<usize>>>()?;
+        let mut writes = Vec::with_capacity(element_ports.len() + acc_in.len());
+        let mut elements = Vec::with_capacity(element_ports.len());
+        for (k, index) in element_ports.iter().enumerate() {
+            if let Some(i) = *index {
+                let (slot, ty) = rounds.round_input(i)?;
+                if ty != fold.element_types[k] {
+                    return None;
+                }
+                writes.push((slot, 0));
+                elements.push(k);
+            }
+        }
+        let mut accumulator = Vec::with_capacity(acc_in.len());
+        for (k, index) in acc_in.iter().enumerate() {
+            if let Some(i) = *index {
+                let (slot, ty) = rounds.round_input(i)?;
+                if ty != fold.acc_types[k] {
+                    return None;
+                }
+                writes.push((slot, 0));
+                accumulator.push(k);
+            }
+        }
+        let reads = acc_out
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                rounds
+                    .round_output(i)
+                    .filter(|&(_, ty)| ty == fold.acc_types[k])
+                    .map(|(slot, _)| slot)
+            })
+            .collect::<Option<Vec<usize>>>()?;
+        let carry = accumulator
+            .iter()
+            .zip(&writes[elements.len()..])
+            .map(|(&k, &(slot, _))| (k, reads[k], slot))
+            .collect();
+        Some(RoundPlan {
+            writes,
+            elements,
+            accumulator,
+            reads,
+            acc_out,
+            carry,
+            acc: Vec::with_capacity(fold.acc_len()),
+            bits: vec![0; fold.elements.len()],
+        })
     }
 }
 
@@ -330,16 +816,49 @@ impl FoldNode {
     }
 }
 
-/// The slot a member of a one-slot type is written to, as its carrier
-/// gives it; `false` for a `None`.
-fn write_carrier(value: &Value, slot: &mut u64) -> bool {
-    *slot = match value {
-        Value::U64(x) => *x,
-        Value::I64(x) => *x as u64,
-        Value::F64(x) => x.to_bits(),
-        Value::Bool(b) => u64::from(*b),
-        _ => return false,
-    };
+/// Where one member of a fold's accumulator is written among the kit's
+/// output slots: its offset, its type, and, for a by-reference member,
+/// the kit's scratch entry its value is held in and published from.
+#[derive(Clone, Copy)]
+struct MemberHome {
+    offset: usize,
+    ty: PortType,
+    scratch: Option<usize>,
+}
+
+/// Write `value`, a member's value, to its home among `outputs` and
+/// `scratch`: a carrier as its bits, a 128-bit value as its two limbs,
+/// a by-reference value into its scratch entry, whose pair is
+/// published in its two slots (axiom S3). `false` for a `None`, or a
+/// value that is not of the member's type, which no member answers.
+fn write_member(
+    home: MemberHome,
+    value: &Value,
+    outputs: &mut [u64],
+    scratch: &mut [ScratchBuf],
+) -> bool {
+    use crate::ast::SlotColor;
+    match home.ty.slot_color() {
+        SlotColor::Imm1 => match crate::compile::fold::carrier_bits(home.ty, value) {
+            Some(bits) => outputs[home.offset] = bits,
+            None => return false,
+        },
+        SlotColor::Imm2 => match crate::compile::fold::limbs_of(home.ty, value) {
+            Some(limbs) => outputs[home.offset..home.offset + 2].copy_from_slice(&limbs),
+            None => return false,
+        },
+        SlotColor::Ref2 => {
+            let Some(entry) = home.scratch.and_then(|k| scratch.get_mut(k)) else {
+                return false;
+            };
+            if !crate::compile::fold::write_held(entry, home.ty, value) {
+                return false;
+            }
+            let (ptr, len) = entry.ptr_len();
+            outputs[home.offset] = ptr;
+            outputs[home.offset + 1] = len;
+        }
+    }
     true
 }
 
@@ -385,36 +904,52 @@ impl PolydatNode for FoldNode {
         true
     }
 
-    /// The compiled form, for an accumulator whose members are each one
-    /// slot (a number or a `bool`): the inputs are read from their slots
-    /// as the values their types name, once per evaluation, and the body
-    /// runs on `engine`, the engine of the kernel the kit is built for,
-    /// in the state's own body kernel. `None` for an accumulator with a
-    /// member of another type, which the fold evaluates over typed
-    /// values.
+    /// The compiled form, for an accumulator of members of any type:
+    /// the inputs are read from their slots as the values their types
+    /// name, once per evaluation, the body runs on `engine`, the engine
+    /// of the kernel the kit is built for, in the state's own body
+    /// kernel, and each member is written back as its type rides: a
+    /// number or a `bool` as its bits, a 128-bit value as its limbs, and
+    /// a string, a list or any other by-reference value into a scratch
+    /// entry of the state's own, whose pair the member's slots publish.
+    /// So a fold over a string or list accumulator runs on every engine,
+    /// pure native included. A fold whose member has no value at the end
+    /// answers `None`.
     fn compiled_slot(
         &self,
         wire_types: &[PortType],
         engine: crate::compile::select::Engine,
     ) -> Option<CompiledSlotKit> {
-        if self
-            .program
-            .acc_types
-            .iter()
-            .any(|t| t.slot_color() != crate::ast::SlotColor::Imm1)
-        {
-            return None;
-        }
         let mut reads: Vec<(usize, PortType)> = Vec::with_capacity(wire_types.len());
         let mut offset = 0usize;
         for &ty in wire_types {
             reads.push((offset, ty));
             offset += ty.slot_width().max(1);
         }
+        // The body kernels first, then one publishing entry per
+        // by-reference member, in port order (`scratch_pairs`).
+        let mut scratch = vec![ScratchElem::Kernels];
+        let mut homes = Vec::with_capacity(self.program.acc_len());
+        let mut at = 0usize;
+        for &ty in &self.program.acc_types {
+            let held = match ty.slot_color() {
+                crate::ast::SlotColor::Ref2 => {
+                    scratch.push(ty.scratch_elem()?);
+                    Some(scratch.len() - 1)
+                }
+                _ => None,
+            };
+            homes.push(MemberHome {
+                offset: at,
+                ty,
+                scratch: held,
+            });
+            at += ty.slot_width();
+        }
         let program = self.program.clone();
         let width = program.acc_len();
         Some(CompiledSlotKit::may_answer_none(
-            vec![ScratchElem::Kernels],
+            scratch,
             move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
                 let given: Vec<Value> = reads
                     .iter()
@@ -426,8 +961,8 @@ impl PolydatNode for FoldNode {
                 let mut out = vec![Value::None; width];
                 program.fold(&given, engine, bodies, &mut out);
                 out.iter()
-                    .zip(outputs.iter_mut())
-                    .all(|(v, slot)| write_carrier(v, slot))
+                    .zip(&homes)
+                    .all(|(v, &home)| write_member(home, v, outputs, scratch))
             },
         ))
     }

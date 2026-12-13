@@ -1047,6 +1047,11 @@ pub struct PolydatAssembler {
     /// `compile(Engine::Interpreter(mode))` takes its mode from the
     /// engine.
     pub(crate) jit_mode: Option<crate::compile::cone::JitMode>,
+    /// The program is a `fold`'s body run as rounds over its slots
+    /// (`SlotRounds`): a raw pure native build compiles, beside its
+    /// dispatched function, one that runs every unit as one
+    /// ([`Self::set_rounds`]).
+    pub(crate) rounds: bool,
     /// The compile ledger every program built from this assembler
     /// records in: a fresh one unless the compiler hands down the
     /// tree's.
@@ -1145,6 +1150,7 @@ impl PolydatAssembler {
             input_variance: crate::dsl::compile::InputVariance::Fixed,
             cell_inputs: std::collections::HashSet::new(),
             jit_mode: None,
+            rounds: false,
             cursor_schemas: Vec::new(),
             ledger: crate::kernel::CompileLedger::new(),
             resources: crate::resource::ResourceScope::new(),
@@ -1236,6 +1242,15 @@ impl PolydatAssembler {
     /// Unset means `JitMode::Auto`.
     pub fn set_jit_mode(&mut self, mode: crate::compile::cone::JitMode) {
         self.jit_mode = Some(mode);
+    }
+
+    /// Build the program to run as rounds over its slots, as a `fold`
+    /// runs its body (comprehension_forms.md §9.5.5): a raw pure native
+    /// kernel then also holds a function that runs every unit of a run
+    /// as one, which each round enters once. Every other build is as
+    /// without it.
+    pub(crate) fn set_rounds(&mut self) {
+        self.rounds = true;
     }
 
     /// Set the source text and diagnostic context for this assembler.
@@ -2255,7 +2270,7 @@ impl PolydatAssembler {
         self,
     ) -> Result<crate::compile::jit::JitKernelRaw, KernelError> {
         let resolved = self.resolve().map_err(KernelError::Assembly)?;
-        Self::jit_raw_from(resolved)
+        Self::jit_raw_from(resolved, false)
     }
 
     // ── The typed tier constructors (feature `bench-tiers`) ──────
@@ -2377,6 +2392,7 @@ impl PolydatAssembler {
     #[cfg(feature = "jit")]
     fn jit_raw_from(
         resolved: ResolvedDag,
+        rounds: bool,
     ) -> Result<crate::compile::jit::JitKernelRaw, KernelError> {
         let _coord_names = resolved.input_names();
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
@@ -2401,6 +2417,7 @@ impl PolydatAssembler {
             volatile,
             alone,
             constant,
+            rounds,
         )
         .map_err(Self::refused_by_pure_native)?;
         k.set_slot_info(guard, types);
@@ -4429,6 +4446,8 @@ impl PolydatAssembler {
             other => other,
         };
         let strict = self.strict;
+        #[cfg(feature = "jit")]
+        let rounds = self.rounds;
         match engine {
             Engine::Interpreter(_) => Err(refused(
                 "the interpreter has no slot buffer: its buffers are typed `Value`s, so \
@@ -4535,7 +4554,9 @@ impl PolydatAssembler {
                         }
                     };
                     let kernel: Box<dyn crate::compile::SlotKernel> = match prov {
-                        Provenance::Raw => Box::new(Self::jit_raw_from(resolved).map_err(asked)?),
+                        Provenance::Raw => {
+                            Box::new(Self::jit_raw_from(resolved, rounds).map_err(asked)?)
+                        }
                         _ => Box::new(Self::jit_push_pull_from(resolved).map_err(asked)?),
                     };
                     Self::log_folded(kernel.as_ref(), folded, log.as_deref_mut());

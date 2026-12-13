@@ -201,6 +201,10 @@ pub(super) struct JitCore {
     pub(super) volatile_units: Vec<usize>,
     /// The program's one function, taking a list of units to run.
     pub(super) entry: super::codegen::NativeDispatchFn,
+    /// For a raw program built to run as rounds, the same code with
+    /// every step a run runs in one straight function, which a round
+    /// enters once ([`JitKernelRaw::as_slot_rounds`]).
+    pub(super) rounds_entry: Option<super::codegen::NativeFn>,
     /// Each output by index, as the host names it: its slot and type,
     /// filled on the first pull by index so a pull does not look an
     /// output up by name.
@@ -530,6 +534,7 @@ impl Clone for JitCore {
             unit_clean: self.unit_clean.clone(),
             volatile_units: self.volatile_units.clone(),
             entry: self.entry,
+            rounds_entry: self.rounds_entry,
             outputs_at: self.outputs_at.clone(),
             output_positions: self.output_positions.clone(),
             side_units: self.side_units.clone(),
@@ -758,6 +763,7 @@ impl JitCore {
             unit_clean: vec![0u8; unit_count],
             volatile_units,
             entry,
+            rounds_entry: None,
             outputs_at: Vec::new(),
             output_positions: HashMap::new(),
             side_units: Vec::new(),
@@ -828,6 +834,90 @@ impl JitCore {
         } else {
             clear_except(&mut self.unit_clean, &self.side_units);
         }
+    }
+
+    /// Run rounds through `entry`, the program's rounds function, while
+    /// `feed` gives one
+    /// ([`SlotRounds::rounds`](crate::kernel::SlotRounds::rounds)):
+    /// where the code left at a step's `None`, the round's number.
+    ///
+    /// # Safety
+    ///
+    /// `entry` is this program's rounds function.
+    #[inline(always)]
+    unsafe fn run_rounds(
+        &mut self,
+        entry: super::codegen::NativeFn,
+        writes: &mut [(usize, u64)],
+        reads: &[usize],
+        out: &mut [u64],
+        feed: &mut crate::kernel::RoundFeed<'_>,
+    ) -> Option<u64> {
+        let mut round = 0u64;
+        while feed(writes, out) {
+            for &(slot, bits) in writes.iter() {
+                self.buffer[slot] = bits;
+            }
+            let buffer = self.buffer.as_mut_ptr();
+            // SAFETY: the buffer and scratch are this state's own, as for
+            // every entry into the program's code.
+            if unsafe { (entry)(buffer, buffer, self.scratch.as_mut_ptr()) } != 0 {
+                return Some(round);
+            }
+            for (o, &slot) in out.iter_mut().zip(reads) {
+                *o = self.buffer[slot];
+            }
+            round += 1;
+        }
+        None
+    }
+
+    /// Run the rounds of one range through `entry`, the program's
+    /// rounds function
+    /// ([`SlotRounds::range_rounds`](crate::kernel::SlotRounds::range_rounds)):
+    /// where the code left at a step's `None`, the round's number.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::run_rounds`].
+    #[inline(always)]
+    unsafe fn run_range_rounds(
+        &mut self,
+        entry: super::codegen::NativeFn,
+        range: &crate::kernel::RangeRounds,
+        carry: &[(usize, usize, usize)],
+        reads: &[usize],
+        out: &mut [u64],
+    ) -> Option<u64> {
+        let mut value = range.first;
+        for &(member, _, to) in carry {
+            self.buffer[to] = out[member];
+        }
+        for round in 0..range.count {
+            if round > 0 {
+                for &(_, from, to) in carry {
+                    self.buffer[to] = self.buffer[from];
+                }
+            }
+            if let Some(slot) = range.element {
+                self.buffer[slot] = value;
+            }
+            value = value.wrapping_add(range.step);
+            let buffer = self.buffer.as_mut_ptr();
+            // SAFETY: as for `run_rounds`.
+            if unsafe { (entry)(buffer, buffer, self.scratch.as_mut_ptr()) } != 0 {
+                // What the body reads of the accumulator, as the round
+                // that left read it.
+                for &(member, _, to) in carry {
+                    out[member] = self.buffer[to];
+                }
+                return Some(round);
+            }
+        }
+        for (o, &slot) in out.iter_mut().zip(reads) {
+            *o = self.buffer[slot];
+        }
+        None
     }
 
     /// The units that hold volatile steps are dirty again: every read
@@ -1828,7 +1918,104 @@ impl JitKernelRaw {
         self.core.dirty_side_dependents(slot);
     }
 
+    /// This kernel as rounds over its slots, when its program was built
+    /// to run as rounds ([`JitCore::rounds_entry`]) and no step is a
+    /// side channel, whose run a round would have to track per written
+    /// slot.
+    fn as_slot_rounds(&mut self) -> Option<&mut dyn crate::kernel::SlotRounds> {
+        (self.core.rounds_entry.is_some() && self.core.side_units.is_empty())
+            .then_some(self as &mut dyn crate::kernel::SlotRounds)
+    }
+
+    /// Run `rounds`, the rounds of one fold, in the program's rounds
+    /// function: under one catch when the code calls a helper, bare
+    /// otherwise. A step's failure is reported by running the failing
+    /// round again through the dispatched function, whose failure path
+    /// names the node as every run's does (engines.md §3.4).
+    fn run_all_rounds(
+        &mut self,
+        rounds: impl FnOnce(&mut JitCore, super::codegen::NativeFn) -> Option<u64>,
+    ) -> crate::kernel::RoundsEnd {
+        let Some(entry) = self.core.rounds_entry else {
+            unreachable!("a kernel without a rounds function runs no rounds")
+        };
+        if self.core.externs.any_unset_read() {
+            self.core.refuse_unset_read(None);
+        }
+        self.refresh_cells();
+        self.core.drive.stale = false;
+        let left = match self.core.run {
+            NativeRun::Bare | NativeRun::BareLeaves => rounds(&mut self.core, entry),
+            NativeRun::Caught | NativeRun::CaughtLeaves => {
+                self.core.buffer[self.core.tracker] = u64::MAX;
+                let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+                let core = &mut self.core;
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::codegen::invoke_with_catch(|| rounds(core, entry))
+                }));
+                drop(capture);
+                match outcome {
+                    Ok(left) => left,
+                    Err(payload) => {
+                        // The failing round's inputs are in the buffer.
+                        self.core.dirty_all_units();
+                        self.core.run_units(None);
+                        std::panic::resume_unwind(payload)
+                    }
+                }
+            }
+        };
+        // The rounds function marks no unit of the program current.
+        self.core.dirty_all_units();
+        match left {
+            None => crate::kernel::RoundsEnd::Done,
+            Some(round) => crate::kernel::RoundsEnd::Left(round),
+        }
+    }
+
     jit_accessors!();
+}
+
+impl crate::kernel::SlotRounds for JitKernelRaw {
+    fn round_input(&self, index: usize) -> Option<(usize, crate::ast::PortType)> {
+        self.core.externs.round_slot(index)
+    }
+
+    fn round_output(&self, index: usize) -> Option<(usize, crate::ast::PortType)> {
+        let name = self.core.externs.output_names().get(index)?;
+        let ty = self.core.output_types.get(name).copied()?;
+        (crate::ast::SlotShape::slot_width(&ty) == 1).then(|| (self.core.output_map[name], ty))
+    }
+
+    /// New rounds, as [`Self::eval_coords`] begins one, over the slots
+    /// written: every step a run runs, in the program's rounds
+    /// function ([`Self::run_all_rounds`]).
+    fn rounds(
+        &mut self,
+        writes: &mut [(usize, u64)],
+        reads: &[usize],
+        out: &mut [u64],
+        feed: &mut crate::kernel::RoundFeed<'_>,
+    ) -> crate::kernel::RoundsEnd {
+        self.run_all_rounds(|core, entry| {
+            // SAFETY: the entry is this program's rounds function.
+            unsafe { core.run_rounds(entry, writes, reads, out, feed) }
+        })
+    }
+
+    /// The rounds of one range, as [`Self::rounds`] runs rounds.
+    fn range_rounds(
+        &mut self,
+        range: &crate::kernel::RangeRounds,
+        carry: &[(usize, usize, usize)],
+        reads: &[usize],
+        out: &mut [u64],
+    ) -> crate::kernel::RoundsEnd {
+        self.run_all_rounds(|core, entry| {
+            // SAFETY: the entry is this program's rounds function.
+            unsafe { core.run_range_rounds(entry, range, carry, reads, out) }
+        })
+    }
 }
 
 // ── JitKernelPushPull ──────────────────────────────────────
@@ -2044,7 +2231,7 @@ impl JitKernelPushPull {
 
 // ── The engine-independent surface (engines.md §3.5) ──────
 
-crate::compile::impl_kernel_trait!(JitKernelRaw);
+crate::compile::impl_kernel_trait!(JitKernelRaw, slot_rounds);
 crate::compile::impl_kernel_trait!(JitKernelPushPull);
 crate::compile::impl_slot_kernel!(JitKernelRaw);
 crate::compile::impl_slot_kernel!(JitKernelPushPull);

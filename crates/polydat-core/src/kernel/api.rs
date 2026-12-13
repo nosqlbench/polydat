@@ -1927,6 +1927,115 @@ pub(crate) mod internals {
     /// this crate passes.
     pub(crate) const SEAL: Seal = Seal(());
 
+    /// A compiled kernel run as rounds over its slots: what a `fold` runs
+    /// its body as when every element it writes and every accumulator
+    /// member it writes and reads is one 64-bit carrier
+    /// (comprehension_forms.md §9.5.5).
+    ///
+    /// A round writes the inputs it is given as bits into their slots, runs
+    /// every step of the program once, as a new evaluation of a raw kernel
+    /// runs them, and copies out the bits of the slots it reads: no
+    /// `Value` is built, no input is looked up, and no output's cone is
+    /// worked out. The slots are found once ([`Self::round_input`],
+    /// [`Self::round_output`]) on the kernel the rounds run on, and the
+    /// rounds of one fold run in one call ([`Self::rounds`]), so code
+    /// that runs under the catch enters it once for all of them.
+    ///
+    /// The caller writes every input a round writes through the typed
+    /// write before the first rounds on the kernel, and again after any
+    /// typed write that may leave one with no value, so each holds a
+    /// value of its type, and the rounds write bits of that type over
+    /// it. The typed value
+    /// the kernel keeps for the extern is not rewritten by a round, and
+    /// nothing reads it while the rounds run: a body whose
+    /// initialization reads a tuple's value (which would read it) is not
+    /// run as rounds. Sealed: it is reached through
+    /// [`KernelInternals::slot_rounds`].
+    pub trait SlotRounds {
+        /// The slot of the input at `index` (the coordinates first, as
+        /// [`Kernel::input_names`](crate::kernel::Kernel::input_names)
+        /// lists them) and its type, when a round may write it: an extern
+        /// of a 64-bit carrier (`u64`, `i64`, `f64`, `bool`) that no
+        /// const and no cell owns.
+        fn round_input(&self, index: usize) -> Option<(usize, PortType)>;
+
+        /// The slot of the output at `index` (as
+        /// [`Kernel::output_names`](crate::kernel::Kernel::output_names)
+        /// lists them) and its type, when it is one slot.
+        fn round_output(&self, index: usize) -> Option<(usize, PortType)>;
+
+        /// Run rounds while `feed` gives one: before each, `feed` writes
+        /// the bits of each `(slot, bits)` of `writes` from `out`, which
+        /// holds the bits the last round read (the caller's before the
+        /// first); the round writes them, runs every step, and copies
+        /// the bits of each slot of `reads` into `out`, in order. Rounds
+        /// are counted from 0 in the call ([`RoundsEnd`]).
+        fn rounds(
+            &mut self,
+            writes: &mut [(usize, u64)],
+            reads: &[usize],
+            out: &mut [u64],
+            feed: &mut RoundFeed<'_>,
+        ) -> RoundsEnd;
+
+        /// Run the rounds of one integer range's values. Before the
+        /// first round, each `(member, from, to)` of `carry` writes
+        /// `out[member]`, the caller's starting accumulator, into `to`
+        /// (each accumulator member the body reads); before each round
+        /// after, it copies what the last round left in `from`, the slot
+        /// `reads[member]`, into `to`. Before each round the
+        /// range's slot takes its next value; every step runs. After the
+        /// last, the bits of each slot of `reads` are copied into `out`,
+        /// in order. When a round leaves ([`RoundsEnd::Left`]), `out`
+        /// holds the members `carry` names as that round read them; the
+        /// others are recomputed by the round, which the caller folds
+        /// again.
+        fn range_rounds(
+            &mut self,
+            range: &RangeRounds,
+            carry: &[(usize, usize, usize)],
+            reads: &[usize],
+            out: &mut [u64],
+        ) -> RoundsEnd;
+    }
+
+    /// What feeds [`SlotRounds::rounds`] a round: it writes the bits of
+    /// each `(slot, bits)` of the round's writes from the bits the last
+    /// round read, and answers whether there is a round.
+    pub type RoundFeed<'a> = dyn FnMut(&mut [(usize, u64)], &[u64]) -> bool + 'a;
+
+    /// How a run of rounds ended ([`SlotRounds`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RoundsEnd {
+        /// Every round ran.
+        Done,
+        /// The round of this number ended with a slot read holding
+        /// `None` (the closure tier's mask): its outputs are current,
+        /// for the caller to read through the typed surface.
+        NoneRead(u64),
+        /// The round of this number left native code at a step whose
+        /// dedicated operation answered `None`, which pure native code
+        /// does not carry: nothing of it is current, and the caller
+        /// folds it, and the rounds after it, on a program that carries
+        /// the `None` or says which node answered it.
+        Left(u64),
+    }
+
+    /// The rounds of one integer range's values
+    /// ([`SlotRounds::range_rounds`]): round `i` writes
+    /// `first + i * step`, in wrapping 64-bit arithmetic, into
+    /// `element` when the body reads the value.
+    pub struct RangeRounds {
+        /// The slot the value is written to, when the body reads it.
+        pub element: Option<usize>,
+        /// The first value's bits.
+        pub first: u64,
+        /// What one value adds to the last, as bits.
+        pub step: u64,
+        /// How many rounds.
+        pub count: u64,
+    }
+
     pub trait KernelInternals {
         /// The position of the named input among the kernel's input
         /// names, the coordinates first: what the indexed methods below
@@ -2137,6 +2246,17 @@ pub(crate) mod internals {
             node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
         ) {
             let _ = (slots, node);
+        }
+
+        /// The kernel as rounds over its slots
+        /// ([`SlotRounds`]), which a `fold`
+        /// runs its body as, one round per tuple, where every member it
+        /// writes and reads is one slot (comprehension_forms.md §9.5.5).
+        /// `None` on a kernel that keeps no such form: the interpreter,
+        /// the hybrid, a mode with provenance, and a raw kernel whose
+        /// rounds could not be run bare (see each implementation).
+        fn slot_rounds(&mut self, _: Seal) -> Option<&mut dyn SlotRounds> {
+            None
         }
     }
 }

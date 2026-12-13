@@ -934,8 +934,110 @@ impl CompiledKernelRaw {
         self.core.buffer[slot]
     }
 
+    /// This kernel as rounds over its slots, when no step is a side
+    /// channel, whose run a round would have to track per written slot.
+    /// A `None` a step answers is kept in the mask as on any
+    /// evaluation, and a round that ends with one on a slot it reads
+    /// says so.
+    fn as_slot_rounds(&mut self) -> Option<&mut dyn crate::kernel::SlotRounds> {
+        let side = self.core.dirty.iter().any(|steps| !steps.is_empty());
+        (!side).then_some(self as &mut dyn crate::kernel::SlotRounds)
+    }
+
     crate::compile::kernel_accessors!();
     closure_writes!();
+}
+
+impl crate::kernel::SlotRounds for CompiledKernelRaw {
+    fn round_input(&self, index: usize) -> Option<(usize, PortType)> {
+        self.core.externs.round_slot(index)
+    }
+
+    fn round_output(&self, index: usize) -> Option<(usize, PortType)> {
+        let name = self.core.externs.output_names().get(index)?;
+        let ty = self.core.output_types.get(name).copied()?;
+        (crate::ast::SlotShape::slot_width(&ty) == 1).then(|| (self.core.output_map[name], ty))
+    }
+
+    /// New rounds over the slots written, as [`Self::eval_coords`]
+    /// begins one: every step runs in each.
+    fn rounds(
+        &mut self,
+        writes: &mut [(usize, u64)],
+        reads: &[usize],
+        out: &mut [u64],
+        feed: &mut crate::kernel::RoundFeed<'_>,
+    ) -> crate::kernel::RoundsEnd {
+        let mut round = 0u64;
+        while feed(writes, out) {
+            for &(slot, bits) in writes.iter() {
+                self.core.buffer[slot] = bits;
+            }
+            if let Some(end) = self.round_read(reads, out, round) {
+                return end;
+            }
+            round += 1;
+        }
+        crate::kernel::RoundsEnd::Done
+    }
+
+    /// The rounds of one range over the slots written, each a new
+    /// round as [`Self::eval_coords`] begins one.
+    fn range_rounds(
+        &mut self,
+        range: &crate::kernel::RangeRounds,
+        carry: &[(usize, usize, usize)],
+        reads: &[usize],
+        out: &mut [u64],
+    ) -> crate::kernel::RoundsEnd {
+        let mut value = range.first;
+        for &(member, _, to) in carry {
+            self.core.buffer[to] = out[member];
+        }
+        for round in 0..range.count {
+            if round > 0 {
+                for &(_, from, to) in carry {
+                    self.core.buffer[to] = self.core.buffer[from];
+                }
+            }
+            if let Some(slot) = range.element {
+                self.core.buffer[slot] = value;
+            }
+            value = value.wrapping_add(range.step);
+            self.core.drive.stale = true;
+            self.core.eval_all();
+            if self.core.masked() && reads.iter().any(|&slot| self.core.none[slot]) {
+                return crate::kernel::RoundsEnd::NoneRead(round);
+            }
+        }
+        for (o, &slot) in out.iter_mut().zip(reads) {
+            *o = self.core.buffer[slot];
+        }
+        crate::kernel::RoundsEnd::Done
+    }
+}
+
+impl CompiledKernelRaw {
+    /// Run round `round` over the slots written, and copy the bits of
+    /// `reads` into `out`; or, when a slot of `reads` holds `None`
+    /// after it, the end of the rounds there.
+    #[inline(always)]
+    fn round_read(
+        &mut self,
+        reads: &[usize],
+        out: &mut [u64],
+        round: u64,
+    ) -> Option<crate::kernel::RoundsEnd> {
+        self.core.drive.stale = true;
+        self.core.eval_all();
+        if self.core.masked() && reads.iter().any(|&slot| self.core.none[slot]) {
+            return Some(crate::kernel::RoundsEnd::NoneRead(round));
+        }
+        for (o, &slot) in out.iter_mut().zip(reads) {
+            *o = self.core.buffer[slot];
+        }
+        None
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1242,7 +1344,7 @@ impl CompiledKernelPushPull {
 
 use crate::compile::select::{Engine, Provenance};
 
-crate::compile::impl_kernel_trait!(CompiledKernelRaw);
+crate::compile::impl_kernel_trait!(CompiledKernelRaw, slot_rounds);
 crate::compile::impl_kernel_trait!(CompiledKernelPush);
 crate::compile::impl_kernel_trait!(CompiledKernelPull);
 crate::compile::impl_kernel_trait!(CompiledKernelPushPull);

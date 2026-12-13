@@ -1453,6 +1453,11 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
             Some(o) if is_ref(&o.typ) => return ref_copy(o.typ),
             _ => JitOp::Identity,
         },
+        // `has_value(value)`, for the same reason: `true`, since native
+        // code runs only over present values (engines.md §3.3), and a
+        // `None` reaching the step takes the typed path, as it does for
+        // `default_or`. A value of any type, since nothing of it is read.
+        "has_value" => JitOp::ConstU64(1),
         // The named selects are native only between one-slot
         // immediates; any other shape takes the node's kit below.
         "select_on_u64"
@@ -2416,6 +2421,8 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         // `default_or` without wire types: the typed classifier decides
         // (a copy of the value, since a compiled slot is never `None`).
         "default_or" => JitOp::Identity,
+        // `has_value`, as the typed classifier lowers it: `true`.
+        "has_value" => JitOp::ConstU64(1),
         "const_u64" | "const_bool" => {
             if let Some(&c) = consts.first() {
                 JitOp::ConstU64(c)
@@ -2602,6 +2609,7 @@ pub fn compile_jit_raw(
         Vec::new(),
         alone,
         constant,
+        false,
     )
 }
 
@@ -2762,6 +2770,7 @@ pub(crate) fn compile_jit_raw_with(
     volatile: Vec<usize>,
     alone: Vec<bool>,
     constant: Vec<bool>,
+    rounds: bool,
 ) -> Result<JitKernelRaw, String> {
     // The dispatched entry, as push-pull has: raw differs in what a
     // write dirties (every unit, a new round) and not in how a pull runs.
@@ -2775,7 +2784,24 @@ pub(crate) fn compile_jit_raw_with(
         &externs.unset_read_slots(),
     );
     let emitted = units_run(&plan, &constant);
-    let (_, entry, code) = compile_jit_impl(&steps, Some(&emitted), Some(total_slots))?;
+    // For a program run as rounds, a second function in the same
+    // module: every step a run runs, in the run's order, straight, so a
+    // round enters native code once and runs nothing else. Not for a
+    // program with a kit that may answer `None`, which this tier fails
+    // on from inside the kit: a dedicated operation's `None` leaves the
+    // code, and the round that left is folded elsewhere.
+    let merged: [Vec<usize>; 1] = [emitted.iter().flatten().copied().collect()];
+    let kit_none = merged[0].iter().any(|&i| {
+        let op = &steps[i].0;
+        op.says_none() && !op.leaves_on_none()
+    });
+    let mut functions: Vec<JitFunctionSpec> = vec![(&steps, Some(&emitted), false)];
+    if rounds && !kit_none {
+        functions.push((&steps, Some(&merged), true));
+    }
+    let (entries, code) = compile_jit_module(&functions, Some(total_slots))?;
+    let entry = entries[0].1;
+    let rounds_entry = entries.get(1).map(|&(straight, _, _)| straight);
     let cones = super::kernels::ConePlan::new(
         &steps,
         total_slots,
@@ -2798,6 +2824,7 @@ pub(crate) fn compile_jit_raw_with(
     core.set_side_channels(&side, &unit_dependents(input_dependents, &plan));
     core.engine =
         crate::compile::select::Engine::PureNative(crate::compile::select::Provenance::Raw);
+    core.rounds_entry = rounds_entry;
     Ok(JitKernelRaw { core })
 }
 
@@ -2914,11 +2941,13 @@ type JitCompiled = (NativeFn, NativeDispatchFn, super::kernels::JitCode);
 /// [`JitCompiled`], and whether it calls a helper and so can fail.
 type JitEntry = (NativeFn, NativeDispatchFn, bool);
 
-/// The steps of one function to compile and, for the dispatched form,
-/// its units.
+/// The steps of one function to compile; for the dispatched form, its
+/// units; and whether those units are instead run straight, in order,
+/// as a [`NativeFn`] runs every step (a raw program's rounds entry).
 type JitFunctionSpec<'a> = (
     &'a [(JitOp, Vec<usize>, Vec<usize>)],
     Option<&'a [Vec<usize>]>,
+    bool,
 );
 
 /// Core JIT compilation of one function. With `dispatch`, the function
@@ -2929,7 +2958,7 @@ fn compile_jit_impl(
     dispatch: Option<&[Vec<usize>]>,
     tracker: Option<usize>,
 ) -> Result<JitCompiled, String> {
-    let (entries, code) = compile_jit_module(&[(steps, dispatch)], tracker)?;
+    let (entries, code) = compile_jit_module(&[(steps, dispatch, false)], tracker)?;
     let (straight_fn, dispatch_fn, _) = entries[0];
     Ok((straight_fn, dispatch_fn, code))
 }
@@ -2944,7 +2973,7 @@ pub(crate) fn compile_jit_entries(
     batches: &[&[JitStep]],
     tracker: Option<usize>,
 ) -> Result<(Vec<(NativeFn, bool)>, super::kernels::JitCode), String> {
-    let specs: Vec<JitFunctionSpec> = batches.iter().map(|&b| (b, None)).collect();
+    let specs: Vec<JitFunctionSpec> = batches.iter().map(|&b| (b, None, false)).collect();
     let (entries, code) = compile_jit_module(&specs, tracker)?;
     Ok((
         entries
@@ -3467,7 +3496,7 @@ fn compile_jit_module(
     // together, so a kernel that runs many of them per cycle does not
     // walk a code region per function.
     let mut defined: Vec<(cranelift_module::FuncId, bool)> = Vec::with_capacity(functions.len());
-    for (function_idx, &(steps, dispatch)) in functions.iter().enumerate() {
+    for (function_idx, &(steps, dispatch, straight)) in functions.iter().enumerate() {
         // Straight: fn(coords: *const u64, buffer: *mut u64, scratch: *mut ScratchBuf)
         // Dispatched: fn(coords, buffer, scratch, units: *const u32, count: u64,
         // clean: *mut u8)
@@ -3481,12 +3510,12 @@ fn compile_jit_module(
         // Over the steps the code holds: a dispatched unit may be
         // empty (`units_run`).
         let leaves = held_steps(steps, dispatch).any(|(op, _, _)| op.leaves_on_none());
-        if dispatch.is_some() {
+        if dispatch.is_some() && !straight {
             sig.params.push(AbiParam::new(types::I64)); // unit list ptr
             sig.params.push(AbiParam::new(types::I64)); // unit count
             sig.params.push(AbiParam::new(types::I64)); // unit clean flags
         }
-        if dispatch.is_none() || leaves {
+        if dispatch.is_none() || straight || leaves {
             // Where the code left: 0 for the end, a step's position
             // plus one for a step that answered `None` (`NativeFn`,
             // `NativeDispatchLeavingFn`).
@@ -3595,7 +3624,7 @@ fn compile_jit_module(
             // nothing else. Without units, the steps run in order.
             let everything: [Vec<usize>; 1] = [(0..steps.len()).collect()];
             let schedule: &[Vec<usize>] = dispatch.unwrap_or(&everything);
-            let dispatcher = dispatch.map(|units| {
+            let dispatcher = dispatch.filter(|_| !straight).map(|units| {
                 let list_ptr = builder.block_params(block)[3];
                 let list_len = builder.block_params(block)[4];
                 let clean_ptr = builder.block_params(block)[5];
@@ -5248,7 +5277,7 @@ fn compile_jit_module(
     // The kits the code calls, kept alive beside it.
     let kits: Vec<SlotKitRef> = functions
         .iter()
-        .flat_map(|&(steps, dispatch)| held_steps(steps, dispatch))
+        .flat_map(|&(steps, dispatch, _)| held_steps(steps, dispatch))
         .filter_map(|(op, _, _)| op.slot_kit().cloned())
         .collect();
     let any_fallible = defined.iter().any(|&(_, f)| f);
@@ -5257,7 +5286,7 @@ fn compile_jit_module(
     // aside is the one way it stops before its end without failing.
     let leaves = functions
         .iter()
-        .flat_map(|&(steps, dispatch)| held_steps(steps, dispatch))
+        .flat_map(|&(steps, dispatch, _)| held_steps(steps, dispatch))
         .any(|(op, _, _)| op.leaves_on_none());
     let code = super::kernels::JitCode::new(module, kits, any_fallible, leaves);
     Ok((entries, code))
@@ -5833,6 +5862,7 @@ mod tests {
                 Vec::new(),
                 vec![false, false],
                 vec![constant, false],
+                false,
             )
             .unwrap()
         };

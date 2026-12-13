@@ -721,6 +721,209 @@ fn a_fold_over_ten_million_positions_holds_nothing_per_position() {
     }
 }
 
+/// A fold whose elements and accumulator members are each one 64-bit
+/// carrier runs its body as rounds over the body's slots on the compiled
+/// engines, one round per tuple (comprehension_forms.md §9.5.5): an
+/// integer range is written as each value plus the step, any other
+/// source tuple by tuple. Every engine answers what the hand
+/// computation does, in the same operations and order, bit for bit: a
+/// range up, a signed range down, a list, a product of two clauses, a
+/// record accumulator, and a filled argument read once per evaluation,
+/// for several lengths and cycles.
+#[test]
+fn a_fold_run_as_rounds_answers_the_hand_computation_on_every_engine() {
+    let src = format!(
+        "input cycle: u64\nextern n: u64 = 4\nextern k: f64 = 0.5\n{SAMPLE}\
+         blend(acc: u64, a: u64, b: u64) -> (acc: u64) := {{\n    acc := acc * 7 + a * b\n}}\n\
+         squares(acc: i64, i: i64) -> (acc: i64) := {{\n    acc := acc + i * i\n}}\n\
+         up := fold(for i in 0..{{n}}, f64_add(_, _), to_f64(cycle), map: to_f64(_))\n\
+         down := fold(for i in 9..-6 step -2, squares, to_i64(cycle))\n\
+         listed := fold(for x in [0.5, 1.25, -3.0, 7.75], f64_mul(_, _), to_f64(cycle) + 1.0)\n\
+         grid := fold(for a in 0..3, b in 0..{{n}}, blend, cycle)\n\
+         w := fold(for i in 0..{{n}}, welford_step, welford_init(), map: sample)\n\
+         scale(i: u64, k: f64) -> (y: f64) := {{\n    y := to_f64(i) * k\n}}\n\
+         scaled := fold(for i in 0..{{n}}, f64_add(_, _), 0.0, map: scale(i: _, k: k))\n"
+    );
+    for engine in engines() {
+        let mut kern = kernel(&src, engine);
+        for (n, cycle) in [(1u64, 3u64), (4, 0), (37, 5), (1000, 2)] {
+            kern.set_input("n", Value::U64(n)).expect("n");
+            let got = read(
+                kern.as_mut(),
+                cycle,
+                &[
+                    "up", "down", "listed", "grid", "w.n", "w.mean", "w.m2", "scaled",
+                ],
+            );
+            let up = (0..n).fold(cycle as f64, |acc, i| acc + i as f64);
+            let down = (-5..=9)
+                .rev()
+                .step_by(2)
+                .fold(cycle as i64, |acc, i: i64| acc + i * i);
+            let listed = [0.5, 1.25, -3.0, 7.75]
+                .iter()
+                .fold(cycle as f64 + 1.0, |acc, x| acc * x);
+            let mut grid = cycle;
+            for a in 0..3u64 {
+                for b in 0..n {
+                    grid = grid.wrapping_mul(7).wrapping_add(a * b);
+                }
+            }
+            let xs: Vec<f64> = (0..n).map(sample).collect();
+            let (count, mean, m2) = welford(&xs);
+            let scaled = (0..n).fold(0.0, |acc, i| acc + i as f64 * 0.5);
+            assert_eq!(
+                got,
+                vec![
+                    Value::F64(up),
+                    Value::I64(down),
+                    Value::F64(listed),
+                    Value::U64(grid),
+                    Value::U64(count),
+                    Value::F64(mean),
+                    Value::F64(m2),
+                    Value::F64(scaled),
+                ],
+                "{engine}, n = {n}, cycle = {cycle}"
+            );
+        }
+    }
+}
+
+/// A round whose map answers `None` partway through a fold leaves the
+/// rest of the fold to the typed evaluation, which every fold runs, so
+/// the step receives the `None` as it does there: a division by zero at
+/// the fourth tuple of five, which `count_of` and `sum_of` skip, and
+/// which `f64_add` as the step takes into the accumulator, so that fold
+/// answers `None`. Native code carries no `None` in a round, so on the
+/// native engines the round that met it is folded again on the body's
+/// native program, which does; on the closure tier the round keeps it
+/// in the kernel's mask, and the accumulator is read through the typed
+/// surface. Every engine answers alike, but pure native, which keeps no
+/// `None` and refuses the fold's, naming it.
+#[test]
+fn a_none_partway_through_rounds_reaches_the_step() {
+    let src = "input cycle: u64\nextern n: u64 = 5\n\
+               inv(i: u64) -> (x: f64) := {\n    x := 1.0 / to_f64(3 - i)\n}\n\
+               c := count_of(for i in 0..{n}, map: inv)\n\
+               s := sum_of(for i in 0..{n}, map: inv)\n\
+               z := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: inv)\n";
+    let xs: Vec<f64> = [0u64, 1, 2, 4]
+        .iter()
+        .map(|&i| 1.0 / (3u64.wrapping_sub(i)) as f64)
+        .collect();
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        assert_eq!(
+            read(k.as_mut(), 0, &["c", "s"]),
+            vec![Value::U64(4), Value::F64(kahan(&xs))],
+            "{engine}"
+        );
+        if matches!(engine, Engine::PureNative(_)) {
+            let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("z")));
+            let message = pulled
+                .expect_err("pure native keeps no `None`")
+                .downcast::<String>()
+                .map(|s| *s)
+                .unwrap_or_default();
+            assert!(message.contains("fold"), "{engine}: {message}");
+        } else {
+            assert_eq!(k.pull("z"), Value::None, "{engine}");
+        }
+    }
+}
+
+/// A body node that fails partway through a fold's rounds is reported
+/// as every evaluation reports one (engines.md §3.4), naming the node
+/// and the inputs it failed on, on every engine.
+#[test]
+fn a_failure_in_a_round_names_its_node() {
+    let src = "input cycle: u64\nextern n: u64 = 6\n\
+               checked(i: u64) -> (x: f64) := {\n    x := to_f64(assert_in_range(i, 0, 3))\n}\n\
+               s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: checked)\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        k.set_input("n", Value::U64(4)).expect("n");
+        assert_eq!(
+            read(k.as_mut(), 0, &["s"]),
+            vec![Value::F64(6.0)],
+            "{engine}"
+        );
+        k.set_input("n", Value::U64(6)).expect("n");
+        k.put_coordinates(&[1]);
+        let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("s")));
+        let message = pulled
+            .expect_err("the fifth tuple fails")
+            .downcast::<String>()
+            .map(|s| *s)
+            .unwrap_or_default();
+        assert!(
+            message.contains("assert_in_range: value 4 outside [0, 3]")
+                && message.contains("in `assert_in_range(…)` at line 4, col 17")
+                && message.contains("[0]=U64(4)"),
+            "{engine}: {message}"
+        );
+    }
+}
+
+/// An accumulator of a string, a list, a record with a string member, or
+/// a record with a 128-bit member has a compiled form
+/// (comprehension_forms.md §9.5.5, "Accumulators of any type"), so its
+/// fold runs on every engine, pure native included, which refused it.
+#[test]
+fn an_accumulator_of_a_string_or_a_list_runs_on_every_engine() {
+    let src = "input cycle: u64\nextern n: u64 = 4\nextern zero: vec_f64 = \"[0.0, 0.0]\"\n\
+               type Tally := {text: str, n: u64}\n\
+               tally(text: str, n: u64) -> (text: str, n: u64) := {\n    text := text\n    n := n\n}\n\
+               join(acc: str, i: u64) -> (acc: str) := {\n    acc := \"{acc}{i}\"\n}\n\
+               grow(t: Tally, i: u64) -> (t: Tally) := {\n    t := tally(\"{t.text}-{i}\", t.n + i)\n}\n\
+               pair(i: u64) -> (v: vec_f64) := {\n    v := str_to_vec_f64(\"[{i}.0, 0.5]\")\n}\n\
+               type Wide := {w: u128, n: u64}\n\
+               wide(w: u128, n: u64) -> (w: u128, n: u64) := {\n    w := w\n    n := n\n}\n\
+               count(a: Wide, i: u64) -> (a: Wide) := {\n    a := wide(a.w, a.n + i)\n}\n\
+               start := cycle as u128\n\
+               r := fold(for i in 0..{n}, count, wide(start, 1))\n\
+               s := fold(for i in 0..{n}, join, \"x{cycle}\")\n\
+               v := fold(for i in 0..{n}, vec_add_f64(_, _), zero, map: pair)\n\
+               t := fold(for i in 0..{n}, grow, tally(\"t\", cycle))\n\
+               out := \"{s} {t.text} {t.n}\"\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        for (n, cycle) in [(4u64, 0u64), (2, 7), (0, 1)] {
+            k.set_input("n", Value::U64(n)).expect("n");
+            let digits: String = (0..n).map(|i| i.to_string()).collect();
+            let dashed: String = (0..n).map(|i| format!("-{i}")).collect();
+            let sum: u64 = (0..n).sum();
+            let got = read(k.as_mut(), cycle, &["s", "out", "t.n"]);
+            assert_eq!(
+                got,
+                vec![
+                    Value::Str(format!("x{cycle}{digits}").into()),
+                    Value::Str(format!("x{cycle}{digits} t{dashed} {}", cycle + sum).into()),
+                    Value::U64(cycle + sum),
+                ],
+                "{engine}, n = {n}"
+            );
+            assert_eq!(
+                k.pull("v"),
+                Value::VecF64(polydat::ast::SliceArc::from_vec(vec![
+                    sum as f64,
+                    0.5 * n as f64
+                ])),
+                "{engine}, n = {n}"
+            );
+            assert_eq!(
+                vec![k.pull("r.w"), k.pull("r.n")],
+                vec![
+                    Value::U128(polydat::ast::Bits128([cycle, 0])),
+                    Value::U64(1 + sum)
+                ],
+                "{engine}, n = {n}"
+            );
+        }
+    }
+}
+
 /// A fold whose body does not compile is refused for the body's reason,
 /// in the program's names: before the fix the refusal ended with the
 /// body program the compiler writes for the fold, its `__fold_…` wires

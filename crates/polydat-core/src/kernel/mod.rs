@@ -70,7 +70,9 @@ pub use bind::{bind_under, propagate_inputs};
 pub use access::{Accessor, MemberRef, OutputRef, ReadError};
 pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet, too_many_coordinates, unknown_output};
 pub(crate) use api::SharedKernel;
-pub(crate) use api::internals::{KernelInternals, SEAL, Seal};
+pub(crate) use api::internals::{
+    KernelInternals, RangeRounds, RoundFeed, RoundsEnd, SEAL, Seal, SlotRounds,
+};
 pub use api::{
     Construction, Kernel, KernelProgram, Metadata, ProgramId, RefusedValue, SharedCellError,
     TraverseError, WriteError, WriteThroughError,

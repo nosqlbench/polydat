@@ -1329,6 +1329,22 @@ pub(crate) use impl_slot_kernel;
 /// `slot_value`.
 macro_rules! impl_kernel_trait {
     ($ty:ident) => {
+        crate::compile::impl_kernel_trait!($ty, {});
+    };
+    // A kernel that runs as rounds over its slots
+    // ([`crate::kernel::SlotRounds`]): its `KernelInternals` hands
+    // itself out as one.
+    ($ty:ident, slot_rounds) => {
+        crate::compile::impl_kernel_trait!($ty, {
+            fn slot_rounds(
+                &mut self,
+                _: crate::kernel::Seal,
+            ) -> Option<&mut dyn crate::kernel::SlotRounds> {
+                self.as_slot_rounds()
+            }
+        });
+    };
+    ($ty:ident, { $($rounds:tt)* }) => {
         impl crate::kernel::Kernel for $ty {
             fn engine(&self) -> crate::compile::select::Engine {
                 self.core.engine
@@ -1824,6 +1840,7 @@ macro_rules! impl_kernel_trait {
                 // the kernel that became the program had run.
                 self.core.invalidate_all();
             }
+            $($rounds)*
         }
     };
 }

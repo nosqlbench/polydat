@@ -395,6 +395,39 @@ impl IndexedTuples {
         true
     }
 
+    /// The tuple at position `i`, which is below [`Self::len`], as the
+    /// slot bits of its values, one per element into `out`, each a
+    /// value of the one-slot type `types` gives its element
+    /// (`compile::fold::carrier_bits`): what a `fold` run as rounds
+    /// writes per tuple, with no `Value` made for a range's element.
+    /// `false`, with `out` partly written, when an element is not a
+    /// value of its type, for the caller to read the tuple through
+    /// [`Self::values_at`].
+    pub(crate) fn carrier_bits_at(
+        &self,
+        i: u64,
+        types: &[crate::ast::PortType],
+        out: &mut [u64],
+    ) -> bool {
+        let mut at = 0;
+        self.node.carrier_bits_at(i, types, out, &mut at) && at == types.len()
+    }
+
+    /// When the tuples are one integer range's values, one element
+    /// each: the bits of the first value and the step between one and
+    /// the next, so the value at `i` is `first + i * step` in wrapping
+    /// 64-bit arithmetic, as [`Self::carrier_bits_at`] gives it. `None`
+    /// for any other comprehension.
+    pub(crate) fn range_bits(&self) -> Option<(u64, u64)> {
+        match &self.node {
+            Indexed::Clause {
+                values: ClauseValues::Range { lo, step, .. },
+                ..
+            } => Some((*lo as u64, *step as u64)),
+            _ => None,
+        }
+    }
+
     /// Every tuple, in order.
     pub fn iter(&self) -> impl Iterator<Item = RuntimeTuple> + '_ {
         (0..self.len()).filter_map(|i| self.get(i))
@@ -481,6 +514,32 @@ impl ClauseValues {
         }
     }
 
+    /// The bits of the value at `i` as a value of the one-slot type
+    /// `ty`, or `None` when it is not one: [`Self::at`] without the
+    /// `Value`, for a range.
+    #[inline]
+    fn bits_at(&self, i: u64, ty: crate::ast::PortType) -> Option<u64> {
+        use crate::ast::PortType;
+        use crate::iteration::comprehension::source::LiteralKind;
+        match self {
+            // As `int_range_value` computes it: the value is an `i64`
+            // for a signed range and a `u64` otherwise, of the same
+            // bits.
+            ClauseValues::Range { lo, step, kind, .. } => {
+                let signed = matches!(kind, Some(LiteralKind::I64));
+                let fits = if signed {
+                    ty == PortType::I64
+                } else {
+                    ty == PortType::U64
+                };
+                fits.then(|| (i128::from(*lo) + i128::from(i) * i128::from(*step)) as i64 as u64)
+            }
+            ClauseValues::List(values) => {
+                crate::compile::fold::carrier_bits(ty, &values[i as usize])
+            }
+        }
+    }
+
     fn at(&self, i: u64) -> Value {
         match self {
             // A range's values are of its kind, as its evaluated
@@ -530,6 +589,68 @@ impl Indexed {
 
     /// Append the bindings of the tuple at `i`, which is below
     /// [`Self::len`], to `out`.
+    /// [`IndexedTuples::carrier_bits_at`] from element `*at` on: the
+    /// elements of the tuple at `i` written into `out` from `*at`,
+    /// which advances past them, in the order
+    /// [`Self::append_values_at`] appends them.
+    fn carrier_bits_at(
+        &self,
+        i: u64,
+        types: &[crate::ast::PortType],
+        out: &mut [u64],
+        at: &mut usize,
+    ) -> bool {
+        match self {
+            Indexed::Tuples(tuples) => tuples[i as usize].iter().all(|(_, v)| {
+                let bits = types
+                    .get(*at)
+                    .and_then(|&ty| crate::compile::fold::carrier_bits(ty, v));
+                if let Some(b) = bits {
+                    out[*at] = b;
+                    *at += 1;
+                }
+                bits.is_some()
+            }),
+            Indexed::Clause { values, .. } => {
+                match types.get(*at).and_then(|&ty| values.bits_at(i, ty)) {
+                    Some(bits) => {
+                        out[*at] = bits;
+                        *at += 1;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Indexed::Product { children, lens, .. } => {
+                children.iter().enumerate().all(|(k, child)| {
+                    let stride: u64 = lens[k + 1..].iter().product();
+                    child.carrier_bits_at((i / stride) % lens[k], types, out, at)
+                })
+            }
+            Indexed::Lockstep { children, .. } => children
+                .iter()
+                .all(|child| child.carrier_bits_at(i, types, out, at)),
+            Indexed::Cycle { children, .. } => children
+                .iter()
+                .all(|child| child.carrier_bits_at(i % child.len(), types, out, at)),
+            Indexed::Concat { children, .. } => {
+                let mut offset = i;
+                for child in children {
+                    let len = child.len();
+                    if offset < len {
+                        return child.carrier_bits_at(offset, types, out, at);
+                    }
+                    offset -= len;
+                }
+                true
+            }
+            Indexed::Select { child, selection } => match selection.get(i) {
+                Some(p) => child.carrier_bits_at(p, types, out, at),
+                None => true,
+            },
+        }
+    }
+
     /// The values of [`Self::append_at`]'s tuple, without the names,
     /// computing the product's digits with no buffer of their own.
     fn append_values_at(&self, i: u64, out: &mut Vec<Value>) {
