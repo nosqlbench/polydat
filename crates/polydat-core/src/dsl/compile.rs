@@ -1923,9 +1923,15 @@ pub(super) fn scope_consts(
 ///
 /// A binding that reads itself through others, `a := b + 1` with
 /// `b := a + 1`, has no order to be lowered in and is refused, naming
-/// each binding of the cycle in turn.
+/// each binding of the cycle in turn. A cycle through tile splices, or
+/// through a tile and a binding (`tile a := "x${b}"` with
+/// `tile b := "y${a}"`), is refused the same way: tiles take no part in
+/// the order this returns ([`TileOrder`](super::tile_lower::TileOrder)
+/// places them), but each reads the names its holes and branch
+/// conditions name, and a cycle among those has no value to start from
+/// either (polytile.md §5.5).
 pub(super) fn forward_reads(statements: &[Statement]) -> Result<Vec<Vec<usize>>, String> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     let mut declared: HashMap<&str, usize> = HashMap::new();
     for (i, stmt) in statements.iter().enumerate() {
         let names: Vec<&str> = match stmt {
@@ -1937,29 +1943,44 @@ pub(super) fn forward_reads(statements: &[Statement]) -> Result<Vec<Vec<usize>>,
             declared.entry(name).or_insert(i);
         }
     }
-    // The statements each binding reads by name, its own excepted.
-    let reads: Vec<Vec<usize>> = statements
-        .iter()
-        .enumerate()
-        .map(|(i, stmt)| {
-            let Statement::Binding(b) = stmt else {
-                return Vec::new();
-            };
-            let mut names = HashSet::new();
-            super::validate::collect_references(&b.value, &mut names);
-            let mut read: Vec<usize> = names
-                .iter()
-                .filter_map(|n| declared.get(n.as_str()).copied())
-                .filter(|&j| j != i)
-                .collect();
-            read.sort_unstable();
-            read.dedup();
-            read
-        })
-        .collect();
+    // Tiles too, for the cycle check alone.
+    let mut with_tiles = declared.clone();
+    for (i, stmt) in statements.iter().enumerate() {
+        if let Statement::Tile(t) = stmt {
+            with_tiles.entry(t.name.as_str()).or_insert(i);
+        }
+    }
+    // The statements each binding (and, with `tiles`, each tile) reads
+    // by name, its own excepted.
+    let reads_of = |declared: &HashMap<&str, usize>, tiles: bool| -> Vec<Vec<usize>> {
+        statements
+            .iter()
+            .enumerate()
+            .map(|(i, stmt)| {
+                let mut names = HashSet::new();
+                match stmt {
+                    Statement::Binding(b) => {
+                        super::validate::collect_references(&b.value, &mut names)
+                    }
+                    Statement::Tile(t) if tiles => tile_piece_reads(&t.pieces, &mut names),
+                    _ => return Vec::new(),
+                }
+                let mut read: Vec<usize> = names
+                    .iter()
+                    .filter_map(|n| declared.get(n.as_str()).copied())
+                    .filter(|&j| j != i)
+                    .collect();
+                read.sort_unstable();
+                read.dedup();
+                read
+            })
+            .collect()
+    };
+    let reads = reads_of(&declared, false);
     let name_of = |i: usize| match &statements[i] {
         Statement::Binding(b) => b.targets.join(", "),
         Statement::ExternPort(p) => p.name.clone(),
+        Statement::Tile(t) => t.name.clone(),
         _ => String::new(),
     };
     let is_shared = |i: usize| matches!(&statements[i], Statement::Binding(b) if b.modifier == BindingModifier::SHARED);
@@ -2026,7 +2047,49 @@ pub(super) fn forward_reads(statements: &[Statement]) -> Result<Vec<Vec<usize>>,
         visit(i, &walk, &mut done, &mut path, &mut ahead[i])?;
         done[i] = true;
     }
+    // The same walk with the tiles' reads in it finds a cycle that
+    // passes through a tile; the order it would give is not used.
+    if statements.iter().any(|s| matches!(s, Statement::Tile(_))) {
+        let reads = reads_of(&with_tiles, true);
+        let walk = Walk {
+            reads: &reads,
+            name_of: &name_of,
+            is_shared: &is_shared,
+        };
+        let mut done = vec![false; statements.len()];
+        let mut unused = Vec::new();
+        for i in 0..statements.len() {
+            if !done[i] {
+                visit(i, &walk, &mut done, &mut Vec::new(), &mut unused)?;
+                done[i] = true;
+            }
+        }
+    }
     Ok(ahead)
+}
+
+/// The names a tile's holes and branch conditions read, its `@for`
+/// projection bodies' included, into `out`.
+fn tile_piece_reads(pieces: &[TilePiece], out: &mut HashSet<String>) {
+    for piece in pieces {
+        match piece {
+            TilePiece::Static(_) => {}
+            TilePiece::Hole(h) => collect_references(&h.expr, out),
+            TilePiece::Projection { body, .. } => tile_piece_reads(body, out),
+            TilePiece::Branch {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                collect_references(cond, out);
+                tile_piece_reads(then, out);
+                if let Some(o) = otherwise {
+                    tile_piece_reads(o, out);
+                }
+            }
+        }
+    }
 }
 
 /// `statements` in the order [`forward_reads`] lowers them: each
@@ -2269,6 +2332,13 @@ pub(super) struct Compiler {
     /// the host reads it by: `p__level` is reported as `p.level`
     /// (type_system.md §8).
     pub(super) record_outputs: std::collections::HashMap<String, String>,
+    /// Each `shared` cell of the scope being assembled, by the name it
+    /// holds among `all_names` (`n`, or `home__x` for a member of a
+    /// `shared` record): the output the host reads it by (`home.x`) and
+    /// the passthrough node of its slot. The output pass declares it
+    /// where the name stands among `all_names`, so a cell keeps its
+    /// binding's place in the source's order of outputs.
+    pub(super) shared_outputs: std::collections::HashMap<String, (String, String)>,
     /// Whether a call compiled now may share an identical pure call of
     /// the scope (type_system.md §8.6): false while a `const`, `shared`
     /// or `volatile` binding compiles, whose calls are its own.
@@ -2573,6 +2643,7 @@ impl Compiler {
             type_aliases: std::collections::HashMap::new(),
             records: std::collections::HashMap::new(),
             record_outputs: std::collections::HashMap::new(),
+            shared_outputs: std::collections::HashMap::new(),
             share_calls: true,
             functions: std::collections::HashMap::new(),
             acyclic_modules: HashSet::new(),
@@ -3626,14 +3697,18 @@ impl Compiler {
                     let passthrough_name = format!("__port_{name}");
                     asm.add_node(&passthrough_name, passthrough, vec![WireRef::input(name)]);
                     // A record cell's member is reported by its dotted
-                    // name (type_system.md §8).
+                    // name (type_system.md §8). The output pass declares
+                    // the output where the cell's name stands among the
+                    // scope's names, in the source's order.
                     let output = self
                         .record_outputs
                         .get(name)
                         .cloned()
                         .unwrap_or_else(|| name.clone());
-                    asm.add_output(&output, WireRef::node(&passthrough_name));
                     asm.set_output_modifier(&output, BindingModifier::SHARED);
+                    self.shared_outputs
+                        .insert(name.clone(), (output, passthrough_name));
+                    self.all_names.push(name.clone());
                     return Ok(());
                 }
                 // A call in a `const` or `volatile` binding is its own,
@@ -3764,6 +3839,7 @@ impl Compiler {
         let file = &canonical;
         self.records.clear();
         self.record_outputs.clear();
+        self.shared_outputs.clear();
         self.const_exprs = scope_consts(&file.statements);
         self.scope_externs = file
             .statements
@@ -3949,12 +4025,21 @@ impl Compiler {
                         }
                     }
                 }
+                // A `shared` cell stays an output whatever the caller
+                // asked for: a binder wires its register through it.
+                for node in &self.all_names {
+                    if let Some((output, port)) = self.shared_outputs.get(node) {
+                        asm.add_output(output, WireRef::node(port));
+                    }
+                }
                 for required in &required_owned {
                     // A record is each of its members; a member is asked
                     // for by its dotted name (`p.level`).
                     let wanted = required.replace('.', "__");
                     for (name, node) in self.binding_outputs(&wanted) {
-                        if self.all_names.contains(&node) {
+                        if self.all_names.contains(&node)
+                            && !self.shared_outputs.contains_key(&node)
+                        {
                             self.pending_events
                                 .push(super::events::CompileEvent::OutputDeclared {
                                     name: name.clone(),
@@ -3992,6 +4077,14 @@ impl Compiler {
             }
             None => {
                 for node in &self.all_names {
+                    if let Some((output, port)) = self.shared_outputs.get(node) {
+                        self.pending_events
+                            .push(super::events::CompileEvent::OutputDeclared {
+                                name: output.clone(),
+                            });
+                        asm.add_output(output, WireRef::node(port));
+                        continue;
+                    }
                     // A record's member is reported by its dotted name
                     // (type_system.md §8).
                     let name = self.record_outputs.get(node).unwrap_or(node);

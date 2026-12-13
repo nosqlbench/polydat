@@ -361,3 +361,37 @@ fn bindings_that_read_each_other_are_refused_by_name() {
         assert!(err.contains("`a` reads `b` reads `a`"), "{engine}: {err}");
     }
 }
+
+/// Tiles that splice each other in a cycle, and a tile and a binding
+/// that read each other, are refused as a cycle of bindings is, naming
+/// each (polytile.md §5.5), not as the type mismatch the lowering in
+/// statement order would meet.
+#[test]
+fn tiles_that_read_each_other_are_refused_by_name() {
+    let cases = [
+        (
+            "input cycle: u64\ntile a := \"x${b}\"\ntile b := \"y${a}\"\n",
+            "`a` reads `b` reads `a`",
+        ),
+        (
+            "input cycle: u64\ntile a := \"x${n}\"\nn := str_len(a)\n",
+            "`a` reads `n` reads `a`",
+        ),
+        (
+            "input cycle: u64\nn := str_len(a)\ntile a := \"x @if n > 1 { y } @else { z }\"\n",
+            "`n` reads `a` reads `n`",
+        ),
+    ];
+    for (src, cycle) in cases {
+        for engine in engines() {
+            let err = compile(src, &CompileOptions::default().engine(engine))
+                .err()
+                .unwrap_or_else(|| panic!("{engine}: a cycle compiled\n{src}"))
+                .to_string();
+            assert!(
+                err.contains("reads itself through others") && err.contains(cycle),
+                "{engine}: {err}\n{src}"
+            );
+        }
+    }
+}

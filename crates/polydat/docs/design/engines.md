@@ -1587,16 +1587,18 @@ inside an engine, not refusals:
   the P2 and P3 rungs of the engine ladder, because it reaches the step
   list through a call on every step where a loop of its own indexes a
   local slice.
-- The two refusals, each refused by name with its reason
-  (`KernelError::Refused`):
-  - An extern of a two-slot immediate type (a 128-bit integer or a register
-    word) has no compiled form, because the compiled engines write an extern
-    either as one slot value or as a pair naming the value the state stores.
-    A program with such an extern runs on the interpreter. A register word
-    as a *coordinate* is not refused: it is the leading slots of the buffer
-    on every compiled engine, and runs on all four (§3.5).
-  - A build without the `jit` feature refuses pure native. `Engine::Native`
-    still runs in such a build, with every step a closure (§1).
+- An extern of a two-slot immediate type (a 128-bit integer or a register
+  word) runs on all four engines. A compiled engine writes an extern into
+  the slots its type is wide: one slot value for a carrier, a pair naming
+  the value the extern stores for a `Ref2` kind, and for a two-slot
+  immediate its two limbs, low word first, the layout a register
+  coordinate has in the buffer's leading slots (§3.5). Native code reads
+  the two limbs as it reads any two-slot input; an unset one is two zero
+  words under the `None` mask, which pure native, keeping none, refuses to
+  pull as it refuses any unset extern (below).
+- The one refusal, by name with its reason (`KernelError::Refused`): a
+  build without the `jit` feature refuses pure native. `Engine::Native`
+  still runs in such a build, with every step a closure (§1).
 - **The one runtime exception to "computes what the interpreter
   computes": an unset extern on pure native.** The interpreter, the
   closure tier, and P3 return `None` for an output that depends on a

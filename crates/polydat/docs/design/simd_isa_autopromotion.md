@@ -304,9 +304,9 @@ There are two supported SIMD execution forms:
   word with the low limb first, through `Kernel::put_coordinates` or the slot
   surface's `eval_coords`, which on a compiled kernel are the buffer's leading
   slots written as they are given; or it puts the word alone through an
-  `Assigner` bound to it (`put_register_at`). A register-typed input is always a coordinate
-  here: a register-typed `extern` has no compiled form
-  ([Engines](engines.md) §8).
+  `Assigner` bound to it (`put_register_at`). A register-typed `extern`
+  runs on all four engines too, in two slots of limbs, low word first, as
+  a coordinate's are ([Engines](engines.md) §8).
 - **Explicit Tier-1 scalar-flow promotion:** the caller selects a driving input
   and output through the Tier-1 compile API.
 

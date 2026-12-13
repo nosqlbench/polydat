@@ -236,19 +236,16 @@ fn a_signed_slot_holds_its_carrier() {
 }
 
 /// A register word written under another lane view is held under the
-/// slot's, on every engine that carries a register extern (the compiled
-/// engines refuse one at the build).
+/// slot's, on every engine.
 #[test]
 fn a_register_slot_holds_its_lane_view() {
     let word = Bits128([1, 2]);
     for engine in engines() {
-        let Ok(mut k) = compile(
+        let mut k = compile(
             "input cycle: u64\nextern r: reg_i32x4\nrr := r\n",
             &CompileOptions::default().engine(engine),
-        ) else {
-            assert!(!matches!(engine, Engine::Interpreter(_)), "{engine} builds");
-            continue;
-        };
+        )
+        .unwrap_or_else(|e| panic!("{engine} builds: {e}"));
         k.set_input("r", Value::Reg128(word, RegLanes::Raw))
             .expect("r");
         let held = Value::Reg128(word, RegLanes::I32x4);

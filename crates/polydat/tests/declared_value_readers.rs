@@ -83,9 +83,9 @@ fn scalars() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// The two-slot immediates, which only the interpreter takes as
-/// externs: the 128-bit integers and a register under every lane view.
-/// A register reaches the compiled engines as a coordinate, which
+/// The two-slot immediates, which every engine takes as externs, in
+/// two slots of limbs: the 128-bit integers and a register under every
+/// lane view. A register is a coordinate too, which
 /// [`type_of_and_debug_repr_name_every_register_view`] reads.
 fn wide_scalars() -> Vec<(&'static str, Value)> {
     let mut all = vec![
@@ -139,13 +139,69 @@ fn type_of_and_debug_repr_name_every_register_view() {
     }
 }
 
-/// The scalar types `engine` takes as externs, each with a value.
-fn scalars_on(engine: Engine) -> Vec<(&'static str, Value)> {
+/// The scalar types `engine` takes as externs, each with a value:
+/// every one, on every engine.
+fn scalars_on(_engine: Engine) -> Vec<(&'static str, Value)> {
     let mut all = scalars();
-    if matches!(engine, Engine::Interpreter(_)) {
-        all.extend(wide_scalars());
-    }
+    all.extend(wide_scalars());
     all
+}
+
+/// An extern of every two-slot immediate type, with a default and
+/// without, holds the value a host sets, its default, and `None` once
+/// cleared, and an output reading it reads both limbs, on every engine
+/// in every provenance mode, as the interpreter does. Pure native,
+/// which carries no `None`, is not asked to pull an unset one
+/// (engines.md §3.3).
+#[test]
+fn a_two_slot_extern_holds_both_limbs_on_every_engine() {
+    let defaults = [
+        (
+            "u128",
+            "18446744073709551615",
+            Value::U128(Bits128::from_u128(u64::MAX.into())),
+        ),
+        ("i128", "-5", Value::I128(Bits128::from_i128(-5))),
+    ];
+    for engine in engines() {
+        let mut src = String::from("input cycle: u64\n");
+        for (ty, text, _) in &defaults {
+            src.push_str(&format!("extern d_{ty}: {ty} = {text}\nw_{ty} := d_{ty}\n"));
+        }
+        for (ty, _) in wide_scalars() {
+            src.push_str(&format!("extern x_{ty}: {ty}\nv_{ty} := x_{ty}\n"));
+        }
+        let Some(mut k) = build(&src, engine) else {
+            continue;
+        };
+        for (ty, _, v) in &defaults {
+            assert_eq!(k.pull(&format!("w_{ty}")), *v, "default {ty} on {engine}");
+        }
+        for (ty, v) in wide_scalars() {
+            let name = format!("x_{ty}");
+            let carries_none = !matches!(engine, Engine::PureNative(_));
+            if carries_none {
+                assert_eq!(
+                    k.pull(&format!("v_{ty}")),
+                    Value::None,
+                    "unset {ty} on {engine}"
+                );
+            }
+            k.set_input(&name, v.clone())
+                .unwrap_or_else(|e| panic!("{engine}: {name}: {e:?}"));
+            assert_eq!(k.input_value(&name), Some(v.clone()), "{ty} on {engine}");
+            assert_eq!(k.pull(&format!("v_{ty}")), v, "{ty} on {engine}");
+            if carries_none {
+                k.set_input(&name, Value::None)
+                    .unwrap_or_else(|e| panic!("{engine}: {name}: {e:?}"));
+                assert_eq!(
+                    k.pull(&format!("v_{ty}")),
+                    Value::None,
+                    "cleared {ty} on {engine}"
+                );
+            }
+        }
+    }
 }
 
 /// A program reading the extern `x_<ty>` of every type of

@@ -1112,8 +1112,9 @@ lists the engine's regions with the nodes in each, the reason a node is
 outside native code, and the region that produces a named output, which
 is how the example finds where `j` runs (§13). All four engines provide
 both. An engine that cannot run a program at all returns an
-error that names the engine and the port; for example, either compiled
-engine refuses an extern of a 128-bit integer or register word type. A
+error that names the engine and the reason; for example, a build without
+the `jit` feature refuses pure native. An extern of a 128-bit integer or
+register word type runs on all four, in two slots of limbs. A
 `shared` binding runs on all four engines with the interpreter's cell:
 `shared_cells` on a kernel lists its cells, and `attach_shared_cell`
 binds one kernel's cell into another, so both read and write one

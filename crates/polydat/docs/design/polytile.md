@@ -881,6 +881,15 @@ tile msg := "cycle ${cycle}"
 tile stmt := "INSERT '${outer!}'"
 ```
 
+Splices that form a cycle, and a tile and a binding that read each
+other, are refused before anything is lowered, with the refusal a cycle
+of bindings gets, naming each statement of the cycle in turn:
+
+```text
+tile a := "x${b}"
+tile b := "y${a}"    # a binding reads itself through others: `a` reads `b` reads `a`. A binding is computed from the values it reads, so none of these has a value to start from; break the cycle by reading an input, an extern or a `shared` cell
+```
+
 A same-encoding splice inside a string literal fails the check of §5.2:
 
 ```text
@@ -1076,9 +1085,11 @@ it reads, so a tile is lowered once those wires are assembled
 (`TileOrder`, `polydat-core/src/dsl/tile_lower.rs`): where it stands
 when it reads nothing declared after it, and otherwise after the last
 statement that declares a name it reads. A tile that reads another
-tile waits for that one. Tiles that read each other in a cycle are
-lowered in statement order, and the cycle is reported as any wire
-cycle is.
+tile waits for that one. Tiles that read each other in a cycle, or a
+tile and a binding, never reach lowering: the scope's statements are
+checked for a cycle first (`forward_reads`,
+`polydat-core/src/dsl/compile.rs`), which refuses one as it refuses a
+cycle of bindings (§5.5).
 
 A projection body compiles under the settings of the enclosing program,
 as a `for` body does: its source directory and library paths, its

@@ -14,9 +14,12 @@
 //!   the buffer, after the coordinates, at the width its port type
 //!   names. A `Ref2`-kind extern (a string, a byte string, JSON, an
 //!   extension value, a handle) owns two slots: the pair into the
-//!   value it stores.
+//!   value it stores. A two-slot immediate (a 128-bit integer or a
+//!   register word) owns two slots too: its limbs, low word first, as
+//!   a register coordinate's are.
 //! - **Writing through.** Every write of an extern reaches the buffer
-//!   at once: a carrier (u64, i64, f64, bool) as its bits, a `Ref2`
+//!   at once: a carrier (u64, i64, f64, bool) as its bits, a two-slot
+//!   immediate as its two limbs, a `Ref2`
 //!   kind (a string, a byte string, JSON, an extension value, a
 //!   handle) as a `(ptr, len)` pair into the value the extern stores,
 //!   which stands until the host writes the extern again (axioms S3,
@@ -43,8 +46,8 @@ use crate::kernel::WriteError;
 #[derive(Clone)]
 pub(crate) struct ExternSlot {
     pub name: String,
-    /// First buffer slot: one slot for a carrier, two for a `Ref2`
-    /// kind's pair.
+    /// First buffer slot: one slot for a carrier, two for a two-slot
+    /// immediate's limbs or a `Ref2` kind's pair.
     pub slot: usize,
     pub ty: PortType,
     /// The type the slot reports: `ty`, or for a converted input the type
@@ -353,9 +356,9 @@ impl Clone for Externs {
 
 impl Externs {
     /// The externs among `input_defs` (every input after the first
-    /// `coord_count`), each at the slot `input_starts` gives it. An
-    /// extern is a one-slot carrier or a `Ref2` kind; a two-slot
-    /// immediate has no compiled form.
+    /// `coord_count`), each at the slot `input_starts` gives it: one
+    /// slot for a carrier, two for a two-slot immediate's limbs or a
+    /// `Ref2` kind's pair.
     pub(crate) fn new(
         input_defs: &[InputDef],
         coord_count: usize,
@@ -368,14 +371,6 @@ impl Externs {
         let mut by_name = HashMap::new();
         let mut by_index = vec![None; input_defs.len()];
         for (i, def) in input_defs.iter().enumerate().skip(coord_count) {
-            if def.port_type.slot_color() == crate::ast::SlotColor::Imm2 {
-                return Err(format!(
-                    "extern '{}' has type {}, a two-slot immediate; the compiled engines carry \
-                     one-slot carriers and by-reference externs (strings, byte strings, JSON, \
-                     extension values, handles)",
-                    def.name, def.port_type,
-                ));
-            }
             by_name.insert(def.name.clone(), slots.len());
             by_index[i] = Some(slots.len());
             slots.push(ExternSlot {
@@ -1068,10 +1063,7 @@ impl Externs {
             .slots
             .iter()
             .filter(|s| !s.init_only || s.register_start)
-            .flat_map(|s| {
-                let pair = s.ty.slot_color() == crate::ast::SlotColor::Ref2;
-                std::iter::once(s.slot).chain(pair.then_some(s.slot + 1))
-            })
+            .flat_map(|s| s.slot..s.slot + s.ty.slot_width())
             .collect();
         slots.sort_unstable();
         slots
@@ -1179,11 +1171,7 @@ impl Externs {
     pub(crate) fn first_unset(&self, reads: impl Fn(usize) -> bool) -> Option<(&str, PortType)> {
         self.slots
             .iter()
-            .find(|s| {
-                s.counted_unset()
-                    && (reads(s.slot)
-                        || (s.ty.slot_color() == crate::ast::SlotColor::Ref2 && reads(s.slot + 1)))
-            })
+            .find(|s| s.counted_unset() && (s.slot..s.slot + s.ty.slot_width()).any(&reads))
             .map(|s| (s.name.as_str(), s.ty))
     }
 
@@ -1369,7 +1357,9 @@ fn track_unset(count: u32, was_counted: bool, s: &ExternSlot) -> u32 {
 }
 
 /// Write an extern's current value into its slots: a carrier as its
-/// bits, a `Ref2` kind as the pair into the value the slot stores. An
+/// bits, a two-slot immediate as its limbs, low word first (an unset
+/// one as two zero words), a `Ref2` kind as the pair into the value the
+/// slot stores. An
 /// unset `Ref2` kind is an empty pair, which a string consumer reads
 /// as empty where nothing keeps a `None` mask and a value consumer
 /// reads as `None`.
@@ -1393,7 +1383,21 @@ fn write_through(s: &ExternSlot, buffer: &mut [u64]) {
             buffer[s.slot] = p;
             buffer[s.slot + 1] = l;
         }
-        _ => buffer[s.slot] = carrier_bits(&s.value),
+        crate::ast::SlotColor::Imm2 => {
+            let [lo, hi] = match &s.value {
+                Value::None => [0, 0],
+                Value::U128(b) | Value::I128(b) | Value::Reg128(b, _) => b.0,
+                other => panic!(
+                    "extern '{}' ({}) holds a {:?}, which is not a 128-bit value",
+                    s.name,
+                    s.ty,
+                    other.port_type()
+                ),
+            };
+            buffer[s.slot] = lo;
+            buffer[s.slot + 1] = hi;
+        }
+        crate::ast::SlotColor::Imm1 => buffer[s.slot] = carrier_bits(&s.value),
     }
 }
 

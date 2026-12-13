@@ -313,8 +313,8 @@ impl Compiler {
 /// and otherwise after the last such statement. A tile that reads
 /// another tile waits for that one, so a splice finds the tile it
 /// names wherever that tile is written. Tiles that read each other in
-/// a cycle are lowered in statement order, and the wire cycle is
-/// reported as any other is.
+/// a cycle never reach this order: `forward_reads` refuses the cycle
+/// first, as it refuses a cycle of bindings.
 ///
 /// The names a tile binds keep the tile's own place among the scope's
 /// names, which the output pass declares in order, whenever it is

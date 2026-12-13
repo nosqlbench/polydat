@@ -13,9 +13,45 @@
 //! agrees with the first. This checks that it does, over the example
 //! programs and the shapes the binary's own tests use.
 
-use polydat::dsl::compile::{CompileOptions, compile_interpreter};
+use polydat::dsl::compile::{CompileOptions, compile, compile_interpreter};
 use polydat::dsl::parse_polydat;
 use polydat::dsl::transform::declared_wires;
+use polydat::{Engine, JitMode, Kernel, Provenance};
+
+/// A scope's outputs keep the source's order (the coordinate's
+/// passthrough aside), a `shared` cell's and a `shared` record's members
+/// where their binding stands, on every engine, and the source's reading names them in the same order: the
+/// order `run --emit` writes them in.
+#[test]
+fn shared_cells_keep_the_source_order_of_outputs() {
+    let src = "input cycle: u64\n\
+               point(x: f64, y: f64) -> (x: f64, y: f64) := {\n    x := x\n    y := y\n}\n\
+               t := cycle as f64\n\
+               shared home := point(1.0, 2.0)\n\
+               a := t + 1.0\n\
+               shared n := 0\n\
+               home_y := home.y\n";
+    let want = ["t", "home.x", "home.y", "a", "n", "home_y"];
+    let declared = declared_wires(&parse_polydat(src).expect("it parses"));
+    assert_eq!(declared.root.names, want, "the source's reading");
+    let mut engines = vec![Engine::Interpreter(JitMode::Off)];
+    for mode in [Provenance::Raw, Provenance::PushPull] {
+        engines.push(Engine::Closures(mode));
+        engines.push(Engine::Native(mode));
+        if cfg!(feature = "jit") {
+            engines.push(Engine::PureNative(mode));
+        }
+    }
+    for engine in engines {
+        let kernel = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let names: Vec<String> = Kernel::output_names(kernel.as_ref())
+            .into_iter()
+            .filter(|n| !n.starts_with("__") && n != "cycle")
+            .collect();
+        assert_eq!(names, want, "{engine}");
+    }
+}
 
 /// The compiler's answer for the root scope: the outputs a program
 /// declares, less the inputs it declares and the compiler's own, whose
@@ -175,10 +211,10 @@ fn the_shipped_examples_agree() {
         // A `const` captured at initialization has an input of its name,
         // the fallback a binder fills, and is a binding all the same.
         let inputs = program.input_names();
-        // The names are compared as a set: the compiler lists a
-        // `shared` record's cells where it makes them, and `run` emits
-        // in the source's order.
-        let mut root: Vec<&str> = program
+        // The names are compared in order: the compiler lists a scope's
+        // outputs in the source's order, a `shared` record's cells
+        // among them, which is the order `run` emits.
+        let root: Vec<&str> = program
             .own_output_names()
             .into_iter()
             .filter(|n| {
@@ -188,9 +224,7 @@ fn the_shipped_examples_agree() {
                             .is_some_and(|m| m.is_const()))
             })
             .collect();
-        root.sort_unstable();
-        let mut source: Vec<&str> = declared.root.names.iter().map(String::as_str).collect();
-        source.sort_unstable();
+        let source: Vec<&str> = declared.root.names.iter().map(String::as_str).collect();
         assert_eq!(
             source,
             root,
