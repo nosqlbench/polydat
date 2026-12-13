@@ -61,7 +61,7 @@ requires that the branch is `main` and that nothing is uncommitted, so
 what was checked is exactly what is tagged, and it always runs the full
 gate. Both run the same checks, in this order, and stop at the first
 that fails. A check whose tool is missing (`cargo-nextest`) fails by
-name; nothing is skipped.
+name; nothing is skipped but the drift guard where it cannot count.
 
 1. **rustfmt**: `cargo fmt --all --check`.
 2. **clippy**: `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -77,7 +77,15 @@ name; nothing is skipped.
    `cargo check --release --workspace --all-features --all-targets`.
 7. **node attribute diagnostics**: the `ui::` tests, run with
    `--run-ignored ignored-only`.
-8. **packaging**: `cargo package --workspace --exclude xtask`. Each
+8. **per-cycle drift guard**: `cargo build --release -p polydat --bin
+   polydat`, then the instructions per cycle of `polydat perf`'s
+   built-in suite held to `xtask/perf_guard_baseline.json` within 0.15%
+   (`cargo xtask perf-guard`, [performance.md](performance.md), "The
+   drift guard"). Linux only, where the instruction counter is; it is
+   skipped, saying why, on another system or where the kernel refuses
+   the counter. A change that means to move a count records it with
+   `cargo xtask perf-guard --update` and commits the baseline.
+9. **packaging**: `cargo package --workspace --exclude xtask`. Each
    published crate is packed as crates.io will receive it and built
    from that package alone, with its own default features. This is the
    only check that catches a file missing from a package (the
@@ -94,7 +102,8 @@ from their packages. That build shares nothing with the other checks,
 so it is the slowest of them.
 
 CI (`.github/workflows/test.yml`) runs checks 1 to 7 on every push, on
-five platforms. It does not run the packaging check.
+five platforms. It does not run the drift guard, whose baseline is a
+count on one machine, or the packaging check.
 
 ## Steps
 

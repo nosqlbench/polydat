@@ -99,6 +99,9 @@
 //!   replacing the macro's u64-buffer closure.
 //! - `compiled_slot = <path>` — `fn(&Node, &[PortType]) ->
 //!   CompiledSlotKit`, replacing the slot kit's closure.
+//! - `compiled_members = <path>` — `fn(&Node, &[PortType], Engine) ->
+//!   CompiledMembersKit`, the kit of a node that answers `None` on
+//!   some outputs alone (`PolydatNode::compiled_slot_members`).
 //! - `state = <path>` — per-state scratch: `scratch_layout` and
 //!   `eval_in` delegate to `<path>::layout` / `<path>::eval`.
 //! - `jit_constants = <path>` — `fn(&Node) -> Vec<u64>`.
@@ -209,6 +212,12 @@ struct NodeAttrs {
     /// signature: `fn(&Node, &[PortType]) -> CompiledSlotKit`. For a
     /// node whose closure reads its slots as borrowed views.
     compiled_slot_override: Option<syn::ExprPath>,
+    /// `compiled_members = <path>`: the kit of a node that answers
+    /// `None` on some outputs alone. Free-fn signature: `fn(&Node,
+    /// &[PortType], Engine) -> CompiledMembersKit`. Macro emits
+    /// `compiled_slot_members(&self, wire_types, engine) ->
+    /// Some(<path>(self, wire_types, engine))`.
+    compiled_members: Option<syn::ExprPath>,
     /// Override path for `jit_constants()`.
     /// Free-fn signature: `fn(&Node) -> Vec<u64>`. Macro emits
     /// `jit_constants(&self) -> <path>(self)`.
@@ -320,6 +329,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
     // engine, rather than from a body that native code never runs.
     let mut validate_fn: Option<syn::ExprPath> = None;
     let mut compiled_slot_override: Option<syn::ExprPath> = None;
+    let mut compiled_members: Option<syn::ExprPath> = None;
     let mut jit_constants_override: Option<syn::ExprPath> = None;
     let mut constant_inputs: Option<syn::ExprPath> = None;
     let mut decompose: Option<syn::ExprPath> = None;
@@ -453,6 +463,17 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                         };
                         compiled_slot_override = Some(p.clone());
                     }
+                    "compiled_members" => {
+                        let syn::Expr::Path(p) = &nv.value else {
+                            return Err(syn::Error::new_spanned(
+                                &nv.value,
+                                "`compiled_members` value must be a path to a free \
+                                 function with signature \
+                                 `fn(&Node, &[PortType], Engine) -> CompiledMembersKit`.",
+                            ));
+                        };
+                        compiled_members = Some(p.clone());
+                    }
                     "jit_constants" => {
                         let syn::Expr::Path(p) = &nv.value else {
                             return Err(syn::Error::new_spanned(
@@ -583,7 +604,8 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
                                  Registration: `category = <FuncCategory>`, \
                                  `struct_name = <Ident>`. \
                                  Engines: `compiled_u64 = <path>`, \
-                                 `compiled_slot = <path>`, `state = <path>`, \
+                                 `compiled_slot = <path>`, `compiled_members = <path>`, \
+                                 `state = <path>`, \
                                  `jit_constants = <path>`, `decompose = <path>`, \
                                  `simd = \"<node>\"`, `simd_total`. \
                                  Validation: `validate = <path>`, `constant_inputs = <path>`. \
@@ -661,6 +683,7 @@ fn parse_attrs(attr: TokenStream2) -> syn::Result<NodeAttrs> {
         category,
         compiled_u64_override,
         compiled_slot_override,
+        compiled_members,
         validate_fn,
         jit_constants_override,
         constant_inputs,
@@ -4534,6 +4557,14 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
         }
     };
 
+    let compiled_members_impl: TokenStream2 = match &attrs.compiled_members {
+        Some(path) => quote! {
+            fn compiled_slot_members(&self, wire_types: &[polydat::ast::PortType], engine: polydat::Engine) -> Option<polydat::ast::CompiledMembersKit> {
+                Some(#path(self, wire_types, engine))
+            }
+        },
+        None => quote!(),
+    };
     let compiled_slot_impl: TokenStream2 = if let Some(path) = &attrs.compiled_slot_override {
         quote! {
             fn compiled_slot(&self, wire_types: &[polydat::ast::PortType], engine: polydat::Engine) -> Option<polydat::ast::CompiledSlotKit> {
@@ -5779,6 +5810,7 @@ fn generate(func: ItemFn, attrs: NodeAttrs) -> syn::Result<TokenStream2> {
             #state_impl
             #compiled_u64_impl
             #compiled_slot_impl
+            #compiled_members_impl
             #jit_constants_impl
             #constant_inputs_impl
             #purity_impl

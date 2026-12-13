@@ -33,8 +33,18 @@
 //! Either path is taken only when a `None` is present: an extern has no
 //! value, or a node answered one. With none present the step runs its
 //! closure or its native code.
+//!
+//! A node that may answer `None` on some outputs alone runs its step's
+//! [`NonePath`] on every run. Where it has a members kit
+//! ([`PolydatNode::compiled_slot_members`], [`Members`]), the path runs
+//! that kit when every input has a value, over the step's slots and its
+//! own scratch entries, as a closure step runs a kit: no input is
+//! decoded and no output is built as a `Value`, and the kit flags the
+//! outputs that are `None`.
 
-use crate::ast::{PolydatNode, PortType, ScratchBuf, SlotColor, SlotShape, Value};
+use crate::ast::{
+    CompiledMembersOp, PolydatNode, PortType, ScratchBuf, ScratchElem, SlotColor, SlotShape, Value,
+};
 use crate::compile::fold::{carrier_bits, limbs_of, write_held};
 
 /// Where one output port's value goes.
@@ -59,6 +69,51 @@ pub(crate) struct NonePath {
     /// Per output port: its offset among the step's output slots, its
     /// declared type, and where its value goes.
     outputs: Vec<(usize, PortType, Home)>,
+    /// The node's kit that answers `None` output by output, which runs
+    /// in place of its `eval` when every input has a value.
+    members: Option<Members>,
+}
+
+/// A node's kit that answers `None` on some outputs alone
+/// ([`PolydatNode::compiled_slot_members`]), over the step's scratch
+/// entries: the evaluation of such a node with every input present,
+/// with no `Value` decoded and its outputs written into the storage the
+/// step keeps across runs.
+pub(crate) struct Members {
+    op: CompiledMembersOp,
+    /// The step's scratch entries in the kernel's arena, `[start, end)`.
+    range: (usize, usize),
+}
+
+impl Members {
+    /// The members kit of `node` for wires of `wire_types`, over the
+    /// step's scratch entries `layout`, placed at `start` of the
+    /// kernel's arena. `Ok(None)` for a node that has none. A kit whose
+    /// entries are not the step's is the node's error, refused at build.
+    pub(crate) fn of(
+        node: &dyn PolydatNode,
+        wire_types: &[PortType],
+        engine: crate::compile::select::Engine,
+        layout: &[ScratchElem],
+        start: usize,
+    ) -> Result<Option<Members>, String> {
+        let Some(kit) = node.compiled_slot_members(wire_types, engine) else {
+            return Ok(None);
+        };
+        if kit.scratch != layout {
+            return Err(format!(
+                "node '{}': its members kit declares the scratch entries {:?}, and its slot \
+                 kit {:?}; a step lays out one set for both",
+                node.meta().name,
+                kit.scratch,
+                layout
+            ));
+        }
+        Ok(Some(Members {
+            op: kit.op,
+            range: (start, start + layout.len()),
+        }))
+    }
 }
 
 impl NonePath {
@@ -66,6 +121,10 @@ impl NonePath {
     /// `wire_types`. `output_slots` are the node's output slots in port
     /// order and `pairs` the `(first slot, arena index)` of each of its
     /// scratch-backed outputs.
+    ///
+    /// `members` is the node's kit that answers `None` output by output,
+    /// over the step's own scratch entries, where the node has one
+    /// ([`Members::of`]).
     ///
     /// Fails for a node with a by-reference output that no scratch
     /// entry backs: there is nowhere for the value to live.
@@ -75,6 +134,7 @@ impl NonePath {
         wire_types: &[PortType],
         output_slots: &[usize],
         pairs: &[(usize, usize)],
+        members: Option<Members>,
     ) -> Result<Self, String> {
         let mut offset = 0;
         let inputs = wire_types
@@ -118,6 +178,7 @@ impl NonePath {
             node: index,
             inputs,
             outputs,
+            members,
         })
     }
 
@@ -148,6 +209,19 @@ impl NonePath {
             gather[i] = buffer[slot];
         }
         let n_out = output_slots.len();
+        if let Some(members) = &self.members
+            && input_slots.iter().all(|&s| !none[s])
+        {
+            return self.run_members(
+                members,
+                &gather[..input_slots.len()],
+                output_slots,
+                buffer,
+                none,
+                &mut scatter[..n_out],
+                scratch,
+            );
+        }
         let mut output_none = vec![false; n_out];
         self.run(
             nodes,
@@ -161,6 +235,45 @@ impl NonePath {
             none[slot] = output_none[i];
             if !output_none[i] {
                 buffer[slot] = scatter[i];
+            }
+        }
+    }
+
+    /// Run the node's members kit over its gathered inputs: the outputs
+    /// it answers are written to `output_slots` with their places in
+    /// `none` cleared, and the ones it flags `None` are set there.
+    #[allow(clippy::too_many_arguments)]
+    fn run_members(
+        &self,
+        members: &Members,
+        gather: &[u64],
+        output_slots: &[usize],
+        buffer: &mut [u64],
+        none: &mut [bool],
+        scatter: &mut [u64],
+        scratch: &mut [ScratchBuf],
+    ) {
+        // One flag per output port, on the stack for every node the
+        // library has.
+        const ON_STACK: usize = 32;
+        let ports = self.outputs.len();
+        let mut stack = [false; ON_STACK];
+        let mut heap = Vec::new();
+        let flags: &mut [bool] = if ports <= ON_STACK {
+            &mut stack[..ports]
+        } else {
+            heap.resize(ports, false);
+            &mut heap
+        };
+        let (start, end) = members.range;
+        (members.op)(gather, scatter, &mut scratch[start..end], flags);
+        for (&(at, ty, _), &is_none) in self.outputs.iter().zip(flags.iter()) {
+            for k in at..at + ty.slot_width() {
+                let slot = output_slots[k];
+                none[slot] = is_none;
+                if !is_none {
+                    buffer[slot] = scatter[k];
+                }
             }
         }
     }

@@ -16,3 +16,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# The drift guard reads `polydat perf`'s JSON and writes its baseline.
+serde_json = "1"

@@ -283,6 +283,8 @@ The release makes one thing true that a host builds on:
 | A scope's outputs (`Kernel::output_names`, `PolydatProgram::output_names` and `own_output_names`) list a `shared` binding, and each member of a `shared` record, where the binding stands in the source, on every engine, as the grammar orders outputs ([polydat_grammar.md](../design/polydat_grammar.md) §3) and as `polydat run --emit` writes them. Every `shared` cell was listed before every other output. The set is unchanged, and a `shared` cell stays an output when a caller asks for only some | a host that read outputs by position | read them by name |
 | A refusal raised in the body of a module of another file, the embedded library's (`mean_of`, `sum_of`) or a library file's, names the program's call, and qualifies the position it names with the file ([module_system.md](../design/module_system.md) §5): ``in `mean_of` called at line 2, col 6: reducers.polydat line 170, col 10: `fold`: …``, where it was ``line 170, col 10: `fold`: …``, a line of `reducers.polydat` read as one of the program's | a host or a test that matched such a refusal's text | match the call's position |
 | A call of a function parameter in a tile's hole, branch or projection body is checked against the parameter's declared type where it is substituted, and refused naming the parameter, as a module body's call is (``line 6, col 20: `f` is the function parameter fn(f64) -> f64 of `show`, and its parameter `input` takes `"a"`, a str, which does not reach f64``), where a type mismatch named the callee (`` … input 0 of `f64_neg(…)` at line 1, col 1, which expects f64``). A `fold` checks what it passes its map and its step against a function parameter's declared type or a module's parameter types, naming the parameter (``line 3, col 10: `fold`: its map: `f` is the function parameter fn(str) -> f64 of `total`, passed `g`, and its parameter `x` takes the element `i`, a u64, which does not reach str``), where it was refused as its body's compile, in the callee's words (``its body does not compile: line 5, col 18: module `g`: its str parameter `x` takes `i`, …``) ([module_system.md](../design/module_system.md) §8, [comprehension_forms.md](../design/comprehension_forms.md) §9.5.5). An argument that reads a name a projection binds is left to the callee | a host or a test that matched such a refusal's text | match the new text |
+| `stability_profile` computes in buffers each kernel state keeps, and on the closure tier and native its step runs the node's members kit (Part 3) over the step's own scratch in place of a typed evaluation, so an evaluation past the first allocates nothing there with a built-in reducer; the median, the MAD and a bucket's quantile are selected in one buffer. Release build, the CLI, two profiles of a 32-sample window computed per cycle (4 scales raw, and 3 scales of 4 `p90` buckets), reading the settled members: 52,067 to 36,159 instructions per cycle on the interpreter, 68,824 to 26,677 on the closure tier, 68,234 to 26,303 on native, and 59,224 to 44,407 on pure native, so native is no longer slower than the interpreter. The values are the same | nothing | nothing |
+| `polydat perf`'s report has an `instr/cycle` column and `--against` three more (`this i/c`, `other i/c`, `i/c delta`), and a saved or `--round-json` report an `instructions` list per rung where it counted (Part 3) | a script that splits the report's columns | read the saved JSON |
 
 ## Part 3: new capabilities
 
@@ -680,6 +682,45 @@ The release makes one thing true that a host builds on:
   function or a name a string literal gives), a hand-made signature
   with `ParamSpec::takes_function`, and the node calls
   `NodeFunction::function()`'s `CompiledFunction::call`.
+- **A kit that answers `None` output by output**
+  ([engines.md](../design/engines.md) §3.3,
+  [library_catalog.md](../design/library_catalog.md), "The kit each
+  shape yields"). A node that may answer `None` on some outputs alone
+  is evaluated over typed values on every run of a compiled engine;
+  `PolydatNode::compiled_slot_members` gives it a
+  `CompiledMembersKit`, whose closure (`CompiledMembersOp`) writes the
+  outputs that have a value over the step's slots and its own scratch
+  entries and flags each `None` one, which that evaluation runs in place
+  of `eval` when every input has a value. A `#[polydat_node]` names one
+  with `compiled_members = <path>`. `SliceArc::from_slice` builds a
+  shared list from a buffer a node keeps, with one copy.
+- **`polydat run --fibers 1,2,4,8` runs a sweep**
+  ([performance.md](performance.md), "A workload: two permutations").
+  Several counts run the program once per count, each its own
+  `--cycles`, and print a table of throughput per count: cycles per
+  second, wall and busy time per cycle, and the speedup over the first
+  count; `--report json` prints it as `{"engine", "plan", "sweep": [...]}`,
+  one object per run with the fields `--timing --report json` prints.
+  A sweep writes no rows, so it refuses `--emit` and `--out`. One count
+  runs as before.
+- **`polydat perf` counts instructions per cycle**
+  ([performance.md](performance.md), "Instructions per cycle"). Where
+  the system has an instruction counter (`perf_event` on Linux), each
+  rung counts the user-space instructions its measured batches retire:
+  the report has an `instr/cycle` column, a saved report an
+  `instructions` list beside `rounds`, and `--against` each binary's
+  count beside its time (`this i/c`, `other i/c`, `i/c delta`), so a
+  time difference with no instruction difference is told from a
+  difference in the engine's work. `-` is a system or a binary that
+  does not count.
+- **`cargo xtask perf-guard`, the per-cycle drift guard**
+  ([performance.md](performance.md), "The drift guard",
+  [releasing.md](releasing.md)). It builds the release binary and fails
+  when an instruction count of `polydat perf`'s built-in suite rises
+  more than 0.15% above `xtask/perf_guard_baseline.json`; `cargo xtask
+  perf-guard --update` records the tree's counts there. `cargo
+  ws-check` runs it on Linux, and skips it where there is no
+  instruction counter.
 
 ## Part 4: known issues
 

@@ -394,9 +394,15 @@ ignored, `center` is `stability`'s `level` and the spread test is its
 `stable`.
 
 The node is a pure function of the window the host owns, as `stability`
-is: it keeps nothing between evaluations, and every member comes from
-one evaluation. The cost is linear in the window's length per scale per
-evaluation, the median, the MAD and the quantiles taken by selection.
+is: no answer depends on an earlier evaluation, and every member comes
+from one evaluation. The cost is linear in the window's length per scale
+per evaluation, the median, the MAD and the quantiles taken by selection
+in one working buffer. Each kernel state keeps that buffer and the lists
+in storage of its own (`state = …`), and on the closure tier and native
+the step runs the node's members kit (`compiled_members = …`, "The kit
+each shape yields") over its own scratch entries, so an evaluation past
+the first allocates nothing there with a built-in reducer; the
+interpreter allocates only the lists it hands on.
 
 A constant argument with no answer is refused when the program is built:
 an unknown `unit` (`bad constant stability_profile: unit: unknown unit
@@ -1157,7 +1163,8 @@ one type, the first one's: a later one's port is declared with it, so
 the assembler adapts a wire of another type or refuses it
 (`default_or`'s fallback is of its value's type).
 Engines: `compiled_u64 = <path>`,
-`compiled_slot = <path>`, `state = <path>`, `jit_constants = <path>`,
+`compiled_slot = <path>`, `compiled_members = <path>`, `state = <path>`,
+`jit_constants = <path>`,
 `decompose = <path>`, `simd = "<node>"`, `simd_total`. Validation:
 `validate = <path>`, a
 `fn(&str, &[ConstArg]) -> Result<(), String>` the factory calls with
@@ -1227,7 +1234,20 @@ and its interpreter evaluation over it (`PolydatNode::scratch_layout`
 and `eval_in`); a `ScratchElem::State` entry holds whatever the node
 types for itself, filled on first use and empty in a clone, which is
 where a memo of the node's last derivation belongs
-(`dynamic_weighted_select` is the user). `jit_constants = <path>` supplies the constants a
+(`dynamic_weighted_select` is the user). `compiled_members = <path>`
+makes the macro emit `compiled_slot_members(&self, wire_types,
+engine)` as `Some(<path>(self, wire_types, engine))`, with `<path>:
+fn(&Node, &[PortType], Engine) -> CompiledMembersKit`: the kit of a node
+that may answer `None` on some outputs alone, which no `SlotOp` can say.
+Its closure writes the outputs that have a value over the slots and the
+same scratch entries the node's slot kit declares, and flags each output
+whose answer is `None`; a compiled step, which evaluates such a node
+over typed values on every run (engines.md §3.3), runs it in place of
+`eval` when every input has a value, so nothing is decoded into a
+`Value` and the lists are written into storage the step keeps.
+`stability_profile` is the user, with a slot kit of its own for pure
+native, which fails by the node's name where a member is `None`.
+`jit_constants = <path>` supplies the constants a
 native lowering bakes, in the order that lowering reads them. An
 override wins over eligibility.
 

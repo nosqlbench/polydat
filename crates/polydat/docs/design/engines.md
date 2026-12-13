@@ -628,7 +628,12 @@ kit that can say so is evaluated over typed values on every run
 (`NotNative::AnswersNone`), and keeps its kernel under the mask: a
 `#[polydat_node]` with an `Option<T>` tuple member, `None` on that
 output alone (`stability_profile`'s `settled_scale`), is one, since a
-closure's `None` marks every output. Pure
+closure's `None` marks every output. Where such a node has a members
+kit (`PolydatNode::compiled_slot_members`), that evaluation runs the
+kit over the step's slots and its own scratch entries when every input
+has a value, and the kit flags which outputs are `None`; a `Value` is
+decoded only for an input that is `None`, for a node that takes one.
+Pure
 native keeps no `None`: a kit's `None` there fails by name (§3.4), and a
 constant that folds to `None` is refused at build (§3.1).
 

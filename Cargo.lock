@@ -1549,6 +1549,7 @@ dependencies = [
  "criterion",
  "half",
  "inventory",
+ "libc",
  "polydat-core",
  "polydat-grammar",
  "polydat-nodes",
@@ -3213,6 +3214,9 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xtask"
 version = "0.14.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "xxhash-rust"

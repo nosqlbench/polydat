@@ -315,11 +315,19 @@ fn in_order(t: &[i64]) -> bool {
 /// no answer makes every member `None`, as an empty window does.
 ///
 /// The cost is linear in the window's length per scale, per evaluation:
-/// the median, the MAD and the quantiles are by selection, not sorting.
+/// the median, the MAD and the quantiles are by selection, not sorting,
+/// in one working buffer. A kernel state keeps that buffer, and on a
+/// compiled engine the lists the node answers, in storage of its own,
+/// rewritten in place by each evaluation: past the first, an
+/// evaluation with a built-in reducer allocates nothing on a compiled
+/// engine, and on the interpreter only the lists it hands on.
 #[polydat::polydat_node(
     category = Math,
     validate = validate,
     constant_inputs = constant_inputs,
+    compiled_slot = compiled_slot,
+    compiled_members = compiled_members,
+    state = profile_state,
     output_names(
         n,
         covered,
@@ -378,13 +386,21 @@ fn stability_profile(
 )> {
     let _ = (unit, reducer);
     let settings = Settings {
-        plan: plan.clone(),
+        plan,
         buckets: *buckets,
         margin: *margin,
         min_samples: *min_samples,
         floor: *floor,
     };
-    let p = profile(samples, scales, timestamps, &settings)?;
+    let mut p = Profile::default();
+    let settled = profile(
+        samples,
+        scales,
+        timestamps,
+        &settings,
+        &mut Work::default(),
+        p.lists(),
+    )?;
     Some((
         p.n,
         p.covered,
@@ -399,14 +415,37 @@ fn stability_profile(
         p.slope_rel,
         p.drift_rel,
         p.stable,
-        p.settled_scale,
-        p.settled_value,
+        settled.scale,
+        settled.value,
     ))
 }
 
 /// The constants a profile is taken under.
+#[derive(Clone, Copy, Debug)]
+struct Settings<'a> {
+    plan: &'a Plan,
+    buckets: u64,
+    margin: f64,
+    min_samples: u64,
+    floor: f64,
+}
+
+impl Settings<'_> {
+    /// The constants `node` was built with, borrowed from it.
+    fn of(node: &StabilityProfile) -> Settings<'_> {
+        Settings {
+            plan: &node.plan,
+            buckets: node.buckets,
+            margin: node.margin,
+            min_samples: node.min_samples,
+            floor: node.floor,
+        }
+    }
+}
+
+/// The constants of a node, owned, for a kit to keep.
 #[derive(Clone, Debug)]
-struct Settings {
+struct OwnedSettings {
     plan: Plan,
     buckets: u64,
     margin: f64,
@@ -414,7 +453,34 @@ struct Settings {
     floor: f64,
 }
 
-/// A profile: one entry per scale in each list.
+impl OwnedSettings {
+    /// The constants `node` was built with.
+    fn of(node: &StabilityProfile) -> OwnedSettings {
+        let s = Settings::of(node);
+        OwnedSettings {
+            plan: s.plan.clone(),
+            buckets: s.buckets,
+            margin: s.margin,
+            min_samples: s.min_samples,
+            floor: s.floor,
+        }
+    }
+
+    /// The same constants, borrowed.
+    fn settings(&self) -> Settings<'_> {
+        Settings {
+            plan: &self.plan,
+            buckets: self.buckets,
+            margin: self.margin,
+            min_samples: self.min_samples,
+            floor: self.floor,
+        }
+    }
+}
+
+/// A profile's lists, one entry per scale in each, owned: what the
+/// plain evaluation answers, and what the interpreter's state keeps
+/// between evaluations.
 #[derive(Debug, Default, PartialEq)]
 struct Profile {
     n: Vec<u64>,
@@ -430,15 +496,358 @@ struct Profile {
     slope_rel: Vec<f64>,
     drift_rel: Vec<f64>,
     stable: Vec<bool>,
-    settled_scale: Option<u64>,
-    settled_value: Option<f64>,
 }
 
-/// The profile of `samples` at `scales`, or `None` when the inputs have
-/// no answer: no samples, scales that are empty, not ascending or not
-/// above 0, an element scale below the bucket count, or with `ms`
-/// timestamps that are not one per sample in order.
-fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) -> Option<Profile> {
+impl Profile {
+    /// The lists, to be written.
+    fn lists(&mut self) -> Lists<'_> {
+        Lists {
+            n: &mut self.n,
+            covered: &mut self.covered,
+            center: &mut self.center,
+            mean: &mut self.mean,
+            stddev: &mut self.stddev,
+            cv: &mut self.cv,
+            mad_rel: &mut self.mad_rel,
+            min: &mut self.min,
+            max: &mut self.max,
+            range_rel: &mut self.range_rel,
+            slope_rel: &mut self.slope_rel,
+            drift_rel: &mut self.drift_rel,
+            stable: &mut self.stable,
+        }
+    }
+}
+
+/// Where a profile's lists are written: a [`Profile`]'s, or the scratch
+/// entries a compiled step publishes them from. [`profile`] clears each
+/// and appends one entry per scale, so each buffer's allocation is
+/// reused from one evaluation to the next.
+struct Lists<'a> {
+    n: &'a mut Vec<u64>,
+    covered: &'a mut Vec<u64>,
+    center: &'a mut Vec<f64>,
+    mean: &'a mut Vec<f64>,
+    stddev: &'a mut Vec<f64>,
+    cv: &'a mut Vec<f64>,
+    mad_rel: &'a mut Vec<f64>,
+    min: &'a mut Vec<f64>,
+    max: &'a mut Vec<f64>,
+    range_rel: &'a mut Vec<f64>,
+    slope_rel: &'a mut Vec<f64>,
+    drift_rel: &'a mut Vec<f64>,
+    stable: &'a mut Vec<bool>,
+}
+
+impl Lists<'_> {
+    /// Every list emptied, its allocation kept.
+    fn clear(&mut self) {
+        self.n.clear();
+        self.covered.clear();
+        for v in [
+            &mut *self.center,
+            &mut *self.mean,
+            &mut *self.stddev,
+            &mut *self.cv,
+            &mut *self.mad_rel,
+            &mut *self.min,
+            &mut *self.max,
+            &mut *self.range_rel,
+            &mut *self.slope_rel,
+            &mut *self.drift_rel,
+        ] {
+            v.clear();
+        }
+        self.stable.clear();
+    }
+}
+
+/// The smallest stable scale and its center, both `None` when no scale
+/// is stable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Settled {
+    scale: Option<u64>,
+    value: Option<f64>,
+}
+
+/// The working buffers a profile is computed in, which a kernel state
+/// keeps in its `State` entry across evaluations (in a [`Memo`]).
+#[derive(Debug, Default)]
+struct Work {
+    /// One scale's values: its samples, or its buckets' reductions.
+    values: Vec<f64>,
+    /// Their positions.
+    xs: Vec<f64>,
+    /// The one buffer every selection runs in: a bucket's quantile, the
+    /// center, and the deviations the MAD is taken over.
+    scratch: Vec<f64>,
+}
+
+/// A kernel state's storage for the node, in its `State` entry: the
+/// working buffers and the lists last computed, which the interpreter
+/// answers from and a compiled step copies into the entries it
+/// publishes.
+#[derive(Debug, Default)]
+struct Memo {
+    work: Work,
+    profile: Profile,
+}
+
+/// The node's evaluation in a kernel state's own storage
+/// (`PolydatNode::eval_in`): one `State` entry, holding a [`Memo`].
+pub(crate) mod profile_state {
+    use super::{Memo, Settings, StabilityProfile, profile};
+    use polydat::ast::{PolydatNode, ScratchBuf, ScratchElem, SliceArc, Value};
+
+    pub(crate) fn layout(_node: &StabilityProfile) -> Vec<ScratchElem> {
+        vec![ScratchElem::State]
+    }
+
+    pub(crate) fn eval(
+        node: &StabilityProfile,
+        scratch: &mut [ScratchBuf],
+        inputs: &[Value],
+        outputs: &mut [Value],
+    ) {
+        let (
+            [
+                Value::VecF64(samples),
+                Value::VecU64(scales),
+                Value::VecI64(timestamps),
+            ],
+            [ScratchBuf::State(state)],
+        ) = (inputs, scratch)
+        else {
+            // Inputs carried otherwise, or a state laid out otherwise:
+            // the plain evaluation, which reads any form of them.
+            return node.eval(inputs, outputs);
+        };
+        let Memo { work, profile: p } = state.get_or_insert_with(Memo::default);
+        let settled = profile(
+            samples.as_slice(),
+            scales.as_slice(),
+            timestamps.as_slice(),
+            &Settings::of(node),
+            work,
+            p.lists(),
+        );
+        let Some(settled) = settled else {
+            outputs.fill(Value::None);
+            return;
+        };
+        outputs[0] = Value::VecU64(SliceArc::from_slice(&p.n));
+        outputs[1] = Value::VecU64(SliceArc::from_slice(&p.covered));
+        let lists = [
+            &p.center,
+            &p.mean,
+            &p.stddev,
+            &p.cv,
+            &p.mad_rel,
+            &p.min,
+            &p.max,
+            &p.range_rel,
+            &p.slope_rel,
+            &p.drift_rel,
+        ];
+        for (out, list) in outputs[2..12].iter_mut().zip(lists) {
+            *out = Value::VecF64(SliceArc::from_slice(list));
+        }
+        outputs[12] = Value::VecBool(SliceArc::from_slice(&p.stable));
+        outputs[13] = settled.scale.map_or(Value::None, Value::U64);
+        outputs[14] = settled.value.map_or(Value::None, Value::F64);
+    }
+}
+
+/// The scratch entries of the node's kits: its working buffers, then
+/// one entry per list output in port order, each the storage the step
+/// publishes that list from.
+fn kit_scratch() -> Vec<polydat::ast::ScratchElem> {
+    use polydat::ast::ScratchElem::{Bool, F64, State, U64};
+    vec![
+        State, U64, U64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, Bool,
+    ]
+}
+
+/// One input's `(ptr, len)` pair as the slice it names.
+///
+/// # Safety
+///
+/// The pair was published by its producer into storage alive until
+/// that producer reruns (compiled_handles.md, axioms S3 and S4), and
+/// its wire is a list of `T`.
+unsafe fn pair_slice<T>(pair: &[u64]) -> &[T] {
+    let (ptr, len) = (pair[0] as usize, pair[1] as usize);
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: as the function states.
+        unsafe { std::slice::from_raw_parts(ptr as *const T, len) }
+    }
+}
+
+/// A vector's pair, as a step publishes it.
+fn pair_of<T>(v: &[T]) -> (u64, u64) {
+    (v.as_ptr() as usize as u64, v.len() as u64)
+}
+
+/// The profile of the window in `inputs` (`samples`, `scales` and
+/// `timestamps`, a pair each), written into the kit's own `scratch`
+/// entries ([`kit_scratch`]) with every list's pair published into
+/// `outputs`, then `settled_scale` and `settled_value`; `None` when the
+/// inputs have no answer, having written no entry and no slot.
+fn run_kit(
+    settings: &Settings<'_>,
+    inputs: &[u64],
+    outputs: &mut [u64],
+    scratch: &mut [polydat::ast::ScratchBuf],
+) -> Option<Settled> {
+    use polydat::ast::ScratchBuf;
+    // SAFETY: each pair is a list wire of the port's element type,
+    // published by its producer (axioms S3, S4).
+    let (samples, scales, timestamps) = unsafe {
+        (
+            pair_slice::<f64>(&inputs[0..2]),
+            pair_slice::<u64>(&inputs[2..4]),
+            pair_slice::<i64>(&inputs[4..6]),
+        )
+    };
+    let [
+        ScratchBuf::State(state),
+        ScratchBuf::U64(n),
+        ScratchBuf::U64(covered),
+        ScratchBuf::F64(center),
+        ScratchBuf::F64(mean),
+        ScratchBuf::F64(stddev),
+        ScratchBuf::F64(cv),
+        ScratchBuf::F64(mad_rel),
+        ScratchBuf::F64(min),
+        ScratchBuf::F64(max),
+        ScratchBuf::F64(range_rel),
+        ScratchBuf::F64(slope_rel),
+        ScratchBuf::F64(drift_rel),
+        ScratchBuf::Bool(stable),
+    ] = scratch
+    else {
+        unreachable!("stability_profile: the step's scratch is the kit's layout");
+    };
+    // Computed in the state's own lists and copied into the published
+    // entries only on an answer: an answer of `None` leaves every
+    // published list, and so every pair in the slots, as it was.
+    let Memo { work, profile: p } = state.get_or_insert_with(Memo::default);
+    let settled = profile(samples, scales, timestamps, settings, work, p.lists())?;
+    for (to, from) in [(&mut *n, &p.n), (&mut *covered, &p.covered)] {
+        to.clear();
+        to.extend_from_slice(from);
+    }
+    for (to, from) in [
+        (&mut *center, &p.center),
+        (&mut *mean, &p.mean),
+        (&mut *stddev, &p.stddev),
+        (&mut *cv, &p.cv),
+        (&mut *mad_rel, &p.mad_rel),
+        (&mut *min, &p.min),
+        (&mut *max, &p.max),
+        (&mut *range_rel, &p.range_rel),
+        (&mut *slope_rel, &p.slope_rel),
+        (&mut *drift_rel, &p.drift_rel),
+    ] {
+        to.clear();
+        to.extend_from_slice(from);
+    }
+    stable.clear();
+    stable.extend_from_slice(&p.stable);
+    let pairs = [
+        pair_of(n),
+        pair_of(covered),
+        pair_of(center),
+        pair_of(mean),
+        pair_of(stddev),
+        pair_of(cv),
+        pair_of(mad_rel),
+        pair_of(min),
+        pair_of(max),
+        pair_of(range_rel),
+        pair_of(slope_rel),
+        pair_of(drift_rel),
+        pair_of(stable),
+    ];
+    for (k, (ptr, len)) in pairs.into_iter().enumerate() {
+        outputs[2 * k] = ptr;
+        outputs[2 * k + 1] = len;
+    }
+    if let Some(scale) = settled.scale {
+        outputs[26] = scale;
+    }
+    if let Some(value) = settled.value {
+        outputs[27] = value.to_bits();
+    }
+    Some(settled)
+}
+
+/// The node's slot kit, which pure native runs: it keeps no `None`, so
+/// an answer of `None`, on every output or on the settled members
+/// alone, fails by the node's name (engines.md §3.3). Every engine that
+/// keeps `None` runs [`compiled_members`] instead.
+fn compiled_slot(
+    node: &StabilityProfile,
+    _wire_types: &[polydat::ast::PortType],
+    _engine: polydat::Engine,
+) -> polydat::ast::CompiledSlotKit {
+    let owned = OwnedSettings::of(node);
+    polydat::ast::CompiledSlotKit::new(kit_scratch(), move |inputs, outputs, scratch| {
+        let Some(settled) = run_kit(&owned.settings(), inputs, outputs, scratch) else {
+            panic!(
+                "stability_profile answered None on its outputs, and this compiled slot does \
+                 not carry a `None`: run this program on an engine that keeps `None` \
+                 (docs/design/engines.md §3.3)"
+            );
+        };
+        if settled.scale.is_none() || settled.value.is_none() {
+            panic!(
+                "stability_profile answered None on one of its outputs, and a compiled slot \
+                 cannot carry a `None` for one output alone: run this program on an engine \
+                 that keeps `None` (docs/design/engines.md §3.3)"
+            );
+        }
+    })
+}
+
+/// The node's kit that answers `None` output by output
+/// (`PolydatNode::compiled_slot_members`): the settled members alone
+/// when no scale is stable, every output when the inputs have no
+/// answer. A compiled step runs it in place of the typed evaluation,
+/// over the scratch entries of [`compiled_slot`].
+fn compiled_members(
+    node: &StabilityProfile,
+    _wire_types: &[polydat::ast::PortType],
+    _engine: polydat::Engine,
+) -> polydat::ast::CompiledMembersKit {
+    let owned = OwnedSettings::of(node);
+    polydat::ast::CompiledMembersKit::new(kit_scratch(), move |inputs, outputs, scratch, none| {
+        match run_kit(&owned.settings(), inputs, outputs, scratch) {
+            None => none.fill(true),
+            Some(settled) => {
+                none[13] = settled.scale.is_none();
+                none[14] = settled.value.is_none();
+            }
+        }
+    })
+}
+
+/// The profile of `samples` at `scales`, written into `out` with
+/// `work` for its working storage, and its settled scale; `None` when
+/// the inputs have no answer: no samples, scales that are empty, not
+/// ascending or not above 0, an element scale below the bucket count,
+/// or with `ms` timestamps that are not one per sample in order.
+fn profile(
+    samples: &[f64],
+    scales: &[u64],
+    timestamps: &[i64],
+    s: &Settings<'_>,
+    work: &mut Work,
+    mut out: Lists<'_>,
+) -> Option<Settled> {
+    out.clear();
     if samples.is_empty() || check_scales(scales).is_err() {
         return None;
     }
@@ -449,11 +858,15 @@ fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) ->
     if unit == Unit::Elements && s.buckets > 0 && scales.iter().any(|&sc| sc < s.buckets) {
         return None;
     }
-    let mut out = Profile::default();
-    // Working storage, reused across scales.
-    let mut values: Vec<f64> = Vec::new();
-    let mut xs: Vec<f64> = Vec::new();
-    let mut scratch: Vec<f64> = Vec::new();
+    let mut settled = Settled {
+        scale: None,
+        value: None,
+    };
+    let Work {
+        values,
+        xs,
+        scratch,
+    } = work;
     for &scale in scales {
         let (start, x_of) = match unit {
             Unit::Elements => {
@@ -486,8 +899,7 @@ fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) ->
                         let lo = k * covered / b;
                         let hi = (k + 1) * covered / b;
                         if lo < hi
-                            && let Some(v) =
-                                reduce(&window[lo..hi], &s.plan.reducer, 0.0, &mut scratch)
+                            && let Some(v) = reduce(&window[lo..hi], &s.plan.reducer, 0.0, scratch)
                         {
                             values.push(v);
                             xs.push((lo + hi) as f64 / 2.0);
@@ -506,9 +918,7 @@ fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) ->
                         while hi < covered && bucket_of(ts[hi], from, scale, b) == k {
                             hi += 1;
                         }
-                        if let Some(v) =
-                            reduce(&window[lo..hi], &s.plan.reducer, span, &mut scratch)
-                        {
+                        if let Some(v) = reduce(&window[lo..hi], &s.plan.reducer, span, scratch) {
                             values.push(v);
                             xs.push(from as f64 + (k as f64 + 0.5) * span);
                         }
@@ -521,14 +931,16 @@ fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) ->
             // Every bucket was skipped: the function answered none.
             return None;
         }
-        let st = statistics(&values, &xs, s.floor, &mut scratch);
+        let st = statistics(values, xs, s.floor, scratch);
         let n = values.len();
         let band = s.margin * st.floor;
         let stable =
             n as u64 >= s.min_samples && st.stddev <= band && (st.drift * st.floor).abs() <= band;
-        if stable && out.settled_scale.is_none() {
-            out.settled_scale = Some(scale);
-            out.settled_value = Some(st.center);
+        if stable && settled.scale.is_none() {
+            settled = Settled {
+                scale: Some(scale),
+                value: Some(st.center),
+            };
         }
         out.n.push(n as u64);
         out.covered.push(covered as u64);
@@ -544,7 +956,7 @@ fn profile(samples: &[f64], scales: &[u64], timestamps: &[i64], s: &Settings) ->
         out.drift_rel.push(st.drift);
         out.stable.push(stable);
     }
-    Some(out)
+    Some(settled)
 }
 
 /// The span of `(from, from + scale]` that `t` is in, of `b` equal ones.
@@ -562,7 +974,7 @@ fn reduce(bucket: &[f64], reducer: &Reduce, span: f64, scratch: &mut Vec<f64>) -
         Reduce::BuiltIn(r) => Some(built_in(bucket, *r, span, scratch)),
         Reduce::Function(f) => {
             let fun = f.function().expect("a function reducer holds its function");
-            match fun.call(&[Value::VecF64(SliceArc::from_vec(bucket.to_vec()))]) {
+            match fun.call(&[Value::VecF64(SliceArc::from_slice(bucket))]) {
                 Value::F64(v) => Some(v),
                 Value::None => None,
                 other => panic!(
@@ -591,15 +1003,22 @@ fn built_in(bucket: &[f64], reducer: Reducer, span: f64, scratch: &mut Vec<f64>)
 }
 
 /// The quantile at `q` of a non-empty `v`, linear between the two
-/// nearest ranks, by selection: linear in `v`'s length. The median is
-/// `q = 0.5`, the mean of the two middle values of an even count.
+/// nearest ranks, by selection in `scratch`: linear in `v`'s length.
+/// The median is `q = 0.5`, the mean of the two middle values of an
+/// even count.
 fn quantile(v: &[f64], q: f64, scratch: &mut Vec<f64>) -> f64 {
     scratch.clear();
     scratch.extend_from_slice(v);
-    let h = q * (scratch.len() - 1) as f64;
+    quantile_in_place(scratch, q)
+}
+
+/// [`quantile`] of the non-empty `v` itself, which the selection
+/// reorders. The answer depends on `v`'s values alone, not their order.
+fn quantile_in_place(v: &mut [f64], q: f64) -> f64 {
+    let h = q * (v.len() - 1) as f64;
     let lo = h.floor() as usize;
     let frac = h - lo as f64;
-    let (_, at, above) = scratch.select_nth_unstable_by(lo, f64::total_cmp);
+    let (_, at, above) = v.select_nth_unstable_by(lo, f64::total_cmp);
     let at = *at;
     if frac == 0.0 || above.is_empty() {
         return at;
@@ -623,7 +1042,8 @@ struct Stats {
     floor: f64,
 }
 
-/// The statistics of a non-empty `v`, whose positions are `x`.
+/// The statistics of a non-empty `v`, whose positions are `x`; the
+/// selections run in `scratch`.
 fn statistics(v: &[f64], x: &[f64], floor: f64, scratch: &mut Vec<f64>) -> Stats {
     let n = v.len();
     let center = quantile(v, 0.5, scratch);
@@ -638,8 +1058,11 @@ fn statistics(v: &[f64], x: &[f64], floor: f64, scratch: &mut Vec<f64>) -> Stats
         / n as f64;
     let min = v.iter().copied().fold(f64::INFINITY, f64::min);
     let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let deviations: Vec<f64> = v.iter().map(|x| (x - center).abs()).collect();
-    let mad = quantile(&deviations, 0.5, scratch);
+    // The deviations from the center, in the same buffer the center
+    // was selected in.
+    scratch.clear();
+    scratch.extend(v.iter().map(|x| (x - center).abs()));
+    let mad = quantile_in_place(scratch, 0.5);
     let x_mean = x.iter().sum::<f64>() / n as f64;
     let (sxy, sxx) = x.iter().zip(v).fold((0.0, 0.0), |(sxy, sxx), (xi, vi)| {
         let dx = xi - x_mean;
@@ -671,9 +1094,10 @@ fn statistics(v: &[f64], x: &[f64], floor: f64, scratch: &mut Vec<f64>) -> Stats
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polydat::ast::ScratchBuf;
 
-    fn settings(unit: Unit, buckets: u64, reducer: Reducer) -> Settings {
-        Settings {
+    fn settings(unit: Unit, buckets: u64, reducer: Reducer) -> OwnedSettings {
+        OwnedSettings {
             plan: Plan {
                 unit,
                 reducer: Reduce::BuiltIn(reducer),
@@ -724,16 +1148,108 @@ mod tests {
     /// A steady window settles at its smallest scale.
     #[test]
     fn steady_settles_at_the_smallest_scale() {
-        let p = profile(
+        let mut p = Profile::default();
+        let settled = profile(
             &[5.0; 40],
             &[4, 8, 40],
             &[],
-            &settings(Unit::Elements, 0, Reducer::Mean),
+            &settings(Unit::Elements, 0, Reducer::Mean).settings(),
+            &mut Work::default(),
+            p.lists(),
         )
         .expect("a profile");
         assert_eq!(p.stable, vec![true, true, true]);
-        assert_eq!(p.settled_scale, Some(4));
-        assert_eq!(p.settled_value, Some(5.0));
+        assert_eq!(
+            settled,
+            Settled {
+                scale: Some(4),
+                value: Some(5.0)
+            }
+        );
         assert_eq!(p.covered, vec![4, 8, 40]);
+    }
+
+    /// The kit writes the profile into its own scratch entries, the
+    /// lists a fresh evaluation answers, and a second evaluation over
+    /// a window of the same shape rewrites them in the allocations the
+    /// first made: what a compiled step publishes stays where it was.
+    #[test]
+    fn the_kit_rewrites_its_lists_in_place() {
+        let owned = settings(Unit::Elements, 4, Reducer::Quantile(0.9));
+        let s = owned.settings();
+        let mut scratch: Vec<ScratchBuf> = kit_scratch().into_iter().map(ScratchBuf::new).collect();
+        let scales = [8u64, 16, 32];
+        let mut outputs = [0u64; 28];
+        let mut published: Option<Vec<u64>> = None;
+        for k in [1.0f64, 1.03] {
+            let samples: Vec<f64> = (0..32).map(|i| (10.0 + (i % 5) as f64 * 0.1) * k).collect();
+            let inputs = [
+                samples.as_ptr() as usize as u64,
+                samples.len() as u64,
+                scales.as_ptr() as usize as u64,
+                scales.len() as u64,
+                1,
+                0,
+            ];
+            let settled = run_kit(&s, &inputs, &mut outputs, &mut scratch).expect("an answer");
+            let mut want = Profile::default();
+            let want_settled = profile(
+                &samples,
+                &scales,
+                &[],
+                &s,
+                &mut Work::default(),
+                want.lists(),
+            )
+            .expect("an answer");
+            assert_eq!(settled, want_settled);
+            let ScratchBuf::F64(center) = &scratch[3] else {
+                panic!("the center's entry")
+            };
+            assert_eq!(center, &want.center);
+            let ScratchBuf::Bool(stable) = &scratch[13] else {
+                panic!("the verdict's entry")
+            };
+            assert_eq!(stable, &want.stable);
+            // Every list's pair is its entry's.
+            for (k, entry) in scratch[1..].iter().enumerate() {
+                assert_eq!((outputs[2 * k], outputs[2 * k + 1]), entry.ptr_len());
+            }
+            let pairs = outputs[..26].to_vec();
+            if let Some(first) = &published {
+                assert_eq!(first, &pairs, "the lists moved between evaluations");
+            }
+            published = Some(pairs);
+        }
+    }
+
+    /// A window with no answer publishes nothing and says so; one where
+    /// no scale is stable answers every list and no settled scale.
+    #[test]
+    fn the_kit_says_which_members_are_none() {
+        let owned = settings(Unit::Elements, 0, Reducer::Mean);
+        let s = owned.settings();
+        let mut scratch: Vec<ScratchBuf> = kit_scratch().into_iter().map(ScratchBuf::new).collect();
+        let mut outputs = [0u64; 28];
+        let scales = [4u64, 8];
+        let ramp: Vec<f64> = (0..8).map(|i| i as f64 * 10.0).collect();
+        let inputs = [
+            ramp.as_ptr() as usize as u64,
+            8,
+            scales.as_ptr() as usize as u64,
+            2,
+            1,
+            0,
+        ];
+        let settled = run_kit(&s, &inputs, &mut outputs, &mut scratch).expect("an answer");
+        assert_eq!(
+            settled,
+            Settled {
+                scale: None,
+                value: None
+            }
+        );
+        let empty = [1, 0, scales.as_ptr() as usize as u64, 2, 1, 0];
+        assert_eq!(run_kit(&s, &empty, &mut outputs, &mut scratch), None);
     }
 }

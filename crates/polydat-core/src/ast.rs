@@ -84,6 +84,25 @@ impl<T: Send + Sync + 'static> SliceArc<T> {
         }
     }
 
+    /// Build from a copy of `v`: one heap allocation for the elements
+    /// and one for their owner, and `v` is left as it was. A node that
+    /// computes into a buffer it keeps across evaluations answers its
+    /// list so, where [`Self::from_vec`] of a clone would copy twice.
+    pub fn from_slice(v: &[T]) -> Self
+    where
+        T: Clone,
+    {
+        let arc: Arc<[T]> = Arc::from(v);
+        let ptr = arc.as_ptr();
+        let len = arc.len();
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(OwnedSlice(arc));
+        Self {
+            _owner: owner,
+            ptr,
+            len,
+        }
+    }
+
     /// Build from a `&[T]` borrowed from `owner`'s data.
     ///
     /// # Safety
@@ -2639,6 +2658,38 @@ impl CompiledSlotKit {
     }
 }
 
+/// The closure of a [`CompiledMembersKit`]: a [`CompiledSlotOp`] that
+/// also takes one flag per output port, all `false` on entry, and sets
+/// the flag of each output whose answer is `None`. It writes the slots
+/// and scratch of every other output, and nothing for a flagged one.
+pub type CompiledMembersOp =
+    Box<dyn Fn(&[u64], &mut [u64], &mut [ScratchBuf], &mut [bool]) + Send + Sync>;
+
+/// The kit of a node that may answer `None` on some outputs alone
+/// ([`PolydatNode::compiled_slot_members`]): its closure and the
+/// scratch entries it writes, the same entries its
+/// [`CompiledSlotKit`] declares.
+pub struct CompiledMembersKit {
+    /// The closure: slice inputs as slot pairs, vector outputs into
+    /// scratch, and per output port whether it is `None`.
+    pub op: CompiledMembersOp,
+    /// The scratch entries, in the order of the node's slot kit.
+    pub scratch: Vec<ScratchElem>,
+}
+
+impl CompiledMembersKit {
+    /// A kit of `op` over the entries `scratch`.
+    pub fn new(
+        scratch: Vec<ScratchElem>,
+        op: impl Fn(&[u64], &mut [u64], &mut [ScratchBuf], &mut [bool]) + Send + Sync + 'static,
+    ) -> Self {
+        CompiledMembersKit {
+            op: Box::new(op),
+            scratch,
+        }
+    }
+}
+
 /// Per-node purity classification per
 /// [`runtime_model.md`'s D2 axiom][spec] and
 /// [`composition_substrate.md`'s T1+T2 axioms][substrate].
@@ -2971,6 +3022,29 @@ pub trait PolydatNode: Send + Sync {
         _wire_types: &[PortType],
         _engine: crate::compile::select::Engine,
     ) -> Option<CompiledSlotKit> {
+        None
+    }
+
+    /// Return the kit of a node that may answer `None` on some of its
+    /// outputs alone ([`Self::may_answer_none`], `stability_profile`'s
+    /// `settled_scale`), which no [`SlotOp`] can say: its closure writes
+    /// the outputs that have a value and marks per output port which
+    /// are `None` ([`CompiledMembersOp`]).
+    ///
+    /// A compiled step evaluates such a node over typed values on every
+    /// run (`compile::none_path`). With this kit, and every input
+    /// present, that evaluation runs the closure over the step's slots
+    /// and its own scratch entries in place of [`Self::eval`]: nothing
+    /// is decoded into `Value`s, and the outputs are written into
+    /// storage the step keeps across runs. Its scratch layout is the
+    /// one [`Self::compiled_slot`] declares for the same wire types,
+    /// since the step's entries are laid out from that kit. Default
+    /// `None`: the evaluation stays [`Self::eval`].
+    fn compiled_slot_members(
+        &self,
+        _wire_types: &[PortType],
+        _engine: crate::compile::select::Engine,
+    ) -> Option<CompiledMembersKit> {
         None
     }
 

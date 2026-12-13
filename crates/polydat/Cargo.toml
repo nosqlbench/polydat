@@ -50,9 +50,14 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"], optional = true }
 toml = { version = "0.8", optional = true }
 
+# `polydat perf` counts the instructions each cycle retires through
+# `perf_event_open(2)`, a Linux system call.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [features]
 default = ["jit", "cli"]
-cli = ["dep:clap", "dep:serde", "dep:toml"]
+cli = ["dep:clap", "dep:serde", "dep:toml", "dep:libc"]
 vectordata = ["polydat-core/vectordata"]
 # Passthrough for vectordata's embedded test dataset; see polydat-core.
 vectordata-fixtures = ["vectordata", "polydat-core/vectordata-fixtures"]

@@ -1493,3 +1493,73 @@ fn a_spec_refused_in_a_for_body_prints_no_panic() {
         );
     }
 }
+
+/// `--fibers` with several counts runs the program once per count and
+/// reports one row per run, each its own `--cycles`, as text and as
+/// JSON; one count reports as before; a sweep writes no rows, so it
+/// refuses `--emit` by naming the counts.
+#[test]
+fn a_fiber_sweep_reports_one_run_per_count() {
+    let path = write_temp("fiber_sweep", "input cycle: u64\nh := hash(cycle)\n");
+    let file = path.to_str().unwrap();
+    let (ok, stdout, stderr) = run_binary(&[
+        "run", file, "--cycles", "64", "--fibers", "1,2,4", "--report", "json", "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let sweep = report["sweep"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{report}"));
+    let fibers: Vec<u64> = sweep
+        .iter()
+        .map(|r| r["fibers"].as_u64().unwrap())
+        .collect();
+    assert_eq!(fibers, [1, 2, 4], "{report}");
+    for run in sweep {
+        assert_eq!(run["cycles"], 64, "{report}");
+        assert_eq!(
+            run["fiber_busy_ns"].as_array().map(Vec::len),
+            run["fibers"].as_u64().map(|n| n as usize),
+            "{report}"
+        );
+        assert!(run["cycles_per_second"].is_number(), "{report}");
+        assert!(run["speedup"].is_number(), "{report}");
+    }
+    assert_eq!(sweep[0]["speedup"], 1.0, "{report}");
+    assert!(report["engine"].is_string(), "{report}");
+
+    let (ok, stdout, stderr) =
+        run_binary(&["run", file, "--cycles", "64", "--fibers", "1,2", "-q"]);
+    assert!(ok, "{stderr}");
+    let header = stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("fibers"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        header.contains("M cycles/s") && header.contains("speedup"),
+        "{header}"
+    );
+    let runs = stdout
+        .lines()
+        .filter(|l| l.trim_end().ends_with('x'))
+        .count();
+    assert_eq!(runs, 2, "{stdout}");
+
+    // One count: the single run's report, with no sweep.
+    let (ok, stdout, stderr) = run_binary(&[
+        "run", file, "--cycles", "8", "--fibers", "2", "--timing", "--report", "json", "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["fibers"], 2, "{report}");
+    assert!(report.get("sweep").is_none(), "{report}");
+
+    let (ok, _, stderr) = run_binary(&[
+        "run", file, "--cycles", "2", "--fibers", "1,2", "--emit", "jsonl", "-q",
+    ]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("--fibers 1,2 runs a sweep") && stderr.contains("--emit"),
+        "{stderr}"
+    );
+}

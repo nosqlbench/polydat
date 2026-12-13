@@ -15,6 +15,10 @@
 # the nearest file replaces the others.
 ws-check = "run -q -p xtask -- gate"
 ws-release = "run -q -p xtask -- release"
+# `cargo xtask <task>` runs any task of the `xtask` crate:
+# `cargo xtask perf-guard [--update]` is the per-cycle drift guard
+# (crates/polydat/docs/guides/performance.md, "The drift guard").
+xtask = "run -q -p xtask --"
 
 # Link with rust-lld, which ships with the toolchain, in place of MSVC
 # link.exe: measured 2026-09-12 on the all-features test build (63

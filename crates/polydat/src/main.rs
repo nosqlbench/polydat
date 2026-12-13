@@ -11,6 +11,7 @@
 //! per cycle whether or not any selected value changed. Timing and statistics wrap the run from outside, since they
 //! measure the kernel rather than participate in it.
 
+mod instructions;
 mod perf;
 
 use std::collections::BTreeMap;
@@ -254,9 +255,13 @@ struct RunArgs {
     /// First cycle value.
     #[arg(long, default_value_t = 0)]
     start: u64,
-    /// Concurrent fibers, each with its own state over the shared program.
-    #[arg(long, default_value_t = 1)]
-    fibers: usize,
+    /// Concurrent fibers, each with its own state over the shared
+    /// program. A comma-separated list (`1,2,4,8`) runs a sweep: the
+    /// program once per count, each run its own `--cycles`, and a table
+    /// of throughput per count, in the `--report` format. A sweep
+    /// measures, so it takes no `--emit`.
+    #[arg(long, value_delimiter = ',', default_value = "1")]
+    fibers: Vec<usize>,
     /// Cycles per work unit claimed by a fiber.
     #[arg(long, default_value_t = 1024)]
     chunk: u64,
@@ -666,6 +671,74 @@ fn describe(
 // ---------------------------------------------------------------------------
 
 fn run(args: RunArgs) -> Result<(), String> {
+    match args.fibers.as_slice() {
+        [] | [_] => {
+            let fibers = args.fibers.first().copied().unwrap_or(1).max(1);
+            let timed = run_at(&args, fibers, true)?;
+            if args.timing {
+                print_timing(args.report, &timed);
+            }
+            Ok(())
+        }
+        counts => {
+            if args.emit.is_some() || args.out.is_some() {
+                return Err(format!(
+                    "--fibers {} runs a sweep, which measures throughput and writes no rows; \
+                     give one fiber count to --emit",
+                    counts
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            let mut sweep = Vec::with_capacity(counts.len());
+            for (i, &fibers) in counts.iter().enumerate() {
+                sweep.push(run_at(&args, fibers.max(1), i == 0)?);
+            }
+            print_sweep(args.report, &sweep);
+            Ok(())
+        }
+    }
+}
+
+/// What one run measured: the compile that built it, and the cycles its
+/// fibers ran in the wall time, with each fiber's busy time.
+struct Timed {
+    compile: Duration,
+    engine: KernelEngine,
+    plan: EnginePlan,
+    cycles: u64,
+    fibers: usize,
+    wall: Duration,
+    busy: Vec<Duration>,
+}
+
+impl Timed {
+    /// The run's figures: cycles per second, then wall and busy time
+    /// per cycle in nanoseconds.
+    fn rates(&self) -> (f64, f64, f64) {
+        let per = |d: Duration| {
+            if self.cycles > 0 {
+                d.as_nanos() as f64 / self.cycles as f64
+            } else {
+                0.0
+            }
+        };
+        let secs = self.wall.as_secs_f64();
+        let rate = if secs > 0.0 {
+            self.cycles as f64 / secs
+        } else {
+            0.0
+        };
+        (rate, per(self.wall), per(self.busy.iter().sum()))
+    }
+}
+
+/// Compile the program and run it on `fibers` fibers. `reports` is
+/// whether this run prints `--stats` and `--events`, which a sweep
+/// prints for its first run only.
+fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String> {
     install_audit(!args.quiet);
     let source = read_source(&args.compile.file)?;
 
@@ -850,16 +923,16 @@ fn run(args: RunArgs) -> Result<(), String> {
     }
     let mut compiled = compile_ast(&ast, &source, &args.compile)?;
 
-    if args.events {
+    if reports && args.events {
         print!("{}", compiled.events.format());
     }
-    if args.stats {
+    if reports && args.stats {
         let program = describe(&ast, &source, &args.compile, &mut compiled)?;
         print_stats(&program, &compiled, args.report);
     }
 
     if traversal_mode {
-        return run_traversals(&args, &mut compiled, emit_format, &selected);
+        return run_traversals(args, fibers, &mut compiled, emit_format, &selected);
     }
     // The kernel the compile built: the shape, the `__emit` output and
     // the cursors are read from it, and it runs as the first fiber.
@@ -868,7 +941,6 @@ fn run(args: RunArgs) -> Result<(), String> {
     // Cursor narrowing. Each cursor declared `over <spec>` resolves to a
     // list of partitions; this run either represents one of them or, when
     // fibers and partitions match, spreads them one per fiber.
-    let fibers = args.fibers.max(1);
     let mut plan = CursorPlan {
         per_cursor: Vec::new(),
         per_fiber: false,
@@ -1066,16 +1138,19 @@ fn run(args: RunArgs) -> Result<(), String> {
     });
     let wall = run_start.elapsed();
 
-    if args.timing {
-        let busy = fiber_busy.into_inner().unwrap();
-        let ran = if per_fiber {
+    Ok(Timed {
+        compile: compiled.elapsed,
+        engine: compiled.run_engine,
+        plan: compiled.run_plan,
+        cycles: if per_fiber {
             total * fibers as u64
         } else {
             total
-        };
-        print_timing(args.report, &compiled, ran, fibers, wall, &busy);
-    }
-    Ok(())
+        },
+        fibers,
+        wall,
+        busy: fiber_busy.into_inner().unwrap(),
+    })
 }
 
 /// Which partition each cursor takes, per fiber.
@@ -1150,11 +1225,11 @@ fn body_output_names(
 /// unless `--unordered` is given.
 fn run_traversals(
     args: &RunArgs,
+    fibers: usize,
     compiled: &mut Compiled,
     emit_format: Option<EmitFormat>,
     selected: &[String],
-) -> Result<(), String> {
-    let fibers = args.fibers.max(1);
+) -> Result<Timed, String> {
     let cap = args.cycles.max(1);
 
     let sink: Box<dyn Write + Send> = match &args.out {
@@ -1313,79 +1388,129 @@ fn run_traversals(
     });
     let wall = run_start.elapsed();
 
-    if args.timing {
-        let busy = fiber_busy.into_inner().unwrap();
-        let ran = cycles_run.load(Ordering::Relaxed);
-        if !args.quiet {
-            eprintln!(
-                "{total_activations} activations across {} traversal(s)",
-                streams.len()
-            );
-        }
-        print_timing(args.report, compiled, ran, fibers, wall, &busy);
+    if args.timing && !args.quiet {
+        eprintln!(
+            "{total_activations} activations across {} traversal(s)",
+            streams.len()
+        );
     }
-    Ok(())
+    Ok(Timed {
+        compile: compiled.elapsed,
+        engine: compiled.run_engine,
+        plan: compiled.run_plan,
+        cycles: cycles_run.load(Ordering::Relaxed),
+        fibers,
+        wall,
+        busy: fiber_busy.into_inner().unwrap(),
+    })
 }
 
-fn print_timing(
-    report: Report,
-    compiled: &Compiled,
-    cycles: u64,
-    fibers: usize,
-    wall: Duration,
-    busy: &[Duration],
-) {
-    let secs = wall.as_secs_f64();
-    let per_cycle_ns = if cycles > 0 {
-        wall.as_nanos() as f64 / cycles as f64
-    } else {
-        0.0
-    };
-    let rate = if secs > 0.0 {
-        cycles as f64 / secs
-    } else {
-        0.0
-    };
-    let busy_total: Duration = busy.iter().sum();
-    let fiber_ns = if cycles > 0 {
-        busy_total.as_nanos() as f64 / cycles as f64
-    } else {
-        0.0
-    };
+/// The engine's plan as the JSON reports write it.
+fn plan_json(plan: &EnginePlan) -> serde_json::Value {
+    serde_json::json!({
+        "native_segments": plan.native_segments,
+        "closure_steps": plan.closure_steps,
+        "interpreted_nodes": plan.interpreted_nodes,
+    })
+}
+
+/// One run's figures as the JSON reports write them.
+fn run_json(t: &Timed) -> serde_json::Map<String, serde_json::Value> {
+    let (rate, per_cycle_ns, fiber_ns) = t.rates();
+    let mut obj = serde_json::Map::new();
+    obj.insert("cycles".into(), t.cycles.into());
+    obj.insert("fibers".into(), t.fibers.into());
+    obj.insert("wall_ns".into(), (t.wall.as_nanos() as u64).into());
+    obj.insert("cycles_per_second".into(), rate.into());
+    obj.insert("wall_ns_per_cycle".into(), per_cycle_ns.into());
+    obj.insert("fiber_ns_per_cycle".into(), fiber_ns.into());
+    obj.insert(
+        "fiber_busy_ns".into(),
+        t.busy
+            .iter()
+            .map(|b| b.as_nanos() as u64)
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    obj
+}
+
+/// `--timing`: one run's report.
+fn print_timing(report: Report, t: &Timed) {
+    let (rate, per_cycle_ns, fiber_ns) = t.rates();
     match report {
         Report::Text => {
             println!();
-            println!("compile      {:?}", compiled.elapsed);
-            println!(
-                "engine       {}: {}",
-                compiled.run_engine, compiled.run_plan
-            );
-            println!("cycles       {cycles}");
-            println!("fibers       {fibers}");
-            println!("wall         {wall:?}");
+            println!("compile      {:?}", t.compile);
+            println!("engine       {}: {}", t.engine, t.plan);
+            println!("cycles       {}", t.cycles);
+            println!("fibers       {}", t.fibers);
+            println!("wall         {:?}", t.wall);
             println!("throughput   {:.3} M cycles/s", rate / 1e6);
             println!("wall/cycle   {per_cycle_ns:.1} ns");
             println!("fiber/cycle  {fiber_ns:.1} ns  (busy time summed over fibers, per cycle)");
-            for (i, b) in busy.iter().enumerate() {
+            for (i, b) in t.busy.iter().enumerate() {
                 println!("  fiber {i:<3} busy {b:?}");
             }
         }
         Report::Json => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("compile_ns".into(), (t.compile.as_nanos() as u64).into());
+            obj.insert("engine".into(), t.engine.to_string().into());
+            obj.insert("plan".into(), plan_json(&t.plan));
+            obj.extend(run_json(t));
+            println!("{}", serde_json::Value::Object(obj));
+        }
+    }
+}
+
+/// `--fibers` with several counts: a row per run, its throughput, its
+/// time per cycle, and its throughput over the first run's.
+fn print_sweep(report: Report, sweep: &[Timed]) {
+    let Some(first) = sweep.first() else {
+        return;
+    };
+    let base = first.rates().0;
+    let speedup = |rate: f64| if base > 0.0 { rate / base } else { 0.0 };
+    match report {
+        Report::Text => {
+            println!();
+            println!("engine       {}: {}", first.engine, first.plan);
+            println!(
+                "{:>6} {:>12} {:>12} {:>13} {:>14} {:>8}",
+                "fibers", "cycles", "M cycles/s", "wall/cycle", "fiber/cycle", "speedup"
+            );
+            for t in sweep {
+                let (rate, per_cycle_ns, fiber_ns) = t.rates();
+                println!(
+                    "{:>6} {:>12} {:>12.3} {:>10.1} ns {:>11.1} ns {:>7.2}x",
+                    t.fibers,
+                    t.cycles,
+                    rate / 1e6,
+                    per_cycle_ns,
+                    fiber_ns,
+                    speedup(rate)
+                );
+            }
+            println!(
+                "\nspeedup is a run's throughput over the first run's; fiber/cycle is the busy \
+                 time summed over the fibers, per cycle."
+            );
+        }
+        Report::Json => {
+            let runs: Vec<serde_json::Value> = sweep
+                .iter()
+                .map(|t| {
+                    let mut run = run_json(t);
+                    run.insert("compile_ns".into(), (t.compile.as_nanos() as u64).into());
+                    run.insert("speedup".into(), speedup(t.rates().0).into());
+                    serde_json::Value::Object(run)
+                })
+                .collect();
             let obj = serde_json::json!({
-                "compile_ns": compiled.elapsed.as_nanos() as u64,
-                "engine": compiled.run_engine.to_string(),
-                "plan": {
-                    "native_segments": compiled.run_plan.native_segments,
-                    "closure_steps": compiled.run_plan.closure_steps,
-                    "interpreted_nodes": compiled.run_plan.interpreted_nodes,
-                },
-                "cycles": cycles,
-                "fibers": fibers,
-                "wall_ns": wall.as_nanos() as u64,
-                "cycles_per_second": rate,
-                "wall_ns_per_cycle": per_cycle_ns,
-                "fiber_ns_per_cycle": fiber_ns,
-                "fiber_busy_ns": busy.iter().map(|b| b.as_nanos() as u64).collect::<Vec<_>>(),
+                "engine": first.engine.to_string(),
+                "plan": plan_json(&first.plan),
+                "sweep": runs,
             });
             println!("{obj}");
         }

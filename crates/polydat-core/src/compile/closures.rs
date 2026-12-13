@@ -612,16 +612,28 @@ fn build_core(
             // is its node's.
             let none_path = match &step.typed_eval {
                 None => None,
-                Some(wire_types) => Some(
-                    crate::compile::none_path::NonePath::new(
+                Some(wire_types) => {
+                    let refused = |reason| crate::KernelError::Refused { engine, reason };
+                    let members = crate::compile::none_path::Members::of(
                         nodes[node].as_ref(),
-                        node,
                         wire_types,
-                        &step.output_slots,
-                        &pairs,
+                        engine,
+                        &step.scratch,
+                        start,
                     )
-                    .map_err(|reason| crate::KernelError::Refused { engine, reason })?,
-                ),
+                    .map_err(refused)?;
+                    Some(
+                        crate::compile::none_path::NonePath::new(
+                            nodes[node].as_ref(),
+                            node,
+                            wire_types,
+                            &step.output_slots,
+                            &pairs,
+                            members,
+                        )
+                        .map_err(refused)?,
+                    )
+                }
             };
             ref_scratch.extend(pairs);
             CompiledStep {

@@ -10,6 +10,12 @@
 //! checks but packs the crates without building them from their
 //! packages, which is the slowest check.
 //!
+//! `cargo xtask perf-guard [--update]` runs the per-cycle drift guard
+//! alone ([`perf_guard`]): it builds the release `polydat` binary and
+//! holds the instructions per cycle of `polydat perf`'s built-in suite
+//! to the baseline in `xtask/perf_guard_baseline.json`, or with
+//! `--update` records them there. The gate runs it too, on Linux.
+//!
 //! `cargo ws-release [bump] [cargo-workspaces options]` runs
 //! `xtask release`: it requires a clean `main`, runs the same gate, and
 //! then, only when every check passes, runs `cargo ws publish` with the
@@ -18,6 +24,8 @@
 //! `cargo ws publish` asks for the version, offering the next patch,
 //! minor and major versions. `--dry-run` passes through to
 //! `cargo ws publish`, so a rehearsal is gated the same way.
+
+mod perf_guard;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -35,6 +43,11 @@ struct Check {
     /// does not; it builds in [`PACKAGING_TARGET_DIR`]; and
     /// [`Depth::Quick`] packs without building (`--no-verify`).
     packs_crates: bool,
+    /// The check builds the release `polydat` binary and then holds its
+    /// instructions per cycle to the recorded baseline
+    /// ([`perf_guard::guard`]). It runs on Linux only, where the
+    /// instruction counter is, and is skipped elsewhere.
+    guards_per_cycle: bool,
 }
 
 const fn check(name: &'static str, args: &'static [&'static str]) -> Check {
@@ -43,6 +56,7 @@ const fn check(name: &'static str, args: &'static [&'static str]) -> Check {
         args,
         rustdoc_warnings_are_errors: false,
         packs_crates: false,
+        guards_per_cycle: false,
     }
 }
 
@@ -52,6 +66,7 @@ const fn rustdoc(name: &'static str, args: &'static [&'static str]) -> Check {
         args,
         rustdoc_warnings_are_errors: true,
         packs_crates: false,
+        guards_per_cycle: false,
     }
 }
 
@@ -61,6 +76,20 @@ const fn packaging(name: &'static str, args: &'static [&'static str]) -> Check {
         args,
         rustdoc_warnings_are_errors: false,
         packs_crates: true,
+        guards_per_cycle: false,
+    }
+}
+
+/// The cargo arguments that build the binary the drift guard measures.
+const RELEASE_BINARY: &[&str] = &["build", "--release", "-p", "polydat", "--bin", "polydat"];
+
+const fn drift_guard(name: &'static str) -> Check {
+    Check {
+        name,
+        args: RELEASE_BINARY,
+        rustdoc_warnings_are_errors: false,
+        packs_crates: false,
+        guards_per_cycle: true,
     }
 }
 
@@ -172,6 +201,7 @@ const GATE: &[Check] = &[
             "ui::",
         ],
     ),
+    drift_guard("per-cycle drift guard"),
     // Each published crate, packed as crates.io will receive it and
     // built from that package alone with its own default features: the
     // one check that catches a file missing from a package (the
@@ -224,6 +254,9 @@ const USAGE: &str = "usage:
   cargo ws-check [--quick]
       run the release gate against the tree as it stands; --quick packs
       the crates without building them from their packages
+  cargo xtask perf-guard [--update]
+      hold the instructions per cycle of `polydat perf`'s built-in suite
+      to xtask/perf_guard_baseline.json; --update records them there
   cargo ws-release [patch|minor|major|custom X.Y.Z] [cargo-workspaces options]
       require a clean main, run the release gate, then publish";
 
@@ -236,6 +269,8 @@ fn main() -> ExitCode {
             gate(&root, Tree::AsItStands, Depth::Quick)
         }
         Some((task, rest)) if task == "release" => release(&root, rest),
+        Some((task, [])) if task == "perf-guard" => drift(&root, false),
+        Some((task, [flag])) if task == "perf-guard" && flag == "--update" => drift(&root, true),
         _ => {
             eprintln!("{USAGE}");
             false
@@ -277,6 +312,13 @@ fn gate(root: &Path, tree: Tree, depth: Depth) -> bool {
             GATE.len(),
             check.name
         );
+        if check.guards_per_cycle {
+            if !drift(root, false) {
+                eprintln!("\nthe release gate failed at: {}", check.name);
+                return false;
+            }
+            continue;
+        }
         let mut command = cargo(root);
         command.args(check.args);
         if check.packs_crates {
@@ -414,6 +456,31 @@ fn discard_unpacked_members() -> bool {
         }
     }
     removed_all
+}
+
+/// The drift guard: build the release `polydat` binary and hold its
+/// instructions per cycle to the baseline, or with `update` record
+/// them. Skipped, and passing, where there is no instruction counter;
+/// returns whether it held.
+fn drift(root: &Path, update: bool) -> bool {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: the drift guard counts instructions with Linux's perf_event");
+        return true;
+    }
+    if !succeeds(cargo(root).args(RELEASE_BINARY)) {
+        return false;
+    }
+    match perf_guard::guard(root, &perf_guard::release_binary(root), update) {
+        perf_guard::Outcome::Held => true,
+        perf_guard::Outcome::Skipped(why) => {
+            eprintln!("skipped: {why}");
+            true
+        }
+        perf_guard::Outcome::Failed(why) => {
+            eprintln!("{why}");
+            false
+        }
+    }
 }
 
 /// Require a clean `main`, run the gate, then publish with

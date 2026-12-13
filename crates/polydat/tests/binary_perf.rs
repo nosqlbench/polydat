@@ -92,6 +92,50 @@ fn a_round_is_reported_as_json() {
     assert_eq!(rungs.len(), 1);
     assert_eq!(rungs[0]["engine"], "closures");
     assert_eq!(rungs[0]["rounds"].as_array().unwrap().len(), 1);
+    // Instructions per cycle, one per round, where this system has an
+    // instruction counter; none where it has not.
+    match rungs[0].get("instructions").and_then(|i| i.as_array()) {
+        Some(counts) => {
+            assert_eq!(counts.len(), 1, "{v}");
+            assert!(counts[0].as_f64().is_some_and(|c| c > 0.0), "{v}");
+        }
+        None => assert!(rungs[0].get("instructions").is_none(), "{v}"),
+    }
+}
+
+/// The report has an instructions-per-cycle column, and a paired run
+/// reports each binary's count beside its time: a binary paired with
+/// itself does the same work, so where the counts are there they agree.
+#[test]
+fn instructions_per_cycle_are_reported_beside_time() {
+    let args = ["--group", "ladder", "--engine", "native"];
+    let (ok, out, err) = perf(&args);
+    assert!(ok, "{err}");
+    assert!(out.contains("instr/cycle"), "{out}");
+    let me = env!("CARGO_BIN_EXE_polydat");
+    let (ok, out, err) = perf(&[&args[..], &["--against", me]].concat());
+    assert!(ok, "{err}");
+    let header = out
+        .lines()
+        .find(|l| l.contains("this i/c"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        header.contains("other i/c") && header.contains("i/c delta"),
+        "{header}"
+    );
+    let row = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("native"))
+        .unwrap_or_else(|| panic!("{out}"));
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    let (this, other) = (cells[cells.len() - 3], cells[cells.len() - 2]);
+    if this != "-" && other != "-" {
+        let (this, other): (f64, f64) = (this.parse().unwrap(), other.parse().unwrap());
+        assert!(
+            (this - other).abs() <= other * 0.01,
+            "one binary, two counts: {row}"
+        );
+    }
 }
 
 #[test]

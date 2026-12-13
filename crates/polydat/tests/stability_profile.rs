@@ -787,3 +787,72 @@ fn a_partial_none_answer_stays_while_another_none_comes_and_goes() {
         }
     }
 }
+
+/// One kernel evaluates window after window in the storage its state
+/// keeps (its working buffers, and on a compiled engine the lists its
+/// step publishes), and every evaluation answers what a fresh kernel
+/// answers for that window: a settled window, one with no answer, one
+/// where no scale settles, one with more scales than before and one with
+/// fewer, on every engine and provenance mode, and on pure native for
+/// each window that has no `None`. With a function reducer, a window
+/// whose buckets it answers `None` for has no answer, and the next one
+/// answers in full.
+#[test]
+fn a_kernel_reusing_its_storage_answers_what_a_fresh_one_does() {
+    let steady: Vec<f64> = (0..32).map(|i| 10.0 + (i % 3) as f64 * 0.01).collect();
+    let ramp: Vec<f64> = (0..32).map(|i| i as f64).collect();
+    let windows: [(&[f64], &[u64]); 6] = [
+        (&steady, &[4, 8, 16, 32]),
+        (&[], &[4, 8]),
+        (&ramp, &[4, 8, 16, 32]),
+        (&steady[..20], &[2, 4, 8, 16, 18, 20]),
+        (&steady, &[8]),
+        (&ramp[..9], &[4, 8]),
+    ];
+    for args in [
+        "xs, sc",
+        "xs, sc, buckets: 2, reducer: \"p90\", min_samples: 2",
+    ] {
+        let src = program(args);
+        for engine in every_engine() {
+            let pure = matches!(engine, Engine::PureNative(_));
+            let mut k = compile(&src, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+            k.set_input("ts", i64s(&[])).unwrap();
+            for (round, (xs, sc)) in windows.iter().enumerate() {
+                let want = members(Engine::Interpreter(JitMode::Off), args, xs, &[], sc);
+                if pure && want.contains(&Value::None) {
+                    continue;
+                }
+                k.set_input("xs", f64s(xs)).unwrap();
+                k.set_input("sc", u64s(sc)).unwrap();
+                let got: Vec<Value> = MEMBERS.iter().map(|m| k.pull(&format!("p.{m}"))).collect();
+                assert_eq!(got, want, "{engine}, window {round}: {args}");
+            }
+        }
+    }
+
+    let src = "extern xs: vec_f64\nextern sc: vec_u64\n\
+               long_sum(v: vec_f64) -> (s: f64) := {\n  s := value_if(vec_len(v) > 2, vec_sum_f64(v))\n}\n\
+               p := stability_profile(xs, sc, buckets: 2, reducer: long_sum, min_samples: 2)\n";
+    for engine in engines_with_none() {
+        let mut k = compile(src, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.set_input("sc", u64s(&[6])).unwrap();
+        // Buckets of 3 and 3, then of 2 and 2 (both skipped: no
+        // answer), then of 3 and 3 again.
+        for (xs, answer) in [
+            (&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0][..], Some(15.0)),
+            (&[1.0, 2.0, 3.0, 4.0][..], None),
+            (&[2.0, 2.0, 2.0, 3.0, 3.0, 3.0][..], Some(9.0)),
+        ] {
+            k.set_input("xs", f64s(xs)).unwrap();
+            let (n, max) = match answer {
+                Some(max) => (u64s(&[2]), f64s(&[max])),
+                None => (Value::None, Value::None),
+            };
+            assert_eq!(k.pull("p.n"), n, "{engine}: {xs:?}");
+            assert_eq!(k.pull("p.max"), max, "{engine}: {xs:?}");
+        }
+    }
+}

@@ -14,8 +14,9 @@
 //! per-node path is the same for it as for a program with no widening.
 
 use crate::ast::{
-    Commutativity, CompiledSlotKit, CompiledU64MaybeOp, CompiledU64Op, FusionSubgraph, NodeMeta,
-    PolydatNode, PortType, Purity, ScratchBuf, ScratchElem, SimdVariant, Value,
+    Commutativity, CompiledMembersKit, CompiledSlotKit, CompiledU64MaybeOp, CompiledU64Op,
+    FusionSubgraph, NodeMeta, PolydatNode, PortType, Purity, ScratchBuf, ScratchElem, SimdVariant,
+    Value,
 };
 
 /// A node of the interpreter's program that reads some input through a
@@ -132,6 +133,14 @@ impl PolydatNode for WidenedReads {
         engine: crate::compile::select::Engine,
     ) -> Option<CompiledSlotKit> {
         self.inner.compiled_slot(wire_types, engine)
+    }
+
+    fn compiled_slot_members(
+        &self,
+        wire_types: &[PortType],
+        engine: crate::compile::select::Engine,
+    ) -> Option<CompiledMembersKit> {
+        self.inner.compiled_slot_members(wire_types, engine)
     }
 
     fn jit_constants(&self) -> Vec<u64> {

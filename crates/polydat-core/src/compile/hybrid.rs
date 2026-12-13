@@ -1495,6 +1495,7 @@ fn segment_none_path(
             &graph.wire_types(k),
             output_slots,
             pairs,
+            None,
         );
         // A member with nowhere of its own for a typed answer to live
         // runs its kit, which it does only with every input present;
@@ -1718,6 +1719,8 @@ fn closure_step_for(
     let scratch_start = scratch.len();
     let wire_types = graph.wire_types(node_idx);
     let mut pairs = Vec::new();
+    // The step's scratch entries, as its kit declares them.
+    let mut layout: Vec<crate::ast::ScratchElem> = Vec::new();
     let op = if let Some(op) = node.compiled_u64() {
         ClosureOp::U64(op)
     } else if let Some(op) = node.compiled_u64_maybe() {
@@ -1733,6 +1736,7 @@ fn closure_step_for(
             &kit.scratch,
             scratch_start,
         );
+        layout = kit.scratch;
         match kit.op {
             crate::ast::SlotOp::Always(op) => ClosureOp::Slot(op),
             crate::ast::SlotOp::MayAnswerNone(op) => ClosureOp::Maybe(op),
@@ -1750,6 +1754,14 @@ fn closure_step_for(
     let takes_none = node.accepts_none_inputs();
     let answers_typed = node.may_answer_none() && !says_none;
     let none_path = if takes_none || answers_typed {
+        let members = crate::compile::none_path::Members::of(
+            node.as_ref(),
+            &wire_types,
+            crate::compile::select::Engine::Native(crate::compile::select::Provenance::Auto),
+            &layout,
+            scratch_start,
+        )
+        .map_err(refused)?;
         Some(
             crate::compile::none_path::NonePath::new(
                 node.as_ref(),
@@ -1757,6 +1769,7 @@ fn closure_step_for(
                 &wire_types,
                 &output_slots,
                 &pairs,
+                members,
             )
             .map_err(refused)?,
         )

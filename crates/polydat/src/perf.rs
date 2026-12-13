@@ -23,6 +23,15 @@
 //! and each rung is reported as the mean of its per-round deltas with a
 //! 95% interval. Pairing is what makes a small difference measurable:
 //! drift between rounds falls out of a delta taken within one.
+//!
+//! Where the system has an instruction counter (`perf_event` on Linux,
+//! [`crate::instructions`]), each rung also counts the user-space
+//! instructions its measured batches retire, reported per cycle beside
+//! the time. A count does not drift with the machine's load, so it
+//! tells a difference of work from one of time: under `--against`, two
+//! binaries whose rung differs in time and not in instructions differ
+//! in how the same instructions run (the harness loop's code layout, a
+//! branch's alignment), not in what the engine does.
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -35,6 +44,7 @@ use polydat::{Engine as KernelEngine, Kernel, KernelError};
 use serde::{Deserialize, Serialize};
 
 use super::{Cones, Engine, EngineArgs, ProvenanceArg, kernel_engine};
+use crate::instructions::Counter;
 
 /// `polydat perf` arguments.
 #[derive(Args)]
@@ -359,12 +369,27 @@ struct RungResult {
     engine: String,
     /// Nanoseconds per cycle, one value per round.
     rounds: Vec<f64>,
+    /// User-space instructions per cycle, one value per round, where
+    /// the system has an instruction counter; empty where it has none,
+    /// and in a report from a binary that did not count them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instructions: Vec<f64>,
 }
 
 impl RungResult {
     fn median(&self) -> f64 {
         median(&self.rounds)
     }
+
+    /// The median of the rounds' instructions per cycle, where counted.
+    fn instructions(&self) -> Option<f64> {
+        (!self.instructions.is_empty()).then(|| median(&self.instructions))
+    }
+}
+
+/// Instructions per cycle as a report column: `-` where not counted.
+fn per_cycle(instructions: Option<f64>) -> String {
+    instructions.map_or_else(|| "-".into(), |i| format!("{i:.0}"))
 }
 
 /// One group on one engine, compiled and ready to cycle.
@@ -395,8 +420,16 @@ impl Rung {
     }
 
     /// Nanoseconds per cycle: the median of batches of about `batch`,
-    /// after `warmup`, over `measure`.
-    fn measure(&mut self, warmup: Duration, measure: Duration, batch: Duration) -> f64 {
+    /// after `warmup`, over `measure`; and with `counter`, the
+    /// instructions per cycle the measured batches retired, `None`
+    /// without one or when its count cannot be read.
+    fn measure(
+        &mut self,
+        warmup: Duration,
+        measure: Duration,
+        batch: Duration,
+        counter: Option<&Counter>,
+    ) -> (f64, Option<f64>) {
         let time = |rung: &mut Rung, n: u64| {
             let t = Instant::now();
             for _ in 0..n {
@@ -415,10 +448,18 @@ impl Rung {
         }
         let mut samples = Vec::new();
         let until = Instant::now() + measure;
+        if let Some(c) = counter {
+            c.start();
+        }
         while Instant::now() < until || samples.is_empty() {
             samples.push(time(self, n).as_nanos() as f64 / n as f64);
         }
-        median(&samples)
+        // The batches' cycles, and the few instructions between batches
+        // (a clock read, a push) shared among them.
+        let instructions = counter
+            .and_then(Counter::stop)
+            .map(|count| count as f64 / (samples.len() as f64 * n as f64));
+        (median(&samples), instructions)
     }
 }
 
@@ -648,6 +689,8 @@ fn measure_rounds(suite: &Suite, rungs: &mut [Rung], rounds: u32, quiet: bool) -
         Duration::from_millis(s.batch_ms.max(1)),
     );
     let mut values = vec![Vec::new(); rungs.len()];
+    let mut counts = vec![Vec::new(); rungs.len()];
+    let counter = Counter::open();
     let k = rungs.len();
     // A terminal gets one line redrawn per rung; a log gets one line per
     // round, with the time left.
@@ -667,7 +710,9 @@ fn measure_rounds(suite: &Suite, rungs: &mut [Rung], rounds: u32, quiet: bool) -
                 );
                 let _ = std::io::stderr().flush();
             }
-            values[i].push(rungs[i].measure(warmup, measure, batch));
+            let (ns, instructions) = rungs[i].measure(warmup, measure, batch, counter.as_ref());
+            values[i].push(ns);
+            counts[i].extend(instructions);
         }
         if !quiet && !terminal {
             let (done, elapsed) = (round as u32 + 1, started.elapsed());
@@ -685,10 +730,12 @@ fn measure_rounds(suite: &Suite, rungs: &mut [Rung], rounds: u32, quiet: bool) -
     rungs
         .iter()
         .zip(values)
-        .map(|(r, v)| RungResult {
+        .zip(counts)
+        .map(|((r, v), c)| RungResult {
             group: r.group.clone(),
             engine: r.engine.clone(),
             rounds: v,
+            instructions: c,
         })
         .collect()
 }
@@ -782,20 +829,21 @@ fn print_report(suite: &Suite, results: &[RungResult], rounds: u32) {
     for (group, rows) in by_group(suite, results, |r| (&r.group, &r.engine)) {
         println!("{}", group_line(suite, &group));
         println!(
-            "  {:<18} {:>11} {:>9} {:>11} {:>9}",
-            "engine", "ns/cycle", "spread", "min", "speedup"
+            "  {:<18} {:>11} {:>9} {:>11} {:>9} {:>11}",
+            "engine", "ns/cycle", "spread", "min", "speedup", "instr/cycle"
         );
         let slowest = rows.iter().map(|r| r.median()).fold(0.0, f64::max);
         for r in &rows {
             let (mean, sd) = mean_and_sd(&r.rounds);
             let min = r.rounds.iter().copied().fold(f64::INFINITY, f64::min);
             println!(
-                "  {:<18} {:>11.1} {:>8.1}% {:>11.1} {:>8.2}x",
+                "  {:<18} {:>11.1} {:>8.1}% {:>11.1} {:>8.2}x {:>11}",
                 r.engine,
                 r.median(),
                 sd / mean * 100.0,
                 min,
-                slowest / r.median()
+                slowest / r.median(),
+                per_cycle(r.instructions())
             );
         }
         if let Some(line) = ladder_check(&rows) {
@@ -804,7 +852,8 @@ fn print_report(suite: &Suite, results: &[RungResult], rounds: u32) {
     }
     println!(
         "\nns/cycle is the median of the rounds; spread is their coefficient of variation; \
-         speedup is against the slowest engine in the group."
+         speedup is against the slowest engine in the group; instr/cycle is the median of the \
+         rounds' user-space instructions per cycle, `-` where this system has no counter."
     );
 }
 
@@ -919,6 +968,8 @@ fn paired(args: &PerfArgs, suite: &Suite, other: &Path) -> Result<(), String> {
     let rounds = suite.settings.rounds;
     // (group, engine) -> per round, this and other.
     let mut pairs: BTreeMap<RungKey, Vec<(f64, f64)>> = BTreeMap::new();
+    // (group, engine) -> the instructions per cycle each leg counted.
+    let mut counted: BTreeMap<RungKey, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     let mut versions = ("?".to_string(), "?".to_string());
     // A terminal gets one line redrawn per leg; a log gets one line per
     // round, with the time left and every rung's delta so far, so a run
@@ -951,10 +1002,11 @@ fn paired(args: &PerfArgs, suite: &Suite, other: &Path) -> Result<(), String> {
                 .iter()
                 .find(|o| o.group == r.group && o.engine == r.engine)
             {
-                pairs
-                    .entry((r.group.clone(), r.engine.clone()))
-                    .or_default()
-                    .push((r.median(), o.median()));
+                let key = (r.group.clone(), r.engine.clone());
+                let (mine, theirs) = counted.entry(key.clone()).or_default();
+                mine.extend(r.instructions());
+                theirs.extend(o.instructions());
+                pairs.entry(key).or_default().push((r.median(), o.median()));
             }
         }
         if !terminal {
@@ -979,22 +1031,36 @@ fn paired(args: &PerfArgs, suite: &Suite, other: &Path) -> Result<(), String> {
     for (group, rows) in by_group(suite, &rows, |((g, e), _)| (g, e)) {
         println!("{}", group_line(suite, &group));
         println!(
-            "  {:<18} {:>11} {:>11} {:>9} {:>9}",
-            "engine", "this", "other", "delta", "±95%"
+            "  {:<18} {:>11} {:>11} {:>9} {:>9} {:>10} {:>10} {:>9}",
+            "engine", "this", "other", "delta", "±95%", "this i/c", "other i/c", "i/c delta"
         );
-        for ((_, engine), v) in rows {
+        for (key, v) in rows {
             let deltas: Vec<f64> = v.iter().map(|(a, b)| (a - b) / b * 100.0).collect();
             let (mean, sd) = mean_and_sd(&deltas);
             let ci = 1.96 * sd / (deltas.len() as f64).sqrt();
             let this: Vec<f64> = v.iter().map(|p| p.0).collect();
             let other: Vec<f64> = v.iter().map(|p| p.1).collect();
+            let (mine, theirs) = counted
+                .get(key)
+                .map(|(m, t)| {
+                    let at = |v: &Vec<f64>| (!v.is_empty()).then(|| median(v));
+                    (at(m), at(t))
+                })
+                .unwrap_or_default();
+            let count_delta = match (mine, theirs) {
+                (Some(m), Some(t)) if t > 0.0 => format!("{:+.1}%", (m - t) / t * 100.0),
+                _ => "-".into(),
+            };
             println!(
-                "  {:<18} {:>11.1} {:>11.1} {:>+8.1}% {:>8.1}%",
-                engine,
+                "  {:<18} {:>11.1} {:>11.1} {:>+8.1}% {:>8.1}% {:>10} {:>10} {:>9}",
+                key.1,
                 median(&this),
                 median(&other),
                 mean,
-                ci
+                ci,
+                per_cycle(mine),
+                per_cycle(theirs),
+                count_delta
             );
         }
     }
@@ -1002,7 +1068,11 @@ fn paired(args: &PerfArgs, suite: &Suite, other: &Path) -> Result<(), String> {
         "\nthis and other are the medians of each binary's rounds, in ns/cycle. delta is the mean \
          of the per-round deltas of this against other, and ±95% its interval: a delta inside \
          it is not a difference. A rung the change cannot reach is a canary; if it moves, the \
-         run measured the machine."
+         run measured the machine. this i/c and other i/c are each binary's user-space \
+         instructions per cycle, the medians of its rounds, as it counts them in its own \
+         harness: a time delta with no instruction delta is a difference in how the same \
+         instructions run, such as the harness loop's code layout, not in the work the engine \
+         does. `-` is a binary or a system that does not count them."
     );
     Ok(())
 }

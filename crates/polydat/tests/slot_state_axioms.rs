@@ -292,6 +292,13 @@ fn s10_from_raw_parts_tripwire() {
             "polydat-derive/src/lib.rs",
             "the emitted slot kit's pair view",
         ),
+        // `stability_profile`'s hand-written kits read their list
+        // inputs' pairs as borrowed views, as the emitted kit does,
+        // under S3/S4, and write only the step's own scratch.
+        (
+            "polydat-nodes/src/stability_profile.rs",
+            "a hand-written kit's pair view",
+        ),
         // A variadic run of `i64` or `f64` wires read as its slot words
         // in place (`words_as_i64`, `words_as_f64`): no `Ref2` pair is
         // dereferenced; the view borrows the step's own `&[u64]` inputs

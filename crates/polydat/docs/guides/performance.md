@@ -312,6 +312,50 @@ the shape, the number of bindings, and how many outputs a cycle pulls.
 is a suite across the three shapes, several widths, one pull against all,
 and a single chain at three depths.
 
+### Instructions per cycle
+
+Where the system has an instruction counter (`perf_event` on Linux, unless
+the kernel refuses it, as a container or a `kernel.perf_event_paranoid`
+above 2 does), each rung also counts the user-space instructions its
+measured batches retire, the count `perf stat -e instructions:u` reads but
+of the measured loop alone. The report gives the median of the rounds per
+cycle in its `instr/cycle` column, and a saved report one value per round
+in each rung's `instructions` list; a system without the counter shows
+`-` and saves none. A count repeats to the instruction from round to
+round and run to run of one binary, where a time moves by percents with
+the machine's load, so it says whether a cycle does more work, and the
+time says whether it takes longer.
+
+### The drift guard
+
+Several per-cycle costs rest on how the toolchain inlines a few
+functions, and no test fails if a change or a new toolchain undoes one:
+every engine still agrees, more slowly. `cargo xtask perf-guard` builds
+the release binary, runs one round of the built-in suite, and fails when
+a rung's instructions per cycle rise more than 0.15% above the baseline
+recorded in `xtask/perf_guard_baseline.json`, naming each rung that rose.
+The counts repeat exactly, so the tolerance only absorbs an instruction
+or two that a change elsewhere can move; taking `#[inline(always)]` off
+`begin_epoch`, which the guard exists for, adds 5 instructions per cycle
+to the ladder's native and closure rungs (+0.48% and +0.21%), and fails
+it. `cargo ws-check` runs it before packaging
+([releasing.md](releasing.md)), on Linux only, and skips it, saying why,
+where there is no counter.
+
+The baseline holds each rung's count with the toolchain and the processor
+it was taken on. When a change means to move a count, or the toolchain is
+moved deliberately, record the tree's counts as the new baseline and
+commit it with the change:
+
+```sh
+cargo xtask perf-guard --update
+```
+
+A count that falls more than the tolerance is reported as a note; record
+it too, so the guard holds the gain. A baseline taken on another processor
+or toolchain is still compared, and a failure says where it was taken,
+since either moves the counts by itself.
+
 ### The cone spectrum, 2026-09-24
 
 The suite was run on all four engines at commit f6ae61f, paired round by round
@@ -381,17 +425,23 @@ permutations of `[0, length)` side by side: `shuffle`, a Galois LFSR, as
 `lfsr`, and `cycle_walk`, a Feistel network cycle-walked into the range, as
 `feistel`. The length is an extern that a `const` captures, so the program
 is the same for every length (`length=1048576` on the command line). Time
-one output at a time, once for each fiber count:
+one output at a time, over the fiber counts:
 
 ```sh
 for out in lfsr feistel; do
-  for f in 1 2 4 8 16; do
-    polydat run examples/permutation_compare.polydat length=1048576 \
-      --emit-outputs $out --fibers $f --cycles 100000000 --warmup 1000000 \
-      --timing --report json -q
-  done
+  polydat run examples/permutation_compare.polydat length=1048576 \
+    --emit-outputs $out --fibers 1,2,4,8,16 --cycles 100000000 --warmup 1000000 -q
 done
 ```
+
+`--fibers` with several counts runs a sweep: the program once per count,
+each run its own `--cycles` across its fibers, and a table of the runs:
+cycles per second, wall time per cycle, busy time per cycle summed over the
+fibers, and the speedup over the first count. `--report json` prints the
+same as one object, `{"engine", "plan", "sweep": [...]}`, with one entry per
+run holding the fields `--timing --report json` prints for a single run. A
+sweep measures and writes no rows, so it refuses `--emit`; one count runs as
+it always did.
 
 On the reference machine both outputs scale linearly with the fibers. A
 fiber runs `lfsr` at about 39 ns per cycle and `feistel` at about 229 ns,
@@ -454,7 +504,21 @@ alternates round by round, so drift cancels out of each round's delta:
 ```
 
 It reports each rung as the two medians and the mean of the per-round deltas
-with its 95% interval; a delta inside the interval is not a difference. The
+with its 95% interval; a delta inside the interval is not a difference.
+Where each binary counts instructions, it also reports each one's
+instructions per cycle (`this i/c`, `other i/c`) and their difference.
+
+Each binary is timed by the harness compiled into it, so a difference in
+how the harness loop itself was compiled shows as a difference of the
+engine: during 0.15.0 the closure tier read +2.7% in `perf --against`
+where `polydat run` of the same two binaries measured it 4.3% cheaper per
+cycle. The instruction columns tell the two apart. A time delta with
+no instruction delta is a difference in how the same instructions run (the
+harness loop's code layout, a branch's alignment, the machine), not in what
+the engine does; an instruction delta is a difference of work, the
+harness's or the engine's, and the engine's when the rungs the change
+cannot reach do not move. Read a rung's time against its count before
+reading the diff. The
 baseline has to have `polydat perf` too, so a commit older than the command
 cannot be paired this way; for those, `cargo bench --no-run` each commit's
 `engine_ladder` and alternate the two executables by hand, as the command does.

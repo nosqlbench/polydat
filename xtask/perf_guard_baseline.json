@@ -1,0 +1,15 @@
+{
+  "about": "User-space instructions per cycle of `polydat perf`'s built-in suite, by group/engine, which `cargo xtask perf-guard` holds the tree to; `cargo xtask perf-guard --update` records them again (crates/polydat/docs/guides/performance.md, \"The drift guard\").",
+  "cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+  "instructions_per_cycle": {
+    "conversions/closures": 1960.0,
+    "conversions/interpreter": 1784.0,
+    "conversions/native": 1365.0,
+    "conversions/pure-native": 1748.0,
+    "ladder/closures": 2421.0,
+    "ladder/interpreter": 1982.0,
+    "ladder/native": 1051.0,
+    "ladder/pure-native": 961.0
+  },
+  "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+}

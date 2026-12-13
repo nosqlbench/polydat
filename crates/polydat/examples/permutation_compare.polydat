@@ -15,21 +15,21 @@
 //
 // Throughput. `lfsr` and `feistel` are the outputs to time, one at a
 // time; a run computes only the outputs it pulls, so naming one with
-// `--emit-outputs` leaves the other, and the statistics, out. A sweep
-// over concurrency runs each output once per fiber count (`--fibers`
-// takes one count):
+// `--emit-outputs` leaves the other, and the statistics, out.
+// `--fibers` with several counts sweeps concurrency, running the output
+// once per count:
 //
 //   for out in lfsr feistel; do
-//     for f in 1 2 4 8 16; do
-//       polydat run examples/permutation_compare.polydat length=1048576 \
-//         --emit-outputs $out --fibers $f --cycles 100000000 --warmup 1000000 \
-//         --timing --report json -q
-//     done
+//     polydat run examples/permutation_compare.polydat length=1048576 \
+//       --emit-outputs $out --fibers 1,2,4,8,16 --cycles 100000000 --warmup 1000000 -q
 //   done
 //
-// `--report json` prints one object per run, with `cycles_per_second`,
-// `wall_ns_per_cycle` and `fiber_ns_per_cycle`; `--timing` alone prints
-// the same as text. `--cycles` counts the cycles of all fibers together.
+// The sweep prints a table, a row per fiber count: cycles per second,
+// wall and busy time per cycle, and the speedup over the first count.
+// `--report json` prints it as one object whose `sweep` holds a run per
+// count, with `cycles_per_second`, `wall_ns_per_cycle` and
+// `fiber_ns_per_cycle`. `--cycles` counts the cycles of all fibers of a
+// run together. One count runs once, and `--timing` reports it.
 //
 // Statistics. The `*_stats` outputs measure how random each order looks
 // at `window` positions spread evenly over the range (at most
