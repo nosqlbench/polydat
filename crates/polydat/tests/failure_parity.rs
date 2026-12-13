@@ -148,7 +148,7 @@ fn a_predicate_violation_reads_the_same_on_every_engine() {
         &[
             "assert_in_range",
             "↳ in 'checked' (assert_in_range) while evaluating",
-            "↳ inputs: [[0]=U64(20)]",
+            "↳ inputs: [[0]=u64 20]",
         ],
     );
 }
@@ -166,7 +166,7 @@ fn a_string_coercion_failure_reads_the_same_on_every_engine() {
         &[
             "value \"twelve\" is not a whole number.",
             "↳ in 'n' (__str_to_u64) while evaluating",
-            "↳ inputs: [[0]=Str(\"twelve\")]",
+            "↳ inputs: [[0]=str \"twelve\"]",
         ],
     );
 }
@@ -182,7 +182,7 @@ fn a_nested_call_is_named_at_its_position_on_every_engine() {
         &|k| k.put_coordinates(&[6]),
         &[
             "assert_in_range: value 6 outside [0, 5]\n  ↳ in `assert_in_range(…)` at line 2, col \
-             10 while evaluating (polydat)\n  ↳ inputs: [[0]=U64(6)]",
+             10 while evaluating (polydat)\n  ↳ inputs: [[0]=u64 6]",
         ],
     );
 }
@@ -259,7 +259,7 @@ fn a_cone_names_the_member_that_failed() {
     for e in [
         "assert_in_range: value 20 outside [0, 5]",
         "↳ in 'checked' (assert_in_range) while evaluating (polydat)",
-        "↳ inputs: [[0]=U64(20)]",
+        "↳ inputs: [[0]=u64 20]",
     ] {
         assert!(got.contains(e), "cone failure lacks {e:?}:\n{got}");
     }

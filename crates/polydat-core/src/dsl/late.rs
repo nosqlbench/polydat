@@ -54,10 +54,11 @@ pub(crate) fn initialized<K: crate::Kernel + ?Sized>(
 }
 
 /// The constants a node is built from, for typing alone, in place of a
-/// value it takes only at initialization: the parameter's declared
-/// example first, then values most constraints admit. The first the
-/// node accepts is the placeholder; no kernel runs it.
-fn placeholders(slot: SlotType, example: &str) -> Vec<ConstArg> {
+/// value it takes only at initialization, or of a constant a partial
+/// application leaves open (module_system.md §8): the parameter's
+/// declared example first, then values most constraints admit. The first
+/// the node accepts is the placeholder; no kernel runs it.
+pub(super) fn placeholders(slot: SlotType, example: &str) -> Vec<ConstArg> {
     let mut out = Vec::new();
     if let Ok(Some(literal)) = super::lexer::lex(example)
         .and_then(super::parser::parse_expression)
@@ -308,19 +309,39 @@ impl Compiler {
         &mut self,
         consts: &mut [ConstArg],
         late: &[LateConst],
+        build: impl FnMut(&[ConstArg]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.build_with_placeholders(consts, late, &[], build)
+    }
+
+    /// Build a node whose constants include `late` ones and the constants
+    /// `open` a partial application leaves open, each as `(index among
+    /// the constants, its placeholders)`, for typing, with `build`: with
+    /// each placeholder in turn until the node accepts one.
+    pub(super) fn build_with_placeholders<T>(
+        &mut self,
+        consts: &mut [ConstArg],
+        late: &[LateConst],
+        open: &[(usize, Vec<ConstArg>)],
         mut build: impl FnMut(&[ConstArg]) -> Result<T, String>,
     ) -> Result<T, String> {
         let first = match build(consts) {
             Ok(node) => return Ok(node),
-            Err(e) if late.is_empty() => return Err(e),
+            Err(e) if late.is_empty() && open.is_empty() => return Err(e),
             Err(e) => e,
         };
-        let tries = late.iter().map(|l| l.placeholders.len()).max().unwrap_or(0);
+        // A list keeps the one list it is typed with.
+        let tried: Vec<(usize, &[ConstArg])> = late
+            .iter()
+            .filter(|l| l.count.is_none())
+            .map(|l| (l.index, l.placeholders.as_slice()))
+            .chain(open.iter().map(|(i, p)| (*i, p.as_slice())))
+            .collect();
+        let tries = tried.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
         for k in 1..tries {
-            // A list keeps the one list it is typed with.
-            for l in late.iter().filter(|l| l.count.is_none()) {
-                if let Some(c) = l.placeholders.get(k).or(l.placeholders.last()) {
-                    consts[l.index] = c.clone();
+            for (index, placeholders) in &tried {
+                if let Some(c) = placeholders.get(k).or(placeholders.last()) {
+                    consts[*index] = c.clone();
                 }
             }
             if let Ok(node) = build(consts) {

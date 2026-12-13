@@ -9,8 +9,11 @@
 //! passes a function answers what the program inlined by hand answers,
 //! and runs where it would. A hole may rename its parameter, a body calls
 //! a function by its holes' names, and a function parameter may be passed
-//! on. Every refusal of the boundary that keeps functions second class is
-//! checked by its exact text.
+//! on. A variadic node is a function, by name and with holes; `fn() -> T`
+//! takes a function of no parameters; and a hole may leave a node's
+//! constant open, which each call of the function fills. Every refusal of
+//! the boundary that keeps functions second class is checked by its exact
+//! text.
 
 use polydat::ast::Value;
 use polydat::dsl::compile::{CompileOptions, compile, compile_checked};
@@ -552,8 +555,9 @@ a := twice(scale(k: 1.5, x: _), cycle as f64)
         "line 3, col 12: `f` is the function parameter fn(f64) -> f64 of `twice`, and its \
          parameter `x` takes `\"text\"`, a str, which does not reach f64 (module_system.md §8)"
     );
-    // A hole on what a function cannot leave open: a node's constant,
-    // and a node whose arguments repeat.
+    // A hole on a node's constant leaves it open, and the call of the
+    // function passes the constant there: a value computed per cycle is
+    // refused as any constant parameter refuses it.
     let apply = |arg: &str| {
         format!(
             "input cycle: u64
@@ -563,16 +567,9 @@ h := apply({arg}, cycle)
         )
     };
     assert_eq!(
-        refusal(&apply("hash_range(cycle, _)")),
-        "line 3, col 12: `hash_range(cycle, _)`: the hole leaves the constant `max` of \
-         `hash_range` open, and a constant is fixed when the program is built; fill it \
-         (module_system.md §8)"
-    );
-    assert_eq!(
-        refusal(&apply("sum(_)")),
-        "line 3, col 12: `sum(_)`: `sum` takes any number of arguments, so it has no one \
-         shape, and a function argument has one; write a module that calls it with the \
-         arguments the function takes (module_system.md §8)"
+        refused_on_every_engine(&apply("hash_range(cycle, _)")),
+        "line 3, col 34: hash_range: max takes a value fixed for the kernel's life; `cycle` \
+         reads the input `cycle`, which changes every cycle"
     );
     // A function type's parameters are values.
     assert_eq!(
@@ -649,4 +646,282 @@ fn a_tile_hole_passes_a_function_by_name_and_calls_a_library_module() {
             "{engine}"
         );
     }
+}
+
+/// A variadic library node is a function (module_system.md §8). By name
+/// it takes the shape of the type it is passed to: under `fn(f64, f64)
+/// -> f64` it is the function of the type's parameters, its first
+/// arguments in order, and under `fn(...) -> T` the function of any
+/// arguments, a call of it the node's call with the call's arguments,
+/// constants included (`printf`'s format). A partial application of
+/// one has its holes as any node's; an overloaded node whose holes a
+/// variadic type leaves untyped builds the form of each call's
+/// arguments. Passed on from `fn(...) -> T` to a type of fixed
+/// parameters, a `fold`'s step included, it takes that type's shape.
+#[test]
+fn a_variadic_node_is_passed_as_a_function() {
+    let src = "input cycle: u64
+two(f: fn(f64, f64) -> f64, a: f64, b: f64) -> (y: f64) := { y := f(a, b) }
+three(f: fn(u64, u64, u64) -> u64, x: u64) -> (y: u64) := { y := f(x, 7, x * 2) }
+any(f: fn(...) -> f64, a: f64) -> (y: f64) := { y := f(a, 1.5, a) }
+label(f: fn(...) -> str, x: u64) -> (s: str) := { s := f(\"{}-{}\", x, x + 1) }
+tag(f: fn(str, u64) -> str, x: u64) -> (s: str) := { s := f(\"<{}>\", x) }
+on(g: fn(...) -> f64, a: f64) -> (y: f64) := { y := two(g, a, 0.5) + fold(for i in 0..4, g, a) }
+v := cycle as f64
+by_fixed := two(sum, v, 2.0)
+by_max := three(max, cycle)
+by_any := any(min, v)
+by_format := label(printf, cycle)
+by_format_fixed := tag(printf, cycle)
+holes := two(sum(_, _), v, 0.25)
+holes_any := any(product(_, _, _), v)
+passed_on := on(sum, v)
+partial_on := on(max(_, _), v)
+folded := fold(for i in 0..5, sum, v)
+";
+    let inlined = "input cycle: u64
+v := cycle as f64
+by_fixed := sum(v, 2.0)
+by_max := max(cycle, 7, cycle * 2)
+by_any := min(v, 1.5, v)
+by_format := printf(\"{}-{}\", cycle, cycle + 1)
+by_format_fixed := printf(\"<{}>\", cycle)
+holes := sum(v, 0.25)
+holes_any := product(v, 1.5, v)
+passed_on := sum(v, 0.5) + sum(sum(sum(sum(v, 0.0), 1.0), 2.0), 3.0)
+partial_on := max(v, 0.5) + max(max(max(max(v, 0.0), 1.0), 2.0), 3.0)
+folded := sum(sum(sum(sum(sum(v, 0.0), 1.0), 2.0), 3.0), 4.0)
+";
+    let names = [
+        "by_fixed",
+        "by_max",
+        "by_any",
+        "by_format",
+        "by_format_fixed",
+        "holes",
+        "holes_any",
+        "passed_on",
+        "partial_on",
+        "folded",
+    ];
+    agrees_with_inlined(src, inlined, &names);
+    let mut k = kernel(src, Engine::default());
+    assert_eq!(
+        read(
+            k.as_mut(),
+            3,
+            &["by_fixed", "by_max", "by_format", "folded"]
+        ),
+        [
+            Value::F64(5.0),
+            Value::U64(7),
+            Value::Str("3-4".into()),
+            Value::F64(13.0)
+        ]
+    );
+}
+
+/// `fn() -> T` takes a function of no parameters, passed by name: a
+/// module with none, `welford_init` among them, and a node with no wire,
+/// each called `g()`, passed on, and taken by `fn(...) -> T` too
+/// (module_system.md §8, type_system.md §9).
+#[test]
+fn a_function_of_no_parameters_is_passed_and_called() {
+    let src = "input cycle: u64
+type Make := fn() -> f64
+call(g: Make, x: f64) -> (y: f64) := { y := g() * x }
+start(g: fn() -> Welford, x: f64) -> (m: f64) := { m := welford_step(g(), x).mean }
+pass(g: fn() -> f64, x: f64) -> (y: f64) := { y := call(g, x) + call(g: g, x: 1.0) }
+any(g: fn(...) -> f64) -> (y: f64) := { y := g() + 1.0 }
+id(g: fn() -> u64) -> (t: u64) := { t := g() }
+half() -> (h: f64) := { h := 0.5 }
+v := cycle as f64
+a := call(half, v)
+m := start(welford_init, v)
+p := pass(half, v)
+y := any(half)
+t := id(thread_id)
+";
+    let inlined = "input cycle: u64
+v := cycle as f64
+a := 0.5 * v
+m := v
+p := 0.5 * v + 0.5 * 1.0
+y := 0.5 + 1.0
+t := thread_id()
+";
+    agrees_with_inlined(src, inlined, &["a", "m", "p", "y", "t"]);
+    let mut k = kernel(src, Engine::default());
+    assert_eq!(
+        read(k.as_mut(), 4, &["a", "m", "p", "y"]),
+        [
+            Value::F64(2.0),
+            Value::F64(4.0),
+            Value::F64(2.5),
+            Value::F64(1.5)
+        ]
+    );
+}
+
+/// A hole may leave a library node's constant open (module_system.md
+/// §8): `hash_range(_, _)` is `fn(u64, u64) -> u64`, and the value a
+/// call of it passes for `max` is the constant the node is built with,
+/// a literal, a module's parameter that is one, or a value fixed when
+/// the kernel is initialized. It holds through an alias, a function
+/// passed on, a `fold`'s step and map that call it, and a state
+/// constant (`shuffle`'s `size`).
+#[test]
+fn a_hole_leaves_a_nodes_constant_open() {
+    let src = "input cycle: u64
+extern length: u64 = 1000
+const n := length
+apply2(f: fn(u64, u64) -> u64, x: u64, k: u64) -> (y: u64) := { y := f(x, k) }
+fixed(f: fn(u64, u64) -> u64, x: u64) -> (y: u64) := { y := f(x, 100) }
+on(f: fn(u64, u64) -> u64, x: u64) -> (y: u64) := { y := fixed(f, x) + apply2(f: f, x: x, k: 7) }
+mix(f: fn(u64, u64) -> u64, acc: u64, i: u64) -> (y: u64) := { y := acc + f(i, 100) }
+at50(f: fn(u64, u64) -> u64, i: u64) -> (y: u64) := { y := f(i, 50) }
+by_name(f: fn(u64, u64) -> u64, x: u64) -> (y: u64) := { y := f(bound: 9, input: x) }
+a := apply2(hash_range(_, _), cycle, 100)
+b := apply2(hash_range(_, _), cycle, n)
+c := apply2(pcg(_, seed: _), cycle, 42)
+d := by_name(hash_range(input: _, max: _ as bound), cycle)
+e := on(hash_range(_, _), cycle)
+g := fold(for i in 0..4, mix(hash_range(_, _), _, _), cycle)
+h := fold(for i in 0..3, u64_add(_, _), 0, map: at50(hash_range(_, _), _))
+s := apply2(shuffle(_, size: _), cycle, n)
+";
+    let inlined = "input cycle: u64
+extern length: u64 = 1000
+const n := length
+a := hash_range(cycle, 100)
+b := hash_range(cycle, n)
+c := pcg(cycle, seed: 42)
+d := hash_range(cycle, 9)
+e := hash_range(cycle, 100) + hash_range(cycle, 7)
+g := cycle + hash_range(0, 100) + hash_range(1, 100) + hash_range(2, 100) + hash_range(3, 100)
+h := hash_range(0, 50) + hash_range(1, 50) + hash_range(2, 50)
+s := shuffle(cycle, size: n)
+";
+    agrees_with_inlined(src, inlined, &["a", "b", "c", "d", "e", "g", "h", "s"]);
+    // The late constant is the length the host sets, the kernel
+    // initialized again.
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        k.set_input("length", Value::U64(10)).unwrap();
+        k.init().unwrap();
+        let mut by_hand = kernel(inlined, engine);
+        by_hand.set_input("length", Value::U64(10)).unwrap();
+        by_hand.init().unwrap();
+        for cycle in 0..6 {
+            let got = read(k.as_mut(), cycle, &["b", "s"]);
+            assert_eq!(got, read(by_hand.as_mut(), cycle, &["b", "s"]), "{engine}");
+            assert!(
+                got.iter().all(|v| matches!(v, Value::U64(x) if *x < 10)),
+                "{engine}: {got:?}"
+            );
+        }
+    }
+}
+
+/// What the three relaxed forms still refuse, by the exact text, on
+/// every engine: a value computed per cycle into a constant a hole left
+/// open; a `fold` that fills an open constant with a tuple's element or
+/// its accumulator; a hole on a list constant; a variadic node whose
+/// answer does not reach the variadic type's result, or whose
+/// parameters a fixed type's do not reach; and a function of no
+/// parameters against a type of some, and the reverse.
+#[test]
+fn the_relaxed_forms_refuse_what_they_cannot_take() {
+    let head = "input cycle: u64
+apply2(f: fn(u64, u64) -> u64, x: u64, k: u64) -> (y: u64) := { y := f(x, k) }
+";
+    assert_eq!(
+        refused_on_every_engine(&format!(
+            "{head}a := apply2(hash_range(_, _), cycle, cycle)\n"
+        )),
+        "line 3, col 38: hash_range: max takes a value fixed for the kernel's life; `cycle` \
+         reads the input `cycle`, which changes every cycle"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\na := fold(for i in 1..4, u64_add(_, _), 0, map: hash_range(7, _))\n"
+        ),
+        "line 2, col 6: `fold`: hash_range: max takes a value fixed for the kernel's life; its \
+         map `hash_range(7, _)` leaves it open, and the fold fills it with the element `i`, \
+         which changes every tuple (comprehension_forms.md §9.5.5)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\na := fold(for i in 1..4, hash_range(_, _), 5)\n"
+        ),
+        "line 2, col 6: `fold`: hash_range: max takes a value fixed for the kernel's life; its \
+         step `hash_range(_, _)` leaves it open, and the fold fills it with the element `i`, \
+         which changes every tuple (comprehension_forms.md §9.5.5)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\na := fold(for i in 1..4, hash_range(max: _, input: _), 5)\n"
+        ),
+        "line 2, col 6: `fold`: hash_range: max takes a value fixed for the kernel's life; its \
+         step `hash_range` leaves it open, and the fold fills it with the accumulator, which \
+         changes every tuple (comprehension_forms.md §9.5.5)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64
+ap(f: fn(u64, vec_u64) -> u64, x: u64) -> (y: u64) := { y := f(x, [2, 3]) }
+a := ap(mixed_radix(_, _), cycle)
+"
+        ),
+        "line 3, col 9: `mixed_radix(_, _)`: the hole leaves the list constant `radixes` of \
+         `mixed_radix` open, and a list constant is filled where the function is written; fill \
+         it (module_system.md §8)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64
+any(f: fn(...) -> u64, x: u64) -> (y: u64) := { y := f(\"{}\", x) }
+a := any(printf, cycle)
+"
+        ),
+        "line 2, col 54: `f` is the function parameter fn(...) -> u64 of `any`, bound to \
+         `printf`, and `printf(\"{}\", cycle)` answers a str, which does not reach u64 \
+         (module_system.md §8)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64
+two(f: fn(str, str) -> f64, a: str) -> (y: f64) := { y := f(a, a) }
+a := two(sum, \"x\")
+"
+        ),
+        "line 3, col 10: module `two`: its parameter `f` is fn(str, str) -> f64, and `sum` is \
+         fn(u64, u64) -> u64; a function argument takes the parameter's arguments in order, \
+         each widening to its open parameter's type, and answers a result that widens to the \
+         parameter's (module_system.md §8)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64
+one(f: fn(f64) -> f64, a: f64) -> (y: f64) := { y := f(a) }
+a := one(welford_init, 1.0)
+"
+        ),
+        "line 3, col 10: module `one`: its parameter `f` is fn(f64) -> f64, and \
+         `welford_init` is fn() -> {n: u64, mean: f64, m2: f64}; a function argument takes the \
+         parameter's arguments in order, each widening to its open parameter's type, and \
+         answers a result that widens to the parameter's (module_system.md §8)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64
+none(g: fn() -> f64) -> (y: f64) := { y := g() }
+a := none(f64_neg)
+"
+        ),
+        "line 3, col 11: module `none`: its parameter `g` is fn() -> f64, and `f64_neg` is \
+         fn(f64) -> f64; a function argument takes the parameter's arguments in order, each \
+         widening to its open parameter's type, and answers a result that widens to the \
+         parameter's (module_system.md §8)"
+    );
 }

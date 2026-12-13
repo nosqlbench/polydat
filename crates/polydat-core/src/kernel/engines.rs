@@ -974,23 +974,29 @@ fn enrich_eval_panic(
     enrich_panic(payload, &shown, program.context(), &inputs)
 }
 
-/// Format a `Value` into a short diagnostic string. Strings are
-/// quoted + truncated; vectors print their length not contents.
+/// Format a `Value` into a short diagnostic string, in the program's
+/// words, never a Rust form: the type's keyword and the value, `u64 20`,
+/// `f64 2.5`, `bool true`, `str "twelve"` (quoted, and cut after 40
+/// characters), `None`, and `a vec_u64` for a value of any other type,
+/// whose contents are not shown.
 pub(crate) fn format_value_for_diag(v: &Value) -> String {
     match v {
-        Value::U64(n) => format!("U64({n})"),
-        Value::F64(n) => format!("F64({n})"),
-        Value::Bool(b) => format!("Bool({b})"),
+        Value::U64(n) => format!("u64 {n}"),
+        Value::F64(n) => format!("f64 {n:?}"),
+        Value::Bool(b) => format!("bool {b}"),
         Value::Str(s) => {
             let trimmed: String = s.chars().take(40).collect();
             if s.chars().count() > 40 {
-                format!("Str({trimmed:?}…)")
+                format!("str {trimmed:?}…")
             } else {
-                format!("Str({trimmed:?})")
+                format!("str {trimmed:?}")
             }
         }
         Value::None => "None".to_string(),
-        other => format!("{:?}", other.port_type()),
+        other => match other.port_type() {
+            Some(t) => format!("a {}", t.to_keyword()),
+            None => "a value".to_string(),
+        },
     }
 }
 

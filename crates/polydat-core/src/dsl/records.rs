@@ -57,12 +57,15 @@ pub(crate) enum Shape {
 
 /// A function type resolved (type_system.md §9): its parameters' types,
 /// in order, and its result's. Each is a value or a record, never a
-/// function: functions are second class. A variadic type,
+/// function: functions are second class. `fn() -> T` has none: it
+/// takes a function of no parameters, called `f()`. A variadic type,
 /// `fn(...) -> T`, has no parameter types: it takes a function of any
-/// parameters, whose calls its own holes check.
+/// parameters, whose calls its own holes check, or a variadic library
+/// node by name, whose calls its compile checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FnType {
-    /// The parameters' types, in order; empty for a variadic type.
+    /// The parameters' types, in order; empty for a variadic type and
+    /// for `fn() -> T`.
     pub(crate) params: Vec<Shape>,
     /// Whether the type is `fn(...) -> T`.
     pub(crate) variadic: bool,
@@ -379,13 +382,6 @@ fn resolve_at(
                 .iter()
                 .map(|p| value(p, "parameter"))
                 .collect::<Result<Vec<_>, String>>()?;
-            if params.is_empty() && !variadic {
-                return Err(format!(
-                    "`{}`: a function type takes at least one parameter; a function of nothing \
-                     is a value, which a parameter of its result's type takes (type_system.md §9)",
-                    ty.to_text()
-                ));
-            }
             let result = value(result, "result")?;
             Ok(Shape::Function(FnType {
                 params,

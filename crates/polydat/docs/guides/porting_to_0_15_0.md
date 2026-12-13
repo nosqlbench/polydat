@@ -174,6 +174,7 @@ The release makes one thing true that a host builds on:
 
 | Change | Who notices | What to do |
 |---|---|---|
+| The inputs line of an evaluation failure, and of a value computed at build that fails (`a value this program computes at build could not be computed: …`), names each input in the program's words, the type's keyword and the value: `↳ inputs: [[0]=u64 6]`, `[0]=str "twelve"`, and `a vec_u64` for a value whose contents are not shown, where it showed Rust forms (`[0]=U64(6)`, `Str("twelve")`, `Some(VecU64)`) ([engines.md](../design/engines.md) §3.4) | a host or a test that matched such a message's inputs | match the new text |
 | `json_text(None)` is `None` on every engine (Rule 1), where it was `""`. So `str_eq(json_text(doc), "")` is `None` for a document that was never set, and `1` only for one that holds no text | a check that a response is empty, which passed for a response that never arrived | test for absence with `default_or`, or let the `None` propagate |
 | `body_column_i32(body, column)` is `None` for a `None` body, for a body that is not JSON or holds no rows, and for a row set with a row whose `column` is absent, `null`, or not an integer in the i32 range. It was `[]` for the first three, and the row was dropped for the last, so `vec_set_eq_i32(body_column_i32(body, "id"), expected)` was `1` against an empty `expected` for a response that never arrived. A number with a fraction or out of range is no longer read as the nearest i32. An empty row set is still `[]` | a recall or set check over a column, which now reads `None` for missing data | handle the `None`; a fallback is `default_or` |
 | `vec_at_i8`, `vec_at_i16`, `vec_at_i32`, `vec_at_i64`, `vec_at_f16`, `vec_at_f32` and `vec_at_f64` past the end are `None`, where they were `0` or `0.0`; `vec_min_i32`, `vec_min_i64`, `vec_max_i32` and `vec_max_i64` of an empty list are `None`, where they were `0`. A count of nothing is still a real 0: `vec_len_*`, `vec_count_below_*`, `vec_intersect_count_*`, and `vec_position_*` (the length, past the end) are unchanged | a program that read `0` as "no element" | `default_or(vec_at_i32(v, i), d)` for a fallback, or compare `i` with `vec_len_i32(v)` first |
@@ -559,6 +560,34 @@ The release makes one thing true that a host builds on:
   may declare no parameters (`welford_init() -> (w: Welford) := { … }`),
   and a body inside a module, a tile's projection body included, may
   call one of the module's function parameters.
+- **Variadic nodes, functions of no parameters, and open constants as
+  function arguments** ([module_system.md](../design/module_system.md)
+  §8, [type_system.md](../design/type_system.md) §9,
+  [polydat_grammar.md](../design/polydat_grammar.md) §8.2, §15.2). Three
+  refusals of the function parameters above are lifted, on every engine.
+  A variadic library node is a function: by name it takes the shape of
+  the type it is passed to, so `two(sum, v, 2.0)` under `fn(f64, f64) ->
+  f64` is `sum(v, 2.0)`, each of the type's parameters reaching the
+  node's, and under `fn(...) -> T` a call of it is the node's call with
+  the body's arguments, its answer checked against `T` there
+  (`label(printf, x)` calling `f("{}-{}", x, x + 1)`); with holes,
+  `sum(_, _)`, it is a function of its holes, and passed on from
+  `fn(...) -> T` to a fixed type, a `fold`'s step included, it takes that
+  type's shape. `fn() -> T` is a function type: it takes a module of no
+  parameters (`welford_init`) or a node with no wire (`thread_id`) by
+  name, called `g()`. A hole may leave a node's constant open,
+  `hash_range(_, _)` being `fn(u64, u64) -> u64`: a call of the function
+  passes the constant, which is known when the program is built or fixed
+  when the kernel is initialized, as any constant's is, and a value
+  computed per cycle is refused where the function is applied, in the
+  constant's words (``hash_range: max takes a value fixed for the
+  kernel's life; `cycle` reads the input `cycle`, which changes every
+  cycle``); so is a `fold` filling one with a tuple's element or its
+  accumulator, and a hole on a list constant. The refusals ``a function
+  type takes at least one parameter``, ``takes any number of arguments,
+  so it has no one shape`` and ``the hole leaves the constant `max` of
+  `hash_range` open, and a constant is fixed when the program is built``
+  are gone.
 - **`fold` over a comprehension**
   ([comprehension_forms.md](../design/comprehension_forms.md) §9.5.5,
   [for_traversal.md](../design/for_traversal.md) §3.7,

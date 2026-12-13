@@ -480,22 +480,41 @@ of one declared with `type`. It takes a function **when the program is
 built**, one of:
 
 1. a formal module, by name: `welford_step`;
-2. a library node by name, with no constant left open: `f64_add`,
-   `f64_neg`; its parameters are its wire parameters, and a node with an
-   optional constant takes its default;
+2. a library node by name: `f64_add`, `f64_neg`; its parameters are its
+   wire parameters, and a node with an optional constant takes its
+   default. A **variadic** node (`sum`, `max`, `printf`) by name takes
+   the shape of the type it is passed to: under `fn(T1, …, Tn) -> R` it
+   is the function of its first n arguments, in order, each `Ti`
+   reaching the node's parameter it fills, so `sum` under `fn(f64, f64)
+   -> f64` is `sum(_, _)`; under `fn(...) -> R` it is the function of
+   any arguments (§8.1);
 3. a **partial application**: a call that leaves each open parameter as
    the hole `_` ([polydat_grammar.md §8.2](polydat_grammar.md#sec-holes)),
    by name (`scale(k: 1.5, x: _)`) or by position (`scale(1.5, _)`). It
    is a function of its holes, in the order they are written. Its filled
    arguments are expressions of the calling scope, wires included,
-   evaluated there as a module's arguments are; a library node's
-   constant is filled, never left open (`hash_range(_, 100)` is
-   `fn(u64) -> u64`). It takes what the constant takes in a call: a
+   evaluated there as a module's arguments are. A library node's
+   constant filled there takes what the constant takes in a call: a
    value known when the program is built, or, for a state constant, one
    fixed when the kernel is initialized
    ([polydat_grammar.md §8](polydat_grammar.md)), so
    `shuffle(_, size: n)` over `const n := length` is the permutation of
-   the length the host sets.
+   the length the host sets. A hole may leave a constant open:
+   `hash_range(_, 100)` is `fn(u64) -> u64`, and `hash_range(_, _)` is
+   `fn(u64, u64) -> u64`, its second parameter of the constant's type.
+   The node is typed with a placeholder for it, and each call of the
+   function passes the constant, which the call's compile takes or
+   refuses as any constant: known at build or fixed at initialization,
+   and a value computed per cycle is refused where the function is
+   applied, in the constant's words. A hole on a repeating parameter of
+   a variadic node is named by the parameter and its place among the
+   repeats (`values_1`, `values_2`).
+
+A **function of no parameters**, a module that declares none
+(`welford_init`) or a library node with no wire (`thread_id`), is passed
+by name to a parameter of the type `fn() -> T`, and the body calls it
+`g()`. A call with no hole is a value everywhere, so it is only ever
+passed by name.
 
 A hole may rename its parameter: `lo: _ as extrema`. The partial
 function's parameter is then called `extrema` wherever the function is
@@ -549,6 +568,41 @@ perm := apply(shuffle(_, size: n), cycle)
 pair := both(hash, cycle)
 ```
 
+A variadic node by name, to a type of fixed parameters and to the
+variadic type, a function of no parameters, and a constant a hole leaves
+open, filled by a literal and by a value fixed at initialization:
+
+```polydat compile
+input cycle: u64
+extern length: u64 = 1000
+const n := length
+two(f: fn(f64, f64) -> f64, a: f64, b: f64) -> (y: f64) := {
+    y := f(a, b)
+}
+label(f: fn(...) -> str, x: u64) -> (s: str) := {
+    s := f("{}-{}", x, x + 1)
+}
+scaled(g: fn() -> f64, x: f64) -> (y: f64) := {
+    y := g() * x
+}
+bounded(f: fn(u64, u64) -> u64, x: u64, k: u64) -> (y: u64) := {
+    y := f(x, k)
+}
+half() -> (h: f64) := {
+    h := 0.5
+}
+v := cycle as f64
+s := two(sum, v, 2.0)
+l := label(printf, cycle)
+h := scaled(half, v)
+b := bounded(hash_range(_, _), cycle, 100)
+p := bounded(shuffle(_, size: _), cycle, n)
+```
+
+`s` is `sum(v, 2.0)`, `l` is `printf("{}-{}", cycle, cycle + 1)`, `h` is
+`0.5 * v`, `b` is `hash_range(cycle, 100)` and `p` is `shuffle(cycle,
+size: n)`, the permutation of the length the host sets.
+
 **Substitution at build.** A function parameter is not a value at run
 time. Inlining a module that takes one binds the parameter to its
 argument, and each call of the parameter in the body is the call of the
@@ -565,7 +619,8 @@ written out by hand answers.
 open parameters, in order, then its result, against the parameter's
 type, each parameter type reaching its open parameter's and the
 argument's result reaching the type's by the widening relation
-(type_system.md §9). A mismatch is refused, naming both: ``module
+(type_system.md §9). An answer known only where the function is
+called (§8.1) is checked at each call. A mismatch is refused, naming both: ``module
 `twice`: its parameter `f` is fn(f64) -> f64, and `scale` is fn(f64,
 f64) -> f64``. A value where a function is taken is refused, and so is
 a call with no hole: a call with no hole is an ordinary call everywhere,
@@ -590,8 +645,12 @@ These are refused when the program is built:
 | the same in a tile's hole, branch or projection body, where the argument reads only names of the module's scope | ``line 6, col 20: `f` is the function parameter fn(f64) -> f64 of `show`, and its parameter `input` takes `"a"`, a str, which does not reach f64`` |
 | a `fold` whose tuple's element, accumulator or map's answer does not reach the declared type of the function parameter it passes them to | ``line 3, col 10: `fold`: its map: `f` is the function parameter fn(str) -> f64 of `total`, passed `g`, and its parameter `x` takes the element `i`, a u64, which does not reach str`` |
 | recursion through a function parameter | ``module `walk` (line 3) reaches itself through a function argument: `walk` → `walk` (as a function); a function argument is inlined where its parameter is called, so recursion through function parameters has no end, as a module's through its calls has none`` |
-| a hole on a node's constant, or on a module's function parameter | ``the hole leaves the constant `max` of `hash_range` open, and a constant is fixed when the program is built; fill it`` |
-| a variadic node by name, or a compatibility module | ``takes any number of arguments, so it has no one shape``; ``has no typed signature`` |
+| a call that passes a value computed per cycle where a hole left a node's constant open | the constant's own refusal, where the call passes it: ``hash_range: max takes a value fixed for the kernel's life; `cycle` reads the input `cycle`, which changes every cycle`` |
+| a `fold` that fills an open constant with a tuple's element or its accumulator | ``hash_range: max takes a value fixed for the kernel's life; its map `hash_range(7, _)` leaves it open, and the fold fills it with the element `i`, which changes every tuple`` |
+| a hole on a node's list constant | ``the hole leaves the list constant `radixes` of `mixed_radix` open, and a list constant is filled where the function is written; fill it`` |
+| a hole on a module's function parameter | ``the hole leaves the function parameter `f` of `twice` (fn(f64) -> f64) open; a function argument's parameters are values, so fill it`` |
+| a variadic node whose answer does not reach the variadic type's result | ``line 2, col 54: `f` is the function parameter fn(...) -> u64 of `any`, bound to `printf`, and `printf("{}", cycle)` answers a str, which does not reach u64`` |
+| a compatibility module | ``has no typed signature`` |
 
 The compiler's words for each, in full, over the modules of the first
 example (`twice`, `scale`, `v`), `apply(f: fn(u64) -> u64, x: u64)`,
@@ -609,8 +668,10 @@ mk(x: f64) -> (y: fn(f64) -> f64) := { y := x }   # module 'mk' (line …): outp
 y := f(x, x)                                # (in `twice`, called as `twice(half, 1.0)`) `f` takes 1 argument (`x`), and got 2; `f` is the function parameter fn(f64) -> f64 of `twice` (module_system.md §8)
 y := f("text")                              # (in `twice`, called as `twice(f64_neg, 1.0)`) `f` is the function parameter fn(f64) -> f64 of `twice`, and its parameter `input` takes `"text"`, a str, which does not reach f64 (module_system.md §8)
 walk(x: u64) -> (y: u64) := { y := apply(walk, x) }   # (called as `walk(cycle)`) module `walk` (line …) reaches itself through a function argument: `walk` → `walk` (as a function); a function argument is inlined where its parameter is called, so recursion through function parameters has no end, as a module's through its calls has none (module_system.md §8)
-a := apply(hash_range(cycle, _), cycle)     # `hash_range(cycle, _)`: the hole leaves the constant `max` of `hash_range` open, and a constant is fixed when the program is built; fill it (module_system.md §8)
-a := apply(sum(_), cycle)                   # `sum(_)`: `sum` takes any number of arguments, so it has no one shape, and a function argument has one; write a module that calls it with the arguments the function takes (module_system.md §8)
+a := apply(hash_range(cycle, _), cycle)     # hash_range: max takes a value fixed for the kernel's life; `cycle` reads the input `cycle`, which changes every cycle
+a := fold(for i in 1..4, u64_add(_, _), 0, map: hash_range(7, _))   # `fold`: hash_range: max takes a value fixed for the kernel's life; its map `hash_range(7, _)` leaves it open, and the fold fills it with the element `i`, which changes every tuple (comprehension_forms.md §9.5.5)
+a := ap(mixed_radix(_, _), cycle)           # (with `ap(f: fn(u64, vec_u64) -> u64, x: u64)`) `mixed_radix(_, _)`: the hole leaves the list constant `radixes` of `mixed_radix` open, and a list constant is filled where the function is written; fill it (module_system.md §8)
+a := none(f64_neg)                          # (with `none(g: fn() -> f64)`) module `none`: its parameter `g` is fn() -> f64, and `f64_neg` is fn(f64) -> f64; a function argument takes the parameter's arguments in order, each widening to its open parameter's type, and answers a result that widens to the parameter's (module_system.md §8)
 y := apply(shuffle(_, size: cycle), cycle)  # shuffle: size takes a value fixed for the kernel's life; `cycle` reads the input `cycle`, which changes every cycle
 ```
 
@@ -623,7 +684,15 @@ it.
 `fn(...) -> T` is the variadic function type: a parameter of it takes a
 function of any open parameters whose result reaches `T`, and the body
 calls it with the arguments its holes take, which the function's callee
-checks, or passes it on. A parameter of the comprehension type `for`
+checks, or passes it on. A variadic node by name is the function of any
+arguments there: a call of it is the node's call with the body's
+arguments, constants included (`f("{}-{}", x, y)` is `printf("{}-{}",
+x, y)`), and its answer, known only where it is called, reaches `T` or
+is refused there. So is a partial application of an overloaded node
+(`sum(_, _)`) whose holes the type leaves untyped: each call builds the
+form of its arguments. Either, passed on to a parameter of a type of
+fixed parameters, or to a `fold`'s step or map, takes that type's
+shape. A parameter of the comprehension type `for`
 takes, when the program is built, a `for` expression or the name of a
 producer, and the body uses the parameter where a comprehension goes: as
 a `fold`'s source ([comprehension_forms.md](comprehension_forms.md)
@@ -721,9 +790,13 @@ refused, since the node has no wire for it (``line 6, col 53:
 fn(vec_f64) -> f64, and `scaled_sum(_, to_f64(cycle))` fills a parameter
 with a value computed per cycle; the function is compiled with the
 program, so its filled arguments are constants (module_system.md
-§8)``). A function whose shape does not fit is refused naming both
-types, and a function type whose parameters or result are not values
-is refused where the node is called:
+§8)``). The node fills each open parameter with a value it computes,
+so a function that leaves a constant open is refused, naming the
+constant (``<node>: <constant> takes a value fixed for the kernel's
+life; `<function>` leaves it open, and `<the node called>` fills it with
+a value it computes on each call``). A function whose shape does not
+fit is refused naming both types, and a function type whose parameters
+or result are not values is refused where the node is called:
 
 ```text
 p := stability_profile(xs, [8], buckets: 2, reducer: scaled_sum(_, to_f64(cycle)), min_samples: 2)   # `stability_profile`: its parameter `reducer` takes the function type fn(vec_f64) -> f64, and `scaled_sum(_, to_f64(cycle))` fills a parameter with a value computed per cycle; the function is compiled with the program, so its filled arguments are constants (module_system.md §8)

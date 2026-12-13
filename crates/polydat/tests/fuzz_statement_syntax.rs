@@ -18,8 +18,11 @@
 //!   `fn(...) -> T`, a module and a library node passed by name,
 //!   partial application with holes by name and by position, hole
 //!   aliases `_ as name`, a `type` alias of a function type, a function
-//!   passed on, a function answering a record, and a hole over a
-//!   node's wire beside its filled constant;
+//!   passed on, a function answering a record, a hole over a node's
+//!   wire beside its filled constant, a variadic node by name (to a
+//!   fixed type and to `fn(...) -> T`, passed on) and with holes, a
+//!   function of no parameters (`fn() -> T`), and a hole on a node's
+//!   constant filled by a literal, a late constant and a fold's step;
 //! - [`FOLDS`]: `fold(source, step, init [, map: f])` with a user step
 //!   and a library one, over a `for` expression, a producer and a
 //!   product, a record accumulator, `None` skipped, elements filled by
@@ -50,7 +53,8 @@
 //!   ([`engines`]); each answers the same output names and the same
 //!   values over five cycles, the traversals' included. Pure native
 //!   carries no `None`, so it is held to the oracle where no value is
-//!   `None`, and skipped where one is. No record member a host sees
+//!   `None`, and skipped where one is, or where a `None` no output
+//!   shows stops it in the words of engines.md §3.3. No record member a host sees
 //!   belongs to a record the compiler named for a nested value
 //!   (`k__anon_2.sum`).
 //! - **Written out.** Where a form has a hand-inlined equivalent
@@ -60,7 +64,10 @@
 //!   ([`REFUSALS`]: a hole outside a function position, a duplicate
 //!   hole, an unknown member, a record used as a scalar, a list read
 //!   from an extern a host may set, a per-cycle value into a constant
-//!   parameter, and the
+//!   parameter or a constant a hole left open, a fold filling an open
+//!   constant, a hole on a list constant, a variadic node's answer
+//!   that does not reach its type's, a function of no parameters
+//!   against one of some, and the
 //!   other refusals of the new forms), appended to the program, is
 //!   refused by every engine with the same sentence, which holds the
 //!   refusal's text, never names an internal node (`__`) and never
@@ -288,6 +295,44 @@ const FUNCTIONS: &[Form] = &[
         "f_ap(f: fn(u64) -> u64, x: u64) -> (y: u64) := { y := f(x) }\nf_o := f_ap(hash_range(_, 100), @X@)\n",
         "f_o := hash_range(@X@, 100)\n",
         &["f_o"],
+    ),
+    inlined(
+        "a variadic node by name, to a fixed type and to `fn(...) -> T`, and with holes",
+        "f_two(f: fn(f64, f64) -> f64, a: f64, b: f64) -> (y: f64) := { y := f(a, b) }\n\
+         f_any(f: fn(...) -> f64, a: f64) -> (y: f64) := { y := f(a, 1.5, a) }\n\
+         f_fmt(f: fn(...) -> str, x: u64) -> (s: str) := { s := f(\"{}:{}\", x, @N@) }\n\
+         f_on(g: fn(...) -> f64, a: f64) -> (y: f64) := { y := f_two(g, a, 0.5) }\n\
+         f_o := f_two(sum, f_v, 2.0) + f_any(max, f_v) + f_two(min(_, _), f_v, 0.5) + f_on(sum, f_v)\n\
+         f_s := f_fmt(printf, @X@)\n",
+        "f_o := sum(f_v, 2.0) + max(f_v, 1.5, f_v) + min(f_v, 0.5) + sum(f_v, 0.5)\n\
+         f_s := printf(\"{}:{}\", @X@, @N@)\n",
+        &["f_o", "f_s"],
+    ),
+    inlined(
+        "a function of no parameters, a module and `welford_init`",
+        "type FMake := fn() -> f64\n\
+         f_call(g: FMake, x: f64) -> (y: f64) := { y := g() * x }\n\
+         f_c() -> (c: f64) := { c := 2.5 }\n\
+         f_w(g: fn() -> Welford, x: f64) -> (m: f64) := { m := welford_step(g(), x).mean }\n\
+         f_o := f_call(f_c, f_v)\n\
+         f_m := f_w(welford_init, f_v)\n",
+        "f_o := 2.5 * f_v\nf_m := f_v\n",
+        &["f_o", "f_m"],
+    ),
+    inlined(
+        "a hole on a node's constant, filled by a literal, a late constant and a fold's step",
+        "extern f_len: u64 = 50\nconst f_n := f_len\n\
+         f_ap2(f: fn(u64, u64) -> u64, x: u64, k: u64) -> (y: u64) := { y := f(x, k) }\n\
+         f_mixk(f: fn(u64, u64) -> u64, acc: u64, i: u64) -> (y: u64) := { y := acc + f(i, 100) }\n\
+         f_o := f_ap2(hash_range(_, _), @X@, 1@N@)\n\
+         f_l := f_ap2(hash_range(_, _), @X@, f_n)\n\
+         f_g := fold(for i in 0..@N@, f_mixk(hash_range(_, _), _, _), @X@)\n",
+        "extern f_len: u64 = 50\nconst f_n := f_len\n\
+         f_hm(acc: u64, i: u64) -> (y: u64) := { y := acc + hash_range(i, 100) }\n\
+         f_o := hash_range(@X@, 1@N@)\n\
+         f_l := hash_range(@X@, f_n)\n\
+         f_g := fold(for i in 0..@N@, f_hm, @X@)\n",
+        &["f_o", "f_l", "f_g"],
     ),
     form(
         "a variadic function type over a reducer",
@@ -633,6 +678,26 @@ const REFUSALS: &[(&str, &str)] = &[
     (
         "rf_a := stability_profile([1.0, 2.0], [2], \"bogus\")\n",
         "unknown unit",
+    ),
+    (
+        "rf_ap2(f: fn(u64, u64) -> u64, x: u64) -> (y: u64) := { y := f(x, x) }\nrf_a := rf_ap2(hash_range(_, _), cycle)\n",
+        "hash_range: max takes a value fixed for the kernel's life; `cycle` reads the input `cycle`, which changes every cycle",
+    ),
+    (
+        "rf_a := fold(for i in 1..4, u64_add(_, _), 0, map: hash_range(7, _))\n",
+        "its map `hash_range(7, _)` leaves it open, and the fold fills it with the element `i`, which changes every tuple",
+    ),
+    (
+        "rf_ap(f: fn(u64, vec_u64) -> u64, x: u64) -> (y: u64) := { y := f(x, [2, 3]) }\nrf_a := rf_ap(mixed_radix(_, _), cycle)\n",
+        "the hole leaves the list constant `radixes` of `mixed_radix` open",
+    ),
+    (
+        "rf_any(f: fn(...) -> u64, x: u64) -> (y: u64) := { y := f(\"{}\", x) }\nrf_a := rf_any(printf, cycle)\n",
+        "bound to `printf`, and `printf(\"{}\", cycle)` answers a str, which does not reach u64",
+    ),
+    (
+        "rf_none(g: fn() -> f64) -> (y: f64) := { y := g() }\nrf_a := rf_none(f64_neg)\n",
+        "its parameter `g` is fn() -> f64, and `f64_neg` is fn(f64) -> f64",
     ),
 ];
 
@@ -1039,6 +1104,12 @@ fn check_builds(source: &str, sweep: bool) -> (Checked, Option<Run>) {
             Ok(Err(e)) => checked.failures.push(format!(
                 "{engine} refused a program the oracle built: {e}\n  source:\n{source}"
             )),
+            // A `None` no output shows (`has_value(vec_at(…))`) still
+            // stops pure native, in the words engines.md §3.3 gives, as
+            // the other superfuzzers accept.
+            Err(p)
+                if matches!(engine, Engine::PureNative(_))
+                    && p.contains("cannot carry a `None`") => {}
             Err(p) => checked.failures.push(format!(
                 "{engine} panicked on a program the oracle built: {p}\n  source:\n{source}"
             )),

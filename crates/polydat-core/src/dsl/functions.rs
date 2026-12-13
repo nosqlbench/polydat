@@ -14,6 +14,12 @@
 //! call does. Nothing is dispatched at run time, so a function argument
 //! runs where its body would, native code included.
 //!
+//! A variadic library node is a function too, which takes the shape of
+//! the type it is passed to, or, under `fn(...) -> T`, any arguments; a
+//! function of no parameters is passed by name to `fn() -> T`; and a
+//! hole may leave a node's constant open, the constant then passed by
+//! each call of the function.
+//!
 //! What this module holds:
 //!
 //! - [`FnArg`]: a function argument resolved: its callee, its arguments
@@ -47,11 +53,22 @@ pub(crate) struct FnArg {
     pub(crate) args: Vec<Arg>,
     /// The open parameters, in the order their holes are written.
     pub(crate) open: Vec<OpenParam>,
-    /// What the callee answers.
+    /// What the callee answers; `dyn` for a function whose answer is
+    /// known only where it is called ([`Self::answers_per_call`]).
     pub(crate) result: Shape,
     /// The function as a refusal shows it: the callee's name for a
     /// function by name, the call for a partial application.
     pub(crate) text: String,
+    /// Whether this is a variadic library node passed by name to a
+    /// parameter of the variadic type `fn(...) -> T`: such a function
+    /// takes any number of arguments, so it has no open parameters and
+    /// no result of its own. A call of it is the node's call with the
+    /// call's arguments, its answer checked against `T` there; passed on
+    /// to a type of fixed parameters, it takes that type's shape
+    /// ([`Compiler::fixed_shape`]).
+    pub(crate) variadic: bool,
+    /// Where the function is written.
+    pub(crate) span: Span,
 }
 
 /// One open parameter of a [`FnArg`]: a hole.
@@ -64,18 +81,89 @@ pub(crate) struct OpenParam {
     pub(crate) shape: Shape,
     /// The hole's index among [`FnArg::args`].
     pub(crate) arg: usize,
+    /// For a hole on a library node's constant parameter, the
+    /// parameter's name: the value a call of the function passes there
+    /// is the constant the node is built with, so it is known when the
+    /// program is built or fixed when the kernel is initialized, as any
+    /// constant's is. `None` for a hole on a wire or a module's
+    /// parameter.
+    pub(crate) constant: Option<String>,
 }
 
 impl FnArg {
-    /// The function's own type: its open parameters' and its result's.
+    /// The function's own type: its open parameters' and its result's,
+    /// `fn(...) -> dyn` for a variadic node by name.
     fn shape_text(&self) -> String {
         FnType {
             params: self.open.iter().map(|o| o.shape.clone()).collect(),
-            variadic: false,
+            variadic: self.variadic,
             result: Box::new(self.result.clone()),
         }
         .to_text()
     }
+
+    /// Whether the function's answer is known only where it is called:
+    /// a variadic node by name, and an overloaded node (`sum`, `max`)
+    /// with a hole that a variadic type leaves untyped, whose call builds
+    /// the form of the call's arguments.
+    pub(crate) fn answers_per_call(&self) -> bool {
+        self.result == Shape::Value(PortType::Dyn)
+    }
+
+    /// Whether the function fits the function type `declared`
+    /// (module_system.md §8): a variadic node by name fits only a
+    /// variadic type, and any other function has the type's number of
+    /// open parameters, or any number for a variadic type, each of the
+    /// type's parameter types reaching its open parameter's, and a
+    /// result that reaches the type's, or one checked where it is
+    /// called.
+    fn fits(&self, declared: &FnType) -> bool {
+        if self.variadic {
+            return declared.variadic;
+        }
+        (declared.variadic || self.open.len() == declared.params.len())
+            && declared
+                .params
+                .iter()
+                .zip(&self.open)
+                .all(|(given, open)| given.reaches(&open.shape))
+            && (self.answers_per_call() || self.result.reaches(&declared.result))
+    }
+
+    /// The first open parameter that is a library node's constant, as
+    /// `(constant, open parameter)`.
+    fn open_constant(&self) -> Option<(&str, &OpenParam)> {
+        self.open
+            .iter()
+            .find_map(|o| o.constant.as_deref().map(|c| (c, o)))
+    }
+}
+
+/// The name of the one argument of the canonical call of a function by
+/// name that has no wire to leave open, a variadic library node or a
+/// function of no parameters ([`Compiler::function_by_name`]): a hole
+/// under a name no program can write, which makes the call a function
+/// that [`Compiler::partial_application`] gives the shape of the type
+/// that takes it.
+const BY_NAME: &str = "...";
+
+/// The canonical call of the function named `name` that has no wire to
+/// leave open: one hole, named [`BY_NAME`].
+fn by_name_call(name: &str, span: Span) -> CallExpr {
+    CallExpr {
+        func: name.to_string(),
+        args: vec![Arg::Named(
+            BY_NAME.to_string(),
+            Expr::Hole { alias: None, span },
+        )],
+        span,
+    }
+}
+
+/// Whether `call` is the canonical call of a function by name with no
+/// wire to leave open ([`by_name_call`]).
+fn is_by_name(call: &CallExpr) -> bool {
+    matches!(call.args.as_slice(), [Arg::Named(n, Expr::Hole { alias: None, .. })] if n == BY_NAME)
 }
 
 /// A function parameter of a module being inlined, bound to the function
@@ -161,9 +249,10 @@ impl Compiler {
     /// output the result, and its filled arguments the constants they
     /// are when the program is built. Refused, each naming the node, the
     /// parameter and its type: a function whose shape does not fit the
-    /// type, a filled argument computed per cycle, which a library node
-    /// has no wire for, and a function type whose parameters or result
-    /// are not values.
+    /// type, one that leaves a node's constant open, which the node would
+    /// fill with a value it computes, a filled argument computed per
+    /// cycle, which a library node has no wire for, and a function type
+    /// whose parameters or result are not values.
     pub(super) fn node_function_argument(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -210,23 +299,28 @@ impl Compiler {
         };
         let fun = match (fun, expr) {
             (Some(call), _) => self.partial_application(asm, &declared, &call)?,
-            (None, Expr::Ident(name, _)) => self.functions[name].fun.clone(),
+            (None, Expr::Ident(name, _)) => {
+                let bound = self.functions[name].fun.clone();
+                self.fixed_shape(asm, &declared, bound)?
+            }
             (None, _) => unreachable!("a function by name or a partial application"),
         };
-        let fits = (declared.variadic || fun.open.len() == declared.params.len())
-            && declared
-                .params
-                .iter()
-                .zip(&fun.open)
-                .all(|(given, open)| given.reaches(&open.shape))
-            && fun.result.reaches(&declared.result);
-        if !fits {
+        if !fun.fits(&declared) {
             return Err(refuse(format!(
                 "`{}` is {}; a function argument takes the parameter's arguments in order, each \
                  widening to its open parameter's type, and answers a result that widens to the \
                  parameter's",
                 fun.text,
                 fun.shape_text()
+            )));
+        }
+        // The node fills every open parameter with a value it computes,
+        // which no constant takes.
+        if let Some((constant, _)) = fun.open_constant() {
+            return Err(refuse(format!(
+                "{}: {constant} takes a value fixed for the kernel's life; `{}` leaves it open, \
+                 and `{func}` fills it with a value it computes on each call",
+                fun.callee, fun.text
             )));
         }
         let value_of = |shape: &Shape, role: &str| match shape {
@@ -330,7 +424,9 @@ impl Compiler {
     /// enclosing inlining passed on by name, or a call with holes: a
     /// partial application, or a module or library node by name, which
     /// [`Self::canonical_function_args`] writes as a call with a hole
-    /// for each parameter. Anything else is a value, and refused.
+    /// for each parameter. A function parameter passed on takes
+    /// `declared`'s shape ([`Self::fixed_shape`]). Anything else is a
+    /// value, and refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn function_argument(
         &mut self,
@@ -346,7 +442,10 @@ impl Compiler {
             s => s,
         };
         let fun = match expr {
-            Expr::Ident(name, _) if self.is_function(name) => self.functions[name].fun.clone(),
+            Expr::Ident(name, _) if self.is_function(name) => {
+                let bound = self.functions[name].fun.clone();
+                self.fixed_shape(asm, declared, bound)?
+            }
             Expr::Call(call) if has_hole(call) => self.partial_application(asm, declared, call)?,
             other => {
                 let what = match other {
@@ -371,14 +470,7 @@ impl Compiler {
         // A variadic type, `fn(...) -> T`, takes a function of any
         // parameters: its body's calls are checked by the function's own
         // holes.
-        let fits = (declared.variadic || fun.open.len() == declared.params.len())
-            && declared
-                .params
-                .iter()
-                .zip(&fun.open)
-                .all(|(given, open)| given.reaches(&open.shape))
-            && fun.result.reaches(&declared.result);
-        if !fits {
+        if !fun.fits(declared) {
             return Err(format!(
                 "line {}, col {}: module `{module}`: its parameter `{param}` is {}, and `{}` is {}; \
                  a function argument takes the parameter's arguments in order, each widening to \
@@ -394,13 +486,63 @@ impl Compiler {
         Ok(fun)
     }
 
+    /// `fun` in the shape of `declared` (module_system.md §8): a function
+    /// whose answer is known only where it is called
+    /// ([`FnArg::answers_per_call`]), bound to a parameter of the type
+    /// `fn(...) -> T` and passed on to a type of fixed parameters, is
+    /// resolved again against that type, which types its holes: a
+    /// variadic node by name is the function of the type's parameters,
+    /// and a partial application of an overloaded node builds the form
+    /// of the type's parameters. Any other function is itself.
+    pub(super) fn fixed_shape(
+        &mut self,
+        asm: &PolydatAssembler,
+        declared: &FnType,
+        fun: FnArg,
+    ) -> Result<FnArg, String> {
+        if declared.variadic || !fun.answers_per_call() {
+            return Ok(fun);
+        }
+        let call = if fun.variadic {
+            by_name_call(&fun.callee, fun.span)
+        } else {
+            CallExpr {
+                func: fun.callee.clone(),
+                args: fun.args.clone(),
+                span: fun.span,
+            }
+        };
+        let resolved = self.partial_application(asm, declared, &call)?;
+        Ok(FnArg {
+            text: fun.text,
+            ..resolved
+        })
+    }
+
     /// The function a call with holes is (module_system.md §8): its
     /// callee, a formal module or a library node; its open parameters,
     /// one per hole in the order written, each named by its alias or its
-    /// parameter; and its result. Refused: a hole whose alias is a type,
-    /// two holes of one name, a hole on a parameter that is itself a
-    /// function or a library node's constant, a callee that is no formal
-    /// module or library node, and a variadic node.
+    /// parameter; and its result.
+    ///
+    /// A hole on a library node's constant parameter leaves it open: the
+    /// function's parameter is of the constant's type, the node is typed
+    /// with a placeholder for it, and a call of the function passes the
+    /// constant there, which its compile takes or refuses as any call's
+    /// constant. A hole on a repeating parameter of a variadic node is
+    /// named by the parameter and its place among the repeats,
+    /// `values_1`, `values_2`.
+    ///
+    /// The canonical call of a function by name with no wire to leave
+    /// open ([`by_name_call`]) takes `declared`'s shape: a function of no
+    /// parameters is itself; a variadic node is the function of
+    /// `declared`'s parameters, its first arguments in order, each
+    /// declared type reaching the node's parameter it fills, or, for the
+    /// type `fn(...) -> T`, the function of any arguments
+    /// ([`FnArg::variadic`]).
+    ///
+    /// Refused: a hole whose alias is a type, two holes of one name, a
+    /// hole on a parameter that is itself a function or on a node's list
+    /// constant, and a callee that is no formal module or library node.
     pub(super) fn partial_application(
         &mut self,
         asm: &PolydatAssembler,
@@ -408,17 +550,56 @@ impl Compiler {
         call: &CallExpr,
     ) -> Result<FnArg, String> {
         let text = function_text(call);
+        let found = super::registry::lookup(&call.func);
+        let node = found.filter(|_| !self.has_known_module(&call.func));
+        let expanded;
+        let call = if is_by_name(call) {
+            let variadic_node = node.is_some_and(|sig| sig.is_variadic());
+            if variadic_node && declared.variadic {
+                return Ok(FnArg {
+                    callee: call.func.clone(),
+                    args: Vec::new(),
+                    open: Vec::new(),
+                    result: Shape::Value(PortType::Dyn),
+                    text,
+                    variadic: true,
+                    span: call.span,
+                });
+            }
+            let holes = if variadic_node {
+                declared.params.len()
+            } else {
+                0
+            };
+            expanded = CallExpr {
+                func: call.func.clone(),
+                args: (0..holes)
+                    .map(|_| {
+                        Arg::Positional(Expr::Hole {
+                            alias: None,
+                            span: call.span,
+                        })
+                    })
+                    .collect(),
+                span: call.span,
+            };
+            &expanded
+        } else {
+            call
+        };
         let at = |what: String| {
             format!(
                 "line {}, col {}: `{text}`: {what} (module_system.md §8)",
                 call.span.line, call.span.col
             )
         };
-        let found = super::registry::lookup(&call.func);
-        let node = found.filter(|_| !self.has_known_module(&call.func));
         let mut names: Vec<(String, Span)> = Vec::new();
         let mut open: Vec<OpenParam> = Vec::new();
-        let mut hole_name = |arg: usize, param: &str, shape: Shape| -> Result<(), String> {
+        let mut hole_name = |arg: usize,
+                             param: &str,
+                             shape: Shape,
+                             constant: Option<String>|
+         -> Result<(), String> {
             let Expr::Hole { alias, span } = arg_expr(&call.args[arg]) else {
                 return Ok(());
             };
@@ -431,7 +612,12 @@ impl Compiler {
                 )));
             }
             names.push((name.clone(), *span));
-            open.push(OpenParam { name, shape, arg });
+            open.push(OpenParam {
+                name,
+                shape,
+                arg,
+                constant,
+            });
             Ok(())
         };
         for a in &call.args {
@@ -465,14 +651,6 @@ impl Compiler {
                 .collect()
         };
         if let Some(sig) = node {
-            if sig.is_variadic() {
-                return Err(at(format!(
-                    "`{}` takes any number of arguments, so it has no one shape, and a function \
-                     argument has one; write a module that calls it with the arguments the \
-                     function takes",
-                    call.func
-                )));
-            }
             let params: Vec<super::call_args::Param<'_>> = sig
                 .params
                 .iter()
@@ -487,47 +665,120 @@ impl Compiler {
                 })
                 .collect();
             let matched = super::call_args::match_args(
-                &call.func, call.span, &params, false, false, &call.args,
+                &call.func,
+                call.span,
+                &params,
+                sig.is_variadic(),
+                false,
+                &call.args,
             )?;
             let hole_params = holes(&matched);
+            // Past the declared parameters a variadic signature repeats
+            // its last one, or its group (`Arity`), as a call's
+            // arguments do (`place_call`).
+            let group: &[crate::ast::SlotType] = match sig.arity {
+                super::registry::Arity::VariadicGroup { group, .. } => group,
+                _ => &[],
+            };
+            let repeats_from = match sig.arity {
+                super::registry::Arity::Fixed => usize::MAX,
+                super::registry::Arity::VariadicGroup { .. } => sig.params.len(),
+                _ => sig.params.len().saturating_sub(1),
+            };
+            let slot_of = |p: usize| match sig.params.get(p) {
+                Some(spec) => spec.slot_type,
+                None if !group.is_empty() => group[(p - sig.params.len()) % group.len()],
+                None if matches!(sig.arity, super::registry::Arity::VariadicWires { .. }) => {
+                    crate::ast::SlotType::Wire
+                }
+                None => sig
+                    .params
+                    .last()
+                    .map_or(crate::ast::SlotType::Wire, |s| s.slot_type),
+            };
+            let param_name = |p: usize| -> String {
+                let base = sig
+                    .params
+                    .get(p)
+                    .or(sig.params.last())
+                    .map_or("value", |s| s.name);
+                if p >= repeats_from {
+                    format!("{base}_{}", p - repeats_from + 1)
+                } else {
+                    base.to_string()
+                }
+            };
             // The types the node's wires take, with each hole of the type
             // the function parameter's argument has.
             let mut wire_types: Vec<PortType> = Vec::new();
-            let mut wire_of: Vec<Option<usize>> = vec![None; sig.params.len()];
+            let mut wire_of: Vec<Option<usize>> = vec![None; matched.len()];
+            // The type of each hole on a constant, by parameter.
+            let mut constant_of: Vec<Option<PortType>> = vec![None; matched.len()];
             let mut consts: Vec<super::factory::ConstArg> = Vec::new();
             let mut late: Vec<super::late::LateConst> = Vec::new();
+            // The placeholders each hole on a constant types the node
+            // with, by its index among the constants.
+            let mut open_consts: Vec<(usize, Vec<super::factory::ConstArg>)> = Vec::new();
             let last_given = matched.iter().rposition(Option::is_some);
-            for (p, spec) in sig.params.iter().enumerate() {
-                let given = matched[p];
+            for (p, given) in matched.iter().copied().enumerate() {
+                let spec = sig.params.get(p);
+                let slot = slot_of(p);
+                let example = spec.map_or("", |s| s.example);
                 let hole = hole_params.iter().position(|(_, hp)| *hp == p);
-                if spec.slot_type.is_const() {
+                let takes_list =
+                    matches!(
+                        slot,
+                        crate::ast::SlotType::ConstVec
+                            | crate::ast::SlotType::ConstVecU64
+                            | crate::ast::SlotType::ConstVecF64
+                    ) || (matches!(sig.arity, super::registry::Arity::VariadicConsts { .. })
+                        && p + 1 >= sig.params.len());
+                if slot.is_const() {
                     if hole.is_some() {
-                        return Err(at(format!(
-                            "the hole leaves the constant `{}` of `{}` open, and a constant is \
-                             fixed when the program is built; fill it",
-                            spec.name, call.func
-                        )));
+                        // The constant is open: of its type, its node
+                        // typed with a placeholder.
+                        let ty = match slot {
+                            crate::ast::SlotType::ConstU64 => Some(PortType::U64),
+                            crate::ast::SlotType::ConstF64 => Some(PortType::F64),
+                            crate::ast::SlotType::ConstStr => Some(PortType::Str),
+                            crate::ast::SlotType::ConstBool => Some(PortType::Bool),
+                            _ => None,
+                        };
+                        let tries = super::late::placeholders(slot, example);
+                        let (Some(ty), Some(first), false) =
+                            (ty, tries.first().cloned(), takes_list)
+                        else {
+                            return Err(at(format!(
+                                "the hole leaves the list constant `{}` of `{}` open, and a list \
+                                 constant is filled where the function is written; fill it",
+                                spec.or(sig.params.last()).map_or("value", |s| s.name),
+                                call.func
+                            )));
+                        };
+                        constant_of[p] = Some(ty);
+                        open_consts.push((consts.len(), tries));
+                        consts.push(first);
+                        continue;
                     }
                     let text;
                     let expr = match given {
                         Some(e) => e,
-                        None if last_given.is_some_and(|l| l > p) && !spec.example.is_empty() => {
-                            text = super::lexer::lex(spec.example)
+                        None if last_given.is_some_and(|l| l > p) && !example.is_empty() => {
+                            text = super::lexer::lex(example)
                                 .and_then(super::parser::parse_expression)?;
                             &text
                         }
                         None => continue,
                     };
-                    let takes_list = matches!(
-                        spec.slot_type,
-                        crate::ast::SlotType::ConstVec
-                            | crate::ast::SlotType::ConstVecU64
-                            | crate::ast::SlotType::ConstVecF64
-                    );
                     let at_span = match super::binding::expr_span(expr) {
                         Span { line: 0, .. } => call.span,
                         s => s,
                     };
+                    // A constant's own name, as a call names it.
+                    let name = spec.or(sig.params.last()).map_or("value", |s| s.name);
+                    let const_kind = spec
+                        .or(sig.params.last())
+                        .map_or(super::registry::ConstKind::State, |s| s.const_kind);
                     // A value fixed only when the kernel is initialized
                     // (polydat_grammar.md §8) types the probe with its
                     // placeholder; the call the body makes of the
@@ -537,11 +788,11 @@ impl Compiler {
                     if let Some((constants, taken)) = self.late_constant(
                         asm,
                         &call.func,
-                        spec.name,
-                        spec.slot_type,
+                        name,
+                        slot,
                         takes_list,
-                        spec.const_kind,
-                        spec.example,
+                        const_kind,
+                        example,
                         expr,
                         at_span,
                         consts.len(),
@@ -552,8 +803,8 @@ impl Compiler {
                     }
                     self.const_argument(
                         &call.func,
-                        spec.name,
-                        spec.slot_type,
+                        name,
+                        slot,
                         takes_list,
                         expr,
                         at_span,
@@ -568,7 +819,7 @@ impl Compiler {
                             return Err(at(format!(
                                 "the hole on `{}` of `{}` takes {}, and a node's wire takes one \
                                  value",
-                                spec.name,
+                                param_name(p),
                                 call.func,
                                 other.described()
                             )));
@@ -577,7 +828,7 @@ impl Compiler {
                     },
                     (None, Some(e)) => super::binding::infer_expr_type(e, asm, self),
                     // A wire left out takes its default, of its own type.
-                    (None, None) => match spec.wire_default {
+                    (None, None) => match spec.and_then(|s| s.wire_default) {
                         Some(text) => {
                             let default = super::lexer::lex(text)
                                 .and_then(super::parser::parse_expression)?;
@@ -594,7 +845,7 @@ impl Compiler {
                 .collect();
             let context = self.build_context();
             let probe = self
-                .build_with_late(&mut consts, &late, |consts| {
+                .build_with_placeholders(&mut consts, &late, &open_consts, |consts| {
                     super::factory::build_node(&context, &call.func, &wires, &wire_types, consts)
                 })
                 .map_err(|e| {
@@ -612,14 +863,34 @@ impl Compiler {
                     crate::ast::Slot::Const { .. } => None,
                 })
                 .collect();
+            // An overloaded node with a hole the type does not type, a
+            // hole of `fn(...) -> T`, has no one form: a call of it builds
+            // the form of the call's arguments, and its answer is checked
+            // there.
+            let per_call = super::registry::overload(&call.func).is_some()
+                && hole_params
+                    .iter()
+                    .any(|(_, p)| wire_of[*p].is_some_and(|w| wire_types[w] == PortType::Dyn));
             for (arg, p) in hole_params {
-                let ty = wire_of[p]
-                    .and_then(|w| ports.get(w).copied())
-                    .or_else(|| wire_of[p].map(|w| wire_types[w]))
-                    .unwrap_or(PortType::Dyn);
-                hole_name(arg, sig.params[p].name, Shape::Value(ty))?;
+                if let Some(ty) = constant_of[p] {
+                    let constant = sig.params.get(p).or(sig.params.last()).map(|s| s.name);
+                    hole_name(
+                        arg,
+                        &param_name(p),
+                        Shape::Value(ty),
+                        constant.map(str::to_string),
+                    )?;
+                    continue;
+                }
+                let ty = match wire_of[p] {
+                    Some(w) if per_call && wire_types[w] == PortType::Dyn => PortType::Dyn,
+                    Some(w) => ports.get(w).copied().unwrap_or(wire_types[w]),
+                    None => PortType::Dyn,
+                };
+                hole_name(arg, &param_name(p), Shape::Value(ty), None)?;
             }
             let result = match meta.outs.as_slice() {
+                _ if per_call => Shape::Value(PortType::Dyn),
                 [one] => Shape::Value(one.typ),
                 many => Shape::Record(super::records::RecordType::new(
                     many.iter()
@@ -633,6 +904,8 @@ impl Compiler {
                 open,
                 result,
                 text,
+                variadic: false,
+                span: call.span,
             });
         }
         let Some(module) = self.resolve_module(&call.func)?.cloned() else {
@@ -678,7 +951,7 @@ impl Compiler {
                     f.to_text()
                 )));
             }
-            hole_name(arg, &module.inputs[p], shape)?;
+            hole_name(arg, &module.inputs[p], shape, None)?;
         }
         let result = self.module_result_shape(&call.func).ok_or_else(|| {
             at(format!(
@@ -692,6 +965,8 @@ impl Compiler {
             open,
             result,
             text,
+            variadic: false,
+            span: call.span,
         })
     }
 
@@ -704,6 +979,13 @@ impl Compiler {
     /// the declared result's type. Refused, naming the parameter's type:
     /// the wrong number of arguments, a name no hole has, and an argument
     /// that does not reach its parameter's type.
+    ///
+    /// A variadic node by name ([`FnArg::variadic`]) has no holes: the
+    /// call is the node's call with the body's arguments as written,
+    /// which its compile checks. Its answer, and that of any function
+    /// whose answer is known only where it is called
+    /// ([`FnArg::answers_per_call`]), reaches the declared result or is
+    /// refused ([`Self::answer_per_call`]).
     pub(super) fn compile_function_call(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -711,6 +993,15 @@ impl Compiler {
         call: &CallExpr,
     ) -> Result<(), String> {
         let bound = self.functions[&call.func].clone();
+        if bound.fun.variadic {
+            let substituted = CallExpr {
+                func: bound.fun.callee.clone(),
+                args: call.args.clone(),
+                span: call.span,
+            };
+            let value = self.answer_per_call(asm, &bound, substituted, false)?;
+            return self.compile_binding(asm, targets, &value);
+        }
         let whose = || {
             format!(
                 "`{}` is the function parameter {} of `{}`",
@@ -747,11 +1038,16 @@ impl Compiler {
                 Arg::Positional(_) => Arg::Positional(value.clone()),
             };
         }
-        let substituted = Expr::Call(CallExpr {
+        let substituted = CallExpr {
             func: bound.fun.callee.clone(),
             args,
             span: call.span,
-        });
+        };
+        if bound.fun.answers_per_call() {
+            let value = self.answer_per_call(asm, &bound, substituted, false)?;
+            return self.compile_binding(asm, targets, &value);
+        }
+        let substituted = Expr::Call(substituted);
         let value = match (&bound.fun.result, bound.ty.result.as_ref()) {
             (Shape::Value(given), Shape::Value(declared)) if given != declared => {
                 Expr::Cast(Box::new(substituted), *declared, call.span)
@@ -759,6 +1055,72 @@ impl Compiler {
             _ => substituted,
         };
         self.compile_binding(asm, targets, &value)
+    }
+
+    /// The call `substituted` of the function the function parameter
+    /// `bound` is bound to, a function whose answer is known only where
+    /// it is called ([`FnArg::answers_per_call`]), as the value of the
+    /// parameter type's result (module_system.md §8): cast to the
+    /// result's type where its answer is another type that widens to
+    /// it, and refused, naming the parameter, the call and both types,
+    /// where its answer does not reach it. Where `known_only`, a call
+    /// that reads a name this scope does not hold, a name a tile's
+    /// projection or a `fold`'s body binds, is cast unchecked, as
+    /// [`Self::check_function_argument`] leaves its argument to the
+    /// callee.
+    fn answer_per_call(
+        &self,
+        asm: &PolydatAssembler,
+        bound: &BoundFn,
+        substituted: CallExpr,
+        known_only: bool,
+    ) -> Result<Expr, String> {
+        let span = substituted.span;
+        let value = Expr::Call(substituted);
+        let declared = bound.ty.result.as_ref();
+        if known_only && !self.holds_every_read(asm, &value, span) {
+            return Ok(match declared {
+                Shape::Value(t) => Expr::Cast(Box::new(value), *t, span),
+                _ => value,
+            });
+        }
+        let given = match self.record_type_of(&value) {
+            Some(r) => Shape::Record(r),
+            None => Shape::Value(super::binding::infer_expr_type(&value, asm, self)),
+        };
+        if !given.reaches(declared) {
+            return Err(format!(
+                "line {}, col {}: `{}` is the function parameter {} of `{}`, bound to `{}`, and \
+                 `{}` answers {}, which does not reach {} (module_system.md §8)",
+                span.line,
+                span.col,
+                bound.param,
+                bound.ty.to_text(),
+                bound.module,
+                bound.fun.text,
+                super::pprint::pp_expr(&value),
+                given.described(),
+                declared.text()
+            ));
+        }
+        Ok(match (&given, declared) {
+            (Shape::Value(g), Shape::Value(t)) if g != t => Expr::Cast(Box::new(value), *t, span),
+            _ => value,
+        })
+    }
+
+    /// Whether this scope holds every name `expr` reads: an input, a
+    /// binding or a record of its own, and none that only a tile's
+    /// projection or a `fold`'s body binds.
+    fn holds_every_read(&self, asm: &PolydatAssembler, expr: &Expr, span: Span) -> bool {
+        let mut reads = BTreeSet::new();
+        super::refs::collect_expr_refs(expr, &mut reads);
+        reads.iter().all(|r| {
+            self.input_names.contains(r)
+                || asm.output_type(r).is_some()
+                || asm.input_type(r).is_some()
+                || self.record_type_of(&Expr::Ident(r.clone(), span)).is_some()
+        })
     }
 
     /// Check the argument `value` that a call `call` of the function
@@ -782,20 +1144,8 @@ impl Compiler {
     ) -> Result<(), String> {
         let open = &bound.fun.open[k];
         let declared = bound.ty.params.get(k).unwrap_or(&open.shape);
-        if known_only {
-            let mut reads = BTreeSet::new();
-            super::refs::collect_expr_refs(value, &mut reads);
-            let held = |r: &String| {
-                self.input_names.contains(r)
-                    || asm.output_type(r).is_some()
-                    || asm.input_type(r).is_some()
-                    || self
-                        .record_type_of(&Expr::Ident(r.clone(), call.span))
-                        .is_some()
-            };
-            if !reads.iter().all(held) {
-                return Ok(());
-            }
+        if known_only && !self.holds_every_read(asm, value, call.span) {
+            return Ok(());
         }
         let reaches = match declared {
             Shape::Value(PortType::Dyn) => true,
@@ -960,7 +1310,10 @@ impl Compiler {
     /// resolved to its function (module_system.md §8): each call of one
     /// is the call of its callee with the call's arguments in its holes,
     /// as [`Self::compile_function_call`] compiles it, and each one passed
-    /// on by name is the partial application it is bound to. The body
+    /// on by name is the partial application it is bound to, or, for a
+    /// function with no argument written (a variadic node or a function
+    /// of no parameters by name, [`by_name_call`] included), its
+    /// callee's name, which the body's compile resolves again. The body
     /// of a tile's projection or of a `fold` is compiled as a program of
     /// its own, which knows nothing of the inlining around it, so its
     /// expressions are written in these terms before it is. The filled
@@ -973,6 +1326,15 @@ impl Compiler {
     ) -> Result<Expr, String> {
         let walk = |e: &Expr| self.resolve_functions(asm, e);
         Ok(match expr {
+            // A function with no argument written, a variadic node or a
+            // function of no parameters by name, is passed on by its
+            // name, which the body's compile resolves as the program's
+            // does.
+            Expr::Ident(name, span)
+                if self.is_function(name) && self.functions[name].fun.args.is_empty() =>
+            {
+                Expr::Ident(self.functions[name].fun.callee.clone(), *span)
+            }
             Expr::Ident(name, _) if self.is_function(name) => {
                 let fun = &self.functions[name].fun;
                 self.resolve_functions(
@@ -983,6 +1345,21 @@ impl Compiler {
                         span: super::binding::expr_span(expr),
                     }),
                 )?
+            }
+            Expr::Call(call) if is_by_name(call) => Expr::Ident(call.func.clone(), call.span),
+            Expr::Call(call)
+                if self.is_function(&call.func) && self.functions[&call.func].fun.variadic =>
+            {
+                let bound = &self.functions[&call.func];
+                let mut call = call.clone();
+                call.func = bound.fun.callee.clone();
+                for a in call.args.iter_mut() {
+                    let inner = match a {
+                        Arg::Positional(e) | Arg::Named(_, e) => e,
+                    };
+                    *inner = walk(inner)?;
+                }
+                self.answer_per_call(asm, bound, call, true)?
             }
             Expr::Call(call) if self.is_function(&call.func) => {
                 let bound = &self.functions[&call.func];
@@ -1019,6 +1396,11 @@ impl Compiler {
                 }
                 let values: Vec<Expr> = matched.iter().map(|m| m.cloned().unwrap()).collect();
                 let applied = apply_function(&bound.fun, &values, call.span);
+                if bound.fun.answers_per_call()
+                    && let Expr::Call(resolved) = self.resolve_functions(asm, &applied)?
+                {
+                    return self.answer_per_call(asm, bound, resolved, true);
+                }
                 let applied = match (&bound.fun.result, bound.ty.result.as_ref()) {
                     (Shape::Value(given), Shape::Value(declared)) if given != declared => {
                         Expr::Cast(Box::new(applied), *declared, call.span)
@@ -1054,7 +1436,9 @@ impl Compiler {
     /// (module_system.md §8): `twice(scale, v)` is `twice(scale(k: _, x:
     /// _), v)`, the function of all of `scale`'s parameters in order, and
     /// a library node's are its wire parameters, so one with a constant
-    /// is a partial application that fills it. A name in a function
+    /// is a partial application that fills it. A variadic node, and a
+    /// function with no such parameter, is the call [`by_name_call`]
+    /// writes ([`Self::function_by_name`]). A name in a function
     /// position is a function, not a wire the scope reads, so the
     /// canonical form reads nothing of the scope. A name among `params`,
     /// a function parameter of the module whose body this is, is passed
@@ -1171,10 +1555,16 @@ impl Compiler {
     /// The canonical call of the function named `name`, when it names a
     /// module or a library node (module_system.md §8): a hole, by name,
     /// for each of a formal module's parameters and each of a node's
-    /// wire parameters. `None` for a name that is neither.
+    /// wire parameters. A variadic node, and a function with no such
+    /// parameter, a module of none or a node of constants alone, is the
+    /// call [`by_name_call`] writes, which takes the shape of the
+    /// function type it is passed to. `None` for a name that is neither.
     pub(super) fn function_by_name(&mut self, name: &str, span: Span) -> Option<Expr> {
         let hole = |p: &str| Arg::Named(p.to_string(), Expr::Hole { alias: None, span });
         let node = super::registry::lookup(name).filter(|_| !self.has_known_module(name));
+        if node.is_some_and(|sig| sig.is_variadic()) {
+            return Some(Expr::Call(by_name_call(name, span)));
+        }
         let args: Vec<Arg> = match node {
             Some(sig) => sig
                 .params
@@ -1191,7 +1581,7 @@ impl Compiler {
             }
         };
         if args.is_empty() {
-            return None;
+            return Some(Expr::Call(by_name_call(name, span)));
         }
         Some(Expr::Call(CallExpr {
             func: name.to_string(),

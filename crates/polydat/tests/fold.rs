@@ -860,7 +860,7 @@ fn a_failure_in_a_round_names_its_node() {
         assert!(
             message.contains("assert_in_range: value 4 outside [0, 3]")
                 && message.contains("in `assert_in_range(…)` at line 4, col 17")
-                && message.contains("[0]=U64(4)"),
+                && message.contains("[0]=u64 4"),
             "{engine}: {message}"
         );
     }

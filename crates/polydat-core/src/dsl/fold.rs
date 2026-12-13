@@ -181,7 +181,8 @@ impl Compiler {
     /// function parameter of an enclosing inlining by name, a module or
     /// library node by name, or a partial application, its open
     /// parameters typed by `declared` where its callee does not type
-    /// them. `role` names the argument in a refusal.
+    /// them, and a variadic node `declared`'s function of its fixed
+    /// parameters. `role` names the argument in a refusal.
     fn fold_function(
         &mut self,
         asm: &PolydatAssembler,
@@ -192,7 +193,10 @@ impl Compiler {
     ) -> Result<FnArg, String> {
         let span = super::binding::expr_span(expr);
         match expr {
-            Expr::Ident(name, _) if self.is_function(name) => Ok(self.functions[name].fun.clone()),
+            Expr::Ident(name, _) if self.is_function(name) => {
+                let bound = self.functions[name].fun.clone();
+                self.fixed_shape(asm, declared, bound)
+            }
             Expr::Ident(name, _) => match self.function_by_name(name, span) {
                 Some(Expr::Call(call)) => self.partial_application(asm, declared, &call),
                 _ => Err(refuse(format!(
@@ -365,8 +369,10 @@ impl Compiler {
     /// Refused, each naming the fold: a source that is no comprehension,
     /// a comprehension with no finite tuple set, a step or map that is
     /// no function or whose open parameters the tuple does not fill, a
-    /// starting accumulator that does not reach the step's result, and
-    /// an accumulator record of one member.
+    /// step or map with a hole on a node's constant, which the fold
+    /// would fill with a value of each tuple, a starting accumulator
+    /// that does not reach the step's result, and an accumulator record
+    /// of one member.
     pub(super) fn compile_fold(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -498,6 +504,37 @@ impl Compiler {
                 step.open.len(),
                 if step.open.len() == 1 { "" } else { "s" },
             )));
+        }
+        // A hole on a node's constant takes a value fixed for the
+        // kernel's life, and the fold fills each open parameter with a
+        // value of each tuple.
+        for (role, fun, skip) in map
+            .iter()
+            .map(|m| ("map", m, 0))
+            .chain(std::iter::once(("step", &step, 1)))
+        {
+            let tail = &fun.open[skip.min(fun.open.len())..];
+            let by_name = names.iter().all(|n| tail.iter().any(|o| o.name == *n));
+            for (k, open) in fun.open.iter().enumerate() {
+                let Some(constant) = &open.constant else {
+                    continue;
+                };
+                let filler = if k < skip {
+                    "the accumulator".to_string()
+                } else if role == "step" && map.is_some() {
+                    "what the map answers".to_string()
+                } else if by_name {
+                    format!("the element `{}`", open.name)
+                } else {
+                    format!("the element `{}`", names[k - skip])
+                };
+                return Err(refuse(format!(
+                    "{}: {constant} takes a value fixed for the kernel's life; its {role} `{}` \
+                     leaves it open, and the fold fills it with {filler}, which changes every \
+                     tuple",
+                    fun.callee, fun.text
+                )));
+            }
         }
         // The accumulator is what the step answers, which it takes back.
         let acc = step.result.clone();

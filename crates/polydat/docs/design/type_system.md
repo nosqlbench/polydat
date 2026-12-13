@@ -1919,14 +1919,23 @@ leap(f: Reach, x: u64) -> (j: f64) := {
 any(f: fn(...) -> f64, x: f64) -> (y: f64) := {
     y := f(x)
 }
+fresh(g: fn() -> Welford, x: f64) -> (m: f64) := {
+    m := welford_step(g(), x).mean
+}
 m := run(welford_step, cycle as f64)
 j := leap(reach, cycle)
 y := any(f64_neg, 2.0)
+s := any(sum, 2.0)
+w := fresh(welford_init, cycle as f64)
 ```
 
-`fn(...) -> T` is the variadic function type: it takes a function of any
-parameters whose result reaches `T`, and declares no parameter types of
-its own, so the function's holes type its calls. `for`, the
+`fn() -> T` is the type of a function of no parameters, a module that
+declares none or a library node with no wire, passed by name and called
+`g()`. `fn(...) -> T` is the variadic function type: it takes a function
+of any parameters whose result reaches `T`, and declares no parameter
+types of its own, so the function's holes type its calls; a variadic
+node by name (`sum`) takes any arguments there, and its answer is
+checked against `T` at each call (module_system.md §8.1). `for`, the
 comprehension type, is the type of a module parameter that takes a
 comprehension when the program is built (module_system.md §8.1). Like a
 function type it is no `PortType` and no `Value`, and it is refused
@@ -1947,7 +1956,6 @@ as a module parameter's, and is refused everywhere else:
 | a module output, `-> (y: fn(f64) -> f64)` | ``output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned`` |
 | a record's member, `{f: fn(f64) -> f64}` | ``its member `f` is the function type `fn(f64) -> f64`; a record's members are values, and a function is never stored`` |
 | a function type's parameter or result, `fn(fn(f64) -> f64) -> f64` | ``its parameter is the function type `fn(f64) -> f64`; a function type's parameters and result are values, since a function is passed only to a module parameter`` |
-| no parameter, `fn() -> f64` | ``a function type takes at least one parameter; a function of nothing is a value, which a parameter of its result's type takes`` |
 | a `shared` annotation | ``a cell holds a value, and a function is never stored`` |
 
 In full:
@@ -1956,16 +1964,19 @@ In full:
 mk(x: f64) -> (y: fn(f64) -> f64) := { y := x }        # module 'mk' (line …): output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned (module_system.md §8)
 m(r: {f: fn(f64) -> f64}) -> (y: f64) := { y := 1.0 }  # module 'm' (line …): `{f: fn(f64) -> f64}`: its member `f` is the function type `fn(f64) -> f64`; a record's members are values, and a function is never stored (type_system.md §9)
 m(g: fn(fn(f64) -> f64) -> f64) -> (y: f64) := { y := 1.0 }   # module 'm' (line …): `fn(fn(f64) -> f64) -> f64`: its parameter is the function type `fn(f64) -> f64`; a function type's parameters and result are values, since a function is passed only to a module parameter (type_system.md §9)
-m(g: fn() -> f64) -> (y: f64) := { y := 1.0 }          # module 'm' (line …): `fn() -> f64`: a function type takes at least one parameter; a function of nothing is a value, which a parameter of its result's type takes (type_system.md §9)
 shared g: fn(f64) -> f64 := 1.0                        # shared binding 'g: fn(f64) -> f64': a cell holds a value, and a function is never stored (module_system.md §8)
 u(a: u64) -> (o: for) := { o := for i in 0..3 }        # module 'u' (line …): output `o` is the comprehension type `for`; a module answers values, and a comprehension is never returned (module_system.md §8)
 ```
 
 A function argument's shape reaches its parameter's type when it has the
-type's number of open parameters, each of the type's parameter types
-reaches the open parameter's by the widening relation (§3, "The
-widening relation"), a record only the same record type, and the
-argument's result reaches the type's result the same way.
+type's number of open parameters, none for `fn() -> T`, each of the
+type's parameter types reaches the open parameter's by the widening
+relation (§3, "The widening relation"), a record only the same record
+type, and the argument's result reaches the type's result the same way.
+A variadic node by name takes the type's number of parameters, its first
+arguments, each of the type's parameter types reaching the node's; an
+open parameter that a hole leaves on a node's constant is of the
+constant's type (module_system.md §8).
 
 **Implementation.** `polydat-core/src/dsl/records.rs` (`Shape::Function`,
 `FnType`, resolving function types and their refusals),

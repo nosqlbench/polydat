@@ -731,7 +731,7 @@ typed readers decode them:
 ```text
 assert_in_range: value 6 outside [0, 5]
   ↳ in `assert_in_range(…)` at line 2, col 10 while evaluating c3.pd
-  ↳ inputs: [[0]=U64(6)]
+  ↳ inputs: [[0]=u64 6]
 ```
 
 The node is named as a build refusal names it (graph_compiler.md §2.3),

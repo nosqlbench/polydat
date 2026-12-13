@@ -309,7 +309,7 @@ fn a_member_that_fails_in_the_typed_evaluation_is_named() {
     };
     let want = failure(REFERENCE, false);
     assert!(want.contains("in 'p' (__str_to_u64) while"), "{want}");
-    assert!(want.contains("Str(\"nope\")"), "{want}");
+    assert!(want.contains("str \"nope\""), "{want}");
     for engine in engines() {
         for by_index in [false, true] {
             assert_eq!(

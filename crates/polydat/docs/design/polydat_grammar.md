@@ -1255,6 +1255,35 @@ function is applied. A hole is never a value, so `as` after `_` is
 always an alias, never a cast, and the hole is the whole argument:
 nothing computes with it (`_ + 1` is refused).
 
+A hole may stand on a library node's constant parameter,
+`hash_range(_, _)`: each call of the function passes that constant, a
+value known when the program is built or fixed when the kernel is
+initialized (§8), and a value computed per cycle is refused there. A
+variadic node is a function too, with holes (`sum(_, _)`) or by name,
+when it takes the shape of the type it is passed to; and a function of
+no parameters, by name, is what `fn() -> T` takes, called `g()`
+([module_system.md](module_system.md) §8):
+
+```polydat compile
+input cycle: u64
+two(f: fn(f64, f64) -> f64, a: f64, b: f64) -> (y: f64) := {
+    y := f(a, b)
+}
+bounded(f: fn(u64, u64) -> u64, x: u64) -> (y: u64) := {
+    y := f(x, 100)
+}
+make(g: fn() -> f64) -> (y: f64) := {
+    y := g()
+}
+one() -> (o: f64) := {
+    o := 1.0
+}
+s := two(sum, cycle as f64, 0.5)
+t := two(max(_, _), cycle as f64, 0.5)
+b := bounded(hash_range(_, _), cycle)
+m := make(one)
+```
+
 ```polydat compile
 input cycle: u64
 type Pick := fn(f64, f64) -> f64
@@ -1909,8 +1938,9 @@ type Step := fn(f64, f64) -> f64
 type Reach := fn(u64) -> {jump: f64, ascent: bool}
 ```
 
-A function type has at least one parameter, each a type of one value or
-a record, and one result, a record for several values. `fn(...) -> T`
+A function type has any number of parameters, each a type of one value
+or a record, and one result, a record for several values; `fn() -> T`,
+of none, takes a function of no parameters by name. `fn(...) -> T`
 is the **variadic** function type: it takes a function of any
 parameters that answers a `T`, which the body calls with the arguments
 the function's holes take, or passes on, as the standard library's
@@ -2948,7 +2978,7 @@ type           ::= type_keyword
                 |  "for"                      (* the comprehension type, §15.2 *)
 record_type    ::= "{" member_decl ("," member_decl)* ","? "}"
 member_decl    ::= ident ":" type
-function_type  ::= "fn" "(" type ("," type)* ")" "->" type
+function_type  ::= "fn" "(" (type ("," type)*)? ")" "->" type   (* `fn() -> T`: no parameters *)
                 |  "fn" "(" "..." ")" "->" type    (* variadic *)
 
 pragma         ::= "pragma" ident
