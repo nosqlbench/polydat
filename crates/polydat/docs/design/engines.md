@@ -719,9 +719,35 @@ and is reported as `KernelError::ConstInit`.
 A node that fails at evaluation fails with the same message on all four
 engines. One function, `kernel::engines::enrich_panic`, builds that message,
 and the interpreter's `eval_node` and every compiled kernel call it. The
-message holds the original panic payload, the node's name, the outputs it
-feeds, the program's context, and the node's input values decoded as the
-typed readers decode them.
+message holds the original panic payload, the node as the program wrote
+it, the program's context, and the node's input values decoded as the
+typed readers decode them:
+
+```text
+assert_in_range: value 6 outside [0, 5]
+  ↳ in `assert_in_range(…)` at line 2, col 10 while evaluating c3.pd
+  ↳ inputs: [[0]=U64(6)]
+```
+
+The node is named as a build refusal names it (graph_compiler.md §2.3),
+by the label the compiler gave it (`PolydatAssembler::label_call`), and
+never by a name the compiler made up (`m__anon_0`, `__m_0_y`) nor by a
+catalog node the compiler placed for a conversion:
+
+- the binding, `'checked' (assert_in_range)`, where the call is a
+  binding's value;
+- the call at its position, `` `assert_in_range(…)` at line 2, col 10 ``,
+  for a call nested in an expression or written in a module's body; in
+  the body of a module of another file, a library's or the embedded
+  library's, the position is a line of that file and the program's call
+  is named too, `` `assert_in_range(…)` at chk.polydat line 3, col 14,
+  in `chk` called at line 2, col 6 ``;
+- "a `to_f64` the compiler placed" for a node the compiler placed with no
+  label, and `'r' (hash)` for a node a host added by name.
+
+The label is kept per output name, which every engine and every rewrite
+of the graph keeps, so a cone's member reads the same as the same node
+on every other engine.
 
 **When several nodes fail in one read, every engine reports the same one:**
 the failing node first in the program's canonical order. That order is the
@@ -764,11 +790,11 @@ The message holds no source location of polydat's own (a `panicked at <file>:<li
 line). Native code that fails in an inline check, a division by zero or an
 `is_positive`, raises no Rust panic and has no frame to name, so a location
 could not read the same on every engine; and what a program's author acts
-on is the node, its outputs and its inputs, which the message holds. A
+on is the binding or call, and its inputs, which the message holds. A
 failure at build (§3.1) reads the same way.
 
 - Each compiled kernel holds a `compile::Attribution` built from the
-  resolved graph, so a failing step is reported under its node's name.
+  resolved graph, so a failing step is reported under its node's label.
 - Pure native code records the step it is in by storing the step's index in
   a tracker slot before each helper call.
 - An interpreter cone re-raises the failure attributed to the member node,
@@ -1070,7 +1096,12 @@ The `Kernel` trait has the same meaning on all four engines:
   const whose expression fails makes `init` return `KernelError::ConstInit`
   naming it. A write to a const's slot is refused with
   `WriteError::ConstSlot`.
-- `output_names` lists the outputs in the order the program declares them.
+- `output_names` lists the outputs the program names, in the order the
+  program declares them: each binding, each member of a record, each input,
+  extern and tile, and none the compiler made for a part of an expression
+  (`r__anon_0`), a module's body (`__m_0_y`) or a node of its own
+  (`__fold_arg_0`), which are still read by name. A binding the program wrote
+  under a name that reads as the compiler's (`__r := …`) is listed.
 - No kernel type has an inherent method named like one of the trait's,
   so a call reads the same on `PolydatKernel` as on `dyn Kernel`. The
   interpreter's construction hooks (attaching traversals, its AST, its

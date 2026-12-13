@@ -625,6 +625,21 @@ impl PolydatKernel {
 
     /// Record the digest of the graph the compiler resolved as the
     /// program's graph identity, before the program is shared.
+    /// Record how a run-time failure names each output's node, before
+    /// the program is shared.
+    pub(crate) fn set_failure_labels(&mut self, labels: crate::compile::assembly::FailureLabels) {
+        Arc::get_mut(&mut self.program)
+            .expect("set_failure_labels must be called before program is shared")
+            .set_failure_labels(labels);
+    }
+
+    /// Record the outputs a host lists, before the program is shared.
+    pub(crate) fn set_listed_outputs(&mut self, listed: crate::compile::assembly::ListedOutputs) {
+        Arc::get_mut(&mut self.program)
+            .expect("set_listed_outputs must be called before program is shared")
+            .set_listed_outputs(listed);
+    }
+
     pub(crate) fn set_graph_identity(&mut self, digest: [u8; 32]) {
         Arc::get_mut(&mut self.program)
             .expect("set_graph_identity must be called before program is shared")
@@ -1873,8 +1888,8 @@ mod raw_state_tests {
 
     /// A value of another type written raw into a slot reaches the node
     /// that reads it, and the node's panic is re-raised enriched with
-    /// the node's name, the output it feeds, the program's context and
-    /// the inputs (engines.md §3.4), with the original panic's location.
+    /// the binding the node computes and its function, the program's
+    /// context and the inputs (engines.md §3.4).
     #[test]
     fn type_mismatch_panic_carries_node_and_output_context() {
         let options = CompileOptions::default().context("test_workload");
@@ -1900,12 +1915,8 @@ mod raw_state_tests {
             "missing original panic body in: {msg}"
         );
         assert!(
-            msg.contains("`mul`"),
-            "missing node name in enriched message: {msg}"
-        );
-        assert!(
-            msg.contains("doubled"),
-            "missing output binding in enriched message: {msg}"
+            msg.contains("↳ in 'doubled' (mul) while evaluating"),
+            "missing the binding and its node in enriched message: {msg}"
         );
         assert!(
             msg.contains("test_workload"),

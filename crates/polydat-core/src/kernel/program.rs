@@ -614,6 +614,16 @@ pub struct PolydatProgram {
     /// (polydat_grammar.md §8), which every kernel of it sets when it is
     /// initialized.
     late: Option<crate::kernel::late::LateState>,
+    /// Per output, the node that computes it as a run-time failure
+    /// names it (`kernel::engines::failure_label`): what the program
+    /// wrote for it. Empty for a program built without the compiler.
+    failure_labels: crate::compile::assembly::FailureLabels,
+    /// The outputs a host lists
+    /// ([`ListedOutputs`](crate::compile::assembly::ListedOutputs)),
+    /// where the compiler built the program; `None` for one built
+    /// without it, which lists each output whose name the program could
+    /// have written.
+    listed_outputs: Option<crate::compile::assembly::ListedOutputs>,
 }
 
 unsafe impl Send for PolydatProgram {}
@@ -712,6 +722,8 @@ impl PolydatProgram {
             resources: crate::resource::ResourceScope::new(),
             graph_identity: None,
             late: None,
+            failure_labels: Default::default(),
+            listed_outputs: None,
         }
     }
 
@@ -999,12 +1011,15 @@ impl PolydatProgram {
 
     /// Return only the outputs *owned* by this program — names
     /// the scope's own bindings, externs, or specs declared,
-    /// excluding inherited cascade-propagation outputs. Used by
-    /// the scenario tree pre-map and TUI to render per-scope
-    /// "what's defined here" without listing every inherited
-    /// name. Output order matches `output_names`.
+    /// excluding inherited cascade-propagation outputs and the outputs
+    /// the compiler made for parts of expressions and for its own nodes
+    /// (`r__anon_0`, `__m_0_y`), which
+    /// [`Kernel::output_names`](crate::kernel::Kernel::output_names)
+    /// does not list either. Used by the scenario tree pre-map and TUI
+    /// to render per-scope "what's defined here" without listing every
+    /// inherited name. Output order matches `output_names`.
     pub fn own_output_names(&self) -> Vec<&str> {
-        self.output_names()
+        self.listed_output_names()
             .into_iter()
             .filter(|name| !self.inherited_outputs.contains(*name))
             .collect()
@@ -1572,7 +1587,13 @@ impl PolydatProgram {
         &self.output_list[idx].0
     }
 
-    /// Return all output names in declaration order.
+    /// Return all output names in declaration order, the outputs the
+    /// compiler made for parts of expressions and for its own nodes
+    /// (`r__anon_0`, `__m_0_y`) included: the program's every output, by
+    /// position. A host lists a kernel's outputs through
+    /// [`Kernel::output_names`](crate::kernel::Kernel::output_names) or
+    /// [`Self::own_output_names`], which list only the names the program
+    /// wrote.
     pub fn output_names(&self) -> Vec<&str> {
         self.output_list
             .iter()
@@ -1960,6 +1981,38 @@ impl PolydatProgram {
     /// engine transformed it, as this program's graph identity.
     pub(crate) fn set_graph_identity(&mut self, digest: [u8; 32]) {
         self.graph_identity = Some(digest);
+    }
+
+    /// Record how a run-time failure names each output's node
+    /// ([`Self::failure_labels`]).
+    pub(crate) fn set_failure_labels(&mut self, labels: crate::compile::assembly::FailureLabels) {
+        self.failure_labels = labels;
+    }
+
+    /// Record the outputs a host lists ([`Self::listed_output_names`]).
+    pub(crate) fn set_listed_outputs(&mut self, listed: crate::compile::assembly::ListedOutputs) {
+        self.listed_outputs = Some(listed);
+    }
+
+    /// The outputs a host lists, in declaration order
+    /// ([`Kernel::output_names`](crate::kernel::Kernel::output_names)):
+    /// those the program wrote, and none the compiler made for a part of
+    /// an expression, a module's body or a node of its own.
+    pub fn listed_output_names(&self) -> Vec<&str> {
+        match &self.listed_outputs {
+            Some(listed) => listed.iter().map(String::as_str).collect(),
+            None => self
+                .output_names()
+                .into_iter()
+                .filter(|n| crate::kernel::is_written_name(n))
+                .collect(),
+        }
+    }
+
+    /// Per output, the node that computes it as a run-time failure
+    /// names it: what the program wrote for it.
+    pub(crate) fn failure_labels(&self) -> &std::collections::HashMap<String, String> {
+        &self.failure_labels
     }
 }
 

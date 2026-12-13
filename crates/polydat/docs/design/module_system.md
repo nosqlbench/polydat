@@ -380,6 +380,22 @@ reaches itself has no end``. Recursion through a function argument
 ping(x: u64) -> (y: u64) := { y := pong(x) }   # with `pong(x: u64) -> (y: u64) := { y := ping(x) }`, called as `ping(cycle)`: module `ping` (line …) calls itself: `ping` → `pong` → `ping`; a module is inlined where it is called, so one that reaches itself has no end (module_system.md §5)
 ```
 
+A module of another file than the program's, one of the embedded
+library (`mean_of`, in `reducers.polydat`) or one §2 resolves from a
+file, is inlined the same way, and a refusal raised in its body names
+the program's call of it: a line of that file is no line of the
+program. The refusal begins with the call, and the position the body's
+refusal names is qualified by the file it is in. A refusal in a body
+inlined inside such a body (a module the library body calls, or the
+program's own function argument) names that call too, at its position
+in its file. A run-time failure of a node of such a body names the node
+the same way (engines.md §3.4): `` `assert_in_range(…)` at chk.polydat
+line 3, col 14, in `chk` called at line 2, col 6 ``.
+
+```text
+m := mean_of(for i in 0..4, map: f)   # with `f(i: u64, j: u64) -> (o: f64)`: in `mean_of` called at line …, col 6: reducers.polydat line 170, col 10: `fold`: its map `f` has 2 open parameters, and the source's tuples have 1 element (`i`); the map takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)
+```
+
 Input declarations are satisfied by the caller and are not copied into the
 host graph. Nested module definitions, extern declarations, and cursor
 declarations are not inlined as body nodes. A module body is a pragma
@@ -571,6 +587,8 @@ These are refused when the program is built:
 | a function output | ``output `y` is the function type `fn(f64) -> f64`; a module answers values, and a function is never returned`` |
 | a call of a function parameter with the wrong number of arguments | ``line 3, col 10: `f` takes 1 argument (`x`), and got 2; `f` is the function parameter fn(f64) -> f64 of `twice` `` |
 | an argument of a type that does not reach the parameter type's | ``line 3, col 12: `f` is the function parameter fn(f64) -> f64 of `twice`, and its parameter `x` takes `"text"`, a str, which does not reach f64`` |
+| the same in a tile's hole, branch or projection body, where the argument reads only names of the module's scope | ``line 6, col 20: `f` is the function parameter fn(f64) -> f64 of `show`, and its parameter `input` takes `"a"`, a str, which does not reach f64`` |
+| a `fold` whose tuple's element, accumulator or map's answer does not reach the declared type of the function parameter it passes them to | ``line 3, col 10: `fold`: its map: `f` is the function parameter fn(str) -> f64 of `total`, passed `g`, and its parameter `x` takes the element `i`, a u64, which does not reach str`` |
 | recursion through a function parameter | ``module `walk` (line 3) reaches itself through a function argument: `walk` → `walk` (as a function); a function argument is inlined where its parameter is called, so recursion through function parameters has no end, as a module's through its calls has none`` |
 | a hole on a node's constant, or on a module's function parameter | ``the hole leaves the constant `max` of `hash_range` open, and a constant is fixed when the program is built; fill it`` |
 | a variadic node by name, or a compatibility module | ``takes any number of arguments, so it has no one shape``; ``has no typed signature`` |

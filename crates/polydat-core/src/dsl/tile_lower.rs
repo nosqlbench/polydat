@@ -68,7 +68,7 @@ impl Compiler {
         let pieces = if self.functions.is_empty() {
             pieces
         } else {
-            self.resolve_piece_functions(&pieces)?
+            self.resolve_piece_functions(asm, &pieces)?
         };
         if encoding == "json" && !tile.options.in_string && !tile.name.starts_with("__") {
             Self::validate_json_skeleton_impl(&tile.name, &pieces)?;
@@ -153,7 +153,11 @@ impl Compiler {
     /// written in terms of the functions the enclosing inlining binds
     /// its function parameters to ([`Self::resolve_functions`]), at any
     /// depth of projection and branch.
-    fn resolve_piece_functions(&self, pieces: &[TilePiece]) -> Result<Vec<TilePiece>, String> {
+    fn resolve_piece_functions(
+        &self,
+        asm: &PolydatAssembler,
+        pieces: &[TilePiece],
+    ) -> Result<Vec<TilePiece>, String> {
         pieces
             .iter()
             .map(|piece| {
@@ -161,7 +165,7 @@ impl Compiler {
                     TilePiece::Static(_) => piece.clone(),
                     TilePiece::Hole(h) => {
                         let mut h = h.clone();
-                        h.expr = self.resolve_functions(&h.expr)?;
+                        h.expr = self.resolve_functions(asm, &h.expr)?;
                         TilePiece::Hole(h)
                     }
                     TilePiece::Branch {
@@ -170,11 +174,11 @@ impl Compiler {
                         otherwise,
                         span,
                     } => TilePiece::Branch {
-                        cond: self.resolve_functions(cond)?,
-                        then: self.resolve_piece_functions(then)?,
+                        cond: self.resolve_functions(asm, cond)?,
+                        then: self.resolve_piece_functions(asm, then)?,
                         otherwise: otherwise
                             .as_ref()
-                            .map(|o| self.resolve_piece_functions(o))
+                            .map(|o| self.resolve_piece_functions(asm, o))
                             .transpose()?,
                         span: *span,
                     },
@@ -186,7 +190,7 @@ impl Compiler {
                     } => TilePiece::Projection {
                         source: source.clone(),
                         sep: sep.clone(),
-                        body: self.resolve_piece_functions(body)?,
+                        body: self.resolve_piece_functions(asm, body)?,
                         span: *span,
                     },
                 })

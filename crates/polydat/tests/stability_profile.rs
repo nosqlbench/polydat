@@ -435,6 +435,24 @@ fn a_computed_argument_with_no_answer_is_none_on_every_member() {
     }
 }
 
+/// Constant `ms` timestamps over samples the program computes
+/// (library_catalog.md "Stability over several scales"): the build knows
+/// the timestamps' length but not the samples', so the program builds on
+/// every engine, and a run whose samples are not one per timestamp has
+/// no answer, every member `None`, while one whose samples are has one.
+#[test]
+fn constant_timestamps_over_computed_samples_build_and_answer_none_on_a_mismatch() {
+    let args = "xs, [10], \"ms\", [1, 2]";
+    let mismatched = profile(args, &[1.0, 2.0, 3.0], &[], &[]);
+    assert!(
+        mismatched.iter().all(|v| *v == Value::None),
+        "{mismatched:?}"
+    );
+    let matched = profile(args, &[1.0, 2.0], &[], &[]);
+    assert_eq!(u64_list(&matched, "n"), [2]);
+    assert_eq!(f64_list(&matched, "mean"), [1.5]);
+}
+
 /// A call of `stability_profile` writing `call`, as the refusal names it.
 fn refused(call: &str, want: &str) {
     let src = format!("extern s: vec_f64\np := {call}\n");

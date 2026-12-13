@@ -53,8 +53,18 @@ fn failure_with(
     mode: JitMode,
     drive: &dyn Fn(&mut dyn Kernel),
 ) -> Option<String> {
-    let mut asm =
-        compile_to_assembler(src, &CompileOptions::default()).expect("the program compiles");
+    failure_under(src, &CompileOptions::default(), engine, mode, drive)
+}
+
+/// [`failure_with`], compiled under `options`.
+fn failure_under(
+    src: &str,
+    options: &CompileOptions,
+    engine: Engine,
+    mode: JitMode,
+    drive: &dyn Fn(&mut dyn Kernel),
+) -> Option<String> {
+    let mut asm = compile_to_assembler(src, options).expect("the program compiles");
     asm.set_jit_mode(mode);
     let mut k = match asm.compile(engine) {
         Ok(k) => k,
@@ -78,8 +88,25 @@ fn failure_with(
 /// message, byte for byte, and the message carries the attribution and
 /// no source location.
 fn assert_same_failure(src: &str, drive: &dyn Fn(&mut dyn Kernel), expect: &[&str]) {
-    let want = failure(src, Engine::Interpreter(JitMode::Off), drive)
-        .expect("the interpreter runs everything");
+    assert_same_failure_under(src, &CompileOptions::default(), drive, expect);
+}
+
+/// [`assert_same_failure`], compiled under `options`, and with cones
+/// automatic and forced on the interpreter and native as well.
+fn assert_same_failure_under(
+    src: &str,
+    options: &CompileOptions,
+    drive: &dyn Fn(&mut dyn Kernel),
+    expect: &[&str],
+) {
+    let want = failure_under(
+        src,
+        options,
+        Engine::Interpreter(JitMode::Off),
+        JitMode::Off,
+        drive,
+    )
+    .expect("the interpreter runs everything");
     for e in expect {
         assert!(want.contains(e), "interpreter message lacks {e:?}:\n{want}");
     }
@@ -88,13 +115,26 @@ fn assert_same_failure(src: &str, drive: &dyn Fn(&mut dyn Kernel), expect: &[&st
         "the interpreter's message names a source location:\n{want}"
     );
     for engine in engines() {
-        let Some(got) = failure(src, engine, drive) else {
+        let Some(got) = failure_under(src, options, engine, JitMode::Off, drive) else {
             continue;
         };
         assert_eq!(
             got, want,
             "{engine} reports the failure differently from the interpreter"
         );
+    }
+    #[cfg(feature = "jit")]
+    for mode in [JitMode::Auto, JitMode::Force] {
+        for engine in [
+            Engine::Interpreter(mode),
+            Engine::Native(Provenance::Auto),
+            Engine::PureNative(Provenance::Raw),
+        ] {
+            let Some(got) = failure_under(src, options, engine, mode, drive) else {
+                continue;
+            };
+            assert_eq!(got, want, "{engine} with cones {mode:?}");
+        }
     }
 }
 
@@ -107,7 +147,7 @@ fn a_predicate_violation_reads_the_same_on_every_engine() {
         &|k| k.put_coordinates(&[10]),
         &[
             "assert_in_range",
-            "↳ in node `assert_in_range` (output checked)",
+            "↳ in 'checked' (assert_in_range) while evaluating",
             "↳ inputs: [[0]=U64(20)]",
         ],
     );
@@ -125,8 +165,58 @@ fn a_string_coercion_failure_reads_the_same_on_every_engine() {
         },
         &[
             "value \"twelve\" is not a whole number.",
-            "↳ in node `__str_to_u64` (output n)",
+            "↳ in 'n' (__str_to_u64) while evaluating",
             "↳ inputs: [[0]=Str(\"twelve\")]",
+        ],
+    );
+}
+
+/// A failing call nested in an expression is named by the call at its
+/// position, as a build refusal names it, and never by the node the
+/// compiler made for it (`m__anon_0`) nor as "a part of an expression".
+#[test]
+fn a_nested_call_is_named_at_its_position_on_every_engine() {
+    let src = "input cycle: u64\nm := add(assert_in_range(cycle, 0, 5), 1)\n";
+    assert_same_failure(
+        src,
+        &|k| k.put_coordinates(&[6]),
+        &[
+            "assert_in_range: value 6 outside [0, 5]\n  ↳ in `assert_in_range(…)` at line 2, col \
+             10 while evaluating (polydat)\n  ↳ inputs: [[0]=U64(6)]",
+        ],
+    );
+}
+
+/// A failing call in a module's body is named at its position in the
+/// program's file, where the program defines the module, and at its
+/// position in the module's own file with the program's call, where a
+/// library file defines it (module_system.md §5).
+#[test]
+fn a_call_in_a_modules_body_is_named_where_it_is_written() {
+    let own = "input cycle: u64\n\
+               chk(x: u64) -> (y: u64) := {\n    y := add(assert_in_range(x, 0, 5), 1)\n}\n\
+               o := chk(cycle)\n";
+    assert_same_failure(
+        own,
+        &|k| k.put_coordinates(&[6]),
+        &["↳ in `assert_in_range(…)` at line 3, col 14 while evaluating (polydat)"],
+    );
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("failure_parity_lib");
+    std::fs::create_dir_all(&dir).expect("the library directory");
+    std::fs::write(
+        dir.join("chk_lib.polydat"),
+        "// A checker a program calls.\n\
+         chk_lib(x: u64) -> (y: u64) := {\n    y := add(assert_in_range(x, 0, 5), 1)\n}\n",
+    )
+    .expect("the library file");
+    let options = CompileOptions::default().lib_paths([dir]);
+    assert_same_failure_under(
+        "input cycle: u64\no := chk_lib(cycle)\n",
+        &options,
+        &|k| k.put_coordinates(&[6]),
+        &[
+            "↳ in `assert_in_range(…)` at chk_lib.polydat line 3, col 14, in `chk_lib` called \
+             at line 2, col 6 while evaluating (polydat)",
         ],
     );
 }
@@ -168,7 +258,7 @@ fn a_cone_names_the_member_that_failed() {
     .expect("the interpreter runs everything");
     for e in [
         "assert_in_range: value 20 outside [0, 5]",
-        "↳ in node `assert_in_range` (output checked) while evaluating (polydat)",
+        "↳ in 'checked' (assert_in_range) while evaluating (polydat)",
         "↳ inputs: [[0]=U64(20)]",
     ] {
         assert!(got.contains(e), "cone failure lacks {e:?}:\n{got}");
@@ -503,7 +593,7 @@ fn of_two_failures_every_engine_reports_the_first_in_canonical_order() {
     for (label, read) in reads {
         let want = first_failure(src, Engine::Interpreter(JitMode::Off), &drive, read);
         assert!(
-            want.contains("in node `vec_add_f64` (output q)"),
+            want.contains("in 'q' (vec_add_f64) while"),
             "{label}: the interpreter reports another node:\n{want}"
         );
         for engine in every_engine_and_mode() {
@@ -534,7 +624,7 @@ fn of_two_failing_chains_every_engine_reports_the_first_declared() {
     for (label, read) in reads {
         let want = first_failure(src, Engine::Interpreter(JitMode::Off), &drive, read);
         assert!(
-            want.contains("(output a)"),
+            want.contains("in 'a' (to_i64) while"),
             "{label}: the interpreter reports another node:\n{want}"
         );
         for engine in every_engine_and_mode() {

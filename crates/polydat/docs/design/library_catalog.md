@@ -289,7 +289,7 @@ misuse without guessing the workload's structure:
 
 ```text
 pick: no selector matched (all N=2 booleans false)
-  ↳ in node `pick` (output `target_index_table`)
+  ↳ in 'target_index_table' (pick)
      while evaluating <op-template `indexes_present`>
   ↳ inputs: [Bool(false), Bool(false), Str("system_views.sai_column_indexes"), Str("system_views.indexes")]
   ↳ hint: did the probe phase that sets these booleans run
@@ -411,6 +411,22 @@ of 'p' (stability_profile) must be one timestamp per sample when unit is
 input`, for `p := stability_profile(…)`), out of order, or not one per
 sample. A computed
 argument with no answer, and an empty window, make every member `None`.
+
+The timestamps' length is checked against the samples' only where the
+build knows both. With constant timestamps and samples the program
+computes, an extern or a binding of the cycle, the build knows the
+timestamps' length but not the samples', which a run decides, so the
+program builds, and a run whose samples are not one per timestamp has
+no answer: every member is `None`, on every engine, as for any other
+computed argument with none. A host that fixes the window's length
+checks it there, or makes the timestamps of the same computation as the
+samples:
+
+```text
+extern xs: vec_f64 = [1.0, 2.0, 3.0]
+p := stability_profile(xs, [10], "ms", [1, 2])   # builds; p.n, p.center, … are None while xs holds 3 samples
+q := stability_profile([1.0, 2.0, 3.0], [10], "ms", [1, 2])   # refused: port 'timestamps' of 'q' (stability_profile) must be one timestamp per sample (3) …
+```
 
 The example from the issue, per-second samples over the last 15 s to
 300 s in 6 buckets reduced by their mean:
@@ -1066,8 +1082,8 @@ argument, and each refusal has a case under `tests/ui/fail/`.
    never reaches. Its message names the argument's Rust type, the port
    type, and the type received, and the engine's failure report adds
    the node's name ([Engines](engines.md) §3.4), as in
-   ``Wire<String>::extract: expected str, got u64; … ↳ in node
-   `<node>` ``.
+   ``Wire<String>::extract: expected str, got u64; … ↳ in 'x'
+   (<node>) ``.
 7. **Build context at setup.** A setup whose `from` list names `ctx`
    first receives the node's `&BuildContext` (see "Host-registered
    nodes") as its function's first argument, before the named consts:

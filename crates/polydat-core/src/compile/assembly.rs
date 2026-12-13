@@ -77,7 +77,7 @@ struct PendingNode {
 fn sink_shown(labels: &HashMap<String, String>, name: &str, func: &str) -> String {
     match labels.get(name) {
         Some(label) => label.clone(),
-        None if name.starts_with("__") || name.contains("__anon_") => {
+        None if !crate::kernel::is_written_name(name) => {
             format!("a `{func}` the compiler placed")
         }
         None => format!("'{name}' ({func})"),
@@ -414,8 +414,43 @@ pub(crate) struct ResolvedDag {
     /// The fold record of the source this graph was assembled from,
     /// where the source keeps one (engines.md §3.1).
     pub(crate) folds: Option<std::sync::Arc<crate::kernel::FoldRecord>>,
+    /// Per output, the node that computes it as a failure names it
+    /// ([`FailureLabels`]).
+    pub(crate) labels: FailureLabels,
+    /// The outputs a kernel lists, in declaration order
+    /// ([`listed_outputs`]).
+    pub(crate) listed: ListedOutputs,
 }
 
+/// The outputs a kernel lists
+/// ([`Kernel::output_names`](crate::kernel::Kernel::output_names)), in
+/// declaration order: those the program wrote, each binding, each
+/// record's member, each input and tile, and none the compiler made for a
+/// part of an expression (`r__anon_0`), a module's body (`__m_0_y`) or a
+/// node of its own (`__fold_arg_0`). Every output is still read by name.
+pub(crate) type ListedOutputs = std::sync::Arc<[String]>;
+
+/// The outputs of `order` a kernel lists ([`ListedOutputs`]): each whose
+/// name the program could have written
+/// ([`is_written_name`](crate::kernel::is_written_name)), and each of
+/// `written`, which the program wrote under a name that reads as the
+/// compiler's.
+fn listed_outputs(order: &[String], written: &std::collections::HashSet<String>) -> ListedOutputs {
+    order
+        .iter()
+        .filter(|n| crate::kernel::is_written_name(n) || written.contains(*n))
+        .cloned()
+        .collect()
+}
+
+/// What the program wrote for each node, by the name of each output it
+/// computes: the text a run-time failure names the node by on every
+/// engine (engines.md §3.4), as a build refusal names it
+/// ([`PolydatAssembler::label_call`]): `'checked' (assert_in_range)`,
+/// `` `assert_in_range(…)` at line 2, col 10 ``, or "a `to_f64` the
+/// compiler placed". Keyed by output name, which every engine and every
+/// rewrite of the graph keeps, where a node's index is not kept.
+pub(crate) type FailureLabels = std::sync::Arc<HashMap<String, String>>;
 impl ResolvedDag {
     /// Coordinate input names (for P2/P3 kernels that use positional u64 buffers).
     fn input_names(&self) -> Vec<String> {
@@ -1039,6 +1074,11 @@ pub struct PolydatAssembler {
     /// node's name ([`Self::label_call`]): how a refusal of one of its
     /// inputs names it, in place of a name the compiler made up.
     call_labels: HashMap<String, String>,
+    /// The outputs the program wrote whose names read as the compiler's
+    /// own (`__r := …`, its members `__r.level`), which
+    /// [`Kernel::output_names`](crate::kernel::Kernel::output_names)
+    /// lists all the same ([`Self::mark_written_output`]).
+    written_outputs: std::collections::HashSet<String>,
 }
 
 /// `(coord_slots, total_slots, steps, named outputs, ref-slot
@@ -1111,6 +1151,7 @@ impl PolydatAssembler {
             folds: None,
             pure_calls: HashMap::new(),
             call_labels: HashMap::new(),
+            written_outputs: std::collections::HashSet::new(),
         }
     }
 
@@ -1123,6 +1164,18 @@ impl PolydatAssembler {
     /// names it so.
     pub(crate) fn label_call(&mut self, node: &str, label: String) {
         self.call_labels.insert(node.to_string(), label);
+    }
+
+    /// Mark the output `name` as one the program wrote, a binding, a
+    /// record's member, an input or a tile of its own, so a kernel lists
+    /// it among its outputs whatever its name reads as
+    /// ([`listed_outputs`]). A name the compiler made up for a part of
+    /// an expression, a module's body or a node of its own is listed
+    /// only where it reads as no such name.
+    pub(crate) fn mark_written_output(&mut self, name: &str) {
+        if !crate::kernel::is_written_name(name) {
+            self.written_outputs.insert(name.to_string());
+        }
     }
 
     /// The node an identical pure call placed earlier in this scope
@@ -1758,6 +1811,8 @@ impl PolydatAssembler {
         )?;
         kernel.set_resources(resolved.resources.clone());
         kernel.set_graph_identity(identity);
+        kernel.set_failure_labels(resolved.labels.clone());
+        kernel.set_listed_outputs(resolved.listed.clone());
         if !cursors.is_empty() {
             kernel.set_cursor_schemas(cursors);
         }
@@ -1881,6 +1936,7 @@ impl PolydatAssembler {
         extras.externs.set_resources(resolved.resources.clone());
         extras.externs.set_graph_identity(resolved.graph_identity());
         extras.externs.set_output_names(&resolved.output_order);
+        extras.externs.set_listed_outputs(resolved.listed.clone());
         extras
             .externs
             .set_dataset_sources(dataset_sources_of_outputs(resolved));
@@ -2184,6 +2240,7 @@ impl PolydatAssembler {
         externs.set_resources(resolved.resources.clone());
         externs.set_graph_identity(resolved.graph_identity());
         externs.set_output_names(&resolved.output_order);
+        externs.set_listed_outputs(resolved.listed.clone());
         externs.set_dataset_sources(dataset_sources_of_outputs(resolved));
         externs.set_output_modifiers(&resolved.output_modifiers);
         externs.set_const_inits(&resolved.const_inits);
@@ -2300,6 +2357,11 @@ impl PolydatAssembler {
                     .zip(read_types_of(node.as_ref(), wires))
                     .collect();
                 crate::compile::NodeSite {
+                    shown: crate::kernel::engines::failure_label(
+                        &node.meta().name,
+                        &outputs,
+                        &resolved.labels,
+                    ),
                     name: node.meta().name.to_string(),
                     outputs,
                     inputs,
@@ -3317,6 +3379,7 @@ impl PolydatAssembler {
             .collect();
 
         let mut final_output_map: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut labels: HashMap<String, String> = HashMap::new();
         for (name, wire_ref) in &self.outputs {
             match wire_ref {
                 WireRef::Input(coord_name) => {
@@ -3330,9 +3393,13 @@ impl PolydatAssembler {
                         .get(node_name)
                         .ok_or_else(|| AssemblyError::UnknownWire(node_name.clone()))?;
                     final_output_map.insert(name.clone(), (old_to_new[*old_idx], *port));
+                    let func = &final_nodes[old_to_new[*old_idx]].meta().name;
+                    labels.insert(name.clone(), sink_shown(&self.call_labels, node_name, func));
                 }
             }
         }
+        let labels: FailureLabels = std::sync::Arc::new(labels);
+        let listed = listed_outputs(&self.output_order, &self.written_outputs);
 
         // Structural type-round-trip lint (see
         // `compile::roundtrip_lint`): a value modulated `T → Y → … → T`
@@ -3378,6 +3445,8 @@ impl PolydatAssembler {
                 not_native: Vec::new(),
                 ranks: Vec::new(),
                 folds: self.folds,
+                labels,
+                listed,
             };
             Self::log_forms(&resolved_view, log);
             return Ok(resolved_view);
@@ -3400,6 +3469,8 @@ impl PolydatAssembler {
             not_native: Vec::new(),
             ranks: Vec::new(),
             folds: self.folds,
+            labels,
+            listed,
         })
     }
 }

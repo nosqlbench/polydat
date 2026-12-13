@@ -58,6 +58,18 @@ fn refusal(src: &str) -> String {
     }
 }
 
+/// The refusal of `src` on every engine, which all refuse it alike.
+fn refused_on_every_engine(src: &str) -> String {
+    let want = refusal(src);
+    for engine in engines() {
+        match compile(src, &CompileOptions::default().engine(engine)) {
+            Ok(_) => panic!("{engine}: built\n{src}"),
+            Err(e) => assert_eq!(e.to_string(), want, "{engine}"),
+        }
+    }
+    want
+}
+
 /// `names` read after the coordinates are put to `cycle`.
 fn read(k: &mut dyn Kernel, cycle: u64, names: &[&str]) -> Vec<Value> {
     k.put_coordinates(&[cycle]);
@@ -571,6 +583,44 @@ h := apply({arg}, cycle)
          `fn(f64) -> f64`; a function type's parameters and result are values, since a \
          function is passed only to a module parameter (type_system.md §9)"
     );
+}
+
+/// A call of a function parameter in a tile's hole, and in a
+/// projection's body, is checked against the parameter's declared type
+/// where it is substituted, as a module body's call is, so the refusal
+/// names the parameter (module_system.md §8). It was refused as a type
+/// mismatch at the callee's input, at `line 1, col 1`. An argument that
+/// reads a name the projection binds is left to the callee.
+#[test]
+fn a_tile_checks_a_call_of_a_function_parameter_against_its_type() {
+    let want = "line 6, col 20: `f` is the function parameter fn(f64) -> f64 of `show`, and its \
+                parameter `input` takes `\"a\"`, a str, which does not reach f64 \
+                (module_system.md §8)";
+    for tile in [
+        "${f(x)}",
+        "@for k in 1..3 { ${f(x)} }",
+        "@if f(x) > 0.0 { big }",
+    ] {
+        let src = format!(
+            "input cycle: u64\n\
+             show(f: fn(f64) -> f64, x: str) -> (t: str) := {{\n    \
+             tile s : text := \"{tile}\"\n    t := s\n}}\n\
+             o := show(f64_neg, \"a\")\n"
+        );
+        assert_eq!(refused_on_every_engine(&src), want, "{tile}");
+    }
+    let src = "input cycle: u64\n\
+               show(f: fn(f64) -> f64, x: f64) -> (t: str) := {\n    \
+               tile s : text := \"${f(x)} @for k in 1..3 { ${f(to_f64(k))} }\"\n    t := s\n}\n\
+               o := show(f64_neg, 2.0)\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        assert_eq!(
+            read(k.as_mut(), 0, &["o"]),
+            [Value::Str("-2.0 -1.0-2.0".into())],
+            "{engine}"
+        );
+    }
 }
 
 /// A tile's hole and branch condition are expressions of the scope the

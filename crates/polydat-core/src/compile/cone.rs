@@ -1312,6 +1312,8 @@ mod jit_impl {
             folds: None,
             not_native: Vec::new(),
             ranks: Vec::new(),
+            labels: dag.labels.clone(),
+            listed: dag.listed.clone(),
         };
 
         let restore = |sub_nodes: Vec<Box<dyn PolydatNode>>,

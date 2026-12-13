@@ -2003,7 +2003,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                 );
                 print_regions(&compiled.run_regions);
                 println!("The region that produces each output:");
-                for name in program.output_names() {
+                for name in program.own_output_names() {
                     if let Some((index, region)) = compiled.run_regions.region_of_output(name) {
                         println!("  {name:<24} [{index:>3}] {}", region.kind);
                     }
@@ -2048,7 +2048,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                 println!(
                     "Provenance records which inputs can invalidate each output. A pull only recomputes nodes reachable from a changed input."
                 );
-                for name in program.output_names() {
+                for name in program.own_output_names() {
                     let Some((node, _)) = program.resolve_output(name) else {
                         continue;
                     };

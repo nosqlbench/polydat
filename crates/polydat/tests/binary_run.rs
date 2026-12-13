@@ -547,14 +547,17 @@ fn explain_engines_describes_the_run_engine() {
         closures.contains("For comparison, the interpreter"),
         "{closures}"
     );
-    // Each output is given the region of the run engine.
+    // Each output the program names is given the region of the run
+    // engine: the six it binds and reads, and not `c + s`, the part of
+    // `b`'s expression the compiler made a node of.
     let outputs: Vec<&str> = closures
         .lines()
         .skip_while(|l| !l.starts_with("The region that produces each output"))
         .skip(1)
         .take_while(|l| l.starts_with("  ") && !l.starts_with("  ["))
         .collect();
-    assert_eq!(outputs.len(), 7, "{closures}");
+    assert_eq!(outputs.len(), 6, "{closures}");
+    assert!(!outputs.iter().any(|l| l.contains("__anon_")), "{closures}");
     assert!(
         outputs.iter().all(|l| l.ends_with("closure step")),
         "{closures}"

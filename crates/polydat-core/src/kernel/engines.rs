@@ -464,7 +464,7 @@ fn output_port(program: &PolydatProgram, name: &str) -> (usize, usize) {
         None => crate::kernel::unknown_output(
             name,
             program
-                .output_names()
+                .listed_output_names()
                 .iter()
                 .map(|n| n.to_string())
                 .collect(),
@@ -749,7 +749,7 @@ fn failed_node(
     let enriched = if program.nodes[node_idx].fusion_subgraph().is_some()
         && payload
             .downcast_ref::<String>()
-            .is_some_and(|s| s.contains("↳ in node"))
+            .is_some_and(|s| s.contains(ENRICHED_INPUTS))
     {
         *payload.downcast::<String>().expect("checked above")
     } else {
@@ -864,51 +864,66 @@ pub(crate) fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String
         .unwrap_or_else(|| "<non-string panic payload>".into())
 }
 
+/// The line [`enrich_panic`] ends a message with, before the inputs: a
+/// payload that holds it is enriched already (a native cone's member's
+/// failure), and is not enriched again.
+const ENRICHED_INPUTS: &str = "\n  ↳ inputs: [";
+
+/// How a run-time failure names the node of the function `function`
+/// that computes `outputs` (sorted): what the program wrote for it, as
+/// the compiler labelled it and a build refusal names it
+/// (`PolydatAssembler::label_call`), from `labels`, keyed by output
+/// name: the binding, `'checked' (assert_in_range)`, or the call at its
+/// position, `` `assert_in_range(…)` at line 2, col 10 ``, for a call
+/// nested in an expression or in a module's body, or "a `to_f64` the
+/// compiler placed". A node no label covers, one a host built from
+/// parts, is named by the outputs the program names,
+/// `'r' (hash)`, else as one the compiler placed, and a node with no
+/// output at all as "a `hash` with no declared output". Never a name
+/// the compiler made up (`n__anon_0`, `__str_to_u64`'s node).
+pub(crate) fn failure_label(
+    function: &str,
+    outputs: &[impl AsRef<str>],
+    labels: &std::collections::HashMap<String, String>,
+) -> String {
+    if let Some(label) = outputs.iter().find_map(|o| labels.get(o.as_ref())) {
+        return label.clone();
+    }
+    let written: Vec<&str> = outputs
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|n| super::is_written_name(n))
+        .collect();
+    if !written.is_empty() {
+        format!("'{}' ({function})", written.join(", "))
+    } else if outputs.is_empty() {
+        format!("a `{function}` with no declared output")
+    } else {
+        format!("a `{function}` the compiler placed")
+    }
+}
+
 /// Build the rich diagnostic message for a node-level eval panic, on
-/// every engine (engines.md §3.4): the original payload, the node's
-/// function name, every output it feeds that the program names (an
-/// output named for a part of an expression, `n__anon_0`, is left out,
-/// and a node that feeds only such outputs is "a part of an
-/// expression"), the program's diagnostic
-/// context (typically the source path / scope label), and the input
-/// values, already formatted (the interpreter's `Value`s through
-/// [`format_value_for_diag`], a compiled kernel's slots through its
-/// decoder). This is what the user sees instead of the bare panic
+/// every engine (engines.md §3.4): the original payload, the node as
+/// the program wrote it, `shown` ([`failure_label`]), the program's
+/// diagnostic context (typically the source path / scope label), and
+/// the input values, already formatted (the interpreter's `Value`s
+/// through [`format_value_for_diag`], a compiled kernel's slots through
+/// its decoder). This is what the user sees instead of the bare panic
 /// payload, and it reads the same whichever engine raised it.
 ///
 /// It names no source location of polydat's own. Native code that
 /// fails in an inline check (a division by zero, `is_positive`) has no
 /// Rust frame to name, so a location could not be the same on every
-/// engine; and what a program's author acts on is the node, its
-/// outputs and the values it was called with, which the message
-/// holds.
+/// engine; and what a program's author acts on is the binding or call,
+/// and the values it was called with, which the message holds.
 pub(crate) fn enrich_panic(
     payload: Box<dyn std::any::Any + Send>,
-    node_name: &str,
-    output_names: &[&str],
+    shown: &str,
     context: &str,
     inputs: &[String],
 ) -> String {
     let original = panic_payload_text(payload.as_ref());
-    // A name the compiler made up for a part of an expression
-    // (`n__anon_0`) is no name the program wrote, so it is not shown.
-    let written: Vec<&str> = output_names
-        .iter()
-        .copied()
-        .filter(|n| !n.starts_with("__") && !n.contains("__anon_"))
-        .collect();
-    let outputs_label = if output_names.is_empty() {
-        "no declared output".to_string()
-    } else if written.is_empty() {
-        "a part of an expression".to_string()
-    } else {
-        let output_names = &written;
-        format!(
-            "output{} {}",
-            if output_names.len() == 1 { "" } else { "s" },
-            output_names.join(", ")
-        )
-    };
     let mut input_label = String::new();
     for (i, v) in inputs.iter().enumerate() {
         if i > 0 {
@@ -916,11 +931,7 @@ pub(crate) fn enrich_panic(
         }
         input_label.push_str(&format!("[{i}]={v}"));
     }
-    format!(
-        "{original}\n  ↳ in node `{node_name}` ({outputs_label}) \
-         while evaluating {context}\n  \
-         ↳ inputs: [{input_label}]"
-    )
+    format!("{original}\n  ↳ in {shown} while evaluating {context}{ENRICHED_INPUTS}{input_label}]")
 }
 
 /// Re-raise an enriched message as the interpreter does: through
@@ -933,19 +944,20 @@ pub(crate) fn reraise_enriched(enriched: String) -> ! {
     std::panic::panic_any(enriched)
 }
 
-/// The interpreter's enrichment: the node's name and outputs from the
-/// program, the inputs as the `Value`s it was called with.
+/// The interpreter's enrichment: the node as the program wrote it, from
+/// its outputs and the program's labels, the inputs as the `Value`s it
+/// was called with.
 fn enrich_eval_panic(
     payload: Box<dyn std::any::Any + Send>,
     program: &PolydatProgram,
     node_idx: usize,
     inputs: &[Value],
 ) -> String {
-    let node_name = program
-        .nodes
-        .get(node_idx)
-        .map(|n| n.meta().name.to_string())
-        .unwrap_or_else(|| format!("<unknown node #{node_idx}>"));
+    let Some(node) = program.nodes.get(node_idx) else {
+        let inputs: Vec<String> = inputs.iter().map(format_value_for_diag).collect();
+        let shown = format!("an unknown node #{node_idx}");
+        return enrich_panic(payload, &shown, program.context(), &inputs);
+    };
     let mut output_names: Vec<&str> = program
         .output_map_iter()
         .filter_map(|(name, (n_idx, _))| {
@@ -957,14 +969,9 @@ fn enrich_eval_panic(
         })
         .collect();
     output_names.sort();
+    let shown = failure_label(&node.meta().name, &output_names, program.failure_labels());
     let inputs: Vec<String> = inputs.iter().map(format_value_for_diag).collect();
-    enrich_panic(
-        payload,
-        &node_name,
-        &output_names,
-        program.context(),
-        &inputs,
-    )
+    enrich_panic(payload, &shown, program.context(), &inputs)
 }
 
 /// Format a `Value` into a short diagnostic string. Strings are

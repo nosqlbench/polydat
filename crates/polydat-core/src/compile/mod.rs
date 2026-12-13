@@ -199,7 +199,7 @@ macro_rules! kernel_accessors {
         #[inline]
         pub fn output_word(&self, name: &str) -> u64 {
             let Some(&slot) = self.core.output_map.get(name) else {
-                crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+                crate::kernel::unknown_output(name, self.core.externs.listed_outputs().to_vec())
             };
             self.core.guard_ref_slot(slot);
             self.core.buffer[slot]
@@ -1368,9 +1368,10 @@ macro_rules! impl_kernel_trait {
                 self.core.externs.input_names().to_vec()
             }
             /// In declaration order, as the interpreter lists them: the
-            /// assembler sets them on every compiled kernel.
+            /// assembler sets them on every compiled kernel, the outputs
+            /// the program wrote (`compile::assembly::ListedOutputs`).
             fn output_names(&self) -> Vec<String> {
-                self.core.externs.output_names().to_vec()
+                self.core.externs.listed_outputs().to_vec()
             }
             fn output_type(&self, name: &str) -> Option<crate::ast::PortType> {
                 self.core.output_types.get(name).copied()
@@ -2367,7 +2368,7 @@ macro_rules! shared_core_methods {
         #[inline(never)]
         fn pull_named_by_cone(&mut self, name: &str) -> crate::ast::Value {
             if !self.output_map.contains_key(name) {
-                crate::kernel::unknown_output(name, self.externs.output_names().to_vec());
+                crate::kernel::unknown_output(name, self.externs.listed_outputs().to_vec());
             }
             if self.drive.stale {
                 self.begin_epoch();
@@ -2519,7 +2520,7 @@ macro_rules! shared_core_methods {
 
         fn value_of(&self, name: &str) -> crate::ast::Value {
             let Some(&slot) = self.output_map.get(name) else {
-                crate::kernel::unknown_output(name, self.externs.output_names().to_vec())
+                crate::kernel::unknown_output(name, self.externs.listed_outputs().to_vec())
             };
             let ty = self
                 .output_types
@@ -2625,9 +2626,13 @@ pub(crate) struct Attribution {
 
 /// One node's identity for the failure path.
 pub(crate) struct NodeSite {
+    /// The node's function.
     pub(crate) name: String,
     /// The declared outputs the node feeds, sorted.
     pub(crate) outputs: Vec<String>,
+    /// The node as a failure names it: what the program wrote for it
+    /// (`kernel::engines::failure_label`).
+    pub(crate) shown: String,
     /// `(first slot, port type)` of every input port, in port order.
     pub(crate) inputs: Vec<(usize, crate::ast::PortType)>,
 }
@@ -2728,13 +2733,11 @@ impl Attribution {
         inputs: &[String],
     ) -> String {
         crate::kernel::engines::note_failed_member(step);
-        let site = self.sites.get(step);
-        let name = site
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| format!("<unknown node #{step}>"));
-        let outputs: Vec<&str> = site
-            .map(|s| s.outputs.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        crate::kernel::engines::enrich_panic(payload, &name, &outputs, &self.context, inputs)
+        let shown = self
+            .sites
+            .get(step)
+            .map(|s| s.shown.clone())
+            .unwrap_or_else(|| format!("an unknown node #{step}"));
+        crate::kernel::engines::enrich_panic(payload, &shown, &self.context, inputs)
     }
 }

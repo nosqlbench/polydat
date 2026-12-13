@@ -2246,6 +2246,17 @@ pub(super) struct Compiler {
     /// The bindings under construction, outermost first: what every
     /// node factory receives as its build context's binding chain.
     pub(super) binding_chain: Vec<String>,
+    /// The file that defines the module whose body is being inlined,
+    /// when it is not the program's source
+    /// ([`ResolvedModule::origin`]): where a call in that body is, for a
+    /// refusal that names it (`Compiler::try_inline_module`). `None`
+    /// outside any module body and in a module the program defines.
+    pub(super) inlining_origin: Option<String>,
+    /// The program's call of the module of another file whose body, or
+    /// a body inlined in it, is being inlined, as a label names it
+    /// (`` `mean_of` called at line 2, col 6 ``,
+    /// [`Compiler::written_at`]). `None` outside such a body.
+    pub(super) inlined_call: Option<String>,
     /// The resource scope of the tree being compiled: the root's,
     /// handed to every body compiler and every node factory.
     pub(super) resources: crate::resource::ResourceScope,
@@ -2624,6 +2635,8 @@ impl Compiler {
             pragmas: super::pragmas::PragmaSet::default(),
             current_binding: None,
             binding_chain: Vec::new(),
+            inlining_origin: None,
+            inlined_call: None,
             resources: crate::resource::ResourceScope::new(),
             tiles: Vec::new(),
             producers_seen: Vec::new(),
@@ -4095,6 +4108,28 @@ impl Compiler {
             }
         }
 
+        // The outputs the program wrote, a binding with its record's
+        // members, an input, an extern or a tile, are listed whatever
+        // their names read as; the compiler's own are not
+        // (`PolydatAssembler::mark_written_output`).
+        for stmt in &file.statements {
+            let names: Vec<&str> = match stmt {
+                Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
+                Statement::InputDecl(i) => vec![i.name.as_str()],
+                Statement::ExternPort(e) => vec![e.name.as_str()],
+                Statement::Tile(t) => vec![t.name.as_str()],
+                _ => Vec::new(),
+            };
+            for name in names {
+                asm.mark_written_output(name);
+                if let Some((output, _)) = self.shared_outputs.get(name) {
+                    asm.mark_written_output(output);
+                }
+                for (output, _) in self.binding_outputs(name) {
+                    asm.mark_written_output(&output);
+                }
+            }
+        }
         asm.set_context(&self.source_text, &self.context_label);
         // The strictness pragmas reach every kernel built from this
         // assembler, on every engine and on every entry point.

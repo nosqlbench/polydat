@@ -210,6 +210,81 @@ impl Compiler {
         }
     }
 
+    /// Check what a `fold` passes its function `fun`, the argument
+    /// `expr` in the role `role` (`map` or `step`), against the types of
+    /// the parameters it fills (module_system.md §8): `values`, each as a
+    /// refusal names it and of its type, fill the open parameters in
+    /// order, and the last `names.len()` of them, the tuple's elements,
+    /// fill them by name where every element names one, as the body
+    /// passes them. A function parameter of an enclosing inlining is
+    /// checked against its declared type, so the refusal names the
+    /// parameter; a module, or a function parameter declared
+    /// `fn(...)` that is bound to one, against the module's parameter
+    /// types. A library node's parameter is left to its call in the
+    /// body, which converts what it can.
+    fn check_fold_arguments(
+        &self,
+        expr: &Expr,
+        fun: &FnArg,
+        role: &str,
+        values: &[(String, Shape)],
+        names: &[String],
+        refuse: &dyn Fn(String) -> String,
+    ) -> Result<(), String> {
+        let bound = match expr {
+            Expr::Ident(name, _) if self.is_function(name) => Some(&self.functions[name]),
+            _ => None,
+        };
+        let declared = bound.filter(|b| !b.ty.variadic).map(|b| &b.ty);
+        if declared.is_none() && !self.has_known_module(&fun.callee) {
+            return Ok(());
+        }
+        if fun.open.len() != values.len() {
+            return Ok(());
+        }
+        let skip = values.len() - names.len();
+        let tail = &fun.open[skip..];
+        let by_name = names.iter().all(|n| tail.iter().any(|o| o.name == *n));
+        for (k, open) in fun.open.iter().enumerate() {
+            let value = if k < skip || !by_name {
+                &values[k]
+            } else {
+                let j = names
+                    .iter()
+                    .position(|n| *n == open.name)
+                    .expect("every element names an open parameter");
+                &values[skip + j]
+            };
+            let want = declared
+                .and_then(|d| d.params.get(k))
+                .unwrap_or(&open.shape);
+            if matches!(want, Shape::Value(PortType::Dyn))
+                || matches!(value.1, Shape::Value(PortType::Dyn))
+                || value.1.reaches(want)
+            {
+                continue;
+            }
+            let whose = match bound {
+                Some(b) => format!(
+                    "its {role}: `{}` is the function parameter {} of `{}`, passed `{}`, and",
+                    b.param,
+                    b.ty.to_text(),
+                    b.module,
+                    fun.text
+                ),
+                None => format!("its {role} `{}`:", fun.text),
+            };
+            return Err(refuse(format!(
+                "{whose} its parameter `{}` takes {}, {}, which does not reach {}",
+                open.name,
+                value.0,
+                value.1.described(),
+                want.text()
+            )));
+        }
+        Ok(())
+    }
+
     /// `call` with each filled argument of a value that this scope
     /// computes evaluated here, onto a wire the body reads
     /// (module_system.md §8: a function's filled arguments are evaluated
@@ -237,7 +312,7 @@ impl Compiler {
                 continue;
             }
             if functions.contains(&i) {
-                let resolved = self.resolve_functions(inner)?;
+                let resolved = self.resolve_functions(asm, inner)?;
                 if let Expr::Call(c) = &resolved {
                     *inner = Expr::Call(self.lift_arguments(asm, c, consts, cascade, refuse)?);
                 } else {
@@ -463,6 +538,32 @@ impl Compiler {
                 acc.described()
             )));
         }
+
+        // What the map and the step are passed, each checked against the
+        // type of the parameter it fills where that is the program's to
+        // say: a function parameter's declared type, or a module's
+        // parameter, so the refusal names the function the program
+        // passed and not the body the fold compiles.
+        let tuple: Vec<(String, Shape)> = names
+            .iter()
+            .zip(&element_shapes)
+            .map(|(n, s)| (format!("the element `{n}`"), s.clone()))
+            .collect();
+        if let (Some(expr), Some(m)) = (map_expr, &map) {
+            self.check_fold_arguments(expr, m, "map", &tuple, &names, &refuse)?;
+        }
+        let step_takes: Vec<(String, Shape)> =
+            std::iter::once(("the accumulator".into(), acc.clone()))
+                .chain(match &map {
+                    Some(m) => vec![("what the map answers".to_string(), m.result.clone())],
+                    None => tuple.clone(),
+                })
+                .collect();
+        let step_names: Vec<String> = match &map {
+            Some(_) => Vec::new(),
+            None => names.clone(),
+        };
+        self.check_fold_arguments(step_expr, &step, "step", &step_takes, &step_names, &refuse)?;
 
         // The tuple fills the open parameters by name when every element
         // is named by one, by position otherwise.

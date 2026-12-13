@@ -583,6 +583,98 @@ fn every_refusal_by_its_text() {
     }
 }
 
+/// The refusal of `src` on every engine, which all refuse it alike.
+fn refused_on_every_engine(src: &str) -> String {
+    let want = refusal(src);
+    for engine in engines() {
+        match compile(src, &CompileOptions::default().engine(engine)) {
+            Ok(_) => panic!("{engine}: built\n{src}"),
+            Err(e) => assert_eq!(e.to_string(), want, "{engine}"),
+        }
+    }
+    want
+}
+
+/// A refusal raised in the body of a reducer of the embedded library
+/// names the program's call of it, and says that the position after it
+/// is a line of the library's file (module_system.md §5): it read
+/// `line 170, col 10: …`, a line of `reducers.polydat` read as one of the
+/// program's.
+#[test]
+fn a_refusal_in_a_library_reducer_names_the_programs_call() {
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\nm := mean_of(for i in 0..4, map: f)\n\
+             f(i: u64, j: u64) -> (o: f64) := { o := to_f64(i) }\n"
+        ),
+        "in `mean_of` called at line 2, col 6: reducers.polydat line 170, col 10: `fold`: its \
+         map `f` has 2 open parameters, and the source's tuples have 1 element (`i`); the map \
+         takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)"
+    );
+    // The map the program passes takes a string, which the tuple's
+    // `u64` does not reach: refused naming `mean_of`'s parameter and the
+    // function passed, not in the words of the body's compile.
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\nm := mean_of(for i in 0..4, map: f)\n\
+             f(i: str) -> (o: f64) := { o := 1.0 }\n"
+        ),
+        "in `mean_of` called at line 2, col 6: reducers.polydat line 170, col 10: `fold`: its \
+         map: `map` is the function parameter fn(...) -> f64 of `mean_of`, passed `f`, and its \
+         parameter `i` takes the element `i`, a u64, which does not reach str \
+         (comprehension_forms.md §9.5.5)"
+    );
+}
+
+/// What a fold passes its map and its step is checked against the
+/// parameter types the program declares, where it substitutes them
+/// (module_system.md §8): a module's, and a function parameter's
+/// declared type, which the refusal names. It was refused as the body's
+/// compile, in the callee's words.
+#[test]
+fn a_fold_checks_what_it_passes_against_the_declared_types() {
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\ng(x: str) -> (y: f64) := { y := 1.0 }\n\
+             s := fold(for i in 0..3, f64_add(_, _), 0.0, map: g)\n"
+        ),
+        "line 3, col 6: `fold`: its map `g`: its parameter `x` takes the element `i`, a u64, \
+         which does not reach str (comprehension_forms.md §9.5.5)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\n\
+             total(f: fn(str) -> f64, n: u64) -> (s: f64) := {\n    \
+             s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: f)\n}\n\
+             g(x: str) -> (y: f64) := { y := 1.0 }\no := total(g, 4)\n"
+        ),
+        "line 3, col 10: `fold`: its map: `f` is the function parameter fn(str) -> f64 of \
+         `total`, passed `g`, and its parameter `x` takes the element `i`, a u64, which does not \
+         reach str (comprehension_forms.md §9.5.5)"
+    );
+    assert_eq!(
+        refused_on_every_engine(
+            "input cycle: u64\n\
+             total(f: fn(u64, str) -> u64, n: u64) -> (s: u64) := {\n    \
+             s := fold(for i in 0..{n}, f, 0)\n}\n\
+             h(acc: u64, x: str) -> (acc: u64) := { acc := acc + 1 }\no := total(h, 4)\n"
+        ),
+        "line 3, col 10: `fold`: its step: `f` is the function parameter fn(u64, str) -> u64 of \
+         `total`, passed `h`, and its parameter `x` takes the element `i`, a u64, which does not \
+         reach str (comprehension_forms.md §9.5.5)"
+    );
+    // A function parameter whose declared type the tuple reaches folds
+    // as it did, on every engine.
+    let src = "input cycle: u64\n\
+               total(f: fn(f64) -> f64, n: u64) -> (s: f64) := {\n    \
+               s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: f)\n}\n\
+               o := total(f64_neg, 4)\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        assert_eq!(read(k.as_mut(), 0, &["o"]), [Value::F64(-6.0)], "{engine}");
+    }
+}
+
 /// A fold holds the accumulator and the body's kernel, never the source:
 /// over ten million positions, on the most native engine the build has,
 /// its thread holds at most a few hundred kilobytes more at its peak

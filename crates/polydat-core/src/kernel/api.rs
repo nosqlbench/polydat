@@ -1228,7 +1228,13 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// Every input by name, the coordinates first.
     fn input_names(&self) -> Vec<String>;
 
-    /// Every named output.
+    /// Every output the program names, in declaration order: each
+    /// binding, and each member of a record (`p.level`). An output the
+    /// compiler made for a part of an expression (`r__anon_0`), a module
+    /// body's binding (`__m_0_y`) or a node of its own (`__fold_arg_0`) is not
+    /// listed, though it is still read by name where a host knows it;
+    /// a binding the program wrote under such a name (`__r := …`) is.
+    /// The same list on every engine.
     fn output_names(&self) -> Vec<String>;
 
     /// The declared port type of a named output.
@@ -1321,9 +1327,9 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
         let members: Vec<crate::kernel::MemberRef> = self
             .output_names()
             .iter()
-            .enumerate()
-            .filter_map(|(index, output)| {
+            .filter_map(|output| {
                 let path = output.strip_prefix(&prefix)?;
+                let index = self.output_index(internals::SEAL, output)?;
                 Some(crate::kernel::MemberRef::new(
                     path.to_string(),
                     crate::kernel::OutputRef::at(

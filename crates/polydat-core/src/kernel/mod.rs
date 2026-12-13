@@ -199,6 +199,19 @@ impl ConstInit {
     }
 }
 
+/// Whether `name` reads as a name the program wrote: a binding, a
+/// record's member (`p.level`, `p__level`), an input, or a name a host
+/// gave a node, and not one the compiler makes up for a part of an
+/// expression (`r__anon_0`), for a module body's binding (`__m_0_y`) or
+/// for another node of its own (`__fold_arg_0`, `__destruct_3`), which
+/// begin `__` or hold `__anon_`. A failure or a refusal names a node by
+/// such a name only, and [`Kernel::output_names`] lists the outputs of
+/// such names, with those the program wrote under a name that reads as
+/// the compiler's.
+pub(crate) fn is_written_name(name: &str) -> bool {
+    !name.starts_with("__") && !name.contains("__anon_")
+}
+
 /// The text of a caught panic: its `String` or `&str` payload.
 pub(crate) fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<String>() {

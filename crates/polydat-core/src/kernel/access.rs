@@ -54,9 +54,9 @@ pub struct OutputRef {
 }
 
 impl OutputRef {
-    /// The output at `index` among a kernel's output names, of the type
-    /// the kernel reports for it. For the kernel, which knows the index
-    /// is an output's.
+    /// The output at `index` among a kernel's outputs, of the type the
+    /// kernel reports for it. For the kernel, which knows the index is
+    /// an output's.
     pub(crate) fn at(index: usize, port_type: PortType) -> Self {
         OutputRef {
             index: index as u32,
@@ -64,8 +64,11 @@ impl OutputRef {
         }
     }
 
-    /// The output's position among [`Kernel::output_names`].
-    /// It describes the output; no public method of a kernel takes it.
+    /// The output's position among all of the kernel's outputs, in
+    /// declaration order, the ones the compiler made for parts of
+    /// expressions included, which [`Kernel::output_names`] does not
+    /// list (`PolydatProgram::output_names` lists them all). It describes
+    /// the output; no public method of a kernel takes it.
     #[inline]
     pub fn index(self) -> usize {
         self.index as usize
@@ -158,7 +161,8 @@ pub(crate) fn too_many_coordinates(given: usize, slots: usize) -> ! {
 
 /// The panic of a read by name of an output the kernel does not have:
 /// the text of [`ReadError::UnknownOutput`], which every engine's
-/// [`Kernel::pull`] raises alike. `known` is the kernel's outputs.
+/// [`Kernel::pull`] raises alike. `known` is the outputs the kernel
+/// lists ([`Kernel::output_names`]).
 #[cold]
 #[inline(never)]
 #[track_caller]

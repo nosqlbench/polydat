@@ -1849,7 +1849,7 @@ fn pure_native_refuses_arithmetic_with_no_answer() {
             "{node}: {text}"
         );
         assert!(
-            text.contains(&format!("in node `{node}`")),
+            text.contains(&format!("in 'o' ({node}) while")),
             "{node}: {text}"
         );
         k.put_coordinates(&[value_at]);

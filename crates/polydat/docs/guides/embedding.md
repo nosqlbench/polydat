@@ -195,10 +195,11 @@ resolves each on the kernel it holds, and then reads each by its
 position in the binding with `pull_at`, so no lookup runs per cycle.
 A position is the host's own: the order it named the outputs in. The
 index each output resolved to, which `outputs()` reports, is the
-output's position in `output_names`, which lists the anonymous
-intermediate wires too, so the indices of the named outputs are not
-consecutive; it describes the output, and no method of a kernel takes
-it, so an index found on one kernel cannot be read on another. The
+output's position among all of the program's outputs, the anonymous
+intermediate wires included, which `output_names` does not list, so
+the indices of the named outputs are not consecutive; it describes the
+output, and no method of a kernel takes it, so an index found on one
+kernel cannot be read on another. The
 binary's fibers (the worker loops that drive a run, one kernel each)
 pull this way.
 

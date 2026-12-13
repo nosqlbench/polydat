@@ -1333,7 +1333,7 @@ macro_rules! jit_accessors {
             match self.core.output_map.get(name) {
                 Some(&slot) => self.get_slot(slot),
                 None => {
-                    crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+                    crate::kernel::unknown_output(name, self.core.externs.listed_outputs().to_vec())
                 }
             }
         }
@@ -1357,7 +1357,7 @@ macro_rules! jit_accessors {
         /// reference into the buffer.
         pub fn output_value(&self, name: &str) -> crate::ast::Value {
             let Some(&slot) = self.core.output_map.get(name) else {
-                crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+                crate::kernel::unknown_output(name, self.core.externs.listed_outputs().to_vec())
             };
             let ty = self
                 .core
@@ -1508,7 +1508,7 @@ macro_rules! jit_accessors {
                 return self.pull_value_at(index);
             }
             let Some(&slot) = self.core.output_map.get(name) else {
-                crate::kernel::unknown_output(name, self.core.externs.output_names().to_vec())
+                crate::kernel::unknown_output(name, self.core.externs.listed_outputs().to_vec())
             };
             let ty = self
                 .core

@@ -109,12 +109,12 @@ fn const_key(c: &ConstArg) -> String {
 /// wrote, and otherwise, for a call nested in an expression, written in a
 /// module's body or answering a record within an expression, the call at
 /// its position, `` `stability_profile(…)` at line 2, col 6 ``
-/// ([`expr_label`]).
-fn call_label(call: &CallExpr, targets: &[String]) -> String {
+/// ([`Compiler::written_at`]).
+fn call_label(compiler: &Compiler, call: &CallExpr, targets: &[String]) -> String {
     if !targets.is_empty() && targets.iter().all(|t| is_written(t)) {
         format!("'{}' ({})", targets.join(", "), call.func)
     } else {
-        expr_label(&format!("{}(…)", call.func), call.span)
+        compiler.written_at(&format!("{}(…)", call.func), call.span)
     }
 }
 
@@ -123,7 +123,7 @@ fn call_label(call: &CallExpr, targets: &[String]) -> String {
 /// body's binding (`__m_0_o`) or for another internal node
 /// (`__destruct_3`).
 pub(super) fn is_written(name: &str) -> bool {
-    !name.starts_with("__") && !name.contains("__anon_")
+    crate::kernel::is_written_name(name)
 }
 
 /// How a refusal names a node the compiler placed for a part of an
@@ -134,6 +134,23 @@ pub(super) fn expr_label(shown: &str, span: Span) -> String {
 }
 
 impl Compiler {
+    /// How a refusal or a run-time failure names a part of an
+    /// expression, `shown` as written at `span` ([`expr_label`]). In the
+    /// body of a module of another file than the program's, the position
+    /// is a line of that file, and the program's call of the module is
+    /// named too (`Compiler::try_inline_module`): `` `f64_div(…)` at
+    /// reducers.polydat line 120, col 5, in `mean_of` called at line 2,
+    /// col 6 ``.
+    pub(super) fn written_at(&self, shown: &str, span: Span) -> String {
+        match (&self.inlining_origin, &self.inlined_call) {
+            (Some(file), Some(call)) => format!(
+                "`{shown}` at {file} line {}, col {}, in {call}",
+                span.line, span.col
+            ),
+            _ => expr_label(shown, span),
+        }
+    }
+
     /// Lower a call of a library node or a module, `call`, to the node
     /// it builds, bound to `targets` (polydat_grammar.md §8).
     ///
@@ -659,7 +676,7 @@ impl Compiler {
             }
         };
         asm.add_node(&name, node, wire_refs);
-        asm.label_call(&name, call_label(call, targets));
+        asm.label_call(&name, call_label(self, call, targets));
         if named.is_some() {
             self.all_names.push(name.clone());
         }

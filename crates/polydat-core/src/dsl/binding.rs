@@ -823,11 +823,11 @@ impl Compiler {
         // A node the compiler names for a part of an expression is
         // labelled with what the program wrote there, so a refusal of
         // one of its inputs never names the made-up node; a call's own
-        // lowering labels it the same way ([`super::call::expr_label`]).
+        // lowering labels it the same way ([`Self::written_at`]).
         if let [target] = targets
             && !super::call::is_written(target)
         {
-            let label = super::call::expr_label(&super::pprint::pp_expr(value), expr_span(value));
+            let label = self.written_at(&super::pprint::pp_expr(value), expr_span(value));
             asm.label_call(target, label);
         }
         let result = self.compile_binding_inner(asm, targets, value);

@@ -953,8 +953,11 @@ mod compile_cone_tests {
             force.contains(core),
             "cone message carries the same core: {force}"
         );
-        assert!(off.contains("in node"), "interpreter enriches: {off}");
-        assert!(force.contains("in node"), "cone enriches: {force}");
+        assert!(
+            off.contains("↳ in 'checked' ("),
+            "interpreter enriches: {off}"
+        );
+        assert!(force.contains("↳ in 'checked' ("), "cone enriches: {force}");
     }
 
     #[test]
@@ -1058,7 +1061,7 @@ mod compile_cone_tests {
                    checked := assert_positive(mul(x, 0))\n";
         let msg = capture_violation(src, JitMode::Force, 5);
         assert!(
-            msg.contains("↳ in node `assert_positive` (output checked) while evaluating"),
+            msg.contains("↳ in 'checked' (assert_positive) while evaluating"),
             "violation names the predicate as the program's node: {msg}"
         );
         assert!(

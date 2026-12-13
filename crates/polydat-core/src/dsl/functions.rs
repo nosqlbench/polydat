@@ -741,43 +741,7 @@ impl Compiler {
         let mut args = bound.fun.args.clone();
         for (k, (open, given)) in bound.fun.open.iter().zip(&matched).enumerate() {
             let Some(value) = *given else { continue };
-            // A variadic type declares no parameter types: the argument
-            // reaches the hole's own, which its callee checks.
-            let declared = bound.ty.params.get(k).unwrap_or(&open.shape);
-            let reaches = match declared {
-                Shape::Value(PortType::Dyn) => true,
-                Shape::Value(t) => match super::literal::SlotLiteral::of(value) {
-                    Some(literal) => literal.value_as(*t).is_ok(),
-                    None => {
-                        super::family::widens(super::binding::infer_expr_type(value, asm, self), *t)
-                    }
-                },
-                Shape::Record(r) => self.record_type_of(value).as_ref() == Some(r),
-                Shape::Function(_) | Shape::Source => false,
-            };
-            if !reaches {
-                let given = match self.record_type_of(value) {
-                    Some(r) => Shape::Record(r).described(),
-                    None => format!(
-                        "a {}",
-                        super::binding::infer_expr_type(value, asm, self).to_keyword()
-                    ),
-                };
-                let at = match super::binding::expr_span(value) {
-                    Span { line: 0, .. } => call.span,
-                    s => s,
-                };
-                return Err(format!(
-                    "line {}, col {}: {}, and its parameter `{}` takes `{}`, {given}, which does \
-                     not reach {} (module_system.md §8)",
-                    at.line,
-                    at.col,
-                    whose(),
-                    open.name,
-                    super::pprint::pp_expr(value),
-                    declared.text()
-                ));
-            }
+            self.check_function_argument(asm, &bound, call, k, value, false)?;
             args[open.arg] = match &args[open.arg] {
                 Arg::Named(name, _) => Arg::Named(name.clone(), value.clone()),
                 Arg::Positional(_) => Arg::Positional(value.clone()),
@@ -795,6 +759,81 @@ impl Compiler {
             _ => substituted,
         };
         self.compile_binding(asm, targets, &value)
+    }
+
+    /// Check the argument `value` that a call `call` of the function
+    /// parameter `bound` passes its `k`th open parameter against the
+    /// parameter's declared type (module_system.md §8). A variadic type
+    /// declares no parameter types, and the argument then reaches the
+    /// hole's own, which its callee checks. Refused, naming the
+    /// parameter, the argument and both types.
+    ///
+    /// Where `known_only`, an argument that reads a name this scope does
+    /// not hold, a name a tile's projection or a `fold`'s body binds,
+    /// is left to the callee: its type is not known here.
+    fn check_function_argument(
+        &self,
+        asm: &PolydatAssembler,
+        bound: &BoundFn,
+        call: &CallExpr,
+        k: usize,
+        value: &Expr,
+        known_only: bool,
+    ) -> Result<(), String> {
+        let open = &bound.fun.open[k];
+        let declared = bound.ty.params.get(k).unwrap_or(&open.shape);
+        if known_only {
+            let mut reads = BTreeSet::new();
+            super::refs::collect_expr_refs(value, &mut reads);
+            let held = |r: &String| {
+                self.input_names.contains(r)
+                    || asm.output_type(r).is_some()
+                    || asm.input_type(r).is_some()
+                    || self
+                        .record_type_of(&Expr::Ident(r.clone(), call.span))
+                        .is_some()
+            };
+            if !reads.iter().all(held) {
+                return Ok(());
+            }
+        }
+        let reaches = match declared {
+            Shape::Value(PortType::Dyn) => true,
+            Shape::Value(t) => match super::literal::SlotLiteral::of(value) {
+                Some(literal) => literal.value_as(*t).is_ok(),
+                None => {
+                    super::family::widens(super::binding::infer_expr_type(value, asm, self), *t)
+                }
+            },
+            Shape::Record(r) => self.record_type_of(value).as_ref() == Some(r),
+            Shape::Function(_) | Shape::Source => false,
+        };
+        if reaches {
+            return Ok(());
+        }
+        let given = match self.record_type_of(value) {
+            Some(r) => Shape::Record(r).described(),
+            None => format!(
+                "a {}",
+                super::binding::infer_expr_type(value, asm, self).to_keyword()
+            ),
+        };
+        let at = match super::binding::expr_span(value) {
+            Span { line: 0, .. } => call.span,
+            s => s,
+        };
+        Err(format!(
+            "line {}, col {}: `{}` is the function parameter {} of `{}`, and its parameter `{}` \
+             takes `{}`, {given}, which does not reach {} (module_system.md §8)",
+            at.line,
+            at.col,
+            bound.param,
+            bound.ty.to_text(),
+            bound.module,
+            open.name,
+            super::pprint::pp_expr(value),
+            declared.text()
+        ))
     }
 
     /// The indices among `call`'s arguments of those a function-typed
@@ -927,16 +966,23 @@ impl Compiler {
     /// expressions are written in these terms before it is. The filled
     /// arguments are expressions of the scope that wrote them, which the
     /// body reads as it reads any name of the enclosing scope.
-    pub(super) fn resolve_functions(&self, expr: &Expr) -> Result<Expr, String> {
-        let walk = |e: &Expr| self.resolve_functions(e);
+    pub(super) fn resolve_functions(
+        &self,
+        asm: &PolydatAssembler,
+        expr: &Expr,
+    ) -> Result<Expr, String> {
+        let walk = |e: &Expr| self.resolve_functions(asm, e);
         Ok(match expr {
             Expr::Ident(name, _) if self.is_function(name) => {
                 let fun = &self.functions[name].fun;
-                self.resolve_functions(&Expr::Call(CallExpr {
-                    func: fun.callee.clone(),
-                    args: fun.args.clone(),
-                    span: super::binding::expr_span(expr),
-                }))?
+                self.resolve_functions(
+                    asm,
+                    &Expr::Call(CallExpr {
+                        func: fun.callee.clone(),
+                        args: fun.args.clone(),
+                        span: super::binding::expr_span(expr),
+                    }),
+                )?
             }
             Expr::Call(call) if self.is_function(&call.func) => {
                 let bound = &self.functions[&call.func];
@@ -966,6 +1012,11 @@ impl Compiler {
                         bound.module
                     )
                 })?;
+                for (k, value) in matched.iter().enumerate() {
+                    if let Some(value) = value {
+                        self.check_function_argument(asm, bound, call, k, value, true)?;
+                    }
+                }
                 let values: Vec<Expr> = matched.iter().map(|m| m.cloned().unwrap()).collect();
                 let applied = apply_function(&bound.fun, &values, call.span);
                 let applied = match (&bound.fun.result, bound.ty.result.as_ref()) {
@@ -974,7 +1025,7 @@ impl Compiler {
                     }
                     _ => applied,
                 };
-                self.resolve_functions(&applied)?
+                self.resolve_functions(asm, &applied)?
             }
             Expr::Call(call) => {
                 let mut call = call.clone();

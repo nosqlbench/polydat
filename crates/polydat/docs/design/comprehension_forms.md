@@ -2954,7 +2954,12 @@ to sample it, which has no finite tuple set; a step or a map that is no
 function, or that names neither a module nor a library node; a map
 whose open parameters are not one per element; a step whose open
 parameters are not the accumulator and one per element (or the map's
-answer); a step whose result is no one type, or whose first open
+answer); a map or a step that a tuple's element, the accumulator or
+the map's answer does not reach, where the program says what the
+function takes: a function parameter of the enclosing module by its
+declared type, naming the parameter, and a module by its parameter
+types (a library node's parameter is left to its call, which converts
+what it can); a step whose result is no one type, or whose first open
 parameter does not take back what it answers; an accumulator holding a
 record of one member, at the top or nested, which a fold does not carry
 (make it that member's value, or a record of two members or more); a
@@ -2969,16 +2974,22 @@ s := fold(for i in 0..3, nope, 0.0)                                # `fold`: its
 s := fold(for i in 0..3, f64_add(_, _), 0.0, map: f64_add(_, _))   # `fold`: its map `f64_add(_, _)` has 2 open parameters, and the source's tuples have 1 element (`i`); the map takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)
 s := fold(for a in 0..2, b in 0..2, u64_add(_, _), 0)              # `fold`: its step `u64_add(_, _)` has 2 open parameters, and it takes the accumulator and the tuple's 2 elements (`a`, `b`), one per open parameter in the order the holes are written (comprehension_forms.md §9.5.5)
 s := fold(for i in 0..3, widen, 0)                                 # `fold`: its step `widen` answers a f64, and its first open parameter `acc`, the accumulator, takes a u64; a step takes back what it answers (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..3, f64_add(_, _), 0.0, map: g)               # `fold`: its map `g`: its parameter `x` takes the element `i`, a u64, which does not reach str (comprehension_forms.md §9.5.5)
+s := fold(for i in 0..{n}, f64_add(_, _), 0.0, map: f)             # (in `total(f: fn(str) -> f64, n: u64)`, called as `total(g, 4)`) `fold`: its map: `f` is the function parameter fn(str) -> f64 of `total`, passed `g`, and its parameter `x` takes the element `i`, a u64, which does not reach str (comprehension_forms.md §9.5.5)
+m := mean_of(for i in 0..4, map: g)                                # in `mean_of` called at line …, col 6: reducers.polydat line 170, col 10: `fold`: its map: `map` is the function parameter fn(...) -> f64 of `mean_of`, passed `g`, and its parameter `x` takes the element `i`, a u64, which does not reach str (comprehension_forms.md §9.5.5)
 s := fold(for i in 0..3, u64_add(_, _), 1.5)                       # `fold`: its starting accumulator `1.5` is a f64, and its step `u64_add(_, _)` answers a u64; the start is a value of the type the step answers (comprehension_forms.md §9.5.5)
 s := fold(for i in 0..3, keep(acc: _, x: _, w: p), 0.0)            # `fold`: the argument `p` of `keep` is a record {level: f64, stable: bool}, and a fold's functions take a record of this scope member by member; pass each member it reads (comprehension_forms.md §9.5.5)
 m := mean_of(3, map: to_f64(_))                                    # module `mean_of`: its parameter `source` is the comprehension type `for`, and `3` is no comprehension; pass a `for` expression or the name of a producer (module_system.md §8)
 v := mean_of(for k in 1, 2, 3, map: to_f64(_))                     # `mean_of` takes 2 arguments (`source`, `map`), and got 4
 ```
 
-Here `widen(acc: u64, i: u64) -> (r: f64)` answers an `f64`, and `p`
+Here `g(x: str) -> (y: f64)` takes a string, `widen(acc: u64, i: u64) -> (r: f64)` answers an `f64`, and `p`
 is a record of the scope (`p := stability(xs, 0.1, 2)`) that `keep`'s
 parameter `w` takes. The last line is the bracketing rule above: in a
 call's argument, `, 2` begins no clause and ends the comprehension.
+A refusal raised in the body of a library module, `mean_of`'s `fold`,
+names the program's call of it, and says that the position after it is
+a line of the library's file (module_system.md §5).
 
 ### 9.6 Core invariants
 

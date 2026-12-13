@@ -128,9 +128,9 @@ impl crate::kernel::Kernel for PolydatKernel {
     }
     fn output_names(&self) -> Vec<String> {
         self.program()
-            .output_names()
-            .iter()
-            .map(|s| s.to_string())
+            .listed_output_names()
+            .into_iter()
+            .map(str::to_string)
             .collect()
     }
     fn output_type(&self, name: &str) -> Option<PortType> {

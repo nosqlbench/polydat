@@ -170,6 +170,54 @@ fn an_accessor_reads_what_pull_returns_by_name() {
     }
 }
 
+/// `output_names` lists the outputs the program names, on every engine
+/// and in the same order: each binding, each member of a record, the
+/// externs and the tile, and a binding the program wrote under a name
+/// that reads as the compiler's (`__r`). It lists none of the outputs the
+/// compiler made for a part of an expression (`h__anon_0`), a module's
+/// body (`__mean_of_…`) or a fold's arguments, which it listed through
+/// 0.14.0; such an output is still read by name.
+#[test]
+fn output_names_lists_only_what_the_program_names() {
+    let src = "input cycle: u64\nextern e: u64 = 3\n\
+               __r := add(e, 1)\n\
+               p := stability([1.0, 2.0, 3.0], 0.1, 2)\n\
+               m := mean_of(for i in 0..4, map: to_f64(_))\n\
+               h := hash(hash(cycle) + e)\n\
+               tile t : text := \"${h}\"\n";
+    let want = build(src, Engine::Interpreter(JitMode::Off)).output_names();
+    assert_eq!(
+        want,
+        ["cycle", "e", "__r", "p.level", "p.stable", "m", "h", "t"],
+        "{want:?}"
+    );
+    for name in ["e", "__r", "p.level", "p.stable", "m", "h", "t"] {
+        assert!(want.iter().any(|n| n == name), "{name} in {want:?}");
+    }
+    assert!(
+        want.iter()
+            .all(|n| !n.contains("__anon_") && (n == "__r" || !n.starts_with("__"))),
+        "{want:?}"
+    );
+    for engine in engines() {
+        let mut k = build(src, engine);
+        assert_eq!(k.output_names(), want, "{engine}");
+        k.put_coordinates(&[4]);
+        assert_eq!(k.pull("__r"), Value::U64(4), "{engine}");
+    }
+    // The intermediate `hash(cycle) + 1` of `h` is not listed, and is
+    // read by its name as `g`, which binds the same expression, is.
+    let nested = "input cycle: u64\nh := hash(hash(cycle) + 1)\ng := hash(cycle) + 1\n";
+    for engine in engines() {
+        let mut k = build(nested, engine);
+        assert_eq!(k.output_names(), ["cycle", "h", "g"], "{engine}");
+        assert!(k.output("h__anon_0").is_ok(), "{engine}");
+        k.put_coordinates(&[4]);
+        let g = k.pull("g");
+        assert_eq!(k.pull("h__anon_0"), g, "{engine}");
+    }
+}
+
 /// An output is resolved once to a reference carrying its index and its
 /// declared type; a name that is not an output is refused, by the
 /// kernel, by an accessor and by an assigner, with an error that lists
@@ -182,10 +230,9 @@ fn an_output_is_resolved_once_and_an_unknown_name_is_refused() {
         k.put_coordinates(&[3, 4]);
         for name in ["n", "f", "m", "t"] {
             let output = k.output(name).expect("an output");
-            assert_eq!(
-                k.output_names().get(output.index()).map(String::as_str),
-                Some(name),
-                "{engine}"
+            assert!(
+                k.output_names().iter().any(|n| n == name),
+                "{engine}: {name} is listed"
             );
             assert_eq!(Some(output.port_type()), k.output_type(name), "{engine}");
             let by_position = polydat::kernel::Accessor::bind(&mut *k, &[name])
@@ -407,7 +454,7 @@ fn a_failing_node_is_attributed_and_the_accessor_stays_usable() {
             "{engine}: the set's failure against the pull's"
         );
         assert!(
-            by_set.contains("↳ in node `assert_in_range` (output checked)"),
+            by_set.contains("↳ in 'checked' (assert_in_range) while evaluating"),
             "{engine}: {by_set}"
         );
 

@@ -265,6 +265,8 @@ pub(crate) struct Externs {
     /// Every named output in declaration order, as the interpreter
     /// program lists them.
     output_names: Vec<String>,
+    /// The outputs the kernel lists ([`ListedOutputs`](crate::compile::assembly::ListedOutputs)).
+    listed_outputs: crate::compile::assembly::ListedOutputs,
     /// How the engine placed the program
     /// ([`Kernel::regions`](crate::Kernel::regions)). Shared: it is the
     /// same for every kernel of a program.
@@ -326,6 +328,7 @@ impl Clone for Externs {
             unset_read: self.unset_read,
             by_index: self.by_index.clone(),
             output_names: self.output_names.clone(),
+            listed_outputs: self.listed_outputs.clone(),
             regions: self.regions.clone(),
             dataset_sources: self.dataset_sources.clone(),
             cursors: self.cursors.clone(),
@@ -404,6 +407,7 @@ impl Externs {
             unset_read: 0,
             by_index,
             output_names: Vec::new(),
+            listed_outputs: std::sync::Arc::from([]),
             regions: Default::default(),
             dataset_sources: Default::default(),
             cursors: cursors.to_vec(),
@@ -1032,6 +1036,17 @@ impl Externs {
     }
 
     /// Every named output in declaration order.
+    /// Set the outputs the kernel lists, in declaration order.
+    pub(crate) fn set_listed_outputs(&mut self, listed: crate::compile::assembly::ListedOutputs) {
+        self.listed_outputs = listed;
+    }
+
+    /// The outputs the kernel lists
+    /// ([`Kernel::output_names`](crate::kernel::Kernel::output_names)).
+    pub(crate) fn listed_outputs(&self) -> &[String] {
+        &self.listed_outputs
+    }
+
     pub(crate) fn output_names(&self) -> &[String] {
         &self.output_names
     }

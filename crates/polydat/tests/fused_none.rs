@@ -308,7 +308,7 @@ fn a_member_that_fails_in_the_typed_evaluation_is_named() {
         message
     };
     let want = failure(REFERENCE, false);
-    assert!(want.contains("in node `__str_to_u64` (output p)"), "{want}");
+    assert!(want.contains("in 'p' (__str_to_u64) while"), "{want}");
     assert!(want.contains("Str(\"nope\")"), "{want}");
     for engine in engines() {
         for by_index in [false, true] {

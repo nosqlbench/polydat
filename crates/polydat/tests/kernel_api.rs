@@ -1260,14 +1260,16 @@ fn the_bound_calls_agree_with_the_named_ones_on_every_engine() {
         };
         let mut by_index = compile(SRC, &CompileOptions::default().engine(engine)).unwrap();
         let names = by_index.output_names();
+        let key = by_index.output("key").expect("an output");
         let mut drive = Assigner::bind(by_index.as_mut(), &["cycle"], &[], &["scale", "region"])
             .unwrap()
             .reading(&["key", "n"])
             .unwrap();
+        assert!(names.iter().any(|n| n == "key"), "{engine}: {names:?}");
         assert_eq!(
-            names[drive.outputs()[0].index()],
-            "key",
-            "{engine}: index among output_names"
+            drive.outputs()[0],
+            key,
+            "{engine}: the bound output is the one named"
         );
         for cycle in 0..4u64 {
             by_name.put_coordinates(&[cycle]);
