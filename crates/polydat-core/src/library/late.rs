@@ -20,15 +20,24 @@
 //!   node's number is written into an input slot of the kernel's own,
 //!   with each of the node's native constants (`jit_constants`) in a
 //!   slot after it (`kernel::late::StateSite`).
+//! - A list parameter's late value takes the place of the list the
+//!   program was typed with, whatever its length ([`LateParam::count`]),
+//!   and a node built with other output ports than the program's is
+//!   refused.
 //! - [`LateNode`] stands in the graph for the node. Its wires are the
 //!   node's own, the number's slot, then the native constants' slots.
-//!   Each kernel state holds the node it runs in the stand-in's binding
-//!   entry ([`ScratchElem::Late`], [`LateBound`]): the interpreter binds
-//!   it when the kernel is initialized and gathers only the node's own
-//!   wires, and the closure tier's closure compares the number with the
-//!   binding's and binds the node's own closure when it differs. Native
-//!   code reads each constant from its slot where it bakes an immediate
-//!   for a value known at build (`JitOp::Late`).
+//!   The interpreter binds the node it runs into the stand-in's binding
+//!   entry ([`ScratchElem::Late`], [`LateBound`]) when the kernel is
+//!   initialized and gathers only the node's own wires. The stand-in's
+//!   closure finds the node's own closure by the number in a table the
+//!   program keeps ([`ByNumber`]) and keeps nothing of the state's, but
+//!   for a node whose closure keeps scratch of another layout than the
+//!   step's ([`OwnScratch`]). Native code reads each constant from its
+//!   slot where it bakes an immediate for a value known at build
+//!   (`JitOp::Late`).
+//! - Until a kernel's first initialization sets it, a late node runs as
+//!   its [`provisional`](LateMemo::provisional) node, the one the
+//!   program was typed with ([`PROVISIONAL`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -44,6 +53,16 @@ use crate::dsl::factory::{BuildContext, ConstArg};
 /// no node.
 pub(crate) const UNSET: u64 = u64::MAX;
 
+/// The number a late node's slot holds while the kernel's first
+/// initialization has not set the node yet: the node built from the
+/// placeholders the program was typed with ([`LateMemo::provisional`]).
+/// What runs it then is an evaluation whose answer does not depend on
+/// it (a native cone, segment or program that holds the node beside the
+/// nodes of a `const` evaluated earlier), and setting the node writes
+/// its slot, which marks everything downstream of it, so no answer
+/// computed from the provisional node outlives initialization.
+pub(crate) const PROVISIONAL: u64 = u64::MAX - 1;
+
 /// One constant of a node that takes a value only when the kernel is
 /// initialized: where it stands among the node's constants, its
 /// parameter, and the parameter's slot type.
@@ -55,10 +74,16 @@ pub(crate) struct LateParam {
     pub(crate) parameter: String,
     /// The parameter's slot type.
     pub(crate) slot: SlotType,
+    /// For a parameter that takes a list, how many constants the list
+    /// the program was typed with has, from [`Self::index`] on: a
+    /// kernel's list takes their place, whatever its own length. `None`
+    /// for a parameter that takes one constant.
+    pub(crate) count: Option<usize>,
 }
 
 /// How to build a node from its late values: the call as the compiler
-/// lowered it, with a placeholder at each late constant.
+/// lowered it, with a placeholder at each late constant, and the types
+/// of the outputs the program was built for.
 pub(crate) struct LateRecipe {
     pub(crate) func: String,
     pub(crate) wires: Vec<WireRef>,
@@ -66,6 +91,9 @@ pub(crate) struct LateRecipe {
     pub(crate) consts: Vec<ConstArg>,
     pub(crate) late: Vec<LateParam>,
     pub(crate) context: BuildContext,
+    /// The template's output port types: a node built for a kernel's
+    /// values has these, or the values are refused.
+    pub(crate) outs: Vec<PortType>,
 }
 
 /// What a memo holds: each node it built, by its number, and the number
@@ -81,6 +109,15 @@ struct Built {
 pub(crate) struct LateMemo {
     recipe: LateRecipe,
     built: Mutex<Built>,
+    /// The node built from the recipe's placeholders, numbered
+    /// [`PROVISIONAL`]: built on the first ask.
+    provisional: std::sync::OnceLock<Arc<dyn PolydatNode>>,
+    /// Each node's `u64` closure, by number, where the template has
+    /// one: what the stand-in's closure runs on every engine that runs
+    /// closures.
+    u64_ops: ByNumber<crate::ast::CompiledU64Op>,
+    /// Each node's `u64` closure that may answer `None`, by number.
+    maybe_ops: ByNumber<crate::ast::CompiledU64MaybeOp>,
 }
 
 impl std::fmt::Debug for LateMemo {
@@ -116,13 +153,95 @@ pub(crate) fn const_arg_of(value: &Value, slot: SlotType) -> Result<ConstArg, St
     })
 }
 
+/// The constants a list parameter of slot type `slot` takes for
+/// `value`, one per element, as the compiler turns a list literal's
+/// elements into the node's trailing constants: an integer below zero
+/// is the negated literal, read as a float. Each element fits `slot`.
+pub(crate) fn const_args_of_list(value: &Value, slot: SlotType) -> Result<Vec<ConstArg>, String> {
+    let signed = |v: i64| {
+        if v >= 0 {
+            ConstArg::Int(v.unsigned_abs())
+        } else {
+            ConstArg::Float(v as f64)
+        }
+    };
+    let elements: Vec<ConstArg> = match value {
+        Value::VecU64(v) => v.as_slice().iter().map(|&n| ConstArg::Int(n)).collect(),
+        Value::VecI64(v) => v.as_slice().iter().map(|&n| signed(n)).collect(),
+        Value::VecI32(v) => v.as_slice().iter().map(|&n| signed(i64::from(n))).collect(),
+        Value::VecI16(v) => v.as_slice().iter().map(|&n| signed(i64::from(n))).collect(),
+        Value::VecI8(v) => v.as_slice().iter().map(|&n| signed(i64::from(n))).collect(),
+        Value::VecF64(v) => v.as_slice().iter().map(|&x| ConstArg::Float(x)).collect(),
+        Value::VecF32(v) => v
+            .as_slice()
+            .iter()
+            .map(|&x| ConstArg::Float(f64::from(x)))
+            .collect(),
+        Value::VecBool(v) => v.as_slice().iter().map(|&b| ConstArg::Bool(b)).collect(),
+        Value::VecStr(v) => v
+            .as_slice()
+            .iter()
+            .map(|s| ConstArg::Str(s.to_string()))
+            .collect(),
+        Value::None => return Err("has no value when the kernel is initialized".to_string()),
+        other => {
+            return Err(format!(
+                "expects a list of {}, got {}",
+                slot.type_name(),
+                other.type_name()
+            ));
+        }
+    };
+    if let Some((i, bad)) = elements.iter().enumerate().find(|(_, c)| !c.fits(slot)) {
+        return Err(format!(
+            "expects a list of {}, and element {i} is {}",
+            slot.type_name(),
+            bad.describe()
+        ));
+    }
+    Ok(elements)
+}
+
 impl LateMemo {
     /// The memo of `recipe`, holding nothing yet.
     pub(crate) fn new(recipe: LateRecipe) -> Arc<Self> {
         Arc::new(LateMemo {
             recipe,
             built: Mutex::new(Built::default()),
+            provisional: std::sync::OnceLock::new(),
+            u64_ops: ByNumber::new(),
+            maybe_ops: ByNumber::new(),
         })
+    }
+
+    /// The node the recipe's placeholders build, which the program's
+    /// template is: what a kernel runs for the node, numbered
+    /// [`PROVISIONAL`], while its first initialization has not set it.
+    /// Built on the first ask, once per program.
+    ///
+    /// # Panics
+    ///
+    /// When the placeholders no longer build the node: the compiler
+    /// built the template from them.
+    pub(crate) fn provisional(&self) -> Arc<dyn PolydatNode> {
+        Arc::clone(self.provisional.get_or_init(|| {
+            let r = &self.recipe;
+            let node = crate::dsl::factory::build_node(
+                &r.context,
+                &r.func,
+                &r.wires,
+                &r.wire_types,
+                &r.consts,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: the placeholders the program was built with no longer build \
+                             the node: {e}",
+                    r.func
+                )
+            });
+            Arc::from(node)
+        }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Built> {
@@ -158,10 +277,22 @@ impl LateMemo {
             }
         };
         let mut consts = r.consts.clone();
-        for (late, value) in r.late.iter().zip(values) {
-            let constant = const_arg_of(value, late.slot)
-                .map_err(|e| refused(&late.parameter, value, format!("{} {e}", late.parameter)))?;
-            consts[late.index] = constant;
+        // From the last constant back, so a list that takes another
+        // number of constants than it was typed with moves none of the
+        // places still to fill.
+        let mut order: Vec<usize> = (0..r.late.len().min(values.len())).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(r.late[k].index));
+        for k in order {
+            let (late, value) = (&r.late[k], &values[k]);
+            let named =
+                |e: String| refused(&late.parameter, value, format!("{} {e}", late.parameter));
+            match late.count {
+                None => consts[late.index] = const_arg_of(value, late.slot).map_err(named)?,
+                Some(count) => {
+                    let elements = const_args_of_list(value, late.slot).map_err(named)?;
+                    consts.splice(late.index..late.index + count, elements);
+                }
+            }
         }
         let node =
             crate::dsl::factory::build_node(&r.context, func, &r.wires, &r.wire_types, &consts)
@@ -174,6 +305,34 @@ impl LateMemo {
                         .join(", ");
                     refused(&parameter, values.first().unwrap_or(&Value::None), e)
                 })?;
+        let outs: Vec<PortType> = node.meta().outs.iter().map(|p| p.typ).collect();
+        if outs != r.outs {
+            let parameter = r
+                .late
+                .iter()
+                .map(|l| l.parameter.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let shown = |types: &[PortType]| {
+                types
+                    .iter()
+                    .map(|t| t.to_keyword())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(refused(
+                &parameter,
+                values.first().unwrap_or(&Value::None),
+                format!(
+                    "gives the node {} output(s) ({}), and the program was built for {} ({}): \
+                     the value has to keep the shape the program's own value gives it",
+                    outs.len(),
+                    shown(&outs),
+                    r.outs.len(),
+                    shown(&r.outs)
+                ),
+            ));
+        }
         let node: Arc<dyn PolydatNode> = Arc::from(node);
         let id = built.nodes.len();
         built.nodes.push(node.clone());
@@ -182,13 +341,16 @@ impl LateMemo {
     }
 
     /// The node numbered `id`, which a kernel's initialization wrote
-    /// into its slot.
+    /// into its slot: [`Self::provisional`] for [`PROVISIONAL`].
     ///
     /// # Panics
     ///
     /// When no node has that number: a kernel run before it was
     /// initialized.
     fn node(&self, id: u64) -> Arc<dyn PolydatNode> {
+        if id == PROVISIONAL {
+            return self.provisional();
+        }
         let built = self.lock();
         match built.nodes.get(id as usize) {
             Some(node) => node.clone(),
@@ -207,12 +369,15 @@ impl LateMemo {
     }
 }
 
-/// The node a kernel state runs for a [`LateNode`], held in the
+/// What a kernel state holds of its own for a [`LateNode`], in the
 /// stand-in's [`ScratchElem::Late`] entry
 /// ([`LateBinding`](crate::ast::LateBinding)): the node's number in the
-/// program's memo and the form the state's engine runs it in. Bound
-/// when the kernel is initialized (the interpreter) or by the first run
-/// after the number changed (the closure tier).
+/// program's memo and what the state's engine runs it with. Bound when
+/// the kernel is initialized (the interpreter, its native cones) or by
+/// the first run after the number changed (a closure whose node keeps
+/// scratch of another layout than the program was built for). A closure
+/// that runs over the step's own scratch holds nothing here: it finds
+/// the node's closure by its number ([`ByNumber`]).
 pub(crate) struct LateBound {
     /// The node's number, as the kernel's initialization wrote it.
     pub(crate) id: u64,
@@ -222,8 +387,9 @@ pub(crate) struct LateBound {
 impl LateBound {
     /// The binding a clone of the state holds: the same node over
     /// values, with scratch entries of the clone's own; nothing for a
-    /// closure, which the clone's first run binds again from the number
-    /// its slot holds.
+    /// closure's own scratch, which the clone's first run makes again
+    /// (the outputs it held are in the step's entries, which the clone
+    /// has copies of).
     pub(crate) fn for_clone(&self) -> Option<Self> {
         match &self.run {
             LateRun::Values { node, scratch } => Some(LateBound {
@@ -245,7 +411,7 @@ impl LateBound {
                     missing: *missing,
                 },
             }),
-            LateRun::U64(_) | LateRun::Kit { .. } => None,
+            LateRun::Own(_) => None,
         }
     }
 
@@ -271,8 +437,6 @@ enum LateRun {
         node: Arc<dyn PolydatNode>,
         scratch: Vec<ScratchBuf>,
     },
-    /// The node's `u64` closure, the closure tier's common case.
-    U64(crate::ast::CompiledU64Op),
     /// The words a native cone on the interpreter reads its late
     /// nodes' slots as, one per boundary input on them in their order,
     /// with which of them no initialization has written, and how many.
@@ -281,15 +445,86 @@ enum LateRun {
         unset: Vec<bool>,
         missing: usize,
     },
-    /// The node's closure in another form, with its scratch where it is
-    /// not the step's own.
-    Kit {
-        op: InnerOp,
-        /// `None` where the closure's scratch is the step's own entries
-        /// after the binding, which the engine owns as it owns any
-        /// step's (the storage of a by-reference output).
-        scratch: Option<Vec<ScratchBuf>>,
-    },
+    /// The scratch of the node's closure, where it keeps another layout
+    /// than the step's own entries.
+    Own(OwnScratch),
+}
+
+/// The scratch of a node whose closure keeps another layout than the
+/// node the program was typed with (`KitSite`): entries of the state's
+/// own, and which of them hold a by-reference output, each with the
+/// step's entry for that output.
+///
+/// A run takes the step's entries into those places, runs the closure,
+/// and gives them back, so the storage every output pair names is the
+/// step's, which the engine owns: a clone of the state publishes its
+/// pairs into its own copy of them (axiom S3), and the validator finds
+/// each pair where it looks (S9). The binding itself is not cloned; the
+/// clone's first run binds again.
+struct OwnScratch {
+    entries: Vec<ScratchBuf>,
+    /// `(own entry, step entry)` for each entry that holds an output.
+    outputs: Vec<(usize, usize)>,
+}
+
+impl OwnScratch {
+    /// The scratch for a closure of layout `elems` in a step of layout
+    /// `step_elems`: each entry that holds an output in one paired with
+    /// the entry for the same output in the other, in their order.
+    ///
+    /// # Panics
+    ///
+    /// When the two hold their outputs in entries of other kinds or
+    /// numbers: the nodes have other output ports, which a node built
+    /// for another value of the constants its template took does not.
+    fn new(func: &str, elems: Vec<ScratchElem>, step_elems: &[ScratchElem]) -> Self {
+        let holds = |e: &ScratchElem| {
+            !matches!(
+                e,
+                ScratchElem::Slots | ScratchElem::Kernels | ScratchElem::State | ScratchElem::Late
+            )
+        };
+        let own: Vec<usize> = (0..elems.len()).filter(|&k| holds(&elems[k])).collect();
+        let step: Vec<usize> = (0..step_elems.len())
+            .filter(|&k| holds(&step_elems[k]))
+            .collect();
+        if own.len() != step.len()
+            || own
+                .iter()
+                .zip(&step)
+                .any(|(&o, &s)| elems[o] != step_elems[s])
+        {
+            panic!(
+                "{func}: the node built for the values the kernel holds keeps its outputs in \
+                 scratch {elems:?}, and the program was built for {step_elems:?}"
+            );
+        }
+        OwnScratch {
+            entries: elems.into_iter().map(ScratchBuf::new).collect(),
+            outputs: own.into_iter().zip(step).collect(),
+        }
+    }
+
+    /// Run `op` over these entries with the step's output entries in
+    /// their places.
+    fn run(
+        &mut self,
+        op: &InnerOp,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        step: &mut [ScratchBuf],
+    ) -> bool {
+        self.trade(step);
+        let answered = op.run(inputs, outputs, &mut self.entries);
+        self.trade(step);
+        answered
+    }
+
+    fn trade(&mut self, step: &mut [ScratchBuf]) {
+        for &(own, at) in &self.outputs {
+            std::mem::swap(&mut self.entries[own], &mut step[at]);
+        }
+    }
 }
 
 /// Bind the stand-in whose scratch is `scratch` to `node`, numbered
@@ -312,22 +547,6 @@ pub(crate) fn bind_values(scratch: &mut [ScratchBuf], id: u64, node: Arc<dyn Pol
         run: LateRun::Values { node, scratch: own },
     }));
     true
-}
-
-/// Run the `u64` op `entry` binds over `own`, the node's own input
-/// slots, when it binds the node numbered `id`: `false`, running
-/// nothing, when it binds another number or no `u64` op. The stand-in's
-/// closure runs this first, on the closure tier.
-#[inline(always)]
-pub(crate) fn run_bound_u64(entry: &ScratchBuf, id: u64, own: &[u64], outputs: &mut [u64]) -> bool {
-    if let ScratchBuf::Late(crate::ast::LateBinding(Some(bound))) = entry
-        && bound.id == id
-        && let LateRun::U64(op) = &bound.run
-    {
-        op(own, outputs);
-        return true;
-    }
-    false
 }
 
 /// Write the words of `slots`, each `(input, word)` one late node's
@@ -377,48 +596,187 @@ pub(crate) fn bind_words(
     true
 }
 
-/// What the closure of a [`LateNode`] whose node's own closure is a
-/// plain `u64` op captures: the program's memo and how many of its
-/// input slots are the node's own (the number's slot follows them).
+/// How many node numbers [`ByNumber`] keeps in its first, inline,
+/// block: the programs whose late values take few distinct values find
+/// a closure with one comparison and one load.
+const INLINE: usize = 16;
+
+/// Values by node number, written once each and read without a lock:
+/// the closures of the nodes a program's memo built, which every kernel
+/// of the program finds by the number its slot holds. Numbers below
+/// [`INLINE`] are in an inline block, the rest in blocks that double in
+/// size, each made when a number first reaches it, and
+/// [`PROVISIONAL`]'s in an entry of its own.
+pub(crate) struct ByNumber<T> {
+    inline: [std::sync::OnceLock<T>; INLINE],
+    blocks: [std::sync::OnceLock<Box<[std::sync::OnceLock<T>]>>; 32],
+    provisional: std::sync::OnceLock<T>,
+}
+
+impl<T> ByNumber<T> {
+    pub(crate) fn new() -> Self {
+        ByNumber {
+            inline: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            blocks: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            provisional: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The value for `id`, where one was written in the inline block:
+    /// what a run looks up first, in one comparison and one load.
+    #[inline(always)]
+    pub(crate) fn get_inline(&self, id: u64) -> Option<&T> {
+        if id < INLINE as u64 {
+            return self.inline[id as usize].get();
+        }
+        None
+    }
+
+    /// The value for `id`, where one was written.
+    #[inline]
+    pub(crate) fn get(&self, id: u64) -> Option<&T> {
+        if id < INLINE as u64 {
+            return self.inline[id as usize].get();
+        }
+        self.get_outside(id)
+    }
+
+    /// [`Self::get`] for a number past the inline block.
+    #[inline(never)]
+    fn get_outside(&self, id: u64) -> Option<&T> {
+        if id == PROVISIONAL {
+            return self.provisional.get();
+        }
+        let (block, at) = Self::place(id)?;
+        self.blocks[block].get()?.get(at)?.get()
+    }
+
+    /// The block and the place in it of a number past the inline block:
+    /// block `b` holds `INLINE << b` numbers from `INLINE << b` less
+    /// `INLINE`. `None` past the last block.
+    fn place(id: u64) -> Option<(usize, usize)> {
+        let n = id.checked_add(INLINE as u64)?;
+        let block = (n.ilog2() - INLINE.ilog2()) as usize;
+        if block >= 32 {
+            return None;
+        }
+        Some((block, (n - ((INLINE as u64) << block)) as usize))
+    }
+
+    /// The value for `id`, made by `make` when none was written; one
+    /// value per number whoever asks first.
+    ///
+    /// # Panics
+    ///
+    /// For a number past the last block: more distinct values than a
+    /// memo numbers.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn get_or_init(&self, id: u64, make: impl FnOnce() -> T) -> &T {
+        if id < INLINE as u64 {
+            return self.inline[id as usize].get_or_init(make);
+        }
+        if id == PROVISIONAL {
+            return self.provisional.get_or_init(make);
+        }
+        let (block, at) = Self::place(id).unwrap_or_else(|| {
+            panic!("node number {id}: more distinct late values than a program numbers")
+        });
+        let entries = self.blocks[block].get_or_init(|| {
+            (0..INLINE << block)
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
+        entries[at].get_or_init(make)
+    }
+}
+
+/// `node`'s `u64` closure: the one form a stand-in whose template has
+/// it runs.
+///
+/// # Panics
+///
+/// When the node offers none: a node built for another value of the
+/// constants its template took offers the forms the template does.
+fn u64_op_of(node: &dyn PolydatNode) -> crate::ast::CompiledU64Op {
+    node.compiled_u64().unwrap_or_else(|| {
+        panic!(
+            "{}: the node built for the values the kernel holds offers no `u64` closure",
+            node.meta().name
+        )
+    })
+}
+
+/// `node`'s `u64` closure that may answer `None`, as [`u64_op_of`].
+fn u64_maybe_op_of(node: &dyn PolydatNode) -> crate::ast::CompiledU64MaybeOp {
+    node.compiled_u64_maybe().unwrap_or_else(|| {
+        panic!(
+            "{}: the node built for the values the kernel holds offers no `u64` closure \
+             that may answer None",
+            node.meta().name
+        )
+    })
+}
+
+/// What the `u64` closure of a [`LateNode`] captures: the program's
+/// memo, whose table holds each node's closure by number, and how many
+/// of its input slots are the node's own (the number's slot follows
+/// them).
 struct U64Site {
     memo: Arc<LateMemo>,
     own_slots: usize,
 }
 
 impl U64Site {
-    /// Run the op the state's binding holds over the node's own slots,
-    /// binding it first when the binding is for another number: the
-    /// first run of a kernel, or the first after it was initialized
-    /// again for other values. The bound path compares one number and
-    /// calls the op, with nothing to save or restore.
+    /// Run the closure of the node the number names over the node's own
+    /// slots: one lookup by the number, then the closure, with nothing
+    /// of the state's to read. A number past the table's inline block,
+    /// and the first run of a number anywhere in the program, which
+    /// makes its entry, take the path out of line, so the inline one
+    /// saves no register and ends in a jump to the closure.
     #[inline(always)]
-    fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) {
-        if let (Some(&id), Some(entry)) = (inputs.get(self.own_slots), scratch.first())
-            && run_bound_u64(entry, id, &inputs[..self.own_slots], outputs)
-        {
-            return;
+    fn run(&self, inputs: &[u64], outputs: &mut [u64]) {
+        let id = inputs[self.own_slots];
+        match self.memo.u64_ops.get_inline(id) {
+            Some(op) => op(&inputs[..self.own_slots], outputs),
+            None => self.run_found(id, inputs, outputs),
         }
-        self.bind_and_run(inputs, outputs, &mut scratch[0])
     }
 
-    /// Bind the op of the node the number names into `entry`, and run
-    /// it.
+    /// [`Self::run`] for a number with no entry in the inline block.
     #[cold]
     #[inline(never)]
-    fn bind_and_run(&self, inputs: &[u64], outputs: &mut [u64], entry: &mut ScratchBuf) {
+    fn run_found(&self, id: u64, inputs: &[u64], outputs: &mut [u64]) {
+        let ops = &self.memo.u64_ops;
+        let op = match ops.get(id) {
+            Some(op) => op,
+            None => ops.get_or_init(id, || u64_op_of(self.memo.node(id).as_ref())),
+        };
+        op(&inputs[..self.own_slots], outputs)
+    }
+
+    /// [`Self::run`] for a closure that may answer `None`: `false` when
+    /// it does.
+    #[inline(always)]
+    fn run_maybe(&self, inputs: &[u64], outputs: &mut [u64]) -> bool {
         let id = inputs[self.own_slots];
-        let node = self.memo.node(id);
-        let op = node.compiled_u64().unwrap_or_else(|| {
-            panic!(
-                "{}: the node built for the values the kernel holds offers no `u64` closure",
-                node.meta().name
-            )
-        });
-        op(&inputs[..self.own_slots], outputs);
-        entry.late_binding().0 = Some(Box::new(LateBound {
-            id,
-            run: LateRun::U64(op),
-        }));
+        match self.memo.maybe_ops.get_inline(id) {
+            Some(op) => op(&inputs[..self.own_slots], outputs),
+            None => self.run_maybe_found(id, inputs, outputs),
+        }
+    }
+
+    /// [`Self::run_maybe`] for a number with no entry in the inline
+    /// block.
+    #[cold]
+    #[inline(never)]
+    fn run_maybe_found(&self, id: u64, inputs: &[u64], outputs: &mut [u64]) -> bool {
+        let ops = &self.memo.maybe_ops;
+        let op = match ops.get(id) {
+            Some(op) => op,
+            None => ops.get_or_init(id, || u64_maybe_op_of(self.memo.node(id).as_ref())),
+        };
+        op(&inputs[..self.own_slots], outputs)
     }
 }
 
@@ -430,7 +788,7 @@ enum InnerOp {
 }
 
 impl InnerOp {
-    #[inline]
+    #[inline(always)]
     fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) -> bool {
         match self {
             InnerOp::U64(op) => {
@@ -512,6 +870,21 @@ impl LateNode {
             template,
             memo,
             own,
+        }
+    }
+
+    /// The site a `u64` closure of this stand-in runs from: the memo,
+    /// and the slots of the template's own wires, each port's width.
+    fn u64_site(&self) -> U64Site {
+        U64Site {
+            memo: self.memo.clone(),
+            own_slots: self
+                .template
+                .meta()
+                .wire_inputs()
+                .iter()
+                .map(|p| p.typ.slot_width())
+                .sum(),
         }
     }
 
@@ -608,52 +981,73 @@ impl PolydatNode for LateNode {
         self.template.purity()
     }
 
-    /// A closure over the node this kernel's initialization numbered, in
-    /// the form the node offers its own closure, reached through the
-    /// state's binding: the number is compared with the binding's, and
-    /// the node's closure runs over its own wires. The first run after
-    /// the number changed binds the node's closure. `None` where the
-    /// node offers no closure.
+    /// The node's `u64` closure, for a template that has one and never
+    /// answers `None`: a closure that finds the closure of the node the
+    /// kernel's number names in the program's table and runs it over the
+    /// node's own slots (`U64Site`). It reads nothing of the kernel
+    /// state's, so a closure-tier step runs it as it runs any `u64` op.
+    fn compiled_u64(&self) -> Option<crate::ast::CompiledU64Op> {
+        if self.template.may_answer_none() || self.template.compiled_u64().is_none() {
+            return None;
+        }
+        let site = self.u64_site();
+        Some(Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
+            site.run(inputs, outputs)
+        }))
+    }
+
+    /// [`Self::compiled_u64`] for a template whose `u64` closure may
+    /// answer `None`.
+    fn compiled_u64_maybe(&self) -> Option<crate::ast::CompiledU64MaybeOp> {
+        // The template's own closure only says that it has one.
+        drop(self.template.compiled_u64_maybe()?);
+        let site = self.u64_site();
+        Some(Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
+            site.run_maybe(inputs, outputs)
+        }))
+    }
+
+    /// A kit over the node the kernel's number names, in the form the
+    /// template offers: its `u64` closure where it has one, as
+    /// [`Self::compiled_u64`] runs it, with no scratch; otherwise its
+    /// kit, found by the number (`KitSite`) and run over the step's
+    /// scratch, after the binding entry that holds scratch of the
+    /// state's own for a node whose closure keeps another layout.
+    /// `None` where the template offers no closure.
     fn compiled_slot(
         &self,
         wire_types: &[PortType],
         engine: crate::compile::select::Engine,
     ) -> Option<CompiledSlotKit> {
-        let own_types: Vec<PortType> = wire_types.get(..self.own)?.to_vec();
-        // The scratch the node's own closure declares, a by-reference
-        // output's storage among it, is the step's: the engine owns it
-        // after the binding.
-        let elems: Vec<ScratchElem> = if self.template.compiled_u64().is_some()
-            || self.template.compiled_u64_maybe().is_some()
-        {
-            Vec::new()
-        } else {
-            self.template.compiled_slot(&own_types, engine)?.scratch
-        };
-        let own_slots: usize = own_types.iter().map(|t| t.slot_width()).sum();
-        let memo = self.memo.clone();
-        // A node whose own closure is a plain `u64` op, the common case
-        // (`shuffle`, `cycle_walk`, `hash_range`, `div`): the binding
-        // holds that op itself, so a run reaches it through the one
-        // entry, with no form to dispatch on and no scratch to choose.
         if self.template.compiled_u64().is_some() && !self.template.may_answer_none() {
-            let site = U64Site {
-                memo: memo.clone(),
-                own_slots,
-            };
+            let site = self.u64_site();
             return Some(CompiledSlotKit::new(
-                vec![ScratchElem::Late],
-                move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
-                    site.run(inputs, outputs, scratch)
+                Vec::new(),
+                move |inputs: &[u64], outputs: &mut [u64], _: &mut [ScratchBuf]| {
+                    site.run(inputs, outputs)
                 },
             ));
         }
+        if self.template.compiled_u64_maybe().is_some() {
+            let site = self.u64_site();
+            return Some(CompiledSlotKit::may_answer_none(
+                Vec::new(),
+                move |inputs: &[u64], outputs: &mut [u64], _: &mut [ScratchBuf]| -> bool {
+                    site.run_maybe(inputs, outputs)
+                },
+            ));
+        }
+        let own_types: Vec<PortType> = wire_types.get(..self.own)?.to_vec();
+        // The scratch the node's own closure declares, a by-reference
+        // output's storage among it, is the step's: the engine owns it.
+        let elems = self.template.compiled_slot(&own_types, engine)?.scratch;
         let site = KitSite {
-            memo,
-            own_slots,
+            memo: self.memo.clone(),
+            own_slots: own_types.iter().map(|t| t.slot_width()).sum(),
             own_types,
             engine,
             step_elems: elems.clone(),
+            kits: ByNumber::new(),
         };
         let run = move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
             site.run(inputs, outputs, scratch)
@@ -674,69 +1068,126 @@ impl PolydatNode for LateNode {
     }
 }
 
-/// What the closure of a [`LateNode`] whose node's own closure takes
-/// another form captures: the program's memo, how many of its input
-/// slots are the node's own, their types, the engine, and the scratch
-/// the step declares for the node's closure after the binding.
+/// The closure of one node a [`KitSite`] found by its number, with the
+/// layout of the scratch it keeps where that is not the step's.
+struct KitEntry {
+    op: InnerOp,
+    /// `Some` where the closure keeps another layout than the step's
+    /// entries: each kernel state then holds scratch of its own in the
+    /// stand-in's binding entry ([`OwnScratch`]).
+    own_layout: Option<Vec<ScratchElem>>,
+}
+
+/// What the closure of a [`LateNode`] whose template's own closure is a
+/// kit captures: the program's memo, how many of its input slots are the
+/// node's own, their types, the engine, the scratch the step declares
+/// for the node's closure after the binding entry, and the closure of
+/// each node it has run, by number.
 struct KitSite {
     memo: Arc<LateMemo>,
     own_slots: usize,
     own_types: Vec<PortType>,
     engine: crate::compile::select::Engine,
     step_elems: Vec<ScratchElem>,
+    kits: ByNumber<KitEntry>,
 }
 
 impl KitSite {
-    /// Run the closure the state's binding holds over the node's own
-    /// slots, binding it first when the binding is for another number;
-    /// `false` when the node's answer is `None`.
+    /// Run the closure of the node the number names over the node's own
+    /// slots and the step's scratch after the binding entry; `false`
+    /// when the node's answer is `None`. A number in the table's inline
+    /// block whose closure keeps the step's layout runs it here; any
+    /// other takes the path out of line.
     #[inline(always)]
     fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) -> bool {
-        if let Some(&id) = inputs.get(self.own_slots)
-            && let Some((ScratchBuf::Late(crate::ast::LateBinding(Some(bound))), step)) =
-                scratch.split_first_mut()
-            && bound.id == id
-            && let LateRun::Kit { op, scratch } = &mut bound.run
+        let id = inputs[self.own_slots];
+        if let Some(kit) = self.kits.get_inline(id)
+            && kit.own_layout.is_none()
+            && let Some((_, step)) = scratch.split_first_mut()
         {
-            let scratch = match scratch {
-                Some(own) => own.as_mut_slice(),
-                None => step,
-            };
-            return op.run(&inputs[..self.own_slots], outputs, scratch);
+            return kit.op.run(&inputs[..self.own_slots], outputs, step);
         }
-        self.bind_and_run(inputs, outputs, scratch)
+        self.run_found(id, inputs, outputs, scratch)
     }
 
-    /// Bind the closure of the node the number names, in the form it
-    /// offers, with scratch of its own where the node's differs from the
-    /// step's, and run it.
+    /// [`Self::run`] for any other number.
     #[cold]
     #[inline(never)]
-    fn bind_and_run(
+    fn run_found(
         &self,
+        id: u64,
         inputs: &[u64],
         outputs: &mut [u64],
         scratch: &mut [ScratchBuf],
     ) -> bool {
-        let id = inputs[self.own_slots];
-        let node = self.memo.node(id);
-        let (op, elems) = InnerOp::of(node.as_ref(), &self.own_types, self.engine);
-        let mut own: Option<Vec<ScratchBuf>> =
-            (elems != self.step_elems).then(|| elems.into_iter().map(ScratchBuf::new).collect());
-        let (entry, step) = scratch.split_at_mut(1);
-        let answered = op.run(
-            &inputs[..self.own_slots],
-            outputs,
-            match &mut own {
-                Some(own) => own.as_mut_slice(),
-                None => step,
-            },
-        );
-        entry[0].late_binding().0 = Some(Box::new(LateBound {
-            id,
-            run: LateRun::Kit { op, scratch: own },
-        }));
-        answered
+        let kit = self.kit(id);
+        let Some((entry, step)) = scratch.split_first_mut() else {
+            unreachable!("a late kit's scratch starts with its binding entry");
+        };
+        let own = &inputs[..self.own_slots];
+        match &kit.own_layout {
+            None => kit.op.run(own, outputs, step),
+            Some(layout) => self.run_own(kit, layout, id, entry, own, outputs, step),
+        }
+    }
+
+    /// The closure of the node numbered `id`, in the form it offers,
+    /// for a number past the table's inline block, and made on the
+    /// first run of the number anywhere in the program.
+    #[cold]
+    #[inline(never)]
+    fn kit(&self, id: u64) -> &KitEntry {
+        if let Some(kit) = self.kits.get(id) {
+            return kit;
+        }
+        self.kits.get_or_init(id, || {
+            let node = self.memo.node(id);
+            let (op, elems) = InnerOp::of(node.as_ref(), &self.own_types, self.engine);
+            let own_layout = (elems != self.step_elems).then(|| {
+                // Checked here, once per node, so no run fails on it.
+                OwnScratch::new(&node.meta().name, elems.clone(), &self.step_elems);
+                elems
+            });
+            KitEntry { op, own_layout }
+        })
+    }
+
+    /// Run a closure that keeps another layout than the step's over
+    /// scratch of the state's own, made in the binding entry for the
+    /// number when the entry holds none for it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn run_own(
+        &self,
+        kit: &KitEntry,
+        layout: &[ScratchElem],
+        id: u64,
+        entry: &mut ScratchBuf,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        step: &mut [ScratchBuf],
+    ) -> bool {
+        let binding = &mut entry.late_binding().0;
+        let bound =
+            matches!(binding.as_deref(), Some(b) if b.id == id && matches!(b.run, LateRun::Own(_)));
+        if !bound {
+            *binding = Some(Box::new(LateBound {
+                id,
+                run: LateRun::Own(OwnScratch::new(
+                    &self.memo.recipe.func,
+                    layout.to_vec(),
+                    &self.step_elems,
+                )),
+            }));
+        }
+        let Some(LateBound {
+            run: LateRun::Own(own),
+            ..
+        }) = binding.as_deref_mut()
+        else {
+            unreachable!("bound just above");
+        };
+        own.run(&kit.op, inputs, outputs, step)
     }
 }
 
@@ -784,8 +1235,10 @@ mod tests {
                 index: 0,
                 parameter: "value".to_string(),
                 slot: SlotType::ConstU64,
+                count: None,
             }],
             context: BuildContext::default(),
+            outs: vec![PortType::U64],
         });
         let (ia, a) = memo.node_for(&[Value::U64(1024)]).unwrap();
         let (ib, b) = memo.node_for(&[Value::U64(4096)]).unwrap();

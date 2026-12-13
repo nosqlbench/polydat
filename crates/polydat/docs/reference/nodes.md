@@ -120,7 +120,7 @@ it rarely needs to, and
 | `reg_mul_i32` |  |
 | `reg_mul_i64` |  |
 | `reg_mul_i8` | `reg_mul_i8(a, b)` — the wrapping product per lane. x86 has no byte-lane multiply short of AVX-512 and Cranelift lowers none, so native code runs this body through a helper. |
-| `reg_shuffle_bytes` | `reg_shuffle_bytes(x, mask)` — arbitrary byte permutation of the raw word: output byte `i` is input byte `mask[i]`. The mask is a 16-entry const list, each entry < 16 (panic otherwise, at build time). Duplicate indices broadcast; this is the SWAR / state-word workhorse for lane rearrangement under any view. Native code bakes the mask into one `shuffle` instruction, so the node exposes it as its constants. |
+| `reg_shuffle_bytes` | `reg_shuffle_bytes(x, mask)` — arbitrary byte permutation of the raw word: output byte `i` is input byte `mask[i]`. The mask is a 16-entry const list, each entry < 16 (refused otherwise, at build time for a literal mask, when the kernel is initialized for one fixed then). Duplicate indices broadcast; this is the SWAR / state-word workhorse for lane rearrangement under any view. Native code bakes a mask known at build into one `shuffle` instruction and reads one fixed at initialization from two slots into one `swizzle`, so the node exposes the mask as its constants, packed eight entries to a word. |
 | `reg_splat_f32` | `reg_splat_f32(k)` — broadcast `k` (applied at f32 precision) into all four f32 lanes. |
 | `reg_splat_f64` | `reg_splat_f64(k)` — broadcast `k` into both f64 lanes. |
 | `reg_splat_i16` | `reg_splat_i16(k)` — bit-level broadcast: each lane is `k as i16`. |

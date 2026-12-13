@@ -431,7 +431,7 @@ impl Compiler {
                     const_args.push(constant);
                     continue;
                 }
-                if let Some((constant, taken)) = self.late_constant(
+                if let Some((constants, taken)) = self.late_constant(
                     asm,
                     &call.func,
                     &param_name(i),
@@ -443,7 +443,7 @@ impl Compiler {
                     at,
                     const_args.len(),
                 )? {
-                    const_args.push(constant);
+                    const_args.extend(constants);
                     late.push(taken);
                     continue;
                 }

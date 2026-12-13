@@ -1507,16 +1507,17 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitOp {
     /// `op` with each of its constants read from a slot, the `k`th from
-    /// the step's input `base + k`, where `op` itself embeds the
-    /// constant as an immediate: the lowering of a node whose state
-    /// constants take a value only when the kernel is initialized
-    /// (polydat_grammar.md §8). `op` is one [`late_slot_capable`]
-    /// accepts.
+    /// the `k`th of the step's last `count` input slots, where `op`
+    /// itself embeds the constant as an immediate: the lowering of a
+    /// node whose state constants take a value only when the kernel is
+    /// initialized (polydat_grammar.md §8). Each constant is one word
+    /// on a wire of its own after the node's own wires, however many
+    /// slots those span. `op` is one [`late_slot_capable`] accepts.
     Late {
         /// The lowering the constants' values take.
         op: Box<JitOp>,
-        /// The step input that carries the first constant.
-        base: usize,
+        /// How many constants the step's last input slots carry.
+        count: usize,
     },
     // --- u64 integer ops ---
     /// `output[i] = input[i]` for every slot the port spans  (identity / copy)
@@ -1909,9 +1910,10 @@ pub enum JitOp {
 /// in place of the immediate it bakes: the lowerings that embed a
 /// constant as data (a size, a polynomial, a bound, a table's pointer
 /// and length, round keys, a scale factor), which a node's late state
-/// constants take ([`JitOp::Late`]). A lowering whose code depends on a
-/// constant's value, an instruction's encoding (`RegShuffleConst`) or
-/// a list's length (`MixedRadixConst`), is not among them.
+/// constants take ([`JitOp::Late`]), and `RegShuffleConst`, whose mask
+/// an immediate `shuffle` encodes and a late one gives `swizzle` as a
+/// vector of its two packed words. A lowering whose code depends on a
+/// list's length (`MixedRadixConst`) is not among them.
 pub fn late_slot_capable(op: &JitOp) -> bool {
     matches!(
         op,
@@ -1952,6 +1954,7 @@ pub fn late_slot_capable(op: &JitOp) -> bool {
             | JitOp::PcgConst(..)
             | JitOp::PcgStreamConst(_)
             | JitOp::NOfConst(..)
+            | JitOp::RegShuffleConst(_)
     )
 }
 
@@ -2010,7 +2013,7 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         {
             JitOp::Late {
                 op: Box::new(op),
-                base,
+                count: carried,
             }
         } else {
             JitOp::Fallback
@@ -2247,12 +2250,16 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         // byte-lane multiply short of AVX-512; cranelift 0.116
         // rejects it in ISLE); `classify_node_typed` lowers
         // `reg_mul_i8` through its helper.
+        // The mask, packed eight entries to a word (the node's
+        // `jit_constants`): byte `i % 8` of word `i / 8` is entry `i`.
         "reg_shuffle_bytes" => {
             let mut mask = [0u8; 16];
-            if consts.len() == 16 && consts.iter().all(|&m| m < 16) {
-                for (m, &c) in mask.iter_mut().zip(consts.iter()) {
-                    *m = c as u8;
-                }
+            for (i, m) in mask.iter_mut().enumerate() {
+                *m = consts
+                    .get(i / 8)
+                    .map_or(u8::MAX, |w| (w >> (8 * (i % 8))) as u8);
+            }
+            if consts.len() == 2 && mask.iter().all(|&m| m < 16) {
                 JitOp::RegShuffleConst(mask)
             } else {
                 JitOp::Fallback
@@ -3668,10 +3675,10 @@ fn compile_jit_module(
                     });
                     // A late step's constants are its inputs from `base` on.
                     let (jit_op, ops) = match jit_op {
-                        JitOp::Late { op, base } => (
+                        JitOp::Late { op, count } => (
                             &**op,
                             Operands {
-                                late: Some((input_slots.as_slice(), *base)),
+                                late: Some((input_slots.as_slice(), input_slots.len() - *count)),
                                 buffer: buffer_ptr,
                             },
                         ),
@@ -5134,12 +5141,31 @@ fn compile_jit_module(
                             // is the order `shuffle` numbers its lanes.
                             let x =
                                 load_reg128(&mut builder, buffer_ptr, input_slots[0], types::I8X16);
-                            let imm = builder
-                                .func
-                                .dfg
-                                .immediates
-                                .push(ir::ConstantData::from(&mask[..]));
-                            let r = builder.ins().shuffle(x, x, imm);
+                            let r = if ops.late.is_some() {
+                                // A mask fixed at initialization: its two
+                                // packed words, read from their slots, are
+                                // the lanes of the index vector `swizzle`
+                                // takes, each entry below 16 (the node
+                                // refuses any other when the kernel is
+                                // initialized).
+                                let lo = ops.int(&mut builder, 0, 0);
+                                let hi = ops.int(&mut builder, 1, 0);
+                                let words = builder.ins().scalar_to_vector(types::I64X2, lo);
+                                let words = builder.ins().insertlane(words, hi, 1);
+                                let lanes = builder.ins().bitcast(
+                                    types::I8X16,
+                                    ir::MemFlags::new().with_endianness(ir::Endianness::Little),
+                                    words,
+                                );
+                                builder.ins().swizzle(x, lanes)
+                            } else {
+                                let imm = builder
+                                    .func
+                                    .dfg
+                                    .immediates
+                                    .push(ir::ConstantData::from(&mask[..]));
+                                builder.ins().shuffle(x, x, imm)
+                            };
                             store_reg128(&mut builder, buffer_ptr, output_slots[0], r);
                         }
 

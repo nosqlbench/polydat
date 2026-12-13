@@ -1155,8 +1155,14 @@ takes only a value known when the program is built; a later one is
 refused, saying why (``tile_render: program takes a value known when the
 program is built (a tile's skeleton, whose projection bodies are
 programs compiled with the program), and `k` is fixed only when the
-kernel is initialized``). So is a list parameter, whose elements are the
-node's trailing constants.
+kernel is initialized``). A list parameter, whose elements are the
+node's trailing constants, is a state parameter like any other: a list
+fixed at initialization takes the place of the one the program was
+typed with (the inputs' defaults' list, or the parameter's example),
+whatever its length, and initialization refuses one that gives the
+node other outputs than the program was built for (`mixed_radix` with
+three radixes where the program destructures two digits) or other
+native constants.
 
 **Dynamic** (it may change per cycle or at any read): refused when the
 program is built, naming what it reads and why that changes: an input,

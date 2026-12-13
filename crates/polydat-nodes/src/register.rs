@@ -251,12 +251,19 @@ fn reg_dot_f32(a: [f32; 4], b: [f32; 4]) -> f64 {
 
 /// `reg_shuffle_bytes(x, mask)` — arbitrary byte permutation of
 /// the raw word: output byte `i` is input byte `mask[i]`. The
-/// mask is a 16-entry const list, each entry < 16 (panic
-/// otherwise, at build time). Duplicate indices broadcast; this
-/// is the SWAR / state-word workhorse for lane rearrangement
-/// under any view. Native code bakes the mask into one `shuffle`
-/// instruction, so the node exposes it as its constants.
-#[polydat::polydat_node(category = Arithmetic, jit_constants = reg_shuffle_bytes_jit_constants)]
+/// mask is a 16-entry const list, each entry < 16 (refused
+/// otherwise, at build time for a literal mask, when the kernel is
+/// initialized for one fixed then). Duplicate indices broadcast;
+/// this is the SWAR / state-word workhorse for lane rearrangement
+/// under any view. Native code bakes a mask known at build into one
+/// `shuffle` instruction and reads one fixed at initialization from
+/// two slots into one `swizzle`, so the node exposes the mask as its
+/// constants, packed eight entries to a word.
+#[polydat::polydat_node(
+    category = Arithmetic,
+    jit_constants = reg_shuffle_bytes_jit_constants,
+    validate = reg_shuffle_bytes_validate,
+)]
 fn reg_shuffle_bytes(x: Bits128, mask: polydat::derive_support::Const<&[u64]>) -> Bits128 {
     let m = &*mask;
     if m.len() != 16 {
@@ -276,8 +283,38 @@ fn reg_shuffle_bytes(x: Bits128, mask: polydat::derive_support::Const<&[u64]>) -
     Bits128::from_le_bytes(out)
 }
 
+/// `reg_shuffle_bytes`'s rule over its mask: exactly 16 entries, each
+/// below 16, a rule over the whole list that no per-element constraint
+/// states.
+fn reg_shuffle_bytes_validate(
+    _name: &str,
+    consts: &[polydat::dsl::factory::ConstArg],
+) -> Result<(), String> {
+    if consts.len() != 16 {
+        return Err(format!(
+            "mask must have exactly 16 entries, got {}",
+            consts.len()
+        ));
+    }
+    for (i, c) in consts.iter().enumerate() {
+        let idx = c
+            .as_u64()
+            .ok_or_else(|| c.mismatch(&format!("mask[{i}]"), polydat::ast::SlotType::ConstU64))?;
+        if idx >= 16 {
+            return Err(format!("mask[{i}] = {idx} out of range 0..16"));
+        }
+    }
+    Ok(())
+}
+
+/// The mask as two words, entry `i` in byte `i % 8` of word `i / 8`:
+/// the bytes of the `i8x16` vector `swizzle` takes, in lane order.
 fn reg_shuffle_bytes_jit_constants(node: &RegShuffleBytes) -> Vec<u64> {
-    node.mask.clone()
+    let mut words = [0u64; 2];
+    for (i, &idx) in node.mask.iter().enumerate().take(16) {
+        words[i / 8] |= (idx & 0xff) << (8 * (i % 8));
+    }
+    words.to_vec()
 }
 
 #[cfg(test)]

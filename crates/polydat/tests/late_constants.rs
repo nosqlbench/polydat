@@ -292,36 +292,130 @@ fn a_build_only_constant_refuses_a_late_value() {
     );
 }
 
-/// A list parameter takes only a list known when the program is built,
-/// whatever the slice form its node declares: its elements are the
-/// node's trailing constants, so the list's length is how many
-/// constants the node is built with. A `Const<&[u64]>` given a `const`
-/// over an extern list is refused at build on every engine, not at
-/// initialization.
+/// A kernel of `source` with the extern `name` set to `value` before it
+/// is initialized: what initialization makes of it.
+fn initialized_with(
+    source: &str,
+    options: &CompileOptions,
+    name: &str,
+    value: Value,
+) -> Result<Box<dyn Kernel>, KernelError> {
+    let program = build(source, options).into_program();
+    let mut kernel = program.create_uninitialized();
+    kernel.set_input(name, value).expect("an extern");
+    kernel.init().map(|()| kernel)
+}
+
+/// A list parameter takes a list fixed at initialization: its elements
+/// are the node's trailing constants, and each kernel's list takes the
+/// place of the one the program was typed with, whatever its length.
+/// `mixed_radix`'s radixes, `assert_one_of`'s allowed values and
+/// `reg_shuffle_bytes`'s mask (which native code reads from two slots
+/// into a `swizzle`) each give what the literal list gives, on every
+/// engine and in every provenance mode.
 #[test]
-fn a_list_parameter_refuses_a_late_list_at_build() {
-    let why = "takes a value known when the program is built (a list's elements are the \
-               node's trailing constants, so its length is how many constants the node is \
-               built with), and `l` is fixed only when the kernel is initialized";
-    for engine in every_engine() {
-        for (call, at) in [
-            (
-                "assert_one_of(cycle, l)",
-                "line 4, col 27: assert_one_of: allowed",
+fn a_list_parameter_takes_a_list_fixed_at_initialization() {
+    let mask: Vec<u64> = vec![3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3];
+    let shown = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let cases: Vec<(String, &str, Vec<u64>, String, &str)> = vec![
+        (
+            "input cycle: u64\nextern v: vec_u64 = [2, 3]\nconst l := v\n\
+             (a, b) := mixed_radix(cycle, l)\no := a * 100 + b\n"
+                .to_string(),
+            "v",
+            vec![7, 0],
+            "input cycle: u64\n(a, b) := mixed_radix(cycle, 7, 0)\no := a * 100 + b\n".to_string(),
+            "o",
+        ),
+        (
+            "input cycle: u64\nextern v: vec_u64 = [0, 1, 2]\nconst l := v\n\
+             o := assert_one_of(cycle % 5, l)\n"
+                .to_string(),
+            "v",
+            vec![4, 3, 2, 1, 0],
+            "input cycle: u64\no := assert_one_of(cycle % 5, [4, 3, 2, 1, 0])\n".to_string(),
+            "o",
+        ),
+        (
+            format!(
+                "input cycle: u64\nextern v: vec_u64 = [{}]\nconst m := v\n\
+                 o := reg_lane_i64(reg_shuffle_bytes(reg_splat_i64(hash(cycle)), m), 0)\n",
+                shown(&(0..16).rev().collect::<Vec<u64>>())
             ),
-            (
-                "mixed_radix(cycle, l)",
-                "line 4, col 25: mixed_radix: radixes",
+            "v",
+            mask.clone(),
+            format!(
+                "input cycle: u64\n\
+                 o := reg_lane_i64(reg_shuffle_bytes(reg_splat_i64(hash(cycle)), {}), 0)\n",
+                shown(&mask)
             ),
-        ] {
-            let source = format!(
-                "input cycle: u64\nextern v: vec_u64 = [2, 3]\nconst l := v\nx := {call}\n"
+            "o",
+        ),
+    ];
+    for (source, name, value, literal, output) in &cases {
+        for engine in every_engine() {
+            let options = options(engine);
+            let mut want = build(literal, &options);
+            let want = trace(want.as_mut(), output, 0..40);
+            let mut kernel = initialized_with(
+                source,
+                &options,
+                name,
+                Value::VecU64(polydat::ast::SliceArc::from_vec(value.clone())),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
+            assert_eq!(
+                trace(kernel.as_mut(), output, 0..40),
+                want,
+                "{engine}\n{source}"
             );
-            let err = compile(&source, &options(engine))
-                .err()
-                .unwrap_or_else(|| panic!("{engine}: {call} took a late list"));
-            assert_eq!(err.to_string(), format!("{at} {why}"), "{engine}");
         }
+    }
+}
+
+/// A late list the node refuses fails initialization in the literal's
+/// words, and so does one that gives the node another shape than the
+/// program was built for: `mixed_radix` with three radixes where the
+/// program destructures two digits.
+#[test]
+fn a_late_list_the_node_or_the_program_cannot_take_fails_initialization() {
+    let radixes = "input cycle: u64\nextern v: vec_u64 = [2, 3]\nconst l := v\n\
+                   (a, b) := mixed_radix(cycle, l)\n";
+    let mask = "input cycle: u64\nextern v: vec_u64 = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, \
+                3, 2, 1, 0]\nconst m := v\no := reg_shuffle_bytes(reg_splat_i64(cycle), m)\n";
+    for engine in every_engine() {
+        let options = options(engine);
+        let refused = |source: &str, value: Vec<u64>| match initialized_with(
+            source,
+            &options,
+            "v",
+            Value::VecU64(polydat::ast::SliceArc::from_vec(value)),
+        ) {
+            Err(KernelError::InitConstant { reason, .. }) => reason,
+            Err(other) => panic!("{engine}: {other}"),
+            Ok(_) => panic!("{engine}: took the list\n{source}"),
+        };
+        assert_eq!(
+            refused(radixes, vec![0, 2]),
+            "radix 0 must be non-zero",
+            "{engine}"
+        );
+        assert_eq!(
+            refused(radixes, vec![2, 3, 4]),
+            "gives the node 3 output(s) (u64, u64, u64), and the program was built for 2 \
+             (u64, u64): the value has to keep the shape the program's own value gives it",
+            "{engine}"
+        );
+        assert_eq!(
+            refused(mask, vec![0; 15]),
+            "mask must have exactly 16 entries, got 15",
+            "{engine}"
+        );
+        assert_eq!(
+            refused(mask, [vec![16], vec![0; 15]].concat()),
+            "mask[0] = 16 out of range 0..16",
+            "{engine}"
+        );
     }
 }
 
@@ -597,6 +691,67 @@ fn a_fork_runs_its_kernels_node_and_initializes_on_its_own() {
                 base,
                 "{engine}: the original, untouched\n{source}"
             );
+        }
+    }
+}
+
+/// A const evaluated while the kernel initializes can run a late node
+/// whose own constant is not set yet: a native cone on the interpreter,
+/// a native segment, or pure native code holds the const's nodes beside
+/// the late node, and runs every node it holds. The late node runs as
+/// its placeholders build it until it is set, so the const takes its own
+/// value and the late node's readers take the kernel's, on every engine
+/// and in every provenance mode, for a node whose native lowering reads
+/// its slots (`clamp_f64`), one that runs its closure from native code
+/// (`dist_zipf`). (A late constant cannot read such a const: the const
+/// reads a binding that is not one, and a state constant's value is
+/// refused at build when it reads one through a const.)
+#[test]
+fn a_const_evaluated_beside_an_unset_late_node_takes_its_own_value() {
+    let cases = [
+        (
+            "input cycle: u64\nextern top: f64 = 300.0\nextern base: f64 = 2.0\n\
+             k := base * 3.0\nconst c := k + 1.0\nconst t := top\n\
+             o := clamp_f64(to_f64(cycle) + k, 0.0, t)\n",
+            "top",
+            Value::F64(17.5),
+            "input cycle: u64\nk := 2.0 * 3.0\nc := k + 1.0\n\
+             o := clamp_f64(to_f64(cycle) + k, 0.0, 17.5)\n",
+        ),
+        (
+            "input cycle: u64\nextern length: u64 = 1000\nextern base: u64 = 2\n\
+             k := base * 3\nconst c := k + 1\nconst n := length\n\
+             o := dist_zipf(unit_interval(hash(cycle + k)), n, 1.1)\n",
+            "length",
+            Value::U64(4096),
+            "input cycle: u64\nk := 2 * 3\nc := k + 1\n\
+             o := dist_zipf(unit_interval(hash(cycle + k)), 4096, 1.1)\n",
+        ),
+    ];
+    for (source, name, value, literal) in cases {
+        for engine in every_engine() {
+            let options = options(engine);
+            let mut want = build(literal, &options);
+            let want_c = want.pull("c");
+            let want_o = trace(want.as_mut(), "o", 0..50);
+            let program = compile(source, &options)
+                .unwrap_or_else(|e| panic!("{engine}: {e}"))
+                .into_program();
+            let mut kernel = program.create_uninitialized();
+            kernel.set_input(name, value.clone()).expect("an extern");
+            kernel
+                .init()
+                .unwrap_or_else(|e| panic!("{engine}: {e}\n{source}"));
+            assert_eq!(kernel.pull("c"), want_c, "{engine}: c\n{source}");
+            assert_eq!(
+                trace(kernel.as_mut(), "o", 0..50),
+                want_o,
+                "{engine}: o\n{source}"
+            );
+            // Built at the defaults: the value the placeholders take,
+            // which the provisional node is.
+            let mut defaults = build(source, &options);
+            assert_eq!(defaults.pull("c"), want_c, "{engine}: c at the defaults");
         }
     }
 }

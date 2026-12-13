@@ -23,6 +23,9 @@
 //! writes the node's number and native constants into the kernel's
 //! slots, before any const whose expression holds the node is evaluated
 //! (the assembler orders such a const after the consts the node reads).
+//! Before the first const, a kernel never initialized sets each node to
+//! its provisional node ([`Pending::open`]), so a const evaluated beside
+//! a node not set yet (in one native cone, segment or program) runs it.
 //! Initialization never compiles.
 
 use std::collections::HashMap;
@@ -143,6 +146,9 @@ pub(crate) fn shown(value: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Str(s) => format!("{s:?}"),
         Value::None => "None".to_string(),
+        Value::VecU64(v) => format!("{:?}", v.as_slice()),
+        Value::VecI64(v) => format!("{:?}", v.as_slice()),
+        Value::VecF64(v) => format!("{:?}", v.as_slice()),
         other => format!("a {}", other.type_name()),
     }
 }
@@ -161,6 +167,13 @@ pub(crate) fn canonical_key(values: &[Value]) -> String {
             Value::Bool(b) => write!(key, "b{}", u8::from(*b)),
             Value::Str(s) => write!(key, "s{}:{s}", s.len()),
             Value::None => write!(key, "n"),
+            Value::VecU64(v) => write!(key, "U{:?}", v.as_slice()),
+            Value::VecI64(v) => write!(key, "I{:?}", v.as_slice()),
+            Value::VecF64(v) => write!(
+                key,
+                "F{:?}",
+                v.as_slice().iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            ),
             other => write!(key, "x{other:?}"),
         };
         key.push('\0');
@@ -277,9 +290,44 @@ fn set_node<K: Kernel + ?Sized>(
     let inputs = read_inputs(&state.sites, kernel);
     let values = site_values(&state.sites, &inputs)?;
     let (id, node) = state.memo.node_for(&values)?;
+    // Native code reads as many constants as the program was built
+    // with: a list that gives the node another number is refused, as a
+    // shape the program cannot run.
+    let constants = node.jit_constants().len();
+    if !state.slots.is_empty() && constants != state.slots.len() {
+        let site = &state.sites[0];
+        return Err(crate::KernelError::InitConstant {
+            node: site.node.clone(),
+            parameter: state
+                .sites
+                .iter()
+                .map(|s| s.parameter.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            value: shown(values.first().unwrap_or(&Value::None)),
+            reason: format!(
+                "gives the node {constants} native constant(s), and the program was built for \
+                 {}: the value has to keep the shape the program's own value gives it",
+                state.slots.len()
+            ),
+        });
+    }
+    write_node(kernel, state, id as u64, &node)
+}
+
+/// Write `node`'s number `id` and native constants into the kernel's
+/// slots for `state`, and bind it where the kernel's engine runs it
+/// over values or reads its slots as words
+/// (`KernelInternals::bind_late`).
+fn write_node<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    state: &StateSite,
+    id: u64,
+    node: &Arc<dyn crate::ast::PolydatNode>,
+) -> Result<(), crate::KernelError> {
     let constants = node.jit_constants();
-    let words = std::iter::once((&state.key, id as u64))
-        .chain(state.slots.iter().zip(constants.iter().copied()));
+    let words =
+        std::iter::once((&state.key, id)).chain(state.slots.iter().zip(constants.iter().copied()));
     let mut written = Vec::with_capacity(state.slots.len() + 1);
     for (name, word) in words {
         if let Some(index) = kernel.input_index(SEAL, name) {
@@ -289,7 +337,7 @@ fn set_node<K: Kernel + ?Sized>(
             written.push((index, word));
         }
     }
-    kernel.bind_late(SEAL, &written, &node);
+    kernel.bind_late(SEAL, &written, node);
     Ok(())
 }
 
@@ -313,6 +361,55 @@ impl Pending {
             .as_ref()
             .map_or_else(Vec::new, |l| vec![true; l.sites.len()]);
         Pending { late, unset }
+    }
+
+    /// Set every late node of a kernel never initialized that reads a
+    /// const to its provisional node
+    /// ([`PROVISIONAL`](crate::library::late::PROVISIONAL)), the one the
+    /// program was typed with, before any const is evaluated. A node
+    /// that reads only inputs is set before the first const anyway.
+    ///
+    /// A const's evaluation can run a late node whose own constants are
+    /// not set yet: a native cone on the interpreter, a native segment,
+    /// or pure native code runs every node it holds, and one can hold
+    /// the nodes of a const beside a late node that reads a const
+    /// evaluated after it (or one that reads that const itself). The
+    /// const's answer does not depend on the late node (the assembler
+    /// orders a const whose expression holds a late node after the
+    /// consts that node reads), so the node runs as its placeholders
+    /// build it, and setting it later writes its slots, which marks
+    /// what reads them. A kernel initialized before keeps the nodes it
+    /// was set to until each is set again.
+    pub(crate) fn open<K: Kernel + ?Sized>(
+        &self,
+        kernel: &mut K,
+    ) -> Result<(), crate::KernelError> {
+        let Some(late) = &self.late else {
+            return Ok(());
+        };
+        for state in late.sites.iter() {
+            // A node that reads only inputs is set before any const is
+            // evaluated (`set_ready` before the first), so it needs no
+            // provisional node: a `for` body's activation sets its
+            // nodes once.
+            let reads_a_const = state
+                .sites
+                .iter()
+                .flat_map(|s| &s.reads)
+                .any(|r| matches!(r, SiteRead::Const(_)));
+            if !reads_a_const {
+                continue;
+            }
+            let never_set = kernel
+                .input_index(SEAL, &state.key)
+                .and_then(|i| kernel.input_value_at(SEAL, i))
+                .is_none_or(|v| matches!(v, Value::U64(crate::library::late::UNSET)));
+            if never_set {
+                let node = state.memo.provisional();
+                write_node(kernel, state, crate::library::late::PROVISIONAL, &node)?;
+            }
+        }
+        Ok(())
     }
 
     /// Set every node not set yet each const of which `evaluated` says

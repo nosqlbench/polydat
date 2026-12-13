@@ -127,6 +127,10 @@ name = "host_factory"
 path = "tests/host_factory.rs"
 
 [[test]]
+name = "late_kit_scratch"
+path = "tests/late_kit_scratch.rs"
+
+[[test]]
 name = "strict_constant_none"
 path = "tests/strict_constant_none.rs"
 

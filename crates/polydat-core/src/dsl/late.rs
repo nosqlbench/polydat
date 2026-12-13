@@ -89,6 +89,31 @@ fn placeholders(slot: SlotType, example: &str) -> Vec<ConstArg> {
     out
 }
 
+/// The elements of a list parameter's example (`[2, 3]`), each fitting
+/// `slot`: what a late list types its node with when the inputs it
+/// reads have no defaults. `None` for an example that is no list
+/// literal.
+fn list_example(slot: SlotType, example: &str) -> Option<Vec<ConstArg>> {
+    let Ok(Expr::ArrayLit(elements, span)) =
+        super::lexer::lex(example).and_then(super::parser::parse_expression)
+    else {
+        return None;
+    };
+    let list = super::literal::ListLiteral::of(&elements, span).ok()?;
+    let elements: Vec<ConstArg> = list
+        .elements()
+        .iter()
+        .map(|element| match *element {
+            super::literal::SlotLiteral::Int(n) if n >= 0 => ConstArg::Int(n as u64),
+            super::literal::SlotLiteral::Int(n) => ConstArg::Float(n as f64),
+            super::literal::SlotLiteral::Float(x) => ConstArg::Float(x),
+            super::literal::SlotLiteral::Str(s) => ConstArg::Str(s.to_string()),
+            super::literal::SlotLiteral::Bool(b) => ConstArg::Bool(b),
+        })
+        .collect();
+    elements.iter().all(|c| c.fits(slot)).then_some(elements)
+}
+
 /// A state constant whose value is fixed only at initialization, as the
 /// call that takes it records it.
 pub(super) struct LateConst {
@@ -98,25 +123,34 @@ pub(super) struct LateConst {
     pub(super) parameter: String,
     /// The parameter's slot type.
     pub(super) slot: SlotType,
-    /// The constants the call tries for it while it builds the node for
-    /// typing, in order.
+    /// For a parameter that takes a list, how many constants the list
+    /// the node is typed with has, from [`Self::index`] on: the node's
+    /// trailing constants, which a kernel's list replaces whatever its
+    /// length. `None` for a parameter that takes one constant.
+    pub(super) count: Option<usize>,
+    /// The constants the call tries for a parameter that takes one
+    /// while it builds the node for typing, in order; empty for a list.
     pub(super) placeholders: Vec<ConstArg>,
     /// How its value is computed from the kernel's inputs.
     pub(super) site: Site,
 }
 
 impl Compiler {
-    /// The placeholder a constant parameter of `func` takes for `expr`
-    /// when `expr` has no value when the program is built but one fixed
-    /// for the kernel's life (polydat_grammar.md §8), with how its value
-    /// is computed; `None` for an argument with a value at build, or
-    /// none fixed for the kernel's life, which
+    /// The placeholder constants a constant parameter of `func` takes
+    /// for `expr` when `expr` has no value when the program is built but
+    /// one fixed for the kernel's life (polydat_grammar.md §8), with how
+    /// its value is computed; `None` for an argument with a value at
+    /// build, or none fixed for the kernel's life, which
     /// [`Self::known_constant`] takes or refuses.
     ///
-    /// A build-only parameter (`kind` [`ConstKind::Build`]) refuses it,
-    /// naming why, as does a parameter that takes a list (`takes_list`):
-    /// a list slot, or the repeating last constant of a variadic
-    /// signature, whose elements are the node's trailing constants.
+    /// A parameter that takes one constant takes one placeholder. A
+    /// parameter that takes a list (`takes_list`: a list slot, or the
+    /// repeating last constant of a variadic signature, whose elements
+    /// are the node's trailing constants) takes the elements of the list
+    /// the inputs' declared defaults give, or of the parameter's
+    /// example, and each kernel's list replaces them, whatever its
+    /// length. A build-only parameter (`kind` [`ConstKind::Build`])
+    /// refuses the value, naming why.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn late_constant(
         &mut self,
@@ -130,7 +164,7 @@ impl Compiler {
         expr: &Expr,
         at: Span,
         index: usize,
-    ) -> Result<Option<(ConstArg, LateConst)>, String> {
+    ) -> Result<Option<(Vec<ConstArg>, LateConst)>, String> {
         if super::binding::is_const_literal(expr)
             || matches!(expr, Expr::ArrayLit(..))
             || self.constant_value(expr).is_some()
@@ -167,12 +201,6 @@ impl Compiler {
         if let ConstKind::Build(why) = kind {
             return refuse(why);
         }
-        if takes_list {
-            return refuse(
-                "a list's elements are the node's trailing constants, so its length is how \
-                 many constants the node is built with",
-            );
-        }
         if !self.late_ok {
             return Err(format!(
                 "line {}, col {}: {func}: {param} takes `{shown}`, which is fixed only when a \
@@ -185,7 +213,6 @@ impl Compiler {
         // The value the inputs' declared defaults give, where they all
         // have one, types the node best: a spec a node parses is one it
         // accepts.
-        let mut placeholders = placeholders(slot, example);
         let defaults: Option<Vec<(String, Value)>> = reads
             .iter()
             .enumerate()
@@ -200,9 +227,9 @@ impl Compiler {
                     })
             })
             .collect();
-        if let Some(operands) = defaults {
+        let default = defaults.and_then(|operands| {
             let text = super::pprint::pp_expr(&inlined);
-            let value = match operands.as_slice() {
+            match operands.as_slice() {
                 [(name, value)] if text == *name => Some(value.clone()),
                 _ => {
                     let bound = crate::kernel::interp::BoundOperands { text, operands };
@@ -213,35 +240,63 @@ impl Compiler {
                     )
                     .ok()
                 }
-            };
-            if let Some(c) = value.and_then(|v| crate::library::late::const_arg_of(&v, slot).ok())
-                && c.fits(slot)
-            {
-                placeholders.insert(0, c);
             }
-        }
-        let Some(first) = placeholders.first().cloned() else {
-            return Err(format!(
+        });
+        let site = Site {
+            node: func.to_string(),
+            parameter: param.to_string(),
+            text: site_text,
+            reads: site_reads,
+        };
+        let no_value = || {
+            Err(format!(
                 "line {}, col {}: {func}: {param} takes `{shown}`, which is fixed only when the \
                  kernel is initialized, and a {} parameter has no value to type the node with",
                 at.line,
                 at.col,
                 slot.type_name()
-            ));
+            ))
+        };
+        if takes_list {
+            // The list's elements are the node's trailing constants: the
+            // node is typed with the defaults' list, or the example's,
+            // and each kernel's list takes their place.
+            let elements = default
+                .and_then(|v| crate::library::late::const_args_of_list(&v, slot).ok())
+                .or_else(|| list_example(slot, example));
+            let Some(elements) = elements else {
+                return no_value();
+            };
+            return Ok(Some((
+                elements.clone(),
+                LateConst {
+                    index,
+                    parameter: param.to_string(),
+                    slot,
+                    count: Some(elements.len()),
+                    placeholders: Vec::new(),
+                    site,
+                },
+            )));
+        }
+        let mut placeholders = placeholders(slot, example);
+        if let Some(c) = default.and_then(|v| crate::library::late::const_arg_of(&v, slot).ok())
+            && c.fits(slot)
+        {
+            placeholders.insert(0, c);
+        }
+        let Some(first) = placeholders.first().cloned() else {
+            return no_value();
         };
         Ok(Some((
-            first,
+            vec![first],
             LateConst {
                 index,
                 parameter: param.to_string(),
                 slot,
+                count: None,
                 placeholders,
-                site: Site {
-                    node: func.to_string(),
-                    parameter: param.to_string(),
-                    text: site_text,
-                    reads: site_reads,
-                },
+                site,
             },
         )))
     }
@@ -262,7 +317,8 @@ impl Compiler {
         };
         let tries = late.iter().map(|l| l.placeholders.len()).max().unwrap_or(0);
         for k in 1..tries {
-            for l in late {
+            // A list keeps the one list it is typed with.
+            for l in late.iter().filter(|l| l.count.is_none()) {
                 if let Some(c) = l.placeholders.get(k).or(l.placeholders.last()) {
                     consts[l.index] = c.clone();
                 }
@@ -309,8 +365,10 @@ impl Compiler {
                     index: l.index,
                     parameter: l.parameter.clone(),
                     slot: l.slot,
+                    count: l.count,
                 })
                 .collect(),
+            outs: node.meta().outs.iter().map(|p| p.typ).collect(),
             context: self.build_context(),
         });
         let native = crate::library::late::native_constants(node.as_ref(), self.target_engine);

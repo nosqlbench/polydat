@@ -1234,7 +1234,27 @@ is: one program image serves every value, on every engine.
   cones, each of the node's native constants (`jit_constants`) into a
   slot after it, then binds what reads them per kernel state (below). A
   value the node refuses fails `Kernel::init` with
-  `KernelError::InitConstant`. Initialization compiles nothing.
+  `KernelError::InitConstant`, and so does one that gives the node other
+  output ports, or another number of native constants, than the
+  program was built for. Initialization compiles nothing.
+- Before any const is evaluated, the first initialization of a kernel
+  sets every late node to its *provisional* node, the one the
+  placeholders the program was typed with build (`LateMemo::provisional`,
+  numbered `PROVISIONAL`). A const's evaluation can run a late node
+  whose own constants are not set yet: a native cone on the
+  interpreter, a native segment or pure native code runs every node it
+  holds, and one can hold a const's nodes beside a late node that reads
+  a const evaluated later. The const's answer does not depend on that
+  node (a const whose expression holds a late node is evaluated after
+  the consts the node reads), and setting the node writes its slots,
+  which marks everything downstream, so no answer computed from the
+  provisional node outlives initialization. A kernel run before it was
+  ever initialized still fails, naming the node.
+- A list parameter is a state parameter too. Its elements are the
+  node's trailing constants, so the recipe records where the list the
+  program was typed with starts and how many constants it has, and
+  each kernel's list takes their place, whatever its length; the
+  node's output ports are then checked against the program's.
 - Each kernel state holds the node it runs in the stand-in's binding
   entry (`ScratchElem::Late`, `ScratchBuf::Late(LateBinding)`), which
   the stand-in reaches through one pointer.
@@ -1242,11 +1262,22 @@ is: one program image serves every value, on every engine.
     with scratch of its own, and an evaluation gathers only the node's
     own wires: the number's slot and the constants' slots are never
     read as values. A fork runs the node its kernel bound.
-  - On the closure tier the stand-in's closure compares the number in
-    its slot with the binding's and runs the node's own closure, for a
-    node whose closure is a plain `u64` op the op itself, with nothing
-    to save or restore; the first read after the number changed binds
-    it.
+  - On the closure tier, and wherever native code calls the
+    stand-in's closure, nothing of the state's is read for a node whose
+    closure keeps the step's scratch: the stand-in's closure (a `u64`
+    op where the template has one, so a closure-tier step runs it as it
+    runs any `u64` op) finds the node's own closure by the number in
+    its slot in a table the program keeps (`ByNumber`: numbers below 16
+    with one comparison and one load, written once each and read
+    without a lock), and calls it. The first run of a number anywhere
+    in the program makes its entry.
+  - A node whose closure keeps another scratch layout than the node the
+    program was typed with (a host node whose scratch depends on its
+    constant) keeps entries of the state's own in the binding entry,
+    and each run takes the step's output entries into their places for
+    the call and gives them back. The storage every output pair names
+    is then the step's, which the engine owns, so a fork publishes its
+    pairs into its own copies (axiom S3) before any step runs again.
   - Two other closure-tier forms were built and measured. A step kind
     of its own, bound into each kernel at initialization, held the
     kernel's bindings in the step loop, which cost every closure-tier
@@ -1258,8 +1289,11 @@ is: one program image serves every value, on every engine.
     `clamp_f64(to_f64(cycle), 0.0, 1000.0)`). The stand-in's closure
     stays.
 - Native code runs the node's own lowering with each constant read
-  from its slot (`JitOp::Late`): one load where it
-  would bake an immediate. A lowering that computes from a constant when
+  from its slot (`JitOp::Late`, the step's last input slots, whatever
+  the node's own wires span): one load where it would bake an
+  immediate. `reg_shuffle_bytes`'s mask, packed into two words, is
+  read into the index vector of one `swizzle`, where a mask known at
+  build is an immediate `shuffle`. A lowering that computes from a constant when
   it is built (a span, a reciprocal, `buckets - 1`) computes it from the
   loaded value instead, and one that declines a value (an inverted
   clamp) relies on the node refusing it at initialization. A node whose
@@ -1275,10 +1309,13 @@ is: one program image serves every value, on every engine.
   its closure, which reads the number from the cone's slot.
 - Per cycle on the CLI (`--emit-outputs o`, `instructions:u`),
   against the literal: `shuffle`, `cycle_walk`, `hash_range` and
-  `div(cycle, k)` cost about 26 more on the interpreter and 44 more on
-  the closure tier; `dist_zipf` 56 and 54, and
-  `clamp_f64(to_f64(cycle), …)` 58 and 44, each in a native cone on the
-  interpreter. Native and pure native stay within 2 of the literal.
+  `div(cycle, k)` cost about 26 more on the interpreter and 33 more on
+  the closure tier; `dist_zipf` 56 and 58, and
+  `clamp_f64(to_f64(cycle), …)` 58 and 33, each in a native cone on the
+  interpreter. Native and pure native stay within 2 of the literal. A
+  late `reg_shuffle_bytes` mask costs 4 more on native and 26 on pure
+  native; `mixed_radix` over a late list runs its closure, since a
+  radix of 0 changes its lowering (about 190 more on native).
 - The slots a late node's initialization writes are inputs only
   initialization writes, as a const's slot is: they cost a read
   nothing, and `Provenance::Auto` does not count them (§5).

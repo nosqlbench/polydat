@@ -1396,6 +1396,7 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// the state for the new value.
     fn init(&mut self) -> Result<(), crate::KernelError> {
         let mut late = crate::kernel::late::Pending::of(self);
+        late.open(self)?;
         let mut evaluated = vec![false; self.const_inits().len()];
         let done = |evaluated: &[bool]| {
             let evaluated = evaluated.to_vec();

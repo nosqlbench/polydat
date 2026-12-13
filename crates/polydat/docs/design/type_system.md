@@ -720,15 +720,18 @@ b := unfair_coin(cycle, q)
 c := shuffle(cycle, size: n)
 ```
 
-A list parameter's elements are the node's trailing constants, so it
-takes only a list known when the program is built (polydat_grammar.md
-§8). The refusals, the late list after `extern v: vec_u64 = [2, 3]`
-and `const l := v`:
+A list parameter's elements are the node's trailing constants. A list
+fixed only when the kernel is initialized (`extern v: vec_u64 = [2, 3]`
+and `const l := v`, then `mixed_radix(cycle, l)`) takes the place of the
+list the program was typed with, the defaults' list, whatever its
+length, as long as the node keeps the shape the program was built for:
+three radixes where the program destructures two digits fail
+initialization (polydat_grammar.md §8). The refusals:
 
 ```text
 const p := "0.9"            # (as `unfair_coin(cycle, p)`) bad constant unfair_coin: p expects f64, got string "0.9"
 const n := cycle            # (as `shuffle(cycle, size: n)`) shuffle: size takes a value fixed for the kernel's life; `n` reads the input `cycle` through the const `n`, which changes every cycle
-x := mixed_radix(cycle, l)  # mixed_radix: radixes takes a value known when the program is built (a list's elements are the node's trailing constants, so its length is how many constants the node is built with), and `l` is fixed only when the kernel is initialized
+(a, b) := mixed_radix(cycle, l)  # with v = [2, 3, 4] at initialization: bad constant mixed_radix: radixes gives the node 3 output(s) (u64, u64, u64), and the program was built for 2 (u64, u64): the value has to keep the shape the program's own value gives it
 ```
 
 ### 2.3 Untyped readers of a narrow float

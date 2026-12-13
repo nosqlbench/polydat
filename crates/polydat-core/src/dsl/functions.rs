@@ -534,7 +534,7 @@ impl Compiler {
                     // function takes it as a late state constant, or
                     // refuses it for a build-only parameter, as any call
                     // does.
-                    if let Some((constant, taken)) = self.late_constant(
+                    if let Some((constants, taken)) = self.late_constant(
                         asm,
                         &call.func,
                         spec.name,
@@ -546,7 +546,7 @@ impl Compiler {
                         at_span,
                         consts.len(),
                     )? {
-                        consts.push(constant);
+                        consts.extend(constants);
                         late.push(taken);
                         continue;
                     }

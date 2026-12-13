@@ -58,8 +58,9 @@
 //!   answers the same values on the outputs it names.
 //! - **One refusal.** The combination's refused statement
 //!   ([`REFUSALS`]: a hole outside a function position, a duplicate
-//!   hole, an unknown member, a record used as a scalar, a late list
-//!   constant, a per-cycle value into a constant parameter, and the
+//!   hole, an unknown member, a record used as a scalar, a list read
+//!   from an extern a host may set, a per-cycle value into a constant
+//!   parameter, and the
 //!   other refusals of the new forms), appended to the program, is
 //!   refused by every engine with the same sentence, which holds the
 //!   refusal's text, never names an internal node (`__`) and never
@@ -434,6 +435,13 @@ const LATES: &[Form] = &[
         "l_s := 5 + @N@ + @X@\n",
         &["l_s"],
     ),
+    inlined(
+        "a late `vec_u64` constant into a list parameter",
+        "extern l_r: vec_u64 = [3, 1@N@]\nconst l_rl := l_r\n\
+         (l_d0, l_d1) := mixed_radix(@X@, l_rl)\nl_m := l_d0 * 100 + l_d1\n",
+        "(l_d0, l_d1) := mixed_radix(@X@, 3, 1@N@)\nl_m := l_d0 * 100 + l_d1\n",
+        &["l_m"],
+    ),
 ];
 
 /// The `vec_u64` and `vec_bool` list forms (type_system.md §1.7).
@@ -567,8 +575,8 @@ const REFUSALS: &[(&str, &str)] = &[
         "`date_components` has 7 outputs",
     ),
     (
-        "extern rf_v: vec_u64 = [2, 3]\nconst rf_l := rf_v\nrf_a := mixed_radix(cycle, rf_l)\n",
-        "mixed_radix: radixes takes a value known when the program is built",
+        "extern rf_v: vec_u64 = [2, 3]\nrf_a := mixed_radix(cycle, rf_v)\n",
+        "mixed_radix: radixes takes a value fixed for the kernel's life; `rf_v` reads the extern `rf_v`, which a host may set at any time",
     ),
     (
         "rf_a := shuffle(cycle, size: cycle)\n",
