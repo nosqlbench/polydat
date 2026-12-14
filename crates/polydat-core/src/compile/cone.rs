@@ -1347,7 +1347,7 @@ mod jit_impl {
             }
         };
 
-        let layout = match PolydatAssembler::build_jit_layout(&sub) {
+        let layout = match PolydatAssembler::build_jit_layout(&sub, false) {
             Ok(l) => l,
             Err(e) => {
                 restore(sub.nodes, nodes);

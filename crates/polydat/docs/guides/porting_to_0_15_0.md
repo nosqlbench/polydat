@@ -285,6 +285,8 @@ The release makes one thing true that a host builds on:
 | A late node that may answer `None` on some outputs alone, whose kit cannot say so (`stability_profile` over `margin: m`, `const m := mg`), runs where its literal runs: a closure step on native, whose typed evaluation runs the node's members kit for the kernel's value (`PolydatNode::compiled_slot_members` on the stand-in), and an interpreted node or a closure step elsewhere ([engines.md](../design/engines.md) §3.7). Its stand-in's kit said it could answer `None` where the node's kit cannot, so the node joined native code and a native cone, and every engine failed at the first `None` member with ``stability_profile answered None on one of its outputs, and a compiled slot cannot carry a `None` for one output alone``; where none was `None`, the closure tier skipped the members kit. Release build, `polydat perf`, a 32-sample window at four scales: 18,940, 14,198, 14,135 and 22,235 instructions per cycle on the interpreter, the closure tier, native and pure native, against the literal's 18,914, 14,115, 14,058 and 22,183, where the late program ran in 32,554, 12,909, 22,125 and 22,238 | a program that passed `stability_profile` a constant fixed at initialization, which failed where a settled member was `None` | nothing |
 | Native and pure native run `cycle_walk` over the round keys the node derived once (Part 1, "In Rust"), where native code rebuilt them at every call, for a literal and a late value alike ([engines.md](../design/engines.md) §3.7). Release build, `polydat perf`: `cycle_walk(cycle, range: 1048576, seed: 3)` runs in 547 and 510 instructions per cycle on native and pure native, against 2,100 and 2,065, and 550 and 511 over a range and seed fixed at initialization, against 2,101 and 2,065 (the interpreter and the closure tier did not derive per call, and are unchanged). `examples/permutation_compare.polydat`'s `feistel_stats`, whose fold body reads the range from the scope, costs 332 instructions per sampled position and fold on native and pure native, against 2,755 (`lfsr_stats` 213; each measured as the fold rounds row above says), and `feistel` runs in about 50 ns per cycle, against 229 | a program calling `cycle_walk` on native or pure native, which runs faster | nothing |
 | `mixed_radix` over a list fixed at initialization (`const l := v` over `extern v: vec_u64`) runs in native code on native, pure native and the interpreter's native cones, each radix read from its slot, the last of them taken as the remainder where it is 0 ([engines.md](../design/engines.md) §3.7), where it ran its closure. Release build, `polydat perf`, three radixes summed: 893, 369 and 451 instructions per cycle on the interpreter, native and pure native, against 1,126, 558 and 558 (the literal 858, 364 and 316; the rest of pure native's is the list extern's copy per cycle, which the literal program pays as much when it declares the extern and the const, 447) | a program over a late `mixed_radix` list, which runs faster | nothing |
+| Pure native forwards a list or string extern's pair through the extern's port, where it copied the elements into the port's own scratch through a helper ([compiled_handles.md](../design/compiled_handles.md) §3). A program that declares such an extern calls no helper for it, so its code runs bare rather than under the catch, whether or not a step reads the extern per cycle. Release build, `polydat perf`, instructions per cycle: a three-radix literal `mixed_radix` beside `extern v: vec_u64` and `const l := v` 314 against 447 (the literal program alone 316), a late `mixed_radix` list 320 against 451, a late `reg_shuffle_bytes` mask 432 against 458 (the literal 432), and `vec_at(v, …)` read per cycle 498 against 516. The values are the same on every engine, after a write, in a fork and after `reset_inputs` | nothing | nothing |
+| The interpreter keeps its per-cycle state, each node's output values, the clean flags, the inputs and the gathered inputs, in cache lines no other allocation shares, as the compiled engines keep theirs ([engines.md](../design/engines.md) §3.5), and gathers a node's inputs without a bounds check per input. Interpreter kernels created on one thread and run on others no longer share a line one of them writes: fibers of a `hash` program ran at up to 117 ns per cycle each at two fibers and up to 327 at four, against 65 alone, by placement (`perf c2c`: 108 loads that hit a line another core had modified, one kernel's input stored beside another's evaluation), and run at 64 to 67 now. Release build, `polydat perf`: the ladder 1,872 instructions per cycle against 1,949, the conversions 1,717 against 1,748 | a host that runs interpreter kernels of one program on several threads: they scale with the threads | nothing |
 | A native cone on the interpreter keeps its slot buffer between evaluations, where it cleared and zeroed it at every one: every slot its code reads is a boundary input, written at each evaluation, or one the code wrote first. A cone over a late node stores the words its initialization bound into their slots at the first evaluation after the binding, where it stored them at every one ([engines.md](../design/engines.md) §3.7). Release build, `polydat perf`: `dist_zipf(unit_interval(hash(cycle)), 1000, 1.1)` 868 instructions per cycle, against 899, and 898 over a late `n`, against 955; `clamp_f64(to_f64(cycle), 0.0, 1000.0)` 656 and 687, against 689 and 747; the drift guard's interpreter rungs 1,746 and 1,945, against 1,784 and 1,982 | nobody: the interpreter runs faster | nothing |
 | `polydat perf` measures a group whose program declares an `extern` (a `const` over one among them): it put every input the program lists as a coordinate, the extern too, and panicked with ``put_coordinates: 2 values for 1 coordinate slot(s)``. A group's `inputs` fix its coordinates, as they did | a suite of a program with an extern | nothing |
 | `weighted_pick`, `weighted_u64` and `weighted_strings` check their spec in the node's `validate`, so a spec that does not parse is refused as ``bad constant weighted_pick: malformed entry 'x', expected 'value:weight'``, with nothing printed to stderr. Their setup panicked, the panic was caught as ``weighted_pick: construction failed: weighted_pick: malformed entry …``, and the default panic hook printed it to stderr first, as it did for each placeholder a `for` body whose spec is its tuple value was typed with. An empty spec, or one whose weights total zero, is refused the same way (``the spec names no 'value:weight' entry``, ``the total weight must be positive, got 0``), where `weighted_u64` and `weighted_strings` panicked in the alias table | a tool that matched ``construction failed`` for these nodes | match ``bad constant`` |
@@ -758,6 +760,22 @@ The release makes one thing true that a host builds on:
   one object per run with the fields `--timing --report json` prints.
   A sweep writes no rows, so it refuses `--emit` and `--out`. One count
   runs as before.
+- **`polydat run --pin` gives each fiber a physical core**
+  ([performance.md](performance.md), "A workload: two permutations").
+  Each fiber's thread is bound to a CPU of a core of its own, the first
+  hardware thread of each core in the order of the CPUs the process may
+  run on, and a second thread of a core only once every core has a
+  fiber, so no two fibers share a core's execution units while a core
+  is free. Linux reads the cores from `/sys/devices/system/cpu` and
+  binds with `sched_setaffinity(2)`; elsewhere `--pin` places nothing,
+  and says so unless `--quiet`. `--timing` and a sweep print the CPUs
+  (`pinned       cpus 0,1,2,3 …`), and `--report json` holds them by
+  fiber in `pinned_cpus`, empty for a run that placed none. A sweep
+  does not pin unless asked: a pinned fiber cannot leave a core another
+  process is busy on, so the default measures what a host's threads get
+  from the scheduler. Two fibers of `permutation_compare`'s `lfsr`
+  pinned run at 39.5 to 40.7 ns per cycle each, against 39.5 to 40.5
+  for one; on the two hardware threads of one core they ran at 94.
 - **`polydat perf` counts instructions per cycle**
   ([performance.md](performance.md), "Instructions per cycle"). Where
   the system has an instruction counter (`perf_event` on Linux), each
@@ -832,6 +850,18 @@ The release makes one thing true that a host builds on:
   native a list extern costs its copy per cycle whether a late node
   reads it or not (135 on a late `mixed_radix` list against the literal
   program, 4 against the literal program that declares the extern).
+  number's slot; 58 on `dist_zipf`, whose closure is a slot kit).
+  Running the node's own closure as the step's op needs a step table
+  per kernel, which the closure tier's shared steps do not have; a step
+  op that runs a bound op inline costs every read with no late constant
+  1 or 2 instructions in the shared step loop, so neither is taken, and
+  a step loop of its own for programs that hold a late node, which
+  would remove the rest, is not built; a read with no late constant
+  costs what it did. A late list costs what its node's native form
+  costs (`reg_shuffle_bytes`, a `swizzle` over two loaded words, within
+  4 of the literal's `shuffle` on native and level with it on pure
+  native; `mixed_radix`, a radix per slot, within 5 on native and 4 on
+  pure native).
 - **A late string constant with no default types its node with a
   guess.** The node a late constant feeds is typed when the program is
   built from the inputs' declared defaults, the parameter's example, or

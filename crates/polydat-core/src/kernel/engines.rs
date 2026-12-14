@@ -1017,16 +1017,28 @@ fn held_as(value: Value, slot: PortType) -> Value {
 /// Shared evaluation state for all Polydat engines. Contains the node
 /// output buffers, input values, and the eval loop.
 /// Engine types wrap this and provide their own invalidation strategy.
+///
+/// What a cycle writes (the output values, the clean flags, the inputs,
+/// the gathered inputs) is in cache lines of its own
+/// ([`Lines`](crate::kernel::lines::Lines)), and so is the struct, for
+/// the failure flag a read sets: a state another thread runs never
+/// shares a line this one writes, as the compiled engines' states never
+/// do. What no cycle writes (the lists of node buffers, the defaults,
+/// the cells) is only read, and a line two cores only read stays in
+/// both their caches.
+#[repr(align(128))]
 pub(crate) struct EngineCore {
-    /// Per-node output value buffers, reused across evaluations.
-    pub(crate) buffers: Vec<Vec<Value>>,
+    /// Per-node output value buffers, reused across evaluations: one
+    /// array per node, its outputs in port order, each in lines of its
+    /// own.
+    pub(crate) buffers: Vec<crate::kernel::lines::Lines<Value>>,
     /// Per-node: true = cached output is valid, false = needs eval.
-    pub(crate) node_clean: Vec<bool>,
+    pub(crate) node_clean: crate::kernel::lines::Lines<bool>,
     /// Current input values (coordinates + captures, all unified).
     /// For a cell-bound slot this entry is unused: the cell is the
     /// slot's only register (`read_input` reads it, `set_input`
     /// publishes to it).
-    pub(crate) inputs: Vec<Value>,
+    pub(crate) inputs: crate::kernel::lines::Lines<Value>,
     /// Default values for each input (used by reset_inputs).
     pub(crate) input_defaults: Vec<Value>,
     /// Each input's declared type: what a read of a cell-bound slot
@@ -1067,7 +1079,7 @@ pub(crate) struct EngineCore {
     /// with no subscope under it.
     pub(crate) broadcasting: AtomicBool,
     /// Pre-allocated scratch buffer for node input gathering.
-    pub(crate) input_scratch: Vec<Value>,
+    pub(crate) input_scratch: crate::kernel::lines::Lines<Value>,
     /// Per node, the scratch entries the node declared through
     /// `scratch_layout` (a native cone's own slot buffer): storage
     /// belongs to the state, never to the node, which is shared by
@@ -1181,14 +1193,28 @@ impl EngineCore {
     /// Arc-based for vectors, primitive copy otherwise).
     #[inline]
     pub(crate) fn read_input(&self, idx: usize) -> Value {
-        if let Some(cell) = self.shared_cells.get(idx).and_then(|c| c.as_ref()) {
+        Self::read_input_of(&self.shared_cells, &self.input_types, &self.inputs, idx)
+    }
+
+    /// [`Self::read_input`] over the fields it reads, so a caller that
+    /// holds another field mutably (the gather of a node's inputs into
+    /// `input_scratch`) reads an input without a borrow of the whole
+    /// core.
+    #[inline(always)]
+    fn read_input_of(
+        shared_cells: &[Option<SharedCell>],
+        input_types: &[PortType],
+        inputs: &[Value],
+        idx: usize,
+    ) -> Value {
+        if let Some(cell) = shared_cells.get(idx).and_then(|c| c.as_ref()) {
             let value = cell.0.value.lock().unwrap().clone();
-            return match self.input_types.get(idx) {
+            return match input_types.get(idx) {
                 Some(&slot) if slot != cell.port_type() => held_as(value, slot),
                 _ => value,
             };
         }
-        self.inputs[idx].clone()
+        inputs[idx].clone()
     }
 
     /// Build the cone metadata for `node_idx` — the per-scope
@@ -1383,15 +1409,19 @@ impl EngineCore {
             }
         }
 
-        for (i, source) in wiring.iter().enumerate() {
-            self.input_scratch[i] = match source {
+        // The gather, over the fields it touches: the scratch is sized
+        // for the widest node's wiring, so it holds every input.
+        let buffers = &self.buffers;
+        let (cells, types, inputs) = (&self.shared_cells, &self.input_types, &self.inputs);
+        for (gathered, source) in self.input_scratch.iter_mut().zip(wiring.iter()) {
+            *gathered = match source {
                 // `read_input` transparently reads the cell for
                 // `shared`-bound slots, so per-cycle eval picks
                 // up cross-kernel writes without any explicit
                 // refresh.
-                WireSource::Input(idx) => self.read_input(*idx),
+                WireSource::Input(idx) => Self::read_input_of(cells, types, inputs, *idx),
                 WireSource::NodeOutput(upstream_idx, port_idx) => {
-                    self.buffers[*upstream_idx][*port_idx].clone()
+                    buffers[*upstream_idx][*port_idx].clone()
                 }
             };
         }
@@ -1426,14 +1456,14 @@ impl EngineCore {
             // failure, so no other path evaluates it again.
             if self.failed && reads_a_failure(self.failure_id, wiring) {
                 record_failure(self.failure_id, node_idx, usize::MAX, None);
-                for slot in &mut self.buffers[node_idx] {
+                for slot in self.buffers[node_idx].iter_mut() {
                     *slot = Value::None;
                 }
                 self.node_clean[node_idx] = true;
                 return;
             }
             if !accepts_none {
-                for slot in &mut self.buffers[node_idx] {
+                for slot in self.buffers[node_idx].iter_mut() {
                     *slot = Value::None;
                 }
                 self.node_clean[node_idx] = true;
@@ -2833,5 +2863,36 @@ mod cell_tests {
         }
         writer.join().unwrap();
         assert_eq!(snap(&cell), (Value::U64(200_000), 200_000));
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use crate::dsl::compile::{CompileOptions, compile_interpreter};
+    use crate::kernel::lines::LINE;
+
+    /// An interpreter state keeps what a cycle writes in cache lines of
+    /// its own: its core, each node's output values, the clean flags,
+    /// the inputs and the gathered inputs each start a line, so no
+    /// state another thread runs shares a line this one writes.
+    #[test]
+    fn an_interpreter_state_writes_only_lines_of_its_own() {
+        let kernel = compile_interpreter(
+            "input cycle: u64\nextern k: u64 = 3\nh := hash(cycle)\no := u64_add(h, k)\n",
+            &CompileOptions::default().engine(crate::Engine::Interpreter(crate::JitMode::Off)),
+        )
+        .expect("builds");
+        for _ in 0..3 {
+            let state = kernel.program().create_state();
+            let core = &state.core;
+            let aligned = |p: *const u8| (p as usize).is_multiple_of(LINE);
+            assert!(aligned((core as *const super::EngineCore).cast()));
+            assert!(aligned(core.node_clean.as_ptr().cast()));
+            assert!(aligned(core.inputs.as_ptr().cast()));
+            assert!(aligned(core.input_scratch.as_ptr().cast()));
+            for row in core.buffers.iter().filter(|r| !r.is_empty()) {
+                assert!(aligned(row.as_ptr().cast()));
+            }
+        }
     }
 }

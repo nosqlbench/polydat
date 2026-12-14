@@ -13,6 +13,7 @@
 
 mod instructions;
 mod perf;
+mod placement;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -262,6 +263,13 @@ struct RunArgs {
     /// measures, so it takes no `--emit`.
     #[arg(long, value_delimiter = ',', default_value = "1")]
     fibers: Vec<usize>,
+    /// Bind each fiber to a CPU of a physical core of its own, never two
+    /// on the hardware threads of one core while a core has none, in
+    /// the order of the CPUs the process may run on. Linux reads the
+    /// cores from `/sys/devices/system/cpu`; elsewhere this places
+    /// nothing. A sweep does not pin unless asked.
+    #[arg(long)]
+    pin: bool,
     /// Cycles per work unit claimed by a fiber.
     #[arg(long, default_value_t = 1024)]
     chunk: u64,
@@ -712,6 +720,23 @@ struct Timed {
     fibers: usize,
     wall: Duration,
     busy: Vec<Duration>,
+    /// The CPU each fiber was bound to under `--pin`, by fiber; empty
+    /// for a run that placed none.
+    pinned: Vec<usize>,
+}
+
+/// Where a run of `fibers` fibers binds them: under `--pin`, a physical
+/// core each ([`placement::Placement`]); `None` without it, and where
+/// the system places nothing, which a run not `--quiet` says.
+fn placement_of(args: &RunArgs, fibers: usize) -> Option<placement::Placement> {
+    if !args.pin {
+        return None;
+    }
+    let placed = placement::Placement::of(fibers);
+    if placed.is_none() && !args.quiet {
+        eprintln!("--pin: this system places no fiber; the fibers run where it puts them");
+    }
+    placed
 }
 
 impl Timed {
@@ -1055,6 +1080,7 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
     let per_fiber = plan.per_fiber;
     let (tx, rx) = mpsc::channel::<(u64, Vec<String>)>();
     let fiber_busy: Mutex<Vec<Duration>> = Mutex::new(vec![Duration::ZERO; fibers]);
+    let placement = placement_of(args, fibers);
     let run_start = Instant::now();
 
     let mut first = Some(first);
@@ -1073,7 +1099,11 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
             let fiber_busy = &fiber_busy;
             let emitting = emit_format.is_some();
             let plan = &plan;
+            let placement = &placement;
             s.spawn(move || {
+                if let Some(placement) = placement {
+                    placement.pin(fiber);
+                }
                 plan.apply(kernel.as_mut(), fiber)
                     .expect("the plan names cursors the program declares");
                 // The outputs bound once per fiber: no lookup per pull.
@@ -1156,6 +1186,7 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
         fibers,
         wall,
         busy: fiber_busy.into_inner().unwrap(),
+        pinned: placement.map(|p| p.cpus().to_vec()).unwrap_or_default(),
     })
 }
 
@@ -1295,6 +1326,7 @@ fn run_traversals(
     let (tx, rx) = mpsc::channel::<(u64, Vec<String>)>();
     let cycles_run = AtomicU64::new(0);
     let fiber_busy: Mutex<Vec<Duration>> = Mutex::new(vec![Duration::ZERO; fibers]);
+    let placement = placement_of(args, fibers);
     let run_start = Instant::now();
     let engine = compiled.engine;
 
@@ -1307,7 +1339,11 @@ fn run_traversals(
             let cycles_run = &cycles_run;
             let fiber_busy = &fiber_busy;
             let emitting = emit_format.is_some();
+            let placement = &placement;
             s.spawn(move || {
+                if let Some(placement) = placement {
+                    placement.pin(fiber);
+                }
                 let mut busy = Duration::ZERO;
                 for (t, stream) in streams.iter().enumerate() {
                     let pull_names: Vec<String> = if emitting {
@@ -1408,6 +1444,7 @@ fn run_traversals(
         fibers,
         wall,
         busy: fiber_busy.into_inner().unwrap(),
+        pinned: placement.map(|p| p.cpus().to_vec()).unwrap_or_default(),
     })
 }
 
@@ -1438,7 +1475,20 @@ fn run_json(t: &Timed) -> serde_json::Map<String, serde_json::Value> {
             .collect::<Vec<_>>()
             .into(),
     );
+    obj.insert("pinned_cpus".into(), t.pinned.clone().into());
     obj
+}
+
+/// The text line naming the CPUs a run bound its fibers to, by fiber;
+/// `None` for a run that placed none.
+fn pinned_line(t: &Timed) -> Option<String> {
+    (!t.pinned.is_empty()).then(|| {
+        let cpus: Vec<String> = t.pinned.iter().map(usize::to_string).collect();
+        format!(
+            "pinned       cpus {} (fiber by fiber, a physical core each while the cores last)",
+            cpus.join(",")
+        )
+    })
 }
 
 /// `--timing`: one run's report.
@@ -1451,6 +1501,9 @@ fn print_timing(report: Report, t: &Timed) {
             println!("engine       {}: {}", t.engine, t.plan);
             println!("cycles       {}", t.cycles);
             println!("fibers       {}", t.fibers);
+            if let Some(line) = pinned_line(t) {
+                println!("{line}");
+            }
             println!("wall         {:?}", t.wall);
             println!("throughput   {:.3} M cycles/s", rate / 1e6);
             println!("wall/cycle   {per_cycle_ns:.1} ns");
@@ -1482,6 +1535,9 @@ fn print_sweep(report: Report, sweep: &[Timed]) {
         Report::Text => {
             println!();
             println!("engine       {}: {}", first.engine, first.plan);
+            if let Some(line) = sweep.last().and_then(pinned_line) {
+                println!("{line}");
+            }
             println!(
                 "{:>6} {:>12} {:>12} {:>13} {:>14} {:>8}",
                 "fibers", "cycles", "M cycles/s", "wall/cycle", "fiber/cycle", "speedup"

@@ -1409,7 +1409,8 @@ impl PolydatProgram {
         (buffers, clean)
     }
 
-    /// Build an EngineCore (shared by all state constructors).
+    /// Build an EngineCore (shared by all state constructors), with what
+    /// a cycle writes in cache lines of its own (`EngineCore`).
     fn build_engine_core(&self) -> EngineCore {
         let (buffers, node_clean) = self.initial_buffers();
         let inputs: Vec<Value> = self.input_defs.iter().map(|d| d.default.clone()).collect();
@@ -1417,9 +1418,12 @@ impl PolydatProgram {
         let max_inputs = self.wiring.iter().map(|w| w.len()).max().unwrap_or(0);
         let input_count = inputs.len();
         EngineCore {
-            buffers,
-            node_clean,
-            inputs,
+            buffers: buffers
+                .into_iter()
+                .map(crate::kernel::lines::Lines::from)
+                .collect(),
+            node_clean: node_clean.into(),
+            inputs: inputs.into(),
             input_defaults,
             input_types: self.input_defs.iter().map(|d| d.port_type).collect(),
             shared_cells: vec![None; input_count],
@@ -1432,7 +1436,7 @@ impl PolydatProgram {
             output_asked: Box::default(),
             output_ask: std::sync::Mutex::new(()),
             broadcasting: std::sync::atomic::AtomicBool::new(false),
-            input_scratch: vec![Value::None; max_inputs],
+            input_scratch: crate::kernel::lines::Lines::filled(max_inputs, Value::None),
             node_scratch: self.node_scratch(),
             // Per-scope intent-dirty vector + bit allocator
             // (cross_fiber_invalidation.md §3.1). Fresh atomic
@@ -2885,7 +2889,7 @@ impl PolydatProgram {
                     && let Some(recorded) = record.get(&key)
                     && recorded.len() == ports
                 {
-                    state.core.buffers[i] = recorded.to_vec();
+                    state.core.buffers[i].clone_from_slice(&recorded);
                     state.core.node_clean[i] = true;
                     constants.push((i, recorded.to_vec().into()));
                     continue;
@@ -2936,9 +2940,9 @@ impl PolydatProgram {
                 // later build of the source, on any engine, seeds them
                 // and runs nothing (`compile::fold`).
                 if let (Some(record), Some(key)) = (folds, fold_key(i)) {
-                    record.put(key, std::sync::Arc::from(state.core.buffers[i].clone()));
+                    record.put(key, std::sync::Arc::from(&state.core.buffers[i][..]));
                 }
-                constants.push((i, state.core.buffers[i].clone().into()));
+                constants.push((i, state.core.buffers[i][..].into()));
             }
         }
         self.constant_nodes = constants.iter().map(|(i, _)| *i).collect();

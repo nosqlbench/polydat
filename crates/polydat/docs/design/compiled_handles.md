@@ -187,11 +187,21 @@ in a state's slot buffer can point into.
 
 ![A kernel state's slot buffer holds reference pairs that point into the state's scratch entries, its extern table, process-wide interned constants, or a value the interpreter holds for one native cone call](../diagrams/compiled_handles-pair-owners.png)
 
-A pair is never forwarded. A copy step (`identity`, the compiler's
-`__port_` passthrough, a type assertion) of a `Ref2` value copies the
-elements into its own scratch entry and publishes its own pair, as S3
-requires for vectors; an upstream pair reached through a copy would tie
-the copy's validity to a producer it does not depend on.
+A step's pair is never forwarded. A copy step (`identity`, the
+compiler's `__port_` passthrough, a type assertion) of a `Ref2` value
+copies the elements into its own scratch entry and publishes its own
+pair, as S3 requires for vectors; an upstream pair reached through a
+copy would tie the copy's validity to a producer it does not depend on.
+An extern's pair is the one pure native code forwards: the `__port_`
+passthrough of a `Ref2` extern publishes the extern's own pair, since
+the port depends on the extern and nothing else, so its validity is
+the extern's stored value's, which a write replaces only together with
+making every reader of the extern, the port among them, run again
+before anything reads it. The port then calls no helper, and a program
+that declares a list or string extern runs its code bare
+(`ScratchPlan::forwarded`; a clone forwards its own extern's pair). A
+fold body run as rounds keeps the copy, since a round writes the pairs
+of the inputs it carries itself and the extern table does not own them.
 
 Storage never belongs to a thread. Where a node needs state of its own
 to evaluate (a native cone's slot buffer; the kernels a tile render

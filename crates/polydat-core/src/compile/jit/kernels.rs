@@ -96,6 +96,11 @@ impl Drop for MappedModule {
 pub(crate) struct ScratchPlan {
     pub(crate) elems: Vec<crate::ast::ScratchElem>,
     pub(crate) refs: Vec<(usize, usize)>,
+    /// The `Ref2` outputs whose pair is an extern's, forwarded by its
+    /// `__port_` step rather than copied into scratch of its own
+    /// (compiled_handles.md §3): `(extern's first slot, port's first
+    /// slot, the port's step)`.
+    pub(crate) forwarded: Vec<(usize, usize, usize)>,
 }
 
 // SAFETY: the module is finalized before it is wrapped and never
@@ -190,6 +195,12 @@ pub(super) struct JitCore {
     /// Axiom S9(a): (first slot of a Ref pair → scratch index) for
     /// every scratch-backed Ref output.
     pub(super) ref_scratch: Vec<(usize, usize)>,
+    /// The extern ports whose pair is the extern's, forwarded rather
+    /// than copied (`ScratchPlan::forwarded`): `(extern's first slot,
+    /// port's first slot, the port's unit)`. A clone forwards its own
+    /// externs' pairs again, so no port's pair names another state's
+    /// value.
+    pub(super) forwarded: std::sync::Arc<[(usize, usize, usize)]>,
     /// The steps that are never current (runtime_model.md, R1.v): a
     /// nondeterministic node or one downstream of it. Every write
     /// clears their clean flags, so the next pull whose cone holds one
@@ -535,6 +546,7 @@ impl Clone for JitCore {
             tracker: self.tracker,
             scratch: self.scratch.clone(),
             ref_scratch: self.ref_scratch.clone(),
+            forwarded: self.forwarded.clone(),
             volatile_steps: self.volatile_steps.clone(),
             cones: self.cones.clone(),
             unit_clean: self.unit_clean.clone(),
@@ -554,6 +566,12 @@ impl Clone for JitCore {
             core.buffer[slot + 1] = l;
         }
         core.externs.seed(&mut core.buffer, None);
+        // A forwarded port's pair is the extern's, which the seed has
+        // just republished into this state's own value.
+        for &(from, to, _) in core.forwarded.iter() {
+            core.buffer[to] = core.buffer[from];
+            core.buffer[to + 1] = core.buffer[from + 1];
+        }
         core
     }
 }
@@ -764,6 +782,11 @@ impl JitCore {
                 .map(|e| crate::ast::ScratchBuf::new(*e))
                 .collect(),
             ref_scratch: scratch.refs,
+            forwarded: scratch
+                .forwarded
+                .iter()
+                .map(|&(from, to, step)| (from, to, cones.unit_of(step)))
+                .collect(),
             volatile_steps,
             cones,
             unit_clean: crate::kernel::lines::Lines::filled(unit_count, 0),
@@ -1035,6 +1058,16 @@ impl JitCore {
                 self.buffer[slot],
                 self.buffer[slot + 1],
             );
+        }
+        // A forwarded port whose unit is current holds its extern's pair.
+        for &(from, to, unit) in self.forwarded.iter() {
+            if self.unit_clean[unit] != 0 {
+                assert!(
+                    self.buffer[to..to + 2] == self.buffer[from..from + 2],
+                    "S9 ref-validator: the forwarded pair at slot {to} is not its extern's \
+                     at slot {from}"
+                );
+            }
         }
     }
 

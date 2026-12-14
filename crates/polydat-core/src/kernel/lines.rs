@@ -18,7 +18,12 @@
 //! allocation shares, so a kernel's per-cycle writes never reach a line
 //! another kernel or the program reads. A kernel's core struct is
 //! aligned to the same lines (`#[repr(align(128))]`) for its scalar
-//! state (the epoch, the current step).
+//! state (the epoch, the current step, a read's failure flag). Every
+//! engine keeps its per-cycle state so: the compiled engines' slot
+//! buffers and per-step records, and the interpreter's output values
+//! (one array per node), clean flags, inputs and gathered inputs. The
+//! interpreter found a fiber at 2 to 3 times its own cost per cycle
+//! beside another, by placement, before its state was kept so.
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -29,19 +34,19 @@ pub(crate) const LINE: usize = 128;
 
 /// A fixed-length array of `T` in cache lines no other allocation
 /// shares ([`LINE`]-aligned, its size a multiple of [`LINE`]). It reads
-/// and writes as a slice, as a `Vec<T>` of its length does; it does
-/// not grow.
-pub(crate) struct Lines<T: Copy> {
+/// and writes as a slice, as a `Vec<T>` of its length does, and owns
+/// its elements as one does; it does not grow.
+pub(crate) struct Lines<T> {
     ptr: NonNull<T>,
     len: usize,
 }
 
 // SAFETY: `Lines` owns its elements as a `Box<[T]>` would.
-unsafe impl<T: Copy + Send> Send for Lines<T> {}
+unsafe impl<T: Send> Send for Lines<T> {}
 // SAFETY: shared access hands out `&[T]` only.
-unsafe impl<T: Copy + Sync> Sync for Lines<T> {}
+unsafe impl<T: Sync> Sync for Lines<T> {}
 
-impl<T: Copy> Lines<T> {
+impl<T> Lines<T> {
     /// The allocation of `len` elements: whole lines, aligned to them.
     /// `None` for no bytes, which allocates nothing.
     fn layout(len: usize) -> Option<Layout> {
@@ -58,9 +63,14 @@ impl<T: Copy> Lines<T> {
         )
     }
 
-    /// `len` copies of `value`.
-    pub(crate) fn filled(len: usize, value: T) -> Self {
+    /// The array of the `len` elements `make` gives, in order.
+    fn from_fn(len: usize, mut make: impl FnMut(usize) -> T) -> Self {
         let Some(layout) = Self::layout(len) else {
+            // No bytes to hold: no allocation, and a zero-sized `T`'s
+            // elements are made and owned as a `Vec` of them would be.
+            for i in 0..len {
+                std::mem::forget(make(i));
+            }
             return Self {
                 ptr: NonNull::dangling(),
                 len,
@@ -71,72 +81,123 @@ impl<T: Copy> Lines<T> {
         let Some(ptr) = NonNull::new(raw) else {
             std::alloc::handle_alloc_error(layout)
         };
+        // Written one by one, with the count kept so far, so a panic in
+        // `make` drops what was written and frees the allocation.
+        let mut partial = Partial {
+            ptr,
+            written: 0,
+            layout,
+        };
         for i in 0..len {
-            // SAFETY: `i` is within the allocation of `len` elements.
+            let value = make(i);
+            // SAFETY: `i` is within the allocation of `len` elements, and
+            // not yet written.
             unsafe { ptr.as_ptr().add(i).write(value) };
+            partial.written = i + 1;
         }
+        std::mem::forget(partial);
         Self { ptr, len }
+    }
+
+    /// `len` copies of `value`.
+    pub(crate) fn filled(len: usize, value: T) -> Self
+    where
+        T: Clone,
+    {
+        Self::from_fn(len, |_| value.clone())
     }
 
     /// A copy of `items`.
     pub(crate) fn from_slice(items: &[T]) -> Self
     where
-        T: Default,
+        T: Clone,
     {
-        let mut lines = Self::filled(items.len(), T::default());
-        lines.copy_from_slice(items);
-        lines
+        Self::from_fn(items.len(), |i| items[i].clone())
     }
 }
 
-impl<T: Copy> Drop for Lines<T> {
+/// An allocation [`Lines::from_fn`] is filling: what a panic in the
+/// filling drops and frees.
+struct Partial<T> {
+    ptr: NonNull<T>,
+    written: usize,
+    layout: Layout,
+}
+
+impl<T> Drop for Partial<T> {
     fn drop(&mut self) {
+        // SAFETY: the first `written` elements were written, and the
+        // allocation was made with `layout`; the filling is abandoned,
+        // so nothing else drops or frees them.
+        unsafe {
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                self.ptr.as_ptr(),
+                self.written,
+            ));
+            std::alloc::dealloc(self.ptr.as_ptr().cast(), self.layout);
+        }
+    }
+}
+
+impl<T> Drop for Lines<T> {
+    fn drop(&mut self) {
+        // SAFETY: the first `len` elements were written in `from_fn`
+        // and are dropped once, here.
+        unsafe {
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                self.ptr.as_ptr(),
+                self.len,
+            ))
+        };
         if let Some(layout) = Self::layout(self.len) {
-            // SAFETY: allocated in `filled` with this layout; `T: Copy`
-            // has no drop of its own.
+            // SAFETY: allocated in `from_fn` with this layout: the length
+            // is the one it allocated for.
             unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
         }
     }
 }
 
-impl<T: Copy> std::ops::Deref for Lines<T> {
+impl<T> std::ops::Deref for Lines<T> {
     type Target = [T];
 
     #[inline(always)]
     fn deref(&self) -> &[T] {
-        // SAFETY: `len` elements were written in `filled`.
+        // SAFETY: `len` elements were written in `from_fn`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-impl<T: Copy> std::ops::DerefMut for Lines<T> {
+impl<T> std::ops::DerefMut for Lines<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T] {
-        // SAFETY: `len` elements were written in `filled`, and `&mut self`
+        // SAFETY: `len` elements were written in `from_fn`, and `&mut self`
         // is the only access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
-impl<T: Copy + Default> Clone for Lines<T> {
+impl<T: Clone> Clone for Lines<T> {
     fn clone(&self) -> Self {
         Self::from_slice(self)
     }
 }
 
-impl<T: Copy + Default> Default for Lines<T> {
+impl<T> Default for Lines<T> {
     fn default() -> Self {
-        Self::filled(0, T::default())
+        Self::from_fn(0, |_| unreachable!("an empty array makes no element"))
     }
 }
 
-impl<T: Copy + Default> From<Vec<T>> for Lines<T> {
+impl<T> From<Vec<T>> for Lines<T> {
     fn from(items: Vec<T>) -> Self {
-        Self::from_slice(&items)
+        let mut items = items.into_iter();
+        Self::from_fn(items.len(), |_| {
+            items.next().expect("as many elements as the vector held")
+        })
     }
 }
 
-impl<T: Copy + std::fmt::Debug> std::fmt::Debug for Lines<T> {
+impl<T: std::fmt::Debug> std::fmt::Debug for Lines<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
@@ -168,5 +229,26 @@ mod tests {
         let flags = Lines::from(vec![true, false, true]);
         assert_eq!(&*flags, &[true, false, true]);
         assert_eq!(flags.as_ptr() as usize % LINE, 0);
+    }
+
+    /// An array of values that own storage drops each of them once, when
+    /// it is dropped and when one is replaced, and its copy owns copies.
+    #[test]
+    fn an_array_owns_its_elements() {
+        let shared = std::sync::Arc::new(5u64);
+        {
+            let mut a = Lines::filled(4, shared.clone());
+            assert_eq!(std::sync::Arc::strong_count(&shared), 5);
+            let b = a.clone();
+            assert_eq!(std::sync::Arc::strong_count(&shared), 9);
+            a[0] = std::sync::Arc::new(6);
+            assert_eq!(std::sync::Arc::strong_count(&shared), 8);
+            drop(b);
+            assert_eq!(std::sync::Arc::strong_count(&shared), 4);
+            let moved = Lines::from(vec![shared.clone(), shared.clone()]);
+            assert_eq!(moved.len(), 2);
+            assert_eq!(std::sync::Arc::strong_count(&shared), 6);
+        }
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
     }
 }

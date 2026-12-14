@@ -1563,3 +1563,81 @@ fn a_fiber_sweep_reports_one_run_per_count() {
         "{stderr}"
     );
 }
+
+/// `--pin` binds each fiber to a CPU of a physical core of its own on
+/// Linux, and reports the CPUs by fiber (`pinned_cpus`, empty
+/// elsewhere, where it places nothing). A pinned run emits the rows an
+/// unpinned one does, on every engine, a traversal's run among them.
+#[test]
+fn pinned_fibers_take_a_physical_core_each_and_emit_the_same_rows() {
+    let path = write_temp("pinned", "input cycle: u64\nh := hash(cycle)\n");
+    let file = path.to_str().unwrap();
+    let rows_of = |engine: &str, pin: bool| {
+        let mut args = vec![
+            "run", file, "--cycles", "64", "--fibers", "2", "--emit", "jsonl", "--engine", engine,
+            "-q",
+        ];
+        if pin {
+            args.push("--pin");
+        }
+        let (ok, stdout, stderr) = run_binary(&args);
+        assert!(ok, "{engine}: {stderr}");
+        rows(&stdout)
+    };
+    for engine in ["interpreter", "closures", "native", "pure-native"] {
+        assert_eq!(rows_of(engine, true), rows_of(engine, false), "{engine}");
+    }
+    let traversal = write_temp(
+        "pinned_for",
+        "input cycle: u64\nfor k in [1, 2, 3, 4] {\n  h := hash(cycle + k)\n}\n",
+    );
+    let (ok, _, stderr) = run_binary(&[
+        "run",
+        traversal.to_str().unwrap(),
+        "--cycles",
+        "4",
+        "--fibers",
+        "2",
+        "--pin",
+        "-q",
+    ]);
+    assert!(ok, "{stderr}");
+
+    let (ok, stdout, stderr) = run_binary(&[
+        "run", file, "--cycles", "64", "--fibers", "1,2", "--pin", "--report", "json", "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let pinned: Vec<usize> = report["sweep"][1]["pinned_cpus"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{report}"))
+        .iter()
+        .map(|c| c.as_u64().unwrap() as usize)
+        .collect();
+    if cfg!(target_os = "linux") {
+        assert_eq!(pinned.len(), 2, "{report}");
+        let core = |cpu: usize| {
+            let read = |what: &str| {
+                std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{what}"))
+                    .ok()
+            };
+            (read("physical_package_id"), read("core_id"))
+        };
+        // Two fibers take two cores where the machine has two.
+        let cores: std::collections::HashSet<_> = (0..4096)
+            .take_while(|cpu| {
+                std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}")).exists()
+            })
+            .map(core)
+            .collect();
+        if cores.len() > 1 {
+            assert_ne!(core(pinned[0]), core(pinned[1]), "{report}");
+        }
+    } else {
+        assert!(pinned.is_empty(), "{report}");
+    }
+    let (ok, stdout, stderr) =
+        run_binary(&["run", file, "--cycles", "64", "--fibers", "1,2", "-q"]);
+    assert!(ok, "{stderr}");
+    assert!(!stdout.contains("pinned"), "{stdout}");
+}

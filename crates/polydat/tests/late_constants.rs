@@ -1333,3 +1333,70 @@ fn a_late_mixed_radix_list_stays_native_with_a_last_radix_of_zero() {
         }
     }
 }
+
+/// What a run of `kernel` reads of the by-reference externs program
+/// below, through every write a host makes: each output at each cycle,
+/// after a write of the list, after a fork (whose own writes leave the
+/// kernel it came from alone, and which outlives it), and after the
+/// externs are put back at their defaults.
+fn extern_pair_reads(mut kernel: Box<dyn Kernel>) -> Vec<Value> {
+    let list = |v: &[u64]| Value::VecU64(polydat::ast::SliceArc::from_vec(v.to_vec()));
+    let read = |k: &mut dyn Kernel, cycles: std::ops::Range<u64>, seen: &mut Vec<Value>| {
+        for c in cycles {
+            k.put_coordinates(&[c]);
+            for name in ["o", "at", "n", "v", "s"] {
+                seen.push(k.pull(name));
+            }
+        }
+    };
+    let mut seen = Vec::new();
+    read(kernel.as_mut(), 0..4, &mut seen);
+    kernel.set_input("v", list(&[3, 5, 9, 2])).expect("v");
+    read(kernel.as_mut(), 4..8, &mut seen);
+    // A read that runs only the late node's cone, then a fork, which
+    // takes its own copy of the list and outlives its source.
+    kernel.put_coordinates(&[8]);
+    seen.push(kernel.pull("o"));
+    let mut fork = kernel.fork();
+    kernel.set_input("v", list(&[1, 2])).expect("v");
+    read(kernel.as_mut(), 9..11, &mut seen);
+    drop(kernel);
+    read(fork.as_mut(), 9..11, &mut seen);
+    fork.set_input("s", Value::Str("written".into()))
+        .expect("s");
+    read(fork.as_mut(), 11..13, &mut seen);
+    fork.reset_inputs();
+    read(fork.as_mut(), 13..15, &mut seen);
+    seen
+}
+
+/// A by-reference extern (a list, a string) reads as the value last
+/// written to it on every engine and in every provenance mode: per
+/// cycle, after a write that changes its length, in a fork that
+/// outlives the kernel it came from, and after the inputs are reset.
+/// Pure native code forwards such an extern's pair through its port
+/// rather than copying its elements (compiled_handles.md §3), so a
+/// program that declares one calls no helper for it, and the list a
+/// late `mixed_radix` takes at initialization costs no copy per cycle
+/// (engines.md §3.7).
+#[test]
+fn a_by_reference_extern_reads_as_last_written_on_every_engine() {
+    let source = "input cycle: u64\nextern v: vec_u64 = [10, 100, 7]\nextern s: str = \"ab\"\n\
+                  const l := v\n(a, b, c) := mixed_radix(cycle, l)\n\
+                  n := vec_len(v)\nat := vec_at(v, cycle % n)\n\
+                  o := a * 1000000 + b * 1000 + c\n";
+    let want = extern_pair_reads(build(
+        source,
+        &options(Engine::Interpreter(polydat::JitMode::Off)),
+    ));
+    let mut engines = every_engine();
+    if cfg!(feature = "jit") {
+        // Both pure native kernels, whichever the selector picks.
+        engines.push(Engine::PureNative(polydat::Provenance::Raw));
+        engines.push(Engine::PureNative(polydat::Provenance::PushPull));
+    }
+    for engine in engines {
+        let got = extern_pair_reads(build(source, &options(engine)));
+        assert_eq!(got, want, "{engine}");
+    }
+}

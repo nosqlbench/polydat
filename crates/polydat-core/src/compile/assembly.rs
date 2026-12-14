@@ -812,6 +812,28 @@ pub(crate) fn scratch_pairs(
     ref_starts.iter().copied().zip(publishing).collect()
 }
 
+/// Whether node `node_idx` is a `__port_` passthrough of a by-reference
+/// extern, which pure native code forwards rather than copies: its one
+/// wire is an input, so no step writes the slots it reads, only the
+/// kernel's extern table (a write, a cell's refresh, initialization),
+/// whose stored value owns the pair (compiled_handles.md §3). The
+/// pair is valid until that extern is written again, and a write makes
+/// every step that reads the extern, the port among them, run before
+/// anything reads it, so the forwarded pair lives as long as a copy's
+/// would, without the copy, and native code that forwards it calls
+/// nothing.
+#[cfg(feature = "jit")]
+fn forwards_extern_pair(resolved: &ResolvedDag, node_idx: usize) -> bool {
+    let meta = resolved.nodes[node_idx].meta();
+    meta.name.starts_with("__port_")
+        && meta.outs.len() == 1
+        && meta.outs[0].typ.slot_color() == crate::ast::SlotColor::Ref2
+        && matches!(
+            resolved.wiring[node_idx].as_slice(),
+            [crate::kernel::WireSource::Input(_)]
+        )
+}
+
 /// The compiled form of a copy of a `Ref2` value (`identity`, the
 /// compiler's `__port_<name>` passthrough, a type assertion): the pair
 /// is never forwarded (axiom S3), so the elements are copied into this
@@ -2054,16 +2076,34 @@ impl PolydatAssembler {
     }
 
     /// Shared: resolve nodes to JIT steps + slot layout.
+    ///
+    /// With `forward_extern_pairs`, the layout of a pure native kernel:
+    /// a `__port_` passthrough of a by-reference extern forwards the
+    /// extern's pair rather than copying its elements
+    /// ([`forwards_extern_pair`], compiled_handles.md §3), and the plan
+    /// records each such port (`ScratchPlan::forwarded`). A native
+    /// cone's layout keeps the copy.
     #[cfg(feature = "jit")]
-    pub(crate) fn build_jit_layout(resolved: &ResolvedDag) -> Result<JitLayout, String> {
+    pub(crate) fn build_jit_layout(
+        resolved: &ResolvedDag,
+        forward_extern_pairs: bool,
+    ) -> Result<JitLayout, String> {
         let layout = slot_layout(resolved);
 
         // Every step's scratch entries are placed in the state's
         // scratch as the steps are laid out (axiom S3): a reference
-        // output's pair names its own entry, wherever the step runs.
+        // output's pair names its own entry, wherever the step runs,
+        // or, for a forwarded extern port, the extern's stored value.
         let mut scratch = crate::compile::jit::ScratchPlan::default();
         let mut jit_steps = Vec::new();
         for (node_idx, node) in resolved.nodes.iter().enumerate() {
+            if forward_extern_pairs && forwards_extern_pair(resolved, node_idx) {
+                let ins = layout.input_slots(resolved, node_idx);
+                let outs = layout.output_slots(resolved, node_idx);
+                scratch.forwarded.push((ins[0], outs[0], node_idx));
+                jit_steps.push((crate::compile::jit::JitOp::Identity, ins, outs));
+                continue;
+            }
             let mut jit_op = crate::compile::jit::classify_node_typed(
                 node.as_ref(),
                 &wire_types_of(resolved, node_idx),
@@ -2136,7 +2176,7 @@ impl PolydatAssembler {
     ) -> Result<crate::compile::jit::JitKernelPushPull, KernelError> {
         let _coord_names = resolved.input_names();
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
-            Self::build_jit_layout(&resolved).map_err(Self::refused_by_pure_native)?;
+            Self::build_jit_layout(&resolved, true).map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
         let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;
@@ -2418,8 +2458,13 @@ impl PolydatAssembler {
         rounds: Option<&[String]>,
     ) -> Result<crate::compile::jit::JitKernelRaw, KernelError> {
         let _coord_names = resolved.input_names();
+        // A body run as rounds keeps its extern ports' copies: a round
+        // writes the pairs of the inputs it carries itself, so the
+        // extern table is not their owner, and a forward would tie what
+        // a step reads to what a step of the round before wrote.
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
-            Self::build_jit_layout(&resolved).map_err(Self::refused_by_pure_native)?;
+            Self::build_jit_layout(&resolved, rounds.is_none())
+                .map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
         let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;

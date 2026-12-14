@@ -468,6 +468,18 @@ cores spreads the fibers over them; two fibers on the two threads of
 one core (`taskset -c 0,64`) run at 94 ns per cycle each, where two on
 two cores (`taskset -c 0,1`) run at 39.
 
+Where the fibers run is the scheduler's choice, and on a busy machine it can
+put two on the hardware threads of one core (SMT siblings), which share the
+core's execution units: two `lfsr` fibers so placed run at 94 ns per cycle
+each, against 39 on cores of their own. `--pin` binds each fiber to a CPU of
+a physical core of its own, the first hardware thread of each core before the
+second of any, read from `/sys/devices/system/cpu` on Linux; elsewhere it
+places nothing. The CPUs are in the report (`pinned`, and `pinned_cpus` in
+JSON). A sweep does not pin unless asked: a pinned fiber cannot leave a core
+another process is busy on, where the scheduler would move it, so the default
+measures what a host's own threads get. Pin for figures to compare across
+runs on a machine nothing else is using.
+
 The file also has a statistics mode. `lfsr_stats` and `feistel_stats` are
 records of five measures of how random each order looks: the mean jump
 between neighbours, the ascent rate, the mean displacement, a correlation

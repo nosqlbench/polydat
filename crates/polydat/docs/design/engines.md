@@ -1183,16 +1183,25 @@ The `Kernel` trait has the same meaning on all four engines:
   engine.
 
 Kernels of one program run on as many threads as a host gives them, and
-a compiled kernel (the closure tier, native, pure native) writes nothing
-another kernel or the program reads: its slot buffer, its `None` mask and
-its per-step records are in cache lines no other allocation shares
-(`kernel::lines::Lines`, two 64-byte lines, aligned), and its core is
-aligned to them, so its per-cycle writes never pass a line between
-cores. Kernels created on one thread were small allocations side by side,
-and a kernel's per-step record could share a line with another's, or
-with the program's step table that every kernel reads: two fibers of
-`polydat run --fibers 2` then ran at half speed or less, by where the
-allocator had put them.
+a kernel on any engine writes nothing another kernel or the program
+reads. A compiled kernel's (the closure tier, native, pure native) slot
+buffer, `None` mask and per-step records, and the interpreter's output
+values (an array per node), clean flags, inputs and gathered inputs, are
+in cache lines no other allocation shares (`kernel::lines::Lines`, two
+64-byte lines, aligned), and each engine's core is aligned to them, so
+its per-cycle writes never pass a line between cores. Kernels created on
+one thread were small allocations side by side, and a kernel's per-step
+record could share a line with another's, or with the program's step
+table that every kernel reads: two fibers of `polydat run --fibers 2`
+then ran at half speed or less, by where the allocator had put them, and
+interpreter fibers at up to five times their cost alone (`perf c2c`:
+one kernel's inputs stored to a line another kernel's evaluation read).
+
+Where the threads run is the host's choice. Two on the hardware threads
+of one core (SMT siblings) share its execution units, and each runs at
+well under half its speed alone; `polydat run --pin` binds each fiber
+to a CPU of a core of its own (performance.md, "A workload: two
+permutations").
 
 ### 3.6 Cells and traversals
 
@@ -1387,12 +1396,16 @@ is: one program image serves every value, on every engine.
   are the stand-in's own evaluation, which hands the evaluation to the
   node its initialization bound: the second dispatch, and its look into
   the binding entry. Native and pure native stay within 3 of the
-  literal. A late `reg_shuffle_bytes` mask costs 4 more on native, 26
+  literal. A late `reg_shuffle_bytes` mask costs 4 more on native, none
   on pure native and 39 on the closure tier, and a late `mixed_radix`
-  list 5 more on native and 35 on the interpreter. On pure native a list extern
-  costs its copy per cycle whether a late node reads it or not
-  (`mixed_radix` 135 more than the literal program, 4 more than the
-  literal program that also declares the extern and the const).
+  list 5 more on native, 4 on pure native and 35 on the interpreter. A
+  list extern costs pure native nothing per cycle that no step reads it
+  in: its port forwards the extern's pair (compiled_handles.md §3), so
+  the code holds no helper call for it and runs bare. Through the
+  baseline of 0.15.0 the port copied the list through a helper, so the
+  whole program ran under the catch, and a program that only declared
+  the extern and a const over it cost 131 more than the literal (447
+  against 316 on the three-radix `mixed_radix`, now 314).
   `stability_profile` with a late `margin` costs 26, 83, 77 and 52 more
   over a 32-sample window at four scales.
 - The slots a late node's initialization writes are inputs only

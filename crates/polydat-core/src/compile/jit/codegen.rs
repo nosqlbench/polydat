@@ -6210,6 +6210,36 @@ mod tests {
         ));
     }
 
+    /// A pure native program's port of a by-reference extern forwards
+    /// the extern's pair (`ScratchPlan::forwarded`) rather than copying
+    /// the elements through a helper, so a program that declares a list
+    /// extern and a const over it runs its code bare, as the program
+    /// without them does.
+    #[test]
+    fn an_extern_port_forwards_its_pair_and_leaves_the_code_bare() {
+        let pure = |source: &str| {
+            crate::dsl::compile::compile_to_assembler(
+                source,
+                &crate::dsl::compile::CompileOptions::default(),
+            )
+            .expect("compiles")
+            .try_compile_pure_jit_raw()
+            .expect("builds on pure native")
+        };
+        let late = pure(
+            "input cycle: u64\nextern v: vec_u64 = [10, 100, 7]\nextern s: str = \"ab\"\n\
+             const l := v\no := u64_add(cycle, 1)\n",
+        );
+        assert!(
+            late.core.forwarded.len() >= 2,
+            "the list's and the string's ports forward"
+        );
+        assert!(matches!(
+            late.core.run,
+            super::super::kernels::NativeRun::Bare
+        ));
+    }
+
     #[test]
     fn jit_identity() {
         let steps = vec![(JitOp::Identity, vec![0], vec![1])];
