@@ -69,6 +69,9 @@ pub struct BodySource {
     pub(crate) file: PolydatFile,
     pub(crate) source_text: String,
     pub(crate) source_dir: Option<std::path::PathBuf>,
+    /// The parent program's own file, which module resolution takes no
+    /// module from in the body either.
+    pub(crate) program_file: Option<std::path::PathBuf>,
     pub(crate) lib_paths: Vec<std::path::PathBuf>,
     pub(crate) strict: bool,
     pub(crate) context_label: String,
@@ -172,6 +175,7 @@ impl BodySource {
         file: PolydatFile,
         source_text: String,
         source_dir: Option<std::path::PathBuf>,
+        program_file: Option<std::path::PathBuf>,
         lib_paths: Vec<std::path::PathBuf>,
         strict: bool,
         context_label: String,
@@ -186,6 +190,7 @@ impl BodySource {
             file,
             source_text,
             source_dir,
+            program_file,
             lib_paths,
             strict,
             context_label,
@@ -232,6 +237,7 @@ impl BodySource {
             file,
             source_text: source.to_string(),
             source_dir: None,
+            program_file: None,
             lib_paths: Vec::new(),
             strict: false,
             context_label: context_label.to_string(),

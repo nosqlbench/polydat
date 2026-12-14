@@ -1185,11 +1185,20 @@ The `Kernel` trait has the same meaning on all four engines:
 Kernels of one program run on as many threads as a host gives them, and
 a kernel on any engine writes nothing another kernel or the program
 reads. A compiled kernel's (the closure tier, native, pure native) slot
-buffer, `None` mask and per-step records, and the interpreter's output
-values (an array per node), clean flags, inputs and gathered inputs, are
-in cache lines no other allocation shares (`kernel::lines::Lines`, two
-64-byte lines, aligned), and each engine's core is aligned to them, so
-its per-cycle writes never pass a line between cores. Kernels created on
+buffer, `None` mask, per-step records and scratch entries (the array of
+`ScratchBuf`s its steps' kits rewrite), and the interpreter's output
+values (an array per node), clean flags, inputs, gathered inputs, each
+node's scratch entries and each native cone's slot buffer
+(`ScratchBuf::Slots`), are in cache lines no other allocation shares
+(`kernel::lines::Lines`, two 64-byte lines, aligned), and each engine's
+core is aligned to them, so its per-cycle writes never pass a line
+between cores. A cone's slot buffer was a small vector beside other
+small allocations, and two interpreter fibers running a cone passed its
+line between their cores on every cycle (`perf c2c`: 171 loads that hit
+a line another core had modified, in a two-fiber run of 20 million
+cycles; none since). The storage a scratch entry's own buffer holds, a
+string's bytes or a list's elements, is a heap allocation of the
+entry's, which the entry keeps from cycle to cycle. Kernels created on
 one thread were small allocations side by side, and a kernel's per-step
 record could share a line with another's, or with the program's step
 table that every kernel reads: two fibers of `polydat run --fibers 2`

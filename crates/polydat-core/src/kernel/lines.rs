@@ -33,10 +33,11 @@ use std::ptr::NonNull;
 pub(crate) const LINE: usize = 128;
 
 /// A fixed-length array of `T` in cache lines no other allocation
-/// shares ([`LINE`]-aligned, its size a multiple of [`LINE`]). It reads
-/// and writes as a slice, as a `Vec<T>` of its length does, and owns
-/// its elements as one does; it does not grow.
-pub(crate) struct Lines<T> {
+/// shares: aligned to 128 bytes, two 64-byte cache lines, and its size
+/// a multiple of them. It reads and writes as a slice, as a `Vec<T>` of
+/// its length does, and owns its elements as one does; it does not
+/// grow.
+pub struct Lines<T> {
     ptr: NonNull<T>,
     len: usize,
 }
@@ -100,15 +101,40 @@ impl<T> Lines<T> {
     }
 
     /// `len` copies of `value`.
-    pub(crate) fn filled(len: usize, value: T) -> Self
+    pub fn filled(len: usize, value: T) -> Self
     where
         T: Clone,
     {
         Self::from_fn(len, |_| value.clone())
     }
 
+    /// Append `value`, moving the elements into a new allocation one
+    /// element longer. For a kernel's build, which adds an entry at
+    /// most once; an array a cycle writes never grows.
+    pub(crate) fn push(&mut self, value: T) {
+        let old = std::mem::take(self);
+        let len = old.len;
+        let old = std::mem::ManuallyDrop::new(old);
+        let mut value = Some(value);
+        *self = Self::from_fn(len + 1, |i| {
+            if i < len {
+                // SAFETY: each of the old array's `len` elements is read
+                // once, here, and the old array is not dropped, so none is
+                // dropped twice; its allocation is freed below.
+                unsafe { old.ptr.as_ptr().add(i).read() }
+            } else {
+                value.take().expect("one element appended")
+            }
+        });
+        if let Some(layout) = Self::layout(len) {
+            // SAFETY: the old array was allocated with this layout, and
+            // its elements were moved out above.
+            unsafe { std::alloc::dealloc(old.ptr.as_ptr().cast(), layout) };
+        }
+    }
+
     /// A copy of `items`.
-    pub(crate) fn from_slice(items: &[T]) -> Self
+    pub fn from_slice(items: &[T]) -> Self
     where
         T: Clone,
     {
@@ -173,6 +199,24 @@ impl<T> std::ops::DerefMut for Lines<T> {
         // SAFETY: `len` elements were written in `from_fn`, and `&mut self`
         // is the only access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Lines<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Lines<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 
@@ -249,6 +293,22 @@ mod tests {
             assert_eq!(moved.len(), 2);
             assert_eq!(std::sync::Arc::strong_count(&shared), 6);
         }
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+    }
+
+    /// A push moves the elements into lines of their own one element
+    /// longer, keeping each element once, from an empty array too.
+    #[test]
+    fn a_push_moves_the_elements_and_appends_one() {
+        let shared = std::sync::Arc::new(5u64);
+        let mut a: Lines<std::sync::Arc<u64>> = Lines::default();
+        for len in 1..=20 {
+            a.push(shared.clone());
+            assert_eq!(a.len(), len);
+            assert_eq!(a.as_ptr() as usize % LINE, 0);
+            assert_eq!(std::sync::Arc::strong_count(&shared), len + 1);
+        }
+        drop(a);
         assert_eq!(std::sync::Arc::strong_count(&shared), 1);
     }
 }

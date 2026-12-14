@@ -31,8 +31,8 @@ use polydat::dsl::events::{CompileEvent, CompileEventLog};
 use polydat::dsl::transform::{assign_values, declared_wires, parse_assignment};
 use polydat::dsl::{CompileOptions, compile_ast_logged};
 use polydat::iteration::cursor_partition::{Partition, cursor_over_partitions_on};
-use polydat::kernel::FoldRecord;
 use polydat::kernel::activation::Activation;
+use polydat::kernel::{CompileLedger, FoldRecord};
 use polydat::kernel::{PolydatProgram, WireSource, extract_manifest};
 use polydat::library::emit::{self, EmitFormat};
 use polydat::library::support::audit::{self, LogLevel};
@@ -594,16 +594,12 @@ fn compile_options(
     engine: KernelEngine,
     folds: &Arc<FoldRecord>,
 ) -> CompileOptions {
-    // A bare file name has an empty parent; modules beside it live in
-    // the current directory.
-    let source_dir = match args.file.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    // A program run from the command line declares its own inputs; an
-    // open one keeps its inferred type, the options' default.
+    // Modules beside the program live in its directory, the current
+    // one for a bare file name; the program's own file is not one of
+    // them. A program run from the command line declares its own
+    // inputs; an open one keeps its inferred type, the options' default.
     CompileOptions::default()
-        .source_dir(source_dir)
+        .source_file(&args.file)
         .lib_paths(args.flags.libs.iter().cloned())
         .keep_outputs(args.flags.keep.iter().cloned())
         .strict(args.flags.strict)
@@ -612,16 +608,30 @@ fn compile_options(
         .engine(engine)
 }
 
-/// Compile the program once, on the run engine.
-fn compile_ast(ast: &PolydatFile, source: &str, args: &CompileArgs) -> Result<Compiled, String> {
+/// Compile the program once, on the run engine. Unless `quiet`, every
+/// standard-library module a module beside the program or under `--lib`
+/// hid ([`ModuleShadow`](polydat::kernel::ModuleShadow)) is a warning on stderr, whether or not the
+/// compile succeeds: the hidden module is often why it fails.
+fn compile_ast(
+    ast: &PolydatFile,
+    source: &str,
+    args: &CompileArgs,
+    quiet: bool,
+) -> Result<Compiled, String> {
     let engine = args.engines.one()?;
     let folds = FoldRecord::new();
-    let options = compile_options(args, engine, &folds);
+    let ledger = CompileLedger::new();
+    let options = compile_options(args, engine, &folds).ledger(ledger.clone());
     let mut events = CompileEventLog::new();
     take_audit();
     let start = Instant::now();
-    let kernel =
-        compile_ast_logged(ast, source, &options, &mut events).map_err(|e| e.to_string())?;
+    let kernel = compile_ast_logged(ast, source, &options, &mut events);
+    if !quiet {
+        for shadow in ledger.module_shadows() {
+            eprintln!("warning: {shadow}");
+        }
+    }
+    let kernel = kernel.map_err(|e| e.to_string())?;
     let elapsed = start.elapsed();
     let run_plan = kernel.plan();
     let run_regions = kernel.regions();
@@ -954,7 +964,7 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
             ast.statements.push(emit_binding(&selected)?);
         }
     }
-    let mut compiled = compile_ast(&ast, &source, &args.compile)?;
+    let mut compiled = compile_ast(&ast, &source, &args.compile, args.quiet || !reports)?;
 
     if reports && args.events {
         print!("{}", compiled.events.format());
@@ -1590,7 +1600,7 @@ fn check(args: CheckArgs) -> Result<(), String> {
     install_audit(true);
     let source = read_source(&args.compile.file)?;
     let ast = parse_program(&source, &args.compile)?;
-    let mut compiled = compile_ast(&ast, &source, &args.compile)?;
+    let mut compiled = compile_ast(&ast, &source, &args.compile, false)?;
     let program = describe(&ast, &source, &args.compile, &mut compiled)?;
     let program = &program;
     match args.report {
@@ -1877,7 +1887,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
     // that fails later still explains its front end.
     let tokens = polydat::dsl::lexer::lex(&source)?;
     let ast = parse_program(&source, &args.compile)?;
-    let mut compiled = compile_ast(&ast, &source, &args.compile)?;
+    let mut compiled = compile_ast(&ast, &source, &args.compile, false)?;
     let program = describe(&ast, &source, &args.compile, &mut compiled)?;
     let program = &program;
     let events = compiled.events.events();
@@ -2468,7 +2478,7 @@ fn viz(args: VizArgs) -> Result<(), String> {
     // flags: read with the same tile defaults, and refused with the same
     // error when it does not compile.
     let ast = parse_program(&source, &args.compile)?;
-    compile_ast(&ast, &source, &args.compile)?;
+    compile_ast(&ast, &source, &args.compile, false)?;
     let out = match args.format {
         VizFormat::Dot => polydat::viz::ast_to_dot(&ast)?,
         VizFormat::Mermaid => polydat::viz::ast_to_mermaid(&ast)?,

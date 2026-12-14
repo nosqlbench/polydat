@@ -320,3 +320,94 @@ fn refused_on_every_engine(dir: &std::path::Path, cases: &[(&str, &str)]) {
         }
     }
 }
+
+/// A fresh directory under the test target's temporary directory, named
+/// for the test that uses it; a rerun overwrites the files it writes.
+fn module_dir(name: &str) -> std::path::PathBuf {
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("local-modules-{name}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The program that calls the standard library's `welford_step`, whose
+/// body calls the standard library's `welford`.
+const WELFORD_PROGRAM: &str =
+    "input cycle: u64\nw := welford_step(welford_init(), cycle as f64)\nn := w.n\nm := w.mean\n";
+
+/// A `welford` module that adds 100 to the count it is given, so a
+/// call that reaches it shows in the count.
+const WELFORD_SHADOW: &str = "welford(n: u64, mean: f64, m2: f64) -> (n: u64, mean: f64, m2: f64) := {\n    n := n + 100\n    mean := mean\n    m2 := m2\n}\n";
+
+/// A program read from a file is not a module of its own directory: a
+/// program `welford.polydat` that calls the standard library's
+/// `welford_step` gets the standard library's `welford`, not itself, and
+/// hides nothing. Before, the file was found as the module `welford`
+/// and the compile was refused for a binding the program has none of.
+#[test]
+fn a_program_file_is_not_a_module_of_its_own_directory() {
+    let dir = module_dir("program-file");
+    let path = dir.join("welford.polydat");
+    std::fs::write(&path, WELFORD_PROGRAM).unwrap();
+    let ledger = polydat::kernel::CompileLedger::new();
+    let options = CompileOptions::default()
+        .source_file(&path)
+        .ledger(ledger.clone());
+    let mut k = compile_interpreter(WELFORD_PROGRAM, &options).unwrap();
+    k.put_coordinates(&[6]);
+    assert_eq!(k.pull_ref("n").as_u64(), 1);
+    assert_eq!(k.pull_ref("m").as_f64(), 6.0);
+    assert_eq!(ledger.module_shadows(), []);
+}
+
+/// A module of the source directory or a library directory whose name
+/// is a standard-library module's hides it, as the resolution order says
+/// (module_system.md §2), and the compile ledger records it, naming the
+/// file and the standard-library file: `welford.polydat` beside the
+/// program is the `welford` the standard library's `welford_step` calls.
+/// A directory with no such file records nothing.
+#[test]
+fn a_directory_module_that_hides_a_stdlib_module_is_on_the_ledger() {
+    let dir = module_dir("stdlib-shadow");
+    let shadow = dir.join("welford.polydat");
+    std::fs::write(&shadow, WELFORD_SHADOW).unwrap();
+    let program = dir.join("program.polydat");
+    std::fs::write(&program, WELFORD_PROGRAM).unwrap();
+    for options in [
+        CompileOptions::default().source_file(&program),
+        CompileOptions::default().lib_paths([dir.clone()]),
+    ] {
+        let ledger = polydat::kernel::CompileLedger::new();
+        let options = options.ledger(ledger.clone());
+        let mut k = compile_interpreter(WELFORD_PROGRAM, &options).unwrap();
+        k.put_coordinates(&[6]);
+        // `welford_init` and `welford_step` each build through the
+        // directory's `welford`, which adds 100 to the count.
+        assert_eq!(k.pull_ref("n").as_u64(), 201);
+        let shadows = ledger.module_shadows();
+        assert_eq!(
+            shadows,
+            [polydat::kernel::ModuleShadow {
+                module: "welford".into(),
+                file: shadow.clone(),
+                stdlib_file: "reducers.polydat".into(),
+            }]
+        );
+        let text = shadows[0].to_string();
+        assert!(
+            text.contains(&shadow.display().to_string()) && text.contains("reducers.polydat"),
+            "{text}"
+        );
+    }
+    let clean = module_dir("stdlib-no-shadow");
+    let path = clean.join("program.polydat");
+    std::fs::write(&path, WELFORD_PROGRAM).unwrap();
+    let ledger = polydat::kernel::CompileLedger::new();
+    let options = CompileOptions::default()
+        .source_file(&path)
+        .ledger(ledger.clone());
+    let mut k = compile_interpreter(WELFORD_PROGRAM, &options).unwrap();
+    k.put_coordinates(&[6]);
+    assert_eq!(k.pull_ref("n").as_u64(), 1);
+    assert_eq!(ledger.module_shadows(), []);
+}

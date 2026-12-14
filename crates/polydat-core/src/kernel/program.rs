@@ -180,11 +180,50 @@ enum AuditFinding {
 ///
 /// The ledger also holds every native cone the interpreter planned and
 /// left on the interpreter because the cone could not be built
-/// ([`ConeFallback`], engines.md §2.1).
+/// ([`ConeFallback`], engines.md §2.1), and every module of a source or
+/// library directory that hid a standard-library module of the same
+/// name ([`ModuleShadow`], module_system.md §2).
 #[derive(Debug, Default)]
 pub struct CompileLedger {
     programs: std::sync::atomic::AtomicU64,
     cone_fallbacks: std::sync::Mutex<Vec<ConeFallback>>,
+    module_shadows: std::sync::Mutex<Vec<ModuleShadow>>,
+}
+
+/// A module a call resolved from a file in the program's source
+/// directory or a library directory whose name is also a module of the
+/// embedded standard library, recorded on the tree's [`CompileLedger`]
+/// (module_system.md §2). A directory comes before the standard library
+/// in resolution order, so the file's module is the one every call of
+/// the name inlines, a standard-library module's own call of it among
+/// them; the standard library's module of that name is not reachable
+/// from this program.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleShadow {
+    /// The module name both define.
+    pub module: String,
+    /// The file the module was resolved from, as its directory and file
+    /// name join.
+    pub file: std::path::PathBuf,
+    /// The standard-library file that defines the hidden module, such as
+    /// `reducers.polydat`.
+    pub stdlib_file: String,
+}
+
+impl std::fmt::Display for ModuleShadow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "module `{}` resolves to {}, which hides the standard library's `{}` ({}); \
+             a source or library directory is searched before the standard library and \
+             there is no qualified name for the standard library's module, so rename the \
+             file or the module to call the standard library's",
+            self.module,
+            self.file.display(),
+            self.module,
+            self.stdlib_file,
+        )
+    }
 }
 
 /// Why a planned native cone stayed on the interpreter (engines.md §2.1).
@@ -252,6 +291,29 @@ impl CompileLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(fallback);
+    }
+
+    /// The standard-library modules a directory module hid so far, in
+    /// the order the compile resolved them, each module and file once,
+    /// across every program of the tree.
+    pub fn module_shadows(&self) -> Vec<ModuleShadow> {
+        self.module_shadows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Record one standard-library module a directory module hid; a
+    /// shadow already recorded, by another program of the tree or
+    /// another engine's compile of the same one, is not recorded again.
+    pub(crate) fn record_module_shadow(&self, shadow: ModuleShadow) {
+        let mut shadows = self
+            .module_shadows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !shadows.contains(&shadow) {
+            shadows.push(shadow);
+        }
     }
 }
 
@@ -1315,15 +1377,17 @@ impl PolydatProgram {
 
     /// The scratch every node of this program declares, one set per
     /// node, for a state of its own (axiom S3): storage belongs to the
-    /// state, never to the shared node.
-    fn node_scratch(&self) -> Vec<Vec<crate::ast::ScratchBuf>> {
+    /// state, never to the shared node. Each set is in cache lines of
+    /// its own, as the entries it holds are rewritten per cycle.
+    fn node_scratch(&self) -> Vec<crate::kernel::lines::Lines<crate::ast::ScratchBuf>> {
         self.nodes
             .iter()
             .map(|n| {
                 n.scratch_layout()
                     .into_iter()
                     .map(crate::ast::ScratchBuf::new)
-                    .collect()
+                    .collect::<Vec<_>>()
+                    .into()
             })
             .collect()
     }

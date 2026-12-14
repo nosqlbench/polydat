@@ -1081,10 +1081,12 @@ pub(crate) struct EngineCore {
     /// Pre-allocated scratch buffer for node input gathering.
     pub(crate) input_scratch: crate::kernel::lines::Lines<Value>,
     /// Per node, the scratch entries the node declared through
-    /// `scratch_layout` (a native cone's own slot buffer): storage
-    /// belongs to the state, never to the node, which is shared by
-    /// every state of the program (axiom S3).
-    pub(crate) node_scratch: Vec<Vec<crate::ast::ScratchBuf>>,
+    /// `scratch_layout` (a native cone's own slot buffer and its
+    /// members' entries): storage belongs to the state, never to the
+    /// node, which is shared by every state of the program (axiom S3).
+    /// A node's entries, which its evaluation rewrites, are in cache
+    /// lines of their own, as a cone's slot buffer is.
+    pub(crate) node_scratch: Vec<crate::kernel::lines::Lines<crate::ast::ScratchBuf>>,
     /// This scope's intent-dirty bit-vector. One `AtomicU64`
     /// word per 64 cells allocated by this scope; new words
     /// are appended on demand by [`Self::allocate_cell_bit`].
@@ -2893,6 +2895,44 @@ mod line_tests {
             for row in core.buffers.iter().filter(|r| !r.is_empty()) {
                 assert!(aligned(row.as_ptr().cast()));
             }
+        }
+    }
+
+    /// A native cone's slot buffer on the interpreter, and every node's
+    /// scratch entries, are in cache lines of their own: each node's
+    /// entries start a line, and so does each cone's slot buffer once
+    /// the cone has run, in every state of the program, so two fibers'
+    /// cones never write one line.
+    #[cfg(feature = "jit")]
+    #[test]
+    fn a_native_cone_writes_only_lines_of_its_own() {
+        use crate::Kernel as _;
+        let aligned = |p: *const u8| (p as usize).is_multiple_of(LINE);
+        for _ in 0..3 {
+            let mut k = compile_interpreter(
+                "input cycle: u64\nh := hash(cycle)\na := u64_add(h, 7)\nb := hash(a)\n\
+                 s := \"{b}-{a}\"\nd := hash(b)\n",
+                &CompileOptions::default()
+                    .engine(crate::Engine::Interpreter(crate::JitMode::Force)),
+            )
+            .expect("builds");
+            k.put_coordinates(&[7]);
+            for name in ["cycle", "s", "d"] {
+                k.pull(name);
+            }
+            let core = &k.state().core;
+            let mut cones = 0;
+            for row in core.node_scratch.iter().filter(|r| !r.is_empty()) {
+                assert!(aligned(row.as_ptr().cast()));
+                for entry in row.iter() {
+                    if let crate::ast::ScratchBuf::Slots(slots) = entry {
+                        assert!(!slots.is_empty(), "the cone ran");
+                        assert!(aligned(slots.as_ptr().cast()));
+                        cones += 1;
+                    }
+                }
+            }
+            assert!(cones > 0, "the program has a native cone");
         }
     }
 }

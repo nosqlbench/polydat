@@ -164,6 +164,12 @@ path = "tests/jit_code_release.rs"
 name = "variadic_in_place"
 path = "tests/variadic_in_place.rs"
 
+# Installs a counting global allocator, so it runs with nothing else in
+# its binary.
+[[test]]
+name = "select_in_place"
+path = "tests/select_in_place.rs"
+
 [[bench]]
 name = "polydat_throughput"
 harness = false

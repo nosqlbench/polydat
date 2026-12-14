@@ -1266,6 +1266,61 @@ pub fn write_poly(
     }
 }
 
+/// The slot kit of a select over two branches of type `branch`: the
+/// inputs are the condition's one slot (a `u64` or a `bool`, taken when
+/// it is not zero), then each branch's slots. An immediate branch's
+/// words are copied to the output; a `Ref2` branch's elements are
+/// copied out of the pair its producer published into the step's own
+/// scratch entry, whose pair the step publishes (axiom S3). Nothing is
+/// decoded into a [`Value`], and the entry keeps its capacity, so a
+/// select allocates nothing once its entry has held the longest branch.
+/// `select_str`, `select_value` and so every `if` over strings, lists,
+/// JSON and byte strings (and the members of records of them) run it
+/// on the compiled engines.
+pub fn select_slot_kit(branch: PortType) -> crate::ast::CompiledSlotKit {
+    use crate::ast::{CompiledSlotKit, ScratchBuf, SlotColor};
+    match branch.slot_color() {
+        SlotColor::Imm1 => CompiledSlotKit::new(
+            Vec::new(),
+            |inputs: &[u64], outputs: &mut [u64], _: &mut [ScratchBuf]| {
+                outputs[0] = if inputs[0] != 0 { inputs[1] } else { inputs[2] };
+            },
+        ),
+        SlotColor::Imm2 => CompiledSlotKit::new(
+            Vec::new(),
+            |inputs: &[u64], outputs: &mut [u64], _: &mut [ScratchBuf]| {
+                let at = if inputs[0] != 0 { 1 } else { 3 };
+                outputs[0] = inputs[at];
+                outputs[1] = inputs[at + 1];
+            },
+        ),
+        SlotColor::Ref2 => {
+            let elem = branch
+                .scratch_elem()
+                .expect("every by-reference type has a scratch element");
+            CompiledSlotKit::new(
+                vec![elem],
+                |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
+                    let at = if inputs[0] != 0 { 1 } else { 3 };
+                    // SAFETY: the pair was published by the producing step
+                    // into storage alive until it reruns (axioms S3, S4),
+                    // and the layout typed it as the entry's element, the
+                    // branch's type.
+                    let (ptr, len) = unsafe {
+                        crate::compile::assembly::copy_ref_into(
+                            &mut scratch[0],
+                            inputs[at],
+                            inputs[at + 1],
+                        )
+                    };
+                    outputs[0] = ptr;
+                    outputs[1] = len;
+                },
+            )
+        }
+    }
+}
+
 /// The slot bits of a one-slot carrier.
 ///
 /// `Value::None` has no slot form on a compiled engine (engines.md

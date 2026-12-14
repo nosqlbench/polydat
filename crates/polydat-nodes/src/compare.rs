@@ -41,6 +41,7 @@
 
 use polydat::ast::PortType;
 use polydat::dsl::registry::{Overload, OverloadForm};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Comparison nodes
@@ -343,12 +344,33 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     a == b
 }
 
+/// The compiled form of a select whose branches are of the type its
+/// output is: the chosen branch copied in place
+/// ([`select_slot_kit`](polydat::derive_support::select_slot_kit)), so a
+/// select allocates nothing per call on a compiled engine.
+fn select_compiled<N: polydat::ast::PolydatNode>(
+    node: &N,
+    _wire_types: &[PortType],
+    _engine: polydat::Engine,
+) -> polydat::ast::CompiledSlotKit {
+    polydat::derive_support::select_slot_kit(node.meta().outs[0].typ)
+}
+
 /// `select_value(cond, a, b)`: `a` when `cond` is true, else `b`, for
 /// branches of one type with no number: JSON, bytes, a list of any
 /// type. `if(c, a, b)` over two such branches builds it, its condition
 /// read for its truth (polydat_grammar.md §7). Its ports are of the
 /// branches' type, and a `None` input makes it `None` (Rule 1).
-#[polydat::polydat_node(category = Comparison, same_type(a, b), propagates_none)]
+///
+/// Neither form allocates per call: the interpreter's answers the
+/// chosen branch's value, a shared buffer, and a compiled engine's
+/// copies the chosen branch's elements into its own scratch.
+#[polydat::polydat_node(
+    category = Comparison,
+    same_type(a, b),
+    propagates_none,
+    compiled_slot = select_compiled
+)]
 fn select_value(cond: bool, a: polydat::ast::Value, b: polydat::ast::Value) -> polydat::ast::Value {
     if cond { a } else { b }
 }
@@ -385,15 +407,22 @@ fn select_f64_on_bool(cond: bool, a: f64, b: f64) -> f64 {
 
 /// `select_str(cond, a, b)` over an unsigned integer condition: `a`
 /// when `cond` is not zero, else `b`. The first form of `select_str`.
-#[polydat::polydat_node(category = Comparison)]
-fn select_str_on_u64(cond: u64, a: String, b: String) -> String {
+///
+/// It allocates nothing per call: the interpreter's form answers the
+/// chosen branch's shared string, and a compiled engine's copies the
+/// chosen branch's bytes into its own scratch
+/// (`derive_support::select_slot_kit`).
+#[polydat::polydat_node(category = Comparison, compiled_slot = select_compiled)]
+fn select_str_on_u64(cond: u64, a: Arc<str>, b: Arc<str>) -> Arc<str> {
     if cond != 0 { a } else { b }
 }
 
 /// `select_str(cond, a, b)` over a `bool` condition: `a` when `cond`
 /// is true, else `b`.
-#[polydat::polydat_node(category = Comparison)]
-fn select_str_on_bool(cond: bool, a: String, b: String) -> String {
+///
+/// It allocates nothing per call, as the `u64` form does not.
+#[polydat::polydat_node(category = Comparison, compiled_slot = select_compiled)]
+fn select_str_on_bool(cond: bool, a: Arc<str>, b: Arc<str>) -> Arc<str> {
     if cond { a } else { b }
 }
 

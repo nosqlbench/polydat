@@ -157,7 +157,7 @@ impl FoldSites {
         &self,
         nodes: &[usize],
         buffer: &mut [u64],
-        scratch: &mut Vec<ScratchBuf>,
+        scratch: &mut crate::kernel::lines::Lines<ScratchBuf>,
         ref_scratch: &mut Vec<(usize, usize)>,
     ) -> Vec<usize> {
         let mut none = Vec::new();
@@ -268,7 +268,7 @@ fn place(
     slot: usize,
     ty: PortType,
     buffer: &mut [u64],
-    scratch: &mut Vec<ScratchBuf>,
+    scratch: &mut crate::kernel::lines::Lines<ScratchBuf>,
     ref_scratch: &mut Vec<(usize, usize)>,
 ) {
     match ty.slot_color() {

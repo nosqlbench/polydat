@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Module System
-timestamp: 2026-12-11
+timestamp: 2026-12-14
 description: File-backed module discovery, typed module interfaces, call resolution, and graph inlining.
 tags: [language, compiler]
 ---
@@ -92,6 +92,34 @@ in the following order.
       caller order; and
    4. the embedded standard library.
 
+A module a directory gives comes before the embedded standard library's
+of the same name, by design: a workload may replace a library module
+with its own. It replaces it for every call of the name in the program,
+a standard-library module's own call of it included, so a
+`welford.polydat` beside a program is the `welford` that the standard
+library's `welford_init` and `welford_step` build their accumulators
+with. There is no qualified name for the standard library's module, so
+the program cannot reach both. Such a replacement is therefore never
+silent. Each module a directory gives whose name the standard library
+also resolves is recorded on the tree's compile ledger as a
+`ModuleShadow` (`CompileLedger::module_shadows`), naming the file and
+the standard-library file, whether or not the compile then succeeds,
+and the `polydat` binary prints it as a warning on stderr for every
+command that compiles, unless `run -q` is given:
+
+```text
+warning: module `welford` resolves to work/welford.polydat, which hides the standard library's `welford` (reducers.polydat); …
+```
+
+The program's own file is not a module file of its directory. A host
+that compiles a program read from a file names the file
+(`CompileOptions::source_file`, which also sets the source directory to
+the file's), and resolution takes no module and no type from it; the
+binary does this for every program. A program's own formal modules are
+already registered (step 1), and a binding of the program is not a
+module of the program, so a program `welford.polydat` that calls
+`welford_step` gets the standard library's `welford`, not itself.
+
 The following flowchart shows this order for one call name.
 
 ![Resolution of a call name: a formal module defined in the program, then native nodes and registered factories, then the module cache, the source directory, the library directories in caller order, and the embedded standard library; a name found nowhere is a compile error](../diagrams/module_system-resolution.png)
@@ -112,7 +140,8 @@ include the module name in the diagnostic.
 The public construction surfaces select the available lookup roots:
 
 - `compile` uses registered nodes and the embedded standard library;
-- `compile_interpreter` with `CompileOptions::source_dir`
+- `compile_interpreter` with `CompileOptions::source_dir`, or
+  `CompileOptions::source_file` for a program read from a file,
   additionally supplies a source directory, and with
   `CompileOptions::lib_paths` (the binary's `--lib`) ordered library paths.
 

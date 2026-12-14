@@ -189,8 +189,9 @@ struct KernelCore {
     scatter_buf: crate::kernel::lines::Lines<u64>,
     /// Kernel-owned vector storage; vector-producing ports'
     /// (ptr, len) slots view entries here (type_system_alignment.md
-    /// §4, compiled_handles.md §3).
-    scratch: Vec<ScratchBuf>,
+    /// §4, compiled_handles.md §3). The entries, which the steps
+    /// rewrite per cycle, are in cache lines of their own.
+    scratch: crate::kernel::lines::Lines<ScratchBuf>,
     /// Axiom S2: per-slot Ref2 mask — the raw readers panic on
     /// these instead of leaking addresses.
     ref_slots: Vec<bool>,
@@ -714,7 +715,7 @@ fn build_core(
         output_map,
         gather_buf: crate::kernel::lines::Lines::filled(max_inputs, 0),
         scatter_buf: crate::kernel::lines::Lines::filled(max_outputs, 0),
-        scratch,
+        scratch: scratch.into(),
         ref_slots,
         ref_scratch,
         output_types,
@@ -1672,4 +1673,28 @@ fn run_op_over(
         buffer[s] = v;
     }
     false
+}
+
+#[cfg(all(test, feature = "bench-tiers"))]
+mod line_tests {
+    use crate::dsl::compile::{CompileOptions, compile_to_assembler};
+    use crate::kernel::lines::LINE;
+
+    /// A closure-tier kernel's scratch entries, which its steps rewrite
+    /// per cycle, start a cache line of their own in every kernel, so no
+    /// kernel another thread runs shares a line this one writes
+    /// (`kernel::lines`).
+    #[test]
+    fn a_closure_kernel_keeps_its_scratch_entries_in_lines_of_its_own() {
+        let src = "input cycle: u64\nh := hash(cycle)\ns := \"{h}-x\"\nt := \"{s}{h}\"\n";
+        for _ in 0..3 {
+            let kernel = compile_to_assembler(src, &CompileOptions::default())
+                .expect("assembles")
+                .compile_closures_raw()
+                .expect("builds");
+            let scratch = &kernel.core.scratch;
+            assert!(!scratch.is_empty(), "the strings have scratch entries");
+            assert!((scratch.as_ptr() as usize).is_multiple_of(LINE));
+        }
+    }
 }

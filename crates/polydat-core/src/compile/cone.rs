@@ -199,7 +199,7 @@ mod jit_impl {
         /// An evaluation without a state's scratch (a node evaluated
         /// on its own): a buffer and entries of the call's own.
         fn eval(&self, inputs: &[Value], outputs: &mut [Value]) {
-            let mut buf = Vec::new();
+            let mut buf = crate::kernel::lines::Lines::default();
             let mut members: Vec<crate::ast::ScratchBuf> = self
                 .scratch
                 .elems
@@ -226,7 +226,9 @@ mod jit_impl {
         ///
         /// The buffer keeps its slots between evaluations: every slot
         /// the code reads is a boundary input, written here at every
-        /// evaluation, or one the code wrote before reading it.
+        /// evaluation, or one the code wrote before reading it. It is
+        /// made on the first evaluation, in cache lines of its own
+        /// ([`Lines`](crate::kernel::lines::Lines)), and never resized.
         ///
         /// With `LATE`, `inputs` are the boundary inputs before the ones
         /// the cone reads its late nodes' slots on, and `late` holds the
@@ -238,7 +240,7 @@ mod jit_impl {
         #[allow(clippy::too_many_arguments)]
         fn eval_with<const LATE: bool>(
             &self,
-            buf: &mut Vec<u64>,
+            buf: &mut crate::kernel::lines::Lines<u64>,
             members: &mut [crate::ast::ScratchBuf],
             inputs: &[Value],
             late: &[u64],
@@ -251,8 +253,7 @@ mod jit_impl {
             }
             let mut store = fresh;
             if buf.len() != self.total_slots + 1 {
-                buf.clear();
-                buf.resize(self.total_slots + 1, 0);
+                *buf = crate::kernel::lines::Lines::filled(self.total_slots + 1, 0);
                 store = true;
             }
             for (i, v) in inputs.iter().enumerate() {

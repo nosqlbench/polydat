@@ -2347,8 +2347,12 @@ pub enum ScratchBuf {
     Bytes(Vec<u8>),
     /// One value held by reference; empty until the step first runs.
     Value(Vec<Value>),
-    /// A buffer of 64-bit slots (a native cone's own).
-    Slots(Vec<u64>),
+    /// A native cone's own buffer of 64-bit slots, which it writes on
+    /// every evaluation, in cache lines no other allocation shares
+    /// ([`Lines`](crate::kernel::lines::Lines)), so two fibers' cones
+    /// never write one line. Empty until the cone first runs, which
+    /// sizes it once.
+    Slots(crate::kernel::lines::Lines<u64>),
     /// The kernels a tile render keeps over its projection bodies. A
     /// clone is empty: a new state builds its own.
     Kernels(crate::library::tile_render::BodyKernels),
@@ -2363,7 +2367,9 @@ pub enum ScratchBuf {
 impl ScratchBuf {
     /// The `(ptr, len)` pair this entry currently publishes —
     /// the ground truth axiom S9(a)'s validator compares buffer
-    /// slots against.
+    /// slots against; `(0, 0)` for an entry that holds a state's own
+    /// storage and publishes nothing (`Slots`, `Kernels`, `State`,
+    /// `Late`).
     pub fn ptr_len(&self) -> (u64, u64) {
         match self {
             ScratchBuf::F32(v) => (v.as_ptr() as usize as u64, v.len() as u64),
@@ -2380,8 +2386,13 @@ impl ScratchBuf {
                 (v.as_ptr() as usize as u64, v.len() as u64)
             }
             ScratchBuf::Value(v) => (v.as_ptr() as usize as u64, v.len() as u64),
-            ScratchBuf::Slots(v) => (v.as_ptr() as usize as u64, v.len() as u64),
-            ScratchBuf::Kernels(_) | ScratchBuf::State(_) | ScratchBuf::Late(_) => (0, 0),
+            // A cone's slot buffer, a body kernel set, a node's own state
+            // and a late binding are a state's storage, never a value a
+            // port publishes, so they have no pair.
+            ScratchBuf::Slots(_)
+            | ScratchBuf::Kernels(_)
+            | ScratchBuf::State(_)
+            | ScratchBuf::Late(_) => (0, 0),
         }
     }
 
@@ -2577,7 +2588,7 @@ impl ScratchBuf {
             ScratchElem::Str => ScratchBuf::Str(Vec::new()),
             ScratchElem::Bytes => ScratchBuf::Bytes(Vec::new()),
             ScratchElem::Value => ScratchBuf::Value(Vec::new()),
-            ScratchElem::Slots => ScratchBuf::Slots(Vec::new()),
+            ScratchElem::Slots => ScratchBuf::Slots(crate::kernel::lines::Lines::default()),
             ScratchElem::Kernels => ScratchBuf::Kernels(Default::default()),
             ScratchElem::State => ScratchBuf::State(NodeState::default()),
             ScratchElem::Late => ScratchBuf::Late(LateBinding::default()),

@@ -859,11 +859,6 @@ fn forwards_extern_pair(resolved: &ResolvedDag, node_idx: usize) -> bool {
         )
 }
 
-/// The compiled form of a copy of a `Ref2` value (`identity`, the
-/// compiler's `__port_<name>` passthrough, a type assertion): the pair
-/// is never forwarded (axiom S3), so the elements are copied into this
-/// step's own scratch entry and its pair is published. `None` for an
-/// immediate color, which is copied inline.
 /// How a `fold`'s body is run as rounds over its slots
 /// ([`Assembler::set_rounds`], comprehension_forms.md §9.5.5): by the
 /// body's port names, which the build resolves to slots.
@@ -885,59 +880,84 @@ pub(crate) struct RoundsSpec {
     pub(crate) carry: Vec<(String, String)>,
 }
 
+/// The compiled form of a copy of a `Ref2` value (`identity`, the
+/// compiler's `__port_<name>` passthrough, a type assertion): the pair
+/// is never forwarded (axiom S3), so the elements are copied into this
+/// step's own scratch entry and its pair is published. `None` for an
+/// immediate color, which is copied inline.
 pub(crate) fn ref_copy_kit(ty: PortType) -> Option<crate::ast::CompiledSlotKit> {
-    use crate::ast::ScratchBuf;
     let elem = ty.scratch_elem()?;
-    Some(crate::ast::CompiledSlotKit {
-        scratch: vec![elem],
-        op: crate::ast::SlotOp::Always(Box::new(
-            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
-                let (p, n) = (inputs[0] as usize, inputs[1] as usize);
-                macro_rules! copy_into {
-                    ($v:expr, $t:ty) => {{
-                        $v.clear();
-                        // SAFETY: the pair was published by the producing
-                        // step into storage alive until it reruns (axioms
-                        // S3, S4), and the layout typed it `$t`.
-                        $v.extend_from_slice(unsafe {
-                            std::slice::from_raw_parts(p as *const $t, n)
-                        });
-                    }};
-                }
-                match &mut scratch[0] {
-                    ScratchBuf::Str(v) | ScratchBuf::Bytes(v) => copy_into!(v, u8),
-                    ScratchBuf::F32(v) => copy_into!(v, f32),
-                    ScratchBuf::F64(v) => copy_into!(v, f64),
-                    ScratchBuf::F16(v) => copy_into!(v, half::f16),
-                    ScratchBuf::I8(v) => copy_into!(v, i8),
-                    ScratchBuf::I16(v) => copy_into!(v, i16),
-                    ScratchBuf::I32(v) => copy_into!(v, i32),
-                    ScratchBuf::I64(v) => copy_into!(v, i64),
-                    ScratchBuf::U64(v) => copy_into!(v, u64),
-                    ScratchBuf::Bool(v) => copy_into!(v, bool),
-                    // The elements are shared strings: each is cloned
-                    // as its `Arc`, no string copied.
-                    ScratchBuf::VecStr(v) => copy_into!(v, std::sync::Arc<str>),
-                    ScratchBuf::Value(v) => {
-                        v.clear();
-                        if n > 0 {
-                            // SAFETY: as above; a value pair names one `Value`.
-                            v.push(unsafe { (*(p as *const crate::ast::Value)).clone() });
-                        }
-                    }
-                    ScratchBuf::Slots(_)
-                    | ScratchBuf::Kernels(_)
-                    | ScratchBuf::State(_)
-                    | ScratchBuf::Late(_) => {
-                        unreachable!("a copy owns only a value entry")
-                    }
-                }
-                let (ptr, len) = scratch[0].ptr_len();
-                outputs[0] = ptr;
-                outputs[1] = len;
-            },
-        )),
-    })
+    Some(crate::ast::CompiledSlotKit::new(
+        vec![elem],
+        move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [crate::ast::ScratchBuf]| {
+            // SAFETY: the pair was published by the producing step into
+            // storage alive until it reruns (axioms S3, S4), and the
+            // layout typed it as the entry's element.
+            let (ptr, len) = unsafe { copy_ref_into(&mut scratch[0], inputs[0], inputs[1]) };
+            outputs[0] = ptr;
+            outputs[1] = len;
+        },
+    ))
+}
+
+/// Copy the value a producer published as the pair `(ptr, len)` into
+/// `entry`, a step's own scratch entry, and answer the entry's pair to
+/// publish (axiom S3): the elements of a list, a string or a byte
+/// string into the entry's buffer, which keeps its capacity, so a copy
+/// no longer than one before allocates nothing; a list of strings as
+/// each string's `Arc`, and a value held by reference as its clone, no
+/// string or value copied.
+///
+/// # Safety
+///
+/// `(ptr, len)` is a pair a step published for a value of the entry's
+/// element type, into storage alive for the call (axioms S3, S4).
+#[inline]
+pub(crate) unsafe fn copy_ref_into(
+    entry: &mut crate::ast::ScratchBuf,
+    ptr: u64,
+    len: u64,
+) -> (u64, u64) {
+    use crate::ast::ScratchBuf;
+    let (p, n) = (ptr as usize, len as usize);
+    macro_rules! copy_into {
+        ($v:expr, $t:ty) => {{
+            $v.clear();
+            // SAFETY: the caller's contract: the pair names `n`
+            // elements of `$t` alive for the call.
+            $v.extend_from_slice(unsafe { std::slice::from_raw_parts(p as *const $t, n) });
+        }};
+    }
+    match entry {
+        ScratchBuf::Str(v) | ScratchBuf::Bytes(v) => copy_into!(v, u8),
+        ScratchBuf::F32(v) => copy_into!(v, f32),
+        ScratchBuf::F64(v) => copy_into!(v, f64),
+        ScratchBuf::F16(v) => copy_into!(v, half::f16),
+        ScratchBuf::I8(v) => copy_into!(v, i8),
+        ScratchBuf::I16(v) => copy_into!(v, i16),
+        ScratchBuf::I32(v) => copy_into!(v, i32),
+        ScratchBuf::I64(v) => copy_into!(v, i64),
+        ScratchBuf::U64(v) => copy_into!(v, u64),
+        ScratchBuf::Bool(v) => copy_into!(v, bool),
+        // The elements are shared strings: each is cloned as its `Arc`,
+        // no string copied.
+        ScratchBuf::VecStr(v) => copy_into!(v, std::sync::Arc<str>),
+        ScratchBuf::Value(v) => {
+            v.clear();
+            if n > 0 {
+                // SAFETY: the caller's contract; a value pair names one
+                // `Value`.
+                v.push(unsafe { (*(p as *const crate::ast::Value)).clone() });
+            }
+        }
+        ScratchBuf::Slots(_)
+        | ScratchBuf::Kernels(_)
+        | ScratchBuf::State(_)
+        | ScratchBuf::Late(_) => {
+            unreachable!("a copy owns only a value entry")
+        }
+    }
+    entry.ptr_len()
 }
 
 /// The compiled form of `identity`, synthesized by the builder: a slot

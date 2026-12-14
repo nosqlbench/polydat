@@ -1702,3 +1702,68 @@ fn pinned_fibers_take_a_physical_core_each_and_emit_the_same_rows() {
     assert!(ok, "{stderr}");
     assert!(!stdout.contains("pinned"), "{stdout}");
 }
+
+/// A directory under the test target's temporary directory, named for
+/// the test that uses it; a rerun overwrites the files it writes.
+fn target_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("binary-run-{name}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A program that calls the standard library's `welford_step`, whose
+/// body calls the standard library's `welford`.
+const WELFORD_PROGRAM: &str =
+    "input cycle: u64\nw := welford_step(welford_init(), cycle as f64)\nn := w.n\n";
+
+/// A program file named for a standard-library module runs, calling the
+/// standard library's: the binary does not load the program as a module
+/// of its own directory, so it hides nothing and warns of nothing.
+#[test]
+fn a_program_named_for_a_stdlib_module_runs_and_hides_nothing() {
+    let dir = target_dir("program-named-welford");
+    let path = dir.join("welford.polydat");
+    std::fs::write(&path, WELFORD_PROGRAM).unwrap();
+    let file = path.to_str().unwrap();
+    let (ok, stdout, stderr) = run_binary(&[
+        "run", file, "--cycles", "1", "--start", "3", "--emit", "jsonl",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        rows(&stdout),
+        vec![r#"{"w.n":1,"w.mean":3.0,"w.m2":0.0,"n":1}"#]
+    );
+    assert!(!stderr.contains("hides"), "{stderr}");
+}
+
+/// A module file beside the program whose name is a standard-library
+/// module's is warned of on stderr by `run` and `check`, once, naming
+/// the file and the standard-library file, and `run -q` is silent
+/// about it.
+#[test]
+fn a_module_beside_the_program_that_hides_a_stdlib_module_is_warned_of() {
+    let dir = target_dir("module-hides-welford");
+    let shadow = dir.join("welford.polydat");
+    std::fs::write(
+        &shadow,
+        "welford(n: u64, mean: f64, m2: f64) -> (n: u64, mean: f64, m2: f64) := {\n    n := n + 100\n    mean := mean\n    m2 := m2\n}\n",
+    )
+    .unwrap();
+    let path = dir.join("program.polydat");
+    std::fs::write(&path, WELFORD_PROGRAM).unwrap();
+    let file = path.to_str().unwrap();
+    let warning = format!(
+        "warning: module `welford` resolves to {}, which hides the standard library's `welford` (reducers.polydat)",
+        shadow.display()
+    );
+    let (ok, stdout, stderr) = run_binary(&["run", file, "--cycles", "1", "--emit", "jsonl"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains(r#""n":201"#), "{stdout}");
+    assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    let (ok, _, stderr) = run_binary(&["check", file]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    let (ok, _, stderr) = run_binary(&["run", file, "--cycles", "1", "-q"]);
+    assert!(ok, "{stderr}");
+    assert!(!stderr.contains("hides"), "{stderr}");
+}

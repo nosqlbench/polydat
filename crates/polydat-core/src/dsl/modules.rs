@@ -1121,6 +1121,41 @@ pub(super) fn parsed_file(path: &Path) -> Option<Result<Arc<PolydatFile>, String
     }
 }
 
+/// The embedded standard library's files, each parsed once per process
+/// with its positions naming the file; a file that does not parse is
+/// left out, as a search of it finds nothing.
+fn stdlib_files() -> &'static [(&'static str, PolydatFile)] {
+    static FILES: std::sync::OnceLock<Vec<(&'static str, PolydatFile)>> =
+        std::sync::OnceLock::new();
+    FILES.get_or_init(|| {
+        STDLIB_MODULES
+            .iter()
+            .filter_map(|(filename, source)| {
+                let tokens =
+                    lexer::lex_in(source, Some(lexer::SourceOrigin::named(filename))).ok()?;
+                Some((*filename, parser::parse(tokens).ok()?))
+            })
+            .collect()
+    })
+}
+
+/// Whether `path` is `program_file`, the file the program being compiled
+/// was read from ([`CompileOptions::source_file`](super::compile::CompileOptions)):
+/// the same file, however the two paths spell it. A program is not a
+/// module file of its own directory.
+pub(super) fn is_program_file(path: &Path, program_file: Option<&Path>) -> bool {
+    let Some(program) = program_file else {
+        return false;
+    };
+    if path.file_name() != program.file_name() {
+        return false;
+    }
+    match (path.canonicalize(), program.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => path == program,
+    }
+}
+
 /// The `.polydat` files directly in `dir`, in name order so resolution
 /// is deterministic across platforms.
 pub(super) fn polydat_files_in(dir: &Path) -> Vec<PathBuf> {
@@ -1801,6 +1836,12 @@ impl Compiler {
     /// 4. Same two searches for each library path
     ///    (`CompileOptions::lib_paths`, the binary's `--lib`)
     /// 5. Embedded stdlib
+    ///
+    /// The program's own file is never searched (`program_file`). A
+    /// module a directory gives whose name the embedded standard library
+    /// also resolves hides the standard library's, and is recorded on
+    /// the tree's compile ledger as a [`ModuleShadow`](crate::kernel::ModuleShadow)
+    /// (module_system.md §2).
     pub(super) fn resolve_module(&mut self, name: &str) -> Result<Option<&ResolvedModule>, String> {
         if self.module_cache.contains_key(name) {
             return Ok(self.module_cache.get(name));
@@ -1815,28 +1856,43 @@ impl Compiler {
             dirs.push(source_dir.clone());
         }
         dirs.extend(self.polydat_lib_paths.iter().cloned());
-        for dir in &dirs {
+        let program_file = self.program_file.as_deref();
+        let mut found: Option<(PathBuf, ResolvedModule)> = None;
+        'dirs: for dir in &dirs {
             // <name>.polydat first: the file named for the module.
             let named = dir.join(format!("{name}.polydat"));
-            if named.exists() {
+            if named.exists() && !is_program_file(&named, program_file) {
                 let ast = parsed_file(&named)
                     .ok_or_else(|| format!("failed to read module '{}'", named.display()))??;
-                let mut resolved = Self::module_from_ast(&ast, name)?;
-                resolved.origin = Some(file_label(&named));
-                self.module_cache.insert(name.to_string(), resolved);
-                return Ok(self.module_cache.get(name));
+                found = Some((named, Self::module_from_ast(&ast, name)?));
+                break;
             }
             // Then any .polydat in the directory that exports the name.
             for path in polydat_files_in(dir) {
+                if is_program_file(&path, program_file) {
+                    continue;
+                }
                 let Some(Ok(ast)) = parsed_file(&path) else {
                     continue;
                 };
-                if let Ok(mut resolved) = Self::module_from_ast(&ast, name) {
-                    resolved.origin = Some(file_label(&path));
-                    self.module_cache.insert(name.to_string(), resolved);
-                    return Ok(self.module_cache.get(name));
+                if let Ok(resolved) = Self::module_from_ast(&ast, name) {
+                    found = Some((path, resolved));
+                    break 'dirs;
                 }
             }
+        }
+        if let Some((path, mut resolved)) = found {
+            if let Some(stdlib) = self.resolve_stdlib(name)? {
+                self.ledger
+                    .record_module_shadow(crate::kernel::ModuleShadow {
+                        module: name.to_string(),
+                        file: path.clone(),
+                        stdlib_file: stdlib.origin.unwrap_or_default(),
+                    });
+            }
+            resolved.origin = Some(file_label(&path));
+            self.module_cache.insert(name.to_string(), resolved);
+            return Ok(self.module_cache.get(name));
         }
 
         // Strategy 4: embedded stdlib
@@ -1848,10 +1904,11 @@ impl Compiler {
         Ok(None)
     }
 
-    /// Search the embedded stdlib for a module.
+    /// Search the embedded stdlib for a module, over its files parsed
+    /// once per process ([`stdlib_files`]).
     fn resolve_stdlib(&self, name: &str) -> Result<Option<ResolvedModule>, String> {
-        for (filename, source) in STDLIB_MODULES {
-            if let Ok(mut resolved) = Self::parse_module(source, Some(filename), name) {
+        for (filename, ast) in stdlib_files() {
+            if let Ok(mut resolved) = Self::module_from_ast(ast, name) {
                 resolved.origin = Some((*filename).to_string());
                 return Ok(Some(resolved));
             }
@@ -1916,18 +1973,6 @@ impl Compiler {
     /// before the function registry.
     pub(super) fn has_known_module(&self, name: &str) -> bool {
         self.module_cache.contains_key(name)
-    }
-
-    /// The module `target_name` of the text `source` of the file named
-    /// `file` (`None` for text of no file), its positions naming the file.
-    pub(super) fn parse_module(
-        source: &str,
-        file: Option<&str>,
-        target_name: &str,
-    ) -> Result<ResolvedModule, String> {
-        let tokens = lexer::lex_in(source, file.map(lexer::SourceOrigin::named))?;
-        let ast = parser::parse(tokens)?;
-        Self::module_from_ast(&ast, target_name)
     }
 
     /// Resolve `target_name` from an already-parsed file: a formal

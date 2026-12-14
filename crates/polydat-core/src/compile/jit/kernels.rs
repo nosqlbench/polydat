@@ -190,8 +190,9 @@ pub(super) struct JitCore {
     /// is in before calling a helper; `u64::MAX` before any.
     pub(super) tracker: usize,
     /// The scratch entries the steps' kits write into, owned by this
-    /// state (axiom S3); native code receives the base pointer.
-    pub(super) scratch: Vec<crate::ast::ScratchBuf>,
+    /// state (axiom S3), in cache lines of their own; native code
+    /// receives the base pointer.
+    pub(super) scratch: crate::kernel::lines::Lines<crate::ast::ScratchBuf>,
     /// Axiom S9(a): (first slot of a Ref pair → scratch index) for
     /// every scratch-backed Ref output.
     pub(super) ref_scratch: Vec<(usize, usize)>,
@@ -785,7 +786,8 @@ impl JitCore {
                 .elems
                 .iter()
                 .map(|e| crate::ast::ScratchBuf::new(*e))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             ref_scratch: scratch.refs,
             forwarded: scratch
                 .forwarded
@@ -2378,3 +2380,27 @@ crate::compile::impl_kernel_trait!(JitKernelRaw, slot_rounds);
 crate::compile::impl_kernel_trait!(JitKernelPushPull);
 crate::compile::impl_slot_kernel!(JitKernelRaw);
 crate::compile::impl_slot_kernel!(JitKernelPushPull);
+
+#[cfg(all(test, feature = "bench-tiers"))]
+mod line_tests {
+    use crate::dsl::compile::{CompileOptions, compile_to_assembler};
+    use crate::kernel::lines::LINE;
+
+    /// A pure native kernel's scratch entries, which its kits rewrite per
+    /// cycle, start a cache line of their own in every kernel, so no
+    /// kernel another thread runs shares a line this one writes
+    /// (`kernel::lines`).
+    #[test]
+    fn a_pure_native_kernel_keeps_its_scratch_entries_in_lines_of_its_own() {
+        let src = "input cycle: u64\nh := hash(cycle)\ns := \"{h}-x\"\nt := \"{s}{h}\"\n";
+        for _ in 0..3 {
+            let kernel = compile_to_assembler(src, &CompileOptions::default())
+                .expect("assembles")
+                .compile_pure_native_raw()
+                .expect("builds");
+            let scratch = &kernel.core.scratch;
+            assert!(!scratch.is_empty(), "the strings have scratch entries");
+            assert!((scratch.as_ptr() as usize).is_multiple_of(LINE));
+        }
+    }
+}

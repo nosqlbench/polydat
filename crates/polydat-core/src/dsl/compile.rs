@@ -574,6 +574,13 @@ pub struct CompileOptions {
     /// The directory relative data-file paths and relative imports
     /// resolve against.
     pub source_dir: Option<PathBuf>,
+    /// The file the program was read from, when it was read from one.
+    /// Module resolution never takes a module from it: the program's
+    /// own formal modules are already its, and a binding of the program
+    /// is not a module of the program (module_system.md §2). Without
+    /// it, a program `welford.polydat` in its source directory is found
+    /// as the module `welford`.
+    pub source_file: Option<PathBuf>,
     /// Library search paths, tried after the source directory and
     /// before the embedded standard library.
     pub lib_paths: Vec<PathBuf>,
@@ -651,6 +658,20 @@ impl CompileOptions {
     /// Set [`Self::source_dir`](#structfield.source_dir).
     pub fn source_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.source_dir = Some(dir.into());
+        self
+    }
+
+    /// Set [`Self::source_file`](#structfield.source_file), and
+    /// [`Self::source_dir`](#structfield.source_dir) to the file's
+    /// directory: its parent, or `.` for a bare file name. A later
+    /// [`Self::source_dir`] call sets the directory alone.
+    pub fn source_file(mut self, file: impl Into<PathBuf>) -> Self {
+        let file = file.into();
+        self.source_dir = Some(match file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        });
+        self.source_file = Some(file);
         self
     }
 
@@ -2205,6 +2226,10 @@ pub(super) struct Compiler {
     pub(super) anon_counter: usize,
     /// Directory for module resolution (search for .polydat files).
     pub(super) source_dir: Option<PathBuf>,
+    /// The program's own file, when it was read from one
+    /// ([`CompileOptions::source_file`]): module resolution takes no
+    /// module from it.
+    pub(super) program_file: Option<PathBuf>,
     /// Additional library directories for module resolution.
     ///
     /// Searched after `source_dir` but before the embedded stdlib.
@@ -2583,6 +2608,7 @@ impl Compiler {
             all_names: Vec::new(),
             anon_counter: 0,
             source_dir,
+            program_file: None,
             polydat_lib_paths,
             module_cache: std::collections::HashMap::new(),
             strict,
@@ -3278,6 +3304,7 @@ impl Compiler {
             self.polydat_lib_paths.clone(),
             false,
         );
+        probe_compiler.program_file = self.program_file.clone();
         probe_compiler.source_text = src.clone();
         probe_compiler.nested = true;
         probe_compiler.context_label = format!("{} (element probe)", self.context_label);
@@ -3397,6 +3424,7 @@ impl Compiler {
                 self.polydat_lib_paths.clone(),
                 self.strict,
             );
+            child_compiler.program_file = self.program_file.clone();
             // The body sees every module the parent resolved, its own
             // definitions included, wherever it compiles.
             child_compiler.module_cache = self.module_cache.clone();
@@ -3444,6 +3472,7 @@ impl Compiler {
                 file: child,
                 source_text: child_compiler.source_text.clone(),
                 source_dir: self.source_dir.clone(),
+                program_file: self.program_file.clone(),
                 lib_paths: self.polydat_lib_paths.clone(),
                 strict: self.strict,
                 context_label: child_compiler.context_label.clone(),
@@ -3499,6 +3528,7 @@ impl Compiler {
             file,
             source.to_string(),
             self.source_dir.clone(),
+            self.program_file.clone(),
             self.polydat_lib_paths.clone(),
             self.strict,
             format!("{} :: {context_label}", self.context_label),
@@ -3524,6 +3554,7 @@ impl Compiler {
         let _data_base = body.source_dir.as_deref().map(DataBaseDirGuard::set);
         let mut compiler =
             Compiler::with_lib_paths(body.source_dir.clone(), body.lib_paths.clone(), body.strict);
+        compiler.program_file = body.program_file.clone();
         compiler.source_text = body.source_text.clone();
         compiler.context_label = body.context_label.clone();
         compiler.cursor_limit = body.cursor_limit;
@@ -4230,6 +4261,7 @@ impl Prepared {
             options.lib_paths.clone(),
             options.strict,
         );
+        compiler.program_file = options.source_file.clone();
         compiler.source_text = source.to_string();
         // No context keeps the compiler's default label, so a failure
         // reads the same whichever entry point built the kernel.

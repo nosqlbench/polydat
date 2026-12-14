@@ -286,8 +286,13 @@ pub(crate) fn declared_types(
 /// the program's directory and library paths, then the embedded standard
 /// library, in module-resolution order. A standard-library module exports
 /// the record and function types it declares this way (type_system.md
-/// §8, §9).
-pub(crate) fn library_type(dirs: &[std::path::PathBuf], name: &str) -> Option<TypeExpr> {
+/// §8, §9). The program's own file, `program_file`, is not a library
+/// file of the program: its types are the scope's own.
+pub(crate) fn library_type(
+    dirs: &[std::path::PathBuf],
+    program_file: Option<&std::path::Path>,
+    name: &str,
+) -> Option<TypeExpr> {
     let from = |statements: &[Statement]| {
         statements.iter().find_map(|s| match s {
             Statement::TypeDef(t) if t.name == name => Some(t.ty.clone()),
@@ -296,6 +301,9 @@ pub(crate) fn library_type(dirs: &[std::path::PathBuf], name: &str) -> Option<Ty
     };
     for dir in dirs {
         for path in super::modules::polydat_files_in(dir) {
+            if super::modules::is_program_file(&path, program_file) {
+                continue;
+            }
             if let Some(Ok(ast)) = super::modules::parsed_file(&path)
                 && let Some(found) = from(&ast.statements)
             {
@@ -560,7 +568,7 @@ impl Compiler {
         }
         let mut dirs: Vec<std::path::PathBuf> = self.source_dir.iter().cloned().collect();
         dirs.extend(self.polydat_lib_paths.iter().cloned());
-        library_type(&dirs, name)
+        library_type(&dirs, self.program_file.as_deref(), name)
     }
 
     /// Resolve a declared type against this scope's aliases

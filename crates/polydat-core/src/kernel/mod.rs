@@ -57,7 +57,7 @@ mod fold;
 pub mod intern;
 pub mod interp;
 pub(crate) mod late;
-pub(crate) mod lines;
+pub mod lines;
 mod manifest;
 mod opt;
 mod program;
