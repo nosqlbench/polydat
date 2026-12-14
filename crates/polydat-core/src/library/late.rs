@@ -35,6 +35,11 @@
 //!   step's ([`OwnScratch`]). Native code reads each constant from its
 //!   slot where it bakes an immediate for a value known at build
 //!   (`JitOp::Late`).
+//! - The stand-in's kit says `None` where the template's does, and its
+//!   members kit (`PolydatNode::compiled_slot_members`, `MembersSite`)
+//!   finds the node's own by the number, so a node that answers `None`
+//!   on some outputs alone runs where its literal runs, with the kit
+//!   that says which.
 //! - Until a kernel's first initialization sets it, a late node runs as
 //!   its [`provisional`](LateMemo::provisional) node, the one the
 //!   program was typed with ([`PROVISIONAL`]).
@@ -403,12 +408,14 @@ impl LateBound {
                 words,
                 unset,
                 missing,
+                ..
             } => Some(LateBound {
                 id: self.id,
                 run: LateRun::Words {
                     words: words.clone(),
                     unset: unset.clone(),
                     missing: *missing,
+                    fresh: true,
                 },
             }),
             LateRun::Own(_) => None,
@@ -416,14 +423,21 @@ impl LateBound {
     }
 
     /// The words a native cone's binding holds, one per boundary input
-    /// it reads a late node's slot on, in their order; `None` while any
-    /// of them is not written: a kernel run before it was initialized.
-    /// Native cones are its only reader, so it exists where they do.
+    /// it reads a late node's slot on, in their order, and whether they
+    /// were bound since the cone last stored them into its buffer,
+    /// which this call takes as done; `None` while any of them is not
+    /// written: a kernel run before it was initialized. Native cones are
+    /// its only reader, so it exists where they do.
     #[cfg(feature = "jit")]
     #[inline(always)]
-    pub(crate) fn words(&self) -> Option<&[u64]> {
-        match &self.run {
-            LateRun::Words { words, missing, .. } if *missing == 0 => Some(words),
+    pub(crate) fn words(&mut self) -> Option<(&[u64], bool)> {
+        match &mut self.run {
+            LateRun::Words {
+                words,
+                missing,
+                fresh,
+                ..
+            } if *missing == 0 => Some((words, std::mem::replace(fresh, false))),
             _ => None,
         }
     }
@@ -439,11 +453,14 @@ enum LateRun {
     },
     /// The words a native cone on the interpreter reads its late
     /// nodes' slots as, one per boundary input on them in their order,
-    /// with which of them no initialization has written, and how many.
+    /// with which of them no initialization has written, how many, and
+    /// whether they were written since the cone stored them into the
+    /// buffer it keeps across evaluations (`fresh`).
     Words {
         words: Vec<u64>,
         unset: Vec<bool>,
         missing: usize,
+        fresh: bool,
     },
     /// The scratch of the node's closure, where it keeps another layout
     /// than the step's own entries.
@@ -505,19 +522,44 @@ impl OwnScratch {
         }
     }
 
-    /// Run `op` over these entries with the step's output entries in
+    /// Run `run` over these entries with the step's output entries in
     /// their places.
-    fn run(
-        &mut self,
-        op: &InnerOp,
-        inputs: &[u64],
-        outputs: &mut [u64],
-        step: &mut [ScratchBuf],
-    ) -> bool {
+    fn run<R>(&mut self, step: &mut [ScratchBuf], run: impl FnOnce(&mut [ScratchBuf]) -> R) -> R {
         self.trade(step);
-        let answered = op.run(inputs, outputs, &mut self.entries);
+        let answered = run(&mut self.entries);
         self.trade(step);
         answered
+    }
+
+    /// The scratch of the state's own for the node numbered `id`, of
+    /// `layout`, in the stand-in's binding `entry`: made there when the
+    /// entry holds none for that number. The slot kit and the members
+    /// kit of one step share it, since a node declares one layout for
+    /// both.
+    fn bound<'a>(
+        entry: &'a mut ScratchBuf,
+        id: u64,
+        func: &str,
+        layout: &[ScratchElem],
+        step_elems: &[ScratchElem],
+    ) -> &'a mut OwnScratch {
+        let binding = &mut entry.late_binding().0;
+        let bound =
+            matches!(binding.as_deref(), Some(b) if b.id == id && matches!(b.run, LateRun::Own(_)));
+        if !bound {
+            *binding = Some(Box::new(LateBound {
+                id,
+                run: LateRun::Own(OwnScratch::new(func, layout.to_vec(), step_elems)),
+            }));
+        }
+        let Some(LateBound {
+            run: LateRun::Own(own),
+            ..
+        }) = binding.as_deref_mut()
+        else {
+            unreachable!("bound just above");
+        };
+        own
     }
 
     fn trade(&mut self, step: &mut [ScratchBuf]) {
@@ -571,6 +613,7 @@ pub(crate) fn bind_words(
                 words: vec![0; bound.len()],
                 unset: vec![true; bound.len()],
                 missing: bound.len(),
+                fresh: true,
             },
         })
     });
@@ -578,10 +621,12 @@ pub(crate) fn bind_words(
         words,
         unset,
         missing,
+        fresh,
     } = &mut entry.run
     else {
         return false;
     };
+    *fresh = true;
     for (k, wire) in bound.iter().enumerate() {
         if let crate::kernel::WireSource::Input(i) = wire
             && let Some(&(_, word)) = slots.iter().find(|(input, _)| input == i)
@@ -739,6 +784,18 @@ impl U64Site {
         let id = inputs[self.own_slots];
         match self.memo.u64_ops.get_inline(id) {
             Some(op) => op(&inputs[..self.own_slots], outputs),
+            None => self.run_found(id, inputs, outputs),
+        }
+    }
+
+    /// [`Self::run`] for a node of `OWN` input slots, a number the
+    /// compiler knows: the slice it hands the node's closure has a
+    /// length of no register's.
+    #[inline(always)]
+    fn run_own<const OWN: usize>(&self, inputs: &[u64], outputs: &mut [u64]) {
+        let id = inputs[OWN];
+        match self.memo.u64_ops.get_inline(id) {
+            Some(op) => op(&inputs[..OWN], outputs),
             None => self.run_found(id, inputs, outputs),
         }
     }
@@ -991,9 +1048,15 @@ impl PolydatNode for LateNode {
             return None;
         }
         let site = self.u64_site();
-        Some(Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
-            site.run(inputs, outputs)
-        }))
+        Some(match site.own_slots {
+            1 => Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
+                site.run_own::<1>(inputs, outputs)
+            }),
+            2 => Box::new(move |inputs: &[u64], outputs: &mut [u64]| {
+                site.run_own::<2>(inputs, outputs)
+            }),
+            _ => Box::new(move |inputs: &[u64], outputs: &mut [u64]| site.run(inputs, outputs)),
+        })
     }
 
     /// [`Self::compiled_u64`] for a template whose `u64` closure may
@@ -1012,8 +1075,12 @@ impl PolydatNode for LateNode {
     /// [`Self::compiled_u64`] runs it, with no scratch; otherwise its
     /// kit, found by the number (`KitSite`) and run over the step's
     /// scratch, after the binding entry that holds scratch of the
-    /// state's own for a node whose closure keeps another layout.
-    /// `None` where the template offers no closure.
+    /// state's own for a node whose closure keeps another layout. The
+    /// kit may answer `None` exactly where the template's kit may, so a
+    /// node whose kit cannot say `None` (one that answers it on some
+    /// outputs alone) is placed where its literal is, and its members
+    /// kit ([`Self::compiled_slot_members`]) runs in its typed
+    /// evaluation. `None` where the template offers no closure.
     fn compiled_slot(
         &self,
         wire_types: &[PortType],
@@ -1040,7 +1107,12 @@ impl PolydatNode for LateNode {
         let own_types: Vec<PortType> = wire_types.get(..self.own)?.to_vec();
         // The scratch the node's own closure declares, a by-reference
         // output's storage among it, is the step's: the engine owns it.
-        let elems = self.template.compiled_slot(&own_types, engine)?.scratch;
+        // The kit says `None` where the template's does, and only
+        // there: one that cannot say it (a node that answers `None` on
+        // some outputs alone) keeps the node where the literal's is.
+        let template = self.template.compiled_slot(&own_types, engine)?;
+        let says_none = template.op.may_answer_none();
+        let elems = template.scratch;
         let site = KitSite {
             memo: self.memo.clone(),
             own_slots: own_types.iter().map(|t| t.slot_width()).sum(),
@@ -1054,13 +1126,47 @@ impl PolydatNode for LateNode {
         };
         let mut layout = vec![ScratchElem::Late];
         layout.extend(elems);
-        Some(if self.template.may_answer_none() {
+        Some(if says_none {
             CompiledSlotKit::may_answer_none(layout, run)
         } else {
             CompiledSlotKit::new(layout, move |i, o, s| {
                 run(i, o, s);
             })
         })
+    }
+
+    /// The members kit of the node the kernel's number names, for a
+    /// template whose closure is a kit ([`Self::compiled_slot`]) and
+    /// that has a members kit: found by the number (`MembersSite`) and
+    /// run over the step's scratch after the binding entry, the layout
+    /// of [`Self::compiled_slot`]'s kit, so a compiled step runs it in
+    /// place of the typed evaluation as it does for the literal's node.
+    fn compiled_slot_members(
+        &self,
+        wire_types: &[PortType],
+        engine: crate::compile::select::Engine,
+    ) -> Option<crate::ast::CompiledMembersKit> {
+        if self.template.compiled_u64().is_some() || self.template.compiled_u64_maybe().is_some() {
+            return None;
+        }
+        let own_types: Vec<PortType> = wire_types.get(..self.own)?.to_vec();
+        // The template's own kit only says that it has one.
+        drop(self.template.compiled_slot_members(&own_types, engine)?);
+        let elems = self.template.compiled_slot(&own_types, engine)?.scratch;
+        let site = MembersSite {
+            memo: self.memo.clone(),
+            own_slots: own_types.iter().map(|t| t.slot_width()).sum(),
+            own_types,
+            engine,
+            step_elems: elems.clone(),
+            kits: ByNumber::new(),
+        };
+        let mut layout = vec![ScratchElem::Late];
+        layout.extend(elems);
+        Some(crate::ast::CompiledMembersKit::new(
+            layout,
+            move |inputs, outputs, scratch, none| site.run(inputs, outputs, scratch, none),
+        ))
     }
 
     fn late_template(&self) -> Option<(&dyn PolydatNode, usize)> {
@@ -1167,27 +1273,115 @@ impl KitSite {
         outputs: &mut [u64],
         step: &mut [ScratchBuf],
     ) -> bool {
-        let binding = &mut entry.late_binding().0;
-        let bound =
-            matches!(binding.as_deref(), Some(b) if b.id == id && matches!(b.run, LateRun::Own(_)));
-        if !bound {
-            *binding = Some(Box::new(LateBound {
-                id,
-                run: LateRun::Own(OwnScratch::new(
-                    &self.memo.recipe.func,
-                    layout.to_vec(),
-                    &self.step_elems,
-                )),
-            }));
+        let own = OwnScratch::bound(entry, id, &self.memo.recipe.func, layout, &self.step_elems);
+        own.run(step, |entries| kit.op.run(inputs, outputs, entries))
+    }
+}
+
+/// The members kit of one node a [`MembersSite`] found by its number,
+/// with the layout of the scratch it keeps where that is not the
+/// step's.
+struct MembersEntry {
+    op: crate::ast::CompiledMembersOp,
+    /// `Some` where the kit keeps another layout than the step's
+    /// entries ([`OwnScratch`]).
+    own_layout: Option<Vec<ScratchElem>>,
+}
+
+/// What the members kit of a [`LateNode`] captures
+/// ([`PolydatNode::compiled_slot_members`]): as [`KitSite`], with the
+/// members kit of each node it has run, by number.
+struct MembersSite {
+    memo: Arc<LateMemo>,
+    own_slots: usize,
+    own_types: Vec<PortType>,
+    engine: crate::compile::select::Engine,
+    step_elems: Vec<ScratchElem>,
+    kits: ByNumber<MembersEntry>,
+}
+
+impl MembersSite {
+    /// Run the members kit of the node the number names over the node's
+    /// own slots and the step's scratch after the binding entry,
+    /// flagging each output whose answer is `None`. A number in the
+    /// table's inline block whose kit keeps the step's layout runs it
+    /// here; any other takes the path out of line.
+    #[inline(always)]
+    fn run(
+        &self,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        scratch: &mut [ScratchBuf],
+        none: &mut [bool],
+    ) {
+        let id = inputs[self.own_slots];
+        if let Some(kit) = self.kits.get_inline(id)
+            && kit.own_layout.is_none()
+            && let Some((_, step)) = scratch.split_first_mut()
+        {
+            return (kit.op)(&inputs[..self.own_slots], outputs, step, none);
         }
-        let Some(LateBound {
-            run: LateRun::Own(own),
-            ..
-        }) = binding.as_deref_mut()
-        else {
-            unreachable!("bound just above");
+        self.run_found(id, inputs, outputs, scratch, none)
+    }
+
+    /// [`Self::run`] for any other number.
+    #[cold]
+    #[inline(never)]
+    fn run_found(
+        &self,
+        id: u64,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        scratch: &mut [ScratchBuf],
+        none: &mut [bool],
+    ) {
+        let kit = self.kit(id);
+        let Some((entry, step)) = scratch.split_first_mut() else {
+            unreachable!("a late members kit's scratch starts with its binding entry");
         };
-        own.run(&kit.op, inputs, outputs, step)
+        let own = &inputs[..self.own_slots];
+        match &kit.own_layout {
+            None => (kit.op)(own, outputs, step, none),
+            Some(layout) => {
+                OwnScratch::bound(entry, id, &self.memo.recipe.func, layout, &self.step_elems)
+                    .run(step, |entries| (kit.op)(own, outputs, entries, none))
+            }
+        }
+    }
+
+    /// The members kit of the node numbered `id`, made on the first run
+    /// of the number anywhere in the program.
+    ///
+    /// # Panics
+    ///
+    /// When the node offers none: a node built for another value of the
+    /// constants its template took offers the kits the template does.
+    #[cold]
+    #[inline(never)]
+    fn kit(&self, id: u64) -> &MembersEntry {
+        if let Some(kit) = self.kits.get(id) {
+            return kit;
+        }
+        self.kits.get_or_init(id, || {
+            let node = self.memo.node(id);
+            let kit = node
+                .compiled_slot_members(&self.own_types, self.engine)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: the node built for the values the kernel holds offers no members kit",
+                        node.meta().name
+                    )
+                });
+            let own_layout = (kit.scratch != self.step_elems).then(|| {
+                // Checked here, once per node, so no run fails on it.
+                OwnScratch::new(&node.meta().name, kit.scratch.clone(), &self.step_elems);
+                kit.scratch
+            });
+            MembersEntry {
+                op: kit.op,
+                own_layout,
+            }
+        })
     }
 }
 

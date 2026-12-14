@@ -83,6 +83,27 @@ fn a_program_file_is_read_relative_to_the_suite() {
     );
 }
 
+/// A group whose program declares an `extern` (here under a `const`
+/// that a node's state constant reads) runs on every engine: a cycle
+/// puts the coordinates alone, never the extern.
+#[test]
+fn a_program_with_an_extern_runs_as_a_group() {
+    let suite = temp("extern.toml");
+    std::fs::write(
+        &suite,
+        "[[group]]\nname = \"late\"\nsource = \"\"\"\ninput cycle: u64\nextern v: u64 = 1000\n\
+         const k := v\no := shuffle(cycle, size: k)\n\"\"\"\noutputs = [\"o\"]\n\
+         engines = [\"interpreter\", \"closures\"]\n",
+    )
+    .unwrap();
+    let (ok, out, err) = perf(&["--config", suite.to_str().unwrap()]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("late") && out.contains("interpreter") && out.contains("closures"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_round_is_reported_as_json() {
     let (ok, out, err) = perf(&["--round-json", "--group", "ladder", "--engine", "closures"]);

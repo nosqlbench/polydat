@@ -20,7 +20,8 @@
 //! `CycleWalkState` from `(range, seed, stream)` at construction
 //! time, plus `compiled_u64 = ...` / `jit_constants = ...` overrides
 //! that capture the cached Feistel state by Copy and publish
-//! `[range, seed, inc]` to the JIT classifier.
+//! `[range, half_bits, round keys…]`, the derived state itself, to the
+//! JIT classifier, so native code derives nothing per call.
 
 use polydat::ast::CompiledU64Op;
 #[cfg(test)]
@@ -95,8 +96,15 @@ fn cycle_walk_jit(node: &CycleWalk) -> CompiledU64Op {
     })
 }
 
+/// The native lowering's constants: the range, then the state the node
+/// derived from its constants once, the width of a Feistel half and the
+/// round keys, so native code derives nothing per call. A late range or
+/// seed (polydat_grammar.md §8) puts the state its value derives in the
+/// kernel's slots once, at initialization.
 fn cycle_walk_jit_constants(node: &CycleWalk) -> Vec<u64> {
-    vec![node.range, node.seed, node.state.inc]
+    let mut words = vec![node.range, u64::from(node.state.half_bits)];
+    words.extend(node.state.round_keys);
+    words
 }
 
 /// Bijective permutation of `[0, range)` via cycle-walking over PCG.
@@ -118,9 +126,9 @@ fn cycle_walk_jit_constants(node: &CycleWalk) -> Vec<u64> {
 ///
 /// The `range`, `seed`, and `stream` are init-time constants.
 ///
-/// JIT level: P3 (named JitOp consuming `[range, seed, inc]` from
-/// the `jit_constants` override); the `compiled_u64` override
-/// serves the closure tier. Both read the pre-computed
+/// JIT level: P3 (named JitOp consuming `[range, half_bits, round
+/// keys…]` from the `jit_constants` override); the `compiled_u64`
+/// override serves the closure tier. Both read the pre-computed
 /// `CycleWalkState`.
 #[polydat::polydat_node(
     category = Permutation,
@@ -441,10 +449,11 @@ mod tests {
     fn cycle_walk_jit_constants() {
         let node = CycleWalk::new(500, 42, 7);
         let consts = node.jit_constants();
-        assert_eq!(consts.len(), 3);
+        let state = build_cycle_walk_state(500, 42, 7);
+        assert_eq!(consts.len(), 2 + FEISTEL_ROUNDS);
         assert_eq!(consts[0], 500, "first constant is range");
-        assert_eq!(consts[1], 42, "second constant is seed");
-        assert_eq!(consts[2], 2 * 7 + 1, "third constant is inc");
+        assert_eq!(consts[1], u64::from(state.half_bits), "then the half width");
+        assert_eq!(&consts[2..], &state.round_keys, "then the round keys");
     }
 
     #[test]

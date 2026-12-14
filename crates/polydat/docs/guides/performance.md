@@ -444,8 +444,10 @@ sweep measures and writes no rows, so it refuses `--emit`; one count runs as
 it always did.
 
 On the reference machine both outputs scale linearly with the fibers. A
-fiber runs `lfsr` at about 39 ns per cycle and `feistel` at about 229 ns,
-so 16 fibers give 405 M and 70 M cycles per second.
+fiber runs `lfsr` at about 39 ns per cycle, so 16 fibers give 405 M
+cycles per second, and `feistel` at about 50 ns: native code reads the
+round keys `cycle_walk` derived once for its range and seed, where it
+derived them per call at 229 ns.
 
 The file also has a statistics mode. `lfsr_stats` and `feistel_stats` are
 records of five measures of how random each order looks: the mean jump

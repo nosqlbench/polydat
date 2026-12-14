@@ -193,7 +193,7 @@ mod jit_impl {
             let crate::ast::ScratchBuf::Slots(buf) = &mut slots[0] else {
                 unreachable!("a cone's scratch is its slot buffer");
             };
-            self.eval_with::<false>(buf, members, inputs, &[], &[], outputs)
+            self.eval_with::<false>(buf, members, inputs, &[], &[], false, outputs)
         }
 
         /// An evaluation without a state's scratch (a node evaluated
@@ -206,7 +206,7 @@ mod jit_impl {
                 .iter()
                 .map(|e| crate::ast::ScratchBuf::new(*e))
                 .collect();
-            self.eval_with::<false>(&mut buf, &mut members, inputs, &[], &[], outputs)
+            self.eval_with::<false>(&mut buf, &mut members, inputs, &[], &[], false, outputs)
         }
     }
 
@@ -224,12 +224,18 @@ mod jit_impl {
         /// member's kit answers `None`, the code leaves there and the
         /// cone evaluates its members un-fused too.
         ///
+        /// The buffer keeps its slots between evaluations: every slot
+        /// the code reads is a boundary input, written here at every
+        /// evaluation, or one the code wrote before reading it.
+        ///
         /// With `LATE`, `inputs` are the boundary inputs before the ones
         /// the cone reads its late nodes' slots on, and `late` holds the
         /// words of those, which the state bound when it was initialized
         /// ([`LateConeNode`]): each is stored into its slot of
-        /// `late_slots`, and none is read as a value.
+        /// `late_slots` when they were bound since the last store
+        /// (`fresh`) or the buffer is new, and none is read as a value.
         #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
         fn eval_with<const LATE: bool>(
             &self,
             buf: &mut Vec<u64>,
@@ -237,13 +243,18 @@ mod jit_impl {
             inputs: &[Value],
             late: &[u64],
             late_slots: &[usize],
+            fresh: bool,
             outputs: &mut [Value],
         ) {
             if self.takes_none && inputs.iter().any(|v| matches!(v, Value::None)) {
                 return self.eval_members(inputs, late, outputs);
             }
-            buf.clear();
-            buf.resize(self.total_slots + 1, 0);
+            let mut store = fresh;
+            if buf.len() != self.total_slots + 1 {
+                buf.clear();
+                buf.resize(self.total_slots + 1, 0);
+                store = true;
+            }
             for (i, v) in inputs.iter().enumerate() {
                 let start = self.in_slots[i];
                 if crate::compile::marshal::encode_slots(v, self.in_types[i], &mut buf[start..])
@@ -257,7 +268,7 @@ mod jit_impl {
                     );
                 }
             }
-            if LATE {
+            if LATE && store {
                 for (&slot, &word) in late_slots.iter().zip(late) {
                     buf[slot] = word;
                 }
@@ -447,23 +458,36 @@ mod jit_impl {
             };
             if inputs.len() == self.cone.in_slots.len() {
                 // Every boundary input handed in as a value.
-                return self
-                    .cone
-                    .eval_with::<false>(buf, members, inputs, &[], &[], outputs);
+                return self.cone.eval_with::<false>(
+                    buf,
+                    members,
+                    inputs,
+                    &[],
+                    &[],
+                    false,
+                    outputs,
+                );
             }
             let words = match last {
                 crate::ast::ScratchBuf::Late(crate::ast::LateBinding(Some(bound))) => bound.words(),
                 _ => None,
             };
-            let Some(words) = words else {
+            let Some((words, fresh)) = words else {
                 panic!(
                     "{}: the kernel was not initialized, and the nodes its constants fixed at \
                      initialization build are not bound",
                     self.cone.meta.name
                 );
             };
-            self.cone
-                .eval_with::<true>(buf, members, inputs, words, &self.late_slots, outputs)
+            self.cone.eval_with::<true>(
+                buf,
+                members,
+                inputs,
+                words,
+                &self.late_slots,
+                fresh,
+                outputs,
+            )
         }
 
         /// An evaluation without a state's scratch, over every boundary

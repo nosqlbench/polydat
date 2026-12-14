@@ -634,7 +634,13 @@ fn build_rungs(suite: &Suite) -> Result<(Vec<Rung>, Vec<String>), String> {
                 }
                 Err(err) => return Err(format!("group `{}` on {e}: {err}", g.name)),
             };
-            let names = kernel.input_names();
+            // The coordinates, which `input_names` lists first: an
+            // extern after them is no coordinate a cycle puts.
+            let names: Vec<String> = kernel
+                .input_names()
+                .into_iter()
+                .take_while(|n| kernel.coordinate(n).is_ok())
+                .collect();
             let cycle_at = names.iter().position(|n| *n == g.cycle).ok_or_else(|| {
                 format!("group `{}`: no input named `{}` to cycle", g.name, g.cycle)
             })?;

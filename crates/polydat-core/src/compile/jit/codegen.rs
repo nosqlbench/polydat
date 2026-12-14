@@ -267,16 +267,30 @@ extern "C" fn jit_n_of(input: u64, n: u64, m: u64) -> u64 {
     })
 }
 
-extern "C" fn jit_cycle_walk(pos: u64, range: u64, seed: u64, inc: u64) -> u64 {
+/// `cycle_walk` of `pos` over the state the node derived once from its
+/// constants: its range, the width of a Feistel half, and the round
+/// keys, each a constant of the step (`JitOp::CycleWalkConst`), so a
+/// call derives nothing.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn jit_cycle_walk(
+    pos: u64,
+    range: u64,
+    half_bits: u64,
+    k0: u64,
+    k1: u64,
+    k2: u64,
+    k3: u64,
+    k4: u64,
+    k5: u64,
+) -> u64 {
     guarded(|| {
-        let stream = inc.saturating_sub(1) / 2;
-        let state = crate::numeric::pcg::build_cycle_walk_state(range, seed, stream);
+        let half_bits = half_bits as u32;
         crate::numeric::pcg::cycle_walk_inner(
             pos,
             range,
-            state.half_bits,
-            state.half_mask,
-            &state.round_keys,
+            half_bits,
+            (1u64 << half_bits) - 1,
+            &[k0, k1, k2, k3, k4, k5],
         )
     })
 }
@@ -1892,8 +1906,10 @@ pub enum JitOp {
     PcgConst(u64, u64),
     /// PCG random with wire stream and constant seed: (seed)
     PcgStreamConst(u64),
-    /// Cycle walk: (range, seed, inc)
-    CycleWalkConst(u64, u64, u64),
+    /// Cycle walk over the state the node derived from its constants:
+    /// (range, the width of a Feistel half, the round keys), its
+    /// `jit_constants` in order.
+    CycleWalkConst(u64, u64, [u64; crate::numeric::pcg::FEISTEL_ROUNDS]),
     /// Unfair coin with constant probability: (p_bits)
     UnfairCoinConst(u64),
     /// `coin_flip`: the input compared unsigned against a threshold the
@@ -1917,12 +1933,14 @@ pub enum JitOp {
 /// and length, round keys, a scale factor), which a node's late state
 /// constants take ([`JitOp::Late`]), and `RegShuffleConst`, whose mask
 /// an immediate `shuffle` encodes and a late one gives `swizzle` as a
-/// vector of its two packed words. A lowering whose code depends on a
-/// list's length (`MixedRadixConst`) is not among them.
+/// vector of its two packed words, and `MixedRadixConst`, one radix
+/// per slot (the program's output ports fix how many), whose last radix
+/// may be 0 at run time.
 pub fn late_slot_capable(op: &JitOp) -> bool {
     matches!(
         op,
         JitOp::AddConst(_)
+            | JitOp::MixedRadixConst(_)
             | JitOp::MulConst(_)
             | JitOp::DivConst(_)
             | JitOp::ModConst(_)
@@ -2401,8 +2419,10 @@ pub fn classify_node(node: &dyn PolydatNode) -> JitOp {
         }
 
         "cycle_walk" => {
-            if consts.len() >= 3 {
-                JitOp::CycleWalkConst(consts[0], consts[1], consts[2])
+            if let [range, half_bits, keys @ ..] = consts.as_slice()
+                && let Ok(keys) = <[u64; crate::numeric::pcg::FEISTEL_ROUNDS]>::try_from(keys)
+            {
+                JitOp::CycleWalkConst(*range, *half_bits, keys)
             } else {
                 JitOp::Fallback
             }
@@ -3204,7 +3224,7 @@ fn compile_jit_module(
     };
     let cycle_walk_func_id = {
         let mut sig = module.make_signature();
-        for _ in 0..4 {
+        for _ in 0..3 + crate::numeric::pcg::FEISTEL_ROUNDS {
             sig.params.push(AbiParam::new(types::I64));
         }
         sig.returns.push(AbiParam::new(types::I64));
@@ -3821,8 +3841,42 @@ fn compile_jit_module(
                         JitOp::MixedRadixConst(radixes) => {
                             // Unrolled: for each radix, emit urem + udiv
                             let mut remainder = load_slot(&mut builder, buffer_ptr, input_slots[0]);
+                            let last = radixes.len().saturating_sub(1);
                             for (i, &radix) in radixes.iter().enumerate() {
-                                if radix == 0 {
+                                if ops.is_late() {
+                                    // Every radix but the last is one the node
+                                    // accepted when the kernel was initialized:
+                                    // not 0. The last may be 0, the remainder
+                                    // itself, which a select takes, dividing by
+                                    // 1 in its place.
+                                    let r = ops.int(&mut builder, i, radix);
+                                    if i == last {
+                                        let zero = builder.ins().icmp_imm(
+                                            ir::condcodes::IntCC::Equal,
+                                            r,
+                                            0,
+                                        );
+                                        let one = builder.ins().uextend(types::I64, zero);
+                                        let divisor = builder.ins().bor(r, one);
+                                        let digit = builder.ins().urem(remainder, divisor);
+                                        let digit = builder.ins().select(zero, remainder, digit);
+                                        store_slot(
+                                            &mut builder,
+                                            buffer_ptr,
+                                            output_slots[i],
+                                            digit,
+                                        );
+                                    } else {
+                                        let digit = builder.ins().urem(remainder, r);
+                                        store_slot(
+                                            &mut builder,
+                                            buffer_ptr,
+                                            output_slots[i],
+                                            digit,
+                                        );
+                                        remainder = builder.ins().udiv(remainder, r);
+                                    }
+                                } else if radix == 0 {
                                     // Unbounded: output = remainder
                                     store_slot(
                                         &mut builder,
@@ -4781,12 +4835,16 @@ fn compile_jit_module(
                             let res = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
                         }
-                        JitOp::CycleWalkConst(range, seed, inc) => {
-                            let pos = load_slot(&mut builder, buffer_ptr, input_slots[0]);
-                            let r = ops.int(&mut builder, 0, *range);
-                            let s = ops.int(&mut builder, 1, *seed);
-                            let i = ops.int(&mut builder, 2, *inc);
-                            let call = builder.ins().call(cycle_walk_func_ref, &[pos, r, s, i]);
+                        JitOp::CycleWalkConst(range, half_bits, keys) => {
+                            let mut args = vec![
+                                load_slot(&mut builder, buffer_ptr, input_slots[0]),
+                                ops.int(&mut builder, 0, *range),
+                                ops.int(&mut builder, 1, *half_bits),
+                            ];
+                            for (k, &key) in keys.iter().enumerate() {
+                                args.push(ops.int(&mut builder, 2 + k, key));
+                            }
+                            let call = builder.ins().call(cycle_walk_func_ref, &args);
                             let res = builder.inst_results(call)[0];
                             store_slot(&mut builder, buffer_ptr, output_slots[0], res);
                         }

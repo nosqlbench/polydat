@@ -12,8 +12,8 @@
 //! test binary of its own.
 
 use polydat::ast::{
-    CompiledSlotKit, NodeMeta, PolydatNode, Port, PortType, ScratchBuf, ScratchElem, Slot,
-    SlotType, Value,
+    CompiledMembersKit, CompiledSlotKit, NodeMeta, PolydatNode, Port, PortType, ScratchBuf,
+    ScratchElem, Slot, SlotType, Value,
 };
 use polydat::compile::assembly::WireRef;
 use polydat::dsl::compile::{CompileOptions, compile};
@@ -68,18 +68,121 @@ impl PolydatNode for LatePad {
     }
 }
 
+/// `late_halves(x, width)`: the record `{text, half}` of `x` padded to
+/// `width` digits and half of `x`, whose `half` alone is `None` for an
+/// odd `x`. It may answer `None` on one output alone, which its slot kit
+/// cannot say, so a compiled step runs its members kit; both keep a
+/// state entry before the text when `width` is over 8, as
+/// [`LatePad`]'s does.
+struct LateHalves {
+    meta: NodeMeta,
+    width: usize,
+}
+
+impl LateHalves {
+    fn layout(&self) -> Vec<ScratchElem> {
+        let mut layout = Vec::new();
+        if self.width > 8 {
+            layout.push(ScratchElem::State);
+        }
+        layout.push(ScratchElem::Str);
+        layout
+    }
+
+    /// The text into the last entry, its pair into the first two
+    /// outputs, and the half into the third where `x` is even; `false`
+    /// for an odd `x`.
+    fn run(width: usize, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) -> bool {
+        let Some(ScratchBuf::Str(text)) = scratch.last_mut() else {
+            unreachable!("the text is the last entry");
+        };
+        text.clear();
+        text.extend_from_slice(format!("{:0width$}", inputs[0]).as_bytes());
+        let (ptr, len) = scratch[scratch.len() - 1].ptr_len();
+        outputs[0] = ptr;
+        outputs[1] = len;
+        let even = inputs[0].is_multiple_of(2);
+        if even {
+            outputs[2] = inputs[0] / 2;
+        }
+        even
+    }
+}
+
+impl PolydatNode for LateHalves {
+    fn meta(&self) -> &NodeMeta {
+        &self.meta
+    }
+
+    fn eval(&self, inputs: &[Value], outputs: &mut [Value]) {
+        let x = inputs[0].as_u64();
+        outputs[0] = Value::Str(format!("{x:0width$}", width = self.width).into());
+        outputs[1] = if x.is_multiple_of(2) {
+            Value::U64(x / 2)
+        } else {
+            Value::None
+        };
+    }
+
+    fn may_answer_none(&self) -> bool {
+        true
+    }
+
+    fn compiled_slot(&self, _wire_types: &[PortType], _engine: Engine) -> Option<CompiledSlotKit> {
+        let width = self.width;
+        Some(CompiledSlotKit::new(
+            self.layout(),
+            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
+                assert!(
+                    LateHalves::run(width, inputs, outputs, scratch),
+                    "late_halves answered None on its half alone"
+                );
+            },
+        ))
+    }
+
+    fn compiled_slot_members(
+        &self,
+        _wire_types: &[PortType],
+        _engine: Engine,
+    ) -> Option<CompiledMembersKit> {
+        let width = self.width;
+        Some(CompiledMembersKit::new(
+            self.layout(),
+            move |inputs: &[u64],
+                  outputs: &mut [u64],
+                  scratch: &mut [ScratchBuf],
+                  none: &mut [bool]| {
+                none[1] = !LateHalves::run(width, inputs, outputs, scratch);
+            },
+        ))
+    }
+}
+
 struct LatePadFactory;
 
-static SIGS: &[FuncSig] = &[FuncSig::new(
-    "late_pad",
-    FuncCategory::Arithmetic,
-    &[
-        ParamSpec::wire("x"),
-        ParamSpec::new("width", SlotType::ConstU64).with_example("4"),
-    ],
-)
-.with_description("x zero-padded to width digits, keeping state for a wide width")
-.with_output_port(PortType::Str)];
+static SIGS: &[FuncSig] = &[
+    FuncSig::new(
+        "late_pad",
+        FuncCategory::Arithmetic,
+        &[
+            ParamSpec::wire("x"),
+            ParamSpec::new("width", SlotType::ConstU64).with_example("4"),
+        ],
+    )
+    .with_description("x zero-padded to width digits, keeping state for a wide width")
+    .with_output_port(PortType::Str),
+    FuncSig::new(
+        "late_halves",
+        FuncCategory::Arithmetic,
+        &[
+            ParamSpec::wire("x"),
+            ParamSpec::new("width", SlotType::ConstU64).with_example("4"),
+        ],
+    )
+    .with_description("x zero-padded to width digits, and half of x where x is even")
+    .with_output_members(&[("text", PortType::Str), ("half", PortType::U64)]),
+];
 
 impl NodeFactory for LatePadFactory {
     fn signatures(&self) -> &[FuncSig] {
@@ -89,7 +192,7 @@ impl NodeFactory for LatePadFactory {
     fn build(
         &self,
         _ctx: &BuildContext,
-        _name: &str,
+        name: &str,
         _wires: &[WireRef],
         _wire_types: &[PortType],
         consts: &[ConstArg],
@@ -98,6 +201,22 @@ impl NodeFactory for LatePadFactory {
             .first()
             .and_then(ConstArg::as_u64)
             .ok_or("width is a u64")?;
+        if name == "late_halves" {
+            return Ok(Box::new(LateHalves {
+                meta: NodeMeta {
+                    name: "late_halves".into(),
+                    ins: vec![
+                        Slot::Wire(Port::new("x", PortType::U64)),
+                        Slot::const_u64("width", width),
+                    ],
+                    outs: vec![
+                        Port::new("text", PortType::Str),
+                        Port::new("half", PortType::U64),
+                    ],
+                },
+                width: width as usize,
+            }));
+        }
         Ok(Box::new(LatePad {
             meta: NodeMeta {
                 name: "late_pad".into(),
@@ -198,5 +317,62 @@ fn a_fork_reads_its_own_text_before_its_late_node_runs_again() {
         let mut narrow = program.create_kernel();
         narrow.put_coordinates(&[7]);
         assert_eq!(narrow.pull("o"), Value::Str("0007".into()), "{engine}");
+    }
+}
+
+/// Engines that keep a `None`: every one of [`every_engine`] but pure
+/// native.
+fn engines_with_none() -> Vec<Engine> {
+    every_engine()
+        .into_iter()
+        .filter(|e| !matches!(e, Engine::PureNative(_)))
+        .collect()
+}
+
+/// A late node that may answer `None` on one output alone runs its
+/// members kit for the kernel's value, whether that kit keeps the
+/// layout the program was typed with (`width` 4) or one of its own
+/// (`width` 12): each output answers as the node does, the half `None`
+/// for an odd position, on every engine that keeps a `None`, and a
+/// fork reads its own text.
+#[test]
+fn a_late_members_kit_answers_each_output_for_the_kernels_value() {
+    let source = "input cycle: u64\nextern width: u64 = 4\nconst w := width\n\
+                  r := late_halves(cycle, w)\nt := r.text\nh := r.half\n";
+    for engine in engines_with_none() {
+        let program = compile(source, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"))
+            .into_program();
+        for width in [4u64, 12] {
+            let mut kernel = program.clone().create_uninitialized();
+            kernel
+                .set_input("width", Value::U64(width))
+                .expect("width is an extern");
+            kernel.init().unwrap_or_else(|e| panic!("{engine}: {e}"));
+            let padded =
+                |x: u64| Value::Str(format!("{x:0w$}", w = width as usize).as_str().into());
+            for x in [3u64, 4, 7, 10] {
+                kernel.put_coordinates(&[x]);
+                assert_eq!(
+                    kernel.pull("t"),
+                    padded(x),
+                    "{engine}: width {width}, x {x}"
+                );
+                let half = if x.is_multiple_of(2) {
+                    Value::U64(x / 2)
+                } else {
+                    Value::None
+                };
+                assert_eq!(kernel.pull("h"), half, "{engine}: width {width}, x {x}");
+            }
+            let mut fork = kernel.fork();
+            kernel.put_coordinates(&[20]);
+            assert_eq!(kernel.pull("h"), Value::U64(10), "{engine}");
+            assert_eq!(
+                fork.pull("t"),
+                padded(10),
+                "{engine}: the fork's first read"
+            );
+        }
     }
 }

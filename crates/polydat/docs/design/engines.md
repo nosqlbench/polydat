@@ -1287,35 +1287,72 @@ is: one program image serves every value, on every engine.
     in the shared step loop cost reads with no late constant 1 or 2
     instructions (`dist_zipf(unit_interval(hash(cycle)), 1000, 1.1)`,
     `clamp_f64(to_f64(cycle), 0.0, 1000.0)`). The stand-in's closure
-    stays.
+    stays. Giving it the node's own wire count as a constant of its
+    type, so the slice it hands the node's closure has a length known
+    when it is compiled, saves 2 of its instructions; the rest are the
+    second closure call, the lookup and the number's slot, which only a
+    step loop that runs the node's own op for the kernel can remove.
+    Such a loop would have to exist only for programs that hold a late
+    node, so that a read with no late constant keeps the loop it has.
+  - A node that may answer `None` on some outputs alone
+    (`stability_profile`'s `settled_scale`), whose kit cannot say so,
+    keeps that kit: the stand-in's kit says `None` only where the
+    template's does, so the node runs where its literal runs (a closure
+    step, `NotNative::AnswersNone`, §3.3), never in native code whose
+    kit fails on that `None`. The step's typed evaluation then runs the
+    stand-in's members kit (`compiled_slot_members`), which finds the
+    node's own members kit by the number as its kit does and runs it
+    over the step's scratch, or over scratch of the state's own for a
+    node whose members kit keeps another layout (shared with its kit,
+    whose layout a node declares the same).
 - Native code runs the node's own lowering with each constant read
   from its slot (`JitOp::Late`, the step's last input slots, whatever
   the node's own wires span): one load where it would bake an
   immediate. `reg_shuffle_bytes`'s mask, packed into two words, is
   read into the index vector of one `swizzle`, where a mask known at
-  build is an immediate `shuffle`. A lowering that computes from a constant when
+  build is an immediate `shuffle`. `mixed_radix`'s radixes are one
+  slot each (the program's output ports fix how many): every radix
+  but the last is one the node accepted at initialization, so not 0,
+  and the last, which may be 0 (the remainder itself), takes a
+  `select` over a division by 1 in its place, with no branch. A
+  lowering that computes from a constant when
   it is built (a span, a reciprocal, `buckets - 1`) computes it from the
   loaded value instead, and one that declines a value (an inverted
   clamp) relies on the node refusing it at initialization. A node whose
   lowering takes no slot form runs its closure from native code, as any
   node with a kit does.
+- A node's native constants are what its lowering reads, so where the
+  node derives state from its constants, they are that state:
+  `cycle_walk`'s are its range, the width of a Feistel half and the
+  round keys, which the memo's node derived once for its value, so
+  initialization writes them and a call derives nothing, for a late
+  value as for a literal one (`permutation_compare`'s `feistel_stats`,
+  whose fold body reads the range from the scope).
 - On the interpreter a late node whose lowering takes the slot form
   joins a native cone as its literal does, carrying its native
   constants on wires as on native. The cone (`LateConeNode`) reads the
   number's slot and each constant's on its last boundary inputs, which
   the interpreter does not gather: initialization binds their words
-  into the cone's own entry, and an evaluation stores each into its
-  slot. A node whose lowering takes no slot form joins a cone through
-  its closure, which reads the number from the cone's slot.
-- Per cycle on the CLI (`--emit-outputs o`, `instructions:u`),
-  against the literal: `shuffle`, `cycle_walk`, `hash_range` and
-  `div(cycle, k)` cost about 26 more on the interpreter and 33 more on
-  the closure tier; `dist_zipf` 56 and 58, and
-  `clamp_f64(to_f64(cycle), …)` 58 and 33, each in a native cone on the
-  interpreter. Native and pure native stay within 2 of the literal. A
-  late `reg_shuffle_bytes` mask costs 4 more on native and 26 on pure
-  native; `mixed_radix` over a late list runs its closure, since a
-  radix of 0 changes its lowering (about 190 more on native).
+  into the cone's own entry. The cone keeps its slot buffer between
+  evaluations (every slot its code reads is a boundary input, written
+  at each evaluation, or one the code wrote first), so it stores the
+  words into their slots at the first evaluation after initialization
+  bound them, and on a buffer new to the state. A node whose lowering
+  takes no slot form joins a cone through its closure, which reads the
+  number from the cone's slot.
+- Per cycle (`polydat perf`, `instructions:u`), against the literal:
+  `shuffle`, `cycle_walk`, `hash_range` and `div(cycle, k)` cost about
+  26 more on the interpreter and 31 more on the closure tier;
+  `dist_zipf` 30 and 58, and `clamp_f64(to_f64(cycle), …)` 31 and 31,
+  each in a native cone on the interpreter. Native and pure native stay
+  within 3 of the literal. A late `reg_shuffle_bytes` mask costs 4 more
+  on native and 26 on pure native, and a late `mixed_radix` list 5 more
+  on native and 35 on the interpreter. On pure native a list extern
+  costs its copy per cycle whether a late node reads it or not
+  (`mixed_radix` 135 more than the literal program, 4 more than the
+  literal program that also declares the extern and the const).
+  `stability_profile` with a late `margin` costs 26, 83, 77 and 52 more
+  over a 32-sample window at four scales.
 - The slots a late node's initialization writes are inputs only
   initialization writes, as a const's slot is: they cost a read
   nothing, and `Provenance::Auto` does not count them (§5).

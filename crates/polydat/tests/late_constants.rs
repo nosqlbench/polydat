@@ -775,6 +775,49 @@ fn a_late_node_joins_a_native_cone_on_the_interpreter() {
     assert_eq!(region.nodes.len(), 2, "to_f64 and clamp_f64 in one cone");
 }
 
+/// A native cone keeps its slot buffer between evaluations and stores a
+/// late node's words into it once per binding: initialized again with
+/// another value, a kernel's cone reads the new words, and a fork reads
+/// its kernel's, in each cone mode of the interpreter, as the literal
+/// of each value does.
+#[test]
+fn a_cone_reads_the_words_of_its_latest_initialization() {
+    let source = "input cycle: u64\nextern top: f64 = 300.0\nextern size: u64 = 300\n\
+                  const t := top\nconst n := size\n\
+                  o := clamp_f64(to_f64(cycle * 7), 0.0, t)\n\
+                  z := dist_zipf(unit_interval(hash(cycle)), n, 1.1)\n";
+    let literal = |top: f64| {
+        format!(
+            "input cycle: u64\no := clamp_f64(to_f64(cycle * 7), 0.0, {top:?})\n\
+             z := dist_zipf(unit_interval(hash(cycle)), {}, 1.1)\n",
+            top as u64
+        )
+    };
+    for engine in every_engine() {
+        let options = options(engine);
+        let mut kernel = build(source, &options);
+        for top in [300.0, 50.0, 1000.0] {
+            kernel.set_input("top", Value::F64(top)).unwrap();
+            kernel.set_input("size", Value::U64(top as u64)).unwrap();
+            kernel.init().expect("initializes again");
+            let mut want = build(&literal(top), &options);
+            for output in ["o", "z"] {
+                assert_eq!(
+                    trace(kernel.as_mut(), output, 0..64),
+                    trace(want.as_mut(), output, 0..64),
+                    "{engine}: {output}, top {top}"
+                );
+            }
+            let mut fork = kernel.fork();
+            assert_eq!(
+                trace(fork.as_mut(), "o", 64..128),
+                trace(want.as_mut(), "o", 64..128),
+                "{engine}: the fork, top {top}"
+            );
+        }
+    }
+}
+
 /// A side channel downstream of a late constant sees the node's answer
 /// for the value the kernel holds, never one for a stand-in: nothing a
 /// late constant feeds is folded or run when the program is built.
@@ -1112,4 +1155,181 @@ fn every_native_lowering_keeps_a_late_state_constant_native() {
     }
     assert!(checked > 20, "only {checked} constants checked");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The region kind that runs the node calling `function` in `kernel`.
+fn region_of_call(kernel: &dyn Kernel, function: &str) -> Option<polydat::RegionKind> {
+    kernel
+        .regions()
+        .regions
+        .iter()
+        .find(|r| r.nodes.iter().any(|n| n.function == function))
+        .map(|r| r.kind)
+}
+
+/// `stability_profile` with a margin fixed at initialization answers as
+/// the literal does on every engine that keeps a `None`, its settled
+/// members `None` where no scale is stable, and runs where the literal
+/// runs: a node whose kit cannot say `None` for some outputs alone
+/// stays out of native code, where its members kit runs
+/// (`compiled_slot_members`), rather than joining a native segment
+/// whose kit fails on that `None`. Pure native agrees where no member is
+/// `None`.
+#[test]
+fn a_late_stability_profile_answers_a_none_member_where_the_literal_does() {
+    let program = |margin: &str, xs: &str| {
+        format!(
+            "input cycle: u64\nextern xs: vec_f64 = {xs}\nextern mg: f64 = 0.05\nconst m := mg\n\
+             w := vec_scale_f64(xs, to_f64(cycle % 3) + 1.0)\n\
+             p := stability_profile(w, [4, 8], margin: {margin}, min_samples: 4)\n\
+             s := p.settled_scale\nv := p.settled_value\nn := p.n\n"
+        )
+    };
+    let unsettled = "[1.0, 9.0, 2.0, 8.0, 3.0, 7.0, 4.0, 6.0]";
+    let settled = "[4.0, 6.0, 8.0, 9.5, 10.0, 10.1, 9.9, 10.0]";
+    for xs in [unsettled, settled] {
+        let (late, literal) = (program("m", xs), program("0.05", xs));
+        for engine in every_engine() {
+            if matches!(engine, Engine::PureNative(_)) && xs == unsettled {
+                continue;
+            }
+            let options = options(engine);
+            let mut want = build(&literal, &options);
+            let mut got = build(&late, &options);
+            for output in ["s", "v", "n"] {
+                assert_eq!(
+                    trace(got.as_mut(), output, 0..6),
+                    trace(want.as_mut(), output, 0..6),
+                    "{engine}: {output}\n{late}"
+                );
+            }
+            if xs == unsettled {
+                assert_eq!(got.pull("s"), Value::None, "{engine}");
+            }
+            assert_eq!(
+                region_of_call(got.as_ref(), "stability_profile"),
+                region_of_call(want.as_ref(), "stability_profile"),
+                "{engine}: the late node runs where the literal's does"
+            );
+        }
+    }
+}
+
+/// A program calling `cycle_walk` over `range` and `seed` in a `fold`
+/// body, through a function parameter, and per cycle.
+fn cycle_walk_program(head: &str, range: &str, seed: &str) -> String {
+    format!(
+        "input cycle: u64\n{head}\
+         visit(perm: fn(u64) -> u64, i: u64, c: u64) -> (v: u64) := {{\n    v := perm(i * 7 + c)\n}}\n\
+         o := fold(for i in 0..64, u64_add(_, _), 0, map: visit(cycle_walk(_, range: {range}, \
+         seed: {seed}), _, cycle))\n\
+         f := cycle_walk(cycle, range: {range}, seed: {seed})\n"
+    )
+}
+
+/// `cycle_walk` in a `fold` body over a range and seed fixed at
+/// initialization (`permutation_compare`'s `feistel_stats`) answers as
+/// the literal does on every engine, for the defaults and for values a
+/// host sets, and its native lowering takes the state the node derived
+/// from its constants (the half width and the round keys) as its
+/// constants, so native code derives nothing per call, for a late value
+/// as for a literal one.
+#[test]
+fn a_late_cycle_walk_in_a_fold_body_answers_as_the_literal() {
+    let late = cycle_walk_program(
+        "extern length: u64 = 1048576\nextern seed: u64 = 3\nconst n := length\nconst s := seed\n",
+        "n",
+        "s",
+    );
+    for engine in every_engine() {
+        let options = options(engine);
+        let mut want = build(&cycle_walk_program("", "1048576", "3"), &options);
+        let mut got = build(&late, &options);
+        for output in ["o", "f"] {
+            assert_eq!(
+                trace(got.as_mut(), output, 0..8),
+                trace(want.as_mut(), output, 0..8),
+                "{engine}: {output}"
+            );
+        }
+        let program = got.into_program();
+        let mut other = program.create_uninitialized();
+        other.set_input("length", Value::U64(1000)).unwrap();
+        other.set_input("seed", Value::U64(11)).unwrap();
+        other.init().expect("initializes");
+        let mut thousand = build(&cycle_walk_program("", "1000", "11"), &options);
+        for output in ["o", "f"] {
+            assert_eq!(
+                trace(other.as_mut(), output, 0..8),
+                trace(thousand.as_mut(), output, 0..8),
+                "{engine}: {output} over 1000, seed 11"
+            );
+        }
+    }
+    #[cfg(feature = "jit")]
+    {
+        use polydat::compile::jit::{JitOp, classify_node};
+        use polydat::dsl::factory::{BuildContext, ConstArg, build_node};
+        let node = build_node(
+            &BuildContext::default(),
+            "cycle_walk",
+            &[polydat::compile::assembly::WireRef::input("x")],
+            &[polydat::ast::PortType::U64],
+            &[ConstArg::Int(1000), ConstArg::Int(11), ConstArg::Int(0)],
+        )
+        .expect("builds");
+        let words = node.jit_constants();
+        match classify_node(node.as_ref()) {
+            JitOp::CycleWalkConst(range, half_bits, keys) => {
+                assert_eq!(range, 1000);
+                assert_eq!([range, half_bits], [words[0], words[1]]);
+                assert_eq!(&keys[..], &words[2..], "the round keys are its constants");
+            }
+            other => panic!("cycle_walk lowers to {other:?}"),
+        }
+    }
+}
+
+/// `mixed_radix` over a list fixed at initialization runs in native
+/// code on native and pure native, each radix read from its slot, and
+/// answers as the literal on every engine, a last radix of 0 (the
+/// remainder) among them.
+#[test]
+fn a_late_mixed_radix_list_stays_native_with_a_last_radix_of_zero() {
+    let late = "input cycle: u64\nextern v: vec_u64 = [10, 100, 7]\nconst l := v\n\
+                (a, b, c) := mixed_radix(cycle, l)\no := a * 1000000 + b * 1000 + c\n";
+    for radixes in [vec![3u64, 5, 0], vec![3, 5, 7], vec![10, 100, 7]] {
+        let shown = radixes
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let literal = format!(
+            "input cycle: u64\n(a, b, c) := mixed_radix(cycle, {shown})\n\
+             o := a * 1000000 + b * 1000 + c\n"
+        );
+        for engine in every_engine() {
+            let options = options(engine);
+            let mut want = build(&literal, &options);
+            let mut got = initialized_with(
+                late,
+                &options,
+                "v",
+                Value::VecU64(polydat::ast::SliceArc::from_vec(radixes.clone())),
+            )
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            assert_eq!(
+                trace(got.as_mut(), "o", 0..200),
+                trace(want.as_mut(), "o", 0..200),
+                "{engine}: [{shown}]"
+            );
+            if matches!(engine, Engine::Native(_) | Engine::PureNative(_)) {
+                assert_eq!(
+                    region_of_call(got.as_ref(), "mixed_radix"),
+                    Some(polydat::RegionKind::NativeSegment),
+                    "{engine}: [{shown}]"
+                );
+            }
+        }
+    }
 }
