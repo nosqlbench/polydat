@@ -7,7 +7,8 @@
 # pinned action majors, fail-fast disabled so every platform
 # reports its own signal.
 #
-#   test — 4-way matrix, each leg running the workspace test
+#   test — 3-way matrix (4-way with Apple Silicon, which is
+#     paused; see the platform notes), each leg running the workspace test
 #     suite twice under nextest, then clippy and rustdoc with warnings as errors
 #     under the same two feature sets:
 #       default features   — exercises the cranelift JIT, which
@@ -38,6 +39,17 @@
 #   an hour. Apple Silicon dominates the macOS install base;
 #   Intel users build from source.
 #
+# - Apple Silicon (`aarch64-apple-darwin`) is paused as of
+#   2026-12-14 for runner availability: GitHub posted capacity
+#   constraints on its macOS arm64 runners, and four runs in a row
+#   (on macos-15 and then macos-26) were cancelled after 15
+#   minutes because no runner took the job ("not acquired by
+#   Runner of type hosted even after multiple attempts"), with no
+#   step run. A cancelled leg fails the whole run, so every push
+#   went red with nothing tested. The last macOS pass was 69769f8.
+#   Restore the commented-out matrix entry below once macOS arm64
+#   runners are acquired again.
+#
 # Every JS-based action below is pinned to a major version that
 # natively targets Node 24. If a bump regresses, pin back to the
 # previous major and reopen the upgrade as its own change.
@@ -64,8 +76,9 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            runner: macos-26            # Apple Silicon (M-series), the image macos-latest names; macos-15 is winding down and was often not acquired
+          # Paused for runner availability; see the platform notes.
+          # - target: aarch64-apple-darwin
+          #   runner: macos-26          # Apple Silicon (M-series), the image macos-latest names
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
     steps:
