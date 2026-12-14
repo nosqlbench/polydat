@@ -159,6 +159,108 @@ impl PolydatNode for LateHalves {
     }
 }
 
+/// The layout of [`LatePad`]'s kit for `width`, which [`LateOdd`] and
+/// [`LateJoin`] keep too: a state entry before the text when `width` is
+/// over 8.
+fn padded_layout(width: usize) -> Vec<ScratchElem> {
+    let mut layout = Vec::new();
+    if width > 8 {
+        layout.push(ScratchElem::State);
+    }
+    layout.push(ScratchElem::Str);
+    layout
+}
+
+/// `text` into the last of `scratch`'s entries, and its pair into the
+/// first two of `outputs`.
+fn write_text(text: &str, outputs: &mut [u64], scratch: &mut [ScratchBuf]) {
+    let Some(ScratchBuf::Str(bytes)) = scratch.last_mut() else {
+        unreachable!("the text is the last entry");
+    };
+    bytes.clear();
+    bytes.extend_from_slice(text.as_bytes());
+    let (ptr, len) = scratch[scratch.len() - 1].ptr_len();
+    outputs[0] = ptr;
+    outputs[1] = len;
+}
+
+/// `late_odd(x, width)`: `x` zero-padded to `width` digits, `None` for
+/// an odd `x`. Its kit says so ([`CompiledSlotKit::may_answer_none`]),
+/// and keeps [`LatePad`]'s layout.
+struct LateOdd {
+    meta: NodeMeta,
+    width: usize,
+}
+
+impl PolydatNode for LateOdd {
+    fn meta(&self) -> &NodeMeta {
+        &self.meta
+    }
+
+    fn eval(&self, inputs: &[Value], outputs: &mut [Value]) {
+        let x = inputs[0].as_u64();
+        outputs[0] = if x.is_multiple_of(2) {
+            Value::Str(format!("{x:0width$}", width = self.width).into())
+        } else {
+            Value::None
+        };
+    }
+
+    fn may_answer_none(&self) -> bool {
+        true
+    }
+
+    fn compiled_slot(&self, _wire_types: &[PortType], _engine: Engine) -> Option<CompiledSlotKit> {
+        let width = self.width;
+        Some(CompiledSlotKit::may_answer_none(
+            padded_layout(width),
+            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
+                if !inputs[0].is_multiple_of(2) {
+                    return false;
+                }
+                write_text(&format!("{:0width$}", inputs[0]), outputs, scratch);
+                true
+            },
+        ))
+    }
+}
+
+/// `late_join(a, b, c, width)`: the three zero-padded to `width` digits
+/// and joined by `-`: a kit over three wires, which keeps [`LatePad`]'s
+/// layout.
+struct LateJoin {
+    meta: NodeMeta,
+    width: usize,
+}
+
+impl LateJoin {
+    fn text(width: usize, a: u64, b: u64, c: u64) -> String {
+        format!("{a:0width$}-{b:0width$}-{c:0width$}")
+    }
+}
+
+impl PolydatNode for LateJoin {
+    fn meta(&self) -> &NodeMeta {
+        &self.meta
+    }
+
+    fn eval(&self, inputs: &[Value], outputs: &mut [Value]) {
+        let [a, b, c] = [0, 1, 2].map(|i| inputs[i].as_u64());
+        outputs[0] = Value::Str(LateJoin::text(self.width, a, b, c).into());
+    }
+
+    fn compiled_slot(&self, _wire_types: &[PortType], _engine: Engine) -> Option<CompiledSlotKit> {
+        let width = self.width;
+        Some(CompiledSlotKit::new(
+            padded_layout(width),
+            move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
+                let text = LateJoin::text(width, inputs[0], inputs[1], inputs[2]);
+                write_text(&text, outputs, scratch);
+            },
+        ))
+    }
+}
+
 struct LatePadFactory;
 
 static SIGS: &[FuncSig] = &[
@@ -182,6 +284,28 @@ static SIGS: &[FuncSig] = &[
     )
     .with_description("x zero-padded to width digits, and half of x where x is even")
     .with_output_members(&[("text", PortType::Str), ("half", PortType::U64)]),
+    FuncSig::new(
+        "late_odd",
+        FuncCategory::Arithmetic,
+        &[
+            ParamSpec::wire("x"),
+            ParamSpec::new("width", SlotType::ConstU64).with_example("4"),
+        ],
+    )
+    .with_description("x zero-padded to width digits, None for an odd x")
+    .with_output_port(PortType::Str),
+    FuncSig::new(
+        "late_join",
+        FuncCategory::Arithmetic,
+        &[
+            ParamSpec::wire("a"),
+            ParamSpec::wire("b"),
+            ParamSpec::wire("c"),
+            ParamSpec::new("width", SlotType::ConstU64).with_example("4"),
+        ],
+    )
+    .with_description("a, b and c zero-padded to width digits, joined by -")
+    .with_output_port(PortType::Str),
 ];
 
 impl NodeFactory for LatePadFactory {
@@ -201,6 +325,32 @@ impl NodeFactory for LatePadFactory {
             .first()
             .and_then(ConstArg::as_u64)
             .ok_or("width is a u64")?;
+        let port = |name: &str| Slot::Wire(Port::new(name, PortType::U64));
+        if name == "late_odd" {
+            return Ok(Box::new(LateOdd {
+                meta: NodeMeta {
+                    name: "late_odd".into(),
+                    ins: vec![port("x"), Slot::const_u64("width", width)],
+                    outs: vec![Port::new("output", PortType::Str)],
+                },
+                width: width as usize,
+            }));
+        }
+        if name == "late_join" {
+            return Ok(Box::new(LateJoin {
+                meta: NodeMeta {
+                    name: "late_join".into(),
+                    ins: vec![
+                        port("a"),
+                        port("b"),
+                        port("c"),
+                        Slot::const_u64("width", width),
+                    ],
+                    outs: vec![Port::new("output", PortType::Str)],
+                },
+                width: width as usize,
+            }));
+        }
         if name == "late_halves" {
             return Ok(Box::new(LateHalves {
                 meta: NodeMeta {
@@ -373,6 +523,67 @@ fn a_late_members_kit_answers_each_output_for_the_kernels_value() {
                 padded(10),
                 "{engine}: the fork's first read"
             );
+        }
+    }
+}
+
+/// What a node answers for a width and a position.
+type Answer = fn(usize, u64) -> Value;
+
+/// A late node runs its own kit through the stand-in's, on every engine
+/// and in every provenance mode, for each form the stand-in calls it in
+/// (engines.md §3.7): a kit that says `None` (`late_odd`, on every
+/// engine that keeps a `None`) and one over three wires (`late_join`),
+/// each for a value whose kit keeps the layout the program was typed
+/// with (`width` 4) and one that keeps its own (`width` 12). Each answer
+/// is the node's own, and a fork reads its own text.
+#[test]
+fn a_late_kit_answers_as_its_node_in_each_form() {
+    let odd = "input cycle: u64\nextern width: u64 = 4\nconst w := width\n\
+               o := late_odd(cycle, w)\n";
+    let join = "input cycle: u64\nextern width: u64 = 4\nconst w := width\n\
+                o := late_join(cycle, cycle * 3, cycle + 7, w)\n";
+    let cases: [(&str, Vec<Engine>, Answer); 2] = [
+        (odd, engines_with_none(), |w, x| {
+            if x.is_multiple_of(2) {
+                Value::Str(format!("{x:0w$}").as_str().into())
+            } else {
+                Value::None
+            }
+        }),
+        (join, every_engine(), |w, x| {
+            Value::Str(LateJoin::text(w, x, x * 3, x + 7).as_str().into())
+        }),
+    ];
+    for (source, engines, want) in cases {
+        for engine in engines {
+            let program = compile(source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"))
+                .into_program();
+            for width in [4u64, 12] {
+                let mut kernel = program.clone().create_uninitialized();
+                kernel
+                    .set_input("width", Value::U64(width))
+                    .expect("width is an extern");
+                kernel.init().unwrap_or_else(|e| panic!("{engine}: {e}"));
+                let w = width as usize;
+                for x in [3u64, 4, 7, 10] {
+                    kernel.put_coordinates(&[x]);
+                    assert_eq!(
+                        kernel.pull("o"),
+                        want(w, x),
+                        "{engine}: width {width}, x {x}"
+                    );
+                }
+                let mut fork = kernel.fork();
+                kernel.put_coordinates(&[20]);
+                assert_eq!(kernel.pull("o"), want(w, 20), "{engine}: width {width}");
+                assert_eq!(
+                    fork.pull("o"),
+                    want(w, 10),
+                    "{engine}: width {width}, the fork's first read"
+                );
+            }
         }
     }
 }

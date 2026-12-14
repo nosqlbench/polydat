@@ -1121,17 +1121,25 @@ impl PolydatNode for LateNode {
             step_elems: elems.clone(),
             kits: ByNumber::new(),
         };
-        let run = move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
-            site.run(inputs, outputs, scratch)
-        };
         let mut layout = vec![ScratchElem::Late];
         layout.extend(elems);
-        Some(if says_none {
-            CompiledSlotKit::may_answer_none(layout, run)
-        } else {
-            CompiledSlotKit::new(layout, move |i, o, s| {
-                run(i, o, s);
-            })
+        if says_none {
+            return Some(CompiledSlotKit::may_answer_none(
+                layout,
+                move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| -> bool {
+                    site.run(inputs, outputs, scratch)
+                },
+            ));
+        }
+        // A kit that always writes a value ends in the node's own kit,
+        // with a slice of its own wires of a length known when it is
+        // compiled where the node has one or two slots.
+        Some(match site.own_slots {
+            1 => CompiledSlotKit::new(layout, move |i, o, s| site.run_always::<1>(i, o, s)),
+            2 => CompiledSlotKit::new(layout, move |i, o, s| site.run_always::<2>(i, o, s)),
+            _ => CompiledSlotKit::new(layout, move |i, o, s| {
+                site.run(i, o, s);
+            }),
         })
     }
 
@@ -1174,14 +1182,54 @@ impl PolydatNode for LateNode {
     }
 }
 
-/// The closure of one node a [`KitSite`] found by its number, with the
-/// layout of the scratch it keeps where that is not the step's.
-struct KitEntry {
-    op: InnerOp,
-    /// `Some` where the closure keeps another layout than the step's
-    /// entries: each kernel state then holds scratch of its own in the
-    /// stand-in's binding entry ([`OwnScratch`]).
-    own_layout: Option<Vec<ScratchElem>>,
+/// The closure of one node a [`KitSite`] found by its number: its kit's
+/// own closure where it keeps the step's scratch layout, which a run
+/// calls directly, and any other closure with the layout of the scratch
+/// it keeps where that is not the step's.
+enum KitEntry {
+    /// A kit over the step's scratch that always writes a value.
+    Always(crate::ast::CompiledSlotOp),
+    /// A kit over the step's scratch that may answer `None`.
+    Maybe(crate::ast::CompiledSlotMaybeOp),
+    /// A `u64` closure, or a kit over another layout.
+    Other {
+        op: InnerOp,
+        /// `Some` where the closure keeps another layout than the
+        /// step's entries: each kernel state then holds scratch of its
+        /// own in the stand-in's binding entry ([`OwnScratch`]).
+        own_layout: Option<Vec<ScratchElem>>,
+    },
+}
+
+impl KitEntry {
+    /// Run the closure over the step's scratch after the binding entry,
+    /// `step`, or over scratch of the state's own in `entry`, the
+    /// binding entry; `false` when the node's answer is `None`.
+    fn run(
+        &self,
+        site: &KitSite,
+        id: u64,
+        entry: &mut ScratchBuf,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        step: &mut [ScratchBuf],
+    ) -> bool {
+        match self {
+            KitEntry::Always(op) => {
+                op(inputs, outputs, step);
+                true
+            }
+            KitEntry::Maybe(op) => op(inputs, outputs, step),
+            KitEntry::Other {
+                op,
+                own_layout: None,
+            } => op.run(inputs, outputs, step),
+            KitEntry::Other {
+                op,
+                own_layout: Some(layout),
+            } => site.run_own(op, layout, id, entry, inputs, outputs, step),
+        }
+    }
 }
 
 /// What the closure of a [`LateNode`] whose template's own closure is a
@@ -1202,18 +1250,43 @@ impl KitSite {
     /// Run the closure of the node the number names over the node's own
     /// slots and the step's scratch after the binding entry; `false`
     /// when the node's answer is `None`. A number in the table's inline
-    /// block whose closure keeps the step's layout runs it here; any
-    /// other takes the path out of line.
+    /// block whose kit keeps the step's layout runs it here; any other
+    /// takes the path out of line.
     #[inline(always)]
     fn run(&self, inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]) -> bool {
         let id = inputs[self.own_slots];
         if let Some(kit) = self.kits.get_inline(id)
-            && kit.own_layout.is_none()
             && let Some((_, step)) = scratch.split_first_mut()
         {
-            return kit.op.run(&inputs[..self.own_slots], outputs, step);
+            match kit {
+                KitEntry::Maybe(op) => return op(&inputs[..self.own_slots], outputs, step),
+                KitEntry::Always(op) => {
+                    op(&inputs[..self.own_slots], outputs, step);
+                    return true;
+                }
+                KitEntry::Other { .. } => {}
+            }
         }
         self.run_found(id, inputs, outputs, scratch)
+    }
+
+    /// [`Self::run`] for a node whose kit always writes a value, of
+    /// `OWN` input slots, a number the compiler knows: the kit is the
+    /// call the stand-in's ends in, with nothing to give back.
+    #[inline(always)]
+    fn run_always<const OWN: usize>(
+        &self,
+        inputs: &[u64],
+        outputs: &mut [u64],
+        scratch: &mut [ScratchBuf],
+    ) {
+        let id = inputs[OWN];
+        if let Some(KitEntry::Always(op)) = self.kits.get_inline(id)
+            && let Some((_, step)) = scratch.split_first_mut()
+        {
+            return op(&inputs[..OWN], outputs, step);
+        }
+        self.run_found(id, inputs, outputs, scratch);
     }
 
     /// [`Self::run`] for any other number.
@@ -1230,11 +1303,7 @@ impl KitSite {
         let Some((entry, step)) = scratch.split_first_mut() else {
             unreachable!("a late kit's scratch starts with its binding entry");
         };
-        let own = &inputs[..self.own_slots];
-        match &kit.own_layout {
-            None => kit.op.run(own, outputs, step),
-            Some(layout) => self.run_own(kit, layout, id, entry, own, outputs, step),
-        }
+        kit.run(self, id, entry, &inputs[..self.own_slots], outputs, step)
     }
 
     /// The closure of the node numbered `id`, in the form it offers,
@@ -1249,12 +1318,20 @@ impl KitSite {
         self.kits.get_or_init(id, || {
             let node = self.memo.node(id);
             let (op, elems) = InnerOp::of(node.as_ref(), &self.own_types, self.engine);
+            if elems == self.step_elems
+                && let InnerOp::Slot(op) = op
+            {
+                return match op {
+                    crate::ast::SlotOp::Always(op) => KitEntry::Always(op),
+                    crate::ast::SlotOp::MayAnswerNone(op) => KitEntry::Maybe(op),
+                };
+            }
             let own_layout = (elems != self.step_elems).then(|| {
                 // Checked here, once per node, so no run fails on it.
                 OwnScratch::new(&node.meta().name, elems.clone(), &self.step_elems);
                 elems
             });
-            KitEntry { op, own_layout }
+            KitEntry::Other { op, own_layout }
         })
     }
 
@@ -1265,7 +1342,7 @@ impl KitSite {
     #[inline(never)]
     fn run_own(
         &self,
-        kit: &KitEntry,
+        op: &InnerOp,
         layout: &[ScratchElem],
         id: u64,
         entry: &mut ScratchBuf,
@@ -1274,7 +1351,7 @@ impl KitSite {
         step: &mut [ScratchBuf],
     ) -> bool {
         let own = OwnScratch::bound(entry, id, &self.memo.recipe.func, layout, &self.step_elems);
-        own.run(step, |entries| kit.op.run(inputs, outputs, entries))
+        own.run(step, |entries| op.run(inputs, outputs, entries))
     }
 }
 

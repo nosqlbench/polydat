@@ -281,6 +281,7 @@ The release makes one thing true that a host builds on:
 | A `const` evaluated while the kernel initializes runs a late node held in the same native cone, segment or pure native program as its own nodes (a `const c := k + 1` beside `o := dist_zipf(…(cycle + k)…, n, 1.1)` over `const n := length`, declared after `c`) as the node the program was typed with, until initialization sets it: the const takes its own value, and setting the node marks what reads it ([engines.md](../design/engines.md) §3.7). It panicked with ``the kernel was not initialized`` on the interpreter with cones, and native and pure native crashed | a program whose const shares a native region with a late node | nothing |
 | A fork of a closure-tier or native kernel whose late node's closure keeps scratch of another layout than the program was typed with (a host node whose scratch depends on its constant) reads its own by-reference outputs from its first read; its pairs named the original kernel's storage until the step ran again ([engines.md](../design/engines.md) §3.7) | a host node whose kit's scratch layout depends on a constant | nothing |
 | On the closure tier a late node whose closure is a `u64` op runs it through a table of the program's closures by the kernel's node number, with no binding of the kernel state's: about 31 instructions per cycle more than the literal, where it was 44 ([engines.md](../design/engines.md) §3.7) | nobody | nothing |
+| On the closure tier a late node whose closure is a slot kit calls the kit of the node the kernel's number names directly, the table holding the kit's own closure, and a kit that always writes a value over one or two slots of its own is the call the stand-in's ends in ([engines.md](../design/engines.md) §3.7). Release build, `polydat perf`, the closure tier: `dist_zipf(unit_interval(hash(cycle)), n, 1.1)` over `const n := length` runs in 694 instructions per cycle, against 713 (the literal 655), and a late `reg_shuffle_bytes` mask in 1,256, against 1,275 (1,217); every other program, and every other engine, runs in what it did | a program with a late kit, which runs faster | nothing |
 | A late node that may answer `None` on some outputs alone, whose kit cannot say so (`stability_profile` over `margin: m`, `const m := mg`), runs where its literal runs: a closure step on native, whose typed evaluation runs the node's members kit for the kernel's value (`PolydatNode::compiled_slot_members` on the stand-in), and an interpreted node or a closure step elsewhere ([engines.md](../design/engines.md) §3.7). Its stand-in's kit said it could answer `None` where the node's kit cannot, so the node joined native code and a native cone, and every engine failed at the first `None` member with ``stability_profile answered None on one of its outputs, and a compiled slot cannot carry a `None` for one output alone``; where none was `None`, the closure tier skipped the members kit. Release build, `polydat perf`, a 32-sample window at four scales: 18,940, 14,198, 14,135 and 22,235 instructions per cycle on the interpreter, the closure tier, native and pure native, against the literal's 18,914, 14,115, 14,058 and 22,183, where the late program ran in 32,554, 12,909, 22,125 and 22,238 | a program that passed `stability_profile` a constant fixed at initialization, which failed where a settled member was `None` | nothing |
 | Native and pure native run `cycle_walk` over the round keys the node derived once (Part 1, "In Rust"), where native code rebuilt them at every call, for a literal and a late value alike ([engines.md](../design/engines.md) §3.7). Release build, `polydat perf`: `cycle_walk(cycle, range: 1048576, seed: 3)` runs in 547 and 510 instructions per cycle on native and pure native, against 2,100 and 2,065, and 550 and 511 over a range and seed fixed at initialization, against 2,101 and 2,065 (the interpreter and the closure tier did not derive per call, and are unchanged). `examples/permutation_compare.polydat`'s `feistel_stats`, whose fold body reads the range from the scope, costs 332 instructions per sampled position and fold on native and pure native, against 2,755 (`lfsr_stats` 213; each measured as the fold rounds row above says), and `feistel` runs in about 50 ns per cycle, against 229 | a program calling `cycle_walk` on native or pure native, which runs faster | nothing |
 | `mixed_radix` over a list fixed at initialization (`const l := v` over `extern v: vec_u64`) runs in native code on native, pure native and the interpreter's native cones, each radix read from its slot, the last of them taken as the remainder where it is 0 ([engines.md](../design/engines.md) §3.7), where it ran its closure. Release build, `polydat perf`, three radixes summed: 893, 369 and 451 instructions per cycle on the interpreter, native and pure native, against 1,126, 558 and 558 (the literal 858, 364 and 316; the rest of pure native's is the list extern's copy per cycle, which the literal program pays as much when it declares the extern and the const, 447) | a program over a late `mixed_radix` list, which runs faster | nothing |
@@ -813,15 +814,19 @@ The release makes one thing true that a host builds on:
   step runs the stand-in's `u64` closure, which finds the node's own
   closure by the kernel's number in a table the program keeps and calls
   it (about 31 more: the second closure call, the lookup, and the
-  number's slot; 58 on `dist_zipf`, whose closure is a slot kit).
-  Running the node's own closure as the step's op needs a step table
-  per kernel, which the closure tier's shared steps do not have; a step
-  op that runs a bound op inline costs every read with no late constant
-  1 or 2 instructions in the shared step loop, so neither is taken, and
-  a step loop of its own for programs that hold a late node, which
-  would remove the rest, is not built; a read with no late constant
-  costs what it did. A late list costs what its node's native form
-  costs (`reg_shuffle_bytes`, a `swizzle` over two loaded words, within
+  number's slot; 39 on `dist_zipf` and on a late `reg_shuffle_bytes`
+  mask, whose closures are slot kits). Running the node's own closure
+  as the step's op needs a step table per kernel, which the closure
+  tier's shared steps do not have; a step op that runs a bound op
+  inline costs every read with no late constant 1 or 2 instructions in
+  the shared step loop; and a step loop of its own for programs that
+  hold a late node, built and measured both behind the none-free
+  loop's one test and as a kernel type chosen when the kernel is built,
+  ran a late node in more instructions than the stand-in does and moved
+  reads with no late constant by up to 14
+  ([engines.md](../design/engines.md) §3.7). None is taken; a read with
+  no late constant costs what it did. A late list costs what its node's
+  native form costs (`reg_shuffle_bytes`, a `swizzle` over two loaded words, within
   4 of the literal's `shuffle` on native and 26 on pure native;
   `mixed_radix`, a radix per slot, within 5 on native), and on pure
   native a list extern costs its copy per cycle whether a late node
