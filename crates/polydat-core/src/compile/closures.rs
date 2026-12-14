@@ -19,9 +19,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{
-    CompiledSlotMaybeOp, CompiledSlotOp, CompiledU64Op, PortType, ScratchBuf, ScratchElem,
-};
+use crate::ast::{CompiledU64Op, PortType, ScratchBuf, ScratchElem};
 
 /// What a P2 kernel needs beyond its steps: each named output's port
 /// type for the typed reader, the externs, the provenance, and the
@@ -49,33 +47,105 @@ pub(crate) struct P2Extras {
     pub(crate) folds: crate::compile::fold::FoldSites,
 }
 
-/// A single evaluation step in the compiled kernel.
+/// The `u64` closure of a step.
+type U64Fn = dyn Fn(&[u64], &mut [u64]) + Send + Sync;
+/// The `u64` closure of a step that may answer `None`.
+type U64MaybeFn = dyn Fn(&[u64], &mut [u64]) -> bool + Send + Sync;
+/// The kit closure of a step.
+type SlotFn = dyn Fn(&[u64], &mut [u64], &mut [ScratchBuf]) + Send + Sync;
+/// The kit closure of a step that may answer `None`.
+type SlotMaybeFn = dyn Fn(&[u64], &mut [u64], &mut [ScratchBuf]) -> bool + Send + Sync;
+
+/// A closure that several step lists hold: the program's, and each list
+/// a kernel relinked for its constants fixed at initialization
+/// ([`LateLinks`]). It is called through the pointer it keeps, as a
+/// `Box` is, so a step runs it in the instructions it runs a boxed
+/// closure in, and the closure lives as long as any list holds it.
+#[repr(C)]
+pub(crate) struct Shared<F: ?Sized> {
+    /// The closure `keep` holds, as a step calls it.
+    call: std::ptr::NonNull<F>,
+    keep: std::sync::Arc<F>,
+}
+
+impl<F: ?Sized> Shared<F> {
+    /// `op`, shared.
+    pub(crate) fn new(op: Box<F>) -> Self {
+        let keep: std::sync::Arc<F> = std::sync::Arc::from(op);
+        Shared {
+            call: std::ptr::NonNull::from(&*keep),
+            keep,
+        }
+    }
+}
+
+impl<F: ?Sized> Clone for Shared<F> {
+    fn clone(&self) -> Self {
+        Shared {
+            call: self.call,
+            keep: std::sync::Arc::clone(&self.keep),
+        }
+    }
+}
+
+impl<F: ?Sized> std::ops::Deref for Shared<F> {
+    type Target = F;
+
+    #[inline(always)]
+    fn deref(&self) -> &F {
+        // SAFETY: `call` points at the value `keep` holds, which the
+        // `Arc` never moves and keeps alive as long as `self` is, and
+        // which nothing mutates.
+        unsafe { self.call.as_ref() }
+    }
+}
+
+// SAFETY: `Shared` is an `Arc<F>` with a pointer to its value beside it,
+// so it may cross and be shared between threads exactly where the
+// `Arc` may.
+unsafe impl<F: ?Sized + Send + Sync> Send for Shared<F> {}
+// SAFETY: as for `Send`.
+unsafe impl<F: ?Sized + Send + Sync> Sync for Shared<F> {}
+
 /// A compiled step's op: pure-scalar u64 closure, or a slot op
 /// with kernel-owned scratch for typed-slice ports
-/// (type_system_alignment.md §4, compiled_handles.md §3).
+/// (type_system_alignment.md §4, compiled_handles.md §3). Each closure
+/// is [`Shared`], so a list of steps relinked for a kernel's late
+/// constants holds the program's closures for every other step.
+#[derive(Clone)]
 pub(crate) enum StepOp {
-    U64(CompiledU64Op),
-    Slot(CompiledSlotOp),
+    U64(Shared<U64Fn>),
+    Slot(Shared<SlotFn>),
     /// A slot op that may answer `None` for present inputs: `false`
     /// when it does, which the step writes into the mask
     /// ([`crate::ast::SlotOp::MayAnswerNone`]).
-    Maybe(CompiledSlotMaybeOp),
+    Maybe(Shared<SlotMaybeFn>),
     /// A u64 op that may answer `None` for present inputs: `false` when
     /// it does, having written nothing
     /// ([`crate::ast::PolydatNode::compiled_u64_maybe`]). It takes no
     /// scratch, as [`StepOp::U64`] does not.
-    U64Maybe(crate::ast::CompiledU64MaybeOp),
+    U64Maybe(Shared<U64MaybeFn>),
     /// A slot copy (`identity`, the compiler's `__port_` passthrough),
     /// run inline: no closure call, no gather.
     Copy,
 }
 
 impl StepOp {
+    /// The step op of a node's `u64` closure.
+    pub(crate) fn u64(op: CompiledU64Op) -> Self {
+        StepOp::U64(Shared::new(op))
+    }
+
+    /// The step op of a node's `u64` closure that may answer `None`.
+    pub(crate) fn u64_maybe(op: crate::ast::CompiledU64MaybeOp) -> Self {
+        StepOp::U64Maybe(Shared::new(op))
+    }
+
     /// The step op of a kit's closure.
     pub(crate) fn of_kit(op: crate::ast::SlotOp) -> Self {
         match op {
-            crate::ast::SlotOp::Always(op) => StepOp::Slot(op),
-            crate::ast::SlotOp::MayAnswerNone(op) => StepOp::Maybe(op),
+            crate::ast::SlotOp::Always(op) => StepOp::Slot(Shared::<SlotFn>::new(op)),
+            crate::ast::SlotOp::MayAnswerNone(op) => StepOp::Maybe(Shared::<SlotMaybeFn>::new(op)),
         }
     }
 
@@ -84,11 +154,18 @@ impl StepOp {
         matches!(self, StepOp::Maybe(_) | StepOp::U64Maybe(_))
     }
 }
+
 /// One compiled step plus its slice of the scratch arena.
 pub(crate) struct P2Step {
     /// The node's name, for construction-time diagnostics.
     pub(crate) name: String,
     pub(crate) op: StepOp,
+    /// For the stand-in of a node whose state constants are fixed at
+    /// initialization (`library::late::LateNode`), the types of the
+    /// node's own wires, which its first input slots carry and the
+    /// node's number follows: what a kernel's initialization relinks
+    /// the step over ([`LateLinks`]). `None` for every other step.
+    pub(crate) late_own: Option<Vec<PortType>>,
     pub(crate) input_slots: Vec<usize>,
     pub(crate) output_slots: Vec<usize>,
     /// Scratch element declarations (consumed by build_core).
@@ -126,6 +203,7 @@ pub(crate) struct P2Step {
     pub(crate) side: bool,
 }
 
+#[derive(Clone)]
 struct CompiledStep {
     op: StepOp,
     input_slots: Vec<usize>,
@@ -157,6 +235,163 @@ struct CompiledStep {
     guarded: bool,
 }
 
+/// A step of the program that stands in for a node whose state
+/// constants are fixed at initialization, and that a kernel's
+/// initialization relinks ([`LateLinks`]).
+struct LateLink {
+    /// The step.
+    step: usize,
+    /// The slot the node's number is in, which initialization writes.
+    key_slot: usize,
+    /// The types of the node's own wires.
+    own_types: Vec<PortType>,
+    /// How many input slots the node's own wires take, before the
+    /// number's.
+    own_slots: usize,
+    /// The scratch the step keeps for the node's closure, after the
+    /// stand-in's binding entry where it keeps one: what the bound
+    /// node's own closure has to keep for the step to run it.
+    elems: Vec<ScratchElem>,
+    /// How many entries the stand-in's binding takes before them: 1
+    /// for a stand-in whose closure is a kit, 0 for a `u64` op.
+    skip: usize,
+}
+
+/// The program's steps for each tuple of nodes a kernel's late
+/// constants bound (engines.md §3.7), shared by every kernel of the
+/// program: a kernel's initialization relinks the steps it runs to the
+/// list for its nodes, in which each stand-in step whose node's own
+/// closure keeps the step's scratch runs that closure as its op, over
+/// the node's own wires, and every other step is the program's, its
+/// closure shared. The step loop runs a relinked list as it runs the
+/// program's: a late node costs what its literal costs.
+///
+/// A stand-in step that evaluates its node over typed values
+/// (`compile::none_path`: a node that takes a `None` input, or answers
+/// `None` on some outputs alone), or whose node's closure keeps another
+/// scratch layout than the step (a host node whose scratch depends on
+/// its constant), or says `None` where the stand-in's does not, keeps
+/// the stand-in, which finds the node by its number.
+struct LateLinks {
+    /// The program's own steps.
+    base: std::sync::Arc<[CompiledStep]>,
+    /// The stand-in steps a kernel may relink.
+    links: Box<[LateLink]>,
+    /// Per link and node number, the step relinked to that node, or
+    /// `None` where the step keeps the stand-in; made by the first
+    /// initialization that binds the number.
+    steps: std::sync::Mutex<HashMap<(usize, u64), Option<CompiledStep>>>,
+    /// The list for each tuple of numbers, one per link, kernels bound.
+    lists: std::sync::Mutex<HashMap<Box<[u64]>, Steps>>,
+}
+
+impl LateLinks {
+    /// The links of `steps`, the program's, from `late`, each step's
+    /// own wire types and scratch where it stands in for a late node;
+    /// `None` when no step may be relinked.
+    fn of(
+        steps: &std::sync::Arc<[CompiledStep]>,
+        late: Vec<Option<(Vec<PortType>, Vec<ScratchElem>)>>,
+    ) -> Option<Self> {
+        let links: Vec<LateLink> = late
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, late)| {
+                let (own_types, elems) = late?;
+                let step = &steps[i];
+                let own_slots: usize = own_types
+                    .iter()
+                    .map(crate::ast::SlotShape::slot_width)
+                    .sum();
+                if step.none_path.is_some() || matches!(step.op, StepOp::Copy) {
+                    return None;
+                }
+                let key_slot = *step.input_slots.get(own_slots)?;
+                let skip = usize::from(elems.first() == Some(&ScratchElem::Late));
+                Some(LateLink {
+                    step: i,
+                    key_slot,
+                    own_types,
+                    own_slots,
+                    elems: elems[skip..].to_vec(),
+                    skip,
+                })
+            })
+            .collect();
+        (!links.is_empty()).then(|| LateLinks {
+            base: std::sync::Arc::clone(steps),
+            links: links.into(),
+            steps: std::sync::Mutex::new(HashMap::new()),
+            lists: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Make link `k`'s step relinked to `node`, numbered `id`, on the
+    /// first ask for them: `node`'s own op, as the program of its
+    /// literal builds it (`assembly::node_step_op`), over the node's own
+    /// wires and the step's scratch after the binding entry; nothing
+    /// where the step keeps the stand-in.
+    fn relink(&self, k: usize, id: u64, node: &dyn crate::ast::PolydatNode) {
+        let mut steps = self
+            .steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        steps.entry((k, id)).or_insert_with(|| {
+            let link = &self.links[k];
+            let stand_in = &self.base[link.step];
+            let (op, elems) = crate::compile::assembly::node_step_op(node, &link.own_types)?;
+            if matches!(op, StepOp::Copy)
+                || elems != link.elems
+                || op.says_none() != stand_in.op.says_none()
+            {
+                return None;
+            }
+            let mut step = stand_in.clone();
+            step.op = op;
+            step.input_slots.truncate(link.own_slots);
+            step.scratch_range.0 += link.skip;
+            Some(step)
+        });
+    }
+
+    /// The steps for `ids`, the number each link's node holds
+    /// ([`UNSET`](crate::library::late::UNSET) for one not bound): the
+    /// program's own where no link is relinked.
+    fn list(&self, ids: &[u64]) -> std::sync::Arc<[CompiledStep]> {
+        let mut lists = self
+            .lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = lists.get(ids) {
+            return std::sync::Arc::clone(list);
+        }
+        let steps = self
+            .steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let relinked: Vec<(usize, &CompiledStep)> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &id)| Some((self.links[k].step, steps.get(&(k, id))?.as_ref()?)))
+            .collect();
+        let list: std::sync::Arc<[CompiledStep]> = if relinked.is_empty() {
+            std::sync::Arc::clone(&self.base)
+        } else {
+            let mut list = self.base.to_vec();
+            for (i, step) in relinked {
+                list[i] = step.clone();
+            }
+            list.into()
+        };
+        drop(steps);
+        lists.insert(ids.into(), std::sync::Arc::clone(&list));
+        list
+    }
+}
+
+/// A list of steps, shared by the kernels that run it.
+type Steps = std::sync::Arc<[CompiledStep]>;
+
 /// An output resolved for pulls by index: its slot, its type, its cone
 /// order, and whether any step of that order can fail.
 type ResolvedOutput = (
@@ -183,6 +418,9 @@ struct KernelCore {
     engine: crate::compile::select::Engine,
     buffer: crate::kernel::lines::Lines<u64>,
     coord_count: usize,
+    /// The steps the kernel runs: the program's, or the list its
+    /// initialization relinked for the nodes its late constants bound
+    /// ([`LateLinks`]).
     steps: std::sync::Arc<[CompiledStep]>,
     output_map: HashMap<String, usize>,
     gather_buf: crate::kernel::lines::Lines<u64>,
@@ -291,6 +529,14 @@ struct KernelCore {
     /// The compile-constant steps whose node answered `None` when the
     /// build folded them, which `answered` holds for the kernel's life.
     folded_answered: std::sync::Arc<[usize]>,
+    /// The program's stand-in steps a kernel's initialization relinks,
+    /// shared by every kernel of the program; `None` for a program with
+    /// none.
+    late: Option<std::sync::Arc<LateLinks>>,
+    /// Per link of `late`, the number of the node the kernel's
+    /// initialization bound it to
+    /// ([`UNSET`](crate::library::late::UNSET) until one does).
+    late_ids: Box<[u64]>,
 }
 
 impl Clone for KernelCore {
@@ -334,6 +580,8 @@ impl Clone for KernelCore {
             kept_none: self.kept_none.clone(),
             folded_none: self.folded_none.clone(),
             folded_answered: self.folded_answered.clone(),
+            late: self.late.clone(),
+            late_ids: self.late_ids.clone(),
         };
         core.republish_refs();
         core
@@ -361,10 +609,57 @@ impl KernelCore {
     /// can fail does not change.
     fn none_presence_changed(&mut self) {}
 
-    /// The program's identity: the step list, which every kernel created
-    /// from the program and every fork shares, and no other program has.
+    /// The program's identity: its step list, which every kernel created
+    /// from the program and every fork shares, and no other program has,
+    /// whichever list a kernel's initialization relinked it to.
     fn program_identity(&self) -> usize {
-        std::sync::Arc::as_ptr(&self.steps) as *const () as usize
+        let steps = self.late.as_ref().map_or(&self.steps, |late| &late.base);
+        std::sync::Arc::as_ptr(steps) as *const () as usize
+    }
+
+    /// Relink the steps that stand in for the late node whose number is
+    /// the first of `slots` (each `(input, word)` its initialization
+    /// wrote) to `node`, the node of that number ([`LateLinks`]): the
+    /// kernel runs the list for the nodes its late constants bound from
+    /// here on. `true` when the list changed.
+    fn relink(
+        &mut self,
+        slots: &[(usize, u64)],
+        node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
+    ) -> bool {
+        let Some(late) = &self.late else {
+            return false;
+        };
+        let Some((key_slot, id)) = slots
+            .first()
+            .and_then(|&(input, id)| Some((self.externs.input_slot(input)?, id)))
+        else {
+            return false;
+        };
+        let mut changed = false;
+        for (k, link) in late.links.iter().enumerate() {
+            if link.key_slot == key_slot {
+                late.relink(k, id, node.as_ref());
+                changed |= std::mem::replace(&mut self.late_ids[k], id) != id;
+            }
+        }
+        if changed {
+            self.steps = late.list(&self.late_ids);
+        }
+        changed
+    }
+
+    /// Run the program's own steps again, no node bound: what a kernel
+    /// created from the program starts with. `true` when the list
+    /// changed.
+    fn unlink(&mut self) -> bool {
+        let Some(late) = &self.late else {
+            return false;
+        };
+        self.late_ids.fill(crate::library::late::UNSET);
+        let changed = !std::sync::Arc::ptr_eq(&self.steps, &late.base);
+        self.steps = std::sync::Arc::clone(&late.base);
+        changed
     }
 
     /// The program node the step now running belongs to, for the
@@ -603,6 +898,10 @@ fn build_core(
     let mut scratch: Vec<ScratchBuf> = Vec::new();
     let mut ref_scratch: Vec<(usize, usize)> = Vec::new();
     let mut compiled_steps: Vec<CompiledStep> = Vec::with_capacity(steps.len());
+    let late: Vec<Option<(Vec<PortType>, Vec<ScratchElem>)>> = steps
+        .iter()
+        .map(|s| s.late_own.clone().map(|own| (own, s.scratch.clone())))
+        .collect();
     for (node, step) in steps.into_iter().enumerate() {
         compiled_steps.push({
             let start = scratch.len();
@@ -750,6 +1049,8 @@ fn build_core(
         kept_none: Vec::new().into(),
         folded_none: Vec::new().into(),
         folded_answered: Vec::new().into(),
+        late: None,
+        late_ids: Box::default(),
     };
     core.publish_scratch_refs();
     // The compile-constant fold of the runtime model, on this engine:
@@ -811,6 +1112,10 @@ fn build_core(
     if core.steps.iter().all(|s| s.none_path.is_none()) {
         core.nodes = std::sync::Arc::new(Vec::new());
     }
+    if let Some(links) = LateLinks::of(&core.steps, late) {
+        core.late_ids = vec![crate::library::late::UNSET; links.links.len()].into();
+        core.late = Some(std::sync::Arc::new(links));
+    }
     core.drive.stale = true;
     Ok(core)
 }
@@ -860,6 +1165,25 @@ macro_rules! closure_writes {
             let slot = self.core.set_extern_at(index, value)?;
             self.mark_input_changed(slot);
             Ok(())
+        }
+
+        /// Relink the steps that stand in for the late node of `slots`'s
+        /// number to `node` (`KernelCore::relink`).
+        fn relink_late(
+            &mut self,
+            slots: &[(usize, u64)],
+            node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
+        ) {
+            if self.core.relink(slots, node) {
+                self.steps_changed();
+            }
+        }
+
+        /// Run the program's own steps again (`KernelCore::unlink`).
+        fn unlink_late(&mut self) {
+            if self.core.unlink() {
+                self.steps_changed();
+            }
         }
 
         /// Every step downstream of a coordinate reruns at the next
@@ -971,6 +1295,12 @@ impl CompiledKernelRaw {
     /// every step of a cone once per round regardless.
     fn mark_input_changed(&mut self, slot: usize) {
         self.core.dirty_input(slot);
+    }
+
+    /// The kernel runs another list of steps: the rounds are made from
+    /// it again, by the next rounds.
+    fn steps_changed(&mut self) {
+        self.round_steps = None;
     }
 
     /// The `Kernel` trait put a coordinate. This kernel keeps no
@@ -1184,6 +1514,10 @@ pub struct CompiledKernelPush {
 }
 
 impl CompiledKernelPush {
+    /// The kernel runs another list of steps: nothing of this mode is
+    /// made from them.
+    fn steps_changed(&mut self) {}
+
     pub(crate) fn new(
         coord_count: usize,
         total_slots: usize,
@@ -1269,6 +1603,10 @@ pub struct CompiledKernelPull {
 }
 
 impl CompiledKernelPull {
+    /// The kernel runs another list of steps: nothing of this mode is
+    /// made from them.
+    fn steps_changed(&mut self) {}
+
     pub(crate) fn new(
         coord_count: usize,
         total_slots: usize,
@@ -1382,6 +1720,10 @@ pub struct CompiledKernelPushPull {
 }
 
 impl CompiledKernelPushPull {
+    /// The kernel runs another list of steps: nothing of this mode is
+    /// made from them.
+    fn steps_changed(&mut self) {}
+
     pub(crate) fn new(
         coord_count: usize,
         total_slots: usize,

@@ -1287,27 +1287,57 @@ is: one program image serves every value, on every engine.
   program was typed with starts and how many constants it has, and
   each kernel's list takes their place, whatever its length; the
   node's output ports are then checked against the program's.
-- Each kernel state holds the node it runs in the stand-in's binding
-  entry (`ScratchElem::Late`, `ScratchBuf::Late(LateBinding)`), which
-  the stand-in reaches through one pointer.
-  - On the interpreter, initialization binds the node into the entry,
-    with scratch of its own, and an evaluation gathers only the node's
-    own wires: the number's slot and the constants' slots are never
-    read as values. A fork runs the node its kernel bound.
-  - On the closure tier, and wherever native code calls the
-    stand-in's closure, nothing of the state's is read for a node whose
-    closure keeps the step's scratch: the stand-in's closure (a `u64`
-    op where the template has one, so a closure-tier step runs it as it
-    runs any `u64` op) finds the node's own closure by the number in
-    its slot in a table the program keeps (`ByNumber`: numbers below 16
-    with one comparison and one load, written once each and read
-    without a lock), and calls it. The first run of a number anywhere
-    in the program makes its entry. A node whose closure is a kit keeps
-    in that table the kit's own closure, which the stand-in's calls
-    over the step's scratch after the binding entry with nothing
-    between them; a kit that always writes a value over one or two
-    slots of its own is the call the stand-in's ends in, over a slice
-    whose length is known when it is compiled.
+- On the closure tier a kernel's initialization relinks it to the node
+  built for its values, so a late node runs in what its literal runs in.
+  - Each kernel reads its steps through a list of its own
+    (`KernelCore::steps`), the program's for a program with no late
+    node, as it always was: the step loop is the one every program runs
+    and costs a program with no late node nothing. A program that holds
+    one keeps, beside its steps, the stand-in steps a kernel may relink
+    and the list for each tuple of node numbers a kernel has bound
+    (`LateLinks`, shared by every kernel of the program, each list made
+    once). In that list each stand-in step runs the bound node's own op,
+    as the program of its literal builds it (`assembly::node_step_op`),
+    over the node's own wires and the step's scratch after the stand-in's
+    binding entry, and reads neither the number nor a constant's slot;
+    every other step is the program's, its closure shared (each `StepOp`
+    closure is held in an `Arc` and called through a pointer beside it,
+    in the instructions a `Box` is called in).
+  - Initialized again, the kernel is relinked again. A fork shares the
+    list and holds scratch of its own, whose pairs it republishes (axiom
+    S3), as for a program with no late node. A kernel created from the
+    program (`KernelProgram::create_uninitialized`, which resets it to
+    the program) runs the program's own steps until its own
+    initialization relinks it, and `reset_inputs`, which leaves a
+    const's slot as it is, leaves the list too. A raw kernel's rounds
+    are made again from the list it runs.
+  - A stand-in step is not relinked, and runs the stand-in's closure
+    (below), where it evaluates its node over typed values
+    (`compile::none_path`: a node that takes a `None` input itself, or
+    one that may answer `None` on some outputs alone, below), where the
+    node's closure keeps another scratch layout than the step, or can
+    say `None` where the stand-in's cannot, and wherever native code
+    calls the stand-in's closure.
+- Each kernel state of the interpreter holds the node it runs in the
+  stand-in's binding entry (`ScratchElem::Late`,
+  `ScratchBuf::Late(LateBinding)`), which the stand-in reaches through
+  one pointer. Initialization binds the node into the entry, with
+  scratch of its own, and an evaluation gathers only the node's own
+  wires: the number's slot and the constants' slots are never read as
+  values. A fork runs the node its kernel bound.
+- A stand-in that is not relinked finds the node's own closure by the
+  number in its slot in a table the program keeps (`ByNumber`: numbers
+  below 16 with one comparison and one load, written once each and read
+  without a lock), and calls it; nothing of the state's is read for a
+  node whose closure keeps the step's scratch. The stand-in's closure is
+  a `u64` op where the template has one, so a closure-tier step runs it
+  as it runs any `u64` op. The first run of a number anywhere in the
+  program makes its entry. A node whose closure is a kit keeps in that
+  table the kit's own closure, which the stand-in's calls over the
+  step's scratch after the binding entry with nothing between them; a
+  kit that always writes a value over one or two slots of its own is
+  the call the stand-in's ends in, over a slice whose length is known
+  when it is compiled.
   - A node whose closure keeps another scratch layout than the node the
     program was typed with (a host node whose scratch depends on its
     constant) keeps entries of the state's own in the binding entry,
@@ -1315,26 +1345,30 @@ is: one program image serves every value, on every engine.
     the call and gives them back. The storage every output pair names
     is then the step's, which the engine owns, so a fork publishes its
     pairs into its own copies (axiom S3) before any step runs again.
-  - Four other closure-tier forms were built and measured. A step kind
-    of its own, bound into each kernel at initialization, held the
-    kernel's bindings in the step loop, which cost every closure-tier
-    read of several steps about nine instructions a step. A step op of
-    its own that runs the bound op inline, the binding still in the
-    scratch entry, ran a late node in 12 fewer instructions, but its arm
-    in the shared step loop cost reads with no late constant 1 or 2
-    instructions (`dist_zipf(unit_interval(hash(cycle)), 1000, 1.1)`,
+- Before relinking, the closure tier ran every late node through the
+  stand-in's closure, about 31 instructions per cycle more than the
+  literal: the second closure call, the lookup and the number's slot.
+  Five other forms were built and measured; each but the last kept a
+  choice by the number in the per-cycle path.
+  - A step kind of its own, bound into each kernel at initialization,
+    held the kernel's bindings in the step loop, which cost every
+    closure-tier read of several steps about nine instructions a step.
+    A step op of its own that runs the bound op inline, the binding
+    still in the scratch entry, ran a late node in 12 fewer
+    instructions, but its arm in the shared step loop cost reads with
+    no late constant 1 or 2 instructions
+    (`dist_zipf(unit_interval(hash(cycle)), 1000, 1.1)`,
     `clamp_f64(to_f64(cycle), 0.0, 1000.0)`). Giving the stand-in the
     node's own wire count as a constant of its type, so the slice it
     hands the node's closure has a length known when it is compiled,
-    saves 2 of its instructions; the rest are the second closure call,
-    the lookup and the number's slot.
-  - The last two were step loops used only by programs that hold a late
-    node, each state binding the node's own closure for the number its
-    slot holds and the loop calling it in place of the stand-in's,
-    after comparing the number with the bound one. Taken behind the
-    none-free loop's one test (the flag that sends a step answering
-    over typed values under the mask), that loop is a function of its
-    own, whose entry and setup cost more than the call it saves: a late
+    saves 2 of its instructions.
+  - Two were step loops used only by programs that hold a late node,
+    each state binding the node's own closure for the number its slot
+    holds and the loop calling it in place of the stand-in's, after
+    comparing the number with the bound one. Taken behind the none-free
+    loop's one test (the flag that sends a step answering over typed
+    values under the mask), that loop is a function of its own, whose
+    entry and setup cost more than the call it saves: a late
     `hash_range` read 453 to 479 instructions per cycle, as the loop's
     dispatch was placed, against 397 with the stand-in (the literal
     366), and reads with no late constant moved by up to 6, or by -72
@@ -1348,20 +1382,35 @@ is: one program image serves every value, on every engine.
     `reg_shuffle_bytes` 1,360 against 1,275), and the type split moved
     reads with no late constant by -2 to +12 (`mixed_radix(cycle, 7,
     0)` 787 against 775) even where no kernel of the late type was
-    built. Neither reaches what the literal costs, so neither is taken:
-    the stand-in's closure stays, and a read with no late constant
-    runs exactly the loop it ran.
-  - A node that may answer `None` on some outputs alone
-    (`stability_profile`'s `settled_scale`), whose kit cannot say so,
-    keeps that kit: the stand-in's kit says `None` only where the
-    template's does, so the node runs where its literal runs (a closure
-    step, `NotNative::AnswersNone`, §3.3), never in native code whose
-    kit fails on that `None`. The step's typed evaluation then runs the
-    stand-in's members kit (`compiled_slot_members`), which finds the
-    node's own members kit by the number as its kit does and runs it
-    over the step's scratch, or over scratch of the state's own for a
-    node whose members kit keeps another layout (shared with its kit,
-    whose layout a node declares the same).
+    built. Neither reached what the literal costs.
+  - The last relinked the interpreter as the closure tier is relinked:
+    each state read its nodes through a table of its own, the program's
+    nodes as pointers, whose stand-in entry initialization pointed at
+    the node built for the state's values (and, for a native cone that
+    holds a late node, at the cone with the words of its late boundary
+    inputs bound in, its plain evaluation where its code runs bare). A
+    late interpreted node then ran in what its literal runs in (shuffle
+    445 against 471 before, the literal 445), and a cone holding one in
+    10 to 31 more than its literal, against 30 to 42. But the table is
+    read where the program's nodes were, for every program: the perf
+    guard's interpreter rungs, which hold no late node, rose by 4 to 10
+    instructions per cycle (ladder 1,876 to 1,882 against 1,872,
+    conversions 1,723 to 1,727 against 1,717) in each of the layouts
+    built (the table in an `Arc` or a `Box`, read once or at each use),
+    and the single-node programs above by none. So it is not taken,
+    and the interpreter keeps the binding entry.
+- A node that may answer `None` on some outputs alone
+  (`stability_profile`'s `settled_scale`), whose kit cannot say so,
+  keeps that kit: the stand-in's kit says `None` only where the
+  template's does, so the node runs where its literal runs (a closure
+  step, `NotNative::AnswersNone`, §3.3), never in native code whose kit
+  fails on that `None`. The step's typed evaluation then runs the
+  stand-in's members kit (`compiled_slot_members`), which finds the
+  node's own members kit by the number as its kit does and runs it over
+  the step's scratch, or over scratch of the state's own for a node
+  whose members kit keeps another layout (shared with its kit, whose
+  layout a node declares the same). Such a step keeps the stand-in
+  (above).
 - Native code runs the node's own lowering with each constant read
   from its slot (`JitOp::Late`, the step's last input slots, whatever
   the node's own wires span): one load where it would bake an
@@ -1397,26 +1446,36 @@ is: one program image serves every value, on every engine.
   bound them, and on a buffer new to the state. A node whose lowering
   takes no slot form joins a cone through its closure, which reads the
   number from the cone's slot.
-- Per cycle (`polydat perf`, `instructions:u`), against the literal:
-  `shuffle`, `cycle_walk`, `hash_range` and `div(cycle, k)` cost about
-  26 more on the interpreter and 31 more on the closure tier;
-  `dist_zipf` 30 and 39, and `clamp_f64(to_f64(cycle), …)` 31 and 31,
-  each in a native cone on the interpreter. On the interpreter the 26
-  are the stand-in's own evaluation, which hands the evaluation to the
-  node its initialization bound: the second dispatch, and its look into
-  the binding entry. Native and pure native stay within 3 of the
-  literal. A late `reg_shuffle_bytes` mask costs 4 more on native, none
-  on pure native and 39 on the closure tier, and a late `mixed_radix`
-  list 5 more on native, 4 on pure native and 35 on the interpreter. A
-  list extern costs pure native nothing per cycle that no step reads it
-  in: its port forwards the extern's pair (compiled_handles.md §3), so
-  the code holds no helper call for it and runs bare. Through the
-  baseline of 0.15.0 the port copied the list through a helper, so the
-  whole program ran under the catch, and a program that only declared
-  the extern and a const over it cost 131 more than the literal (447
-  against 316 on the three-radix `mixed_radix`, now 314).
-  `stability_profile` with a late `margin` costs 26, 83, 77 and 52 more
-  over a 32-sample window at four scales.
+- Per cycle (`polydat perf`, `instructions:u`, release build), against
+  the literal, over `const k := e` and `extern e`, on the interpreter,
+  the closure tier, native and pure native: `shuffle(cycle, size: k)`
+  470, 371, 460 and 426 (the literal 444, 371, 459, 426), `cycle_walk`
+  541, 447, 548, 511 (515, 447, 545, 510), `hash_range` 455, 355, 343,
+  296 (429, 355, 345, 296), `div(cycle, k)` 444, 345, 330, 281 (418,
+  345, 332, 285). The closure tier runs each in what the literal does
+  (29 to 31 more before relinking); on the interpreter the 26 are the
+  stand-in's own evaluation, which hands the evaluation to the node its
+  initialization bound: the second dispatch, and its look into the
+  binding entry. `dist_zipf(unit_interval(hash(cycle)), k, 1.1)` 873,
+  625, 493, 462 (843, 625, 491, 463), and `clamp_f64(to_f64(cycle),
+  0.0, k)` 662, 452, 345, 296 (631, 452, 346, 297), each in a native
+  cone on the interpreter. A late `reg_shuffle_bytes` mask costs 4 more
+  on native, none on pure native and the closure tier (1,139), and 26
+  on the interpreter, and a late three-radix `mixed_radix` list 12 more
+  on native, 11 on pure native, none on the closure tier (826) and 42
+  on the interpreter. A list extern costs pure native nothing per cycle
+  that no step reads it in: its port forwards the extern's pair
+  (compiled_handles.md §3), so the code holds no helper call for it and
+  runs bare. Through the baseline of 0.15.0 the port copied the list
+  through a helper, so the whole program ran under the catch, and a
+  program that only declared the extern and a const over it cost 131
+  more than the literal (447 against 316 on the three-radix
+  `mixed_radix`, now 314). `stability_profile` with a late `margin`,
+  over a 32-sample window at four scales, costs 26, 83, 77 and 48 more
+  (19,032, 15,156, 15,133, 14,506 against 19,006, 15,073, 15,056,
+  14,458): its closure step keeps the stand-in. A read with no late
+  constant runs in what it ran or fewer: `hash(cycle)` 424, 350, 342,
+  293 against 425, 352, 344, 294 before relinking.
 - The slots a late node's initialization writes are inputs only
   initialization writes, as a const's slot is: they cost a read
   nothing, and `Provenance::Auto` does not count them (§5).

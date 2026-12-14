@@ -2063,11 +2063,13 @@ fn ref_copy_or_slot(
 // ── The engine-independent surface (engines.md §3.5) ──────
 
 impl HybridKernelRaw {
+    crate::compile::no_late_links!();
     /// Nothing to mark: every run evaluates everything.
     fn mark_all_dirty(&mut self) {}
 }
 
 impl HybridKernelPull {
+    crate::compile::no_late_links!();
     /// The next guarded evaluation runs whatever the mask says.
     fn mark_all_dirty(&mut self) {
         self.force_run = true;
@@ -2075,6 +2077,7 @@ impl HybridKernelPull {
 }
 
 impl HybridKernelPushPull {
+    crate::compile::no_late_links!();
     /// The next guarded evaluation runs whatever the mask says; the
     /// caller marks the steps not current (`HybridCore::invalidate_all`).
     fn mark_all_dirty(&mut self) {

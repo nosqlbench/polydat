@@ -60,6 +60,7 @@ enum Home {
 }
 
 /// The evaluation of one node over typed values from slots.
+#[derive(Clone)]
 pub(crate) struct NonePath {
     /// The node, as an index into the kernel's node table.
     node: usize,
@@ -71,7 +72,7 @@ pub(crate) struct NonePath {
     outputs: Vec<(usize, PortType, Home)>,
     /// The node's kit that answers `None` output by output, which runs
     /// in place of its `eval` when every input has a value.
-    members: Option<Members>,
+    members: Option<std::sync::Arc<Members>>,
 }
 
 /// A node's kit that answers `None` on some outputs alone
@@ -178,7 +179,7 @@ impl NonePath {
             node: index,
             inputs,
             outputs,
-            members,
+            members: members.map(std::sync::Arc::new),
         })
     }
 

@@ -714,7 +714,7 @@ pub(crate) fn widened_reads_of(
 /// for every other shape (type_system_alignment.md §4,
 /// compiled_handles.md §3), else `None` → typed-eval
 /// fallback. `wire_types` is the type of each wire input.
-fn node_step_op(
+pub(crate) fn node_step_op(
     node: &dyn crate::ast::PolydatNode,
     wire_types: &[PortType],
 ) -> Option<(
@@ -768,17 +768,17 @@ fn node_step_op(
     }
     if meta.name == "has_value" && meta.outs.len() == 1 {
         return Some((
-            crate::compile::closures::StepOp::U64(Box::new(|_: &[u64], out: &mut [u64]| {
+            crate::compile::closures::StepOp::u64(Box::new(|_: &[u64], out: &mut [u64]| {
                 out[0] = 1;
             })),
             Vec::new(),
         ));
     }
     if let Some(op) = node.compiled_u64() {
-        return Some((crate::compile::closures::StepOp::U64(op), Vec::new()));
+        return Some((crate::compile::closures::StepOp::u64(op), Vec::new()));
     }
     if let Some(op) = node.compiled_u64_maybe() {
-        return Some((crate::compile::closures::StepOp::U64Maybe(op), Vec::new()));
+        return Some((crate::compile::closures::StepOp::u64_maybe(op), Vec::new()));
     }
     node.compiled_slot(
         wire_types,
@@ -2114,9 +2114,18 @@ impl PolydatAssembler {
             // A node whose closure cannot say `None` is evaluated over
             // typed values to answer one.
             let typed = takes_none || (answers_none && !op.says_none());
+            // A stand-in for a node whose constants are fixed at
+            // initialization: the types of the node's own wires, which
+            // a kernel's initialization relinks the step's op over.
+            let late_own = node.late_template().map(|(_, base)| {
+                let mut types = wire_types_of(resolved, node_idx);
+                types.truncate(base.saturating_sub(1));
+                types
+            });
             steps.push(crate::compile::closures::P2Step {
                 name: resolved.nodes[node_idx].meta().name.clone(),
                 op,
+                late_own,
                 input_slots: layout.input_slots(resolved, node_idx),
                 output_slots: layout.output_slots(resolved, node_idx),
                 ref_output_starts: layout.ref_output_starts(resolved, node_idx),

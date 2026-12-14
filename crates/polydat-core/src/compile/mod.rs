@@ -1768,6 +1768,18 @@ macro_rules! impl_kernel_trait {
             ) {
                 self.core.externs.set_late_state(late);
             }
+            /// The steps that run the late node of the slots' number run
+            /// the node's own closure from here on, where the engine
+            /// relinks its steps (engines.md §3.7); the engine reads the
+            /// number from its slot otherwise.
+            fn bind_late(
+                &mut self,
+                _: crate::kernel::Seal,
+                slots: &[(usize, u64)],
+                node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
+            ) {
+                self.relink_late(slots, node);
+            }
             /// A compiled kernel keeps the traversals; each carries the
             /// comprehension its producer resolved to at compile time.
             fn set_traversals(
@@ -1831,6 +1843,10 @@ macro_rules! impl_kernel_trait {
                 self.core.drive.coords.clear();
                 self.core.drive.put = false;
                 self.core.externs.reset_to_program(&mut self.core.buffer);
+                // The steps are the program's again: a created kernel
+                // runs no node a late constant's initialization bound
+                // until its own initialization binds one.
+                self.unlink_late();
                 // The `None` mask, where the engine keeps one, is the
                 // externs' as they now stand, not the one cloned from
                 // the kernel that became the program.
@@ -1845,6 +1861,26 @@ macro_rules! impl_kernel_trait {
     };
 }
 pub(crate) use impl_kernel_trait;
+
+/// The late-node relinking of an engine whose steps read a late node's
+/// number from its slot (engines.md §3.7): nothing to relink or undo.
+macro_rules! no_late_links {
+    () => {
+        /// Nothing to relink: the engine reads the number from its slot.
+        #[inline]
+        fn relink_late(
+            &mut self,
+            _slots: &[(usize, u64)],
+            _node: &std::sync::Arc<dyn crate::ast::PolydatNode>,
+        ) {
+        }
+
+        /// Nothing to undo.
+        #[inline]
+        fn unlink_late(&mut self) {}
+    };
+}
+pub(crate) use no_late_links;
 
 /// The bookkeeping every compiled engine keeps, whatever its steps
 /// are: the evaluation round and what ran in it, the clean flags and

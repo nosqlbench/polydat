@@ -1867,6 +1867,7 @@ pub struct JitKernelRaw {
 }
 
 impl JitKernelRaw {
+    crate::compile::no_late_links!();
     /// A pull through the `Kernel` trait: a pending write begins a
     /// round, then the output's cone runs.
     fn pull_slot(&mut self, slot: usize, ty: crate::ast::PortType) -> crate::ast::Value {
@@ -2186,6 +2187,7 @@ pub struct JitKernelPushPull {
 }
 
 impl JitKernelPushPull {
+    crate::compile::no_late_links!();
     /// Put coordinate `i`: the register takes `c` and its dependents
     /// are not current, whatever value it held.
     #[inline]

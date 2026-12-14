@@ -28,13 +28,16 @@
 //!   node's own, the number's slot, then the native constants' slots.
 //!   The interpreter binds the node it runs into the stand-in's binding
 //!   entry ([`ScratchElem::Late`], [`LateBound`]) when the kernel is
-//!   initialized and gathers only the node's own wires. The stand-in's
-//!   closure finds the node's own closure by the number in a table the
-//!   program keeps ([`ByNumber`]) and keeps nothing of the state's, but
-//!   for a node whose closure keeps scratch of another layout than the
-//!   step's ([`OwnScratch`]). Native code reads each constant from its
-//!   slot where it bakes an immediate for a value known at build
-//!   (`JitOp::Late`).
+//!   initialized and gathers only the node's own wires. The closure
+//!   tier's initialization relinks the kernel to a list of steps in
+//!   which the stand-in's step runs the node's own op
+//!   (`compile::closures::LateLinks`, engines.md §3.7). Where a step is
+//!   not relinked, the stand-in's closure finds the node's own closure by
+//!   the number in a table the program keeps ([`ByNumber`]) and keeps
+//!   nothing of the state's, but for a node whose closure keeps scratch
+//!   of another layout than the step's ([`OwnScratch`]). Native code
+//!   reads each constant from its slot where it bakes an immediate for a
+//!   value known at build (`JitOp::Late`).
 //! - The stand-in's kit says `None` where the template's does, and its
 //!   members kit (`PolydatNode::compiled_slot_members`, `MembersSite`)
 //!   finds the node's own by the number, so a node that answers `None`

@@ -2244,8 +2244,10 @@ pub(crate) mod internals {
         /// engine that never reads those slots per evaluation (the
         /// interpreter) keeps in a binding entry of the node, or of the
         /// native cone that holds it, so an evaluation reads neither the
-        /// number nor the constants as values. An engine that reads
-        /// them from its slots binds nothing here.
+        /// number nor the constants as values; the closure tier
+        /// relinks the kernel to steps that run `node`'s own op
+        /// (engines.md §3.7). An engine that reads them from its slots
+        /// binds nothing here.
         fn bind_late(
             &mut self,
             _: Seal,

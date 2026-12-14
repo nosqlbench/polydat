@@ -134,6 +134,118 @@ fn initializing_again_after_the_extern_changes_sets_the_new_state() {
     }
 }
 
+/// A kernel's initialization relinks it to the node built for its value
+/// (engines.md §3.7), and what it relinked holds through the kernel's
+/// life on every engine and in every provenance mode: initialized again
+/// with each of several values, it answers as each value's literal; a
+/// fork answers as its kernel did after the kernel is dropped, and goes
+/// on doing so after `reset_inputs`, which leaves a const as it is, until
+/// it is initialized again, when it takes the reset extern's default; and
+/// a kernel created from the program runs the program's node for its own
+/// value, whatever the kernels before it were relinked to. The nodes are
+/// a `u64` op (`shuffle`), a slot kit with scratch (`dist_zipf`), a native
+/// cone on the interpreter (`clamp_f64` over `to_f64`) and a list
+/// (`mixed_radix`).
+#[test]
+fn a_relinked_kernel_holds_its_node_through_reinit_forks_and_reset() {
+    type Literal = fn(u64) -> String;
+    type Written = fn(u64) -> Value;
+    let radixes = |n: u64| Value::VecU64(polydat::ast::SliceArc::from_vec(vec![7, n]));
+    let cases: [(&str, Literal, &str, Written, [u64; 3]); 4] = [
+        (
+            EXTERN_LENGTH,
+            literal,
+            "length",
+            Value::U64,
+            [1000, 4096, 17],
+        ),
+        (
+            "input cycle: u64\nextern length: u64 = 1000\nconst n := length\n\
+             lfsr := dist_zipf(unit_interval(hash(cycle)), n, 1.1)\n",
+            |n| {
+                format!(
+                    "input cycle: u64\nlfsr := dist_zipf(unit_interval(hash(cycle)), {n}, 1.1)\n"
+                )
+            },
+            "length",
+            Value::U64,
+            [1000, 4096, 17],
+        ),
+        (
+            "input cycle: u64\nextern top: f64 = 1000.0\nconst t := top\n\
+             lfsr := clamp_f64(to_f64(cycle * 7), 0.0, t)\n",
+            |n| format!("input cycle: u64\nlfsr := clamp_f64(to_f64(cycle * 7), 0.0, {n}.0)\n"),
+            "top",
+            |n| Value::F64(n as f64),
+            [1000, 300, 17],
+        ),
+        (
+            "input cycle: u64\nextern v: vec_u64 = [7, 1000]\nconst l := v\n\
+             (a, b) := mixed_radix(cycle, l)\nlfsr := a * 100000 + b\n",
+            |n| {
+                format!(
+                    "input cycle: u64\n(a, b) := mixed_radix(cycle, 7, {n})\n\
+                     lfsr := a * 100000 + b\n"
+                )
+            },
+            "v",
+            radixes,
+            [1000, 0, 17],
+        ),
+    ];
+    for (source, literal, name, written, [default, first, second]) in cases {
+        for engine in every_engine() {
+            let options = options(engine);
+            let want = |n: u64| {
+                let mut kernel = build(&literal(n), &options);
+                trace(kernel.as_mut(), "lfsr", 0..200)
+            };
+            let program = build(source, &options).into_program();
+            let mut kernel = program.clone().create_uninitialized();
+            kernel.set_input(name, written(first)).expect("an extern");
+            kernel.init().expect("initializes");
+            assert_eq!(
+                trace(kernel.as_mut(), "lfsr", 0..200),
+                want(first),
+                "{engine}: {first}\n{source}"
+            );
+            kernel.set_input(name, written(second)).unwrap();
+            kernel.init().expect("initializes again");
+            assert_eq!(
+                trace(kernel.as_mut(), "lfsr", 0..200),
+                want(second),
+                "{engine}: initialized again with {second}\n{source}"
+            );
+            let mut fork = kernel.fork();
+            drop(kernel);
+            assert_eq!(
+                trace(fork.as_mut(), "lfsr", 0..200),
+                want(second),
+                "{engine}: the fork, its kernel dropped\n{source}"
+            );
+            fork.reset_inputs();
+            assert_eq!(
+                trace(fork.as_mut(), "lfsr", 0..200),
+                want(second),
+                "{engine}: the fork after reset_inputs, the const as it was\n{source}"
+            );
+            fork.init().expect("initializes again");
+            assert_eq!(
+                trace(fork.as_mut(), "lfsr", 0..200),
+                want(default),
+                "{engine}: the fork, reset and initialized: the default\n{source}"
+            );
+            let mut created = program.clone().create_uninitialized();
+            created.init().expect("initializes");
+            assert_eq!(
+                trace(created.as_mut(), "lfsr", 0..200),
+                want(default),
+                "{engine}: a kernel created from the program\n{source}"
+            );
+        }
+    }
+}
+
 /// A value the node refuses fails initialization with the refusal the
 /// literal meets when the program is built, naming the node, the
 /// parameter and the value.

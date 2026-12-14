@@ -973,6 +973,12 @@ impl Externs {
             .then_some((s.slot, s.ty))
     }
 
+    /// The slot the extern at input `index` is written into; `None` for
+    /// a coordinate and an index past the inputs.
+    pub(crate) fn input_slot(&self, index: usize) -> Option<usize> {
+        Some(self.slots[(*self.by_index.get(index)?)?].slot)
+    }
+
     /// [`Self::is_const_index`] by name.
     pub(crate) fn is_const_name(&self, name: &str) -> bool {
         self.by_name
