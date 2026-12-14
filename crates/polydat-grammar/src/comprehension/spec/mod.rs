@@ -64,7 +64,7 @@ pub mod serde_form;
 pub mod source_parser;
 pub mod text;
 
-pub use algebra_text::parse_comprehension_algebra;
+pub use algebra_text::{Modifier, apply_modifiers, parse_comprehension_algebra, split_modifiers};
 pub use from_clauses::ConvertError;
 pub use serde_form::{ComprehensionSpec, ForSpec, SpecConvertError, parse_inline};
 pub use source_parser::{SourceParseError, parse_source, read_number};

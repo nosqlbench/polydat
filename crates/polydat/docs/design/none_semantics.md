@@ -159,8 +159,9 @@ kernel from its externs, as the build seeds it.
 
 A comprehension applies the rule to the names its clause sources and
 filter predicates read ([comprehension_forms.md](comprehension_forms.md)
-§5 V3, §10.9.1). A name bound nowhere, outside `pragma strict`, and a
-name bound to None both read None. A source that reads None yields
+§5 V3, §10.9.1). A name bound nowhere is refused at compile; a name
+bound to None reads None, and so does the name a composed placeholder
+composes to when nothing binds it. A source that reads None yields
 nothing, and a predicate that reads None for a tuple is None and keeps
 no tuple, on every surface and every engine.
 

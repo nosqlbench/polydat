@@ -50,8 +50,8 @@ impl StreamerValue {
     /// A streamer over `ast` bound to a wire of a scope that has the
     /// names `has` answers true for. [`Self::outer`] holds the names the
     /// comprehension reads, does not bind, and the scope has; a name it
-    /// reads that the scope does not have is resolved nowhere and reads
-    /// None (comprehension_forms.md §5 V3).
+    /// reads that the scope does not have is resolved nowhere, which the
+    /// stream compile refuses (comprehension_forms.md §5 V3).
     pub fn in_scope(
         text: impl Into<String>,
         ast: Comprehension,
@@ -94,8 +94,8 @@ impl StreamerValue {
     /// ([`Self::outer`]), which this surface has none of
     /// (`ContextRequired`, `PredicateContextRequired`,
     /// comprehension_forms.md §9.5.2); one built programmatically is
-    /// validated here. A name it reads that nothing binds reads None
-    /// (§5 V3).
+    /// validated here. A name it reads that nothing binds is refused
+    /// (`V3UnresolvedNames`, §5 V3).
     pub fn compiled(&self) -> Result<CompiledComprehension, ValidationError> {
         CompiledComprehension::from_ast_in(&self.ast, Mode::Permissive, &|name| {
             self.outer.iter().any(|n| n == name)

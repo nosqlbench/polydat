@@ -377,23 +377,84 @@ fn every_engine_emits_the_same_rows() {
     assert_eq!(rows(&stdout), want);
 }
 
-/// `--strict` is `pragma strict` at the program's top scope: a name a
-/// comprehension reads that nothing binds compiles with a warning without
-/// it and is refused with it.
+/// A `for` body whose only statement is a tile emits the tile's text
+/// in every format, on every engine, and a body that also binds a value
+/// emits both, in the body's order; a program with nothing to emit
+/// emits empty rows rather than failing to parse its own row.
 #[test]
-fn the_strict_flag_refuses_an_unbound_name() {
+fn a_for_body_of_only_a_tile_emits_the_tile() {
+    let path = write_temp(
+        "tile_body",
+        "input cycle: u64\nfor k in 1..3 {\n    tile t := \"row ${k}\"\n}\n",
+    );
+    let file = path.to_str().unwrap();
+    for engine in ["interpreter", "closures", "native", "pure-native"] {
+        if !cfg!(feature = "jit") && engine.ends_with("native") {
+            continue;
+        }
+        for (emit, expected) in [
+            ("jsonl", vec![r#"{"t":"row 1"}"#, r#"{"t":"row 2"}"#]),
+            ("map", vec!["t=row 1", "t=row 2"]),
+            ("csv", vec!["t", "row 1", "row 2"]),
+            ("tile:t", vec!["row 1", "row 2"]),
+        ] {
+            let (ok, stdout, stderr) = run_binary(&[
+                "run", file, "--cycles", "1", "--engine", engine, "--emit", emit, "-q",
+            ]);
+            assert!(ok, "{engine} {emit}: {stderr}");
+            assert_eq!(rows(&stdout), expected, "{engine} {emit}");
+        }
+    }
+    let both = write_temp(
+        "tile_and_binding_body",
+        "input cycle: u64\nfor k in 1..3 {\n    tile t := \"row ${k}\"\n    x := k\n}\n",
+    );
+    let (ok, stdout, stderr) = run_binary(&[
+        "run",
+        both.to_str().unwrap(),
+        "--cycles",
+        "1",
+        "--emit",
+        "jsonl",
+        "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        rows(&stdout),
+        vec![r#"{"t":"row 1","x":1}"#, r#"{"t":"row 2","x":2}"#]
+    );
+    let empty = write_temp("no_outputs", "input cycle: u64\n");
+    let (ok, stdout, stderr) = run_binary(&[
+        "run",
+        empty.to_str().unwrap(),
+        "--cycles",
+        "2",
+        "--emit",
+        "jsonl",
+        "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(rows(&stdout), vec!["{}", "{}"]);
+}
+
+/// A name a comprehension reads that nothing binds is refused with
+/// `--strict` and without it, naming the name.
+#[test]
+fn check_refuses_an_unbound_name_with_or_without_the_strict_flag() {
     let path = write_temp(
         "strict",
         "input cycle: u64\nfor k in 1..4 where {k} > {zz} {\n    s := u64_add(k, 1)\n}\n",
     );
-    let (ok, _, stderr) = run_binary(&["check", path.to_str().unwrap()]);
-    assert!(ok, "{stderr}");
-    let (ok, stdout, stderr) = run_binary(&["check", path.to_str().unwrap(), "--strict"]);
-    assert!(!ok, "{stdout}");
-    assert!(
-        stderr.contains("V3:") && stderr.contains("`zz`"),
-        "{stderr}"
-    );
+    for flags in [&[][..], &["--strict"][..]] {
+        let mut args = vec!["check", path.to_str().unwrap()];
+        args.extend_from_slice(flags);
+        let (ok, stdout, stderr) = run_binary(&args);
+        assert!(!ok, "{flags:?}: {stdout}");
+        assert!(
+            stderr.contains("V3:") && stderr.contains("`zz`"),
+            "{flags:?}: {stderr}"
+        );
+    }
 }
 
 #[test]

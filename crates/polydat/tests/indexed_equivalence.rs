@@ -39,8 +39,7 @@ use polydat::iteration::comprehension::strategies::Tuple;
 use polydat::iteration::comprehension::strategy::{StrategyName, ZipMode};
 use polydat::iteration::comprehension::surfaces::CompiledComprehension;
 use polydat::iteration::comprehension::validate::{
-    Mode, Surface, Validated, ValidationError, ValidationWarning, check_names, unresolved_names,
-    validate,
+    Mode, Surface, Validated, ValidationError, check_names, unresolved_names, validate,
 };
 use polydat::kernel::Kernel as _;
 
@@ -182,40 +181,23 @@ fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compa
     );
     // V3 (§5): a stream supplies no name and a traversal the names of
     // its scope. A shape that reads a name the stream does not bind is
-    // refused by a strict stream compile, and a permissive one that
-    // compiles it warns and reads the name as None, as the traversal
-    // does a name its scope does not have.
+    // refused by the stream compile in either mode.
     let unresolved = unresolved_names(&flat, Surface::Stream);
     if !unresolved.is_empty() {
-        assert!(
-            matches!(
-                CompiledComprehension::from_ast_with(ast, Mode::Strict),
-                Err(ValidationError::V3UnresolvedNames { .. })
-            ),
-            "the strict stream compiles {ast:?}, which reads a name it does not bind"
-        );
-        if let Ok((_, report)) = CompiledComprehension::from_ast_with(ast, Mode::Permissive) {
+        for mode in [Mode::Strict, Mode::Permissive] {
             assert!(
                 matches!(
-                    report.warnings.first(),
-                    Some(ValidationWarning::UnresolvedNames { reads }) if *reads == unresolved
+                    CompiledComprehension::from_ast_with(ast, mode),
+                    Err(ValidationError::V3UnresolvedNames { .. })
                 ),
-                "the stream compiles {ast:?} without its V3 warning"
+                "the {mode:?} stream compiles {ast:?}, which reads a name it does not bind"
             );
         }
     }
-    // The stream is held to the traversal in its own scope, which has no
-    // name: where the shape reads a name the traversal's scope has, the
-    // stream reads it as None.
-    let no_scope = polydat::kernel::interp::NoScope::new();
-    let reads_scope = unresolved.iter().any(|r| !r.bare && in_scope(&r.name));
-    let stream_scope: &dyn polydat::kernel::interp::Lookup =
-        if reads_scope { &no_scope } else { scope };
-    let stream_outcome = if reads_scope {
-        evaluate_indexed(&valid, &no_scope).map(|t| t.to_vec())
-    } else {
-        outcome.clone()
-    };
+    // A shape the stream compiles reads no name it does not bind (V3
+    // above), so the stream is held to the traversal in the same scope.
+    let stream_scope: &dyn polydat::kernel::interp::Lookup = scope;
+    let stream_outcome = outcome.clone();
     if validate(&flat, Mode::Permissive).is_ok() {
         let rewritten = polydat::iteration::comprehension::optimize::optimize(flat.clone());
         if let Err(e) = validate(&rewritten, Mode::Permissive) {
@@ -1156,8 +1138,9 @@ impl Shapes {
                     .collect(),
             },
             2 if self.rng.coin(20) => {
-                // A source over a name nothing binds, which reads None
-                // and yields nothing (§5 V3).
+                // A source over a name nothing binds, which every
+                // compile refuses (§5 V3) and the evaluators, run on
+                // the tree directly, read as None, yielding nothing.
                 self.outer += 1;
                 Source::Generator {
                     expr: "0..{zz}".into(),
@@ -2155,8 +2138,7 @@ fn every_strategy_orders_every_order() {
 /// comprehension where it is read or supplied by the surface. A stream
 /// supplies nothing; a `for` traversal supplies the names of the scope it
 /// opens in, and captures them when it opens. A name resolved nowhere is
-/// V3 on both: refused under strictness, and otherwise a warning, with
-/// the name read as None, alike on the stream and the traversal. A name
+/// V3 on both, refused in either mode and under every pragma. A name
 /// only the enclosing scope has is the stream's `ContextRequired` for a
 /// source and `PredicateContextRequired` for a predicate.
 #[test]
@@ -2181,9 +2163,8 @@ fn names_resolve_in_the_comprehension_or_the_surface() {
         polydat::iteration::comprehension::spec::parse_comprehension_algebra(text).unwrap()
     };
 
-    // Resolved nowhere: V3 on every surface, naming the name and where
-    // it is read. Strict surfaces refuse it; lax ones read it as None,
-    // and the stream and the traversal dispense the same tuples.
+    // Resolved nowhere: V3 on every surface, in either mode and under
+    // every pragma, naming the name and where it is read.
     for (text, name, site) in [
         ("k in 1..5 where {k} > {zz}", "zz", "predicate `{k} > {zz}`"),
         ("k in pow2({zz})", "zz", "clause 'k'"),
@@ -2196,6 +2177,7 @@ fn names_resolve_in_the_comprehension_or_the_surface() {
             check_names(&ast, Surface::Stream).unwrap_err(),
             check_names(&ast, Surface::Traversal(&in_scope)).unwrap_err(),
             CompiledComprehension::from_ast_with(&ast, Mode::Strict).unwrap_err(),
+            CompiledComprehension::from_ast_with(&ast, Mode::Permissive).unwrap_err(),
         ] {
             assert!(
                 matches!(&err, ValidationError::V3UnresolvedNames { reads }
@@ -2204,45 +2186,29 @@ fn names_resolve_in_the_comprehension_or_the_surface() {
             );
             assert!(err.to_string().contains(site), "{text}: {err}");
         }
-        for program in [
-            compile_traversal("pragma strict\n", text),
-            compile_program("pragma strict\n", text),
-        ] {
-            let Err(err) = program else {
-                panic!("{text} compiles under pragma strict")
-            };
-            let err = err.to_string();
-            assert!(err.contains("V3:"), "{text}: {err}");
-            assert!(err.contains(&format!("`{name}`")), "{text}: {err}");
+        for pragma in ["pragma strict\n", "pragma strict_values\n", ""] {
+            for program in [
+                compile_traversal(pragma, text),
+                compile_program(pragma, text),
+            ] {
+                let Err(err) = program else {
+                    panic!("{text} compiles under `{pragma}`")
+                };
+                let err = err.to_string();
+                assert!(err.contains("V3:"), "{text}: {err}");
+                assert!(err.contains(&format!("`{name}`")), "{text}: {err}");
+            }
         }
-        for program in [compile_traversal("", text), compile_program("", text)] {
-            let kernel = program.unwrap_or_else(|e| panic!("{text}: {e}"));
-            let warnings = kernel.program().ledger().unresolved_names();
-            assert!(
-                warnings
-                    .iter()
-                    .all(|w| w.reads.iter().any(|r| r.name == name)),
-                "{text}: {warnings:?}"
-            );
-        }
-        let (_, report) = CompiledComprehension::from_ast_with(&ast, Mode::Permissive)
-            .unwrap_or_else(|e| panic!("{text}: {e}"));
         assert!(
-            matches!(report.warnings.first(),
-                Some(ValidationWarning::UnresolvedNames { reads })
-                    if reads.iter().any(|r| r.name == name)),
-            "{text}"
-        );
-        assert!(
-            compare(&ast, &scope).streamed,
-            "{text} does not stream outside strictness"
+            !compare(&ast, &scope).streamed,
+            "{text} streams, reading a name nothing binds"
         );
     }
 
     // Resolved in the scope: the traversal captures the name when it
     // opens, and a stream of the producer's wire refuses it. The same
-    // comprehension compiled with no scope resolves it nowhere and reads
-    // it as None.
+    // comprehension compiled with no scope resolves it nowhere, which is
+    // refused.
     for (text, body, expected, predicate) in [
         (
             "k in 1..6 where {k} > {cycle}",
@@ -2259,11 +2225,13 @@ fn names_resolve_in_the_comprehension_or_the_surface() {
     ] {
         let ast = parse(text);
         check_names(&ast, Surface::Traversal(&in_scope)).unwrap();
-        assert!(matches!(
-            CompiledComprehension::from_ast_with(&ast, Mode::Strict),
-            Err(ValidationError::V3UnresolvedNames { .. })
-        ));
-        assert_eq!(compile(&ast).unwrap().coordinate_stream().count(), 0);
+        for mode in [Mode::Strict, Mode::Permissive] {
+            assert!(matches!(
+                CompiledComprehension::from_ast_with(&ast, mode),
+                Err(ValidationError::V3UnresolvedNames { .. })
+            ));
+        }
+        assert!(compile(&ast).is_err());
         let mut kernel = polydat::dsl::compile_interpreter(
             &format!("input cycle: u64\nsweep := for {text}\nfor {text} {{\n    {body}\n}}\n"),
             &polydat::dsl::CompileOptions::default(),

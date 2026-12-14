@@ -23,8 +23,7 @@ use polydat::iteration::comprehension::runtime::{
 use polydat::iteration::comprehension::spec::parse_comprehension_algebra;
 use polydat::iteration::comprehension::surfaces::CompiledComprehension;
 use polydat::iteration::comprehension::{
-    ClauseYield, Comprehension, Mode, NoneRead, Surface, ValidationError, ValidationWarning,
-    check_names,
+    ClauseYield, Comprehension, Mode, NoneRead, Surface, ValidationError, check_names,
 };
 use polydat::kernel::interp::{KernelLookup, Layered, Lookup};
 use polydat::{Engine, JitMode, Provenance};
@@ -162,14 +161,18 @@ fn all_over_a_cursor_reads_its_extent() {
             "{engine}: {text}"
         );
     }
-    // The scope-less stream reads the extent as None and yields nothing.
-    let (compiled, report) = CompiledComprehension::from_ast_with(&ast, Mode::Permissive)
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert!(matches!(
-        report.warnings.first(),
-        Some(ValidationWarning::UnresolvedNames { .. })
-    ));
-    assert_eq!(compiled.coordinate_stream().count(), 0);
+    // The scope-less stream has no extent to read, which it refuses in
+    // either mode, naming the cursor.
+    for mode in [Mode::Permissive, Mode::Strict] {
+        let Err(err) = CompiledComprehension::from_ast_with(&ast, mode) else {
+            panic!("{mode:?}: a stream with no scope compiles `all(row)`")
+        };
+        assert!(
+            matches!(err, ValidationError::V3UnresolvedNames { .. })
+                && err.to_string().contains("the extent of cursor `row`"),
+            "{mode:?}: {err}"
+        );
+    }
 }
 
 const LIMITS: &str = "input cycle: u64\nconst k_values := \"1, 10\"\n\

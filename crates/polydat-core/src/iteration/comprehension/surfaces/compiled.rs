@@ -20,7 +20,7 @@ use crate::iteration::comprehension::ir::{Program, compile as compile_to_ir};
 use crate::iteration::comprehension::predicate::recognizers::extract_coord_refs;
 use crate::iteration::comprehension::runtime::RuntimeError;
 use crate::iteration::comprehension::validate::{
-    Mode, Surface, ValidationError, ValidationReport, ValidationWarning, unresolved_names, validate,
+    Mode, Surface, ValidationError, ValidationReport, check_names, validate,
 };
 
 use crate::kernel::interp::NoScope;
@@ -65,11 +65,9 @@ impl CompiledComprehension {
     /// values.
     ///
     /// The comprehension is compiled with no enclosing scope, so a name
-    /// it reads and does not bind is resolved nowhere (V3): in
-    /// `Permissive` mode it is a `ValidationWarning::UnresolvedNames` in
-    /// the report and reads None, and in `Strict` mode it is
-    /// `ValidationError::V3UnresolvedNames`. [`from_ast_in`](Self::from_ast_in)
-    /// compiles one bound in a scope.
+    /// it reads and does not bind is resolved nowhere, which is
+    /// `ValidationError::V3UnresolvedNames` in either mode (V3).
+    /// [`from_ast_in`](Self::from_ast_in) compiles one bound in a scope.
     pub fn from_ast_with(
         ast: &Comprehension,
         mode: Mode,
@@ -83,11 +81,9 @@ impl CompiledComprehension {
     /// §5 V3, §9.5.2).
     ///
     /// These surfaces supply no name. A name the enclosing scope does not
-    /// have either is resolved nowhere (V3): outside `Strict` mode it is
-    /// a `ValidationWarning::UnresolvedNames` in the report and reads
-    /// None, so a source reading one yields nothing and a predicate that
-    /// reads one for a tuple keeps it not; in `Strict` mode it is
-    /// `ValidationError::V3UnresolvedNames`. A name only that scope has
+    /// have either is resolved nowhere, which is
+    /// `ValidationError::V3UnresolvedNames` in either mode (V3), with the
+    /// nearest of the comprehension's own names suggested. A name only that scope has
     /// is one a `for` traversal captures when it opens and a stream cannot
     /// see: a source reading one is `ValidationError::ContextRequired`, as
     /// is a source reading an earlier axis, which only a traversal
@@ -101,10 +97,7 @@ impl CompiledComprehension {
         let ast = flatten_static_sources(ast, &NoScope::new());
         // Resolved nowhere: neither bound nor a name a traversal of it in
         // the enclosing scope would capture.
-        let unresolved = unresolved_names(&ast, Surface::Traversal(in_scope));
-        if mode == Mode::Strict && !unresolved.is_empty() {
-            return Err(ValidationError::V3UnresolvedNames { reads: unresolved });
-        }
+        check_names(&ast, Surface::Traversal(in_scope))?;
         if let Some((name, references)) = first_context_required(&ast, in_scope) {
             return Err(ValidationError::ContextRequired { name, references });
         }
@@ -118,14 +111,9 @@ impl CompiledComprehension {
             return Err(ValidationError::SourceFailed { name, message });
         }
         let validated = validate(&ast, mode)?;
-        let mut report = validated.report().clone();
+        let report = validated.report().clone();
         // A stream dispenses, so what it compiles has tuples to dispense.
         crate::iteration::comprehension::check_dispensable(&ast)?;
-        if !unresolved.is_empty() {
-            report
-                .warnings
-                .insert(0, ValidationWarning::UnresolvedNames { reads: unresolved });
-        }
         Ok((
             Self {
                 program: Arc::new(compile_to_ir(&validated.optimized())),
@@ -197,8 +185,8 @@ impl CompiledComprehension {
 /// ([`Source::names_read`](crate::iteration::comprehension::source::Source::names_read)):
 /// the scope-less surfaces refuse such a comprehension by name. A source
 /// that reads a name resolved nowhere, bound neither by an earlier axis
-/// nor in the enclosing scope (`in_scope`), reads None and yields
-/// nothing on every surface, so it needs no scope.
+/// nor in the enclosing scope (`in_scope`), needs no scope: it is V3,
+/// which the compile refuses before it asks this.
 fn first_context_required(
     ast: &Comprehension,
     in_scope: &dyn Fn(&str) -> bool,
@@ -437,28 +425,21 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("traverse it with `for`"), "{err}");
-        let (compiled, report) = CompiledComprehension::from_ast_with(&ast, Mode::Permissive)
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            matches!(report.warnings.as_slice(),
-                [ValidationWarning::UnresolvedNames { reads }] if reads.len() == 1),
-            "{:?}",
-            report.warnings
-        );
-        assert_eq!(compiled.coordinate_stream().count(), 0);
-        let err = CompiledComprehension::from_ast_with(&ast, Mode::Strict).unwrap_err();
-        assert!(
-            matches!(err, ValidationError::V3UnresolvedNames { ref reads } if reads.len() == 1),
-            "{err}"
-        );
+        // With no scope the name resolves nowhere, which is refused in
+        // either mode.
+        for mode in [Mode::Permissive, Mode::Strict] {
+            let err = CompiledComprehension::from_ast_with(&ast, mode).unwrap_err();
+            assert!(
+                matches!(err, ValidationError::V3UnresolvedNames { ref reads } if reads.len() == 1),
+                "{err}"
+            );
+        }
     }
 
     /// A predicate naming what its tuples do not bind has no scope to
     /// resolve in on a coordinate stream: compiled in a scope that has
     /// the name, the compile refuses it by name. With no scope the name
-    /// resolves nowhere (V3): a permissive compile warns and the name
-    /// reads None, so only a tuple the predicate decides before reading
-    /// it is kept; a strict one refuses it.
+    /// resolves nowhere (V3), which a compile in either mode refuses.
     #[test]
     fn from_ast_refuses_a_predicate_that_needs_a_scope() {
         let ast = Comprehension::filter(clause("k", &[1, 2, 3]), "{k} == 1 || {k} > {limit}");
@@ -473,21 +454,13 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("traverse it with `for`"), "{err}");
-        let compiled = CompiledComprehension::from_ast(&ast).unwrap_or_else(|e| panic!("{e}"));
-        let kept: Vec<_> = compiled
-            .coordinate_stream()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(
-            kept[0].bindings[0].1,
-            crate::iteration::comprehension::strategies::TupleValue::I64(1)
-        );
-        let err = CompiledComprehension::from_ast_with(&ast, Mode::Strict).unwrap_err();
-        assert!(
-            matches!(err, ValidationError::V3UnresolvedNames { .. }),
-            "{err}"
-        );
+        for mode in [Mode::Permissive, Mode::Strict] {
+            let err = CompiledComprehension::from_ast_with(&ast, mode).unwrap_err();
+            assert!(
+                matches!(err, ValidationError::V3UnresolvedNames { .. }),
+                "{err}"
+            );
+        }
         let bound = Comprehension::filter(clause("k", &[1, 2, 3]), "{k} > 1");
         assert!(CompiledComprehension::from_ast(&bound).is_ok());
     }

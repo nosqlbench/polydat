@@ -689,12 +689,12 @@ pub fn for_source_from_text(
              or a derivation such as `{text} where {{k}} > 1` or `{text} order halton/5`",
         ));
     }
-    // A derivation: `<producer> [where <pred>] [order <spec>]`. The
-    // head is a bare identifier and the text has no `in` clause.
+    // A derivation: `<producer>` and its `where` and `order` modifiers,
+    // split by the rule an inline comprehension's are, so a derivation
+    // takes them in any number and order. The head is a bare identifier
+    // and the text has no `in` clause.
     {
-        use crate::comprehension::parse::{split_at_order, split_at_where};
-        let (head, order) = split_at_order(text);
-        let (base, filter) = split_at_where(&head);
+        let (base, modifiers) = crate::comprehension::spec::split_modifiers(text);
         let base = base.trim();
         let base_is_ident = !base.is_empty()
             && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -702,8 +702,8 @@ pub fn for_source_from_text(
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-        if base_is_ident && (filter.is_some() || order.is_some()) {
-            return Ok(ForSource::derived(base, filter, order, span));
+        if base_is_ident && !modifiers.is_empty() {
+            return Ok(ForSource::derived(base, modifiers, span));
         }
     }
     let algebra = crate::comprehension::spec::parse_comprehension_algebra(text)

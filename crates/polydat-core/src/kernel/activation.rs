@@ -630,9 +630,9 @@ pub fn open_traversal(
     // `cycle`: a source or predicate belongs to the enclosing scope, and
     // a traversal reads that frame once, when it opens
     // (for_traversal.md §3.1). A name the parent has no wire for is one
-    // nothing binds, which the compile refused under `pragma strict` and
-    // otherwise warned about: it is not captured, and reads None
-    // (comprehension_forms.md §5 V3).
+    // nothing binds, which the compile refused (comprehension_forms.md
+    // §5 V3); a traversal built some other way does not capture it, and
+    // it reads None.
     let mut captured: Vec<(String, Value)> = Vec::new();
     let mut outer: Vec<String> =
         crate::iteration::comprehension::validate::outer_reads(&traversal.comprehension)

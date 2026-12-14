@@ -704,6 +704,7 @@ impl TileLowering {
                         .pending_events
                         .extend(super::traversal::warning_events(source, &warnings));
                     self.check_bounded(&comprehension, &source.to_text())?;
+                    self.check_names(compiler, asm, &comprehension, source, None)?;
                     self.check_predicates(&comprehension, &source.to_text())?;
                     let stream = StreamerValue::new(source.to_text(), comprehension.tree().clone())
                         .to_json();
@@ -728,9 +729,10 @@ impl TileLowering {
                     // its value reaches the render node as an input, so
                     // the projection needs no kernel of its own. A
                     // placeholder that is a whole source and names a
-                    // wire of the scope reads that wire the same way;
-                    // one that names nothing here is left to the
-                    // evaluator, which reads it as None.
+                    // wire of the scope reads that wire the same way; one
+                    // that names an element of the comprehension is left
+                    // to the evaluator, and one that names nothing was
+                    // refused above (V3).
                     let mut generators = Vec::new();
                     let mut placeholder_reads: Vec<String> = Vec::new();
                     for ScopeClause {
@@ -1336,10 +1338,48 @@ impl TileLowering {
         }
     }
 
+    /// V3 at a projection (comprehension_forms.md §5): a name its source
+    /// or its predicate reads that the comprehension does not bind where
+    /// it reads it, and that the scope the tile is written in does not
+    /// have, is refused with the refusal a `for` statement gives, naming
+    /// the nearest known name. Inside a projection body the scope also
+    /// has the enclosing projections' elements and the outer names the
+    /// body already reads.
+    fn check_names(
+        &self,
+        compiler: &Compiler,
+        asm: &PolydatAssembler,
+        c: &crate::iteration::comprehension::Comprehension,
+        source: &ForSource,
+        ctx: Option<&BodyContext>,
+    ) -> Result<(), String> {
+        let has = |n: &str| {
+            scope_wire_type(asm, n).is_some()
+                || ctx.is_some_and(|ctx| {
+                    ctx.elements.iter().any(|(e, _)| e == n)
+                        || ctx.cascade.iter().any(|(e, _, _)| e == n)
+                        || ctx.known.contains_key(n)
+                })
+        };
+        let mut scope = compiler.scope_names(&has);
+        if let Some(ctx) = ctx {
+            scope.extend(ctx.elements.iter().map(|(e, _)| e.clone()));
+        }
+        compiler
+            .check_statement_names(
+                &format!("for {}", source.to_text()),
+                source.span,
+                c,
+                &has,
+                &scope,
+            )
+            .map_err(|e| format!("{}: projection: {e}", self.shown))
+    }
+
     /// A filter predicate may name the comprehension's own elements;
-    /// a `{name}` for a wire outside it has no value at render time, and
-    /// neither has a bare word, which is a name nothing supplies to a
-    /// predicate, so each is refused, under `pragma strict` or not.
+    /// a `{name}` for a wire outside it has no value at render time, so
+    /// it is refused. A name nothing has is refused before this, by
+    /// [`Self::check_names`].
     fn check_predicates(
         &self,
         c: &crate::iteration::comprehension::Comprehension,
@@ -1362,18 +1402,6 @@ impl TileLowering {
                         self.shown
                     ));
                 }
-            }
-            // A bare word in a predicate is a name that nothing supplies
-            // (comprehension_forms.md §5 V3), here as in a `for`.
-            let reads = polydat_grammar::comprehension::predicate::predicate_reads(&pred);
-            if let Some(name) = reads.bare.first() {
-                let element = elements.first().map_or("k", String::as_str);
-                return Err(format!(
-                    "{}: projection `for {text}`: predicate `{pred}` reads the bare word `{name}`, a name nothing supplies; \
-                     a projection's predicate sees only its elements, each read as `{{{element}}}`, and a string in a \
-                     predicate is quoted, as in `\"{name}\"`",
-                    self.shown
-                ));
             }
         }
         Ok(())
@@ -1407,6 +1435,7 @@ impl TileLowering {
             .pending_events
             .extend(super::traversal::warning_events(source, &warnings));
         self.check_bounded(&comprehension, &source.to_text())?;
+        self.check_names(compiler, asm, &comprehension, source, Some(&*ctx))?;
         self.check_predicates(&comprehension, &source.to_text())?;
         let mut probe =
             |expr: &str| self.generator_type(compiler, asm, expr, source.span, Some(&*ctx));
@@ -1437,6 +1466,15 @@ impl TileLowering {
                 for r in refs {
                     self.cascade_ref(asm, r, ctx);
                 }
+            }
+        }
+        // Every other name a source reads and the comprehension does not
+        // bind, a range's bound written bare (`0..b`) among them, which
+        // no expression parse finds, reaches the body program the same
+        // way, so the nested tile's own V3 check finds it there.
+        for read in crate::iteration::comprehension::outer_reads(&comprehension) {
+            if !read.bare {
+                self.cascade_ref(asm, read.name, ctx);
             }
         }
         // Producers the source names, directly or as a derivation base,

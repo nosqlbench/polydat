@@ -345,9 +345,10 @@ When the compilation entry point's `strict` flag is true:
 
 The strict compilation flag is also `pragma strict` at the program's
 top scope: the program compiles as if that pragma were written at its
-top, so `strict_values`, `strict_types`, and strict name checking,
-which `strict` implies, hold in the program and in every scope that
-inherits its pragmas. A module body compiles under its own pragmas
+top, so `strict_values` and `strict_types`, which `strict` implies,
+hold in the program and in every scope that inherits its pragmas. A
+comprehension's names are checked under every pragma
+([comprehension_forms.md](comprehension_forms.md) §5 V3). A module body compiles under its own pragmas
 alone, under a strict host as under any other. The pragmas combine
 through the rules in
 [polydat_grammar.md §14](polydat_grammar.md#sec-pragmas).

@@ -807,10 +807,13 @@ declared in the body as that `const` instead, so a constant parameter in
 the body takes it: `${shuffle(i, size: n)}` under `const n := 1000`.
 Render-node inputs are bound into the body as typed values, not display
 text. A filter predicate sees the comprehension's
-elements; a `{name}` that names a wire outside it, a composed name,
-which names one, and a bare word, which is a name nothing supplies to a
-predicate ([comprehension_forms.md](comprehension_forms.md) §5 V3), are
-compile errors, under `pragma strict` or not. (A
+elements; a `{name}` that names a wire outside it and a composed name,
+which names one, are compile errors, under `pragma strict` or not. A
+name nothing has, in a source (`0..zz`, `pow2({zz})`) or a predicate
+(`{zz}`, or a bare word, which is a name nothing supplies to a
+predicate), is refused first, with the refusal a `for` statement gives
+it, which names the nearest known name
+([comprehension_forms.md](comprehension_forms.md) §5 V3). (A
 `for` predicate differs: a name its tuple does not bind resolves in the
 scope the traversal opens in.) A continuous source has no finite tuple set of its own; it
 projects when its order names a sampling strategy (`halton`, `sobol`,
@@ -847,8 +850,10 @@ The refusals this section states, as the compiler words them:
 
 ```text
 tile t := "@for k in 0.0..1.0 {${k}}"    # tile 't': projection `for k in 0.0..1.0` ranges over a continuous source, which has no finite tuple set; add `order <strategy>/<count>` (halton, sobol, lhs, or shuffle) to sample that many points
-tile t := "@for k in 1..9 where {k} > {lim} {${k}}"    # tile 't': projection `for k in 1..9 where {k} > {lim}`: predicate placeholder `{lim}` names a wire outside the comprehension; a projection's predicate sees only its elements
-tile t := "@for k in 0..4 where {k} > nosuch {${k}}"    # tile 't': projection `for k in 0..4 where {k} > nosuch`: predicate `{k} > nosuch` reads the bare word `nosuch`, a name nothing supplies; a projection's predicate sees only its elements, each read as `{k}`, and a string in a predicate is quoted, as in `"nosuch"`
+tile t := "@for k in 1..9 where {k} > {lim} {${k}}"    # with `lim` a wire of the scope: tile 't': projection `for k in 1..9 where {k} > {lim}`: predicate placeholder `{lim}` names a wire outside the comprehension; a projection's predicate sees only its elements
+tile t := "@for k in 1..9 where {k} > {limm} {${k}}"    # with `lim` a wire of the scope, at line 3: tile 't': projection: `for k in 1..9 where {k} > {limm}` at line 3, col 1: V3: `limm` read by predicate `{k} > {limm}` is bound neither by the comprehension nor by the scope it is evaluated in; did you mean `{lim}`?
+tile t := "@for k in 0..4 where {k} > nosuch {${k}}"    # at line 2: tile 't': projection: `for k in 0..4 where {k} > nosuch` at line 2, col 1: V3: `nosuch` read by predicate `{k} > nosuch` is bound neither by the comprehension nor by the scope it is evaluated in; a bare word in a predicate is a name, which nothing supplies: a string in a predicate is quoted, as in `"nosuch"`, and a scope's name is read as `{nosuch}`
+tile t := "@for k in 0..zz {${k}}"    # at line 2: tile 't': projection: `for k in 0..zz` at line 2, col 1: V3: `zz` read by clause 'k' in `0..zz` is bound neither by the comprehension nor by the scope it is evaluated in
 tile t := "@for [for k in 1..3, for k in ys] {${k}}"    # tile 't': projection `for [ for k in 1..3, for k in ys ]`: element 'k' is u64, the type the union's first arm gives it, and arm 2 yields i64 values, which a u64 element never takes; a `for` over this comprehension fails every activation of that arm, so give the arms one element type
 ```
 

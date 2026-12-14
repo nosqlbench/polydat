@@ -284,8 +284,8 @@ fn a_for_over_a_cursors_partitions_reads_a_wire_the_parent_keeps() {
         k.program().output_port_type("rows__partitions"),
         Some(PortType::Ext)
     );
-    // No V3 warning: the source's name is bound by the scope.
-    assert!(k.program().ledger().unresolved_names().is_empty());
+    // The program compiles, so V3 found the source's name bound by the
+    // scope: a name nothing binds is refused.
 
     let unread = compile(&format!("{cursor}z := rows.ordinal\n"));
     assert_eq!(unread.program().output_port_type("rows__partitions"), None);

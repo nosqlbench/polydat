@@ -419,12 +419,14 @@ impl Compiler {
         self.check_source_projections(&statement, span, comprehension.tree(), &|n| {
             type_of(asm, n).is_some()
         })?;
-        let unresolved = crate::iteration::comprehension::unresolved_names(
+        let has = |n: &str| type_of(asm, n).is_some();
+        self.check_statement_names(
+            &statement,
+            span,
             comprehension.tree(),
-            crate::iteration::comprehension::Surface::Traversal(&|n| type_of(asm, n).is_some()),
-        );
-        let warning = self.check_statement_names(&statement, span, unresolved)?;
-        self.pending_events.extend(warning);
+            &has,
+            &self.scope_names(&has),
+        )?;
         fold_bounded(comprehension.tree(), &source.to_text(), &refuse)?;
         let elements = {
             let lookup = |n: &str| type_of(asm, n);

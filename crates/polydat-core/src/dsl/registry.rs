@@ -1323,7 +1323,10 @@ pub fn lookup_registered(name: &str) -> Option<&'static FuncSig> {
     factories().find_map(|factory| factory.signatures().iter().find(|sig| sig.name == name))
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+/// The Levenshtein distance between `a` and `b`, in characters: what
+/// [`suggest_function`] and a refused name's suggestion
+/// (`iteration::comprehension::suggest_nearest`) rank by.
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut matrix = vec![vec![0usize; b.len() + 1]; a.len() + 1];

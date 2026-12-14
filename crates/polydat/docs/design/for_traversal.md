@@ -125,7 +125,7 @@ for phase in load, verify, p in partitions("*/4", 1000000) {
     row := mod_in(cycle, rows.cursor)
     stmt := select_str(str_eq(phase, "load"), "L", "V")
 }
-for (k, color) in zip_cycle(1..5, [red, green]) {
+for (k, color) in zip_cycle(1..5, ["red", "green"]) {
     z := hash(k)
 }
 for [for x in 1..3, for x in 7..9] order shuffle(seed=7) {
@@ -172,9 +172,13 @@ sampled  := for base order halton/50
 ```
 
 A derivation is resolved at compile time against the producer bound
-earlier in the same scope: the filter and the order are applied to the
-base producer's comprehension AST (`resolve_source` in
-`polydat-core/src/dsl/traversal.rs`). Derivations therefore chain, a
+earlier in the same scope: its `where`s and `order`s, any number of
+each in any order, are applied to the base producer's comprehension AST
+in the order they are written, by the rule an inline comprehension's
+are (`resolve_source` in `polydat-core/src/dsl/traversal.rs`,
+`spec::apply_modifiers`), so `base where p where q` is one filter,
+`(p) && (q)` ([Comprehension Forms](comprehension_forms.md) §7.2 F1),
+and `base order lex where p` filters the order. Derivations therefore chain, a
 derivation of a derivation is a comprehension like any other, and a
 traversal over a derivation resolves its element names from the base. A
 producer expression is comprehension text or a derivation. A bare
@@ -474,9 +478,9 @@ that declares a cursor of the same name reads its own.
 
 A projection the scope has no wire for is a compile error at the
 statement that reads it, whether a `for` source or an expression, under
-`pragma strict` or not. It is never a V3 warning: a bare name may be an
-extern a host binds later, and a projection is of a declaration the
-scope has or does not have. The error says which:
+`pragma strict` or not. It is refused before V3 would refuse the name
+its wire has, because a projection is of a declaration the scope has
+or does not have, and the error says which:
 
 ```text
 `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection
@@ -865,9 +869,8 @@ body once per tuple and once per cycle.
   the comprehension does not bind, read through the trait (`pull` for a
   wire the parent computes, `input_value` for an input or extern). A
   name the parent has no wire for is bound nowhere, which the compile
-  refused under `pragma strict` and warned about otherwise; it is not
-  captured, and reads None
-  ([Comprehension Forms](comprehension_forms.md) §5 V3). Then it
+  refused ([Comprehension Forms](comprehension_forms.md) §5 V3), so
+  every such name the comprehension reads is captured. Then it
   evaluates the comprehension against that snapshot alone, through the
   evaluator's `Lookup` view: the captured names first, then the
   cascaded wires, over an empty scope

@@ -292,15 +292,16 @@ pub struct Producer {
 /// Producer bindings stay in the parent as `const name := streamer(...)`
 /// calls carrying the resolved comprehension, so the wire exists with a
 /// `Streamer` value on it (for_traversal.md §3.1). Derivations resolve against
-/// producers bound earlier in the file, in document order. `has` answers
-/// whether the file's scope has a name a producer reads, which the
-/// streamer carries (`StreamerValue::in_scope`).
+/// producers bound earlier in the file, in document order. The streamer
+/// carries every name a producer reads and does not bind as a name of
+/// the file's scope (`StreamerValue::in_scope`): the compile refuses a
+/// producer that reads a name the scope does not have
+/// (comprehension_forms.md §5 V3), so no other kind reaches a wire.
 pub fn strip_for_forms(
     file: &PolydatFile,
     mode: ValidationMode,
     scope: &dyn Lookup,
     events: &mut Vec<super::events::CompileEvent>,
-    has: &dyn Fn(&str) -> bool,
 ) -> Result<(PolydatFile, Vec<ForStmt>, Vec<Producer>), String> {
     let mut parent = Vec::with_capacity(file.statements.len());
     let mut fors = Vec::new();
@@ -316,8 +317,11 @@ pub fn strip_for_forms(
                     resolve_source_with(source, &producers, mode, scope)?;
                 events.extend(warning_events(source, &warnings));
                 let name = b.targets.join(",");
-                let value =
-                    StreamerValue::in_scope(source.to_text(), comprehension.tree().clone(), has);
+                let value = StreamerValue::in_scope(
+                    source.to_text(),
+                    comprehension.tree().clone(),
+                    &|_| true,
+                );
                 parent.push(Statement::Binding(Binding {
                     targets: b.targets.clone(),
                     value: Expr::Call(CallExpr {
@@ -432,28 +436,13 @@ pub fn resolve_source_with(
             c.clone()
         }
         ForSourceKind::Producer(name) => find(name)?,
-        ForSourceKind::Derived {
-            base,
-            filter,
-            order,
-        } => {
-            let mut c = find(base)?;
-            if let Some(pred) = filter {
-                // A `where` over a base that already ends in one is one
-                // filter with both predicates, as two `where`s written
-                // in one statement are (comprehension_forms.md §7.2 F1).
-                c = match c {
-                    Comprehension::Filter { child, predicate } => {
-                        Comprehension::filter(*child, format!("({predicate}) && ({pred})"))
-                    }
-                    other => Comprehension::filter(other, pred.clone()),
-                };
-            }
-            if let Some(spec) = order {
-                let (strategy, truncation, seed) = parse_order(spec).map_err(|e| at(&e))?;
-                c = Comprehension::order_seeded(c, strategy, truncation, seed);
-            }
-            c
+        // The modifiers apply to the producer's comprehension by the rule
+        // they apply to an inline one's: in source order, and a `where`
+        // over a filter, the producer's own or one written before it,
+        // joins that filter (comprehension_forms.md §7.2 F1).
+        ForSourceKind::Derived { base, modifiers } => {
+            crate::iteration::comprehension::spec::apply_modifiers(find(base)?, modifiers)
+                .map_err(|e| at(&e))?
         }
     };
     // Context-free sources are flattened first (comprehension_forms.md
@@ -474,21 +463,6 @@ pub fn resolve_source_with(
         crate::iteration::comprehension::validate(&comprehension, mode).map_err(|e| at(&e))?;
     let warnings = validated.warnings().to_vec();
     Ok((validated, warnings))
-}
-
-/// Parse an `order` spec such as `halton/5` into the algebra's
-/// strategy, truncation, and seed.
-fn parse_order(
-    spec: &str,
-) -> Result<
-    (
-        crate::iteration::comprehension::StrategyName,
-        Option<u64>,
-        Option<u64>,
-    ),
-    String,
-> {
-    crate::iteration::comprehension::spec::parse_order(spec)
 }
 
 /// Type each element name of a comprehension from its source, per

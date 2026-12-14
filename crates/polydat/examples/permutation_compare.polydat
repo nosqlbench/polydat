@@ -85,10 +85,15 @@
 // order's, and where a position goes is correlated with where it
 // starts. The statistics take under a tenth of a second here, the
 // whole run included: each sampled position runs a fold's body once per
-// measure, about 210 instructions per position and fold for `lfsr_stats`
-// and 330 for `feistel_stats` on native. On native and pure native the
-// two records' folds are one native segment, so naming either computes
-// both.
+// measure, about 200 instructions per position and fold for `lfsr_stats`
+// and 320 for `feistel_stats` on native and on pure native, 2,100 and
+// 2,200 on the closure tier, and 13,500 and 13,600 on the interpreter
+// (measured 2026-12-14 on the machine above at a load average of 2 to 5:
+// `instructions:u` at window=200000 less window=100000, length=1048576,
+// over the record's four folds). On native and pure native the two
+// records' folds are one native segment, so naming either computes both,
+// and these figures are of a copy of this file without the other
+// record; the two together cost about 520.
 
 input cycle: u64
 

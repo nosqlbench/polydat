@@ -11,7 +11,7 @@
 //! ```polydat
 //! pragma strict_values
 //! pragma strict_types
-//! pragma strict          // both, and strict name checking
+//! pragma strict          // both
 //!
 //! id := mod(hash(cycle), 1000)
 //! ```
@@ -32,11 +32,9 @@
 //!   graph. Wires are statically typed and a resolved wire's type is
 //!   the sink port's type, so a runtime type assertion has nothing to
 //!   catch.
-//! - `strict` — a pragma of its own: it implies `strict_types` and
-//!   `strict_values`, and it turns on strict name checking, under which
-//!   a comprehension that reads a name nothing binds is refused
-//!   (comprehension_forms.md §5 V3). Outside it such a name compiles
-//!   with a warning and reads None.
+//! - `strict` — implies `strict_types` and `strict_values`. A
+//!   comprehension that reads a name nothing binds is refused under
+//!   every pragma, `strict` or not (comprehension_forms.md §5 V3).
 //!
 //! Unknown pragmas are recorded and warned about, not errored:
 //! pragmas are forward-compatible by design so old binaries can
@@ -119,13 +117,6 @@ impl PragmaSet {
         self.contains("strict_values") || self.contains("strict")
     }
 
-    /// Returns true if strict name checking is in force: `strict`, and no
-    /// other pragma. A comprehension read in this scope that reads a
-    /// name nothing binds is then refused (comprehension_forms.md §5 V3).
-    pub fn strict_names(&self) -> bool {
-        self.contains("strict")
-    }
-
     /// Iterate the pragmas in force that the compiler doesn't
     /// recognise.
     pub fn unknown(&self) -> impl Iterator<Item = &Pragma> {
@@ -186,20 +177,22 @@ mod tests {
     }
 
     #[test]
-    fn strict_implies_both_modes_and_strict_names() {
+    fn strict_implies_both_modes() {
         let set = pragmas_from("pragma strict\nid := cycle\n");
         assert!(set.strict_types());
         assert!(set.strict_values());
-        assert!(set.strict_names());
     }
 
-    /// Only `strict` checks names strictly: the two modes together do not.
+    /// Each mode is in force alone, and neither brings in the other.
     #[test]
     fn parse_individual_modes() {
+        let set = pragmas_from("pragma strict_types\nid := cycle\n");
+        assert!(set.strict_types());
+        assert!(!set.strict_values());
         let set = pragmas_from("pragma strict_types\npragma strict_values\nid := cycle\n");
         assert!(set.strict_types());
         assert!(set.strict_values());
-        assert!(!set.strict_names());
+        assert!(!set.contains("strict"));
     }
 
     #[test]
@@ -214,7 +207,7 @@ mod tests {
     #[test]
     fn host_strict_seeds_strict_under_the_program_pragmas() {
         let set = PragmaSet::host(true).nested(&statements("pragma strict_values\nid := cycle\n"));
-        assert!(set.strict_names() && set.strict_types() && set.strict_values());
+        assert!(set.contains("strict") && set.strict_types() && set.strict_values());
         assert_eq!(set.unknown().count(), 0);
         assert!(PragmaSet::host(false).entries.is_empty());
     }

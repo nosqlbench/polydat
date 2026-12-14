@@ -915,10 +915,12 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
             Some(EmitFormat::Text) => "text",
             None => unreachable!(),
         };
+        // Each value is an argument after the names, so a row of no
+        // values is the call with the format and the names alone.
+        let values: String = names.iter().map(|n| format!(", {n}")).collect();
         let binding = format!(
-            "volatile __emit := emit_row(\"{fmt_name}\", \"{}\", {})\n",
+            "volatile __emit := emit_row(\"{fmt_name}\", \"{}\"{values})\n",
             names.join(","),
-            names.join(", ")
         );
         // The binding is the CLI's, not the program's: a kernel reads it
         // by name and does not list it among the program's outputs.
@@ -1223,9 +1225,10 @@ fn body_wire_names(program: &PolydatProgram) -> Vec<String> {
         .collect()
 }
 
-/// The outputs a for body's bindings declare, excluding compiler-internal
-/// names, in the body's order: each target, or each member of a record
-/// target by its dotted name, as `wires` (the body's
+/// The outputs a for body's bindings and tiles declare, excluding
+/// compiler-internal names, in the body's order: each target, each tile
+/// by its name, or each member of a record target by its dotted name, as
+/// `wires` (the body's
 /// [`declared_wires`](polydat::dsl::transform::declared_wires)) lists it.
 fn body_output_names(
     body: &[Statement],
@@ -1233,11 +1236,11 @@ fn body_output_names(
 ) -> Vec<String> {
     let targets: Vec<&str> = body
         .iter()
-        .filter_map(|stmt| match stmt {
-            Statement::Binding(b) => Some(b.targets.iter().map(String::as_str)),
-            _ => None,
+        .flat_map(|stmt| match stmt {
+            Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
+            Statement::Tile(t) => vec![t.name.as_str()],
+            _ => Vec::new(),
         })
-        .flatten()
         .filter(|t| !t.starts_with("__"))
         .collect();
     let Some(wires) = wires else {

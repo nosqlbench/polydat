@@ -386,3 +386,109 @@ fn a_producer_streams_what_a_traversal_activates() {
         assert_eq!(streamed, traversed, "{text}");
     }
 }
+
+/// A derivation takes `where` and `order` in any number and order, as an
+/// inline comprehension does (comprehension_forms.md §7.2 F1): two
+/// `where`s conjoin into one filter, a `where` after an `order` filters
+/// the order, and a derivation of such a derivation chains again. A
+/// `for` over it, a producer bound to it, a `fold` over it and a tile's
+/// `@for` over it all dispense the inline comprehension's tuples, on
+/// every engine and provenance mode, in a program and in a module body.
+#[test]
+fn a_derivation_chains_its_modifiers_as_an_inline_comprehension_does() {
+    use polydat::dsl::compile::compile;
+    use polydat::{Engine, JitMode, Provenance};
+    let mut engines = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Force),
+    ];
+    for provenance in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+    ] {
+        engines.push(Engine::Closures(provenance));
+    }
+    if cfg!(feature = "jit") {
+        // The provenance modes each native engine has.
+        for provenance in [Provenance::Raw, Provenance::Pull, Provenance::PushPull] {
+            engines.push(Engine::Native(provenance));
+        }
+        for provenance in [Provenance::Raw, Provenance::PushPull] {
+            engines.push(Engine::PureNative(provenance));
+        }
+    }
+    let add = "add(acc: u64, x: u64) -> (o: u64) := { o := acc + x }\n";
+    // Each derivation, with the inline text it denotes and the `k`s it
+    // dispenses in order.
+    let cases: &[(&str, &str, &[u64])] = &[
+        (
+            "sweep where {k} > 1 where {k} < 5",
+            "k in 1..7 where {k} > 1 where {k} < 5",
+            &[2, 3, 4],
+        ),
+        (
+            "sweep where {k} > 1 where {k} < 5 where {k} != 3",
+            "k in 1..7 where {k} > 1 && {k} < 5 && {k} != 3",
+            &[2, 4],
+        ),
+        (
+            "sweep order reverse_lex where {k} > 2",
+            "k in 1..7 order reverse_lex where {k} > 2",
+            &[6, 5, 4, 3],
+        ),
+        (
+            "sweep where {k} > 1 order reverse_lex where {k} < 5 order lex/2",
+            "k in 1..7 where {k} > 1 order reverse_lex where {k} < 5 order lex/2",
+            &[4, 3],
+        ),
+    ];
+    for engine in &engines {
+        for (derived, inline, want) in cases {
+            let sum: u64 = want.iter().sum();
+            let tile_text: String = want.iter().map(|k| format!("{k},")).collect();
+            let src = format!(
+                "input cycle: u64\n{add}sweep := for k in 1..7\n\
+                 d := for {derived}\n\
+                 dd := for d where {{k}} > 0 where {{k}} < 100\n\
+                 for {derived} {{\n    x := k\n}}\n\
+                 for d {{\n    x := k\n}}\n\
+                 for dd {{\n    x := k\n}}\n\
+                 for {inline} {{\n    x := k\n}}\n\
+                 s := fold(for {derived}, add, 0)\n\
+                 tile t := \"@for {derived} {{${{k}},}}\"\n"
+            );
+            let mut kernel = compile(&src, &CompileOptions::default().engine(*engine))
+                .unwrap_or_else(|e| panic!("{engine}: {derived}: {e}"));
+            kernel.put_coordinates(&[0]);
+            assert_eq!(kernel.pull("s").as_u64(), sum, "{engine}: {derived}");
+            assert_eq!(
+                kernel.pull("t").to_display_string(),
+                tile_text,
+                "{engine}: {derived}"
+            );
+            for i in 0..4 {
+                let mut stream = kernel.traverse(i).unwrap();
+                let mut ks = Vec::new();
+                while let Some(a) = stream.advance().unwrap() {
+                    ks.push(a.bindings[0].1.as_u64());
+                }
+                assert_eq!(&ks, want, "{engine}: {derived}: traversal {i}");
+            }
+        }
+        // In a module body, the producer and the tile over its
+        // derivation.
+        let src = "input cycle: u64\n\
+                   m(a: u64) -> (out: str) := {\n\
+                       sweep := for k in 1..7\n\
+                       tile t := \"@for sweep where {k} > 1 where {k} < 5 {${k},}\"\n\
+                       out := t\n\
+                   }\n\
+                   r := m(a: cycle)\n";
+        let mut kernel = compile(src, &CompileOptions::default().engine(*engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        kernel.put_coordinates(&[0]);
+        assert_eq!(kernel.pull("r").to_display_string(), "2,3,4,", "{engine}");
+    }
+}

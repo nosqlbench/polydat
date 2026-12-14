@@ -425,16 +425,16 @@ pub enum ForSourceKind {
     Producer(String),
     /// Comprehension text, parsed to the algebra AST.
     Comprehension(crate::comprehension::Comprehension),
-    /// A derivation of a bound producer: `base where <pred>`,
-    /// `base order <spec>`, or both (for_traversal.md §3.1). Resolved against
-    /// the producer at compile time.
+    /// A derivation of a bound producer: `base` followed by one or more
+    /// `where <pred>` and `order <spec>` modifiers, in any number and
+    /// order, as an inline comprehension takes them (for_traversal.md
+    /// §3.1, comprehension_forms.md §7.2 F1). Resolved against the
+    /// producer at compile time.
     Derived {
         /// The producer wire the derivation starts from.
         base: String,
-        /// The `where` predicate text, if any.
-        filter: Option<String>,
-        /// The `order` specification text, if any.
-        order: Option<String>,
+        /// The modifiers, in source order; never empty.
+        modifiers: Vec<crate::comprehension::spec::Modifier>,
     },
 }
 
@@ -471,20 +471,18 @@ impl ForSource {
         }
     }
 
-    /// A traversal source deriving from a bound producer: the base
-    /// with an optional filter and order, written as the text writes
+    /// A traversal source deriving from a bound producer: the base with
+    /// its `where` and `order` modifiers, in the order the text writes
     /// them.
     pub fn derived(
         base: impl Into<String>,
-        filter: Option<String>,
-        order: Option<String>,
+        modifiers: Vec<crate::comprehension::spec::Modifier>,
         span: Span,
     ) -> Self {
         ForSource {
             kind: ForSourceKind::Derived {
                 base: base.into(),
-                filter,
-                order,
+                modifiers,
             },
             span,
         }
@@ -512,17 +510,11 @@ impl ForSource {
             ForSourceKind::Comprehension(tree) => tree
                 .to_text()
                 .unwrap_or_else(|| "«comprehension with no text form»".to_string()),
-            ForSourceKind::Derived {
-                base,
-                filter,
-                order,
-            } => {
+            ForSourceKind::Derived { base, modifiers } => {
                 let mut text = base.clone();
-                if let Some(predicate) = filter {
-                    text.push_str(&format!(" where {predicate}"));
-                }
-                if let Some(spec) = order {
-                    text.push_str(&format!(" order {spec}"));
+                for modifier in modifiers {
+                    text.push(' ');
+                    text.push_str(&modifier.to_text());
                 }
                 text
             }

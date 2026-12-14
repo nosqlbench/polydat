@@ -357,10 +357,9 @@ fn a_string_operand_with_control_characters_is_read_back_whole() {
 
 /// A quoted source that holds a placeholder reads a name, so the name
 /// check sees it and a stream treats it as any source that reads one:
-/// a name nothing binds is refused under strictness and reads None
-/// otherwise, and an earlier element needs a traversal. A quoted
-/// source with no name to read, and a predicate with a whole operand,
-/// run on a stream.
+/// a name nothing binds is refused in either mode, and an earlier
+/// element needs a traversal. A quoted source with no name to read, and
+/// a predicate with a whole operand, run on a stream.
 #[test]
 fn a_quoted_source_with_a_placeholder_is_a_source_that_reads_a_name() {
     let unbound = parse("t in 'x_{nope}'");
@@ -368,14 +367,12 @@ fn a_quoted_source_with_a_placeholder_is_a_source_that_reads_a_name() {
     assert_eq!(reads.len(), 1, "{reads:?}");
     assert_eq!(reads[0].name, "nope");
     assert!(check_names(&unbound, Surface::Traversal(&|n| n == "nope")).is_ok());
-    assert!(matches!(
-        CompiledComprehension::from_ast_with(&unbound, Mode::Strict),
-        Err(ValidationError::V3UnresolvedNames { .. })
-    ));
-    let (compiled, report) = CompiledComprehension::from_ast_with(&unbound, Mode::Permissive)
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(report.warnings.len(), 1);
-    assert_eq!(compiled.coordinate_stream().count(), 0);
+    for mode in [Mode::Strict, Mode::Permissive] {
+        assert!(matches!(
+            CompiledComprehension::from_ast_with(&unbound, mode),
+            Err(ValidationError::V3UnresolvedNames { .. })
+        ));
+    }
 
     // An earlier element is bound by a traversal alone.
     let dependent = parse("size in [\"1m\"], t in 'x_{size}'");

@@ -260,7 +260,7 @@ impl std::fmt::Display for ValidationError {
                 actual.join(", "),
                 expected.join(", ")
             ),
-            Self::V3UnresolvedNames { reads } => write_unresolved(f, reads, false),
+            Self::V3UnresolvedNames { reads } => write_unresolved(f, reads),
             Self::V4InputShape { strategy, reason } => {
                 write!(
                     f,
@@ -308,15 +308,12 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-/// The V3 diagnostic over `reads`: each name with where it is read, and
-/// for a bare word in a predicate, how a string and a scope's name are
-/// written. `lax` says the names compile and read None
-/// (comprehension_forms.md §5 V3).
-fn write_unresolved(
-    f: &mut std::fmt::Formatter<'_>,
-    reads: &[NameRead],
-    lax: bool,
-) -> std::fmt::Result {
+/// The V3 refusal over `reads` (comprehension_forms.md §5 V3): each name
+/// with where it is read, the known name nearest each where there is one
+/// ([`NameRead::nearest`]), written as the place it is read in reads a
+/// name (`{k}` in a predicate), and for a bare word in a predicate, how
+/// a string and a scope's name are written.
+fn write_unresolved(f: &mut std::fmt::Formatter<'_>, reads: &[NameRead]) -> std::fmt::Result {
     // `all(<cursor>)` reads the cursor's two extent outputs; each names
     // the cursor, once.
     let mut each: Vec<String> = reads
@@ -335,16 +332,24 @@ fn write_unresolved(
         each.join(", "),
         if each.len() == 1 { "is" } else { "are" }
     )?;
-    if lax {
-        write!(
-            f,
-            ", so {} None, as a name nothing binds does outside `pragma strict`",
-            if each.len() == 1 {
-                "it reads"
-            } else {
-                "each reads"
-            }
-        )?;
+    let mut nearest: Vec<String> = Vec::new();
+    for r in reads {
+        let Some(near) = &r.nearest else { continue };
+        let written = match r.site {
+            ReadSite::Predicate { .. } => format!("`{{{near}}}`"),
+            ReadSite::Source { .. } => format!("`{near}`"),
+        };
+        let line = if reads.len() == 1 {
+            written
+        } else {
+            format!("{written} for `{}`", r.name)
+        };
+        if !nearest.contains(&line) {
+            nearest.push(line);
+        }
+    }
+    if !nearest.is_empty() {
+        write!(f, "; did you mean {}?", nearest.join(", "))?;
     }
     if let Some(bare) = reads.iter().find(|r| r.bare) {
         write!(
@@ -411,15 +416,6 @@ pub enum ValidationWarning {
         /// The combinator with one child.
         combinator: &'static str,
     },
-
-    /// V3 outside strictness (§5 V3): names the comprehension reads
-    /// that neither it binds nor the surface supplies. The comprehension
-    /// compiles, and each such name reads None. A `Strict` compile
-    /// refuses it as [`ValidationError::V3UnresolvedNames`].
-    UnresolvedNames {
-        /// Each such name, with where it is read, in tree order.
-        reads: Vec<NameRead>,
-    },
 }
 
 impl std::fmt::Display for ValidationWarning {
@@ -451,7 +447,6 @@ impl std::fmt::Display for ValidationWarning {
                     "`{var}` has no values; every composition it takes part in dispenses nothing"
                 ),
             },
-            Self::UnresolvedNames { reads } => write_unresolved(f, reads, true),
         }
     }
 }
@@ -493,6 +488,34 @@ pub struct NameRead {
     /// Whether it is a bare word in a predicate. A predicate reads a
     /// scope only through `{name}`, so no surface supplies a bare word.
     pub bare: bool,
+    /// The known name nearest to it, which the refusal suggests: one the
+    /// comprehension binds or the surface supplies, a few edits away
+    /// ([`suggest_nearest`]). `None` where no known name is near, and on
+    /// every read [`outer_reads`] lists.
+    pub nearest: Option<String>,
+}
+
+/// Set each read's [`NameRead::nearest`] to the name of `known` nearest
+/// to it, within a third of its length in single-character edits (at
+/// least one, and fewer than its length, so a one-letter name is near
+/// no other), the first of equally near names winning. A name the read
+/// itself is, and a compiler-internal `__` name, is never suggested.
+pub fn suggest_nearest<'a>(
+    reads: &mut [NameRead],
+    known: impl IntoIterator<Item = &'a str> + Clone,
+) {
+    for read in reads {
+        let len = read.name.chars().count();
+        let limit = (len / 3).max(1);
+        read.nearest = known
+            .clone()
+            .into_iter()
+            .filter(|k| *k != read.name && !k.starts_with("__"))
+            .map(|k| (crate::dsl::registry::edit_distance(&read.name, k), k))
+            .filter(|(d, _)| *d <= limit && *d < len)
+            .min_by_key(|(d, _)| *d)
+            .map(|(_, k)| k.to_string());
+    }
 }
 
 /// What a consumption surface supplies to the names a comprehension's
@@ -549,6 +572,7 @@ fn collect_outer_reads(c: &Comprehension, before: &mut Vec<String>, out: &mut Ve
                             source: source.to_text().unwrap_or_else(|| "<source>".into()),
                         },
                         bare: false,
+                        nearest: None,
                     });
                 }
             }
@@ -579,6 +603,7 @@ fn collect_outer_reads(c: &Comprehension, before: &mut Vec<String>, out: &mut Ve
                         name,
                         site: site(),
                         bare: false,
+                        nearest: None,
                     });
                 }
             }
@@ -587,6 +612,7 @@ fn collect_outer_reads(c: &Comprehension, before: &mut Vec<String>, out: &mut Ve
                     name,
                     site: site(),
                     bare: true,
+                    nearest: None,
                 });
             }
         }
@@ -597,9 +623,8 @@ fn collect_outer_reads(c: &Comprehension, before: &mut Vec<String>, out: &mut Ve
 /// Every name a clause source or a filter predicate of `c` reads that
 /// neither the comprehension binds where it is read nor `surface`
 /// supplies, with where it is read, in tree order
-/// (comprehension_forms.md §5 V3). Under `pragma strict` each is an
-/// error ([`check_names`]); outside it each is a warning, and the name
-/// reads None.
+/// (comprehension_forms.md §5 V3). Each is refused, on every surface
+/// ([`check_names`]).
 pub fn unresolved_names(c: &Comprehension, surface: Surface<'_>) -> Vec<NameRead> {
     outer_reads(c)
         .into_iter()
@@ -607,18 +632,31 @@ pub fn unresolved_names(c: &Comprehension, surface: Surface<'_>) -> Vec<NameRead
         .collect()
 }
 
-/// V3 under strictness (comprehension_forms.md §5): every name a clause
-/// source or a filter predicate of `c` reads is bound by the
-/// comprehension where it is read, or supplied by `surface`. The error
-/// names each name that is neither, with where it is read
-/// ([`unresolved_names`]).
+/// V3 (comprehension_forms.md §5): every name a clause source or a
+/// filter predicate of `c` reads is bound by the comprehension where it
+/// is read, or supplied by `surface`. The error names each name that is
+/// neither, with where it is read ([`unresolved_names`]), and suggests
+/// the nearest of the names `c` binds ([`suggest_nearest`]);
+/// [`check_names_in`] suggests from a scope's names too.
 pub fn check_names(c: &Comprehension, surface: Surface<'_>) -> Result<(), ValidationError> {
-    let reads = unresolved_names(c, surface);
+    check_names_in(c, surface, &[])
+}
+
+/// [`check_names`] for a comprehension the surface evaluates in a scope
+/// whose names are `scope`: the refusal suggests the nearest of the
+/// names `c` binds and of `scope` for each name it refuses.
+pub fn check_names_in(
+    c: &Comprehension,
+    surface: Surface<'_>,
+    scope: &[String],
+) -> Result<(), ValidationError> {
+    let mut reads = unresolved_names(c, surface);
     if reads.is_empty() {
-        Ok(())
-    } else {
-        Err(ValidationError::V3UnresolvedNames { reads })
+        return Ok(());
     }
+    let own = c.coordinate_names();
+    suggest_nearest(&mut reads, own.iter().chain(scope).map(String::as_str));
+    Err(ValidationError::V3UnresolvedNames { reads })
 }
 
 /// Validate a comprehension AST as written (comprehension_forms.md §5).

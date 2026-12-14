@@ -1702,12 +1702,10 @@ are these:
   Wires are statically typed, so a runtime type assertion would have
   nothing to catch.
 - `strict` is a pragma of its own. It implies `strict_values` and
-  `strict_types`, and it turns on strict name checking: a comprehension
-  read in its scope that reads a name nothing binds is refused
-  (`ValidationError::V3UnresolvedNames`, comprehension_forms.md §5 V3).
-  Outside `strict` such a name compiles with a V3 warning on the
-  program's compile ledger and reads None. `strict_values` and
-  `strict_types`, alone or together, do not check names strictly.
+  `strict_types`. Names are checked without it: a comprehension that
+  reads a name nothing binds is refused under every pragma and under
+  none (`ValidationError::V3UnresolvedNames`, comprehension_forms.md §5
+  V3).
 
 **Unknown pragmas are forward-compatible.** An unknown name is logged
 as a warning (`UnknownPragma`), never an error.
@@ -1719,9 +1717,8 @@ pragma strict_types
 **The host's strict switch is `pragma strict` at the top scope.** A
 host that compiles with `CompileOptions::strict`, or the binary's
 `--strict`, compiles the program as if `pragma strict` were written at
-its top: strict value checks, strict type checks, and strict name
-checking hold in the program and in every scope that inherits its
-pragmas (§[14.1](#sec-pragma-scoping)). A module body follows its own
+its top: strict value checks and strict type checks hold in the
+program and in every scope that inherits its pragmas (§[14.1](#sec-pragma-scoping)). A module body follows its own
 pragmas alone under a strict host as under any other. The switch also
 turns on the checks that have no pragma, such as the refusal of an
 implicit type coercion, a binding nothing reads, and a positional module
@@ -1803,38 +1800,38 @@ declares no pragma, and the host's own round trips stay warnings. A
 round trip inside a module that declares no pragma is a warning under a
 strict host, whose own round trips fail the build.
 
-Name checking (comprehension_forms.md §5 V3) follows the same rule. A
-comprehension's names are checked under the pragmas of the scope its
-statement is written in: a `for` statement's and a producer binding's in
-the scope that holds the statement, and a producer binding's in a module
-body under the module's own. Under `strict` a name nothing binds fails
-the build; otherwise the build records a warning and the name reads
-None. This program compiles, and its traversal dispenses nothing,
-because `limit` is bound nowhere and reads None:
+Name checking (comprehension_forms.md §5 V3) depends on no pragma. A
+comprehension's names are checked against the scope its statement is
+written in: a `for` statement's, a producer binding's, a `fold`'s
+source's and a tile's `@for`'s in the scope that holds the statement,
+and a producer binding's in a module body against the module's inputs
+and bindings. A name nothing binds fails the build, under `strict` and
+without it, because reading it as None would give the program an answer
+its author did not write. This program fails at build, naming `limt`
+and suggesting the `limit` the scope has:
 
-```polydat compile
+```text
 input cycle: u64
-for k in 1..4 where {k} > {limit} {
+limit := 2
+for k in 1..4 where {k} > {limt} {
     x := hash(k)
 }
 ```
 
-The same traversal nested in a body that declares `strict` fails the
-build, and the program around the body stays unchecked:
-
 ```text
-input cycle: u64
-for j in 1..3 {
-    pragma strict
-    for k in 1..4 where {k} > {limit} {
-        x := hash(k)
-    }
-}
+`for k in 1..4 where {k} > {limt}` at line 3, col 1: V3: `limt` read by predicate `{k} > {limt}` is bound neither by the comprehension nor by the scope it is evaluated in; did you mean `{limit}`?
 ```
 
-A module that declares `strict` refuses its own producers' unbound
-names under a host that declares no pragma, and a module that declares
-no pragma warns about them under a `strict` host.
+A name that is bound but holds None at run time, such as an extern with
+no default, is not refused, and reads None:
+
+```polydat compile
+input cycle: u64
+extern limit: u64
+for k in 1..4 where {k} > {limit} {
+    x := hash(k)
+}
+```
 
 ---
 
@@ -2185,20 +2182,19 @@ A string in a predicate is quoted, as everywhere in the language:
 `{region} == "us-east"` or `{region} == 'us-east'`. A bare word is a
 name, never a string, and a predicate has no names beside its elements,
 so `{region} == us-east` reads `us - east` as a subtraction of two names
-that nothing supplies. Under `pragma strict` the compile refuses it,
-saying a string is quoted; otherwise the compile warns, saying the same,
-and the two names read None, so the predicate keeps no tuple.
+that nothing supplies. The compile refuses it, under `pragma strict` or
+not, saying a string is quoted.
 
 Every name a source or a predicate reads is bound by the comprehension
 or is a name of the scope the traversal opens in: a source reads the
 elements of the clauses before it, a predicate its tuple's elements, and
 both read the enclosing scope's wires, which the traversal captures when
 it opens. A name that is neither is bound nowhere (comprehension_forms.md
-§5 V3). Under `pragma strict` (§[14](#sec-pragmas)) the compile refuses
-it, naming it and where it is read. Otherwise the compile records a
-warning naming the same, and the name reads None: a source reading it
-yields nothing, and a predicate that reads it for a tuple keeps that
-tuple not.
+§5 V3). The compile refuses it under every pragma (§[14](#sec-pragmas)),
+naming it, where it is read, and the nearest name the comprehension
+binds or the scope has. This holds for a predicate's names, a range's
+bound (`0..zz`), a generator's argument (`pow2({zz})`) and a whole
+source alike.
 
 ```polydat compile
 input cycle: u64
@@ -2321,9 +2317,11 @@ for p in partitions("*/4", 1000) {
 over the resolved comprehension, so the wire's value is the
 comprehension, held as an `ext` value. A traversal may name a producer instead of inline
 text, and reads the producer's element names. A **derivation**,
-`for <producer> where …` or `for <producer> order …` (or both), applies
-the algebra's filter and order to a producer bound earlier in the same
-scope; derivations chain. A bare producer name alone in expression
+`for <producer> where …` or `for <producer> order …`, applies the
+algebra's filter and order to a producer bound earlier in the same
+scope. It takes `where` and `order` in any number and order, as inline
+comprehension text does (`for sweep where {k} > 1 where {k} < 5` is one
+filter, comprehension_forms.md §7.2 F1), and derivations chain. A bare producer name alone in expression
 position (`x := for sweep`) is a parse error, since it modifies nothing.
 
 ```polydat compile
@@ -2344,9 +2342,13 @@ input cycle: u64
 sweep := for k in 1..9, limit in 10, 20, 30
 large := for sweep where {k} > 3
 ordered := for large order lex
+band := for sweep where {k} > 2 where {k} < 7 order reverse_lex where {limit} > 10
 for ordered {
     f := hash(k)
     g := u64_add(limit, k)
+}
+for band {
+    h := hash(k)
 }
 ```
 
@@ -2862,6 +2864,10 @@ The parser/compiler reject, with diagnostics:
   `bool` port without `as bool` (§[7.2](#sec-truth)).
 - Under `pragma strict`, a name a program reads and declares nowhere
   (§[4](#sec-inputs)).
+- Under every pragma, a name a comprehension's source or predicate reads
+  that the comprehension does not bind and the scope does not have, in a
+  `for` statement, a producer, a `fold`'s source and a tile's `@for`
+  (§[16](#sec-for), comprehension_forms.md §5 V3).
 - An operator, an `if`, a `min` or a `max` over a `u64` and a signed
   integer whose `u64` is not a constant `i64` holds, and over a 128-bit
   integer (§[6.2](#sec-arithmetic)); `-x` over such a `u64` or a 128-bit

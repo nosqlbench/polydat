@@ -50,7 +50,7 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
         let (head, modifiers) = split_modifiers(trimmed);
         let clauses = parse_comprehension_text(&head)?;
         let body = clauses_to_algebra(&clauses).map_err(|e| e.to_string())?;
-        return apply_modifiers(body, modifiers);
+        return apply_modifiers(body, &modifiers);
     }
     let close = scanned
         .close_of_leading_bracket()
@@ -76,16 +76,28 @@ pub fn parse_comprehension_algebra(text: &str) -> Result<Comprehension, String> 
             rest.trim()
         ));
     }
-    apply_modifiers(comp, modifiers)
+    apply_modifiers(comp, &modifiers)
 }
 
-/// A trailing modifier of a comprehension, with its text.
+/// A trailing modifier of a comprehension, with its text: what follows
+/// a comprehension, or the producer a derivation names, in source order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Modifier {
+pub enum Modifier {
     /// `where <predicate>`.
     Where(String),
     /// `order <strategy>`.
     Order(String),
+}
+
+impl Modifier {
+    /// The modifier as the text writes it, with its keyword:
+    /// `where {k} > 1` or `order halton/5`.
+    pub fn to_text(&self) -> String {
+        match self {
+            Modifier::Where(predicate) => format!("where {predicate}"),
+            Modifier::Order(spec) => format!("order {spec}"),
+        }
+    }
 }
 
 /// Split `text` into the comprehension before its first trailing
@@ -93,7 +105,7 @@ enum Modifier {
 /// begins at a ` where ` or ` order ` keyword that stands outside
 /// every bracket and every string literal, read by the one rule of
 /// [`crate::comprehension::scan`], and runs to the next one.
-fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
+pub fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
     /// What turns a modifier's text into the modifier.
     type Make = fn(String) -> Modifier;
     const KEYWORDS: [(&str, Make); 2] =
@@ -136,10 +148,13 @@ fn split_modifiers(text: &str) -> (String, Vec<Modifier>) {
 
 /// Wrap `comp` in its modifiers, in the order they were written. A
 /// `where` directly on a filter joins its predicate to the filter's
-/// (§7.2 F1: `filter(filter(c, p), q)` is `filter(c, p && q)`).
-fn apply_modifiers(
+/// (§7.2 F1: `filter(filter(c, p), q)` is `filter(c, p && q)`), whether
+/// the filter was written in the same text or ends the producer a
+/// derivation names. A `where` with no predicate, and an `order` whose
+/// spec names no strategy, are refused.
+pub fn apply_modifiers(
     mut comp: Comprehension,
-    modifiers: Vec<Modifier>,
+    modifiers: &[Modifier],
 ) -> Result<Comprehension, String> {
     for modifier in modifiers {
         comp = match modifier {
@@ -152,11 +167,11 @@ fn apply_modifiers(
                         child,
                         predicate: first,
                     } => Comprehension::filter(*child, format!("({first}) && ({predicate})")),
-                    other => Comprehension::filter(other, predicate),
+                    other => Comprehension::filter(other, predicate.clone()),
                 }
             }
             Modifier::Order(spec) => {
-                let order = parse_order_spec(&spec)?;
+                let order = parse_order_spec(spec)?;
                 let (strategy, truncation, seed) =
                     convert_order(&order).map_err(|e| e.to_string())?;
                 order_over(comp, strategy, truncation, seed).map_err(|e| e.to_string())?

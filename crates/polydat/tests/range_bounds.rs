@@ -10,15 +10,14 @@
 //! producer and tile, and a module's `for` argument, on every engine and
 //! provenance mode.
 //!
-//! And a predicate's bare word is a name nothing supplies (§5 V3): under
-//! `pragma strict` a `for` statement, a producer and a `fold`'s source
-//! refuse it, naming it, and outside it each compiles with the V3
-//! warning; a tile's `@for`, whose predicate sees only its elements,
-//! refuses it in both.
+//! And a name a bound or a predicate reads that nothing has is refused
+//! (§5 V3), under every pragma: a predicate's bare word or `{name}`, and
+//! a bare or braced bound, in a `for` statement, a producer, a `fold`'s
+//! source and a tile's `@for`, with one refusal that names it and the
+//! nearest known name.
 
 use polydat::ast::Value;
 use polydat::dsl::compile::{CompileOptions, compile};
-use polydat::kernel::CompileLedger;
 use polydat::{Engine, JitMode, Kernel, Provenance};
 
 /// The interpreter with each cone mode, and each engine in every
@@ -207,6 +206,27 @@ fn a_tile_projects_a_bare_bound_range() {
     }
 }
 
+/// A projection nested in a projection's body reads a bare bound from
+/// the tile's scope as the outer one does: the wire reaches the body
+/// program, where it was left out and the nested projection was refused
+/// (or, before V3 was refused always, rendered nothing).
+#[test]
+fn a_nested_projection_reads_a_bare_bound_from_the_tile_s_scope() {
+    let src = format!(
+        "{HEAD}tile t := \"@for i in 0..2 {{@for k in i..b, j in k..=b sep \\\",\\\" {{${{k}}${{j}}}}|}}\"\n"
+    );
+    for engine in engines() {
+        let mut k = kernel(&src, engine);
+        k.put_coordinates(&[1]);
+        // `b` is 2 at cycle 1.
+        assert_eq!(
+            k.pull("t"),
+            Value::Str("00,01,02,11,12|11,12|".into()),
+            "{engine}"
+        );
+    }
+}
+
 /// Each `for` statement's activations, the elements bound at each: a
 /// statement at the top, in a `for` body over the outer element and a
 /// wire of the scope, and over an earlier clause's element, bare and as
@@ -336,52 +356,44 @@ fn a_for_body_reads_a_bare_bound_from_its_scope() {
     }
 }
 
-/// A bare bound naming nothing the scope has reads None, as a placeholder
-/// that names nothing does: the V3 warning names it outside `pragma
-/// strict`, and under it the statement is refused, naming it.
+/// A bare bound naming nothing the scope has is refused at build, as a
+/// placeholder that names nothing is, under `pragma strict` or not, and
+/// the refusal suggests a name the scope has that is near it.
 #[test]
-fn a_bare_bound_that_names_nothing_is_a_v3_read() {
+fn a_bare_bound_that_names_nothing_is_refused() {
     for engine in engines() {
-        let src = "input cycle: u64\nfor k in 0..zz {\n    x := k\n}\n";
-        let ledger = CompileLedger::new();
-        let mut k = compile(
-            src,
-            &CompileOptions::default()
-                .ledger(ledger.clone())
-                .engine(engine),
-        )
-        .unwrap_or_else(|e| panic!("{engine}: {e}"));
-        let warnings = ledger.unresolved_names();
-        assert_eq!(
-            warnings.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "`for k in 0..zz` at line 2, col 1: V3: `zz` read by clause 'k' in `0..zz` is \
-                 bound neither by the comprehension nor by the scope it is evaluated in, so it \
-                 reads None, as a name nothing binds does outside `pragma strict`"
-                    .to_string()
-            ],
-            "{engine}"
-        );
-        k.put_coordinates(&[1]);
-        let mut stream = k.traverse(0).unwrap();
-        assert!(stream.advance().unwrap().is_none(), "{engine}");
-        let Err(err) = compile(
-            &format!("pragma strict\n{src}"),
-            &CompileOptions::default().engine(engine),
-        ) else {
-            panic!("{engine}: compiles under pragma strict")
+        for pragma in ["", "pragma strict\n"] {
+            let line = if pragma.is_empty() { 2 } else { 3 };
+            for bound in ["zz", "{zz}"] {
+                let src =
+                    format!("{pragma}input cycle: u64\nfor k in 0..{bound} {{\n    x := k\n}}\n");
+                let Err(err) = compile(&src, &CompileOptions::default().engine(engine)) else {
+                    panic!("{engine}: compiles\n{src}")
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "`for k in 0..{bound}` at line {line}, col 1: V3: `zz` read by clause 'k' \
+                         in `0..{bound}` is bound neither by the comprehension nor by the scope it \
+                         is evaluated in"
+                    ),
+                    "{engine}"
+                );
+            }
+        }
+        let src = "input cycle: u64\nlimit := 4\nfor k in 0..limt {\n    x := k\n}\n";
+        let Err(err) = compile(src, &CompileOptions::default().engine(engine)) else {
+            panic!("{engine}: compiles\n{src}")
         };
-        assert_eq!(
-            err.to_string(),
-            "`for k in 0..zz` at line 3, col 1: V3: `zz` read by clause 'k' in `0..zz` is bound \
-             neither by the comprehension nor by the scope it is evaluated in",
-            "{engine}"
+        assert!(
+            err.to_string().ends_with("; did you mean `limit`?"),
+            "{engine}: {err}"
         );
     }
 }
 
 /// The predicate `{k} > nosuch` in each position the program compiles it:
-/// the statement as the refusal and the warning name it, and the source.
+/// the statement as the refusal names it, and the source.
 fn predicate_positions() -> Vec<(&'static str, String)> {
     let add = "add(acc: u64, x: u64) -> (o: u64) := { o := acc + x }\n";
     vec![
@@ -399,11 +411,15 @@ fn predicate_positions() -> Vec<(&'static str, String)> {
                 "input cycle: u64\n{add}o := fold(for k in 0..4 where {{k}} > nosuch, add, 0)\n"
             ),
         ),
+        (
+            "tile 't': projection: `for k in 0..4 where {k} > nosuch` at line 3, col 1",
+            "input cycle: u64\ntile t := \"@for k in 0..4 where {k} > nosuch {${k}}\"\n"
+                .to_string(),
+        ),
     ]
 }
 
-/// The V3 text of `{k} > nosuch`'s read, without what the lax warning
-/// adds.
+/// The V3 refusal of `{k} > nosuch`'s read.
 const NOSUCH: &str = "V3: `nosuch` read by predicate `{k} > nosuch` is bound neither by the \
                       comprehension nor by the scope it is evaluated in";
 
@@ -412,86 +428,90 @@ const HINT: &str = "; a bare word in a predicate is a name, which nothing suppli
                     a predicate is quoted, as in `\"nosuch\"`, and a scope's name is read as \
                     `{nosuch}`";
 
-/// Under `pragma strict` a predicate's unknown bare word refuses a `for`
-/// statement, a producer and a `fold`'s source, naming it.
+/// A predicate's unknown bare word refuses a `for` statement, a
+/// producer, a `fold`'s source and a tile's `@for` with one refusal,
+/// naming it, under `pragma strict`, under `strict_values` and under no
+/// pragma.
 #[test]
-fn pragma_strict_refuses_an_unknown_predicate_name_in_every_position() {
+fn an_unknown_predicate_name_is_refused_in_every_position() {
     for engine in engines() {
         for (statement, src) in predicate_positions() {
-            let src = format!("pragma strict\n{src}");
-            let Err(err) = compile(&src, &CompileOptions::default().engine(engine)) else {
-                panic!("{engine}: compiles under pragma strict\n{src}")
-            };
-            assert_eq!(
-                err.to_string(),
-                format!("{statement}: {NOSUCH}{HINT}"),
-                "{engine}"
-            );
-        }
-    }
-}
-
-/// Outside `pragma strict` each position compiles with the V3 warning,
-/// naming the word, and the predicate keeps no tuple.
-#[test]
-fn an_unknown_predicate_name_warns_outside_strict_in_every_position() {
-    for engine in engines() {
-        for (statement, src) in predicate_positions() {
-            // The line moves up one without the pragma.
-            let statement = statement
-                .replace("line 3", "line 2")
-                .replace("line 4", "line 3");
-            let ledger = CompileLedger::new();
-            let mut k = compile(
-                &src,
-                &CompileOptions::default()
-                    .ledger(ledger.clone())
-                    .engine(engine),
-            )
-            .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
-            let warnings: Vec<String> = ledger
-                .unresolved_names()
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            let warning = format!(
-                "{statement}: {NOSUCH}, so it reads None, as a name nothing binds does outside \
-                 `pragma strict`{HINT}"
-            );
-            // A traversal over the producer is not written, so each
-            // position reads the word once.
-            assert_eq!(warnings, vec![warning], "{engine}\n{src}");
-            k.put_coordinates(&[1]);
-            if src.contains("fold") {
-                assert_eq!(k.pull("o"), Value::U64(0), "{engine}");
-            }
-            for i in 0..k.traversals().len() {
-                let mut stream = k.traverse(i).unwrap();
-                assert!(stream.advance().unwrap().is_none(), "{engine}");
+            for pragma in ["pragma strict\n", "pragma strict_values\n", ""] {
+                let src = format!("{pragma}{src}");
+                // The line moves up one without a pragma.
+                let statement = if pragma.is_empty() {
+                    statement
+                        .replace("line 3", "line 2")
+                        .replace("line 4", "line 3")
+                } else {
+                    statement.to_string()
+                };
+                let Err(err) = compile(&src, &CompileOptions::default().engine(engine)) else {
+                    panic!("{engine}: compiles\n{src}")
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!("{statement}: {NOSUCH}{HINT}"),
+                    "{engine}"
+                );
             }
         }
     }
 }
 
-/// A tile's `@for` refuses a predicate's bare word under `pragma strict`
-/// and outside it, as it refuses a placeholder naming a wire outside the
-/// comprehension: its predicate sees only its elements.
+/// A `{nosuch}` placeholder in a predicate is refused in every position
+/// by the same refusal, which suggests the nearest name the
+/// comprehension binds or the scope has, written as a predicate reads
+/// it; a tile's `@for` then refuses a known wire of the scope, which its
+/// predicate does not see.
 #[test]
-fn a_tile_refuses_an_unknown_predicate_name() {
-    let refusal = "tile 't': projection `for k in 0..4 where {k} > nosuch`: predicate `{k} > \
-                   nosuch` reads the bare word `nosuch`, a name nothing supplies; a projection's \
-                   predicate sees only its elements, each read as `{k}`, and a string in a \
-                   predicate is quoted, as in `\"nosuch\"`";
+fn an_unknown_predicate_placeholder_is_refused_with_the_nearest_name() {
     for engine in engines() {
-        for pragma in ["", "pragma strict\n"] {
+        for (statement, src) in predicate_positions() {
+            // `limit := 2` takes the line a pragma takes in the
+            // statement's position.
+            let statement = statement.replace("nosuch", "{limt}");
             let src = format!(
-                "{pragma}input cycle: u64\ntile t := \"@for k in 0..4 where {{k}} > nosuch {{${{k}}}}\"\n"
-            );
+                "input cycle: u64\nlimit := 2\n{}",
+                src.trim_start_matches("input cycle: u64\n")
+            )
+            .replace("nosuch", "{limt}");
             let Err(err) = compile(&src, &CompileOptions::default().engine(engine)) else {
                 panic!("{engine}: compiles\n{src}")
             };
-            assert_eq!(err.to_string(), refusal, "{engine}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{statement}: V3: `limt` read by predicate `{{k}} > {{limt}}` is bound neither \
+                     by the comprehension nor by the scope it is evaluated in; did you mean \
+                     `{{limit}}`?"
+                ),
+                "{engine}\n{src}"
+            );
+            // An element a letter off is suggested as itself.
+            let src = src.replace("{limt}", "{kk}");
+            let Err(err) = compile(&src, &CompileOptions::default().engine(engine)) else {
+                panic!("{engine}: compiles\n{src}")
+            };
+            assert!(
+                err.to_string().ends_with("; did you mean `{k}`?"),
+                "{engine}: {err}"
+            );
         }
+        // The name the tile's predicate reads is a wire of the scope:
+        // known, so not V3, and outside what the projection's predicate
+        // sees.
+        let src = "input cycle: u64\nlimit := 2\ntile t := \"@for k in 0..4 where {k} > {limit} {${k}}\"\n";
+        let Err(err) = compile(src, &CompileOptions::default().engine(engine)) else {
+            panic!("{engine}: compiles\n{src}")
+        };
+        assert_eq!(
+            err.to_string(),
+            "tile 't': projection `for k in 0..4 where {k} > {limit}`: predicate placeholder \
+             `{limit}` names a wire outside the comprehension; a projection's predicate sees only \
+             its elements",
+            "{engine}"
+        );
         // An element read bare is a bare word too.
         let src = "input cycle: u64\ntile t := \"@for k in 0..4 where k > 1 {${k}}\"\n";
         let Err(err) = compile(src, &CompileOptions::default().engine(engine)) else {
@@ -499,7 +519,7 @@ fn a_tile_refuses_an_unknown_predicate_name() {
         };
         assert!(
             err.to_string()
-                .contains("reads the bare word `k`, a name nothing supplies"),
+                .contains("V3: `k` read by predicate `k > 1` is bound neither"),
             "{engine}: {err}"
         );
     }

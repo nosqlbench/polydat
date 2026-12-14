@@ -412,16 +412,34 @@ const PREDICATES: &[&str] = &[
 const CHAINS: &[&str] = &["[w] [o]", "w w [o]", "[w] o w", "[w] o o", "w o w o"];
 
 /// Derivation shapes: `where`, `order`, both, both over a base that
-/// has a `where` of its own, and a derivation of a derivation.
+/// has a `where` of its own, a derivation of a derivation, and the
+/// chained modifiers a derivation takes as an inline comprehension
+/// does (comprehension_forms.md §7.2 F1): two `where`s, and a `where`
+/// after an `order`.
 const DERIVES: &[&str] = &[
     "where",
     "order",
     "where order",
     "where order, base has a where",
     "derivation of a derivation",
+    "where where",
+    "order where",
 ];
 const DERIVE_OVER_WHERE: usize = 3;
 const DERIVE_CHAIN: usize = 4;
+
+/// The modifiers [`Gen::derivation`] writes for a derivation shape of
+/// [`DERIVES`]: `where` (0), `order` (1), both (2, which the shapes over
+/// a base with a `where` and a derivation of a derivation write too),
+/// two `where`s (3), and `order` then `where` (4).
+fn derive_which(shape: usize) -> usize {
+    match shape {
+        0 | 1 => shape,
+        5 => 3,
+        6 => 4,
+        _ => 2,
+    }
+}
 
 /// The deepest `for` nesting the generator emits.
 const MAX_DEPTH: usize = 2;
@@ -577,23 +595,45 @@ const REFUSALS: &[(&str, &str)] = &[
         "fzbad := for fzr in 1..9 order shuffle(count=3, sed=7)",
         "order shuffle: takes no 'sed' argument; it takes count, seed",
     ),
-    // A predicate's bare word is a name nothing supplies, which
-    // `pragma strict` refuses in a traversal, a producer and a `fold`'s
-    // source alike (comprehension_forms.md §5 V3).
+    // A name nothing binds, a predicate's bare word or `{name}`, a
+    // range's bound or a generator's argument, is refused under every
+    // pragma, in a traversal, a producer and a `fold`'s source alike
+    // (comprehension_forms.md §5 V3).
     (
-        "pragma strict\nfor fzr in 1..9 where {fzr} > fznosuch {\n    fzq := hash(fzr)\n}",
+        "for fzr in 1..9 where {fzr} > fznosuch {\n    fzq := hash(fzr)\n}",
         "V3: `fznosuch` read by predicate `{fzr} > fznosuch` is bound neither by the \
          comprehension nor by the scope it is evaluated in",
     ),
     (
-        "pragma strict\nfzbad := for fzr in 1..9 where {fzr} > fznosuch",
+        "fzbad := for fzr in 1..9 where {fzr} > fznosuch",
         "V3: `fznosuch` read by predicate `{fzr} > fznosuch` is bound neither by the \
          comprehension nor by the scope it is evaluated in",
     ),
     (
-        "pragma strict\nfzq := fold(for fzi in 0..3 where {fzi} > fznosuch, u64_add(_, _), 0)",
+        "fzq := fold(for fzi in 0..3 where {fzi} > fznosuch, u64_add(_, _), 0)",
         "V3: `fznosuch` read by predicate `{fzi} > fznosuch` is bound neither by the \
          comprehension nor by the scope it is evaluated in",
+    ),
+    (
+        "pragma strict\nfor fzr in 1..9 where {fzr} > {fznosuch} {\n    fzq := hash(fzr)\n}",
+        "V3: `fznosuch` read by predicate `{fzr} > {fznosuch}` is bound neither",
+    ),
+    (
+        "for fzr in 1..9 where {fzr} > {fzrr} {\n    fzq := hash(fzr)\n}",
+        "V3: `fzrr` read by predicate `{fzr} > {fzrr}` is bound neither by the comprehension \
+         nor by the scope it is evaluated in; did you mean `{fzr}`?",
+    ),
+    (
+        "fzbad := for fzr in 0..fznosuch",
+        "V3: `fznosuch` read by clause 'fzr' in `0..fznosuch` is bound neither",
+    ),
+    (
+        "for fzr in pow2({fznosuch}) {\n    fzq := hash(fzr)\n}",
+        "V3: `fznosuch` read by clause 'fzr' in `pow2({fznosuch})` is bound neither",
+    ),
+    (
+        "fzq := fold(for fzi in 0..{fznosuch}, u64_add(_, _), 0)",
+        "V3: `fznosuch` read by clause 'fzi' in `0..{fznosuch}` is bound neither",
     ),
     // A doubled `where` has no predicate.
     (
@@ -1543,8 +1583,8 @@ impl Gen {
             if self.rng.coin(40) {
                 // A derived head: `for base where ... order ... {`.
                 let which = match self.plan {
-                    Some(p) => p.derive.min(2),
-                    None => self.rng.range(3),
+                    Some(p) => derive_which(p.derive),
+                    None => self.rng.range(5),
                 };
                 let (text, _) = self.derivation(&producer, &base, which);
                 (text, base.elems)
@@ -1638,16 +1678,31 @@ impl Gen {
 
     /// A derivation of the producer `base_name`, whose comprehension is
     /// `base`: `base where <pred>` (`which` 0), `base order <spec>`
-    /// (1), or both. Returns its text and the comprehension it
-    /// denotes, the base's clauses under the base's modifiers and then
-    /// its own.
+    /// (1), both (2), `base where <pred> where <pred>` (3), or `base
+    /// order <spec> where <pred>` (4) ([`derive_which`]). A base with no
+    /// elements takes an order in place of its `where`s. Returns its
+    /// text and the comprehension it denotes, the base's clauses under
+    /// the base's modifiers and then its own.
     fn derivation(&mut self, base_name: &str, base: &Comp, which: usize) -> (String, Comp) {
         self.used |= USED_DERIVE;
+        let kinds: &[char] = match which {
+            0 => &['w'],
+            1 => &['o'],
+            3 => &['w', 'w'],
+            4 => &['o', 'w'],
+            _ => &['w', 'o'],
+        };
         let mut own = Vec::new();
-        if which != 1 && !base.elems.is_empty() {
-            own.push(Mod::Where(self.comparison(&base.elems)));
+        for kind in kinds {
+            if *kind == 'w' {
+                if !base.elems.is_empty() {
+                    own.push(Mod::Where(self.comparison(&base.elems)));
+                }
+            } else if let Some(order) = self.order_use(true, base.indexed) {
+                own.push(Mod::Order(order));
+            }
         }
-        if (which != 0 || base.elems.is_empty())
+        if own.is_empty()
             && let Some(order) = self.order_use(true, base.indexed)
         {
             own.push(Mod::Order(order));
@@ -1711,7 +1766,7 @@ impl Gen {
                 let (text, second) = self.derivation(&mid, &first, 2);
                 self.bind_derived(lines, out, text, second);
             } else {
-                let (text, comp) = self.derivation(&name, &c, shape.min(2));
+                let (text, comp) = self.derivation(&name, &c, derive_which(shape));
                 self.bind_derived(lines, out, text, comp);
             }
         }
@@ -1763,7 +1818,7 @@ impl Gen {
                     let which = if p.derive == DERIVE_CHAIN {
                         2
                     } else {
-                        p.derive.min(2)
+                        derive_which(p.derive)
                     };
                     let (text, flat) = self.derivation(&name, &base, which);
                     let own = flat.mods[base.mods.len()..].to_vec();

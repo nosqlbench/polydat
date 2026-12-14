@@ -497,8 +497,16 @@ A run computes only the outputs it pulls, so the statistics run only when
 `--emit-outputs` names them. `--emit-outputs random,lfsr_stats,feistel_stats`
 selects every member of each record. On native and pure native the two
 records' folds are one native segment (`polydat explain … engines`), which
-runs whole, so naming either record computes both. The file's header gives
-the measured numbers and what each measure's ideal is.
+runs whole, so naming either record computes both. Each sampled position
+runs each fold's body once, and a native fold over an integer range runs
+its rounds in a loop of native code: on 2026-12-14 (Xeon Platinum 8375C,
+load average 2 to 5, `instructions:u` at `window=200000` less
+`window=100000`, `length=1048576`, over the four folds) `lfsr_stats` cost
+13,535, 2,063, 199 and 199 instructions per position and fold on the
+interpreter, the closure tier, native and pure native, and `feistel_stats`
+13,630, 2,166, 316 and 316, each record's native figures from a copy of
+the file without the other. The file's header gives the measured numbers
+and what each measure's ideal is.
 
 ## Reading a comparison
 

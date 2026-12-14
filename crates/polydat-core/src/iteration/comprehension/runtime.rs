@@ -263,10 +263,12 @@ pub fn evaluate_for_iteration_reported(
 /// whose reads of None made an evaluation of its source yield nothing
 /// ([`NoneReads`]).
 ///
-/// Outside `pragma strict`, a source that reads a name nothing binds,
-/// or a name bound to None, yields nothing (comprehension_forms.md §5
-/// V3). A host that holds such a name as an error, naming the clause,
-/// reads the clause's entry here instead of checking the scope again.
+/// A source that reads a name `scope` does not have, or a name bound to
+/// None, yields nothing (comprehension_forms.md §5 V3): a compile
+/// refuses the first kind, and this evaluator, which compiles nothing,
+/// reads it as None, as it does a composition nothing binds. A host
+/// that holds such a name as an error, naming the clause, reads the
+/// clause's entry here instead of checking the scope again.
 pub fn evaluate_for_iteration_with_none_reads(
     comp: &Validated,
     scope: &dyn Lookup,

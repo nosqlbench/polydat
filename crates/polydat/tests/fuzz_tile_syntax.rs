@@ -85,13 +85,14 @@
 //! - **A predicate's unknown name** (comprehension_forms.md §5 V3). When
 //!   the program holds a projection, the combination's comprehension
 //!   with `where {k} > fznosuch` added, a bare word nothing supplies,
-//!   must be refused by a tile's projection, naming the word, and by a
-//!   `for` statement over the same text under `pragma strict`, on the
+//!   and with `where {k} > {fznosuch}`, must be refused by a tile's
+//!   projection and by a `for` statement over the same text, under no
+//!   pragma, with the one V3 refusal naming the name, on the
 //!   interpreter and, under the sweep, on every engine.
 //!
 //! The combinations run in the stratified order of `common::superfuzz`,
 //! which reaches every value of every dimension, depths included,
-//! within the first 26 combinations, the count of projection
+//! within the first 28 combinations, the count of projection
 //! comprehensions. The run stops at 1000 combinations or 60 seconds,
 //! whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
 //! `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default, a
@@ -253,8 +254,12 @@ const COMPREHENSIONS: &[(&str, &str)] = &[
     // Continuous sources under a sampling order.
     ("k in 0.0..1.0 order halton/3", "${k}"),
     ("k in normal(0, 1) order lhs(count=2, seed={n})", "${k}"),
-    // A derivation of a producer.
+    // A derivation of a producer, and derivations whose modifiers chain:
+    // two `where`s, which conjoin (comprehension_forms.md §7.2 F1), and a
+    // `where` after an `order`.
     ("sweep where {k} > 1 order lex/2", "${k}"),
+    ("sweep where {k} > 0 where {k} < 3", "${k}"),
+    ("sweep order reverse_lex where {k} > 1", "${k}"),
     // Quoted strings of multi-byte text holding the keywords, commas,
     // and brackets a comprehension splits at, and quotes escaped inside
     // them, in the source and in the predicate. Where the directive
@@ -1621,10 +1626,10 @@ fn check_for_tuples(kind: usize, seed: u64, sweep: bool, tag: &str) -> Option<Ve
 }
 
 /// The planned comprehension with a `where` that reads `fznosuch`, a
-/// bare word nothing supplies (comprehension_forms.md §5 V3): the tile's
-/// projection refuses it, since its predicate sees only its elements,
-/// and so does a `for` statement over the same text under `pragma
-/// strict`, each naming the word. Each failure starts with `tag`.
+/// name nothing supplies, as a bare word and as a placeholder
+/// (comprehension_forms.md §5 V3): the tile's projection and a `for`
+/// statement over the same text, under no pragma, each refuse it with
+/// the one V3 refusal, naming it. Each failure starts with `tag`.
 fn check_unknown_predicate(kind: usize, seed: u64, sweep: bool, tag: &str) -> Vec<String> {
     let (comprehension, cells) = COMPREHENSIONS[kind];
     let comprehension = comprehension.replace("{n}", &(2 + seed % 5).to_string());
@@ -1634,37 +1639,37 @@ fn check_unknown_predicate(kind: usize, seed: u64, sweep: bool, tag: &str) -> Ve
         .split('}')
         .next()
         .unwrap_or("k");
-    // The read joins the comprehension's last `where`, which a
-    // derivation takes one of, or stands before its `order`; no list
+    // The read joins the comprehension's last `where`, or stands before
+    // its `order`; no list
     // string of [`COMPREHENSIONS`] holds ` where ` after the last
     // predicate, nor ` order ` in a comprehension with no `where`.
-    let unknown = format!("{{{element}}} > fznosuch");
-    let filtered = if let Some(at) = comprehension.rfind(" where ") {
-        format!(
-            "{} where {unknown} && {}",
-            &comprehension[..at],
-            &comprehension[at + 7..]
-        )
-    } else if let Some(at) = comprehension.find(" order ") {
-        format!(
-            "{} where {unknown}{}",
-            &comprehension[..at],
-            &comprehension[at..]
-        )
-    } else {
-        format!("{comprehension} where {unknown}")
-    };
-    let tile = format!("{PREAMBLE}tile t : json := [@for {filtered} {{ [{cells}] }}]\n{FOLLOWING}");
-    let traversal = format!(
-        "pragma strict\n{PREAMBLE}for {filtered} {{\n  tile cell : json := [{cells}]\n}}\n{FOLLOWING}"
-    );
-    let mut failures = check_refusal(&tile, "reads the bare word `fznosuch`", sweep, tag);
-    failures.extend(check_refusal(
-        &traversal,
-        "V3: `fznosuch` read by predicate",
-        sweep,
-        tag,
-    ));
+    let mut failures = Vec::new();
+    for read in ["fznosuch", "{fznosuch}"] {
+        let unknown = format!("{{{element}}} > {read}");
+        let filtered = if let Some(at) = comprehension.rfind(" where ") {
+            format!(
+                "{} where {unknown} && {}",
+                &comprehension[..at],
+                &comprehension[at + 7..]
+            )
+        } else if let Some(at) = comprehension.find(" order ") {
+            format!(
+                "{} where {unknown}{}",
+                &comprehension[..at],
+                &comprehension[at..]
+            )
+        } else {
+            format!("{comprehension} where {unknown}")
+        };
+        let tile =
+            format!("{PREAMBLE}tile t : json := [@for {filtered} {{ [{cells}] }}]\n{FOLLOWING}");
+        let traversal = format!(
+            "{PREAMBLE}for {filtered} {{\n  tile cell : json := [{cells}]\n}}\n{FOLLOWING}"
+        );
+        let needle = "V3: `fznosuch` read by predicate";
+        failures.extend(check_refusal(&tile, needle, sweep, tag));
+        failures.extend(check_refusal(&traversal, needle, sweep, tag));
+    }
     failures
 }
 
@@ -2070,7 +2075,7 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
             &tag,
         ));
         checked.checks.push(
-            "unknown predicate name: refused by the tile, and by a strict `for` over the same text",
+            "unknown predicate name: refused by the tile, and by a `for` over the same text, under no pragma",
         );
     }
     // The refused hole goes into a program that otherwise renders, so

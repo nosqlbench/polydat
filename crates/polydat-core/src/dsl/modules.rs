@@ -768,24 +768,24 @@ impl Compiler {
                             func_name
                         )
                     })?;
-                    let reads = crate::iteration::comprehension::unresolved_names(
+                    // The names the module's text can be near are its
+                    // inputs and its bindings, as the module writes them.
+                    let known: Vec<String> =
+                        module_inputs.iter().chain(&internal).cloned().collect();
+                    self.check_statement_names(
+                        &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
+                        b.span,
                         &comprehension,
-                        crate::iteration::comprehension::Surface::Traversal(&has),
-                    );
-                    let warning = self
-                        .check_statement_names(
-                            &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
-                            b.span,
-                            reads,
+                        &has,
+                        &known,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "producer '{}' inside module '{}': {e}",
+                            b.targets.join(","),
+                            func_name
                         )
-                        .map_err(|e| {
-                            format!(
-                                "producer '{}' inside module '{}': {e}",
-                                b.targets.join(","),
-                                func_name
-                            )
-                        })?;
-                    self.pending_events.extend(warning);
+                    })?;
                     let name = format!("{prefix}{}", b.targets.join(","));
                     let value = crate::iteration::comprehension::StreamerValue::in_scope(
                         rewritten.to_text(),
@@ -1460,14 +1460,9 @@ impl Compiler {
             // Renaming the base is the whole rewrite: the text follows
             // from it, so the base and the text cannot disagree.
             ForSourceKind::Producer(n) => Ok(ForSource::producer(renamed(n), source.span)),
-            ForSourceKind::Derived {
-                base,
-                filter,
-                order,
-            } => Ok(ForSource::derived(
+            ForSourceKind::Derived { base, modifiers } => Ok(ForSource::derived(
                 renamed(base),
-                filter.clone(),
-                order.clone(),
+                modifiers.clone(),
                 source.span,
             )),
             ForSourceKind::Comprehension(_) => {

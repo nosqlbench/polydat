@@ -381,7 +381,7 @@ is written, a `for` statement and its body, a producer, a `fold`'s
 source, a module's `for` argument, a tile's `@for`, and a module body,
 where a bare bound naming a parameter reads the caller's argument as
 the placeholder does. A bare bound that names nothing the scope has
-reads None, as such a placeholder does, and V3 reports it (§5).
+is refused at build, as such a placeholder is (§5 V3).
 
 Each range form, with literals the expression lexer reads, a bound read
 from the scope, and bounds read from an earlier clause, as placeholders
@@ -535,18 +535,19 @@ for p in a, b, c, q in [10, 20] {
 }
 ```
 
-The same bare source with nothing to resolve it, under `pragma strict`
-and outside it (the warning is a compile event):
+The same bare source with nothing to resolve it is refused at build,
+under `pragma strict` or not, and so is one a letter away from a name
+the scope has, which the refusal suggests:
 
 ```text
-for mnc in mnc_values { … }   # pragma strict: V3: `mnc_values` read by clause 'mnc' in `mnc_values` is bound neither by the comprehension nor by the scope it is evaluated in
-for mnc in mnc_values { … }   # otherwise, warning: V3: `mnc_values` read by clause 'mnc' in `mnc_values` is bound neither by the comprehension nor by the scope it is evaluated in, so it reads None, as a name nothing binds does outside `pragma strict`
+for mnc in mnc_values { … }   # V3: `mnc_values` read by clause 'mnc' in `mnc_values` is bound neither by the comprehension nor by the scope it is evaluated in
+for mnc in mnc_value { … }    # with mnc_values in scope: V3: `mnc_value` read by clause 'mnc' in `mnc_value` is bound neither by the comprehension nor by the scope it is evaluated in; did you mean `mnc_values`?
 ```
 
 A single bare-identifier source that resolves to no
 wire/const/param/outer-iter-var is never bound as its own name. In a
-comprehension it reads None and yields nothing, and V3 reports the
-name (§5); the standalone `evaluate_spec` refuses it with a quoting
+comprehension it is refused at build (§5 V3); the standalone
+`evaluate_spec` refuses it with a quoting
 hint (`… did not resolve … if you meant the literal string "X",
 quote it: "X"`). The compatibility
 rule for an unbracketed bare *label list* `a, b, c` retains
@@ -674,8 +675,8 @@ as part of the source (`x in fib({n})`), not as all of it.
 
 A whole operand whose body is not a name, such as a format
 specifier, and one whose name nothing binds, are read by the text
-rule, so an unbound name is reported as an unresolved placeholder and
-reads None (§5 V3) as before. Synthesis-time pre-evaluation
+rule, so an unbound name is refused as an unresolved placeholder
+(§5 V3). Synthesis-time pre-evaluation
 (`pre_evaluate_clause`) reads a whole source and each element of a
 bracketed list by the same rules, this one and §3.1.4's, against the
 prior elements' probes, the parent kernel and the workload params in
@@ -819,7 +820,7 @@ rewound when it runs out before the zip does. Every other child is
 **buffered**: drained once and replayed. The zip's working set is
 the sum of the buffered children's bounds; it is unbounded if a
 buffered child has no bound, and zero (the zip streams) if no child
-is buffered. In `zip_cycle({ticks}, 1..1000, [a, b, c])` the range and
+is buffered. In `zip_cycle({ticks}, 1..1000, ["a", "b", "c"])` the range and
 the list are indexed, the unknown-count `{ticks}` streams, and nothing
 is buffered.
 
@@ -834,7 +835,7 @@ for (x, y) in (1..10, 11..20) {
 for (x, y) in zip_truncate(1..10, 11..30) {
     b := u64_add(x, y)
 }
-for (t, x, c) in zip_cycle({ticks}, 1..1000, [a, b, c]) {
+for (t, x, c) in zip_cycle({ticks}, 1..1000, ["a", "b", "c"]) {
     d := u64_add(t, x)
 }
 ```
@@ -1224,8 +1225,8 @@ for k in 1..4 order lex {
 Not every syntactically-composable AST is semantically valid.
 The validity rules are **type-level constraints** the well-
 formedness check (Axiom C2) enforces. There are nine of them
-(V1 – V9). Every one but V3 is refused unconditionally; V3 is refused
-under strictness and is a warning otherwise.
+(V1 – V9). Every one is refused unconditionally, on every surface and
+under every pragma.
 
 **Axiom V1 (cartesian / zip disjoint names).** All children of
 a `cartesian` or `zip` must have disjoint tuple name sets.
@@ -1242,9 +1243,14 @@ sub-spaces.
 **Axiom V3 (name closure).** Every name a clause source or a filter
 predicate reads is bound by the comprehension where it is read, or
 supplied by the surface the comprehension is evaluated on. *Reason:* a
-name neither bound nor supplied has no value. Unlike the other axioms,
-V3 is refused only under strictness; outside it a name bound nowhere
-reads None, which gives the comprehension a defined meaning (below).
+name neither bound nor supplied has no value. Reading it as None would
+give the comprehension a meaning, a source that yields nothing or a
+predicate that keeps nothing, but not the one its author wrote, and
+the program would run with a silently wrong answer; so V3 is refused
+as the other axioms are, `pragma strict` or not. This holds for every
+place a comprehension reads a name: a predicate's `{name}` and its bare
+words, a range bound (`0..zz`, `0..{zz}`), a generator's argument
+(`pow2({zz})`), a whole source (`k in zz`), and a list element.
 
 What the comprehension binds where a name is read:
 
@@ -1291,42 +1297,38 @@ module body's producer bindings against the module's inputs and
 bindings, and the stream compile (`CompiledComprehension::from_ast`)
 checks against no name.
 
-Whether a name bound nowhere is refused depends on strictness at the
-place it is read:
+A name bound nowhere is refused, under every pragma and in either
+validation mode, with `ValidationError::V3UnresolvedNames`
+(`validate::check_names`, and `check_names_in` where the surface has a
+scope whose names it can list). The refusal is one text wherever the
+comprehension is written, a `for` statement, a producer binding, a
+`fold`'s source, a tile's `@for` and a module body's producer: it names
+the statement and where it is, each such name and where it is read, and
+the nearest name the comprehension binds or the scope has, within a
+third of the name's length in single-character edits, written as the
+place it is read reads a name (`{limit}` in a predicate, `limit` in a
+source). A bare word in a predicate is refused the same way, and the
+refusal shows how a string is quoted.
 
-- **Strict.** In a program, strictness is `pragma strict` in the scope
-  the statement is written in, decided lexically as every pragma is
-  ([polydat_grammar.md §14](polydat_grammar.md#sec-pragmas)); a module
-  body is strict under its own `pragma strict` alone. `strict_values`
-  and `strict_types` do not make it strict. On the stream surface
-  strictness is `Mode::Strict` (§5.8). A strict compile refuses the
-  comprehension with `ValidationError::V3UnresolvedNames`
-  (`validate::check_names`), which names each such name and where it is
-  read.
-- **Lax.** Otherwise the comprehension compiles with a V3 warning that
-  names each such name and where it is read. A program's compile records
-  it on the program tree's compile ledger as an `UnresolvedNameWarning`
-  (`CompileLedger::unresolved_names`), naming the statement, its line and
-  column, and each read, once per statement however many engines its
-  body compiles for, and logs it as a warning-level compile event with
-  the same text. The stream compile returns it as the first
-  `ValidationWarning::UnresolvedNames` of its report. A bare word in a
-  predicate warns the same way, and the warning shows how a string is
-  quoted.
-
-At run time a name bound nowhere reads None, and None propagates
+What the compile cannot know is read at run time, and a name read then
+that is bound nowhere reads None, which propagates
 ([None Semantics](none_semantics.md) Rule 1), identically on every
 surface and every engine:
 
+- A composed name `{k_{k}_limits}` is checked by its leaves at compile;
+  the name they compose to is read when the source is evaluated, and a
+  composition nothing binds yields nothing for the tuples that compose
+  it, because no compile can know it. A host that evaluates
+  comprehension text against a scope of its own
+  (`evaluate_for_iteration`) compiles nothing and reads every name this
+  way.
 - A clause source that reads None yields nothing, so every cartesian it
   takes part in yields nothing. The decision comes out of the
   evaluation: a source yields nothing when a name it reads after
   composition, a composed name, a placeholder, a bare reference, a list
   element, a call argument, or a cursor's extent, is bound nowhere or
   bound to None, and every other failure of the evaluation is the
-  comprehension's error (`RuntimeError::SourceEval`). A composed name
-  whose composition nothing binds yields nothing for the tuples that
-  compose it, under strictness too, because no compile can know it.
+  comprehension's error (`RuntimeError::SourceEval`).
 - The traversal evaluators report each such read per clause
   (`evaluate_for_iteration_with_none_reads`, which returns a `NoneReads`
   beside the `EvaluatedIteration`, indexed like its `clauses`): the
@@ -1350,9 +1352,9 @@ comprehension bound in a scope passes that scope's names
 one a traversal resolves and a stream cannot: the stream compile refuses
 a source that reads one with `ValidationError::ContextRequired` and a
 predicate that reads one with `ValidationError::PredicateContextRequired`
-(§9.5.2), under strictness or not. These are limits of the stream
-surface, which has no scope, not unbound names. A name that scope does
-not have either is V3, and a stream reads it as a traversal does.
+(§9.5.2). These are limits of the stream surface, which has no scope,
+not unbound names. A name that scope does not have either is V3, which
+the stream compile refuses as a traversal's compile does.
 
 **Axiom V4 (strategy input-shape contract).** Each named
 ordering strategy declares its accepted input `IndexFn` shape in
@@ -1619,8 +1621,8 @@ for [
 }
 ```
 
-Each axiom's refusal from the text form, as the compile reports it (V3
-under `pragma strict`; V7's Strict mismatch is the run-time error of
+Each axiom's refusal from the text form, as the compile reports it
+under every pragma (V7's Strict mismatch is the run-time error of
 §3.3):
 
 ```text
@@ -1628,6 +1630,9 @@ for (x, x) in (1..3, 1..3) { … }                                      # V1: `z
 for [ for k in 10, limit in 10..20, for limit in 100..200, k in 100 ] { … }   # V2: tuple shape (limit, k) does not match (k, limit)
 for k in 1..10, j in {nowhere} { … }                                  # V3: `nowhere` read by clause 'j' in `{nowhere}` is bound neither by the comprehension nor by the scope it is evaluated in
 for k in 1..10 where {k} > {zz} { … }                                 # V3: `zz` read by predicate `{k} > {zz}` is bound neither by the comprehension nor by the scope it is evaluated in
+for k in 1..10 where {k} > nosuch { … }                               # V3: `nosuch` read by predicate `{k} > nosuch` is bound neither by the comprehension nor by the scope it is evaluated in; a bare word in a predicate is a name, which nothing supplies: a string in a predicate is quoted, as in `"nosuch"`, and a scope's name is read as `{nosuch}`
+for k in 1..10 where {kk} > 2 { … }                                   # V3: `kk` read by predicate `{kk} > 2` is bound neither by the comprehension nor by the scope it is evaluated in; did you mean `{k}`?
+for k in 0..zz { … }                                                  # V3: `zz` read by clause 'k' in `0..zz` is bound neither by the comprehension nor by the scope it is evaluated in
 for k in 1..4, j in 0..{k} order halton/3 { … }                       # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
 for t in {ticks} order shuffle { … }                                  # V4: strategy `Shuffle` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
 for k in 1..10, limit in 1..10 where {k} * {limit} <= 50 order lex/3 order halton/2 { … }   # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
@@ -1644,11 +1649,10 @@ text.
 
 ### 5.8 Validation modes
 
-V1 – V9 are about **mathematical validity** — failing any of
-them except V3 produces an AST that has no defined meaning, and the
-validator rejects it unconditionally. V3 depends on strictness at the
-place the name is read (§5): outside it, a name bound nowhere reads
-None. There is a separate class of
+V1 – V9 are about **validity** — failing any of V1, V2 and V4 – V9
+produces an AST that has no defined meaning, and failing V3 one whose
+only meaning is not what it says (§5); the validator rejects each
+unconditionally, in either mode. There is a separate class of
 *degenerate but defined* compositions that the validator
 flags rather than rejects. These are mathematically well-formed
 (the operator's definition applies, the dispense sequence is
@@ -1658,9 +1662,7 @@ something else.
 
 Two validation modes:
 
-- **Permissive (default).** V1, V2, and V4 – V9 enforced as errors; on
-  the stream compile, V3 is the report's
-  `ValidationWarning::UnresolvedNames`;
+- **Permissive (default).** V1 – V9 enforced as errors;
   degenerate compositions emit a `ValidationWarning` containing
   the location, the degeneracy reason, and a suggested
   alternative if one exists. The comprehension compiles and
@@ -1673,13 +1675,8 @@ Two validation modes:
   every `ValidationWarning` to a hard error. Selected by a strict
   compile (`CompileOptions::strict`, the binary's `--strict`) and by
   `CompiledComprehension::from_ast_with(_, Mode::Strict)`. Used by
-  workload-loading paths that want a clean bill of health. On the
-  stream compile it refuses V3 as `ValidationError::V3UnresolvedNames`.
-  In a program's compile V3 follows `pragma strict` in the scope the
-  statement is written in, not the compile's mode (§5). A strict
-  compile puts `pragma strict` in the program's top scope
-  (polydat_grammar.md §14), so V3 is refused there and in every scope
-  that inherits it, and a module body follows its own pragmas.
+  workload-loading paths that want a clean bill of health. V3 is
+  refused in this mode as in the other.
 
 The degenerate-composition catalog:
 
@@ -2685,10 +2682,9 @@ whose input refuses it, a parent value an input refuses
 `Result`, failing when the comprehension does not compile. These
 surfaces supply no names (§5 V3). `compile` / `from_ast` compile
 with no enclosing scope, so a name the comprehension reads and does not
-bind is resolved nowhere: a `Strict` compile refuses it with
-`ValidationError::V3UnresolvedNames`, and a permissive one reports
-`ValidationWarning::UnresolvedNames` and streams the comprehension with
-the name read as None, as a traversal reads it.
+bind is resolved nowhere, and the compile refuses it in either mode
+with `ValidationError::V3UnresolvedNames`, as a traversal's compile
+does.
 `from_ast_in`, and `StreamerValue::compiled` for a producer wire, whose
 comprehension reads the names of the scope the wire is bound in, tell
 the names that scope has apart: a context-required source (§10.7.0: a
@@ -2701,8 +2697,8 @@ comprehension that binds only `k` in a scope that has `limit`, needs a
 scope the same way, and the compile refuses it with
 `ValidationError::PredicateContextRequired`, naming the predicate and
 those names. Those names are resolved on the traversal surface below. A
-name the scope does not have is not among them: it reads None on the
-stream as on the traversal. A `StreamerValue` holds the same
+name the scope does not have is not among them: it is V3, refused on
+the stream as on the traversal. A `StreamerValue` holds the same
 comprehension in either case.
 
 The following diagram shows the consumption surfaces and what each
@@ -4307,16 +4303,15 @@ same way (`predicate::CompiledPredicate`), per tuple:
   opens in, which captures it when it opens; a stream has none and
   refuses a predicate that reads a name that scope has when it compiles
   (`ValidationError::PredicateContextRequired`, §9.5.2). A name bound
-  nowhere reads None (§5 V3), and so does an element bound to None.
+  nowhere is refused at compile (§5 V3); an element bound to None, and
+  a name of the scope that holds None, read None.
 - **Literals.** Integers, floats, `true`, `false`, and quoted strings,
   `"us-east"` or `'us-east'`. A bare word is a name, never a string,
   as everywhere in the language (§3.1.4). A predicate has no names
   beside its elements, so a bare word is resolved nowhere (§5 V3):
-  `{region} == us-east` reads the names `us` and `east`. Under
-  strictness the compile refuses it, and otherwise it warns; either
-  diagnostic says a string in a predicate is quoted, as in `"us"`. At
-  run time the bare word reads None, and so does the expression that
-  reads it.
+  `{region} == us-east` reads the names `us` and `east`. The compile
+  refuses it under every pragma, and the refusal says a string in a
+  predicate is quoted, as in `"us"`.
 - **Whole operands.** In an expression the evaluator interpolates
   (arithmetic, a call, a cast), a placeholder that is a whole operand
   is written as the value it reads, so a string argument is a string
@@ -4393,12 +4388,10 @@ for k in 1..10, region in ["us-east", ""] where {region} {
 }
 ```
 
-A bare word under `pragma strict`, and outside it, where the compile
-warns and the predicate reads None:
+A bare word, refused under every pragma:
 
 ```text
-for k in 1..10, region in ["us-east", "eu-west"] where {region} == us-east { … }   # pragma strict: V3: `east` read by predicate `{region} == us-east`, `us` read by predicate `{region} == us-east` are bound neither by the comprehension nor by the scope it is evaluated in; a bare word in a predicate is a name, which nothing supplies: a string in a predicate is quoted, as in `"east"`, and a scope's name is read as `{east}`
-for k in 1..10, region in ["us-east", "eu-west"] where {region} == us-east { … }   # otherwise, warning: V3: … are bound neither by the comprehension nor by the scope it is evaluated in, so each reads None, as a name nothing binds does outside `pragma strict`; a bare word in a predicate is a name, which nothing supplies: …
+for k in 1..10, region in ["us-east", "eu-west"] where {region} == us-east { … }   # V3: `east` read by predicate `{region} == us-east`, `us` read by predicate `{region} == us-east` are bound neither by the comprehension nor by the scope it is evaluated in; a bare word in a predicate is a name, which nothing supplies: a string in a predicate is quoted, as in `"east"`, and a scope's name is read as `{east}`
 ```
 
 A predicate is **total** over tuples whose elements have known kinds
@@ -5212,18 +5205,18 @@ AST: `zip([clause(x, 1..=10), clause(y, 100..200..10)], Strict)`
 ### 11.8 Cycle zip with one unbounded child
 
 ```text
-for (tick, color) in zip_cycle({tick_stream}, [red, green, blue])
+for (tick, color) in zip_cycle({tick_stream}, ["red", "green", "blue"])
 ```
 
 ```polydat compile
 input cycle: u64
 extern tick_stream: vec_u64 = "[1, 2, 3, 4, 5]"
-for (tick, color) in zip_cycle({tick_stream}, [red, green, blue]) {
+for (tick, color) in zip_cycle({tick_stream}, ["red", "green", "blue"]) {
     a := hash(tick)
 }
 ```
 
-AST: `zip([clause(tick, {tick_stream}), clause(color, [red, green, blue])], Cycle)`
+AST: `zip([clause(tick, {tick_stream}), clause(color, ["red", "green", "blue"])], Cycle)`
 
 - Cardinality: `Unbounded` (tick_stream is unbounded;
   color repeats indefinitely).
@@ -5728,11 +5721,8 @@ context-required source or a predicate that reads a name of the scope
 it is compiled in, is refused with an error naming it (§9.5.2), never
 dispensed empty. A source that reads a name resolved nowhere, bound
 neither by an earlier axis nor in that scope, is not one of these
-(§5 V3): a strict compile refuses it with
-`ValidationError::V3UnresolvedNames`, and a permissive one warns
-(`ValidationWarning::UnresolvedNames`) and dispenses what the
-comprehension yields with the name read as None, and such a source
-yields nothing (§9.5.2).
+(§5 V3): the compile refuses it in either mode with
+`ValidationError::V3UnresolvedNames`.
 
 ## 15. Open design questions
 
