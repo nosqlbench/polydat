@@ -812,6 +812,19 @@ The release makes one thing true that a host builds on:
 
 ## Part 4: known issues
 
+- **The interpreter's depth is bounded by the thread's stack.** The
+  interpreter evaluates a node's upstream nodes by recursion, one frame
+  per link of the longest path from an output back to an input, so it
+  is that depth, not the number of bindings, that meets the stack. A
+  path of 1,000 links evaluates within 1 MiB of stack (the stack a
+  Windows main or test thread gets) in a debug build, and about 2,000
+  in a release build; Linux's 8 MiB main thread allows about eight
+  times that. A module call is inlined where it is called, so nested
+  calls add their modules' depth to the caller's. A node in a native
+  cone, and every compiled engine, runs its steps in order and does not
+  recurse. A program meets this only with a path far deeper than its
+  bindings usually make; evaluating in topological order would lift it.
+
 - **A native cone hands each by-reference output to the interpreter as
   a new value.** A cone on the interpreter decodes every output of its
   members at its boundary (`marshal::decode_output`), so a member that

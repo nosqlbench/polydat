@@ -1385,8 +1385,13 @@ impl EngineCore {
     }
 
     /// Evaluate a node by index. Shared by all engines.
-    /// Checks the clean flag, recursively evaluates upstream, gathers
-    /// inputs, calls node.eval(), marks clean.
+    ///
+    /// Checks the clean flag, evaluates every upstream node, then runs
+    /// the node itself ([`Self::run_node`]). This is the only part of a
+    /// node's evaluation that recurses, so a chain of nodes costs this
+    /// frame per level and nothing more: the gather, the `None` guard
+    /// and the panic capture live in `run_node`'s frame, which is
+    /// entered once per node and never nests in itself.
     pub fn eval_node(&mut self, program: &PolydatProgram, node_idx: usize) {
         if self.node_clean[node_idx] {
             // Memoization hit candidate — confirm cell-bound
@@ -1410,7 +1415,24 @@ impl EngineCore {
                 self.eval_node(program, *upstream_idx);
             }
         }
+        self.run_node(program, node_idx, wiring);
+    }
 
+    /// Run one node whose upstream nodes are current: gather its inputs,
+    /// apply the `None` guard, and evaluate it under the panic capture.
+    ///
+    /// Out of line in a debug build, so that [`Self::eval_node`]'s
+    /// recursion does not carry this frame once per level of a chain:
+    /// unoptimized, it holds a slot for every temporary of the gather
+    /// and the panic capture, and a chain of 1,000 nodes needed more
+    /// than 1.5 MiB of stack (Windows gives a test thread less). An
+    /// optimized build inlines it, as it did before the split: the
+    /// call would cost the interpreter about 4 instructions per node
+    /// evaluated, and its frame is small enough that the same chain
+    /// fits in 512 KiB.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn run_node(&mut self, program: &PolydatProgram, node_idx: usize, wiring: &[WireSource]) {
         // The gather, over the fields it touches: the scratch is sized
         // for the widest node's wiring, so it holds every input.
         let buffers = &self.buffers;

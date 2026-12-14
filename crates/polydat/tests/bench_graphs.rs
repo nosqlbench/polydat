@@ -279,6 +279,37 @@ mod tests {
         compile_and_eval(&generate_chain(1000));
     }
 
+    /// The interpreter evaluates a node's upstream nodes by recursion,
+    /// one frame per level, so a long chain is bounded by the thread's
+    /// stack. A chain of 1,000 nodes with no native cone must evaluate
+    /// within 1 MiB, the stack a Windows test thread or main thread
+    /// gets, in a debug build as in a release one.
+    #[test]
+    fn a_chain_of_1000_nodes_evaluates_on_the_interpreter_within_one_mebibyte_of_stack() {
+        let src = generate_chain(1000);
+        let handle = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let mut k = polydat::dsl::compile::compile_interpreter(
+                    &src,
+                    &polydat::dsl::compile::CompileOptions::default()
+                        .engine(polydat::Engine::Interpreter(polydat::JitMode::Off)),
+                )
+                .expect("the chain builds");
+                for cycle in [0u64, 1, 42, 999] {
+                    k.put_coordinates(&[cycle]);
+                    assert!(
+                        !matches!(k.pull_ref("out"), polydat::ast::Value::None),
+                        "output should not be None at cycle={cycle}"
+                    );
+                }
+            })
+            .expect("the thread starts");
+        handle
+            .join()
+            .expect("the chain evaluates within 1 MiB of stack");
+    }
+
     // --- Layered (medium connectivity) ---
 
     #[test]
