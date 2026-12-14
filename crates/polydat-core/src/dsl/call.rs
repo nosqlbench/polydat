@@ -130,23 +130,21 @@ pub(super) fn is_written(name: &str) -> bool {
 /// expression, `shown` as written at `span`: `` `hash(…)` at line 2,
 /// col 6 ``.
 pub(super) fn expr_label(shown: &str, span: Span) -> String {
-    format!("`{shown}` at line {}, col {}", span.line, span.col)
+    format!("`{shown}` at {}", span)
 }
 
 impl Compiler {
     /// How a refusal or a run-time failure names a part of an
-    /// expression, `shown` as written at `span` ([`expr_label`]). In the
-    /// body of a module of another file than the program's, the position
-    /// is a line of that file, and the program's call of the module is
-    /// named too (`Compiler::try_inline_module`): `` `f64_div(…)` at
+    /// expression, `shown` as written at `span` ([`expr_label`]). A
+    /// position in a module file names the file, and the program's call
+    /// of the module whose body is inlining is named too
+    /// (`Compiler::try_inline_module`): `` `f64_div(…)` at
     /// reducers.polydat line 120, col 5, in `mean_of` called at line 2,
-    /// col 6 ``.
+    /// col 6 ``. A part the caller wrote, which the inlining substituted
+    /// into the body, is at its position in the program.
     pub(super) fn written_at(&self, shown: &str, span: Span) -> String {
-        match (&self.inlining_origin, &self.inlined_call) {
-            (Some(file), Some(call)) => format!(
-                "`{shown}` at {file} line {}, col {}, in {call}",
-                span.line, span.col
-            ),
+        match (span.origin, &self.inlined_call) {
+            (Some(_), Some(call)) => format!("{}, in {call}", expr_label(shown, span)),
             _ => expr_label(shown, span),
         }
     }
@@ -199,9 +197,8 @@ impl Compiler {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!(
-                "line {}, col {}: `{}` has {} output{} ({names}), and {} targets bind it",
-                call.span.line,
-                call.span.col,
+                "{}: `{}` has {} output{} ({names}), and {} targets bind it",
+                call.span,
                 call.func,
                 placed.outs.len(),
                 if placed.outs.len() == 1 { "" } else { "s" },
@@ -246,9 +243,8 @@ impl Compiler {
         let placed = self.place_call(asm, sig, call, &[])?;
         if placed.outs.len() < 2 {
             return Err(format!(
-                "line {}, col {}: `{}` answers one value, not a record (type_system.md §8)",
-                call.span.line,
-                call.span.col,
+                "{}: `{}` answers one value, not a record (type_system.md §8)",
+                call.span,
                 super::pprint::pp_expr(&Expr::Call(call.clone()))
             ));
         }
@@ -461,10 +457,9 @@ impl Compiler {
             match expr {
                 Expr::For(source) => {
                     return Err(format!(
-                        "line {}, col {}: `for {}`: a `for` producer compiles only as the whole \
+                        "{}: `for {}`: a `for` producer compiles only as the whole \
                          value of a binding (for_traversal.md §4)",
-                        source.span.line,
-                        source.span.col,
+                        source.span,
                         source.to_text(),
                     ));
                 }
@@ -570,10 +565,9 @@ impl Compiler {
                             Ok(_) => port,
                             Err(StartRefusal::OutOfRange(given)) => {
                                 return Err(format!(
-                                    "line {}, col {}: `{}`: the literal {} is no value of its \
+                                    "{}: `{}`: the literal {} is no value of its \
                                      {} parameter `{}`: {}",
-                                    span.line,
-                                    span.col,
+                                    span,
                                     call.func,
                                     literal.shown(),
                                     port.to_keyword(),
@@ -728,9 +722,8 @@ impl Compiler {
                 Expr::IntLit(v, _) => out.push(ConstArg::Float(-(*v as f64))),
                 other => {
                     return Err(format!(
-                        "line {}, col {}: {func}: {param} takes a literal, and `-{}` is not one",
-                        at.line,
-                        at.col,
+                        "{}: {func}: {param} takes a literal, and `-{}` is not one",
+                        at,
                         super::pprint::pp_expr(other)
                     ));
                 }
@@ -738,9 +731,8 @@ impl Compiler {
             Expr::ArrayLit(elements, span) => {
                 if !takes_list {
                     return Err(format!(
-                        "line {}, col {}: {func}: {param} expects {}, got a list",
-                        at.line,
-                        at.col,
+                        "{}: {func}: {param} expects {}, got a list",
+                        at,
                         slot.type_name()
                     ));
                 }
@@ -757,9 +749,8 @@ impl Compiler {
             }
             other => {
                 return Err(format!(
-                    "line {}, col {}: {func}: {param} takes a literal, and `{}` is not one",
-                    at.line,
-                    at.col,
+                    "{}: {func}: {param} takes a literal, and `{}` is not one",
+                    at,
                     super::pprint::pp_expr(other)
                 ));
             }

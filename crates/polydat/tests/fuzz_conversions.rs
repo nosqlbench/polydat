@@ -318,6 +318,13 @@ fn disagreements(src: &str, inputs: &[u64]) -> Vec<String> {
         .map(|&c| read(oracle.as_mut(), &names, c))
         .collect();
 
+    // Pure native carries no `None` (engines.md §3.3 and §8): its
+    // refusal of one is accepted only in a program one of whose outputs
+    // the oracle answers `None`, and only on pure native.
+    let may_be_none = want.iter().any(|r| {
+        r.as_ref()
+            .is_ok_and(|v| v.iter().any(|x| matches!(x, Value::None)))
+    });
     let mut out = Vec::new();
     for engine in engines() {
         let mut k = match build(engine) {
@@ -333,8 +340,10 @@ fn disagreements(src: &str, inputs: &[u64]) -> Vec<String> {
             match (&want[i], &got) {
                 (Ok(a), Ok(b)) if agree(a, b) => {}
                 (Err(_), Err(_)) => {}
-                // Pure native's unset-extern trap, engines.md §8.
-                (_, Err(e)) if e.contains("cannot carry a `None`") => {}
+                (_, Err(e))
+                    if may_be_none
+                        && matches!(engine, Engine::PureNative(_))
+                        && e.contains("cannot carry a `None`") => {}
                 (a, b) => out.push(format!(
                     "at cycle={c} on {engine}:\n      interpreter: {a:?}\n      {engine}: {b:?}"
                 )),

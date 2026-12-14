@@ -247,11 +247,10 @@ impl<'a> ListLiteral<'a> {
                 Some(literal) => out.push(literal),
                 None => {
                     return Err(format!(
-                        "line {}, col {}: a list literal is a constant, and its element `{}` \
+                        "{}: a list literal is a constant, and its element `{}` \
                          is not a literal; build a list of values computed per cycle with a \
                          node that makes one",
-                        span.line,
-                        span.col,
+                        span,
                         super::pprint::pp_expr(element)
                     ));
                 }
@@ -305,15 +304,15 @@ impl<'a> ListLiteral<'a> {
     pub(super) fn untyped(&self, span: Span) -> String {
         if self.elements.is_empty() {
             format!(
-                "line {}, col {}: an empty list literal has no element to say its type; \
+                "{}: an empty list literal has no element to say its type; \
                  write it where a list type is declared (an extern's default, a typed \
                  `shared` cell), or convert its text: `str_to_vec_i64(\"[]\")`",
-                span.line, span.col
+                span,
             )
         } else {
             format!(
-                "line {}, col {}: a list literal holds numbers, strings or bools, one kind",
-                span.line, span.col
+                "{}: a list literal holds numbers, strings or bools, one kind",
+                span,
             )
         }
     }
@@ -514,7 +513,7 @@ impl Compiler {
     ) -> Result<WireRef, String> {
         let text = list
             .json_as(ty)
-            .map_err(|e| format!("line {}, col {}: {}", span.line, span.col, e.text()))?;
+            .map_err(|e| format!("{}: {}", span, e.text()))?;
         let anon = self.anon_name();
         asm.add_node(
             &anon,

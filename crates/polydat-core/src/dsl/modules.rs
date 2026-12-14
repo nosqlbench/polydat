@@ -347,9 +347,9 @@ impl Compiler {
             for arg in caller_args {
                 if matches!(arg, Arg::Positional(_)) {
                     return Err(format!(
-                        "line {}, col {}: strict mode: module `{func_name}` is called with \
+                        "{}: strict mode: module `{func_name}` is called with \
                          positional arguments; name each (`param_name: value`)",
-                        span.line, span.col
+                        span,
                     ));
                 }
             }
@@ -381,9 +381,9 @@ impl Compiler {
             for input_name in &module_inputs {
                 if !arg_map.contains_key(input_name) {
                     return Err(format!(
-                        "line {}, col {}: strict mode: module `{func_name}`'s parameter \
+                        "{}: strict mode: module `{func_name}`'s parameter \
                          `{input_name}` is not given; add `{input_name}: <value>`",
-                        span.line, span.col
+                        span,
                     ));
                 }
             }
@@ -417,9 +417,8 @@ impl Compiler {
             || module_is_formal && !result_record && targets.len() > module_outputs.len()
         {
             return Err(format!(
-                "line {}, col {}: module `{func_name}` has {} output{}, and {} targets bind it",
-                span.line,
-                span.col,
+                "{}: module `{func_name}` has {} output{}, and {} targets bind it",
+                span,
                 module_outputs.len(),
                 if module_outputs.len() == 1 { "" } else { "s" },
                 targets.len()
@@ -472,11 +471,10 @@ impl Compiler {
                             s => s,
                         };
                         return Err(format!(
-                            "line {}, col {}: module `{func_name}`: its parameter `{input_name}` \
+                            "{}: module `{func_name}`: its parameter `{input_name}` \
                              is the comprehension type `for`, and `{}` is no comprehension; pass \
                              a `for` expression or the name of a producer (module_system.md §8)",
-                            at.line,
-                            at.col,
+                            at,
                             super::pprint::pp_expr(&expr)
                         ));
                     }
@@ -572,213 +570,21 @@ impl Compiler {
         let named_call = module.origin.is_some() || caller_origin.is_some();
         let caller_call = self.inlined_call.clone();
         if module.origin.is_some() && caller_origin.is_none() {
-            self.inlined_call = Some(format!(
-                "`{func_name}` called at line {}, col {}",
-                span.line, span.col
-            ));
+            self.inlined_call = Some(format!("`{func_name}` called at {}", span));
         }
-        let inlined = (|| -> Result<(), String> {
-            let mut tiles = super::tile_lower::TileOrder::of(&module_stmts, &self.producers_seen);
-            let mut lower_tile = |compiler: &mut Compiler,
-                                  asm: &mut PolydatAssembler,
-                                  t: &crate::dsl::ast::TileDef| {
-                let mut tile = t.clone();
-                tile.name = format!("{prefix}{}", t.name);
-                tile.pieces = compiler
-                    .rewrite_module_pieces(
-                        &t.pieces,
-                        &prefix,
-                        &module_inputs,
-                        &arg_map,
-                        &module_stmts,
-                    )
-                    .map_err(|e| format!("tile '{}' inside module '{}': {e}", t.name, func_name))?;
-                compiler.compile_tile(asm, &tile)
-            };
-            for (index, stmt) in module_stmts.iter().enumerate() {
-                self.lower_due_tiles(asm, &module_stmts, &mut tiles, index, &mut lower_tile)?;
-                match stmt {
-                    Statement::InputDecl(_) => {} // skip — kernel inputs handled by caller
-                    Statement::Binding(b) if matches!(b.value, Expr::For(_)) => {
-                        // A producer inside the module (for_traversal.md §3.1): bound
-                        // under the module prefix as a `streamer` constant and
-                        // recorded so this module's tiles can project over it.
-                        let Expr::For(source) = &b.value else {
-                            unreachable!()
-                        };
-                        let rewritten = self
-                            .rewrite_for_source(
-                                source,
-                                &prefix,
-                                &module_inputs,
-                                &arg_map,
-                                &module_stmts,
-                            )
-                            .map_err(|e| {
-                                format!(
-                                    "producer '{}' inside module '{}': {e}",
-                                    b.targets.join(","),
-                                    func_name
-                                )
-                            })?;
-                        let (comprehension, warnings) = super::traversal::resolve_source_with(
-                            &rewritten,
-                            &self.producers_seen,
-                            self.validation_mode(),
-                            &self.source_scope(),
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "producer '{}' inside module '{}': {e}",
-                                b.targets.join(","),
-                                func_name
-                            )
-                        })?;
-                        self.pending_events
-                            .extend(super::traversal::warning_events(&rewritten, &warnings));
-                        // V3 (comprehension_forms.md §5) under the module's
-                        // pragmas: the module's scope has its inputs, as the
-                        // wires the caller passes for them, and its own
-                        // bindings, under the module prefix.
-                        let internal: Vec<String> = module_stmts
-                            .iter()
-                            .flat_map(|s| match s {
-                                Statement::Binding(b) => b.targets.clone(),
-                                Statement::Tile(t) => vec![t.name.clone()],
-                                _ => Vec::new(),
-                            })
-                            .collect();
-                        let wires: Vec<String> = module_inputs
-                            .iter()
-                            .filter_map(|input| match arg_map.get(input) {
-                                Some(
-                                    Arg::Positional(Expr::Ident(w, _))
-                                    | Arg::Named(_, Expr::Ident(w, _)),
-                                ) => Some(w.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        let has = |n: &str| {
-                            module_inputs.iter().any(|i| i == n)
-                                || wires.iter().any(|w| w == n)
-                                || n.strip_prefix(prefix.as_str())
-                                    .is_some_and(|rest| internal.iter().any(|t| t == rest))
-                        };
-                        // A projection is of a cursor, and a module's scope
-                        // has none: one its producer reads is refused.
-                        self.check_source_projections(
-                            &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
-                            b.span,
-                            &comprehension,
-                            &has,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "producer '{}' inside module '{}': {e}",
-                                b.targets.join(","),
-                                func_name
-                            )
-                        })?;
-                        let reads = crate::iteration::comprehension::unresolved_names(
-                            &comprehension,
-                            crate::iteration::comprehension::Surface::Traversal(&has),
-                        );
-                        let warning = self
-                            .check_statement_names(
-                                &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
-                                b.span,
-                                reads,
-                            )
-                            .map_err(|e| {
-                                format!(
-                                    "producer '{}' inside module '{}': {e}",
-                                    b.targets.join(","),
-                                    func_name
-                                )
-                            })?;
-                        self.pending_events.extend(warning);
-                        let name = format!("{prefix}{}", b.targets.join(","));
-                        let value = crate::iteration::comprehension::StreamerValue::in_scope(
-                            rewritten.to_text(),
-                            comprehension.tree().clone(),
-                            &has,
-                        );
-                        let call = Expr::Call(CallExpr {
-                            func: "streamer".into(),
-                            args: vec![Arg::Positional(Expr::StringLit(value.to_json(), b.span))],
-                            span: b.span,
-                        });
-                        self.compile_binding(asm, std::slice::from_ref(&name), &call)?;
-                        asm.mark_const_output(&name);
-                        asm.set_output_modifier(&name, crate::dsl::ast::BindingModifier::CONST);
-                        self.producers_seen.push(super::traversal::Producer {
-                            name,
-                            span: b.span,
-                            source_text: rewritten.to_text(),
-                            comprehension: comprehension.into_tree(),
-                        });
-                    }
-                    Statement::Binding(b) => {
-                        let prefixed_targets: Vec<String> =
-                            b.targets.iter().map(|t| format!("{prefix}{t}")).collect();
-                        // A comprehension the body writes as a call's argument
-                        // (`fold(for i in 0..{n}, …)`) reads the body's names,
-                        // rewritten as a producer's are; one a parameter takes
-                        // is the caller's, and is left as the caller wrote it.
-                        let value = self
-                            .rewrite_argument_sources(
-                                &b.value,
-                                &prefix,
-                                &module_inputs,
-                                &arg_map,
-                                &module_stmts,
-                            )
-                            .map_err(|e| format!("module '{func_name}': {e}"))?;
-                        let rewritten =
-                            self.rewrite_module_expr(&value, &prefix, &module_inputs, &arg_map);
-                        // A call in a `const`, `shared` or `volatile` binding
-                        // of the body is its own (type_system.md §8.6).
-                        let shares = self.share_calls;
-                        self.share_calls = shares && b.modifier == BindingModifier::NONE;
-                        let compiled = self.compile_binding(asm, &prefixed_targets, &rewritten);
-                        self.share_calls = shares;
-                        compiled?;
-                    }
-                    // A body's types are its file's, resolved with the module.
-                    Statement::TypeDef(_) => {}
-                    Statement::ModuleDef(_) | Statement::ExternPort(_) => {} // nested module defs not inlined
-                    Statement::Cursor(_) => {}
-                    Statement::Pragma { .. } => {} // in `module_pragmas`, in force while the body inlines
-                    Statement::For(f) => {
-                        return Err(format!(
-                            "`for {}` inside module '{}': {}",
-                            f.source.to_text(),
-                            func_name,
-                            "a `for` traversal statement does not compile inside a module body (for_traversal.md §4)"
-                        ));
-                    }
-                    Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
-                }
-            }
-            self.lower_due_tiles(
-                asm,
-                &module_stmts,
-                &mut tiles,
-                module_stmts.len(),
-                &mut lower_tile,
-            )
-        })();
+        let inlined = self.inline_body(
+            asm,
+            func_name,
+            &module_stmts,
+            &prefix,
+            &module_inputs,
+            &arg_map,
+        );
         self.inlining_origin = caller_origin;
         self.inlined_call = caller_call;
         if let Err(e) = inlined {
             return Err(if named_call {
-                in_called_module(
-                    func_name,
-                    module.origin.as_deref(),
-                    self.inlining_origin.as_deref(),
-                    span,
-                    e,
-                )
+                in_called_module(func_name, span, e)
             } else {
                 e
             });
@@ -856,6 +662,200 @@ impl Compiler {
             });
         Ok(true)
     }
+
+    /// Inline the statements `module_stmts` of the body of the module
+    /// `func_name` into the host graph ([`Self::try_inline_module`]):
+    /// each binding, producer and tile under the module's `prefix`, its
+    /// parameters `module_inputs` read as the caller's arguments
+    /// `arg_map`, and each tile lowered once the wires it reads are
+    /// bound. A refusal is the body's, in its own words; the caller
+    /// names the call ([`in_called_module`]) and restores its state.
+    fn inline_body(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        func_name: &str,
+        module_stmts: &[Statement],
+        prefix: &str,
+        module_inputs: &[String],
+        arg_map: &std::collections::HashMap<String, Arg>,
+    ) -> Result<(), String> {
+        let mut tiles = super::tile_lower::TileOrder::of(module_stmts, &self.producers_seen);
+        let mut lower_tile =
+            |compiler: &mut Compiler, asm: &mut PolydatAssembler, t: &crate::dsl::ast::TileDef| {
+                let mut tile = t.clone();
+                tile.name = format!("{prefix}{}", t.name);
+                tile.pieces = compiler
+                    .rewrite_module_pieces(&t.pieces, prefix, module_inputs, arg_map, module_stmts)
+                    .map_err(|e| format!("tile '{}' inside module '{}': {e}", t.name, func_name))?;
+                compiler.compile_tile(asm, &tile)
+            };
+        for (index, stmt) in module_stmts.iter().enumerate() {
+            self.lower_due_tiles(asm, module_stmts, &mut tiles, index, &mut lower_tile)?;
+            match stmt {
+                Statement::InputDecl(_) => {} // skip — kernel inputs handled by caller
+                Statement::Binding(b) if matches!(b.value, Expr::For(_)) => {
+                    // A producer inside the module (for_traversal.md §3.1): bound
+                    // under the module prefix as a `streamer` constant and
+                    // recorded so this module's tiles can project over it.
+                    let Expr::For(source) = &b.value else {
+                        unreachable!()
+                    };
+                    let rewritten = self
+                        .rewrite_for_source(source, prefix, module_inputs, arg_map, module_stmts)
+                        .map_err(|e| {
+                            format!(
+                                "producer '{}' inside module '{}': {e}",
+                                b.targets.join(","),
+                                func_name
+                            )
+                        })?;
+                    let (comprehension, warnings) = super::traversal::resolve_source_with(
+                        &rewritten,
+                        &self.producers_seen,
+                        self.validation_mode(),
+                        &self.source_scope(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "producer '{}' inside module '{}': {e}",
+                            b.targets.join(","),
+                            func_name
+                        )
+                    })?;
+                    self.pending_events
+                        .extend(super::traversal::warning_events(&rewritten, &warnings));
+                    // V3 (comprehension_forms.md §5) under the module's
+                    // pragmas: the module's scope has its inputs, as the
+                    // wires the caller passes for them, and its own
+                    // bindings, under the module prefix.
+                    let internal: Vec<String> = module_stmts
+                        .iter()
+                        .flat_map(|s| match s {
+                            Statement::Binding(b) => b.targets.clone(),
+                            Statement::Tile(t) => vec![t.name.clone()],
+                            _ => Vec::new(),
+                        })
+                        .collect();
+                    let wires: Vec<String> = module_inputs
+                        .iter()
+                        .filter_map(|input| match arg_map.get(input) {
+                            Some(
+                                Arg::Positional(Expr::Ident(w, _))
+                                | Arg::Named(_, Expr::Ident(w, _)),
+                            ) => Some(w.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let has = |n: &str| {
+                        module_inputs.iter().any(|i| i == n)
+                            || wires.iter().any(|w| w == n)
+                            || n.strip_prefix(prefix)
+                                .is_some_and(|rest| internal.iter().any(|t| t == rest))
+                    };
+                    // A projection is of a cursor, and a module's scope
+                    // has none: one its producer reads is refused.
+                    self.check_source_projections(
+                        &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
+                        b.span,
+                        &comprehension,
+                        &has,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "producer '{}' inside module '{}': {e}",
+                            b.targets.join(","),
+                            func_name
+                        )
+                    })?;
+                    let reads = crate::iteration::comprehension::unresolved_names(
+                        &comprehension,
+                        crate::iteration::comprehension::Surface::Traversal(&has),
+                    );
+                    let warning = self
+                        .check_statement_names(
+                            &format!("{} := for {}", b.targets.join(","), rewritten.to_text()),
+                            b.span,
+                            reads,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "producer '{}' inside module '{}': {e}",
+                                b.targets.join(","),
+                                func_name
+                            )
+                        })?;
+                    self.pending_events.extend(warning);
+                    let name = format!("{prefix}{}", b.targets.join(","));
+                    let value = crate::iteration::comprehension::StreamerValue::in_scope(
+                        rewritten.to_text(),
+                        comprehension.tree().clone(),
+                        &has,
+                    );
+                    let call = Expr::Call(CallExpr {
+                        func: "streamer".into(),
+                        args: vec![Arg::Positional(Expr::StringLit(value.to_json(), b.span))],
+                        span: b.span,
+                    });
+                    self.compile_binding(asm, std::slice::from_ref(&name), &call)?;
+                    asm.mark_const_output(&name);
+                    asm.set_output_modifier(&name, crate::dsl::ast::BindingModifier::CONST);
+                    self.producers_seen.push(super::traversal::Producer {
+                        name,
+                        span: b.span,
+                        source_text: rewritten.to_text(),
+                        comprehension: comprehension.into_tree(),
+                    });
+                }
+                Statement::Binding(b) => {
+                    let prefixed_targets: Vec<String> =
+                        b.targets.iter().map(|t| format!("{prefix}{t}")).collect();
+                    // A comprehension the body writes as a call's argument
+                    // (`fold(for i in 0..{n}, …)`) reads the body's names,
+                    // rewritten as a producer's are; one a parameter takes
+                    // is the caller's, and is left as the caller wrote it.
+                    let value = self
+                        .rewrite_argument_sources(
+                            &b.value,
+                            prefix,
+                            module_inputs,
+                            arg_map,
+                            module_stmts,
+                        )
+                        .map_err(|e| format!("module '{func_name}': {e}"))?;
+                    let rewritten =
+                        self.rewrite_module_expr(&value, prefix, module_inputs, arg_map);
+                    // A call in a `const`, `shared` or `volatile` binding
+                    // of the body is its own (type_system.md §8.6).
+                    let shares = self.share_calls;
+                    self.share_calls = shares && b.modifier == BindingModifier::NONE;
+                    let compiled = self.compile_binding(asm, &prefixed_targets, &rewritten);
+                    self.share_calls = shares;
+                    compiled?;
+                }
+                // A body's types are its file's, resolved with the module.
+                Statement::TypeDef(_) => {}
+                Statement::ModuleDef(_) | Statement::ExternPort(_) => {} // nested module defs not inlined
+                Statement::Cursor(_) => {}
+                Statement::Pragma { .. } => {} // in `module_pragmas`, in force while the body inlines
+                Statement::For(f) => {
+                    return Err(format!(
+                        "`for {}` inside module '{}': {}",
+                        f.source.to_text(),
+                        func_name,
+                        "a `for` traversal statement does not compile inside a module body (for_traversal.md §4)"
+                    ));
+                }
+                Statement::Tile(_) => tiles.reach(index, self.all_names.len()),
+            }
+        }
+        self.lower_due_tiles(
+            asm,
+            module_stmts,
+            &mut tiles,
+            module_stmts.len(),
+            &mut lower_tile,
+        )
+    }
 }
 
 impl Compiler {
@@ -906,10 +906,9 @@ impl Compiler {
                 format!("`{shown}`")
             };
             return Err(format!(
-                "line {}, col {}: module `{module}`: its parameter `{param}` is a record {}, \
+                "{}: module `{module}`: its parameter `{param}` is a record {}, \
                  and {argument} is {given}; a record parameter takes a record of its type",
-                at.line,
-                at.col,
+                at,
                 declared.to_text(),
             ));
         }
@@ -1082,31 +1081,18 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// A refusal `error` raised in the body of the module `module`, defined
-/// in the file `origin` (`None` for the program's own source), which was
-/// called at `call` ([`Compiler::try_inline_module`]). It names the
-/// call: at its position in the program, or in `caller`'s file where the
-/// call is itself in the body of a module of another file. A position
-/// the refusal begins with is a line of `origin`, and says so:
-/// ``in `mean_of` called at line 2, col 6: reducers.polydat line 170,
-/// col 10: `fold`: …``. A refusal that already names a call of a module
-/// inside the body reads as it does after the call.
-fn in_called_module(
-    module: &str,
-    origin: Option<&str>,
-    caller: Option<&str>,
-    call: crate::dsl::lexer::Span,
-    error: String,
-) -> String {
-    let at = match caller {
-        Some(file) => format!("{file} line {}, col {}", call.line, call.col),
-        None => format!("line {}, col {}", call.line, call.col),
-    };
-    let inner = match origin {
-        Some(file) if error.starts_with("line ") => format!("{file} {error}"),
-        _ => error,
-    };
-    format!("in `{module}` called at {at}: {inner}")
+/// A refusal `error` raised in the body of the module `module`, which
+/// was called at `call` ([`Compiler::try_inline_module`]), naming the
+/// call at its position: in the program, or in the file of the module
+/// whose body holds the call. Every position in `error` already names
+/// its own file ([`Span`](crate::dsl::lexer::Span)'s origin): one of the
+/// body's is a line of the module's file, and one of an argument the
+/// caller wrote, which the inlining substituted into the body, is the
+/// caller's: ``in `mean_of` called at line 2, col 6: reducers.polydat
+/// line 170, col 10: `fold`: …``. A refusal that already names a call of
+/// a module inside the body reads as it does after the call.
+fn in_called_module(module: &str, call: crate::dsl::lexer::Span, error: String) -> String {
+    format!("in `{module}` called at {call}: {error}")
 }
 
 pub(super) fn parsed_file(path: &Path) -> Option<Result<Arc<PolydatFile>, String>> {
@@ -1120,7 +1106,8 @@ pub(super) fn parsed_file(path: &Path) -> Option<Result<Arc<PolydatFile>, String
         return Some(Ok(ast.clone()));
     }
     let source = std::fs::read_to_string(path).ok()?;
-    let parsed = lexer::lex(&source).and_then(parser::parse);
+    let origin = lexer::SourceOrigin::named(&file_label(path));
+    let parsed = lexer::lex_in(&source, Some(origin)).and_then(parser::parse);
     match parsed {
         Ok(ast) => {
             let ast = Arc::new(ast);
@@ -1238,18 +1225,16 @@ impl Compiler {
                     Ok(typed(self, asm, wire))
                 }
                 Err(StartRefusal::OutOfRange(given)) => Err(format!(
-                    "line {}, col {}: module `{module}`: the literal {} is no value of its {} \
+                    "{}: module `{module}`: the literal {} is no value of its {} \
                      parameter `{param}`: {}",
-                    at.line,
-                    at.col,
+                    at,
                     literal.shown(),
                     declared.to_keyword(),
                     given.reason(declared)
                 )),
                 Err(StartRefusal::Other(why)) => Err(format!(
-                    "line {}, col {}: module `{module}`: its parameter `{param}` is {}, and {why}",
-                    at.line,
-                    at.col,
+                    "{}: module `{module}`: its parameter `{param}` is {}, and {why}",
+                    at,
                     declared.to_keyword(),
                 )),
             };
@@ -1269,10 +1254,9 @@ impl Compiler {
         }
         if !super::family::widens(given, declared) {
             return Err(format!(
-                "line {}, col {}: module `{module}`: its {} parameter `{param}` takes `{}`, a \
+                "{}: module `{module}`: its {} parameter `{param}` takes `{}`, a \
                  {}, which does not widen to {}; convert it with the node that says how",
-                at.line,
-                at.col,
+                at,
                 declared.to_keyword(),
                 super::pprint::pp_expr(expr),
                 given.to_keyword(),
@@ -1293,10 +1277,9 @@ impl Compiler {
             .filter(|_| super::family::widens(carried, declared))
         else {
             return Err(format!(
-                "line {}, col {}: module `{module}`: its {} parameter `{param}` takes `{}`, a \
+                "{}: module `{module}`: its {} parameter `{param}` takes `{}`, a \
                  {}, which does not widen to {}; convert it with the node that says how",
-                at.line,
-                at.col,
+                at,
                 declared.to_keyword(),
                 super::pprint::pp_expr(expr),
                 carried.to_keyword(),
@@ -1810,7 +1793,7 @@ impl Compiler {
     /// Search the embedded stdlib for a module.
     fn resolve_stdlib(&self, name: &str) -> Result<Option<ResolvedModule>, String> {
         for (filename, source) in STDLIB_MODULES {
-            if let Ok(mut resolved) = Self::parse_module(source, name) {
+            if let Ok(mut resolved) = Self::parse_module(source, Some(filename), name) {
                 resolved.origin = Some((*filename).to_string());
                 return Ok(Some(resolved));
             }
@@ -1877,8 +1860,14 @@ impl Compiler {
         self.module_cache.contains_key(name)
     }
 
-    pub(super) fn parse_module(source: &str, target_name: &str) -> Result<ResolvedModule, String> {
-        let tokens = lexer::lex(source)?;
+    /// The module `target_name` of the text `source` of the file named
+    /// `file` (`None` for text of no file), its positions naming the file.
+    pub(super) fn parse_module(
+        source: &str,
+        file: Option<&str>,
+        target_name: &str,
+    ) -> Result<ResolvedModule, String> {
+        let tokens = lexer::lex_in(source, file.map(lexer::SourceOrigin::named))?;
         let ast = parser::parse(tokens)?;
         Self::module_from_ast(&ast, target_name)
     }
@@ -2157,11 +2146,11 @@ fn closed_body_check(
                 .map(|l| format!(" (line {l})"))
                 .unwrap_or_default();
             return Err(format!(
-                "line {}, col {}: module `{func_name}`{declared} reads `{name}`, \
+                "{}: module `{func_name}`{declared} reads `{name}`, \
                  which is neither one of its parameters nor a binding of its body; a \
                  module reads only what its call passes it: declare `{name}` a parameter \
                  and pass it",
-                span.line, span.col
+                span,
             ));
         }
     }

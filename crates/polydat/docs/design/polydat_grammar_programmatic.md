@@ -45,7 +45,7 @@ is shown in §[10](#sec-driving).
 
 All AST types are public with public fields. A `Span` records a source
 position for diagnostics; nodes built by hand have no source, so they use
-`Span { line: 0, col: 0 }`, as the crates do. The helpers below build one
+`Span::new(0, 0)`, as the crates do. The helpers below build one
 statement or expression each (an input declaration, an identifier, an
 integer or float literal, a positional call, a binary operator, a single-
 or multi-target binding, and a file), and every example uses them:
@@ -58,7 +58,7 @@ use polydat::dsl::ast::{
 use polydat::dsl::lexer::Span;
 use polydat::ast::PortType;
 
-fn sp() -> Span { Span { line: 0, col: 0 } }
+fn sp() -> Span { Span::new(0, 0) }
 fn input(name: &str, ty: &str) -> Statement {
     Statement::InputDecl(InputDecl { name: name.into(), ty: Some(ty.into()), span: sp() })
 }

@@ -700,6 +700,11 @@ fn engine_sweep_failures(source: &str) -> Vec<String> {
         Err(_) => return out,
     };
     let want = drive_once(reference.as_mut());
+    // Pure native carries no `None`: its refusal of one is accepted only
+    // where the oracle answers an output `None`.
+    let may_be_none = want
+        .as_ref()
+        .is_ok_and(|v| v.iter().any(|x| matches!(x, polydat::ast::Value::None)));
 
     for engine in sweep_engines().into_iter().skip(1) {
         let mut kernel = match compile(source, &CompileOptions::default().engine(engine)) {
@@ -731,7 +736,8 @@ fn engine_sweep_failures(source: &str) -> Vec<String> {
             // no value is its tripwire, a panic naming the extern and
             // never a wrong value (engines.md §3.3 and §8).
             (_, Err(e))
-                if matches!(engine, polydat::Engine::PureNative(_))
+                if may_be_none
+                    && matches!(engine, polydat::Engine::PureNative(_))
                     && e.contains("cannot carry a `None`") => {}
             (a, b) => out.push(format!(
                 "I5: {engine} disagrees with the interpreter on a deterministic \

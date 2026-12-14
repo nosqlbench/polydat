@@ -181,15 +181,32 @@ impl FoldSites {
     }
 
     /// The constant node and output `slot` belongs to, as a refusal
-    /// names them: the node's function and its output port's name.
+    /// names them: the node as the program wrote it, from `shown`'s
+    /// label ([`Attribution`](crate::compile::Attribution): the binding
+    /// `'m' (vec_max_i32)`, or the call at its position), and, for a
+    /// node of several outputs, the output's name. Never by a catalog
+    /// port's name alone.
     #[cfg(feature = "jit")]
-    pub(crate) fn port_of_slot(&self, nodes: &[Box<dyn PolydatNode>], slot: usize) -> String {
+    pub(crate) fn port_of_slot(
+        &self,
+        nodes: &[Box<dyn PolydatNode>],
+        shown: &crate::compile::Attribution,
+        slot: usize,
+    ) -> String {
         for (node, site) in self.sites.iter().enumerate() {
             let Some(site) = site else { continue };
             for (port, &(first, ty)) in site.ports.iter().enumerate() {
                 if (first..first + ty.slot_width()).contains(&slot) {
                     let meta = nodes[node].meta();
-                    return format!("{} (output '{}')", meta.name, meta.outs[port].name);
+                    let label = shown.sites.get(node).map_or_else(
+                        || format!("a `{}` the compiler placed", meta.name),
+                        |s| s.shown.clone(),
+                    );
+                    return if meta.outs.len() > 1 {
+                        format!("{label}, output '{}',", meta.outs[port].name)
+                    } else {
+                        label
+                    };
                 }
             }
         }

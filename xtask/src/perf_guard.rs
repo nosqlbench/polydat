@@ -22,9 +22,13 @@
 //! the kernel refuses the counter (a container, a
 //! `kernel.perf_event_paranoid` above 2), it is skipped, saying so.
 //!
-//! `cargo xtask perf-guard --update` records the counts of the tree as
-//! it stands as the new baseline, with the toolchain and processor they
-//! were taken on (crates/polydat/docs/guides/performance.md, "The
+//! A count belongs to the processor and the toolchain it was taken with,
+//! either of which moves it by itself, so [`BASELINE`] keeps one baseline
+//! per processor and toolchain, and the tree is held to the one of the
+//! host it runs on. Where there is none for this host the guard is
+//! skipped, saying so. `cargo xtask perf-guard --update` records the
+//! counts of the tree as it stands as this host's baseline, and keeps
+//! every other host's (crates/polydat/docs/guides/performance.md, "The
 //! drift guard").
 
 use std::collections::BTreeMap;
@@ -71,42 +75,102 @@ struct Baseline {
 }
 
 impl Baseline {
-    fn read(path: &Path) -> Result<Baseline, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read the baseline {}: {e}", path.display()))?;
-        let json: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("the baseline {} is not JSON: {e}", path.display()))?;
-        let field = |name: &str| json[name].as_str().unwrap_or("?").to_string();
+    /// Whether the baseline was taken on the processor and with the
+    /// toolchain of `here`.
+    fn is_of(&self, here: &Baseline) -> bool {
+        self.cpu == here.cpu && self.toolchain == here.toolchain
+    }
+
+    fn from_json(json: &serde_json::Value) -> Result<Baseline, String> {
+        let field = |name: &str| {
+            json[name]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("a baseline has no `{name}`"))
+        };
         let rungs = json["instructions_per_cycle"]
             .as_object()
-            .ok_or_else(|| {
-                format!(
-                    "the baseline {} has no `instructions_per_cycle` object",
-                    path.display()
-                )
-            })?
+            .ok_or("a baseline has no `instructions_per_cycle` object")?
             .iter()
             .filter_map(|(k, v)| v.as_f64().map(|v| (k.clone(), v)))
             .collect();
         Ok(Baseline {
-            toolchain: field("toolchain"),
-            cpu: field("cpu"),
+            toolchain: field("toolchain")?,
+            cpu: field("cpu")?,
             rungs,
         })
     }
 
-    fn write(&self, path: &Path) -> Result<(), String> {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cpu": self.cpu,
+            "toolchain": self.toolchain,
+            "instructions_per_cycle": self.rungs,
+        })
+    }
+}
+
+/// Every recorded baseline, one per processor and toolchain, in the
+/// order of their processor and toolchain.
+struct Baselines {
+    hosts: Vec<Baseline>,
+}
+
+impl Baselines {
+    /// The baselines of the file at `path`; none for a file that is not
+    /// there yet.
+    fn read(path: &Path) -> Result<Baselines, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Baselines { hosts: Vec::new() });
+            }
+            Err(e) => return Err(format!("cannot read the baseline {}: {e}", path.display())),
+        };
+        Self::parse(&text).map_err(|e| format!("the baseline {}: {e}", path.display()))
+    }
+
+    fn parse(text: &str) -> Result<Baselines, String> {
+        let json: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+        let hosts = json["baselines"]
+            .as_array()
+            .ok_or("no `baselines` array")?
+            .iter()
+            .map(Baseline::from_json)
+            .collect::<Result<_, _>>()?;
+        Ok(Baselines { hosts })
+    }
+
+    fn text(&self) -> String {
         let json = serde_json::json!({
             "about": "User-space instructions per cycle of `polydat perf`'s built-in suite, by \
-                      group/engine, which `cargo xtask perf-guard` holds the tree to; \
-                      `cargo xtask perf-guard --update` records them again \
+                      group/engine, one baseline per processor and toolchain, which `cargo \
+                      xtask perf-guard` holds the tree to on that host; `cargo xtask perf-guard \
+                      --update` records this host's again \
                       (crates/polydat/docs/guides/performance.md, \"The drift guard\").",
-            "toolchain": self.toolchain,
-            "cpu": self.cpu,
-            "instructions_per_cycle": self.rungs,
+            "baselines": self.hosts.iter().map(Baseline::to_json).collect::<Vec<_>>(),
         });
-        let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n";
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        serde_json::to_string_pretty(&json).expect("a baseline is JSON") + "\n"
+    }
+
+    fn write(&self, path: &Path) -> Result<(), String> {
+        std::fs::write(path, self.text())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// The baseline of the processor and toolchain of `here`.
+    fn of(&self, here: &Baseline) -> Option<&Baseline> {
+        self.hosts.iter().find(|b| b.is_of(here))
+    }
+
+    /// Record `here` as its host's baseline, in place of the one there
+    /// was, keeping every other host's.
+    fn record(&mut self, here: Baseline) {
+        self.hosts.retain(|b| !b.is_of(&here));
+        self.hosts.push(here);
+        self.hosts
+            .sort_by(|a, b| (&a.cpu, &a.toolchain).cmp(&(&b.cpu, &b.toolchain)));
     }
 }
 
@@ -121,8 +185,9 @@ pub enum Outcome {
 }
 
 /// Measure the built-in suite with the release `polydat` binary at
-/// `exe`, which the caller has built, and hold it to the baseline at
-/// `root`'s [`BASELINE`]; with `update`, record it there instead.
+/// `exe`, which the caller has built, and hold it to this host's
+/// baseline at `root`'s [`BASELINE`], skipping where there is none; with
+/// `update`, record it there as this host's instead.
 pub fn guard(root: &Path, exe: &Path, update: bool) -> Outcome {
     if !cfg!(target_os = "linux") {
         return Outcome::Skipped(
@@ -146,30 +211,45 @@ pub fn guard(root: &Path, exe: &Path, update: bool) -> Outcome {
         cpu: cpu(),
         rungs: measured,
     };
+    let mut baselines = match Baselines::read(&path) {
+        Ok(b) => b,
+        Err(e) => return Outcome::Failed(e),
+    };
     if update {
-        return match here.write(&path) {
+        for (rung, v) in &here.rungs {
+            eprintln!("  {rung:<28} {v:>8.1}");
+        }
+        let (toolchain, cpu) = (here.toolchain.clone(), here.cpu.clone());
+        baselines.record(here);
+        return match baselines.write(&path) {
             Ok(()) => {
-                for (rung, v) in &here.rungs {
-                    eprintln!("  {rung:<28} {v:>8.1}");
-                }
-                eprintln!("recorded the baseline in {}", path.display());
+                eprintln!(
+                    "recorded the baseline of {toolchain} on {cpu} in {}",
+                    path.display()
+                );
                 Outcome::Held
             }
             Err(e) => Outcome::Failed(e),
         };
     }
-    let baseline = match Baseline::read(&path) {
-        Ok(b) => b,
-        Err(e) => {
-            return Outcome::Failed(format!(
-                "{e}; record one with `cargo xtask perf-guard --update`"
-            ));
-        }
-    };
-    compare(&baseline, &here)
+    match baselines.of(&here) {
+        Some(baseline) => compare(baseline, &here),
+        None => Outcome::Skipped(no_baseline(&here)),
+    }
 }
 
-/// Hold `here` to `baseline`, printing a row per rung.
+/// Why the guard skips a host with no baseline: the counts of another
+/// processor or toolchain say nothing about this one's.
+fn no_baseline(here: &Baseline) -> String {
+    format!(
+        "there is no baseline for {} on {} in {BASELINE}, and the counts of another \
+         processor or toolchain do not hold for this one; record this host's with `cargo \
+         xtask perf-guard --update`",
+        here.toolchain, here.cpu
+    )
+}
+
+/// Hold `here` to `baseline`, its host's, printing a row per rung.
 fn compare(baseline: &Baseline, here: &Baseline) -> Outcome {
     eprintln!(
         "  {:<28} {:>9} {:>9} {:>8}",
@@ -197,15 +277,6 @@ fn compare(baseline: &Baseline, here: &Baseline) -> Outcome {
     {
         eprintln!("  {rung:<28} {:>9} {:>9.1}", "-", here.rungs[rung]);
     }
-    let elsewhere = if baseline.toolchain != here.toolchain || baseline.cpu != here.cpu {
-        format!(
-            " The baseline was recorded with {} on {}; this is {} on {}: a change of \
-             toolchain or processor moves the counts by itself.",
-            baseline.toolchain, baseline.cpu, here.toolchain, here.cpu
-        )
-    } else {
-        String::new()
-    };
     if !fallen.is_empty() {
         eprintln!(
             "note: {} fell more than {TOLERANCE_PERCENT}% below the baseline; `cargo xtask \
@@ -214,15 +285,14 @@ fn compare(baseline: &Baseline, here: &Baseline) -> Outcome {
         );
     }
     if risen.is_empty() {
-        if !elsewhere.is_empty() {
-            eprintln!("note:{elsewhere}");
-        }
         Outcome::Held
     } else {
         Outcome::Failed(format!(
-            "instructions per cycle rose more than {TOLERANCE_PERCENT}% above the baseline: \
-             {}. Find what the change added to the cycle path; when the rise is wanted, \
-             record it with `cargo xtask perf-guard --update`.{elsewhere}",
+            "instructions per cycle rose more than {TOLERANCE_PERCENT}% above the baseline of \
+             {} on {}: {}. Find what the change added to the cycle path; when the rise is \
+             wanted, record it with `cargo xtask perf-guard --update`.",
+            baseline.toolchain,
+            baseline.cpu,
             risen.join("; ")
         ))
     }
@@ -301,9 +371,13 @@ mod tests {
     use super::*;
 
     fn baseline(rungs: &[(&str, f64)]) -> Baseline {
+        on("t", "c", rungs)
+    }
+
+    fn on(toolchain: &str, cpu: &str, rungs: &[(&str, f64)]) -> Baseline {
         Baseline {
-            toolchain: "t".into(),
-            cpu: "c".into(),
+            toolchain: toolchain.into(),
+            cpu: cpu.into(),
             rungs: rungs.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         }
     }
@@ -332,17 +406,60 @@ mod tests {
         assert!(matches!(compare(&was, &none), Outcome::Failed(_)));
     }
 
-    /// The baseline in the repository reads, and names a rung of every
+    /// The baselines in the repository read, and hold the one taken on
+    /// the Xeon 8375C with rustc 1.100.0, which names a rung of every
     /// engine on the ladder.
     #[test]
     fn the_recorded_baseline_reads() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let b = Baseline::read(&root.join(BASELINE)).unwrap();
+        let all = Baselines::read(&root.join(BASELINE)).unwrap();
+        let xeon = on(
+            "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+            "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+            &[],
+        );
+        let b = all.of(&xeon).expect("the Xeon 8375C baseline");
         for engine in ["interpreter", "closures", "native", "pure-native"] {
             assert!(
                 b.rungs.contains_key(&format!("ladder/{engine}")),
                 "{engine}"
             );
         }
+    }
+
+    /// A host is held to its own baseline only: one of another processor
+    /// or toolchain is none, and the guard skips it, naming both and how
+    /// to record one.
+    #[test]
+    fn a_host_is_held_to_its_own_baseline() {
+        let mut all = Baselines { hosts: Vec::new() };
+        all.record(on("rustc 1", "cpu a", &[("ladder/native", 1000.0)]));
+        all.record(on("rustc 2", "cpu a", &[("ladder/native", 900.0)]));
+        let here = on("rustc 1", "cpu a", &[("ladder/native", 1000.0)]);
+        assert_eq!(all.of(&here).unwrap().rungs["ladder/native"], 1000.0);
+        let elsewhere = on("rustc 1", "cpu b", &[("ladder/native", 1000.0)]);
+        assert!(all.of(&elsewhere).is_none());
+        let why = no_baseline(&elsewhere);
+        assert!(
+            why.contains("rustc 1 on cpu b") && why.contains("perf-guard --update"),
+            "{why}"
+        );
+    }
+
+    /// Recording a host's baseline replaces that host's and keeps every
+    /// other's, through the file's text.
+    #[test]
+    fn recording_keeps_every_other_hosts_baseline() {
+        let mut all = Baselines { hosts: Vec::new() };
+        all.record(on("rustc 1", "cpu b", &[("ladder/native", 1000.0)]));
+        all.record(on("rustc 1", "cpu a", &[("ladder/native", 2000.0)]));
+        all.record(on("rustc 1", "cpu b", &[("ladder/native", 990.0)]));
+        let again = Baselines::parse(&all.text()).unwrap();
+        let hosts: Vec<(&str, f64)> = again
+            .hosts
+            .iter()
+            .map(|b| (b.cpu.as_str(), b.rungs["ladder/native"]))
+            .collect();
+        assert_eq!(hosts, [("cpu a", 2000.0), ("cpu b", 990.0)]);
     }
 }

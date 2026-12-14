@@ -1044,6 +1044,7 @@ fn parse_cycle_binding_with_modifier(
         modifier,
         type_annotation,
         span,
+        author: BindingAuthor::Program,
     }))
 }
 
@@ -1070,6 +1071,7 @@ fn parse_destructuring_binding(p: &mut Parser) -> Result<Statement, String> {
         modifier: BindingModifier::NONE,
         type_annotation: None,
         span,
+        author: BindingAuthor::Program,
     }))
 }
 
@@ -1617,13 +1619,14 @@ fn find_placeholder_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// Lex and parse a placeholder body as a single Polydat expression.
-fn parse_placeholder_body(body: &str, _span: Span) -> Result<Expr, String> {
+/// Lex and parse a placeholder body as a single Polydat expression, its
+/// positions in the file of `span`, the string that holds it.
+fn parse_placeholder_body(body: &str, span: Span) -> Result<Expr, String> {
     let body = body.trim();
     if body.is_empty() {
         return Err("empty placeholder".into());
     }
-    let tokens = crate::lexer::lex(body)?;
+    let tokens = crate::lexer::lex_in(body, span.origin)?;
     parse_expression(tokens)
 }
 

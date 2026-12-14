@@ -188,3 +188,72 @@ fn library_directory_files_are_parsed_once_and_reread_when_modified() {
     k.put_coordinates(&[4]);
     assert_eq!(k.pull_ref("r").as_u64(), 12);
 }
+
+/// A refusal raised in the body of a module of a library file names the
+/// file for a position of the body, and the program's own position for
+/// an argument the program wrote, which the inlining substituted into
+/// the body: each position carries its file. A position of the caller's
+/// argument read as a line of the library's file, because the file was
+/// added to whatever position the refusal began with. The same on every
+/// engine and provenance mode.
+#[test]
+fn a_library_body_refusal_names_each_position_in_its_own_file() {
+    use polydat::dsl::compile::compile;
+    use polydat::{Engine, JitMode, Provenance};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_positions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("bounded.polydat"),
+        "// the bound comes from the caller\ninput v: u64\ninput hi: u64\n\
+         bounded := hash_range(v, hi)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("listed.polydat"),
+        "// the bound is the body's own\ninput v: u64\n\
+         listed := hash_range(v, [1, 2])\n",
+    )
+    .unwrap();
+    let mut engines = vec![
+        Engine::Interpreter(JitMode::Off),
+        Engine::Interpreter(JitMode::Auto),
+    ];
+    for p in [
+        Provenance::Raw,
+        Provenance::Push,
+        Provenance::Pull,
+        Provenance::PushPull,
+    ] {
+        engines.push(Engine::Closures(p));
+        if cfg!(feature = "jit") && p != Provenance::Push {
+            engines.push(Engine::Native(p));
+        }
+        if cfg!(feature = "jit") && matches!(p, Provenance::Raw | Provenance::PushPull) {
+            engines.push(Engine::PureNative(p));
+        }
+    }
+    let cases = [
+        (
+            "input cycle: u64\nb := bounded(v: cycle,\n    hi: cycle + 1)\n",
+            "in `bounded` called at line 2, col 6: line 3, col 9: hash_range: max takes a \
+             value fixed for the kernel's life; `(cycle + 1)` reads the input `cycle`, which \
+             changes every cycle",
+        ),
+        (
+            "input cycle: u64\nb := listed(v: cycle)\n",
+            "in `listed` called at line 2, col 6: listed.polydat line 3, col 25: hash_range: \
+             max expects u64, got a list",
+        ),
+    ];
+    for (program, want) in cases {
+        for engine in &engines {
+            let options = CompileOptions::default()
+                .lib_paths(vec![dir.clone()])
+                .engine(*engine);
+            match compile(program, &options) {
+                Ok(_) => panic!("{engine}: built\n{program}"),
+                Err(e) => assert!(e.to_string().starts_with(want), "{engine}: {e}"),
+            }
+        }
+    }
+}

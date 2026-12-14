@@ -49,7 +49,7 @@ pub(super) fn match_args<'e>(
     gaps: bool,
     args: &'e [Arg],
 ) -> Result<Vec<Option<&'e Expr>>, String> {
-    let at = |text: String| format!("line {}, col {}: {text}", span.line, span.col);
+    let at = |text: String| format!("{}: {text}", span);
     let names = || {
         if params.is_empty() {
             "none".to_string()
@@ -141,7 +141,7 @@ mod tests {
     use super::*;
 
     fn span() -> Span {
-        Span { line: 1, col: 1 }
+        Span::new(1, 1)
     }
 
     fn lit(v: u64) -> Expr {

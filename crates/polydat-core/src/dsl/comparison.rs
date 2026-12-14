@@ -80,9 +80,8 @@ impl Compiler {
         let shown = super::pprint::pp_expr(value);
         let compared = |why: &str| {
             format!(
-                "line {}, col {}: `{shown}` compares a {} with a {}: {why}",
-                at.line,
-                at.col,
+                "{}: `{shown}` compares a {} with a {}: {why}",
+                at,
                 lhs_type.to_keyword(),
                 rhs_type.to_keyword()
             )

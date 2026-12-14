@@ -1139,7 +1139,7 @@ fn wellformed_failures(
         }
     }
     // Template renderer inverts the template parser.
-    let span = polydat::dsl::lexer::Span { line: 1, col: 1 };
+    let span = polydat::dsl::lexer::Span::new(1, 1);
     let encoding = t.encoding.as_deref();
     let rendered = render_template(&t.pieces, encoding, &t.options);
     match parse_template(&rendered, encoding, &t.options, span) {
@@ -1214,6 +1214,11 @@ fn wellformed_failures(
 fn engine_render_failures(source: &str) -> Vec<String> {
     use polydat::{Engine, JitMode, KernelError};
     let mut out = Vec::new();
+    // Whether the program reads an extern [`PREAMBLE`] declares with no
+    // value, the one `None` a generated tile reads.
+    let reads_unset = source
+        .strip_prefix(PREAMBLE)
+        .is_some_and(|rest| rest.contains(UNSET));
 
     let deterministic =
         match polydat::dsl::compile_interpreter(source, &polydat::dsl::CompileOptions::default()) {
@@ -1253,8 +1258,13 @@ fn engine_render_failures(source: &str) -> Vec<String> {
                 "{engine} renders the tile differently from the interpreter:\n  \
                  interpreter: {want:?}\n  {engine}: {got:?}"
             )),
-            // The `None` tripwire, not a disagreement (engines.md §3.3).
-            Err(p) if p.contains("cannot carry a `None`") => {}
+            // The `None` tripwire, not a disagreement (engines.md §3.3):
+            // on pure native, of a program that reads an extern the
+            // preamble leaves unset.
+            Err(p)
+                if matches!(engine, Engine::PureNative(_))
+                    && reads_unset
+                    && p.contains("cannot carry a `None`") => {}
             Err(p) => out.push(format!(
                 "{engine} panicked rendering a tile the interpreter rendered: {p}"
             )),
@@ -2091,8 +2101,15 @@ fn truth_sweep_failures(cond: &str) -> Vec<String> {
             }));
             let got = match rendered {
                 Ok(got) => got,
-                // Pure native carries no `None` and refuses its read.
-                Err(p) if panic_text(&p).contains("cannot carry a `None`") => continue,
+                // Pure native carries no `None` and refuses its read of
+                // the unset extern.
+                Err(p)
+                    if matches!(engine, polydat::Engine::PureNative(_))
+                        && cond.contains("unset")
+                        && panic_text(&p).contains("cannot carry a `None`") =>
+                {
+                    continue;
+                }
                 Err(p) => {
                     failures.push(format!(
                         "`{cond}` on {engine} at cycle {cycle} panicked: {}",

@@ -357,7 +357,7 @@ impl<P> SubcontextBuilder<P> {
             ("count", PortType::U64, "u64"),
             ("ok", PortType::Bool, "bool"),
         ];
-        let span0 = Span { line: 0, col: 0 };
+        let span0 = Span::new(0, 0);
         let mut prepended: Vec<Statement> = Vec::new();
         // Magic-extern slot allocation. Release: only inject when
         // the result-binding RHS actually references the name (the
@@ -572,7 +572,7 @@ impl<P> SubcontextBuilder<P> {
                     _ => None,
                 })
                 .collect();
-            let span0 = Span { line: 0, col: 0 };
+            let span0 = Span::new(0, 0);
 
             // Inject `extern <name>: <type>` declarations for
             // every write-through that the child body doesn't

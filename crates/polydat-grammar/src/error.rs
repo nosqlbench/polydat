@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn diagnostic_display() {
-        let diag = Diagnostic::error(Span { line: 3, col: 12 }, "unknown function 'foobar'")
+        let diag = Diagnostic::error(Span::new(3, 12), "unknown function 'foobar'")
             .with_hint("did you mean 'hash'?")
             .with_source_line("  result := foobar(cycle)");
         let s = diag.to_string();
@@ -217,9 +217,9 @@ mod tests {
     #[test]
     fn report_collects() {
         let mut report = DiagnosticReport::new("line1\nline2\nline3");
-        report.error(Span { line: 1, col: 1 }, "first error");
-        report.warning(Span { line: 2, col: 5 }, "a warning");
-        report.error(Span { line: 3, col: 1 }, "second error");
+        report.error(Span::new(1, 1), "first error");
+        report.warning(Span::new(2, 5), "a warning");
+        report.error(Span::new(3, 1), "second error");
         assert!(report.has_errors());
         assert_eq!(report.errors().len(), 2);
         assert_eq!(report.warnings().len(), 1);
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn report_includes_source_line() {
         let mut report = DiagnosticReport::new("input cycle: u64\nbad := ???");
-        report.error(Span { line: 2, col: 8 }, "unexpected token");
+        report.error(Span::new(2, 8), "unexpected token");
         let s = report.to_string();
         assert!(s.contains("bad := ???"));
     }

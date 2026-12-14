@@ -97,13 +97,8 @@ fn structural_and_textual_forms_render_the_same_document() {
 #[test]
 fn host_builds_a_tile_from_a_parsed_json_value() {
     let value: serde_json::Value = serde_json::from_str(STRUCTURAL).unwrap();
-    let tile = tile_from_json_value(
-        "doc",
-        &value,
-        &TileOptions::default(),
-        Span { line: 0, col: 0 },
-    )
-    .unwrap();
+    let tile =
+        tile_from_json_value("doc", &value, &TileOptions::default(), Span::new(0, 0)).unwrap();
     assert_eq!(tile.encoding.as_deref(), Some("json"));
     let mut k = with_tiles(PROGRAM, vec![tile]).unwrap();
     k.put_coordinates(&[3]);
@@ -120,7 +115,7 @@ fn host_builds_tiles_from_json_text_and_template_text() {
         "doc",
         r#"{"n": "${cycle}", "s": "${cycle: str}"}"#,
         &TileOptions::default(),
-        Span { line: 0, col: 0 },
+        Span::new(0, 0),
     )
     .unwrap();
     let text = tile_from_text(
@@ -128,7 +123,7 @@ fn host_builds_tiles_from_json_text_and_template_text() {
         "text",
         "n=${cycle} doc=${doc!}",
         &TileOptions::default(),
-        Span { line: 0, col: 0 },
+        Span::new(0, 0),
     )
     .unwrap();
     let mut k = with_tiles("input cycle: u64\n", vec![json, text]).unwrap();
@@ -300,7 +295,7 @@ fn text_fragments_and_built_pieces_compose_into_one_tile() {
     use polydat::dsl::lexer::Span as S;
     use polydat::dsl::tile::parse_template;
 
-    let sp = S { line: 1, col: 1 };
+    let sp = S::new(1, 1);
     let opts = TileOptions::default();
 
     // The same body, written whole.

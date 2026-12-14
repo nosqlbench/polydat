@@ -194,9 +194,9 @@ impl Compiler {
         let shown = super::pprint::pp_expr(expr);
         let refuse = |why: &str| {
             Err(format!(
-                "line {}, col {}: {func}: {param} takes a value known when the program is built \
+                "{}: {func}: {param} takes a value known when the program is built \
                  ({why}), and `{shown}` is fixed only when the kernel is initialized",
-                at.line, at.col
+                at,
             ))
         };
         if let ConstKind::Build(why) = kind {
@@ -204,11 +204,11 @@ impl Compiler {
         }
         if !self.late_ok {
             return Err(format!(
-                "line {}, col {}: {func}: {param} takes `{shown}`, which is fixed only when a \
+                "{}: {func}: {param} takes `{shown}`, which is fixed only when a \
                  kernel is initialized, and this program is assembled with no kernel to \
                  initialize; a constant parameter here takes a value known when the program \
                  is built",
-                at.line, at.col
+                at,
             ));
         }
         // The value the inputs' declared defaults give, where they all
@@ -251,10 +251,9 @@ impl Compiler {
         };
         let no_value = || {
             Err(format!(
-                "line {}, col {}: {func}: {param} takes `{shown}`, which is fixed only when the \
+                "{}: {func}: {param} takes `{shown}`, which is fixed only when the \
                  kernel is initialized, and a {} parameter has no value to type the node with",
-                at.line,
-                at.col,
+                at,
                 slot.type_name()
             ))
         };

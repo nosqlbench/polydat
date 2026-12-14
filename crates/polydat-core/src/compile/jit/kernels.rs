@@ -146,13 +146,17 @@ impl JitCode {
 /// else is the clone's own (engines.md §3.5), and every extern
 /// pair in its buffer points into its own storage (axiom S3), never
 /// into the state it was cloned from.
+/// Its per-cycle state, and the struct itself, are in cache lines of
+/// their own ([`Lines`](crate::kernel::lines::Lines)), so kernels on
+/// other threads never share a line it writes.
+#[repr(align(128))]
 pub(super) struct JitCore {
     /// The engine this kernel runs, as it reports it: the tier and
     /// the provenance mode it was built with. State rather than a
     /// property of the type, so one kernel type can serve a tier
     /// that runs native code and one that runs none.
     pub(super) engine: crate::compile::select::Engine,
-    pub(super) buffer: Vec<u64>,
+    pub(super) buffer: crate::kernel::lines::Lines<u64>,
     pub(super) coord_count: usize,
     pub(super) output_map: HashMap<String, usize>,
     /// Slots the raw readers refuse: `Ref2` pairs (axiom S2). Set by
@@ -196,7 +200,7 @@ pub(super) struct JitCore {
     pub(super) cones: ConePlan,
     /// A clean flag per unit: set when the unit runs, cleared by a write
     /// to an input in its provenance (runtime_model.md R2).
-    pub(super) unit_clean: Vec<u8>,
+    pub(super) unit_clean: crate::kernel::lines::Lines<u8>,
     /// The units of the never-current steps, cleared at every write.
     pub(super) volatile_units: Vec<usize>,
     /// The program's one function, taking a list of units to run.
@@ -741,7 +745,7 @@ impl JitCore {
             engine: crate::compile::select::Engine::PureNative(
                 crate::compile::select::Provenance::PushPull,
             ),
-            buffer: vec![0u64; total_slots + 1],
+            buffer: crate::kernel::lines::Lines::filled(total_slots + 1, 0),
             coord_count,
             output_map,
             guard_slots: Vec::new(),
@@ -762,7 +766,7 @@ impl JitCore {
             ref_scratch: scratch.refs,
             volatile_steps,
             cones,
-            unit_clean: vec![0u8; unit_count],
+            unit_clean: crate::kernel::lines::Lines::filled(unit_count, 0),
             volatile_units,
             entry,
             rounds_entry: None,
@@ -1412,7 +1416,7 @@ impl JitCore {
                      `None`: every step is native code and there is no closure to keep one. \
                      Run this program on `native`, which keeps the `None` as the interpreter \
                      does (docs/design/engines.md §3.3)",
-                    folds.port_of_slot(&self._nodes, slot)
+                    folds.port_of_slot(&self._nodes, &self.sites, slot)
                 ),
             }),
         }

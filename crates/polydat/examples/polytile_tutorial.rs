@@ -313,13 +313,8 @@ fn host_boundary() {
         "id": "${cycle}",
         "points": [ "@for s in 0..3", { "n": "${s}", "v": "${cycle + s}" } ]
     });
-    let tile = tile_from_json_value(
-        "doc",
-        &template,
-        &TileOptions::default(),
-        Span { line: 0, col: 0 },
-    )
-    .expect("structural template");
+    let tile = tile_from_json_value("doc", &template, &TileOptions::default(), Span::new(0, 0))
+        .expect("structural template");
     // Parse, transform, compile. The host's tile is a `tile` statement
     // from `add_tiles` on, so nothing downstream treats it specially.
     let source = "input cycle: u64\n";

@@ -171,18 +171,22 @@ type ResolvedOutput = (
 /// clone's own (engines.md §3.5), and every pair in its buffer
 /// points into its own storage (axiom S3), never into the state it was
 /// cloned from.
+/// Its per-cycle state, and the struct itself, are in cache lines of
+/// their own ([`Lines`](crate::kernel::lines::Lines)), so kernels on
+/// other threads never share a line it writes.
+#[repr(align(128))]
 struct KernelCore {
     /// The engine this kernel runs, as it reports it: the tier and
     /// the provenance mode it was built with. State rather than a
     /// property of the type, so one kernel type can serve a tier
     /// that runs native code and one that runs none.
     engine: crate::compile::select::Engine,
-    buffer: Vec<u64>,
+    buffer: crate::kernel::lines::Lines<u64>,
     coord_count: usize,
     steps: std::sync::Arc<[CompiledStep]>,
     output_map: HashMap<String, usize>,
-    gather_buf: Vec<u64>,
-    scatter_buf: Vec<u64>,
+    gather_buf: crate::kernel::lines::Lines<u64>,
+    scatter_buf: crate::kernel::lines::Lines<u64>,
     /// Kernel-owned vector storage; vector-producing ports'
     /// (ptr, len) slots view entries here (type_system_alignment.md
     /// §4, compiled_handles.md §3).
@@ -216,10 +220,10 @@ struct KernelCore {
     drive: crate::compile::Drive,
     /// Per slot: the slot holds `None` (none_semantics.md Rule 1):
     /// an unset extern, or an output of a step that propagated one.
-    none: Vec<bool>,
+    none: crate::kernel::lines::Lines<bool>,
     /// Per step: the evaluation round it last ran in, so a new round
     /// forgets every run without a scan.
-    ran: Vec<u64>,
+    ran: crate::kernel::lines::Lines<u64>,
     /// The evaluation round: advanced by the first evaluation after a
     /// write, so a mode without per-step currency runs a step once per
     /// round rather than once per reader. Bookkeeping only: it wipes
@@ -231,7 +235,7 @@ struct KernelCore {
     /// Per step: its outputs are current for the inputs it depends on.
     /// Cleared through the plan when an input changes, whichever call
     /// changed it; never set for a volatile step.
-    clean: Vec<bool>,
+    clean: crate::kernel::lines::Lines<bool>,
     /// Whether this kernel's provenance mode skips current steps
     /// (push-side); a mode without per-step skipping runs every step
     /// in the cone once per round.
@@ -704,12 +708,12 @@ fn build_core(
         .collect();
     let mut core = KernelCore {
         engine,
-        buffer,
+        buffer: buffer.into(),
         coord_count,
         steps: compiled_steps.into(),
         output_map,
-        gather_buf: vec![0u64; max_inputs],
-        scatter_buf: vec![0u64; max_outputs],
+        gather_buf: crate::kernel::lines::Lines::filled(max_inputs, 0),
+        scatter_buf: crate::kernel::lines::Lines::filled(max_outputs, 0),
         scratch,
         ref_slots,
         ref_scratch,
@@ -724,11 +728,11 @@ fn build_core(
             stale: true,
             put: false,
         },
-        none,
-        ran: vec![0; step_count],
+        none: none.into(),
+        ran: crate::kernel::lines::Lines::filled(step_count, 0),
         epoch: 0,
         all_ran: false,
-        clean: vec![false; step_count],
+        clean: crate::kernel::lines::Lines::filled(step_count, false),
         use_clean,
         plan: std::sync::Arc::new(plan.without_constants(&constants)),
         slot_step: slot_step.into(),

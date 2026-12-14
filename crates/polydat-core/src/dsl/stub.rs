@@ -17,7 +17,9 @@
 
 use crate::ast::{PortType, Value};
 use crate::derive_support::Wire;
-use crate::dsl::ast::{Binding, BindingModifier, Expr, ExternPort, Statement, WireModifier};
+use crate::dsl::ast::{
+    Binding, BindingAuthor, BindingModifier, Expr, ExternPort, Statement, WireModifier,
+};
 use crate::dsl::lexer::Span;
 
 /// A caller-native expression stub: a named binding over a polydat
@@ -67,7 +69,7 @@ impl ExprStub {
     /// expression is already `T::PORT`. The Rust generic *is* the
     /// polydat target type.
     pub fn returning<T: Wire>(mut self) -> Self {
-        self.expr = Expr::Cast(Box::new(self.expr), T::PORT, Span { line: 0, col: 0 });
+        self.expr = Expr::Cast(Box::new(self.expr), T::PORT, Span::new(0, 0));
         self
     }
 
@@ -87,7 +89,8 @@ impl ExprStub {
             value: self.expr,
             modifier: self.modifier,
             type_annotation: None,
-            span: Span { line: 0, col: 0 },
+            span: Span::new(0, 0),
+            author: BindingAuthor::Program,
         })
     }
 }
@@ -126,7 +129,7 @@ impl GraphMatter {
     /// A type with no literal form declares no default, so the extern
     /// reads `None` until a value is set.
     pub fn extern_wire_typed(&mut self, name: impl Into<String>, port: PortType) -> &mut Self {
-        let span = Span { line: 0, col: 0 };
+        let span = Span::new(0, 0);
         let default = match port {
             PortType::U64 => Some(Expr::IntLit(0, span)),
             PortType::F64 => Some(Expr::FloatLit(0.0, span)),

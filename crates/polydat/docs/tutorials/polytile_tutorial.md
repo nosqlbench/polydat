@@ -485,7 +485,7 @@ let template = serde_json::json!({
     "id": "${cycle}",
     "points": [ "@for s in 0..3", { "n": "${s}", "v": "${cycle + s}" } ]
 });
-let tile = tile_from_json_value("doc", &template, &TileOptions::default(), Span { line: 0, col: 0 })?;
+let tile = tile_from_json_value("doc", &template, &TileOptions::default(), Span::new(0, 0))?;
 let source = "input cycle: u64\n";
 let mut program = parse_polydat(source)?;
 add_tiles(&mut program, vec![tile])?;

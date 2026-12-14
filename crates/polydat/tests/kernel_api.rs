@@ -1148,7 +1148,7 @@ fn the_default_engine_forms_take_options_tiles_and_activations() {
         "json",
         r#"{"n": ${cycle}, "twice": ${cycle * 2}}"#,
         &TileOptions::default(),
-        Span { line: 0, col: 0 },
+        Span::new(0, 0),
     )
     .unwrap();
     // Parse, transform, compile: a host tile is a rewrite of the
@@ -1407,5 +1407,43 @@ fn the_write_rule_is_the_same_on_every_engine() {
     for (engine, w, c) in &messages {
         assert_eq!(w, wrong, "{engine}");
         assert_eq!(c, coordinate, "{engine}");
+    }
+}
+
+/// A binding a tool adds to the program it runs, as the CLI adds
+/// `__emit`, is read by name and never listed among the program's
+/// outputs, whatever its name reads as; the program's own bindings are,
+/// a `__`-named one included. The same on every engine.
+#[test]
+fn a_binding_a_tool_adds_is_not_listed() {
+    use polydat::dsl::ast::{BindingAuthor, Statement};
+    let source = "input cycle: u64\na := cycle + 1\n__r := a * 2\n";
+    let tool = "volatile __emit := emit_row(\"map\", \"a\", a)\nprobe := a + 3\n";
+    let parse = |text: &str| polydat::dsl::parser::parse(polydat::dsl::lexer::lex(text).unwrap());
+    let mut ast = parse(source).unwrap();
+    for mut statement in parse(tool).unwrap().statements {
+        if let Statement::Binding(b) = &mut statement {
+            b.author = BindingAuthor::Tool;
+        }
+        ast.statements.push(statement);
+    }
+    let mut all = engines();
+    if cfg!(feature = "jit") {
+        all.push(Engine::PureNative(Provenance::Raw));
+        all.push(Engine::PureNative(Provenance::PushPull));
+    }
+    for engine in all {
+        let mut k = polydat::dsl::compile::compile_ast(
+            &ast,
+            source,
+            &CompileOptions::default().engine(engine),
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(k.output_names(), ["cycle", "a", "__r"], "{engine}");
+        k.put_coordinates(&[4]);
+        polydat::library::emit::take_rows();
+        k.pull("__emit");
+        assert_eq!(polydat::library::emit::take_rows(), ["a=5"], "{engine}");
+        assert_eq!(k.pull("probe"), Value::U64(8), "{engine}");
     }
 }

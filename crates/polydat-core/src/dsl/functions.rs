@@ -225,11 +225,10 @@ impl Compiler {
             return Ok(());
         }
         Err(format!(
-            "line {}, col {}: `{}` has a hole `_`, so it is a function, and only a \
+            "{}: `{}` has a hole `_`, so it is a function, and only a \
              function-typed module parameter takes one; fill every parameter to call it here \
              (module_system.md §8)",
-            call.span.line,
-            call.span.col,
+            call.span,
             super::pprint::pp_expr(&Expr::Call(call.clone()))
         ))
     }
@@ -264,9 +263,9 @@ impl Compiler {
     ) -> Result<Option<crate::dsl::factory::ConstArg>, String> {
         let refuse = |what: String| {
             format!(
-                "line {}, col {}: `{func}`: its parameter `{param}` takes the function type \
+                "{}: `{func}`: its parameter `{param}` takes the function type \
                  {fn_type}, and {what} (module_system.md §8)",
-                at.line, at.col
+                at,
             )
         };
         let fun = match expr {
@@ -378,10 +377,7 @@ impl Compiler {
             "__fn_result := {}\n",
             super::pprint::pp_expr(&applied)
         ));
-        let label = format!(
-            "`{}`, the {param} of `{func}` at line {}, col {}",
-            fun.text, at.line, at.col
-        );
+        let label = format!("`{}`, the {param} of `{func}` at {}", fun.text, at);
         let body = self
             .body_source_for(&src, &label, &format!("{label} ({})", self.anon_counter))
             .map_err(|e| refuse(format!("its body: {e}")))?;
@@ -456,12 +452,11 @@ impl Compiler {
                     ),
                 };
                 return Err(format!(
-                    "line {}, col {}: module `{module}`: its parameter `{param}` is the function \
+                    "{}: module `{module}`: its parameter `{param}` is the function \
                      type {}, and `{}` is {what}; pass a module or a library node by name, or a \
                      partial application with a hole `_` for each open parameter \
                      (module_system.md §8)",
-                    at.line,
-                    at.col,
+                    at,
                     declared.to_text(),
                     super::pprint::pp_expr(other)
                 ));
@@ -472,12 +467,11 @@ impl Compiler {
         // holes.
         if !fun.fits(declared) {
             return Err(format!(
-                "line {}, col {}: module `{module}`: its parameter `{param}` is {}, and `{}` is {}; \
+                "{}: module `{module}`: its parameter `{param}` is {}, and `{}` is {}; \
                  a function argument takes the parameter's arguments in order, each widening to \
                  its open parameter's type, and answers a result that widens to the parameter's \
                  (module_system.md §8)",
-                at.line,
-                at.col,
+                at,
                 declared.to_text(),
                 fun.text,
                 fun.shape_text()
@@ -587,12 +581,7 @@ impl Compiler {
         } else {
             call
         };
-        let at = |what: String| {
-            format!(
-                "line {}, col {}: `{text}`: {what} (module_system.md §8)",
-                call.span.line, call.span.col
-            )
-        };
+        let at = |what: String| format!("{}: `{text}`: {what} (module_system.md §8)", call.span);
         let mut names: Vec<(String, Span)> = Vec::new();
         let mut open: Vec<OpenParam> = Vec::new();
         let mut hole_name = |arg: usize,
@@ -606,9 +595,9 @@ impl Compiler {
             let name = alias.clone().unwrap_or_else(|| param.to_string());
             if let Some((_, first)) = names.iter().find(|(n, _)| *n == name) {
                 return Err(at(format!(
-                    "two holes are named `{name}`, at line {}, col {} and at line {}, col {}; \
+                    "two holes are named `{name}`, at {} and at {}; \
                      each open parameter of a partial application has a name of its own",
-                    first.line, first.col, span.line, span.col
+                    first, span,
                 )));
             }
             names.push((name.clone(), *span));
@@ -628,10 +617,10 @@ impl Compiler {
                 && (PortType::from_keyword(alias).is_some() || self.alias_type(alias).is_some())
             {
                 return Err(at(format!(
-                    "the hole `_ as {alias}` at line {}, col {} is named `{alias}`, which is a \
+                    "the hole `_ as {alias}` at {} is named `{alias}`, which is a \
                      type; `as` after `_` names the open parameter and never casts, so its name \
                      is no type",
-                    span.line, span.col
+                    span,
                 )));
             }
         }
@@ -1090,10 +1079,9 @@ impl Compiler {
         };
         if !given.reaches(declared) {
             return Err(format!(
-                "line {}, col {}: `{}` is the function parameter {} of `{}`, bound to `{}`, and \
+                "{}: `{}` is the function parameter {} of `{}`, bound to `{}`, and \
                  `{}` answers {}, which does not reach {} (module_system.md §8)",
-                span.line,
-                span.col,
+                span,
                 bound.param,
                 bound.ty.to_text(),
                 bound.module,
@@ -1173,10 +1161,9 @@ impl Compiler {
             s => s,
         };
         Err(format!(
-            "line {}, col {}: `{}` is the function parameter {} of `{}`, and its parameter `{}` \
+            "{}: `{}` is the function parameter {} of `{}`, and its parameter `{}` \
              takes `{}`, {given}, which does not reach {} (module_system.md §8)",
-            at.line,
-            at.col,
+            at,
             bound.param,
             bound.ty.to_text(),
             bound.module,
@@ -1608,11 +1595,11 @@ impl Compiler {
         let refusal = |param: &str, statement: String, at: Span| {
             let declared = line.map(|l| format!(" (line {l})")).unwrap_or_default();
             format!(
-                "line {}, col {}: module `{module}`{declared}: its parameter `{param}` is a \
+                "{}: module `{module}`{declared}: its parameter `{param}` is a \
                  function, and `{statement}` reads it as a value; a function is called, or passed \
                  to a module's function parameter, and is never stored in a wire, an output, a \
                  list or a cell (module_system.md §8)",
-                at.line, at.col
+                at,
             )
         };
         for stmt in statements {
@@ -1708,18 +1695,18 @@ impl Compiler {
                 .unwrap_or_default();
             return Err(if through_function {
                 format!(
-                    "line {}, col {}: module `{module}`{line} reaches itself through a function \
+                    "{}: module `{module}`{line} reaches itself through a function \
                      argument: {shown}; a function argument is inlined where its parameter is \
                      called, so recursion through function parameters has no end, as a module's \
                      through its calls has none (module_system.md §8)",
-                    span.line, span.col
+                    span,
                 )
             } else {
                 format!(
-                    "line {}, col {}: module `{module}`{line} calls itself: {shown}; a module is \
+                    "{}: module `{module}`{line} calls itself: {shown}; a module is \
                      inlined where it is called, so one that reaches itself has no end \
                      (module_system.md §5)",
-                    span.line, span.col
+                    span,
                 )
             });
         }

@@ -895,8 +895,14 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
             names.join(","),
             names.join(", ")
         );
+        // The binding is the CLI's, not the program's: a kernel reads it
+        // by name and does not list it among the program's outputs.
         let mut emit_ast = parse_source(&binding)?;
-        Ok(emit_ast.statements.remove(0))
+        let mut statement = emit_ast.statements.remove(0);
+        if let Statement::Binding(b) = &mut statement {
+            b.author = polydat::dsl::ast::BindingAuthor::Tool;
+        }
+        Ok(statement)
     };
 
     // One compile, of the program that runs. The emit transform is

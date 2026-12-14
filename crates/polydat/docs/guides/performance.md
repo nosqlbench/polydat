@@ -332,8 +332,8 @@ Several per-cycle costs rest on how the toolchain inlines a few
 functions, and no test fails if a change or a new toolchain undoes one:
 every engine still agrees, more slowly. `cargo xtask perf-guard` builds
 the release binary, runs one round of the built-in suite, and fails when
-a rung's instructions per cycle rise more than 0.15% above the baseline
-recorded in `xtask/perf_guard_baseline.json`, naming each rung that rose.
+a rung's instructions per cycle rise more than 0.15% above this host's
+baseline in `xtask/perf_guard_baseline.json`, naming each rung that rose.
 The counts repeat exactly, so the tolerance only absorbs an instruction
 or two that a change elsewhere can move; taking `#[inline(always)]` off
 `begin_epoch`, which the guard exists for, adds 5 instructions per cycle
@@ -342,19 +342,22 @@ it. `cargo ws-check` runs it before packaging
 ([releasing.md](releasing.md)), on Linux only, and skips it, saying why,
 where there is no counter.
 
-The baseline holds each rung's count with the toolchain and the processor
-it was taken on. When a change means to move a count, or the toolchain is
-moved deliberately, record the tree's counts as the new baseline and
-commit it with the change:
+A count belongs to the processor and the toolchain it was taken with,
+either of which moves it by itself, so the file holds one baseline per
+processor and toolchain (`rustc --version` and `/proc/cpuinfo`'s model
+name), and the guard holds the tree to the baseline of the host it runs
+on. A host the file has no baseline for is skipped, saying so and naming
+its processor and toolchain. When a change means to move a count, the
+toolchain is moved deliberately, or a host is to be guarded for the
+first time, record the tree's counts as this host's baseline, which
+keeps every other host's, and commit the file with the change:
 
 ```sh
 cargo xtask perf-guard --update
 ```
 
 A count that falls more than the tolerance is reported as a note; record
-it too, so the guard holds the gain. A baseline taken on another processor
-or toolchain is still compared, and a failure says where it was taken,
-since either moves the counts by itself.
+it too, so the guard holds the gain.
 
 ### The cone spectrum, 2026-09-24
 

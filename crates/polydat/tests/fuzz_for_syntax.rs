@@ -2297,6 +2297,9 @@ fn engine_failures(source: &str, sweep: bool, list: bool) -> (Vec<String>, Optio
         // judged that, and there is nothing to compare against.
         _ => return (out, None),
     };
+    // Pure native carries no `None` (engines.md §3.3): its refusal of
+    // one is accepted only where the oracle's trace holds a `None`.
+    let may_be_none = want.trace.iter().any(|t| t.contains("None"));
 
     for engine in sweep_engines().into_iter().filter(|_| sweep) {
         match observe(source, engine, list) {
@@ -2326,7 +2329,10 @@ fn engine_failures(source: &str, sweep: bool, list: bool) -> (Vec<String>, Optio
             // tripwire *is* the decline, and the message says to run
             // the program on `native` instead. Not a finding: it is
             // the rule holding.
-            Err(p) if p.contains("cannot carry a `None`") => {}
+            Err(p)
+                if matches!(engine, Engine::PureNative(_))
+                    && may_be_none
+                    && p.contains("cannot carry a `None`") => {}
             Err(p) => out.push(format!(
                 "I6: {engine} panicked traversing a program the interpreter walked: {p}"
             )),

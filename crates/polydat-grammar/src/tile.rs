@@ -614,7 +614,7 @@ fn header_complete(kind: HeaderKind, header: &str) -> bool {
                 return false;
             }
             let (source, _) = split_sep(h);
-            for_source_from_text(source.trim(), Span { line: 0, col: 0 }, true).is_ok()
+            for_source_from_text(source.trim(), Span::new(0, 0), true).is_ok()
         }
     }
 }

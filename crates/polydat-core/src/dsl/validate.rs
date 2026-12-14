@@ -97,7 +97,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
     if has_explicit_coords {
         for name in &inferred {
             report.warning_with_hint(
-                crate::dsl::lexer::Span { line: 1, col: 1 },
+                crate::dsl::lexer::Span::new(1, 1),
                 format!("`{name}` is read and not declared, so it is an input the host writes"),
                 if let Some(suggestion) = find_close_name(name, &defined) {
                     format!("did you mean '{suggestion}'?")
@@ -108,7 +108,7 @@ pub(crate) fn validate_ast(file: &PolydatFile, report: &mut DiagnosticReport) {
         }
     } else if inferred.is_empty() && !file.statements.is_empty() {
         report.error_with_hint(
-            crate::dsl::lexer::Span { line: 1, col: 1 },
+            crate::dsl::lexer::Span::new(1, 1),
             "no kernel inputs found",
             "reference at least one unbound name (e.g., 'cycle') or declare one with `input <name>: <type>`",
         );

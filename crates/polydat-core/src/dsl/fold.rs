@@ -380,12 +380,8 @@ impl Compiler {
         call: &CallExpr,
     ) -> Result<(), String> {
         let span = call.span;
-        let refuse = |what: String| {
-            format!(
-                "line {}, col {}: `fold`: {what} (comprehension_forms.md §9.5.5)",
-                span.line, span.col
-            )
-        };
+        let refuse =
+            |what: String| format!("{}: `fold`: {what} (comprehension_forms.md §9.5.5)", span);
         let matched =
             super::call_args::match_args("fold", span, &fold_params(), false, false, &call.args)?;
         let (source_expr, step_expr, init) = (
@@ -709,7 +705,7 @@ impl Compiler {
             src.push_str(s);
             src.push('\n');
         }
-        let label = format!("fold at line {}, col {}", span.line, span.col);
+        let label = format!("fold at {}", span);
         let body = self
             .body_source_for(&src, &label, &format!("{label} ({})", self.anon_counter))
             .map_err(|e| refuse(format!("its body: {e}")))?;

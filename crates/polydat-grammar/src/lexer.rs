@@ -7,13 +7,91 @@
 //! is line-oriented but the lexer doesn't enforce line structure —
 //! that's the parser's job.
 
-/// A source location for error reporting.
+/// A source location for error reporting: a line and column, and the
+/// file they are in where that is not the program's own source.
+///
+/// A position keeps its file wherever the expression that holds it goes,
+/// so a refusal raised in a library module's body names the library's
+/// file for a position of the body, and the program's position for an
+/// argument the caller wrote and the inlining substituted into the body.
+/// It prints as a refusal begins: `line 3, col 7`, or
+/// `reducers.polydat line 170, col 10`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     /// The line, from 1.
     pub line: usize,
     /// The column, from 1.
     pub col: usize,
+    /// The file the position is in: `None` for the program's own source
+    /// (or text with no file), `Some` for a module file the compiler
+    /// read ([`lex_in`]).
+    pub origin: Option<SourceOrigin>,
+}
+
+impl Span {
+    /// The position `line`, `col` of the program's own source.
+    pub const fn new(line: usize, col: usize) -> Self {
+        Self {
+            line,
+            col,
+            origin: None,
+        }
+    }
+
+    /// The position `line`, `col` of the same file as `self`.
+    pub const fn moved_to(self, line: usize, col: usize) -> Self {
+        Self {
+            line,
+            col,
+            origin: self.origin,
+        }
+    }
+}
+
+impl std::fmt::Display for Span {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(origin) = self.origin {
+            write!(f, "{origin} ")?;
+        }
+        write!(f, "line {}, col {}", self.line, self.col)
+    }
+}
+
+/// The file a [`Span`] is in, by the name a refusal gives it
+/// (`reducers.polydat`). Copied with its span; equal for the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceOrigin(&'static str);
+
+impl SourceOrigin {
+    /// The origin named `label`. Each distinct name is kept once for the
+    /// life of the process, so a span stays `Copy`; a process reads a
+    /// bounded set of module files.
+    pub fn named(label: &str) -> Self {
+        static NAMES: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<&'static str>>,
+        > = std::sync::OnceLock::new();
+        let names = NAMES.get_or_init(Default::default);
+        let mut names = names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&kept) = names.get(label) {
+            return Self(kept);
+        }
+        let kept: &'static str = Box::leak(label.to_string().into_boxed_str());
+        names.insert(kept);
+        Self(kept)
+    }
+
+    /// The file's name.
+    pub fn label(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SourceOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
 }
 
 /// A token with its source location.
@@ -224,8 +302,17 @@ impl std::fmt::Display for TokenKind {
     }
 }
 
-/// Lex source text into tokens.
+/// Lex source text into tokens: the program's own source, whose spans
+/// name no file ([`lex_in`]).
 pub fn lex(source: &str) -> Result<Vec<Token>, String> {
+    lex_in(source, None)
+}
+
+/// Lex the text of the file `origin` into tokens, each span naming the
+/// file (`None` for the program's own source), so every position the
+/// parser builds from them does.
+pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, String> {
+    let at = |line: usize, col: usize| Span { line, col, origin };
     let mut tokens = Vec::new();
     let chars: Vec<char> = source.chars().collect();
     let mut pos = 0;
@@ -294,7 +381,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
 
         // Arithmetic operator `/` (not a comment start)
         if c == '/' {
-            let span = Span { line, col };
+            let span = at(line, col);
             tokens.push(Token {
                 kind: TokenKind::Slash,
                 span,
@@ -304,7 +391,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        let span = Span { line, col };
+        let span = at(line, col);
 
         // A tile binds a wire, so its body follows `:=` like any other
         // binding's value. A block that follows the header directly is
@@ -348,7 +435,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
                 {
                     tokens.push(Token {
                         kind: TokenKind::TileBody(body, kind),
-                        span: Span { line, col },
+                        span: at(line, col),
                     });
                     pos += consumed;
                     if newlines > 0 {
@@ -918,7 +1005,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
 
     tokens.push(Token {
         kind: TokenKind::Eof,
-        span: Span { line, col },
+        span: at(line, col),
     });
     Ok(tokens)
 }

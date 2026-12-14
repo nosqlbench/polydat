@@ -427,17 +427,24 @@ pub(crate) struct ResolvedDag {
 /// declaration order: those the program wrote, each binding, each
 /// record's member, each input and tile, and none the compiler made for a
 /// part of an expression (`r__anon_0`), a module's body (`__m_0_y`) or a
-/// node of its own (`__fold_arg_0`). Every output is still read by name.
+/// node of its own (`__fold_arg_0`), nor any a tool added to the program
+/// it runs (`__emit`). Every output is still read by name.
 pub(crate) type ListedOutputs = std::sync::Arc<[String]>;
 
 /// The outputs of `order` a kernel lists ([`ListedOutputs`]): each whose
 /// name the program could have written
 /// ([`is_written_name`](crate::kernel::is_written_name)), and each of
 /// `written`, which the program wrote under a name that reads as the
-/// compiler's.
-fn listed_outputs(order: &[String], written: &std::collections::HashSet<String>) -> ListedOutputs {
+/// compiler's, but none of `tool`, which a tool added to the program it
+/// runs.
+fn listed_outputs(
+    order: &[String],
+    written: &std::collections::HashSet<String>,
+    tool: &std::collections::HashSet<String>,
+) -> ListedOutputs {
     order
         .iter()
+        .filter(|n| !tool.contains(*n))
         .filter(|n| crate::kernel::is_written_name(n) || written.contains(*n))
         .cloned()
         .collect()
@@ -1084,6 +1091,10 @@ pub struct PolydatAssembler {
     /// [`Kernel::output_names`](crate::kernel::Kernel::output_names)
     /// lists all the same ([`Self::mark_written_output`]).
     written_outputs: std::collections::HashSet<String>,
+    /// The outputs a tool added to the program it runs (the CLI's
+    /// `__emit`), which a kernel never lists, whatever their names read
+    /// as ([`Self::mark_tool_output`]).
+    tool_outputs: std::collections::HashSet<String>,
 }
 
 /// `(coord_slots, total_slots, steps, named outputs, ref-slot
@@ -1158,6 +1169,7 @@ impl PolydatAssembler {
             pure_calls: HashMap::new(),
             call_labels: HashMap::new(),
             written_outputs: std::collections::HashSet::new(),
+            tool_outputs: std::collections::HashSet::new(),
         }
     }
 
@@ -1182,6 +1194,15 @@ impl PolydatAssembler {
         if !crate::kernel::is_written_name(name) {
             self.written_outputs.insert(name.to_string());
         }
+    }
+
+    /// Mark the output `name` as one a tool added to the program it runs
+    /// (a [`BindingAuthor::Tool`](crate::dsl::ast::BindingAuthor::Tool)
+    /// binding, such as the CLI's `__emit`), so a kernel does not list it
+    /// among its outputs ([`listed_outputs`]), whatever its name reads
+    /// as. It is still read by name.
+    pub(crate) fn mark_tool_output(&mut self, name: &str) {
+        self.tool_outputs.insert(name.to_string());
     }
 
     /// The node an identical pure call placed earlier in this scope
@@ -3418,7 +3439,11 @@ impl PolydatAssembler {
             }
         }
         let labels: FailureLabels = std::sync::Arc::new(labels);
-        let listed = listed_outputs(&self.output_order, &self.written_outputs);
+        let listed = listed_outputs(
+            &self.output_order,
+            &self.written_outputs,
+            &self.tool_outputs,
+        );
 
         // Structural type-round-trip lint (see
         // `compile::roundtrip_lint`): a value modulated `T → Y → … → T`

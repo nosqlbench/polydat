@@ -13,8 +13,10 @@
 //! `cargo xtask perf-guard [--update]` runs the per-cycle drift guard
 //! alone ([`perf_guard`]): it builds the release `polydat` binary and
 //! holds the instructions per cycle of `polydat perf`'s built-in suite
-//! to the baseline in `xtask/perf_guard_baseline.json`, or with
-//! `--update` records them there. The gate runs it too, on Linux.
+//! to this host's baseline in `xtask/perf_guard_baseline.json`, one per
+//! processor and toolchain, skipping a host with none, or with
+//! `--update` records them there as this host's. The gate runs it too,
+//! on Linux.
 //!
 //! `cargo ws-release [bump] [cargo-workspaces options]` runs
 //! `xtask release`: it requires a clean `main`, runs the same gate, and
@@ -256,7 +258,8 @@ const USAGE: &str = "usage:
       the crates without building them from their packages
   cargo xtask perf-guard [--update]
       hold the instructions per cycle of `polydat perf`'s built-in suite
-      to xtask/perf_guard_baseline.json; --update records them there
+      to this host's baseline in xtask/perf_guard_baseline.json (skipped
+      for a host it has none for); --update records this host's there
   cargo ws-release [patch|minor|major|custom X.Y.Z] [cargo-workspaces options]
       require a clean main, run the release gate, then publish";
 

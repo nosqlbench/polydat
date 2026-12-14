@@ -308,6 +308,14 @@ fn s10_from_raw_parts_tripwire() {
             "polydat-core/src/derive_support.rs",
             "variadic words read in place",
         ),
+        // A kernel's per-cycle arrays in cache lines of their own
+        // (`kernel::lines::Lines`): the array's own allocation viewed as
+        // the slice it owns, as `Vec`'s `Deref` does. No `Ref2` pair is
+        // dereferenced.
+        (
+            "polydat-core/src/kernel/lines.rs",
+            "an owned array's slice view",
+        ),
     ];
     assert_tripwire(
         "S10",

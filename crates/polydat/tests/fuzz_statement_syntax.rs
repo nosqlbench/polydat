@@ -52,9 +52,11 @@
 //!   cones, the oracle, and on every engine in every provenance mode
 //!   ([`engines`]); each answers the same output names and the same
 //!   values over five cycles, the traversals' included. Pure native
-//!   carries no `None`, so it is held to the oracle where no value is
-//!   `None`, and skipped where one is, or where a `None` no output
-//!   shows stops it in the words of engines.md §3.3. No record member a host sees
+//!   carries no `None`, so it is left out of a program one of whose
+//!   forms says a value may be `None` ([`Form::may_be_none`]), and held
+//!   to the oracle on every other, where a refusal of a `None` is a
+//!   finding; so is an output the oracle answers `None` in a program no
+//!   form of which says it may. No record member a host sees
 //!   belongs to a record the compiler named for a nested value
 //!   (`k__anon_2.sum`).
 //! - **Written out.** Where a form has a hand-inlined equivalent
@@ -114,11 +116,16 @@ impl Rng {
 /// (a `u64` expression, written parenthesized) and `@N@` for a small
 /// number the seed picks, and a hand-inlined equivalent where one is
 /// written: the text that replaces the form, and the outputs both must
-/// answer alike.
+/// answer alike. A form whose values may be `None` says so
+/// ([`Form::may_be_none`]).
 struct Form {
     name: &'static str,
     text: &'static str,
     inlined: Option<(&'static str, &'static [&'static str])>,
+    /// Whether a value the form computes may be `None`, shown by an
+    /// output or not: a program holding it is not compared on pure
+    /// native, which carries no `None` (engines.md §3.3).
+    none: bool,
 }
 
 const fn form(name: &'static str, text: &'static str) -> Form {
@@ -126,6 +133,15 @@ const fn form(name: &'static str, text: &'static str) -> Form {
         name,
         text,
         inlined: None,
+        none: false,
+    }
+}
+
+impl Form {
+    /// The form, one of whose values may be `None`.
+    const fn may_be_none(mut self) -> Self {
+        self.none = true;
+        self
     }
 }
 
@@ -139,6 +155,7 @@ const fn inlined(
         name,
         text,
         inlined: Some((by_hand, outputs)),
+        none: false,
     }
 }
 
@@ -367,7 +384,9 @@ const FOLDS: &[Form] = &[
     form(
         "variance_of",
         "fo_r := variance_of(for i in 0..{fo_n}, map: fo_sample)\n",
-    ),
+    )
+    // The variance of one sample divides by none: `None`.
+    .may_be_none(),
     form(
         "count_of",
         "fo_r := count_of(for i in 0..{fo_n}, map: fo_sample) + @X@\n",
@@ -413,7 +432,8 @@ const FOLDS: &[Form] = &[
          fo_nones := fold(for i in 0..{fo_n}, fo_miss, @X@, map: fo_even)\n\
          fo_count := count_of(for i in 0..{fo_n}, map: fo_even)\n\
          fo_sum := sum_of(for i in 0..{fo_n}, map: fo_even)\n",
-    ),
+    )
+    .may_be_none(),
     form(
         "a fold over a producer and a product",
         "fo_grid := for x in 1..4, y in [2, 3]\n\
@@ -500,7 +520,8 @@ const LISTS: &[Form] = &[
     form(
         "a `vec_bool` literal and its families",
         "ls_b := [true, false, true]\nls_t := vec_count_true(ls_b) + @X@\nls_h := vec_contains(ls_b, false)\nls_at := vec_at(ls_b, @X@)\n",
-    ),
+    )
+    .may_be_none(),
     form(
         "a `vec_u64` extern and its reductions",
         "extern ls_e: vec_u64 = [5, 7]\nls_s := vec_sum(ls_e) + @X@\nls_m := vec_mean(ls_e)\nls_v := vec_variance(ls_e)\n",
@@ -540,7 +561,8 @@ const PREDICATES: &[Form] = &[
     form(
         "`has_value` over a value that may be `None`",
         "p_ok := has_value(vec_at([1, 2], @X@))\n",
-    ),
+    )
+    .may_be_none(),
     form(
         "the `stable` member of `stability`",
         "p_ok := stability(p_xs, 0.1, 2).stable && true\np_s := stability(p_xs, 0.1, @N@ + 1)\np_l := p_s.level\n",
@@ -553,7 +575,8 @@ const PREDICATES: &[Form] = &[
         "`stability_profile` with a reducer function",
         "p_pr := stability_profile(p_xs, [2, 4], buckets: 2, reducer: vec_max_f64, min_samples: 2)\n\
          p_lo := vec_sum(p_pr.min) + (@X@) as f64\n",
-    ),
+    )
+    .may_be_none(),
     form(
         "`true` and `false` literals",
         "p_t := true\np_f := !false && p_t\np_x := if(p_t, @X@, 0)\n",
@@ -1029,8 +1052,11 @@ fn round_trip(source: &str, failures: &mut Vec<String>) -> Result<(), String> {
 }
 
 /// Every check of a program that must build: the round trip, the
-/// oracle's run, and with `sweep` every engine's.
-fn check_builds(source: &str, sweep: bool) -> (Checked, Option<Run>) {
+/// oracle's run, and with `sweep` every engine's. `may_be_none` says a
+/// value of the program may be `None` ([`Form::may_be_none`]), and so
+/// leaves pure native out of the comparison; every other program is
+/// held to the oracle on pure native too.
+fn check_builds(source: &str, sweep: bool, may_be_none: bool) -> (Checked, Option<Run>) {
     let mut checked = Checked::default();
     if let Err(e) = round_trip(source, &mut checked.failures) {
         checked.failures.push(format!(
@@ -1071,11 +1097,18 @@ fn check_builds(source: &str, sweep: bool) -> (Checked, Option<Run>) {
     checked
         .checks
         .push("every engine answers the oracle's values");
-    // Pure native carries no `None` (engines.md §3.3): it is held to
-    // the oracle only where no value is `None`.
-    let carries_none = want.trace.iter().any(|t| t.contains("None"));
+    // Pure native carries no `None` (engines.md §3.3): it is left out
+    // only for a program whose values may be `None`, which a form says.
+    // An output the oracle answers `None` for is one, so a form that
+    // answers one and does not say so is the table's mistake.
+    if !may_be_none && want.trace.iter().any(|t| t.contains("None")) {
+        checked.failures.push(format!(
+            "the oracle answers `None`, and no form of the program says it may\n  \
+             source:\n{source}"
+        ));
+    }
     for engine in engines().into_iter().skip(1) {
-        if carries_none && matches!(engine, Engine::PureNative(_)) {
+        if may_be_none && matches!(engine, Engine::PureNative(_)) {
             continue;
         }
         match run_on(source, engine) {
@@ -1104,12 +1137,6 @@ fn check_builds(source: &str, sweep: bool) -> (Checked, Option<Run>) {
             Ok(Err(e)) => checked.failures.push(format!(
                 "{engine} refused a program the oracle built: {e}\n  source:\n{source}"
             )),
-            // A `None` no output shows (`has_value(vec_at(…))`) still
-            // stops pure native, in the words engines.md §3.3 gives, as
-            // the other superfuzzers accept.
-            Err(p)
-                if matches!(engine, Engine::PureNative(_))
-                    && p.contains("cannot carry a `None`") => {}
             Err(p) => checked.failures.push(format!(
                 "{engine} panicked on a program the oracle built: {p}\n  source:\n{source}"
             )),
@@ -1291,7 +1318,8 @@ fn check_mutant(source: &str) -> Vec<String> {
 fn check_plan(plan: Plan, seed: u64, sweep: bool) -> Checked {
     let n = 1 + seed % 6;
     let source = assemble(&plan, &plan.sections(), n, "");
-    let (mut checked, run) = check_builds(&source, sweep);
+    let may_be_none = plan.forms().iter().any(|f| f.none);
+    let (mut checked, run) = check_builds(&source, sweep, may_be_none);
     if let Some(run) = &run {
         let (failures, any) = check_inlined(&plan, n, run);
         checked.failures.extend(failures);

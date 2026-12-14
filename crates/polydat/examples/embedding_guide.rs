@@ -433,13 +433,8 @@ fn section_tiles() {
         "label": "row-${cycle}",
         "points": [ "@for s in 0..2", { "n": "${s}", "v": "${cycle + s}" } ]
     });
-    let tile = tile_from_json_value(
-        "doc",
-        &template,
-        &TileOptions::default(),
-        Span { line: 0, col: 0 },
-    )
-    .expect("tile");
+    let tile = tile_from_json_value("doc", &template, &TileOptions::default(), Span::new(0, 0))
+        .expect("tile");
     // Parse, transform, compile: the tile joins the program as a
     // `tile` statement, and any other rewrite the host wants applies
     // to the same tree before the one compile.

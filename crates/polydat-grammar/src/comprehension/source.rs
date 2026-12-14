@@ -513,7 +513,7 @@ pub fn whole_projection(text: &str) -> Option<crate::refs::ProjectionRef> {
     (is_ident(base) && path.split('.').all(is_ident)).then(|| crate::refs::ProjectionRef {
         base: base.to_string(),
         path: path.to_string(),
-        span: crate::lexer::Span { line: 1, col: 1 },
+        span: crate::lexer::Span::new(1, 1),
     })
 }
 

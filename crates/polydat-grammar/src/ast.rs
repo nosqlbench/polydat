@@ -775,6 +775,24 @@ pub struct Binding {
     pub type_annotation: Option<TypeExpr>,
     /// Where the binding appears.
     pub span: Span,
+    /// Who wrote the binding: the program, or a tool that added it to
+    /// the program it runs. A kernel lists the outputs of a program's
+    /// binding, and never those of a tool's.
+    pub author: BindingAuthor,
+}
+
+/// Who wrote a [`Binding`]: what decides whether a kernel lists its
+/// outputs (`Kernel::output_names`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BindingAuthor {
+    /// The program: its source, a host's assembled binding, or a
+    /// binding the compiler rewrites from one of these. Listed.
+    #[default]
+    Program,
+    /// A tool that runs the program and adds the binding to it for its
+    /// own use, as the `polydat` CLI adds `__emit` to emit its rows.
+    /// Its outputs are read by name, and are not listed.
+    Tool,
 }
 
 /// A cursor declaration: `cursor name = Cursor() [over partition_source]`

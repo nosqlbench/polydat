@@ -867,7 +867,7 @@ pub fn compile_checked(
     DiagnosticReport,
 ) {
     let mut report = DiagnosticReport::new(source);
-    let at = crate::dsl::lexer::Span { line: 1, col: 1 };
+    let at = crate::dsl::lexer::Span::new(1, 1);
 
     let tokens = match lexer::lex(source) {
         Ok(t) => t,
@@ -1341,7 +1341,7 @@ fn build_bound_expr(
     let externs: Vec<usize> = (0..bound.operands.len())
         .filter(|&i| !replaced.contains(bound.operands[i].0.as_str()))
         .collect();
-    let at = lexer::Span { line: 1, col: 1 };
+    let at = lexer::Span::new(1, 1);
     let declarations = externs.iter().map(|&i| {
         let (name, value) = &bound.operands[i];
         Statement::ExternPort(ExternPort {
@@ -2408,9 +2408,8 @@ impl Compiler {
         }
         if self.pragmas.strict_names() {
             return Err(format!(
-                "`{statement}` at line {}, col {}: {}",
-                span.line,
-                span.col,
+                "`{statement}` at {}: {}",
+                span,
                 crate::iteration::comprehension::ValidationError::V3UnresolvedNames { reads }
             ));
         }
@@ -2472,10 +2471,9 @@ impl Compiler {
             let wire = p.wire();
             if asm.output_type(&wire).is_none() && asm.input_type(&wire).is_none() {
                 return Err(format!(
-                    "`{}` at line {}, col {}: {}",
+                    "`{}` at {}: {}",
                     p.dotted(),
-                    p.span.line,
-                    p.span.col,
+                    p.span,
                     self.projection_refusal(&p)
                 ));
             }
@@ -2544,12 +2542,7 @@ impl Compiler {
         comprehension: &crate::iteration::comprehension::Comprehension,
         has: &dyn Fn(&str) -> bool,
     ) -> Result<(), String> {
-        let at = |message: String| {
-            format!(
-                "`{statement}` at line {}, col {}: {message}",
-                span.line, span.col
-            )
-        };
+        let at = |message: String| format!("`{statement}` at {}: {message}", span);
         if let Some(p) = comprehension.inner_projections().first() {
             let dotted = p.dotted();
             return Err(at(format!(
@@ -3360,25 +3353,13 @@ impl Compiler {
                 self.check_statement_names(&format!("for {}", f.source.to_text()), f.span, reads)?;
             self.pending_events.extend(warnings);
             // A `for` statement dispenses its comprehension (V8).
-            crate::iteration::comprehension::check_dispensable(&comprehension).map_err(|e| {
-                format!(
-                    "`for {}` at line {}, col {}: {e}",
-                    f.source.to_text(),
-                    f.span.line,
-                    f.span.col
-                )
-            })?;
+            crate::iteration::comprehension::check_dispensable(&comprehension)
+                .map_err(|e| format!("`for {}` at {}: {e}", f.source.to_text(), f.span))?;
             let mut probe = |expr: &str| self.probe_element_type_in(expr, type_of);
             let reference =
                 |name: &str| type_of(name).and_then(super::traversal::reference_element);
-            let elements = element_types(&comprehension, &mut probe, &reference).map_err(|e| {
-                format!(
-                    "`for {}` at line {}, col {}: {e}",
-                    f.source.to_text(),
-                    f.span.line,
-                    f.span.col
-                )
-            })?;
+            let elements = element_types(&comprehension, &mut probe, &reference)
+                .map_err(|e| format!("`for {}` at {}: {e}", f.source.to_text(), f.span))?;
             // A member of a record of this scope cascades under the name
             // this scope reports it by (`p.day` for the wire `p__day`),
             // which the binder copies it into the body by (type_system.md
@@ -3401,10 +3382,9 @@ impl Compiler {
                     && let Some(refusal) = self.outer_record_refusal(&name)
                 {
                     return Err(format!(
-                        "`for {}` at line {}, col {}: {refusal}",
+                        "`for {}` at {}: {refusal}",
                         f.source.to_text(),
-                        f.span.line,
-                        f.span.col
+                        f.span,
                     ));
                 }
             }
@@ -3414,10 +3394,9 @@ impl Compiler {
                 if let Some(refusal) = self.outer_member_refusal(&read.base, &read.path, read.span)
                 {
                     return Err(format!(
-                        "`for {}` at line {}, col {}: {refusal}",
+                        "`for {}` at {}: {refusal}",
                         f.source.to_text(),
-                        f.span.line,
-                        f.span.col
+                        f.span,
                     ));
                 }
             }
@@ -3459,11 +3438,10 @@ impl Compiler {
             ));
             child_compiler.source_text = super::pprint::pp_file(&child);
             child_compiler.context_label = format!(
-                "{} :: for {} (line {}, col {})",
+                "{} :: for {} ({})",
                 self.context_label,
                 f.source.to_text(),
-                f.span.line,
-                f.span.col
+                f.span,
             );
             child_compiler.cursor_limit = self.cursor_limit;
             // The body is a pragma scope (polydat_grammar.md §14): it
@@ -3477,10 +3455,9 @@ impl Compiler {
                 .compile_interpreter(&child, None, None, crate::JitMode::Auto)
                 .map_err(|e| {
                     format!(
-                        "`for {}` at line {}, col {}: body failed to compile: {e}",
+                        "`for {}` at {}: body failed to compile: {e}",
                         f.source.to_text(),
-                        f.span.line,
-                        f.span.col
+                        f.span,
                     )
                 })?;
             self.pending_events
@@ -3832,10 +3809,9 @@ impl Compiler {
             Statement::Pragma { .. } | Statement::TypeDef(_) => {}
             Statement::For(f) => {
                 return Err(format!(
-                    "`for {}` at line {}, col {}: {}",
+                    "`for {}` at {}: {}",
                     f.source.to_text(),
-                    f.span.line,
-                    f.span.col,
+                    f.span,
                     "a `for` traversal compiles through `compile` and runs through `PolydatKernel::traverse`; the assembler entry point builds one program and cannot carry a traversal (docs/design/for_traversal.md §5)"
                 ));
             }
@@ -4123,8 +4099,24 @@ impl Compiler {
         // The outputs the program wrote, a binding with its record's
         // members, an input, an extern or a tile, are listed whatever
         // their names read as; the compiler's own are not
-        // (`PolydatAssembler::mark_written_output`).
+        // (`PolydatAssembler::mark_written_output`), nor is a binding a
+        // tool added to the program it runs (`BindingAuthor::Tool`), with
+        // its members (`PolydatAssembler::mark_tool_output`).
         for stmt in &file.statements {
+            if let Statement::Binding(b) = stmt
+                && b.author == crate::dsl::ast::BindingAuthor::Tool
+            {
+                for name in &b.targets {
+                    asm.mark_tool_output(name);
+                    if let Some((output, _)) = self.shared_outputs.get(name.as_str()) {
+                        asm.mark_tool_output(output);
+                    }
+                    for (output, _) in self.binding_outputs(name) {
+                        asm.mark_tool_output(&output);
+                    }
+                }
+                continue;
+            }
             let names: Vec<&str> = match stmt {
                 Statement::Binding(b) => b.targets.iter().map(String::as_str).collect(),
                 Statement::InputDecl(i) => vec![i.name.as_str()],

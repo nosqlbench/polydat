@@ -259,7 +259,7 @@ fn template_render_is_the_inverse_of_template_parse() {
     use polydat::dsl::ast::TileOptions;
     use polydat::dsl::tile::{parse_template, render_template};
     let opts = TileOptions::default();
-    let span = polydat::dsl::lexer::Span { line: 1, col: 1 };
+    let span = polydat::dsl::lexer::Span::new(1, 1);
     for (encoding, text) in [
         (None, "plain"),
         (None, "a ${x} b"),
@@ -293,7 +293,7 @@ fn a_directive_header_reads_an_escaped_quote_in_and_out_of_a_json_string() {
     use polydat::dsl::ast::{TileOptions, TilePiece};
     use polydat::dsl::tile::parse_template;
     let opts = TileOptions::default();
-    let span = polydat::dsl::lexer::Span { line: 1, col: 1 };
+    let span = polydat::dsl::lexer::Span::new(1, 1);
     let source_of = |encoding: Option<&str>, text: &str| -> (String, Option<String>) {
         let pieces =
             parse_template(text, encoding, &opts, span).unwrap_or_else(|e| panic!("{text}: {e}"));

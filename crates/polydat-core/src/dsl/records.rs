@@ -271,9 +271,9 @@ pub(crate) fn declared_types(
         if let Statement::TypeDef(t) = stmt {
             if let Some((_, first)) = out.get(&t.name) {
                 return Err(format!(
-                    "`type {}` at line {}, col {}: `{}` is declared at line {} as well; a type \
+                    "`type {}` at {}: `{}` is declared at line {} as well; a type \
                      is declared once in a scope",
-                    t.name, t.span.line, t.span.col, t.name, first.line
+                    t.name, t.span, t.name, first.line
                 ));
             }
             out.insert(t.name.clone(), (t.ty.clone(), t.span));
@@ -672,10 +672,9 @@ impl Compiler {
             .map(|(m, _)| super::pprint::pp_expr(&Expr::member(expr.clone(), m.clone(), at)))
             .unwrap_or_default();
         format!(
-            "line {}, col {}: `{shown}` is a record with members {}, and {}; read one of its \
+            "{}: `{shown}` is a record with members {}, and {}; read one of its \
              members, such as `{example}`",
-            at.line,
-            at.col,
+            at,
             ty.listed(),
             role.text()
         )
@@ -774,17 +773,15 @@ impl Compiler {
     ) -> String {
         match record {
             Some(ty) => format!(
-                "`{base}.{member}` at line {}, col {}: `{base}` has members {}, and no member \
+                "`{base}.{member}` at {}: `{base}` has members {}, and no member \
                  `{member}`",
-                at.line,
-                at.col,
+                at,
                 ty.listed()
             ),
             None => format!(
-                "`{base}.{member}` at line {}, col {}: `{base}` is {}, not a record, so it has no \
+                "`{base}.{member}` at {}: `{base}` is {}, not a record, so it has no \
                  member `{member}`",
-                at.line,
-                at.col,
+                at,
                 what.map_or_else(
                     || "one value".to_string(),
                     |t| format!("a {}", t.to_keyword())
@@ -854,12 +851,11 @@ impl Compiler {
         expr: &Expr,
     ) -> Result<RecordValue, String> {
         match expr {
-            Expr::Ident(name, span) => self.records.get(name).cloned().ok_or_else(|| {
-                format!(
-                    "line {}, col {}: `{name}` is not a record (type_system.md §8)",
-                    span.line, span.col
-                )
-            }),
+            Expr::Ident(name, span) => {
+                self.records.get(name).cloned().ok_or_else(|| {
+                    format!("{}: `{name}` is not a record (type_system.md §8)", span)
+                })
+            }
             Expr::FieldAccess {
                 source,
                 field,
@@ -873,9 +869,8 @@ impl Compiler {
                     .err()
                     .unwrap_or_else(|| {
                         format!(
-                            "line {}, col {}: `{}` is not a record (type_system.md §8)",
-                            span.line,
-                            span.col,
+                            "{}: `{}` is not a record (type_system.md §8)",
+                            span,
                             super::pprint::pp_expr(expr)
                         )
                     }))
@@ -885,9 +880,8 @@ impl Compiler {
                 match record.member(member) {
                     Some(MemberValue::Record(inner)) => Ok(inner.clone()),
                     _ => Err(format!(
-                        "line {}, col {}: `{}` is not a record (type_system.md §8)",
-                        span.line,
-                        span.col,
+                        "{}: `{}` is not a record (type_system.md §8)",
+                        span,
                         super::pprint::pp_expr(expr)
                     )),
                 }
@@ -904,9 +898,8 @@ impl Compiler {
                 self.compile_binding(asm, std::slice::from_ref(&anon), expr)?;
                 self.records.get(&anon).cloned().ok_or_else(|| {
                     format!(
-                        "line {}, col {}: `{}` is not a record (type_system.md §8)",
-                        super::binding::expr_span(expr).line,
-                        super::binding::expr_span(expr).col,
+                        "{}: `{}` is not a record (type_system.md §8)",
+                        super::binding::expr_span(expr),
                         super::pprint::pp_expr(expr)
                     )
                 })
@@ -1117,6 +1110,7 @@ impl Compiler {
                 modifier: b.modifier,
                 type_annotation: Some(TypeExpr::Named(leaf.to_keyword().to_string())),
                 span: at,
+                author: b.author,
             });
             self.lower_statement(asm, &cell, index, tiles)?;
         }
@@ -1172,10 +1166,9 @@ impl Compiler {
                     ),
                 };
                 return Err(format!(
-                    "line {}, col {}: `{}`: its branches are {} and {}; an `if` over records \
+                    "{}: `{}`: its branches are {} and {}; an `if` over records \
                      takes two records of one type",
-                    at.line,
-                    at.col,
+                    at,
                     super::pprint::pp_expr(value),
                     describe(x, a),
                     describe(y, b)
@@ -1246,9 +1239,8 @@ impl Compiler {
     ) -> Result<(), String> {
         if targets.len() > value.members.len() {
             return Err(format!(
-                "line {}, col {}: `{shown}` has {} member{} ({}), and {} targets bind it",
-                at.line,
-                at.col,
+                "{}: `{shown}` has {} member{} ({}), and {} targets bind it",
+                at,
                 value.members.len(),
                 if value.members.len() == 1 { "" } else { "s" },
                 value.ty.listed(),

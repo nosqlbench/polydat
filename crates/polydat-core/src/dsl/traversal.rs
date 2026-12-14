@@ -27,8 +27,8 @@ use crate::kernel::PolydatProgram;
 use crate::kernel::interp::{Lookup, NoScope};
 
 use super::ast::{
-    Arg, Binding, BindingModifier, CallExpr, Expr, ExternPort, ForSource, ForSourceKind, ForStmt,
-    InputDecl, PolydatFile, Statement,
+    Arg, Binding, BindingAuthor, BindingModifier, CallExpr, Expr, ExternPort, ForSource,
+    ForSourceKind, ForStmt, InputDecl, PolydatFile, Statement,
 };
 use super::lexer::Span;
 use super::refs::{ProjectionRef, collect_projection_refs};
@@ -326,6 +326,7 @@ pub fn strip_for_forms(
                     modifier: BindingModifier::CONST,
                     type_annotation: None,
                     span: b.span,
+                    author: b.author,
                 }));
                 producers.push(Producer {
                     name,
@@ -392,22 +393,19 @@ pub fn resolve_source_with(
             .ok_or_else(|| {
                 let known: Vec<&str> = producers.iter().map(|p| p.name.as_str()).collect();
                 format!(
-                    "`for {}` at line {}, col {}: no producer named '{name}' is bound in this scope{}",
+                    "`for {}` at {}: no producer named '{name}' is bound in this scope{}",
                     source.to_text(),
-                    source.span.line,
-                    source.span.col,
-                    if known.is_empty() { String::new() } else { format!("; producers here: {}", known.join(", ")) }
+                    source.span,
+                    if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; producers here: {}", known.join(", "))
+                    }
                 )
             })
     };
-    let at = |e: &dyn std::fmt::Display| {
-        format!(
-            "`for {}` at line {}, col {}: {e}",
-            source.to_text(),
-            source.span.line,
-            source.span.col
-        )
-    };
+    let at =
+        |e: &dyn std::fmt::Display| format!("`for {}` at {}: {e}", source.to_text(), source.span);
     let comprehension = match &source.kind {
         ForSourceKind::Comprehension(c) => {
             // A source has one comprehension and renders its text from
@@ -1205,10 +1203,9 @@ pub fn child_file(
             && d.name != "cycle"
         {
             return Err(format!(
-                "`for {}` at line {}, col {}: a traversal body cannot declare input '{}'; only `cycle` is a coordinate inside a body, and the comprehension supplies the rest",
+                "`for {}` at {}: a traversal body cannot declare input '{}'; only `cycle` is a coordinate inside a body, and the comprehension supplies the rest",
                 f.source.to_text(),
-                f.span.line,
-                f.span.col,
+                f.span,
                 d.name
             ));
         }
@@ -1288,6 +1285,7 @@ pub fn child_file(
             modifier: BindingModifier::CONST,
             type_annotation: None,
             span,
+            author: BindingAuthor::Program,
         }));
     }
     statements.extend(f.body.iter().cloned());

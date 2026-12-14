@@ -202,7 +202,7 @@ pub use polydat_grammar::viz;
 ///     "text",
 ///     "hi ${who}",
 ///     &TileOptions::default(),
-///     Span { line: 1, col: 1 },
+///     Span::new(1, 1),
 /// )?;
 /// let source = "input cycle: u64\nwho := \"world\"\n";
 /// let mut program = parse_polydat(source)?;

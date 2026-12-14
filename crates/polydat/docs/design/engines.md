@@ -746,7 +746,9 @@ catalog node the compiler placed for a conversion:
   the body of a module of another file, a library's or the embedded
   library's, the position is a line of that file and the program's call
   is named too, `` `assert_in_range(…)` at chk.polydat line 3, col 14,
-  in `chk` called at line 2, col 6 ``;
+  in `chk` called at line 2, col 6 ``, and a call the program wrote as
+  an argument, which the inlining substituted into the body, is at its
+  position in the program;
 - "a `to_f64` the compiler placed" for a node the compiler placed with no
   label, and `'r' (hash)` for a node a host added by name.
 
@@ -1179,6 +1181,18 @@ The `Kernel` trait has the same meaning on all four engines:
   reads. Without `strict` each is a warning on the audit channel and in the
   log, on every engine; under `strict` the first fails the build, on every
   engine.
+
+Kernels of one program run on as many threads as a host gives them, and
+a compiled kernel (the closure tier, native, pure native) writes nothing
+another kernel or the program reads: its slot buffer, its `None` mask and
+its per-step records are in cache lines no other allocation shares
+(`kernel::lines::Lines`, two 64-byte lines, aligned), and its core is
+aligned to them, so its per-cycle writes never pass a line between
+cores. Kernels created on one thread were small allocations side by side,
+and a kernel's per-step record could share a line with another's, or
+with the program's step table that every kernel reads: two fibers of
+`polydat run --fibers 2` then ran at half speed or less, by where the
+allocator had put them.
 
 ### 3.6 Cells and traversals
 

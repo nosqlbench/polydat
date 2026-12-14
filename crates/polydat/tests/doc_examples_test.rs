@@ -30,9 +30,9 @@
 
 use polydat::ast::PortType;
 use polydat::dsl::ast::{
-    Arg, BinOpKind, Binding, BindingModifier, CallExpr, CursorDecl, Expr, ExternPort, ForSource,
-    ForSourceKind, ForStmt, InputDecl, ModuleDef, PolydatFile, RecordMember, Statement,
-    TileBodyKind, TileDef, TileOptions, TilePiece, TypeDef, TypeExpr, TypedParam,
+    Arg, BinOpKind, Binding, BindingAuthor, BindingModifier, CallExpr, CursorDecl, Expr,
+    ExternPort, ForSource, ForSourceKind, ForStmt, InputDecl, ModuleDef, PolydatFile, RecordMember,
+    Statement, TileBodyKind, TileDef, TileOptions, TilePiece, TypeDef, TypeExpr, TypedParam,
 };
 use polydat::dsl::lexer::Span;
 use polydat::dsl::pprint::pp_file;
@@ -263,7 +263,7 @@ fn programmatic_examples_match_grammar() {
 // ── Builders (must stay identical to the snippets in the prog doc) ──
 
 fn sp() -> Span {
-    Span { line: 0, col: 0 }
+    Span::new(0, 0)
 }
 fn input(name: &str, ty: &str) -> Statement {
     Statement::InputDecl(InputDecl {
@@ -298,6 +298,7 @@ fn bind(target: &str, value: Expr) -> Statement {
         modifier: BindingModifier::NONE,
         type_annotation: None,
         span: sp(),
+        author: BindingAuthor::Program,
     })
 }
 fn bind_multi(targets: &[&str], value: Expr) -> Statement {
@@ -307,6 +308,7 @@ fn bind_multi(targets: &[&str], value: Expr) -> Statement {
         modifier: BindingModifier::NONE,
         type_annotation: None,
         span: sp(),
+        author: BindingAuthor::Program,
     })
 }
 fn file(statements: Vec<Statement>) -> PolydatFile {

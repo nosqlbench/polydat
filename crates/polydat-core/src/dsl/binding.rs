@@ -107,10 +107,9 @@ impl Compiler {
         let shown = super::pprint::pp_expr(expr);
         let Some(value) = self.constant_value(expr) else {
             return Err(format!(
-                "line {}, col {}: {func}: {param} takes a value fixed for the kernel's life; \
+                "{}: {func}: {param} takes a value fixed for the kernel's life; \
                  `{shown}` {}",
-                at.line,
-                at.col,
+                at,
                 self.unknown_constant_reason(expr),
             ));
         };
@@ -325,9 +324,9 @@ impl Compiler {
                 other => format!("`{}`, which is 0,", super::pprint::pp_expr(other)),
             };
             return Err(format!(
-                "line {}, col {}: {func} by the constant {named} has no answer for any \
+                "{}: {func} by the constant {named} has no answer for any \
                  input: a {what} by zero does not exist",
-                at.line, at.col,
+                at,
             ));
         }
         let (Some(constant), Value::U64(v)) = (constant, value) else {
@@ -944,10 +943,9 @@ impl Compiler {
                     };
                     if family == Family::Other && select_type == PortType::U64 {
                         return Err(format!(
-                            "line {}, col {}: `{}`: its branches are a {} and a {}, which have \
+                            "{}: `{}`: its branches are a {} and a {}, which have \
                              no type in common; convert one to the other's type",
-                            call.span.line,
-                            call.span.col,
+                            call.span,
                             super::pprint::pp_expr(value),
                             a_type.to_keyword(),
                             b_type.to_keyword()
@@ -981,8 +979,8 @@ impl Compiler {
                 {
                     if call.args.is_empty() {
                         return Err(format!(
-                            "line {}, col {}: `{}` takes at least 1 argument, and got 0",
-                            call.span.line, call.span.col, call.func
+                            "{}: `{}` takes at least 1 argument, and got 0",
+                            call.span, call.func
                         ));
                     }
                     let params: Vec<super::call_args::Param<'_>> = registry::lookup(&call.func)
@@ -1408,12 +1406,11 @@ impl Compiler {
                         Family::Signed
                     } else {
                         return Err(format!(
-                            "line {}, col {}: `{}` negates `{}`, a u64, and no integer type \
+                            "{}: `{}` negates `{}`, a u64, and no integer type \
                              holds the negation of every u64. Convert it: `to_i64(x)` reads \
                              a `u64` as an `i64` and fails above `i64::MAX`; `x as f64` \
                              computes in `f64`.",
-                            span.line,
-                            span.col,
+                            span,
                             super::pprint::pp_expr(value),
                             super::pprint::pp_expr(inner),
                         ));
@@ -1455,11 +1452,10 @@ impl Compiler {
                 }
                 if matches!(ty, PortType::U128 | PortType::I128) {
                     return Err(format!(
-                        "line {}, col {}: `!` over a {} has no node: a 128-bit integer \
+                        "{}: `!` over a {} has no node: a 128-bit integer \
                          has no bitwise NOT. Compare it, `x == 0`, for the negation \
                          of its truth.",
-                        span.line,
-                        span.col,
+                        span,
                         ty.to_keyword()
                     ));
                 }
@@ -1515,10 +1511,9 @@ impl Compiler {
             }
             Expr::For(source) => {
                 return Err(format!(
-                    "`for {}` at line {}, col {}: {}",
+                    "`for {}` at {}: {}",
                     source.to_text(),
-                    source.span.line,
-                    source.span.col,
+                    source.span,
                     "a `for` producer compiles only as the whole value of a binding (for_traversal.md §4)"
                 ));
             }
@@ -1526,11 +1521,10 @@ impl Compiler {
             // a value (module_system.md §8).
             Expr::Hole { span, .. } => {
                 return Err(format!(
-                    "line {}, col {}: `{}` is a hole, the argument of a partial application, \
+                    "{}: `{}` is a hole, the argument of a partial application, \
                      and no value; only a function-typed module parameter takes a call with a \
                      hole (module_system.md §8)",
-                    span.line,
-                    span.col,
+                    span,
                     super::pprint::pp_expr(value)
                 ));
             }
@@ -1594,13 +1588,12 @@ impl Compiler {
                         // choice the author must make explicitly.
                         (PT::F64, PT::U64) => {
                             return Err(format!(
-                                "line {}, col {}: `{}`: `as u64` does not narrow an f64, \
+                                "{}: `{}`: `as u64` does not narrow an f64, \
                                  whose rounding is the program's to choose: write \
                                  `trunc_u64(x)` (toward zero), `round_u64(x)`, \
                                  `floor_u64(x)` or `ceil_u64(x)`. `as` only \
                                  widens and aligns (polydat_grammar.md §10).",
-                                span.line,
-                                span.col,
+                                span,
                                 super::pprint::pp_expr(value)
                             ));
                         }
@@ -1613,10 +1606,9 @@ impl Compiler {
                             Some(adapter) => adapter,
                             None => {
                                 return Err(format!(
-                                    "line {}, col {}: `{}`: `as {}` converts no {} \
+                                    "{}: `{}`: `as {}` converts no {} \
                                      (polydat_grammar.md §10)",
-                                    span.line,
-                                    span.col,
+                                    span,
                                     super::pprint::pp_expr(value),
                                     t.to_keyword(),
                                     f.to_keyword()
@@ -1717,7 +1709,7 @@ impl Compiler {
         at: Span,
     ) -> Result<(), String> {
         match family.refusal(&shown()) {
-            Some(why) => Err(format!("line {}, col {}: {why}", at.line, at.col)),
+            Some(why) => Err(format!("{}: {why}", at)),
             None => Ok(()),
         }
     }

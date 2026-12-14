@@ -168,7 +168,7 @@ impl Textualizer<'_> {
                 self.opts.sigil, self.opts.sigil
             ));
         }
-        let pieces = parse_template(s, None, self.opts, Span { line: 0, col: 0 })
+        let pieces = parse_template(s, None, self.opts, Span::new(0, 0))
             .map_err(|e| format!("in string `{s}`: {e}"))?;
         if pieces
             .iter()

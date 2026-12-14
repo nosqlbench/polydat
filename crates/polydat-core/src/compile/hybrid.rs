@@ -189,19 +189,23 @@ type ResolvedOutput = (
 /// state of the same program: the steps and the nodes are shared,
 /// everything else is the clone's own (engines.md §3.5), and
 /// every pair in its buffer points into its own storage (axiom S3),
-/// never into the state it was cloned from.
+/// never into the state it was cloned from. Its per-cycle state, and the
+/// struct itself, are in cache lines of their own
+/// ([`Lines`](crate::kernel::lines::Lines)), so kernels on other threads
+/// never share a line it writes.
+#[repr(align(128))]
 struct HybridCore {
     /// The engine this kernel runs, as it reports it: the tier and
     /// the provenance mode it was built with. State rather than a
     /// property of the type, so one kernel type can serve a tier
     /// that runs native code and one that runs none.
     engine: crate::compile::select::Engine,
-    buffer: Vec<u64>,
+    buffer: crate::kernel::lines::Lines<u64>,
     coord_count: usize,
     steps: std::sync::Arc<Vec<HybridStep>>,
     output_map: HashMap<String, usize>,
-    gather_buf: Vec<u64>,
-    scatter_buf: Vec<u64>,
+    gather_buf: crate::kernel::lines::Lines<u64>,
+    scatter_buf: crate::kernel::lines::Lines<u64>,
     /// Kernel-owned vector storage; vector-producing ports'
     /// (ptr, len) slots view entries here (type_system_alignment.md
     /// §4, compiled_handles.md §3).
@@ -231,10 +235,10 @@ struct HybridCore {
     /// evaluation round.
     drive: crate::compile::Drive,
     /// Per slot: the slot holds `None` (none_semantics.md Rule 1).
-    none: Vec<bool>,
+    none: crate::kernel::lines::Lines<bool>,
     /// Per step: the evaluation round it last ran in, so a new round
     /// forgets every run without a scan.
-    ran: Vec<u64>,
+    ran: crate::kernel::lines::Lines<u64>,
     /// The evaluation round: advanced by the first evaluation after a
     /// write, so a mode without per-step currency runs a step once per
     /// round rather than once per reader. Bookkeeping only: it wipes
@@ -246,7 +250,7 @@ struct HybridCore {
     /// Per step: its outputs are current for the inputs it depends on.
     /// Cleared through the plan when an input changes, whichever call
     /// changed it; never set for a volatile step.
-    clean: Vec<bool>,
+    clean: crate::kernel::lines::Lines<bool>,
     /// Whether this kernel's provenance mode skips current steps.
     use_clean: bool,
     /// The dirty-register plan: what each input invalidates, what each
@@ -282,7 +286,7 @@ struct HybridCore {
     any_none: bool,
     /// Per step: a node of it answered `None` for present inputs on
     /// its last run (`compile::note_answer`).
-    answered: Vec<bool>,
+    answered: crate::kernel::lines::Lines<bool>,
     /// How many steps of `answered` hold `true`: while any does, or an
     /// extern is unset, or a step answers over typed values, the steps
     /// run under the mask; otherwise no slot holds `None`, and they run
@@ -1918,12 +1922,12 @@ fn build_pushpull_from_steps(
     let mut kernel = HybridKernelPushPull {
         core: HybridCore {
             engine: Engine::Native(Provenance::PushPull),
-            buffer,
+            buffer: buffer.into(),
             coord_count,
             steps: std::sync::Arc::new(steps),
             output_map,
-            gather_buf: vec![0u64; max_inputs.max(1)],
-            scatter_buf: vec![0u64; max_outputs.max(1)],
+            gather_buf: crate::kernel::lines::Lines::filled(max_inputs.max(1), 0),
+            scatter_buf: crate::kernel::lines::Lines::filled(max_outputs.max(1), 0),
             scratch,
             ref_slots,
             ref_scratch,
@@ -1941,11 +1945,11 @@ fn build_pushpull_from_steps(
                 stale: true,
                 put: false,
             },
-            none,
-            ran: vec![0; step_count],
+            none: none.into(),
+            ran: crate::kernel::lines::Lines::filled(step_count, 0),
             epoch: 0,
             all_ran: false,
-            clean: vec![false; step_count],
+            clean: crate::kernel::lines::Lines::filled(step_count, false),
             use_clean: true,
             plan: std::sync::Arc::new(plan.without_constants(&constants)),
             volatile: volatile.into(),
@@ -1957,7 +1961,7 @@ fn build_pushpull_from_steps(
             all: (0..step_count).collect::<Vec<usize>>().into(),
             dirty: dirty.into(),
             any_none,
-            answered: vec![false; step_count],
+            answered: crate::kernel::lines::Lines::filled(step_count, false),
             answered_count: 0,
             typed_answers,
             kept_none,

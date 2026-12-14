@@ -1234,6 +1234,9 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// body's binding (`__m_0_y`) or a node of its own (`__fold_arg_0`) is not
     /// listed, though it is still read by name where a host knows it;
     /// a binding the program wrote under such a name (`__r := …`) is.
+    /// A binding a tool added to the program it runs
+    /// ([`BindingAuthor::Tool`](crate::dsl::ast::BindingAuthor::Tool),
+    /// the CLI's `__emit`) is never listed, whatever its name.
     /// The same list on every engine.
     fn output_names(&self) -> Vec<String>;
 

@@ -384,8 +384,13 @@ A module of another file than the program's, one of the embedded
 library (`mean_of`, in `reducers.polydat`) or one §2 resolves from a
 file, is inlined the same way, and a refusal raised in its body names
 the program's call of it: a line of that file is no line of the
-program. The refusal begins with the call, and the position the body's
-refusal names is qualified by the file it is in. A refusal in a body
+program. The refusal begins with the call, and each position the body's
+refusal names is qualified by the file it is in: a position carries its
+file with it (`lexer::Span::origin`), so a position of the body names the
+library's file, and a position of an argument the program wrote, which
+the inlining substituted into the body, is the program's own
+(`` in `bounded` called at line 2, col 6: line 3, col 9: hash_range: max
+takes a value fixed for the kernel's life; … ``). A refusal in a body
 inlined inside such a body (a module the library body calls, or the
 program's own function argument) names that call too, at its position
 in its file. A run-time failure of a node of such a body names the node

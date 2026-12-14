@@ -95,14 +95,14 @@ fn a_generator_over_a_runtime_name_stays_unbounded_at_compile() {
 #[test]
 fn a_built_source_projects_the_comprehension_it_traverses() {
     use polydat::dsl::ast::{
-        Binding, BindingModifier, Expr, ForSource, InputDecl, PolydatFile, Statement,
+        Binding, BindingAuthor, BindingModifier, Expr, ForSource, InputDecl, PolydatFile, Statement,
     };
     use polydat::dsl::compile::{CompileOptions, compile_interpreter_ast};
     use polydat::dsl::lexer::Span;
     use polydat::iteration::comprehension::ast::Comprehension;
     use polydat::iteration::comprehension::source::Source;
 
-    let sp = Span { line: 0, col: 0 };
+    let sp = Span::new(0, 0);
     let tree = Comprehension::cartesian(vec![
         Comprehension::clause(
             "k",
@@ -137,6 +137,7 @@ fn a_built_source_projects_the_comprehension_it_traverses() {
                 modifier: BindingModifier::NONE,
                 type_annotation: None,
                 span: sp,
+                author: BindingAuthor::Program,
             }),
         ],
     };
@@ -187,7 +188,7 @@ fn a_built_tile_projects_the_body_it_renders() {
     use polydat::dsl::compile::{CompileOptions, compile_interpreter_ast};
     use polydat::dsl::lexer::Span;
 
-    let sp = Span { line: 0, col: 0 };
+    let sp = Span::new(0, 0);
     let tile = TileDef::from_body(
         "t",
         None,

@@ -961,6 +961,50 @@ fn pure_native_refuses_a_none_a_node_answers() {
     assert!(text.contains("vec_at_i32 answered None"), "{text}");
 }
 
+/// A constant whose value is `None` is refused on pure native when the
+/// kernel is built, naming it as the program wrote it: the binding that
+/// names it, or the call at its position where it is part of an
+/// expression, never a catalog port (`vec_max_i32 (output 'output')`).
+/// Every other engine keeps the `None`.
+#[test]
+fn pure_native_names_a_none_constant_by_what_the_program_wrote() {
+    let cases = [
+        (
+            "input cycle: u64\nconst m := vec_max_i32(str_to_vec_i32(\"[]\"))\nq := to_json(m)\n",
+            "the constant 'm' (vec_max_i32) is None",
+        ),
+        (
+            "input cycle: u64\nq := to_json(vec_max_i32(str_to_vec_i32(\"[]\")))\n",
+            "the constant `vec_max_i32(…)` at line 2, col 14 is None",
+        ),
+    ];
+    for (source, want) in cases {
+        for engine in engines_with_none() {
+            let mut k = compile(source, &CompileOptions::default().engine(engine))
+                .unwrap_or_else(|e| panic!("{engine}: {e}"));
+            k.put_coordinates(&[0]);
+            // `to_json` of a `None` is JSON `null`.
+            assert!(
+                matches!(k.pull("q"), Value::Json(ref j) if j.is_null()),
+                "{engine}"
+            );
+        }
+        if !cfg!(feature = "jit") {
+            continue;
+        }
+        for provenance in [
+            polydat::Provenance::Auto,
+            polydat::Provenance::Raw,
+            polydat::Provenance::PushPull,
+        ] {
+            let engine = Engine::PureNative(provenance);
+            let text = refusal(source, engine);
+            assert!(text.contains(want), "{engine}: {text}");
+            assert!(!text.contains("(output '"), "{engine}: {text}");
+        }
+    }
+}
+
 /// Every node that may answer `None` for present inputs, each per
 /// cycle: `s` is `[1, <cycle>]`, so `a` and `b` are past the end from
 /// cycle 2 on, `r` reads rows that are not rows, and `c` and `d` are
