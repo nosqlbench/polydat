@@ -3,3 +3,15 @@ error[E0594]: cannot assign to data in a `&` reference
    |
 12 |     drive.coordinates()[0] = x;
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot assign
+
+error[E0594]: cannot assign to data in a `&` reference
+  --> tests/ui/reference_seal/a_binding_takes_no_reference_from_outside.rs:20:5
+   |
+20 |     drive.registers()[0] = w;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^ cannot assign
+
+error[E0594]: cannot assign to data in a `&` reference
+  --> tests/ui/reference_seal/a_binding_takes_no_reference_from_outside.rs:21:5
+   |
+21 |     drive.externs()[0] = e;
+   |     ^^^^^^^^^^^^^^^^^^^^^^ cannot assign

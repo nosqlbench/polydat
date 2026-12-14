@@ -10,4 +10,13 @@ fn main() {
     let x = a.coordinate("x").unwrap();
     let drive = Assigner::bind(b.as_mut(), &["p"], &[], &[]).unwrap();
     drive.coordinates()[0] = x;
+
+    // Likewise a register coordinate's and an extern's reference.
+    let c = polydat::dsl::compile::compile("input w: reg128\nextern e: u64 = 1\ny := reg_lane_i64(w, 0)\nz := e + 1\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
+    let mut d = polydat::dsl::compile::compile("input v: reg128\nextern f: u64 = 1\ny := reg_lane_i64(v, 0)\nz := f + 1\n", &polydat::dsl::compile::CompileOptions::default()).unwrap();
+    let w = c.register_coordinate("w").unwrap();
+    let e = c.extern_ref("e").unwrap();
+    let drive = Assigner::bind(d.as_mut(), &[], &["v"], &["f"]).unwrap();
+    drive.registers()[0] = w;
+    drive.externs()[0] = e;
 }
