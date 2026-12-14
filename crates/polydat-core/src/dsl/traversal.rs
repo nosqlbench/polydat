@@ -131,24 +131,26 @@ impl BodySource {
     /// §9.5.5): the program [`Self::program_on`] builds, whose raw pure
     /// native kernel also holds a function that runs every unit of a
     /// run as one, and keeps in its slots of a round only what the
-    /// round reads after it, `reads`, the body's outputs the fold takes
-    /// as its accumulator. Compiled on the first call for that engine,
-    /// and folded once with every other program of the body; a body is
-    /// one fold's, so every call names the same `reads`.
+    /// round reads after it, the body's outputs the fold takes as its
+    /// accumulator, and, for a fold of one element, a loop that runs a
+    /// range's rounds ([`RoundsSpec`](crate::compile::assembly::RoundsSpec)).
+    /// Compiled on the first call for that engine, and folded once with
+    /// every other program of the body; a body is one fold's, so every
+    /// call names the same `rounds`.
     pub(crate) fn rounds_program_on(
         &self,
         engine: crate::Engine,
-        reads: &[String],
+        rounds: &crate::compile::assembly::RoundsSpec,
     ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
-        self.program_built(engine, Some(reads))
+        self.program_built(engine, Some(rounds))
     }
 
-    /// The body's program on `engine`, built for rounds that read
-    /// `rounds` or not for rounds, on the first call and shared after.
+    /// The body's program on `engine`, built for the rounds `rounds`
+    /// describes or not for rounds, on the first call and shared after.
     fn program_built(
         &self,
         engine: crate::Engine,
-        rounds: Option<&[String]>,
+        rounds: Option<&crate::compile::assembly::RoundsSpec>,
     ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
         let key = (engine, rounds.is_some());
         let mut programs = self

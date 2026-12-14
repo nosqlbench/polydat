@@ -1931,8 +1931,8 @@ pub(crate) mod internals {
     pub(crate) const SEAL: Seal = Seal(());
 
     /// A compiled kernel run as rounds over its slots: what a `fold` runs
-    /// its body as when every element it writes and every accumulator
-    /// member it writes and reads is one 64-bit carrier
+    /// its body as when every element it writes is one 64-bit carrier and
+    /// every accumulator member it writes and reads is one or a string
     /// (comprehension_forms.md §9.5.5).
     ///
     /// A round writes the inputs it is given as bits into their slots, runs
@@ -1948,7 +1948,8 @@ pub(crate) mod internals {
     /// write before the first rounds on the kernel, and again after any
     /// typed write that may leave one with no value, so each holds a
     /// value of its type, and the rounds write bits of that type over
-    /// it. The typed value
+    /// it: for a string, the pair of a string the caller holds, which
+    /// stays where it is until the caller's next write. The typed value
     /// the kernel keeps for the extern is not rewritten by a round, and
     /// nothing reads it while the rounds run: a body whose
     /// initialization reads a tuple's value (which would read it) is not
@@ -1958,13 +1959,16 @@ pub(crate) mod internals {
         /// The slot of the input at `index` (the coordinates first, as
         /// [`Kernel::input_names`](crate::kernel::Kernel::input_names)
         /// lists them) and its type, when a round may write it: an extern
-        /// of a 64-bit carrier (`u64`, `i64`, `f64`, `bool`) that no
-        /// const and no cell owns.
+        /// of a 64-bit carrier (`u64`, `i64`, `f64`, `bool`), or of a
+        /// string, whose pair is its slot and the next, that no const and
+        /// no cell owns.
         fn round_input(&self, index: usize) -> Option<(usize, PortType)>;
 
         /// The slot of the output at `index` (as
         /// [`Kernel::output_names`](crate::kernel::Kernel::output_names)
-        /// lists them) and its type, when it is one slot.
+        /// lists them) and its type, when it is one slot, or a string,
+        /// whose pair is its slot and the next: the pair points into the
+        /// step's own storage until the next round.
         fn round_output(&self, index: usize) -> Option<(usize, PortType)>;
 
         /// Run rounds while `feed` gives one: before each, `feed` writes

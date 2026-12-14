@@ -3544,12 +3544,12 @@ impl Compiler {
     /// Compile a traversal body on `engine` (engines.md §3.6): the same child file and
     /// compiler settings the parent used for the interpreter's program,
     /// through the assembler, its own `for` statements and producers
-    /// included; built to run as rounds that read the outputs `rounds`
-    /// names, when it names them (`Assembler::set_rounds`).
+    /// included; built to run as the rounds `rounds` describes, when it
+    /// is given (`Assembler::set_rounds`).
     pub(super) fn compile_body_on(
         body: &super::traversal::BodySource,
         engine: crate::Engine,
-        rounds: Option<&[String]>,
+        rounds: Option<&crate::compile::assembly::RoundsSpec>,
     ) -> Result<Box<dyn crate::Kernel>, crate::KernelError> {
         let _data_base = body.source_dir.as_deref().map(DataBaseDirGuard::set);
         let mut compiler =
@@ -3566,10 +3566,10 @@ impl Compiler {
         compiler.nested = true;
         compiler.late_ok = true;
         let rounds = rounds.filter(|_| !matches!(engine, crate::Engine::Interpreter(_)));
-        let mut kernel = if let Some(reads) = rounds {
+        let mut kernel = if let Some(rounds) = rounds {
             compiler.target_engine = Some(engine);
             compile_file_with(&mut compiler, &body.file, None, None, |mut asm, log| {
-                asm.set_rounds(reads);
+                asm.set_rounds(rounds);
                 asm.build_on(engine, log)
             })?
             .0

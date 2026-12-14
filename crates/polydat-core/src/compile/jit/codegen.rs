@@ -1458,6 +1458,17 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
             JitOp::RegProduce(RegProducer::MulI8)
         }
         "reg_dot_f32" if wire_types == [PT::RegF32x4, PT::RegF32x4] => JitOp::RegDotF32,
+        // `identity` of a reference value: a copy into the step's own
+        // scratch, as the closure tier copies it, where the node's own
+        // kit would make a `Value` of it.
+        "identity"
+            if meta
+                .outs
+                .first()
+                .is_some_and(|o| is_ref(&o.typ) && o.typ.scratch_elem().is_some()) =>
+        {
+            return ref_copy(meta.outs[0].typ);
+        }
         // The compiler's input passthrough and `default_or(value,
         // fallback)` (`value` unless it is `None`, which a compiled slot
         // never carries; engines.md §3.3): a slot copy of an
@@ -2778,7 +2789,9 @@ fn unit_dependents(
 /// is a unit of its own that no run list holds, since the build folds
 /// it and seeds its slots (`JitCore::fold_constants`). With `rounds`,
 /// the program also holds a rounds function ([`RoundsFunction`]) that
-/// keeps in the buffer the outputs `rounds` names, those a round reads.
+/// keeps in the buffer the outputs `rounds` reads, and, when every
+/// accumulator member and element it names is an input a round writes,
+/// a range loop over them ([`RangeLoop`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_jit_raw_with(
     coord_count: usize,
@@ -2792,7 +2805,7 @@ pub(crate) fn compile_jit_raw_with(
     volatile: Vec<usize>,
     alone: Vec<bool>,
     constant: Vec<bool>,
-    rounds: Option<&[String]>,
+    rounds: Option<&crate::compile::assembly::RoundsSpec>,
 ) -> Result<JitKernelRaw, String> {
     // The dispatched entry, as push-pull has: raw differs in what a
     // write dirties (every unit, a new round) and not in how a pull runs.
@@ -2818,21 +2831,49 @@ pub(crate) fn compile_jit_raw_with(
         op.says_none() && !op.leaves_on_none()
     });
     let kept: Vec<usize> = rounds
+        .map(|r| r.reads.as_slice())
         .unwrap_or_default()
         .iter()
-        .filter_map(|name| output_map.get(name).copied())
+        .filter_map(|(name, width)| Some((*output_map.get(name)?, *width)))
+        .flat_map(|(slot, width)| slot..slot + width)
         .collect();
+    let range = rounds.and_then(|r| range_loop_slots(r, &output_map, &externs));
     let mut functions: Vec<JitFunctionSpec> = vec![(&steps, Some(&emitted), None)];
     if rounds.is_some() && !kit_none {
         let rounds = RoundsFunction {
             kept: &kept,
             slots: total_slots,
+            range: None,
         };
         functions.push((&steps, Some(&merged), Some(rounds)));
+        if let Some((element, carry)) = &range {
+            let looped = RoundsFunction {
+                range: Some(RangeLoop {
+                    element: *element,
+                    carry,
+                }),
+                ..rounds
+            };
+            functions.push((&steps, Some(&merged), Some(looped)));
+        }
     }
     let (entries, code) = compile_jit_module(&functions, Some(total_slots))?;
     let entry = entries[0].1;
     let rounds_entry = entries.get(1).map(|&(straight, _, _)| straight);
+    let range_entry = entries
+        .get(2)
+        .zip(range)
+        .map(|(&(looped, _, _), (element, carry))| {
+            // SAFETY: the third function was declared with the range loop's
+            // signature (`compile_jit_module`, `RangeLoop`).
+            let looped: NativeRangeFn =
+                unsafe { mem::transmute::<NativeFn, NativeRangeFn>(looped) };
+            super::kernels::RangeEntry {
+                looped,
+                element,
+                carry: carry.into(),
+            }
+        });
     let cones = super::kernels::ConePlan::new(
         &steps,
         total_slots,
@@ -2856,7 +2897,37 @@ pub(crate) fn compile_jit_raw_with(
     core.engine =
         crate::compile::select::Engine::PureNative(crate::compile::select::Provenance::Raw);
     core.rounds_entry = rounds_entry;
+    core.range_entry = range_entry;
     Ok(JitKernelRaw { core })
+}
+
+/// The slots of a range loop over `rounds` ([`RangeLoop`]): the
+/// element's input slot, when the body reads it, and per accumulator
+/// member the body reads, its output slot and its input slot. `None`
+/// when the fold has no one element, or an element or member the body
+/// reads is not an input a round writes, or a member's output is not
+/// one slot: the plan the fold makes on the kernel would differ, and
+/// its rounds run without the loop.
+#[allow(clippy::type_complexity)]
+fn range_loop_slots(
+    rounds: &crate::compile::assembly::RoundsSpec,
+    output_map: &HashMap<String, usize>,
+    externs: &crate::compile::externs::Externs,
+) -> Option<(Option<usize>, Vec<(usize, usize)>)> {
+    let round_input = |name: &str| -> Option<Option<usize>> {
+        match externs.input_names().iter().position(|n| n == name) {
+            None => Some(None),
+            Some(index) => externs.round_slot(index).map(|(slot, _)| Some(slot)),
+        }
+    };
+    let element = round_input(rounds.element.as_deref()?)?;
+    let mut carry = Vec::with_capacity(rounds.carry.len());
+    for (output, input) in &rounds.carry {
+        if let Some(to) = round_input(input)? {
+            carry.push((*output_map.get(output)?, to));
+        }
+    }
+    Some((element, carry))
 }
 
 /// A compiled segment for an engine that owns its own buffer: the
@@ -2985,8 +3056,8 @@ type JitFunctionSpec<'a> = (
 /// What a raw program's rounds function
 /// ([`JitKernelRaw::as_slot_rounds`](super::kernels::JitKernelRaw))
 /// keeps in the buffer: `kept`, the slots a round's caller reads after
-/// it, each output's first slot (the whole of a one-slot output, the
-/// only kind a round reads), of a buffer of `slots` slots. A value
+/// it, every slot of each output it reads (one for a carrier, a
+/// string's two), of a buffer of `slots` slots. A value
 /// the function computes into any other slot lives only in a register
 /// from the step that computes it to the last step that reads it
 /// ([`forward_round_slots`]).
@@ -2994,6 +3065,150 @@ type JitFunctionSpec<'a> = (
 struct RoundsFunction<'a> {
     kept: &'a [usize],
     slots: usize,
+    /// For the range loop, the loop it runs the rounds in.
+    range: Option<RangeLoop<'a>>,
+}
+
+/// The rounds of one integer range, run in one loop of native code: a
+/// raw program's range loop
+/// ([`JitKernelRaw`](super::kernels::JitKernelRaw)'s
+/// `range_rounds`), a [`NativeRangeFn`].
+///
+/// The loop's head carries the round's number, the range's value and
+/// each accumulator member the body reads, in registers; each round
+/// stores the member into its input slot and the value into
+/// `element`, runs every step straight, as the rounds function does,
+/// and loads each member's new value from its output slot for the next.
+/// The forwarding of [`forward_round_slots`] makes each such store and
+/// load the value itself, so a member goes from the step that computes
+/// it to the step that reads it in the next round in a register. After
+/// the last round the members are stored in their output slots.
+#[derive(Clone, Copy)]
+struct RangeLoop<'a> {
+    /// The slot the range's value is written to, when the body reads it.
+    element: Option<usize>,
+    /// Per accumulator member the body reads, `(from, to)`: the output
+    /// slot a round answers it in and the input slot the next reads it
+    /// from.
+    carry: &'a [(usize, usize)],
+}
+
+/// A range loop's entry point
+/// ([`RangeLoop`]): over a state's slot buffer and scratch, and
+/// `params`, four words, the range's first value's bits, its step's,
+/// the number of rounds, and, written by the code, the round that left.
+/// It returns `0` when every round ran, and otherwise a step's position
+/// plus one, where the round `params[3]` left at a step's `None`, with
+/// each carried member's input slot holding what that round read.
+pub(crate) type NativeRangeFn =
+    unsafe fn(*const u64, *mut u64, *mut crate::ast::ScratchBuf, *mut u64) -> u64;
+
+/// A range loop's head and exit, and the values the head carries
+/// ([`range_loop_head`]).
+struct LoopState {
+    head: ir::Block,
+    exit: ir::Block,
+    round: ir::Value,
+    value: ir::Value,
+    step: ir::Value,
+}
+
+/// The entry of a range loop ([`RangeLoop`]) and its head, and the body
+/// begun: the code after it is the round's steps. The entry reads the
+/// range from `params` and each carried member from its input slot,
+/// where the caller wrote the starting accumulator; each round, once
+/// the head has tested its number against the count, writes its number
+/// into `params[3]` when the code may leave (`leaves`), each carried
+/// member into its input slot, and the value into the element's slot.
+fn range_loop_head(
+    builder: &mut FunctionBuilder,
+    buffer: ir::Value,
+    params: ir::Value,
+    range: RangeLoop<'_>,
+    leaves: bool,
+) -> LoopState {
+    let trusted = ir::MemFlags::trusted();
+    let first = builder.ins().load(types::I64, trusted, params, 0);
+    let step = builder.ins().load(types::I64, trusted, params, 8);
+    let count = builder.ins().load(types::I64, trusted, params, 16);
+    let start: Vec<ir::Value> = range
+        .carry
+        .iter()
+        .map(|&(_, to)| load_slot(builder, buffer, to))
+        .collect();
+    let head = builder.create_block();
+    let body = builder.create_block();
+    let exit = builder.create_block();
+    for _ in 0..2 + range.carry.len() {
+        builder.append_block_param(head, types::I64);
+    }
+    for _ in range.carry {
+        builder.append_block_param(exit, types::I64);
+    }
+    let zero = builder.ins().iconst(types::I64, 0);
+    let mut args = vec![zero, first];
+    args.extend(start);
+    builder.ins().jump(head, &args);
+    builder.switch_to_block(head);
+    let at: Vec<ir::Value> = builder.block_params(head).to_vec();
+    let (round, value, members) = (at[0], at[1], &at[2..]);
+    let done = builder.ins().icmp(
+        ir::condcodes::IntCC::UnsignedGreaterThanOrEqual,
+        round,
+        count,
+    );
+    builder.ins().brif(done, exit, members, body, &[]);
+    builder.seal_block(body);
+    builder.seal_block(exit);
+    builder.switch_to_block(body);
+    // The round's number first: a store the forwarding does not place
+    // forgets what it holds, and it holds nothing yet.
+    if leaves {
+        builder.ins().store(trusted, round, params, 24);
+    }
+    for (&member, &(_, to)) in members.iter().zip(range.carry) {
+        store_slot(builder, buffer, to, member);
+    }
+    if let Some(slot) = range.element {
+        store_slot(builder, buffer, slot, value);
+    }
+    LoopState {
+        head,
+        exit,
+        round,
+        value,
+        step,
+    }
+}
+
+/// The end of a range loop's round ([`range_loop_head`]): each carried
+/// member's new value from its output slot, on to the head with the
+/// next round's number and value; and the exit, which stores the
+/// members the head carried into their output slots and returns `0`.
+fn range_loop_tail(
+    builder: &mut FunctionBuilder,
+    buffer: ir::Value,
+    range: RangeLoop<'_>,
+    looped: LoopState,
+) {
+    let next_round = builder.ins().iadd_imm(looped.round, 1);
+    let next_value = builder.ins().iadd(looped.value, looped.step);
+    let mut args = vec![next_round, next_value];
+    args.extend(
+        range
+            .carry
+            .iter()
+            .map(|&(from, _)| load_slot(builder, buffer, from)),
+    );
+    builder.ins().jump(looped.head, &args);
+    builder.seal_block(looped.head);
+    builder.switch_to_block(looped.exit);
+    let members: Vec<ir::Value> = builder.block_params(looped.exit).to_vec();
+    for (&member, &(from, _)) in members.iter().zip(range.carry) {
+        store_slot(builder, buffer, from, member);
+    }
+    let done = builder.ins().iconst(types::I64, 0);
+    builder.ins().return_(&[done]);
 }
 
 /// Core JIT compilation of one function. With `dispatch`, the function
@@ -3557,6 +3772,12 @@ fn compile_jit_module(
         // Over the steps the code holds: a dispatched unit may be
         // empty (`units_run`).
         let leaves = held_steps(steps, dispatch).any(|(op, _, _)| op.leaves_on_none());
+        let range = rounds.and_then(|r| r.range);
+        if range.is_some() {
+            // The range loop's parameters: first, step, count, and the
+            // round it left at (`NativeRangeFn`).
+            sig.params.push(AbiParam::new(types::I64)); // range params ptr
+        }
         if dispatch.is_some() && !straight {
             sig.params.push(AbiParam::new(types::I64)); // unit list ptr
             sig.params.push(AbiParam::new(types::I64)); // unit count
@@ -3590,6 +3811,12 @@ fn compile_jit_module(
             let _coords_ptr = builder.block_params(block)[0];
             let buffer_ptr = builder.block_params(block)[1];
             let scratch_ptr = builder.block_params(block)[2];
+            // The range loop's head, its values, and its exit: the steps
+            // are emitted into the loop's body ([`RangeLoop`]).
+            let looped = range.map(|range| {
+                let params_ptr = builder.block_params(block)[3];
+                range_loop_head(&mut builder, buffer_ptr, params_ptr, range, leaves)
+            });
 
             // Import extern functions for calls
             let hash_func_ref = module.declare_func_in_func(hash_func_id, builder.func);
@@ -5325,6 +5552,8 @@ fn compile_jit_module(
                 } else {
                     builder.ins().return_(&[]);
                 }
+            } else if let (Some(looped), Some(range)) = (looped, range) {
+                range_loop_tail(&mut builder, buffer_ptr, range, looped);
             } else {
                 let done = builder.ins().iconst(types::I64, 0);
                 builder.ins().return_(&[done]);
@@ -5900,23 +6129,64 @@ fn forward_round_slots(func: &mut ir::Function, rounds: RoundsFunction<'_>) {
         }
     }
     // What the buffer must hold at a return: `kept`, and every slot a
-    // load the forwarding left reads.
+    // load the forwarding left reads. A range loop's return where a
+    // round left at a step's `None` holds, in place of `kept`, the
+    // carried members' input slots, which its caller reads then
+    // ([`RangeLoop`]): the round that left is folded again elsewhere.
+    // A range loop's entry reads what its caller wrote just before the
+    // call, and every call writes it again, so its loads read no slot a
+    // return must keep.
     let width = rounds.slots + 1;
     let mut at_return = vec![false; width];
     let mark = |live: &mut [bool], slot: usize| match live.get_mut(slot) {
         Some(l) => *l = true,
         None => live.iter_mut().for_each(|l| *l = true),
     };
-    for &slot in rounds.kept {
-        mark(&mut at_return, slot);
-    }
     for &block in &blocks {
+        if rounds.range.is_some() && block == entry {
+            continue;
+        }
         for inst in func.layout.block_insts(block) {
             if let SlotAccess::Load(slot, _) = slot_access(func, inst, buffer, scratch) {
                 mark(&mut at_return, slot);
             }
         }
     }
+    let mut at_left = at_return.clone();
+    for &slot in rounds.kept {
+        mark(&mut at_return, slot);
+    }
+    match rounds.range {
+        Some(range) => range
+            .carry
+            .iter()
+            .for_each(|&(_, to)| mark(&mut at_left, to)),
+        None => at_left.clone_from(&at_return),
+    }
+    // Whether `block` ends in a return of where the code left, a step's
+    // position plus one.
+    let leaves_here = |block: ir::Block| {
+        let Some(last) = func.layout.last_inst(block) else {
+            return false;
+        };
+        if func.dfg.insts[last].opcode() != ir::Opcode::Return {
+            return false;
+        }
+        let args = func.dfg.inst_args(last);
+        let Some(&arg) = args.first() else {
+            return false;
+        };
+        let ir::ValueDef::Result(def, _) = func.dfg.value_def(func.dfg.resolve_aliases(arg)) else {
+            return false;
+        };
+        matches!(
+            func.dfg.insts[def],
+            ir::InstructionData::UnaryImm {
+                opcode: ir::Opcode::Iconst,
+                imm,
+            } if imm.bits() != 0
+        )
+    };
     // The slots read after each instruction, block by block from the
     // end, to a fixed point; then the stores nothing reads.
     let mut live_in: HashMap<ir::Block, Vec<bool>> = HashMap::new();
@@ -5935,7 +6205,11 @@ fn forward_round_slots(func: &mut ir::Function, rounds: RoundsFunction<'_>) {
                 }
             }
             if !any_succ {
-                live.copy_from_slice(&at_return);
+                live.copy_from_slice(if leaves_here(block) {
+                    &at_left
+                } else {
+                    &at_return
+                });
             }
             let insts: Vec<ir::Inst> = func.layout.block_insts(block).collect();
             for &inst in insts.iter().rev() {
@@ -6921,6 +7195,7 @@ mod tests {
             RoundsFunction {
                 kept: &[7],
                 slots: 8,
+                range: None,
             },
         );
         assert_eq!(slot_traffic(&func), (vec![0], vec![7]));
@@ -6943,6 +7218,7 @@ mod tests {
             RoundsFunction {
                 kept: &[6],
                 slots: 8,
+                range: None,
             },
         );
         assert_eq!(slot_traffic(&func), (vec![0, 5], vec![5, 6]));
@@ -6964,8 +7240,89 @@ mod tests {
             RoundsFunction {
                 kept: &[],
                 slots: 8,
+                range: None,
             },
         );
         assert_eq!(slot_traffic(&func), (vec![3], vec![3]));
+    }
+
+    /// A range loop built the way [`compile_jit_module`] builds one: four
+    /// pointer parameters, the loop's head, a body adding one to the
+    /// member read from slot 0 into slot 5, which leaves at a `None`
+    /// when `leaves`, and the loop's tail.
+    fn range_ir(leaves: bool) -> ir::Function {
+        let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = ir::Function::with_name_signature(ir::UserFuncName::default(), sig);
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut fctx);
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        let buffer = builder.block_params(block)[1];
+        let params = builder.block_params(block)[3];
+        let range = RangeLoop {
+            element: Some(2),
+            carry: &[(5, 0)],
+        };
+        let looped = range_loop_head(&mut builder, buffer, params, range, leaves);
+        let x = load_slot(&mut builder, buffer, 0);
+        let i = load_slot(&mut builder, buffer, 2);
+        if leaves {
+            exit_on_none(&mut builder, i, 0);
+        }
+        let y = builder.ins().iadd(x, i);
+        store_slot(&mut builder, buffer, 5, y);
+        range_loop_tail(&mut builder, buffer, range, looped);
+        builder.finalize();
+        func
+    }
+
+    /// A range loop carries an accumulator member from the step that
+    /// answers it to the step that reads it in the next round in a
+    /// register, and the range's value too: the member's input slot is
+    /// loaded once, before the first round, and its output slot stored
+    /// once, after the last.
+    #[test]
+    fn a_range_loop_carries_the_accumulator_in_registers() {
+        let mut func = range_ir(false);
+        forward_round_slots(
+            &mut func,
+            RoundsFunction {
+                kept: &[5],
+                slots: 8,
+                range: Some(RangeLoop {
+                    element: Some(2),
+                    carry: &[(5, 0)],
+                }),
+            },
+        );
+        assert_eq!(slot_traffic(&func), (vec![0], vec![5]));
+    }
+
+    /// Where a round may leave at a step's `None`, the loop stores each
+    /// carried member into its input slot per round, which the caller
+    /// reads as the round that left read it; the output slot is still
+    /// stored once, after the last round, since the caller does not
+    /// read it when a round leaves.
+    #[test]
+    fn a_range_loop_that_may_leave_keeps_what_its_caller_reads_then() {
+        let mut func = range_ir(true);
+        forward_round_slots(
+            &mut func,
+            RoundsFunction {
+                kept: &[5],
+                slots: 8,
+                range: Some(RangeLoop {
+                    element: Some(2),
+                    carry: &[(5, 0)],
+                }),
+            },
+        );
+        assert_eq!(slot_traffic(&func), (vec![0], vec![0, 5]));
     }
 }

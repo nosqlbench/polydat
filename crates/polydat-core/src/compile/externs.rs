@@ -959,16 +959,17 @@ impl Externs {
     /// The buffer slot of the input at `index` when a round may write
     /// it as bits ([`SlotRounds`](crate::kernel::SlotRounds)), and its
     /// type: an extern of one 64-bit carrier (`u64`, `i64`, `f64`,
-    /// `bool`) that no const and no cell owns and native code reads as
-    /// declared. `None` for a coordinate and for any other extern,
-    /// which only the typed write writes.
+    /// `bool`), or a string, whose two slots a round writes the pair of
+    /// a string the round's caller holds into, that no const and no cell
+    /// owns and native code reads as declared. `None` for a coordinate
+    /// and for any other extern, which only the typed write writes.
     pub(crate) fn round_slot(&self, index: usize) -> Option<(usize, PortType)> {
         let s = &self.slots[(*self.by_index.get(index)?)?];
-        let carrier = matches!(
+        let rides = matches!(
             s.ty,
-            PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool
+            PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool | PortType::Str
         );
-        (carrier && s.reported == s.ty && s.cell.is_none() && !s.is_const && !s.init_only)
+        (rides && s.reported == s.ty && s.cell.is_none() && !s.is_const && !s.init_only)
             .then_some((s.slot, s.ty))
     }
 

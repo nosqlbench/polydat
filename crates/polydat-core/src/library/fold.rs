@@ -23,16 +23,20 @@
 //! fold, falling back to the interpreter's program where that engine
 //! refuses it, as a tile's projection body does.
 //!
-//! On the compiled engines, a fold whose elements and accumulator
-//! members are each one 64-bit carrier runs its body as rounds over the
-//! body's slots (`kernel::SlotRounds`): per tuple,
-//! the element's and the accumulator's bits are written into the body's
-//! slots, every step runs, and the new accumulator's bits are read
-//! back, with no `Value` made and nothing looked up. Native and pure
-//! native run the body's pure native program, whose rounds enter one
-//! straight function per tuple, which carries the values between its
-//! steps in registers and stores only the accumulator's outputs; the
-//! closure tier runs its raw closure program. A tuple a round cannot carry (a `None` the body meets, an
+//! On the compiled engines, a fold whose elements are each one 64-bit
+//! carrier and whose accumulator members are each one or a string runs
+//! its body as rounds over the body's slots (`kernel::SlotRounds`): per
+//! tuple, the element's and the accumulator's bits are written into the
+//! body's slots, every step runs, and the new accumulator's bits are
+//! read back, with no `Value` made and nothing looked up. A string
+//! member rides as the pair of a string the fold holds, which each
+//! round's string is copied into for the next. Native and pure native
+//! run the body's pure native program, whose rounds enter one straight
+//! function per tuple, which carries the values between its steps in
+//! registers and stores only the accumulator's outputs, and whose range
+//! loop runs every round of an integer range in one call; the closure
+//! tier runs its raw closure program's steps but its copies and its
+//! constants. A tuple a round cannot carry (a `None` the body meets, an
 //! element not of its one-slot type) and every tuple after it is
 //! folded over typed values as above, so every engine answers alike.
 //! A typed fold over one integer range makes each tuple's value from
@@ -203,9 +207,9 @@ impl FoldProgram {
 
     /// The engine a fold on `engine` runs its body on as rounds over
     /// its slots ([`SlotRounds`](crate::kernel::SlotRounds)), when the
-    /// body may be run so: every element and accumulator member a
-    /// 64-bit carrier, and an initialization that reads no tuple's
-    /// value. Native and pure native run the body's pure native
+    /// body may be run so: every element a 64-bit carrier, every
+    /// accumulator member one or a string, and an initialization that
+    /// reads no tuple's value. Native and pure native run the body's pure native
     /// program, which holds native code alone; the closure tier, and
     /// native in a build without native code, whose steps are all
     /// closures, run its raw closure program. Each is the raw mode,
@@ -213,15 +217,12 @@ impl FoldProgram {
     /// own body program over typed values.
     fn rounds_engine(&self, engine: crate::Engine) -> Option<crate::Engine> {
         use crate::Provenance::Raw;
-        let carrier = |t: &PortType| {
-            matches!(
-                t,
-                PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool
-            )
-        };
         if self.init_per_tuple
-            || !self.acc_types.iter().all(carrier)
-            || !self.element_types.iter().all(carrier)
+            || !self
+                .acc_types
+                .iter()
+                .all(|t| is_carrier(t) || *t == PortType::Str)
+            || !self.element_types.iter().all(is_carrier)
         {
             return None;
         }
@@ -252,7 +253,7 @@ impl FoldProgram {
         let program = rounds
             .entry(on)
             .or_insert_with(
-                || match self.body.rounds_program_on(on, &self.acc_outputs) {
+                || match self.body.rounds_program_on(on, &self.rounds_spec()) {
                     Ok(program) => Some(program),
                     Err(e) => {
                         crate::library::support::audit::debug(&format!(
@@ -265,6 +266,34 @@ impl FoldProgram {
             )
             .clone()?;
         Some((program, on))
+    }
+
+    /// How the body runs as rounds: a round reads the accumulator's
+    /// outputs after it; and a fold of one element whose members are
+    /// each one 64-bit carrier names its element's input and each
+    /// member's output and input, so a range's rounds run in one loop
+    /// of native code, carrying each member from the output a round
+    /// answers it in to the input the next reads it from.
+    fn rounds_spec(&self) -> crate::compile::assembly::RoundsSpec {
+        let looped = self.elements.len() == 1 && self.acc_types.iter().all(is_carrier);
+        crate::compile::assembly::RoundsSpec {
+            reads: self
+                .acc_outputs
+                .iter()
+                .cloned()
+                .zip(self.acc_types.iter().map(|t| t.slot_width()))
+                .collect(),
+            element: looped.then(|| self.elements[0].clone()),
+            carry: if looped {
+                self.acc_outputs
+                    .iter()
+                    .cloned()
+                    .zip(self.acc_inputs.iter().cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
     }
 
     /// The body's ports by position on `kernel`: the elements', the
@@ -491,7 +520,7 @@ impl FoldProgram {
     ///
     /// - `0` when the kernel keeps no rounds, a port of the body is not
     ///   one a round writes or reads, or the first tuple or the starting
-    ///   accumulator is not of the one-slot types the rounds write;
+    ///   accumulator is not of the types the rounds write;
     /// - the round's position when a round left pure native code at a
     ///   step's `None` ([`RoundsEnd::Left`](crate::kernel::RoundsEnd)),
     ///   which the engine's own program carries (native) or refuses
@@ -509,6 +538,15 @@ impl FoldProgram {
     /// as a value of its input's type and leaves every input holding
     /// one, and the body initializes then if it does. Each round writes
     /// bits of the same types over them.
+    ///
+    /// A string member rides as the pair of a string the plan holds
+    /// ([`RoundPlan::held`]): before each round the string the last
+    /// round answered is copied into it, in the storage it already has,
+    /// and the round reads it there, so the step that reads it and the
+    /// step that writes the next one never share storage, and no
+    /// `Value` is made and nothing allocated per tuple once the string
+    /// has grown to its length. The fold's answer is made from it once,
+    /// after the last round.
     #[allow(clippy::too_many_arguments)]
     fn fold_rounds(
         &self,
@@ -536,12 +574,19 @@ impl FoldProgram {
                 return;
             };
             // The starting accumulator and the first tuple, each of the
-            // one-slot types the rounds write.
+            // types the rounds write: a string into the string the plan
+            // holds for it.
             plan.acc.clear();
-            for (v, &ty) in out.iter().zip(&self.acc_types) {
-                match crate::compile::fold::carrier_bits(ty, v) {
-                    Some(bits) => plan.acc.push(bits),
-                    None => return,
+            if plan.strings {
+                if !plan.start_with_strings(out, &self.acc_types) {
+                    return;
+                }
+            } else {
+                for (v, &ty) in out.iter().zip(&self.acc_types) {
+                    match crate::compile::fold::carrier_bits(ty, v) {
+                        Some(bits) => plan.acc.push(bits),
+                        None => return,
+                    }
                 }
             }
             if !tuples.carrier_bits_at(0, &self.element_types, &mut plan.bits) {
@@ -567,16 +612,21 @@ impl FoldProgram {
                 reads,
                 acc_out,
                 carry,
+                lanes,
+                held,
+                strings,
+                fed,
                 acc,
                 bits,
             } = plan;
+            let strings = *strings;
             let Some(rounds) = kernel.slot_rounds(SEAL) else {
                 unreachable!("the plan was made on the kernel's rounds")
             };
             let count = tuples.len();
             let mut position = 0u64;
             let mut not_carried = false;
-            let end = match tuples.range_bits() {
+            let end = match tuples.range_bits().filter(|_| !strings) {
                 // One range's values: each round writes the next, and
                 // reads the accumulator the last one answered.
                 Some((first, step)) => {
@@ -601,6 +651,11 @@ impl FoldProgram {
                         for (write, &k) in element_writes.iter_mut().zip(elements.iter()) {
                             write.1 = bits[k];
                         }
+                        let acc = if strings {
+                            feed_strings(fed, acc, held, lanes)
+                        } else {
+                            acc
+                        };
                         for (write, &k) in acc_writes.iter_mut().zip(accumulator.iter()) {
                             write.1 = acc[k];
                         }
@@ -611,9 +666,20 @@ impl FoldProgram {
                 }
             };
             // The accumulator after the last round that ended whole, as
-            // typed values.
-            for ((slot, bits), &ty) in out.iter_mut().zip(acc.iter()).zip(&self.acc_types) {
-                *slot = carrier_value(ty, *bits);
+            // typed values. A string is the one the plan holds: the one
+            // the last round answered, copied there now, or, where a round
+            // left or read a `None`, the one that round read, since the
+            // round ran its steps over the pairs the one before answered.
+            if strings {
+                let cut = matches!(
+                    end,
+                    crate::kernel::RoundsEnd::Left(_) | crate::kernel::RoundsEnd::NoneRead(_)
+                );
+                answer_with_strings(out, &self.acc_types, lanes, held, acc, cut);
+            } else {
+                for ((slot, bits), &ty) in out.iter_mut().zip(acc.iter()).zip(&self.acc_types) {
+                    *slot = carrier_value(ty, *bits);
+                }
             }
             // A native fold whose rounds ran on pure native code goes on
             // on its own program, which carries a `None`; any other on
@@ -656,6 +722,15 @@ impl FoldProgram {
     }
 }
 
+/// Whether `ty` is one 64-bit carrier, one of the types a round
+/// carries as its bits (`FoldProgram::rounds_engine`).
+fn is_carrier(ty: &PortType) -> bool {
+    matches!(
+        ty,
+        PortType::U64 | PortType::I64 | PortType::F64 | PortType::Bool
+    )
+}
+
 /// The value of a 64-bit carrier's bits as its type `ty` names it,
 /// one of the types a round carries (`FoldProgram::rounds_engine`): what
 /// [`decode_slot`](crate::compile::marshal::decode_slot) answers for
@@ -666,6 +741,96 @@ fn carrier_value(ty: PortType, bits: u64) -> Value {
         PortType::I64 => Value::I64(bits as i64),
         PortType::Bool => Value::Bool(bits != 0),
         _ => Value::U64(bits),
+    }
+}
+
+/// The lanes a round of a fold with a string member is fed, `fed`:
+/// `acc`, the lanes the last round read, with each string the round
+/// answered copied into the string `held` holds for it, whose pair
+/// takes its lanes, `lanes` giving each member's first.
+#[inline(never)]
+fn feed_strings<'a>(
+    fed: &'a mut Vec<u64>,
+    acc: &[u64],
+    held: &mut [Option<String>],
+    lanes: &[usize],
+) -> &'a [u64] {
+    fed.clear();
+    fed.extend_from_slice(acc);
+    for (held, &lane) in held.iter_mut().zip(lanes) {
+        if let Some(held) = held {
+            hold(held, acc[lane], acc[lane + 1]);
+            fed[lane..lane + 2].copy_from_slice(&pair_of(held));
+        }
+    }
+    fed
+}
+
+/// The accumulator of a fold with a string member as typed values,
+/// into `out`, from `acc`, the lanes the last whole round read: a
+/// carrier from its lane, a string the one `held` holds for it, the one
+/// the last round answered, copied there now, or, where the rounds were
+/// `cut` by a round that left or read a `None`, which ran its steps
+/// over the strings the pairs of `acc` name, the one that round read.
+#[inline(never)]
+fn answer_with_strings(
+    out: &mut [Value],
+    types: &[PortType],
+    lanes: &[usize],
+    held: &mut [Option<String>],
+    acc: &[u64],
+    cut: bool,
+) {
+    for (((slot, &lane), &ty), held) in out.iter_mut().zip(lanes).zip(types).zip(held) {
+        *slot = match held {
+            Some(held) => {
+                if !cut {
+                    hold(held, acc[lane], acc[lane + 1]);
+                }
+                Value::Str(held.as_str().into())
+            }
+            None => carrier_value(ty, acc[lane]),
+        };
+    }
+}
+
+/// The pair a round writes for `held`, a string the plan holds: its
+/// bytes' address and length, as a string's two slots publish them.
+fn pair_of(held: &str) -> [u64; 2] {
+    [held.as_ptr() as u64, held.len() as u64]
+}
+
+/// Make `held` the string whose pair is `(ptr, len)`, a string a round
+/// answered: copied into the storage `held` has, which grows only when
+/// the string is longer than any before it. A pair of `held` itself, a
+/// step that answered the string it read, is left as it is, and a pair
+/// of a part of it is moved to its start.
+fn hold(held: &mut String, ptr: u64, len: u64) {
+    let (ptr, len) = (ptr as usize, len as usize);
+    let start = held.as_ptr() as usize;
+    let end = start + held.len();
+    if (start..=end).contains(&ptr) && ptr + len <= end {
+        let offset = ptr - start;
+        // SAFETY: the bytes are `held`'s own, `offset..offset + len`
+        // within it, and a round answered them as a string, so they are
+        // UTF-8 and begin and end on a character's boundary.
+        unsafe {
+            let bytes = held.as_mut_vec();
+            bytes.copy_within(offset..offset + len, 0);
+            bytes.truncate(len);
+        }
+        return;
+    }
+    let pair = [ptr as u64, len as u64];
+    // SAFETY: the pair was published by the step that answered it, into
+    // storage alive until that step runs again (axioms S3, S4 of
+    // compiled_handles.md), and no step runs between the round and this
+    // copy; the boundary decode reads it as the string it is.
+    if let crate::ast::ValueRef::Str(text) =
+        unsafe { crate::compile::marshal::arg_ref(PortType::Str, &pair) }
+    {
+        held.clear();
+        held.push_str(text);
     }
 }
 
@@ -701,31 +866,67 @@ impl FoldPorts {
 /// Where each round of a fold writes and reads on one body kernel
 /// ([`FoldProgram::fold_rounds`]), and the buffers the rounds use, kept
 /// with the kernel so an evaluation allocates nothing.
+///
+/// The accumulator rides in lanes, one 64-bit word each: one lane for
+/// a carrier member, two for a string member's pair.
 struct RoundPlan {
     /// Each round's writes, `(slot, bits)`: the elements the body reads,
-    /// then the accumulator's members it reads.
+    /// then the lanes of the accumulator's members it reads.
     writes: Vec<(usize, u64)>,
     /// Per element write, the element's position in the tuple.
     elements: Vec<usize>,
-    /// Per accumulator write, the member's position.
+    /// Per accumulator write, its lane.
     accumulator: Vec<usize>,
-    /// The slots of the accumulator's members after a round, in order.
+    /// The slots of the accumulator's lanes after a round, in order.
     reads: Vec<usize>,
     /// The accumulator's outputs by position, for a read through the
     /// typed surface.
     acc_out: Vec<usize>,
-    /// Per accumulator member the body reads, `(member, from, to)`: the
-    /// member's position, the slot a round answers it in, and the slot
-    /// the next round reads it from
+    /// Per accumulator member the body reads, when every member is a
+    /// carrier, `(member, from, to)`: the member's position, the slot a
+    /// round answers it in, and the slot the next round reads it from
     /// ([`SlotRounds::range_rounds`](crate::kernel::SlotRounds::range_rounds)).
     carry: Vec<(usize, usize, usize)>,
-    /// The accumulator's bits, by member.
+    /// Per member, its first lane.
+    lanes: Vec<usize>,
+    /// Per member, for a string, the string a round reads: the one the
+    /// round before it answered, copied here ([`hold`]).
+    held: Vec<Option<String>>,
+    /// Whether a member is a string: `held` holds one.
+    strings: bool,
+    /// The lanes a round of a fold with a string member is fed: the
+    /// last round's, each string's pair replaced by its held string's.
+    fed: Vec<u64>,
+    /// The accumulator's bits, by lane.
     acc: Vec<u64>,
     /// A tuple's elements' bits, by position.
     bits: Vec<u64>,
 }
 
 impl RoundPlan {
+    /// The starting accumulator `out`, of the member types `types`, as
+    /// the plan's lanes, for a fold with a string member: a string
+    /// copied into the string the plan holds for it, whose pair takes
+    /// its lanes. `false` when a member is not a value of its type.
+    #[inline(never)]
+    fn start_with_strings(&mut self, out: &[Value], types: &[PortType]) -> bool {
+        for ((v, &ty), held) in out.iter().zip(types).zip(&mut self.held) {
+            match (held, v) {
+                (Some(held), Value::Str(text)) => {
+                    held.clear();
+                    held.push_str(text);
+                    self.acc.extend(pair_of(held));
+                }
+                (Some(_), _) => return false,
+                (None, v) => match crate::compile::fold::carrier_bits(ty, v) {
+                    Some(bits) => self.acc.push(bits),
+                    None => return false,
+                },
+            }
+        }
+        true
+    }
+
     /// The plan for `fold`'s body on `kernel`, whose ports by position
     /// are `indices`: `None` when the kernel keeps no rounds, or a port
     /// the body reads or answers is not one a round writes or reads as
@@ -754,32 +955,47 @@ impl RoundPlan {
                 elements.push(k);
             }
         }
-        let mut accumulator = Vec::with_capacity(acc_in.len());
+        let mut lanes = Vec::with_capacity(fold.acc_len());
+        let mut width = 0usize;
+        for ty in &fold.acc_types {
+            lanes.push(width);
+            width += ty.slot_width();
+        }
+        let mut accumulator = Vec::with_capacity(width);
         for (k, index) in acc_in.iter().enumerate() {
             if let Some(i) = *index {
                 let (slot, ty) = rounds.round_input(i)?;
                 if ty != fold.acc_types[k] {
                     return None;
                 }
-                writes.push((slot, 0));
-                accumulator.push(k);
+                for lane in 0..ty.slot_width() {
+                    writes.push((slot + lane, 0));
+                    accumulator.push(lanes[k] + lane);
+                }
             }
         }
-        let reads = acc_out
+        let mut reads = Vec::with_capacity(width);
+        for (k, &i) in acc_out.iter().enumerate() {
+            let (slot, ty) = rounds
+                .round_output(i)
+                .filter(|&(_, ty)| ty == fold.acc_types[k])?;
+            reads.extend(slot..slot + ty.slot_width());
+        }
+        let held: Vec<Option<String>> = fold
+            .acc_types
             .iter()
-            .enumerate()
-            .map(|(k, &i)| {
-                rounds
-                    .round_output(i)
-                    .filter(|&(_, ty)| ty == fold.acc_types[k])
-                    .map(|(slot, _)| slot)
-            })
-            .collect::<Option<Vec<usize>>>()?;
-        let carry = accumulator
-            .iter()
-            .zip(&writes[elements.len()..])
-            .map(|(&k, &(slot, _))| (k, reads[k], slot))
+            .map(|&ty| (ty == PortType::Str).then(String::new))
             .collect();
+        // Only a carrier accumulator is carried slot to slot.
+        let carry = if held.iter().all(Option::is_none) {
+            accumulator
+                .iter()
+                .zip(&writes[elements.len()..])
+                .map(|(&k, &(slot, _))| (k, reads[k], slot))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(RoundPlan {
             writes,
             elements,
@@ -787,7 +1003,11 @@ impl RoundPlan {
             reads,
             acc_out,
             carry,
-            acc: Vec::with_capacity(fold.acc_len()),
+            lanes,
+            strings: held.iter().any(Option::is_some),
+            held,
+            fed: Vec::with_capacity(width),
+            acc: Vec::with_capacity(width),
             bits: vec![0; fold.elements.len()],
         })
     }

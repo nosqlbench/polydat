@@ -2943,32 +2943,43 @@ tuple when it reads a tuple's element or the accumulator (`size: i +
 1` in a map over `i`), which each tuple fixes anew. The build decides
 which from the body program's graph (`FoldProgram::init_reads_tuple`).
 
-**Rounds.** On the compiled engines a fold whose tuple elements and
-accumulator members are each one 64-bit carrier (`u64`, `i64`, `f64`,
-`bool`), and whose body initializes once per evaluation, runs its body
-as **rounds** over the body's slots (`kernel::SlotRounds`): the first
-tuple and the starting accumulator are put through the typed write, and
-each round after writes the tuple's elements and the accumulator as
-bits into the slots they were written to, runs every step, and reads
-the new accumulator's bits back. No `Value` is made and no port is
-looked up per tuple, and a range's element is the last one plus the
-step. Native and pure native run the body's pure native program, built
-with a second function that runs every step straight, which a round
-enters once (bare, or every round under one catch when the body calls a
-helper); the closure tier runs its raw closure program. A body that is
-not all native code (a node with no lowering), that has a kit which may
-answer `None`, or a side channel, folds over typed values as above.
-Every engine folds the same tuples in the same order through the same
-steps, so it answers what the typed fold answers, bit for bit:
+**Rounds.** On the compiled engines a fold whose tuple elements are
+each one 64-bit carrier (`u64`, `i64`, `f64`, `bool`), whose
+accumulator members are each one 64-bit carrier or a string, and whose
+body initializes once per evaluation, runs its body as **rounds** over
+the body's slots (`kernel::SlotRounds`): the first tuple and the
+starting accumulator are put through the typed write, and each round
+after writes the tuple's elements and the accumulator as bits into the
+slots they were written to, runs every step, and reads the new
+accumulator's bits back. No `Value` is made and no port is looked up
+per tuple, and a range's element is the last one plus the step. Native
+and pure native run the body's pure native program, built with a second
+function that runs every step straight, which a round enters once (bare,
+or every round under one catch when the body calls a helper), and, for a
+fold of one element over carriers, a third, a **range loop**, which runs
+every round of an integer range in one call into native code: the loop
+carries the round's number, the range's value and each accumulator
+member the body reads, the carry, the element write and the round's
+steps all in native code. The closure tier runs its raw closure
+program, each round running every step but its copies and its
+compile-constant steps (`RoundSteps`): every slot is written by one
+step, so a step reads, through the copies that lead to its input, the
+slot they copy, and the round's caller reads the accumulator there too.
+A body that is not all native code (a node with no lowering), that has a
+kit which may answer `None`, or a side channel, folds over typed values
+as above. Every engine folds the same tuples in the same order through
+the same steps, so it answers what the typed fold answers, bit for bit:
 
 - A round whose native code meets a step's `None` (a division by zero)
   stops there, and that tuple and the rest are folded over typed
   values on the engine's own program, which carries the `None` on
   native (the step receives it) and names the node that answered it on
-  pure native.
-- A round on the closure tier that leaves a `None` in the accumulator
-  is read through the typed surface, and the rest are folded over typed
-  values on the same kernel.
+  pure native. The range loop leaves with the round's number and the
+  accumulator as that round read it.
+- A round on the closure tier whose step answers `None` is run again as
+  an evaluation, which carries the `None` under the mask; one that
+  leaves a `None` in the accumulator is read through the typed surface,
+  and the rest are folded over typed values on the same kernel.
 - A step that fails in a round is reported as any evaluation reports
   one (engines.md §3.4): the round is run again through the program's
   ordinary entry, whose failure path names the node and its inputs.
@@ -2982,7 +2993,15 @@ it in the round. What stays in the buffer is what a round's caller reads
 after it, the accumulator's outputs, and what may be read from memory:
 a slot a helper's call may read (every store before a call stays, and
 every value is loaded again after it), and a slot the function loads
-before it stores it. The steps and their operations are the same, in the
+before it stores it. The range loop's head stores each carried member
+into its input slot and the range's value into the element's, and its
+tail loads each member from its output slot for the next round: the same
+forwarding makes each of these the value itself, so a member goes from
+the step that answers it to the step that reads it in the next round in
+a register. The loop stores the members into their output slots after
+the last round, and, where a round may leave at a step's `None`, each
+carried member into its input slot per round, which is what its caller
+reads then. The steps and their operations are the same, in the
 same order, so the bits are the same; a round that fails is run again
 through the ordinary entry, which computes every slot from the inputs,
 and the kernel holds no unit current after rounds, so no slot a round
@@ -2991,15 +3010,16 @@ left unwritten is read as a result.
 Release build, the CLI, one evaluation, instructions per tuple on the
 interpreter, the closure tier, native and pure native:
 `fold(for i in 0..{n}, f64_add(_, _), to_f64(cycle), map: to_f64(_))`
-runs in about 1,700, 470, 50 and 50, and `mean_of(for i in 0..{n},
+runs in about 1,700, 270, 13 and 13, and `mean_of(for i in 0..{n},
 map: sample(i: _, c: cycle))`, a Welford record of three members with
-`sample` the map `x := to_f64(i + c)`, in about 12,000, 2,600, 85 and 85
+`sample` the map `x := to_f64(i + c)`, in about 12,000, 1,400, 35 and 35
 (the interpreter's figure is its own typed fold, with cones off; a fold
-the interpreter reaches through a native cone runs its rounds, about 85).
-A round on native is about 40 instructions of the body's code and the
-loop that writes each tuple and carries the accumulator into the next.
-The typed fold over one integer range makes each tuple's value from its
-position, with no buffer and no walk of the comprehension.
+the interpreter reaches through a native cone runs its rounds, about 35).
+A round of the Welford fold on native is about 35 instructions: the
+body's code, the loop's test, count and value, and the carried members'
+stores the division's `None` exit needs. The typed fold over one integer
+range makes each tuple's value from its position, with no buffer and no
+walk of the comprehension.
 
 **Accumulators of any type.** The fold's compiled form carries every
 accumulator member as its type rides: a number or a `bool` as its bits,
@@ -3007,19 +3027,23 @@ a 128-bit value as its limbs, and a string, a list or any other
 by-reference value in a scratch entry of the evaluating state's own,
 whose pair the member's slots publish. A fold over a string or list
 accumulator (`fold(for i in 0..{n}, join, "")`, a record with a string
-member) runs on every engine, pure native included, over typed values
-per tuple; only the one-slot accumulators run as rounds. A string built
-by interpolation (`acc := "{acc}{i}"`, a `printf`) renders into the
-step's own string entry, reusing its allocation, with each string
-argument read in place: `fold(for i in 0..{n}, join, "x{cycle}")` runs
-in about 3,500, 2,500, 2,500 and 2,500 instructions per tuple while the
-string is short (about 4,600 and 3,300 at a thousand tuples, where each
-tuple copies a longer string). Of a compiled engine's figure, about a
-fifth is the tier's step dispatch, an eighth the typed write of the
-tuple and the accumulator, a fifth the accumulator's `Value` made from
-the body's output each tuple (one allocation and a copy, and the free
-of the one before), a seventh the rendering, and the rest the output's
-copy into its own entry and the fold's loop.
+member) runs on every engine, pure native included. A string member
+rides in the body's slots between rounds, as the pair of a string the
+fold holds for it: after each round the string the round answered is
+copied into it, in the storage it already has, and the next round reads
+it there, so the step that reads the accumulator and the step that
+writes the next one never share storage, and no `Value` is made and
+nothing is allocated per tuple once the string has grown to its length;
+the fold's answer is made from it once, after the last round. A list,
+and a member of any other by-reference type, is folded over typed
+values per tuple. A string built by interpolation (`acc := "{acc}{i}"`,
+a `printf`) renders into the step's own string entry, reusing its
+allocation, with each string argument read in place:
+`fold(for i in 0..{n}, join, "x{cycle}")` runs in about 3,300, 1,700,
+1,450 and 1,450 instructions per tuple over its first ten tuples, and
+about 4,350, 2,300, 1,900 and 1,950 over a thousand, where each tuple
+copies a longer string three times: into the rendering, into the
+output's own entry, and into the string the fold holds.
 
 `fold` is pure. It runs again only when an input it reads changes: the
 starting accumulator, a name the comprehension reads, or a wire a

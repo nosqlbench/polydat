@@ -1026,3 +1026,124 @@ fn a_string_accumulator_built_by_printf_is_the_same_text_on_every_engine() {
         }
     }
 }
+
+/// A range's rounds run in one loop of native code on native and pure
+/// native, carrying each accumulator member the body reads from the
+/// step that answers it to the step that reads it in the next round
+/// (comprehension_forms.md §9.5.5, "Rounds"). The loop answers on every
+/// engine, bit for bit, what the interpreter's typed fold answers: a
+/// record accumulator with a member the body does not read and one it
+/// passes on unchanged, a range down by a step, a body that does not
+/// read its element, and a map that answers `None` partway, where the
+/// round that met it left the loop with the accumulator as that round
+/// read it, which the step's `default_or` then takes.
+#[test]
+fn a_range_folded_in_one_loop_answers_the_typed_fold() {
+    let src = "input cycle: u64\nextern n: u64 = 4\n\
+               type T := {a: u64, b: f64, c: u64, d: i64}\n\
+               t4(a: u64, b: f64, c: u64, d: i64) -> (a: u64, b: f64, c: u64, d: i64) := {\n    \
+               a := a\n    b := b\n    c := c\n    d := d\n}\n\
+               inv(i: u64) -> (x: f64) := {\n    x := 1.0 / to_f64(9 - i % 10)\n}\n\
+               step(t: T, x: f64) -> (t: T) := {\n    \
+               v := default_or(x, -1.0)\n    t := t4(t.a + 1, t.b * 0.5 + v, 7, t.d)\n}\n\
+               down(acc: i64, i: i64) -> (acc: i64) := {\n    acc := acc * 3 - i\n}\n\
+               tick(acc: f64, i: u64) -> (acc: f64) := {\n    acc := acc * 1.5 + 1.0\n}\n\
+               w := fold(for i in 0..{n}, step, t4(cycle, 0.25, 3, -2), map: inv)\n\
+               falling := fold(for i in 40..-40 step -3, down, to_i64(cycle))\n\
+               ticks := fold(for i in 0..{n}, tick, to_f64(cycle))\n";
+    let names = ["w.a", "w.b", "w.c", "w.d", "falling", "ticks"];
+    let cases = [(1u64, 3u64), (9, 0), (10, 4), (37, 5), (1000, 2)];
+    let mut typed = kernel(src, Engine::Interpreter(JitMode::Off));
+    let want: Vec<Vec<Value>> = cases
+        .iter()
+        .map(|&(n, cycle)| {
+            typed.set_input("n", Value::U64(n)).expect("n");
+            read(typed.as_mut(), cycle, &names)
+        })
+        .collect();
+    assert_eq!(want[0][2], Value::U64(7));
+    assert_eq!(want[2][0], Value::U64(14));
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        for (&(n, cycle), want) in cases.iter().zip(&want) {
+            k.set_input("n", Value::U64(n)).expect("n");
+            assert_eq!(
+                &read(k.as_mut(), cycle, &names),
+                want,
+                "{engine}, n = {n}, cycle = {cycle}"
+            );
+        }
+    }
+}
+
+/// A string accumulator rides between a fold's rounds in the body's
+/// slots, as the pair of a string the fold holds and copies each
+/// round's string into (comprehension_forms.md §9.5.5, "Accumulators of
+/// any type"), so a compiled engine makes no `Value` and allocates
+/// nothing per tuple: a fold over twice the tuples allocates as often
+/// as one over half, the strings having grown in place. The text is
+/// the hand computation's, for a string alone, a string in a record,
+/// a list's tuples, and a step that answers the string it read on some
+/// tuples (whose
+/// `if` over two strings copies each into a string of its own, an
+/// allocation of the node's, so it is not counted).
+#[test]
+fn a_string_accumulator_allocates_nothing_per_tuple() {
+    let src = "input cycle: u64\nextern n: u64 = 4\n\
+               type Tally := {text: str, n: u64}\n\
+               tally(text: str, n: u64) -> (text: str, n: u64) := {\n    text := text\n    n := n\n}\n\
+               join(acc: str, i: u64) -> (acc: str) := {\n    acc := \"{acc}{i % 10}\"\n}\n\
+               grow(t: Tally, i: u64) -> (t: Tally) := {\n    t := tally(\"{t.text}-\", t.n + i)\n}\n\
+               s := fold(for i in 0..{n}, join, \"x{cycle}\")\n\
+               t := fold(for i in 0..{n}, grow, tally(\"t\", cycle))\n";
+    let names = ["s", "t.text", "t.n"];
+    let want = |n: u64, cycle: u64| -> Vec<Value> {
+        let digits: String = (0..n).map(|i| (i % 10).to_string()).collect();
+        vec![
+            Value::Str(format!("x{cycle}{digits}").into()),
+            Value::Str(format!("t{}", "-".repeat(n as usize)).into()),
+            Value::U64(cycle + (0..n).sum::<u64>()),
+        ]
+    };
+    let kept = "input cycle: u64\nextern n: u64 = 4\n\
+                keep(acc: str, i: u64) -> (acc: str) := {\n    acc := if(i % 3 == 0, acc, \"{acc}.\")\n}\n\
+                join(acc: str, i: u64) -> (acc: str) := {\n    acc := \"{acc}{i}\"\n}\n\
+                k := fold(for i in 0..{n}, keep, \"k{cycle}\")\n\
+                listed := fold(for w in [3, 1, 4, 1, 5], join, \"L{cycle}\")\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        // Warm: the body's programs and kernels are built on the first
+        // fold, and the strings grow to the longer length once.
+        k.set_input("n", Value::U64(2000)).expect("n");
+        assert_eq!(read(k.as_mut(), 9, &names), want(2000, 9), "{engine}");
+        let mut measure = |n: u64, cycle: u64| -> u64 {
+            k.set_input("n", Value::U64(n)).expect("n");
+            let before = ALLOCATIONS.with(Cell::get);
+            let got = read(k.as_mut(), cycle, &names);
+            let made = ALLOCATIONS.with(Cell::get) - before;
+            assert_eq!(got, want(n, cycle), "{engine}, n = {n}");
+            made
+        };
+        let small = measure(1000, 1);
+        let large = measure(2000, 2);
+        if !matches!(engine, Engine::Interpreter(_)) {
+            assert!(
+                large <= small + 16,
+                "{engine}: 2000 tuples allocated {large} times, 1000 {small}"
+            );
+        }
+        let mut k = kernel(kept, engine);
+        for (n, cycle) in [(0u64, 1u64), (1, 2), (7, 3), (500, 4)] {
+            k.set_input("n", Value::U64(n)).expect("n");
+            let dots = (0..n).filter(|i| i % 3 != 0).count();
+            assert_eq!(
+                read(k.as_mut(), cycle, &["k", "listed"]),
+                vec![
+                    Value::Str(format!("k{cycle}{}", ".".repeat(dots)).into()),
+                    Value::Str(format!("L{cycle}31415").into())
+                ],
+                "{engine}, n = {n}"
+            );
+        }
+    }
+}

@@ -222,6 +222,10 @@ pub(super) struct JitCore {
     /// in the buffer only the outputs the rounds read
     /// (`codegen::forward_round_slots`).
     pub(super) rounds_entry: Option<super::codegen::NativeFn>,
+    /// For a raw program built to run as rounds over one range's
+    /// values, the loop that runs all of them in native code
+    /// ([`RangeEntry`]).
+    pub(super) range_entry: Option<RangeEntry>,
     /// Each output by index, as the host names it: its slot and type,
     /// filled on the first pull by index so a pull does not look an
     /// output up by name.
@@ -553,6 +557,7 @@ impl Clone for JitCore {
             volatile_units: self.volatile_units.clone(),
             entry: self.entry,
             rounds_entry: self.rounds_entry,
+            range_entry: self.range_entry.clone(),
             outputs_at: self.outputs_at.clone(),
             output_positions: self.output_positions.clone(),
             side_units: self.side_units.clone(),
@@ -793,6 +798,7 @@ impl JitCore {
             volatile_units,
             entry,
             rounds_entry: None,
+            range_entry: None,
             outputs_at: Vec::new(),
             output_positions: HashMap::new(),
             side_units: Vec::new(),
@@ -897,6 +903,54 @@ impl JitCore {
                 *o = self.buffer[slot];
             }
             round += 1;
+        }
+        None
+    }
+
+    /// Run the rounds of one range in the program's range loop
+    /// ([`RangeEntry`]), whose slots are `range`'s and `carry`'s: the
+    /// starting accumulator is written into the carried members' input
+    /// slots, the loop runs every round, and the accumulator's bits are
+    /// copied out of `reads`. Where a round left at a step's `None`, the
+    /// round's number, with `out` holding the carried members as that
+    /// round read them.
+    ///
+    /// # Safety
+    ///
+    /// `looped` is this program's range loop.
+    #[inline(always)]
+    unsafe fn run_range_loop(
+        &mut self,
+        looped: super::codegen::NativeRangeFn,
+        range: &crate::kernel::RangeRounds,
+        carry: &[(usize, usize, usize)],
+        reads: &[usize],
+        out: &mut [u64],
+    ) -> Option<u64> {
+        for &(member, _, to) in carry {
+            self.buffer[to] = out[member];
+        }
+        let mut params = [range.first, range.step, range.count, 0];
+        let buffer = self.buffer.as_mut_ptr();
+        // SAFETY: the buffer and scratch are this state's own, as for
+        // every entry into the program's code, and `params` the four
+        // words the loop reads and writes.
+        let left = unsafe {
+            (looped)(
+                buffer,
+                buffer,
+                self.scratch.as_mut_ptr(),
+                params.as_mut_ptr(),
+            )
+        };
+        if left != 0 {
+            for &(member, _, to) in carry {
+                out[member] = self.buffer[to];
+            }
+            return Some(params[3]);
+        }
+        for (o, &slot) in out.iter_mut().zip(reads) {
+            *o = self.buffer[slot];
         }
         None
     }
@@ -2037,7 +2091,8 @@ impl crate::kernel::SlotRounds for JitKernelRaw {
     fn round_output(&self, index: usize) -> Option<(usize, crate::ast::PortType)> {
         let name = self.core.externs.output_names().get(index)?;
         let ty = self.core.output_types.get(name).copied()?;
-        (crate::ast::SlotShape::slot_width(&ty) == 1).then(|| (self.core.output_map[name], ty))
+        (crate::ast::SlotShape::slot_width(&ty) == 1 || ty == crate::ast::PortType::Str)
+            .then(|| (self.core.output_map[name], ty))
     }
 
     /// New rounds, as [`Self::eval_coords`] begins one, over the slots
@@ -2056,7 +2111,11 @@ impl crate::kernel::SlotRounds for JitKernelRaw {
         })
     }
 
-    /// The rounds of one range, as [`Self::rounds`] runs rounds.
+    /// The rounds of one range, as [`Self::rounds`] runs rounds: in
+    /// the program's range loop when there is more than one and its
+    /// slots are the ones `range` and `carry` name ([`RangeEntry`]),
+    /// one call into native code for all of them, and through the
+    /// rounds function otherwise, which enters a single round for less.
     fn range_rounds(
         &mut self,
         range: &crate::kernel::RangeRounds,
@@ -2064,10 +2123,41 @@ impl crate::kernel::SlotRounds for JitKernelRaw {
         reads: &[usize],
         out: &mut [u64],
     ) -> crate::kernel::RoundsEnd {
-        self.run_all_rounds(|core, entry| {
+        let looped = self
+            .core
+            .range_entry
+            .as_ref()
+            .filter(|e| range.count > 1 && e.serves(range, carry))
+            .map(|e| e.looped);
+        self.run_all_rounds(|core, entry| match looped {
+            // SAFETY: the loop is this program's range loop.
+            Some(looped) => unsafe { core.run_range_loop(looped, range, carry, reads, out) },
             // SAFETY: the entry is this program's rounds function.
-            unsafe { core.run_range_rounds(entry, range, carry, reads, out) }
+            None => unsafe { core.run_range_rounds(entry, range, carry, reads, out) },
         })
+    }
+}
+
+/// A raw program's range loop (`codegen::RangeLoop`): the function,
+/// and the slots it was compiled over, the element's and, per carried
+/// accumulator member, its output slot and its input slot.
+#[derive(Clone)]
+pub(crate) struct RangeEntry {
+    pub(crate) looped: super::codegen::NativeRangeFn,
+    pub(crate) element: Option<usize>,
+    pub(crate) carry: Box<[(usize, usize)]>,
+}
+
+impl RangeEntry {
+    /// Whether the loop runs the rounds of `range` with `carry`: the
+    /// slots they write and copy are the ones it was compiled over.
+    fn serves(&self, range: &crate::kernel::RangeRounds, carry: &[(usize, usize, usize)]) -> bool {
+        range.element == self.element
+            && carry.len() == self.carry.len()
+            && carry
+                .iter()
+                .zip(self.carry.iter())
+                .all(|(&(_, from, to), &(f, t))| from == f && to == t)
     }
 }
 

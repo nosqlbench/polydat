@@ -880,6 +880,66 @@ macro_rules! closure_writes {
 /// The closure tier with no provenance: every evaluation runs every step.
 pub struct CompiledKernelRaw {
     core: KernelCore,
+    /// The steps a round runs ([`RoundSteps`]), made by the first
+    /// rounds on the kernel and shared by its clones.
+    round_steps: Option<std::sync::Arc<RoundSteps>>,
+}
+
+/// What one round of [`SlotRounds`](crate::kernel::SlotRounds) runs on
+/// the closure tier: every step of the program but its copies and its
+/// compile-constant steps, in step order, each reading its inputs from
+/// the slot its copies lead back to.
+///
+/// A copy (`identity`, the compiler's `__port_` passthrough) writes no
+/// value of its own, and every slot is written by one step, so a slot
+/// a copy writes holds, after the round, what the slot it copies holds:
+/// a round reads the copied slot itself (`alias`), and runs no copy. A
+/// compile-constant step's slots were seeded when the program was
+/// built, and no run writes them again. So a round runs the same
+/// operations over the same bits, in the same order, as a fresh
+/// evaluation's [`KernelCore::run_fresh`], with none of its per-step
+/// bookkeeping: what the round's caller reads after it is read through
+/// `alias` too.
+struct RoundSteps {
+    /// The steps a round runs, in step order.
+    steps: Box<[RoundStep]>,
+    /// Per slot, the slot whose value it holds after a round: itself,
+    /// or, for a slot a copy writes, the slot the copies lead back to.
+    alias: Box<[usize]>,
+}
+
+/// One step of [`RoundSteps`]: the step's position, and the slots it
+/// reads, each through the copies that lead to it.
+struct RoundStep {
+    step: usize,
+    inputs: Box<[usize]>,
+}
+
+impl RoundSteps {
+    /// The round of `steps`, a program of `slots` slots.
+    fn of(steps: &[CompiledStep], slots: usize) -> Self {
+        let mut alias: Vec<usize> = (0..slots).collect();
+        let mut round = Vec::with_capacity(steps.len());
+        for (i, step) in steps.iter().enumerate() {
+            if step.constant {
+                continue;
+            }
+            if matches!(step.op, StepOp::Copy) {
+                for (&from, &to) in step.input_slots.iter().zip(&step.output_slots) {
+                    alias[to] = alias[from];
+                }
+                continue;
+            }
+            round.push(RoundStep {
+                step: i,
+                inputs: step.input_slots.iter().map(|&s| alias[s]).collect(),
+            });
+        }
+        RoundSteps {
+            steps: round.into(),
+            alias: alias.into(),
+        }
+    }
 }
 
 impl CompiledKernelRaw {
@@ -902,6 +962,7 @@ impl CompiledKernelRaw {
                 false,
                 Engine::Closures(Provenance::Raw),
             )?,
+            round_steps: None,
         })
     }
 
@@ -948,6 +1009,86 @@ impl CompiledKernelRaw {
         (!side).then_some(self as &mut dyn crate::kernel::SlotRounds)
     }
 
+    /// Run `rounds`, the rounds of one fold, over the program's
+    /// [`RoundSteps`], under one catch. A step's failure is reported by
+    /// running the failing round again as an evaluation, whose failure
+    /// path names the node as every run's does (engines.md §3.4): the
+    /// round's inputs are in the buffer, and the evaluation computes
+    /// every other slot from them. After the rounds nothing of the
+    /// program is current, so a read runs a new round, but where a
+    /// round read a `None`: that round was an evaluation, and its
+    /// outputs are current for the typed surface.
+    fn caught_rounds(
+        &mut self,
+        rounds: impl FnOnce(&mut Self, &RoundSteps) -> crate::kernel::RoundsEnd,
+    ) -> crate::kernel::RoundsEnd {
+        let slots = self.core.buffer.len();
+        let plan =
+            std::sync::Arc::clone(self.round_steps.get_or_insert_with(|| {
+                std::sync::Arc::new(RoundSteps::of(&self.core.steps, slots))
+            }));
+        self.core.begin_epoch();
+        let capture = crate::kernel::engines::EvalPanicCaptureGuard::arm();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rounds(self, &plan)));
+        drop(capture);
+        match outcome {
+            // The round that read a `None` was an evaluation, which left
+            // the program current for the typed surface to read.
+            Ok(end @ crate::kernel::RoundsEnd::NoneRead(_)) => end,
+            Ok(end) => {
+                self.core.drive.stale = true;
+                end
+            }
+            Err(payload) => {
+                self.core.drive.stale = true;
+                self.core.eval_all();
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    /// One round over the slots its caller wrote: the program's
+    /// [`RoundSteps`] when no slot holds `None` ([`KernelCore::masked`]),
+    /// and an evaluation otherwise. A step whose op answers `None` ends
+    /// the round's steps there, and the round is run again as an
+    /// evaluation, which carries the `None` under the mask. `Some` when
+    /// a slot of `reads` holds `None` after the round, the end of the
+    /// rounds there.
+    #[inline(always)]
+    fn round(
+        &mut self,
+        plan: &RoundSteps,
+        reads: &[usize],
+        round: u64,
+    ) -> Option<crate::kernel::RoundsEnd> {
+        if !self.core.masked() {
+            let core = &mut self.core;
+            let steps = &*core.steps;
+            let whole = plan.steps.iter().all(|r| {
+                !run_op_over(
+                    &steps[r.step],
+                    &r.inputs,
+                    &mut core.buffer,
+                    &mut core.gather_buf,
+                    &mut core.scatter_buf,
+                    &mut core.scratch,
+                )
+            });
+            if whole {
+                return None;
+            }
+        }
+        self.core.drive.stale = true;
+        self.core.eval_all();
+        // An evaluation writes every slot, its copies' among them, so
+        // the slots `alias` names hold what the round's outputs hold.
+        if self.core.masked() && reads.iter().any(|&slot| self.core.none[slot]) {
+            return Some(crate::kernel::RoundsEnd::NoneRead(round));
+        }
+        None
+    }
+
     crate::compile::kernel_accessors!();
     closure_writes!();
 }
@@ -960,11 +1101,13 @@ impl crate::kernel::SlotRounds for CompiledKernelRaw {
     fn round_output(&self, index: usize) -> Option<(usize, PortType)> {
         let name = self.core.externs.output_names().get(index)?;
         let ty = self.core.output_types.get(name).copied()?;
-        (crate::ast::SlotShape::slot_width(&ty) == 1).then(|| (self.core.output_map[name], ty))
+        (crate::ast::SlotShape::slot_width(&ty) == 1 || ty == crate::ast::PortType::Str)
+            .then(|| (self.core.output_map[name], ty))
     }
 
-    /// New rounds over the slots written, as [`Self::eval_coords`]
-    /// begins one: every step runs in each.
+    /// Rounds over the slots written, each running every step but the
+    /// copies and the constants ([`RoundSteps`]); a round under the
+    /// mask is an evaluation, as [`Self::eval_coords`] begins one.
     fn rounds(
         &mut self,
         writes: &mut [(usize, u64)],
@@ -972,21 +1115,27 @@ impl crate::kernel::SlotRounds for CompiledKernelRaw {
         out: &mut [u64],
         feed: &mut crate::kernel::RoundFeed<'_>,
     ) -> crate::kernel::RoundsEnd {
-        let mut round = 0u64;
-        while feed(writes, out) {
-            for &(slot, bits) in writes.iter() {
-                self.core.buffer[slot] = bits;
+        self.caught_rounds(|kernel, plan| {
+            let mut round = 0u64;
+            while feed(writes, out) {
+                for &(slot, bits) in writes.iter() {
+                    kernel.core.buffer[slot] = bits;
+                }
+                if let Some(end) = kernel.round(plan, reads, round) {
+                    return end;
+                }
+                for (o, &slot) in out.iter_mut().zip(reads) {
+                    *o = kernel.core.buffer[plan.alias[slot]];
+                }
+                round += 1;
             }
-            if let Some(end) = self.round_read(reads, out, round) {
-                return end;
-            }
-            round += 1;
-        }
-        crate::kernel::RoundsEnd::Done
+            crate::kernel::RoundsEnd::Done
+        })
     }
 
-    /// The rounds of one range over the slots written, each a new
-    /// round as [`Self::eval_coords`] begins one.
+    /// The rounds of one range over the slots written, as
+    /// [`Self::rounds`] runs rounds: the accumulator a round answers is
+    /// carried into the next from the slot its copies lead back to.
     fn range_rounds(
         &mut self,
         range: &crate::kernel::RangeRounds,
@@ -994,53 +1143,30 @@ impl crate::kernel::SlotRounds for CompiledKernelRaw {
         reads: &[usize],
         out: &mut [u64],
     ) -> crate::kernel::RoundsEnd {
-        let mut value = range.first;
-        for &(member, _, to) in carry {
-            self.core.buffer[to] = out[member];
-        }
-        for round in 0..range.count {
-            if round > 0 {
-                for &(_, from, to) in carry {
-                    self.core.buffer[to] = self.core.buffer[from];
+        self.caught_rounds(|kernel, plan| {
+            let mut value = range.first;
+            for &(member, _, to) in carry {
+                kernel.core.buffer[to] = out[member];
+            }
+            for round in 0..range.count {
+                if round > 0 {
+                    for &(_, from, to) in carry {
+                        kernel.core.buffer[to] = kernel.core.buffer[plan.alias[from]];
+                    }
+                }
+                if let Some(slot) = range.element {
+                    kernel.core.buffer[slot] = value;
+                }
+                value = value.wrapping_add(range.step);
+                if let Some(end) = kernel.round(plan, reads, round) {
+                    return end;
                 }
             }
-            if let Some(slot) = range.element {
-                self.core.buffer[slot] = value;
+            for (o, &slot) in out.iter_mut().zip(reads) {
+                *o = kernel.core.buffer[plan.alias[slot]];
             }
-            value = value.wrapping_add(range.step);
-            self.core.drive.stale = true;
-            self.core.eval_all();
-            if self.core.masked() && reads.iter().any(|&slot| self.core.none[slot]) {
-                return crate::kernel::RoundsEnd::NoneRead(round);
-            }
-        }
-        for (o, &slot) in out.iter_mut().zip(reads) {
-            *o = self.core.buffer[slot];
-        }
-        crate::kernel::RoundsEnd::Done
-    }
-}
-
-impl CompiledKernelRaw {
-    /// Run round `round` over the slots written, and copy the bits of
-    /// `reads` into `out`; or, when a slot of `reads` holds `None`
-    /// after it, the end of the rounds there.
-    #[inline(always)]
-    fn round_read(
-        &mut self,
-        reads: &[usize],
-        out: &mut [u64],
-        round: u64,
-    ) -> Option<crate::kernel::RoundsEnd> {
-        self.core.drive.stale = true;
-        self.core.eval_all();
-        if self.core.masked() && reads.iter().any(|&slot| self.core.none[slot]) {
-            return Some(crate::kernel::RoundsEnd::NoneRead(round));
-        }
-        for (o, &slot) in out.iter_mut().zip(reads) {
-            *o = self.core.buffer[slot];
-        }
-        None
+            crate::kernel::RoundsEnd::Done
+        })
     }
 }
 
@@ -1495,22 +1621,41 @@ fn run_step_fast(
         }
         return false;
     }
-    for (i, &s) in step.input_slots.iter().enumerate() {
-        gather[i] = buffer[s];
+    run_op_over(step, &step.input_slots, buffer, gather, scatter, scratch)
+}
+
+/// The op of `step`, which is no copy, over the bits of `inputs`, the
+/// slots it reads: gather, run, scatter, as [`run_step_fast`] runs a
+/// step. Returns whether an op that may answer `None` did, having
+/// written nothing. A round reads a step's inputs through the copies
+/// that lead to them ([`RoundSteps`]), and every other run reads the
+/// step's own input slots.
+#[inline(always)]
+fn run_op_over(
+    step: &CompiledStep,
+    inputs: &[usize],
+    buffer: &mut [u64],
+    gather: &mut [u64],
+    scatter: &mut [u64],
+    scratch: &mut [ScratchBuf],
+) -> bool {
+    let (n_in, n_out) = (inputs.len(), step.output_slots.len());
+    let (gather, scatter) = (&mut gather[..n_in], &mut scatter[..n_out]);
+    for (g, &s) in gather.iter_mut().zip(inputs) {
+        *g = buffer[s];
     }
-    let (n_in, n_out) = (step.input_slots.len(), step.output_slots.len());
     match &step.op {
-        StepOp::Copy => unreachable!(),
-        StepOp::U64(op) => op(&gather[..n_in], &mut scatter[..n_out]),
+        StepOp::Copy => unreachable!("a copy runs no op"),
+        StepOp::U64(op) => op(gather, scatter),
         StepOp::Slot(op) => op(
-            &gather[..n_in],
-            &mut scatter[..n_out],
+            gather,
+            scatter,
             &mut scratch[step.scratch_range.0..step.scratch_range.1],
         ),
         StepOp::Maybe(op) => {
             let answered = op(
-                &gather[..n_in],
-                &mut scatter[..n_out],
+                gather,
+                scatter,
                 &mut scratch[step.scratch_range.0..step.scratch_range.1],
             );
             if !answered {
@@ -1518,13 +1663,13 @@ fn run_step_fast(
             }
         }
         StepOp::U64Maybe(op) => {
-            if !op(&gather[..n_in], &mut scatter[..n_out]) {
+            if !op(gather, scatter) {
                 return true;
             }
         }
     }
-    for (i, &s) in step.output_slots.iter().enumerate() {
-        buffer[s] = scatter[i];
+    for (&s, &v) in step.output_slots.iter().zip(scatter.iter()) {
+        buffer[s] = v;
     }
     false
 }

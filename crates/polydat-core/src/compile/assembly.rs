@@ -749,6 +749,31 @@ fn node_step_op(
             _ => (crate::compile::closures::StepOp::Copy, Vec::new()),
         });
     }
+    // `default_or(value, fallback)` and `has_value(value)`, as native
+    // code lowers them: a step's op runs only over present inputs (a
+    // `None` input takes the node's typed path, since both take one),
+    // so `default_or` is its value, copied as `identity` copies it, and
+    // `has_value` is `true`.
+    if meta.name == "default_or" && meta.outs.len() == 1 {
+        return Some(match meta.outs[0].typ.slot_color() {
+            crate::ast::SlotColor::Ref2 => {
+                let kit = ref_copy_kit(meta.outs[0].typ)?;
+                (
+                    crate::compile::closures::StepOp::of_kit(kit.op),
+                    kit.scratch,
+                )
+            }
+            _ => (crate::compile::closures::StepOp::Copy, Vec::new()),
+        });
+    }
+    if meta.name == "has_value" && meta.outs.len() == 1 {
+        return Some((
+            crate::compile::closures::StepOp::U64(Box::new(|_: &[u64], out: &mut [u64]| {
+                out[0] = 1;
+            })),
+            Vec::new(),
+        ));
+    }
     if let Some(op) = node.compiled_u64() {
         return Some((crate::compile::closures::StepOp::U64(op), Vec::new()));
     }
@@ -839,6 +864,27 @@ fn forwards_extern_pair(resolved: &ResolvedDag, node_idx: usize) -> bool {
 /// is never forwarded (axiom S3), so the elements are copied into this
 /// step's own scratch entry and its pair is published. `None` for an
 /// immediate color, which is copied inline.
+/// How a `fold`'s body is run as rounds over its slots
+/// ([`Assembler::set_rounds`], comprehension_forms.md §9.5.5): by the
+/// body's port names, which the build resolves to slots.
+#[derive(Clone, Debug, Default)]
+// Read by the pure native build alone, which a build without native
+// code has not.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) struct RoundsSpec {
+    /// The outputs a round reads after it, the accumulator's members,
+    /// each with the number of slots it spans: one for a 64-bit
+    /// carrier, two for a string's pair.
+    pub(crate) reads: Vec<(String, usize)>,
+    /// For a fold of one element, the input its value is written to: a
+    /// range's rounds then run in one loop of native code.
+    pub(crate) element: Option<String>,
+    /// For such a fold, each accumulator member as `(output, input)`:
+    /// the output a round answers it in and the input the next round
+    /// reads it from.
+    pub(crate) carry: Vec<(String, String)>,
+}
+
 pub(crate) fn ref_copy_kit(ty: PortType) -> Option<crate::ast::CompiledSlotKit> {
     use crate::ast::ScratchBuf;
     let elem = ty.scratch_elem()?;
@@ -1078,9 +1124,9 @@ pub struct PolydatAssembler {
     pub(crate) jit_mode: Option<crate::compile::cone::JitMode>,
     /// The program is a `fold`'s body run as rounds over its slots
     /// (`SlotRounds`): a raw pure native build compiles, beside its
-    /// dispatched function, one that runs every unit as one; the
-    /// outputs a round reads after it ([`Self::set_rounds`]).
-    pub(crate) rounds: Option<Vec<String>>,
+    /// dispatched function, one that runs every unit as one, and the
+    /// loop of a range's rounds ([`Self::set_rounds`]).
+    pub(crate) rounds: Option<RoundsSpec>,
     /// The compile ledger every program built from this assembler
     /// records in: a fresh one unless the compiler hands down the
     /// tree's.
@@ -1291,11 +1337,12 @@ impl PolydatAssembler {
     /// runs its body (comprehension_forms.md §9.5.5): a raw pure native
     /// kernel then also holds a function that runs every unit of a run
     /// as one, which each round enters once, and which keeps in the
-    /// buffer of a round's slots only `reads`, the outputs a round reads
-    /// after it, carrying every other value it computes in registers.
-    /// Every other build is as without it.
-    pub(crate) fn set_rounds(&mut self, reads: &[String]) {
-        self.rounds = Some(reads.to_vec());
+    /// buffer of a round's slots only the outputs a round reads after
+    /// it, carrying every other value it computes in registers, and,
+    /// for a fold of one element, the loop that runs a range's rounds in
+    /// native code ([`RoundsSpec`]). Every other build is as without it.
+    pub(crate) fn set_rounds(&mut self, rounds: &RoundsSpec) {
+        self.rounds = Some(rounds.clone());
     }
 
     /// Set the source text and diagnostic context for this assembler.
@@ -2455,7 +2502,7 @@ impl PolydatAssembler {
     #[cfg(feature = "jit")]
     fn jit_raw_from(
         resolved: ResolvedDag,
-        rounds: Option<&[String]>,
+        rounds: Option<&RoundsSpec>,
     ) -> Result<crate::compile::jit::JitKernelRaw, KernelError> {
         let _coord_names = resolved.input_names();
         // A body run as rounds keeps its extern ports' copies: a round
@@ -4626,9 +4673,9 @@ impl PolydatAssembler {
                         }
                     };
                     let kernel: Box<dyn crate::compile::SlotKernel> = match prov {
-                        Provenance::Raw => Box::new(
-                            Self::jit_raw_from(resolved, rounds.as_deref()).map_err(asked)?,
-                        ),
+                        Provenance::Raw => {
+                            Box::new(Self::jit_raw_from(resolved, rounds.as_ref()).map_err(asked)?)
+                        }
                         _ => Box::new(Self::jit_push_pull_from(resolved).map_err(asked)?),
                     };
                     Self::log_folded(kernel.as_ref(), folded, log.as_deref_mut());
