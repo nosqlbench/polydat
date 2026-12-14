@@ -3271,8 +3271,15 @@ impl Compiler {
     /// The output type of a generator expression used as a comprehension
     /// source (for_traversal.md §3.3): compile `__probe := <expr>` on its own and
     /// read the port type. Shared by `for` bodies and tile projections.
-    pub(super) fn probe_element_type(&self, expr: &str) -> Result<crate::ast::PortType, String> {
-        self.probe_element_type_in(expr, &|_| None)
+    /// Every position of the probe is `at`, the source's, in its file
+    /// ([`lexer::lex_at`]), so a refusal of the generator names where the
+    /// source is written rather than a line of the probe.
+    pub(super) fn probe_element_type(
+        &self,
+        expr: &str,
+        at: lexer::Span,
+    ) -> Result<crate::ast::PortType, String> {
+        self.probe_element_type_in(expr, &|_| None, at)
     }
 
     /// [`Self::probe_element_type`] with each name `expr` reads that
@@ -3283,6 +3290,7 @@ impl Compiler {
         &self,
         expr: &str,
         type_of: &dyn Fn(&str) -> Option<crate::ast::PortType>,
+        at: lexer::Span,
     ) -> Result<crate::ast::PortType, String> {
         let mut src = String::from("input cycle: u64\n");
         for name in polydat_grammar::refs::referenced_names(expr) {
@@ -3294,7 +3302,7 @@ impl Compiler {
             }
         }
         src.push_str(&format!("__probe := {expr}\n"));
-        let tokens = lexer::lex(&src)?;
+        let tokens = lexer::lex_at(&src, at)?;
         let ast = parser::parse(tokens)?;
         let mut probe_compiler = Compiler::with_lib_paths(
             self.source_dir.clone(),
@@ -3355,7 +3363,7 @@ impl Compiler {
             // A `for` statement dispenses its comprehension (V8).
             crate::iteration::comprehension::check_dispensable(&comprehension)
                 .map_err(|e| format!("`for {}` at {}: {e}", f.source.to_text(), f.span))?;
-            let mut probe = |expr: &str| self.probe_element_type_in(expr, type_of);
+            let mut probe = |expr: &str| self.probe_element_type_in(expr, type_of, f.source.span);
             let reference =
                 |name: &str| type_of(name).and_then(super::traversal::reference_element);
             let elements = element_types(&comprehension, &mut probe, &reference)

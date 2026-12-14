@@ -82,11 +82,10 @@ impl Parser {
             Ok(self.advance())
         } else {
             Err(format!(
-                "expected {}, got {} at line {}, col {}",
+                "expected {}, got {} at {}",
                 expected,
                 self.peek(),
-                self.span().line,
-                self.span().col
+                self.span()
             ))
         }
     }
@@ -96,9 +95,8 @@ impl Parser {
             // The boolean literals are no names (polydat_grammar.md
             // §2.6): nothing is declared, bound or passed by them.
             TokenKind::Ident(name) if name == "true" || name == "false" => Err(format!(
-                "`{name}` is a boolean literal, not a name, at line {}, col {}",
-                self.span().line,
-                self.span().col
+                "`{name}` is a boolean literal, not a name, at {}",
+                self.span()
             )),
             TokenKind::Ident(name) => {
                 self.advance();
@@ -134,16 +132,14 @@ impl Parser {
             // `_` is reserved (polydat_grammar.md §8.2): it is the hole
             // of a partial application, and names nothing.
             TokenKind::Underscore => Err(format!(
-                "`_` at line {}, col {} is reserved: it is the hole of a partial application \
+                "`_` at {} is reserved: it is the hole of a partial application \
                  (`m(a: 1, b: _)`), and names nothing; choose another name",
-                self.span().line,
-                self.span().col
+                self.span()
             )),
             _ => Err(format!(
-                "expected identifier, got {} at line {}, col {}",
+                "expected identifier, got {} at {}",
                 self.peek(),
-                self.span().line,
-                self.span().col
+                self.span()
             )),
         }
     }
@@ -162,10 +158,7 @@ impl Parser {
         }
         let message = crate::PortType::retired_keyword_message(&name)
             .unwrap_or_else(|| format!("`{name}` is not a type keyword"));
-        Err(format!(
-            "{message} (at line {}, col {})",
-            span.line, span.col
-        ))
+        Err(format!("{message} (at {})", span))
     }
 
     /// Expect a type as a declaration writes it ([`TypeExpr`]): a
@@ -192,10 +185,7 @@ impl Parser {
         if crate::PortType::from_keyword(&name).is_none()
             && let Some(message) = crate::PortType::retired_keyword_message(&name)
         {
-            return Err(format!(
-                "{message} (at line {}, col {})",
-                span.line, span.col
-            ));
+            return Err(format!("{message} (at {})", span));
         }
         Ok(TypeExpr::Named(name))
     }
@@ -241,10 +231,9 @@ impl Parser {
         if !matches!(self.peek(), TokenKind::Arrow) {
             return Err(format!(
                 "a function type takes its result after `->`, `fn(f64) -> f64`; got {} at \
-                 line {}, col {}",
+                 {}",
                 self.peek(),
-                self.span().line,
-                self.span().col
+                self.span()
             ));
         }
         self.advance(); // consume `->`
@@ -268,9 +257,9 @@ impl Parser {
             let name = self.expect_ident()?;
             if members.iter().any(|m| m.name == name) {
                 return Err(format!(
-                    "record type at line {}, col {}: member `{name}` is declared twice \
-                 (at line {}, col {}); a record's members have distinct names",
-                    span.line, span.col, at.line, at.col
+                    "record type at {}: member `{name}` is declared twice \
+                 (at {}); a record's members have distinct names",
+                    span, at
                 ));
             }
             self.expect(&TokenKind::Colon)?;
@@ -285,8 +274,8 @@ impl Parser {
         self.expect(&TokenKind::RBrace)?;
         if members.is_empty() {
             return Err(format!(
-                "record type at line {}, col {} has no members; a record has at least one",
-                span.line, span.col
+                "record type at {} has no members; a record has at least one",
+                span
             ));
         }
         Ok(members)
@@ -348,9 +337,8 @@ pub fn parse_expression(tokens: Vec<Token>) -> Result<Expr, String> {
     if !parser.at_eof() {
         let span = parser.span();
         return Err(format!(
-            "expected end of expression at line {}, col {}, got {}",
-            span.line,
-            span.col,
+            "expected end of expression at {}, got {}",
+            span,
             parser.peek()
         ));
     }
@@ -371,9 +359,8 @@ pub fn parse_type(tokens: Vec<Token>) -> Result<TypeExpr, String> {
     if !parser.at_eof() {
         let span = parser.span();
         return Err(format!(
-            "expected end of type at line {}, col {}, got {}",
-            span.line,
-            span.col,
+            "expected end of type at {}, got {}",
+            span,
             parser.peek()
         ));
     }
@@ -413,12 +400,7 @@ fn parse_statement_into(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), 
             }
         }
         _ => {
-            return Err(format!(
-                "unexpected token {} at line {}, col {}",
-                p.peek(),
-                p.span().line,
-                p.span().col
-            ));
+            return Err(format!("unexpected token {} at {}", p.peek(), p.span()));
         }
     }
     Ok(())
@@ -433,9 +415,9 @@ fn parse_type_def(p: &mut Parser) -> Result<Statement, String> {
     let name = p.expect_ident()?;
     if crate::PortType::from_keyword(&name).is_some() {
         return Err(format!(
-            "`type {name}` at line {}, col {}: `{name}` is a type keyword, so it names no \
+            "`type {name}` at {}: `{name}` is a type keyword, so it names no \
              record type; choose another name",
-            span.line, span.col
+            span
         ));
     }
     p.expect(&TokenKind::ColonEq)?;
@@ -445,10 +427,9 @@ fn parse_type_def(p: &mut Parser) -> Result<Statement, String> {
         p.expect_function_type()?
     } else {
         return Err(format!(
-            "`type {name}` at line {}, col {}: expected a record type `{{name: type, …}}` \
+            "`type {name}` at {}: expected a record type `{{name: type, …}}` \
              or a function type `fn(T, …) -> T` after `:=`, got {}",
-            span.line,
-            span.col,
+            span,
             p.peek()
         ));
     };
@@ -465,19 +446,16 @@ fn parse_for_statement(p: &mut Parser) -> Result<Statement, String> {
     let text = match p.peek().clone() {
         TokenKind::For(text) => text,
         other => {
-            return Err(format!(
-                "expected `for`, got {other} at line {}, col {}",
-                span.line, span.col
-            ));
+            return Err(format!("expected `for`, got {other} at {}", span));
         }
     };
     p.advance();
     let source = for_source_from_text(&text, span, true)?;
     if !matches!(p.peek(), TokenKind::LBrace) {
         return Err(format!(
-            "`for {text}` at line {}, col {} needs a `{{` block on the same line; \
+            "`for {text}` at {} needs a `{{` block on the same line; \
              to bind a producer instead, write `name := for {text}`",
-            span.line, span.col
+            span
         ));
     }
     p.advance();
@@ -514,8 +492,8 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
                     options.close = expect_string(p, "delims close")?;
                     if options.open.is_empty() || options.close.is_empty() {
                         return Err(format!(
-                            "tile '{name}' at line {}, col {}: delimiters must not be empty",
-                            span.line, span.col
+                            "tile '{name}' at {}: delimiters must not be empty",
+                            span
                         ));
                     }
                 }
@@ -523,8 +501,8 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
                     options.sigil = expect_string(p, "sigil")?;
                     if options.sigil.is_empty() {
                         return Err(format!(
-                            "tile '{name}' at line {}, col {}: sigil must not be empty",
-                            span.line, span.col
+                            "tile '{name}' at {}: sigil must not be empty",
+                            span
                         ));
                     }
                 }
@@ -532,8 +510,8 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
                 "instring" => options.in_string = true,
                 other => {
                     return Err(format!(
-                        "tile '{name}' at line {}, col {}: unknown option '{other}'; options are delims, sigil, strict, instring",
-                        span.line, span.col
+                        "tile '{name}' at {}: unknown option '{other}'; options are delims, sigil, strict, instring",
+                        span
                     ));
                 }
             }
@@ -547,10 +525,9 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
     // captures a block or heredoc body right after it.
     if !matches!(p.peek(), TokenKind::ColonEq) {
         return Err(format!(
-            "tile '{name}' at line {}, col {}: expected `:=` before the body; a tile binds a wire, \
+            "tile '{name}' at {}: expected `:=` before the body; a tile binds a wire, \
              as in `tile {name} : json := {{ ... }}` or `tile {name} := \"...\"`, got {}",
-            span.line,
-            span.col,
+            span,
             p.peek()
         ));
     }
@@ -566,8 +543,8 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
         }
         other => {
             return Err(format!(
-                "tile '{name}' at line {}, col {}: expected a body (a `{{ }}` or `[ ]` block, `<<< >>>` heredoc, or string), got {other}",
-                span.line, span.col
+                "tile '{name}' at {}: expected a body (a `{{ }}` or `[ ]` block, `<<< >>>` heredoc, or string), got {other}",
+                span
             ));
         }
     };
@@ -575,8 +552,8 @@ fn parse_tile(p: &mut Parser) -> Result<Statement, String> {
         && !matches!(enc.as_str(), "json" | "text" | "csv")
     {
         return Err(format!(
-            "tile '{name}' at line {}, col {}: unknown encoding '{enc}'; encodings are json, text, csv",
-            span.line, span.col
+            "tile '{name}' at {}: unknown encoding '{enc}'; encodings are json, text, csv",
+            span
         ));
     }
     let pieces = super::tile::parse_template(&body, encoding.as_deref(), &options, span)
@@ -614,12 +591,7 @@ fn parse_polytile_binding(p: &mut Parser) -> Result<Statement, String> {
     p.expect(&TokenKind::ColonEq)?;
     let func = p.expect_ident()?;
     p.expect(&TokenKind::LParen)?;
-    let at = |what: &str| {
-        format!(
-            "{func} for '{name}' at line {}, col {}: {what}",
-            span.line, span.col
-        )
-    };
+    let at = |what: &str| format!("{func} for '{name}' at {}: {what}", span);
     let encoding = if func == "polytile" {
         let e = expect_string(p, "the encoding").map_err(|m| at(&m))?;
         if !matches!(p.peek(), TokenKind::Comma) {
@@ -675,9 +647,8 @@ fn expect_bool(p: &mut Parser, what: &str) -> Result<bool, String> {
             Ok(v == "true")
         }
         other => Err(format!(
-            "option `{what}` takes `true` or `false`, and got {other} at line {}, col {}",
-            p.span().line,
-            p.span().col
+            "option `{what}` takes `true` or `false`, and got {other} at {}",
+            p.span()
         )),
     }
 }
@@ -689,9 +660,8 @@ fn expect_string(p: &mut Parser, what: &str) -> Result<String, String> {
             Ok(s)
         }
         other => Err(format!(
-            "expected a string for {what}, got {other} at line {}, col {}",
-            p.span().line,
-            p.span().col
+            "expected a string for {what}, got {other} at {}",
+            p.span()
         )),
     }
 }
@@ -703,10 +673,7 @@ pub fn for_source_from_text(
     allow_producer: bool,
 ) -> Result<ForSource, String> {
     if text.is_empty() {
-        return Err(format!(
-            "`for` at line {}, col {} has no comprehension",
-            span.line, span.col
-        ));
+        return Err(format!("`for` at {span} has no comprehension"));
     }
     let is_ident = text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && text
@@ -718,9 +685,8 @@ pub fn for_source_from_text(
             return Ok(ForSource::producer(text, span));
         }
         return Err(format!(
-            "`for {text}` at line {}, col {}: a producer expression needs comprehension text such as `k in 1..10`, \
+            "`for {text}` at {span}: a producer expression needs comprehension text such as `k in 1..10`, \
              or a derivation such as `{text} where {{k}} > 1` or `{text} order halton/5`",
-            span.line, span.col
         ));
     }
     // A derivation: `<producer> [where <pred>] [order <spec>]`. The
@@ -741,7 +707,7 @@ pub fn for_source_from_text(
         }
     }
     let algebra = crate::comprehension::spec::parse_comprehension_algebra(text)
-        .map_err(|e| format!("`for {text}` at line {}, col {}: {e}", span.line, span.col))?;
+        .map_err(|e| format!("`for {text}` at {span}: {e}"))?;
     // Built through the constructor, which refuses a tree the text
     // cannot write back. Text this parser accepts should always be
     // writable, so a refusal here is a round-trip gap between the two
@@ -749,10 +715,9 @@ pub fn for_source_from_text(
     // and says so.
     ForSource::comprehension(algebra, span).ok_or_else(|| {
         format!(
-            "`for {text}` at line {}, col {}: parsed, but the comprehension it denotes has no text \
+            "`for {text}` at {span}: parsed, but the comprehension it denotes has no text \
              form, so it could not be written back; this is a gap between the comprehension \
              parser and its renderer, not an error in the program",
-            span.line, span.col
         )
     })
 }
@@ -897,8 +862,8 @@ fn parse_input_decl(p: &mut Parser, out: &mut Vec<Statement>) -> Result<(), Stri
         if matches!(p.peek(), TokenKind::RParen) {
             return Err(format!(
                 "`input ()` is empty; omit the line entirely to declare zero inputs \
-                 (at line {}, col {})",
-                keyword_span.line, keyword_span.col,
+                 (at {})",
+                keyword_span,
             ));
         }
         loop {
@@ -976,18 +941,17 @@ fn parse_modified_binding(p: &mut Parser) -> Result<Statement, String> {
         };
         if collected.contains(&m) {
             return Err(format!(
-                "duplicate `{}` modifier at line {}, col {}",
+                "duplicate `{}` modifier at {}",
                 format!("{m:?}").to_lowercase(),
-                p.span().line,
-                p.span().col,
+                p.span(),
             ));
         }
         collected.push(m);
         p.advance();
     }
 
-    let modifier = BindingModifier::try_from_iter(collected)
-        .map_err(|e| format!("{e} at line {}, col {}", start_span.line, start_span.col,))?;
+    let modifier =
+        BindingModifier::try_from_iter(collected).map_err(|e| format!("{e} at {}", start_span,))?;
 
     match p.peek() {
         // Soft keywords (`input`, `cursor`, `over`) and regular
@@ -999,9 +963,8 @@ fn parse_modified_binding(p: &mut Parser) -> Result<Statement, String> {
             parse_cycle_binding_with_modifier(p, modifier)
         }
         _ => Err(format!(
-            "expected binding name after modifiers at line {}, col {}",
-            p.span().line,
-            p.span().col
+            "expected binding name after modifiers at {}",
+            p.span()
         )),
     }
 }
@@ -1027,8 +990,8 @@ fn parse_cycle_binding_with_modifier(
         let typ = p.expect_type()?;
         if !modifier.is_shared() {
             return Err(format!(
-                "type annotation `{name}: {typ}` is only supported on `shared`                  bindings (it pins the shared cell's type). For a plain typed                  slot use `extern {name}: {typ} = …` at line {}, col {}",
-                span.line, span.col,
+                "type annotation `{name}: {typ}` is only supported on `shared`                  bindings (it pins the shared cell's type). For a plain typed                  slot use `extern {name}: {typ} = …` at {}",
+                span,
             ));
         }
         Some(typ)
@@ -1231,12 +1194,11 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
 
     if !matches!(p.peek(), TokenKind::LBrace) {
         return Err(format!(
-            "expected `{{` to open the then-branch of an `if` expression, got {} at line {}, col {}. \
+            "expected `{{` to open the then-branch of an `if` expression, got {} at {}. \
              Block form is `if <cond> {{ <then> }} else {{ <else> }}`; the call form `if(cond, a, b)` \
              is also accepted.",
             p.peek(),
-            p.span().line,
-            p.span().col
+            p.span()
         ));
     }
     p.advance();
@@ -1249,12 +1211,11 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
         }
         other => {
             return Err(format!(
-                "expected `else` after the then-branch of an `if` expression, got {} at line {}, col {}. \
+                "expected `else` after the then-branch of an `if` expression, got {} at {}. \
                  `else` is required: a Polydat expression always produces a value, so there is no \
                  result for the false path without it.",
                 other,
-                p.span().line,
-                p.span().col
+                p.span()
             ));
         }
     }
@@ -1274,10 +1235,9 @@ fn parse_if_block(p: &mut Parser, span: Span) -> Result<Expr, String> {
         }
         other => {
             return Err(format!(
-                "expected `{{` or `if` after `else`, got {} at line {}, col {}",
+                "expected `{{` or `if` after `else`, got {} at {}",
                 other,
-                p.span().line,
-                p.span().col
+                p.span()
             ));
         }
     };
@@ -1355,9 +1315,9 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
         // A hole is a call's argument (polydat_grammar.md §8.2), parsed
         // there; anywhere else `_` is reserved.
         TokenKind::Underscore => Err(format!(
-            "`_` at line {}, col {} is reserved: it is the hole of a partial application, \
+            "`_` at {} is reserved: it is the hole of a partial application, \
              written only as a call's argument (`m(a: 1, b: _)`), and is no value",
-            span.line, span.col
+            span
         )),
         TokenKind::For(text) => {
             p.advance();
@@ -1427,12 +1387,7 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
                 Ok(Expr::Ident(name, span))
             }
         }
-        _ => Err(format!(
-            "expected expression, got {} at line {}, col {}",
-            p.peek(),
-            span.line,
-            span.col
-        )),
+        _ => Err(format!("expected expression, got {} at {}", p.peek(), span)),
     }
 }
 
@@ -1619,14 +1574,15 @@ fn find_placeholder_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// Lex and parse a placeholder body as a single Polydat expression, its
-/// positions in the file of `span`, the string that holds it.
+/// Lex and parse a placeholder body as a single Polydat expression,
+/// every position in it `span`, the string that holds it, in its file
+/// ([`lex_at`](crate::lexer::lex_at)).
 fn parse_placeholder_body(body: &str, span: Span) -> Result<Expr, String> {
     let body = body.trim();
     if body.is_empty() {
         return Err("empty placeholder".into());
     }
-    let tokens = crate::lexer::lex_in(body, span.origin)?;
+    let tokens = crate::lexer::lex_at(body, span)?;
     parse_expression(tokens)
 }
 
@@ -1713,10 +1669,9 @@ fn parse_arg_value(p: &mut Parser) -> Result<Expr, String> {
     }
     if !matches!(p.peek(), TokenKind::Comma | TokenKind::RParen) {
         return Err(format!(
-            "the hole `_` at line {}, col {} is the whole argument, `b: _` or `b: _ as name`, \
+            "the hole `_` at {} is the whole argument, `b: _` or `b: _ as name`, \
              and got {} after it; a hole is no value, so nothing computes with it",
-            span.line,
-            span.col,
+            span,
             p.peek()
         ));
     }

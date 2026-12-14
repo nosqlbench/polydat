@@ -312,7 +312,23 @@ pub fn lex(source: &str) -> Result<Vec<Token>, String> {
 /// file (`None` for the program's own source), so every position the
 /// parser builds from them does.
 pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, String> {
-    let at = |line: usize, col: usize| Span { line, col, origin };
+    lex_placed(source, &|line, col| Span { line, col, origin })
+}
+
+/// Lex text the compiler reads a second time, out of a construct at
+/// `at`: a tile's hole or directive header, a string's `{…}`
+/// placeholder, or a `for` source's generator. Every token, and every
+/// position the parser builds from them, is `at`, in `at`'s file, so a
+/// refusal of the text names where the construct is written: a line of
+/// the text is no line of the file, and text with no file would name
+/// none.
+pub fn lex_at(source: &str, at: Span) -> Result<Vec<Token>, String> {
+    lex_placed(source, &|_, _| at)
+}
+
+/// Lex `source`, the token at `line`, `col` of the text positioned at
+/// `at(line, col)` ([`lex_in`], [`lex_at`]).
+fn lex_placed(source: &str, at: &dyn Fn(usize, usize) -> Span) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = source.chars().collect();
     let mut pos = 0;
@@ -477,12 +493,8 @@ pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, 
                     col += 1;
                 }
                 let hex: String = chars[hex_start..pos].iter().collect();
-                let val = u64::from_str_radix(&hex, 16).map_err(|e| {
-                    format!(
-                        "invalid hex literal at line {}, col {}: {e}",
-                        span.line, span.col
-                    )
-                })?;
+                let val = u64::from_str_radix(&hex, 16)
+                    .map_err(|e| format!("invalid hex literal at {span}: {e}"))?;
                 tokens.push(Token {
                     kind: TokenKind::IntLit(val),
                     span,
@@ -557,9 +569,9 @@ pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, 
                 let num: String = chars[start..pos - suffix_len_consumed(suffix_consumed)]
                     .iter()
                     .collect();
-                let mut val: f64 = num.parse().map_err(|e| {
-                    format!("invalid float at line {}, col {}: {e}", span.line, span.col)
-                })?;
+                let mut val: f64 = num
+                    .parse()
+                    .map_err(|e| format!("invalid float at {span}: {e}"))?;
                 if let Some((mult, is_sub)) = suffix_consumed {
                     if is_sub {
                         val /= mult as f64;
@@ -593,12 +605,9 @@ pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, 
                     .iter()
                     .filter(|c| **c != '_')
                     .collect();
-                let val: u64 = num.parse().map_err(|e| {
-                    format!(
-                        "invalid integer at line {}, col {}: {e}",
-                        span.line, span.col
-                    )
-                })?;
+                let val: u64 = num
+                    .parse()
+                    .map_err(|e| format!("invalid integer at {span}: {e}"))?;
                 match suffix_consumed {
                     Some((mult, true)) => {
                         // Sub-unit suffix on integer →
@@ -611,10 +620,7 @@ pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, 
                     }
                     Some((mult, false)) => {
                         let v = val.checked_mul(mult).ok_or_else(|| {
-                            format!(
-                                "integer literal with SI suffix overflows u64 at line {}, col {}",
-                                span.line, span.col
-                            )
+                            format!("integer literal with SI suffix overflows u64 at {span}")
                         })?;
                         tokens.push(Token {
                             kind: TokenKind::IntLit(v),
@@ -924,10 +930,7 @@ pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, 
                 pos += 1; // skip closing quote
                 col += 1;
             } else {
-                return Err(format!(
-                    "unterminated string at line {}, col {}",
-                    span.line, span.col
-                ));
+                return Err(format!("unterminated string at {span}"));
             }
             tokens.push(Token {
                 kind: TokenKind::StringLit(s),
@@ -997,10 +1000,7 @@ pub fn lex_in(source: &str, origin: Option<SourceOrigin>) -> Result<Vec<Token>, 
             continue;
         }
 
-        return Err(format!(
-            "unexpected character '{}' at line {}, col {}",
-            c, line, col
-        ));
+        return Err(format!("unexpected character '{c}' at {}", at(line, col)));
     }
 
     tokens.push(Token {
@@ -1381,6 +1381,25 @@ fn skip_comment(chars: &[char], pos: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text lexed at a position takes that position, in its file, for
+    /// every token and for a refusal of the text, whatever line of the
+    /// text the token is on.
+    #[test]
+    fn text_lexed_at_a_position_is_at_that_position() {
+        let at = Span {
+            line: 7,
+            col: 3,
+            origin: Some(SourceOrigin::named("lib.polydat")),
+        };
+        let tokens = lex_at("f(x,\n  y)", at).unwrap();
+        assert!(tokens.iter().all(|t| t.span == at), "{tokens:?}");
+        let refused = lex_at("x $ y", at).unwrap_err();
+        assert_eq!(
+            refused,
+            "unexpected character '$' at lib.polydat line 7, col 3"
+        );
+    }
 
     /// The comprehension after `for` ends at a closer it did not open,
     /// so a `for` inside brackets, as the printer writes an operand,

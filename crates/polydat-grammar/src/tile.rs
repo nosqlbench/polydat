@@ -10,7 +10,7 @@ use crate::PortType;
 
 use super::ast::{Expr, TileHole, TileOptions, TilePiece};
 use super::comprehension::scan;
-use super::lexer::{Span, lex};
+use super::lexer::{Span, lex_at};
 use super::parser::{for_source_from_text, parse_expression};
 
 /// Parse a tile body into pieces under `opts`, for a tile of
@@ -112,8 +112,8 @@ struct TemplateParser<'a> {
 impl TemplateParser<'_> {
     fn err(&self, msg: &str) -> String {
         format!(
-            "tile at line {}, col {}: {msg} (template offset {})",
-            self.span.line, self.span.col, self.pos
+            "tile at {}: {msg} (template offset {})",
+            self.span, self.pos
         )
     }
 
@@ -246,7 +246,7 @@ impl TemplateParser<'_> {
         if body.is_empty() {
             return Err(self.err(&format!("hole `{text}` has no expression")));
         }
-        let expr = parse_hole_expr(&body).map_err(|e| {
+        let expr = parse_hole_expr(&body, self.span).map_err(|e| {
             // `${x: integer}`: the suffix looked like a declaration but
             // is not a type keyword, so it stayed in the expression.
             if let Some(idx) = rfind_top_level(&body, ':')
@@ -333,7 +333,7 @@ impl TemplateParser<'_> {
         self.take(&self.opts.sigil.clone());
         self.take("if");
         let header = self.header_until_brace(HeaderKind::If)?;
-        let cond = parse_hole_expr(header.trim())
+        let cond = parse_hole_expr(header.trim(), self.span)
             .map_err(|e| self.err(&format!("branch condition `{}`: {e}", header.trim())))?;
         // Each arm begins in the string state at the directive, and the
         // text after the directive continues from that state.
@@ -604,7 +604,7 @@ fn header_complete(kind: HeaderKind, header: &str) -> bool {
         return false;
     }
     match kind {
-        HeaderKind::If => parse_hole_expr(h).is_ok(),
+        HeaderKind::If => parse_hole_expr(h, Span::new(0, 0)).is_ok(),
         HeaderKind::For => {
             let dangling = h.ends_with(|c: char| "<>=!+-*/%&|,(".contains(c))
                 || ["where", "order", "in", "&&", "||"]
@@ -640,8 +640,13 @@ fn split_sep(header: &str) -> (String, Option<String>) {
     (t.to_string(), None)
 }
 
-pub fn parse_hole_expr(text: &str) -> Result<Expr, String> {
-    let tokens = lex(text)?;
+/// Parse `text`, a hole's expression, a branch's condition or a
+/// projection generator's, as one expression of the tile or `for`
+/// source at `at`: every position in it is `at`, in `at`'s file
+/// ([`lex_at`]), so a refusal of the expression names the file and the
+/// line the construct is written on.
+pub fn parse_hole_expr(text: &str, at: Span) -> Result<Expr, String> {
+    let tokens = lex_at(text, at)?;
     parse_expression(tokens)
 }
 

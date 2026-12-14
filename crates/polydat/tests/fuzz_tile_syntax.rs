@@ -1355,7 +1355,8 @@ fn none_written(pieces: &[TilePiece], json: bool, mut in_string: bool) -> Vec<Ti
                 let at_value = json && !in_string;
                 let text = if at_value { "\"null\"" } else { "\"\"" };
                 TilePiece::Hole(polydat::dsl::ast::TileHole {
-                    expr: polydat::dsl::tile::parse_hole_expr(text).expect("a string literal"),
+                    expr: polydat::dsl::tile::parse_hole_expr(text, h.span)
+                        .expect("a string literal"),
                     decl_type: None,
                     format: None,
                     raw: true,

@@ -712,7 +712,9 @@ k := fold(for i in 0..3, kahan_step, kahan(0.0, 0.0), map: to_f64(_))
 /// only, and a member read there that names no member is refused as
 /// the scope refuses it. Before the fix a hole named the internal wire
 /// (`unknown wire: '__tile_t_h0'`), a body called the record an unknown
-/// wire, and its unknown member a projection of no cursor.
+/// wire, and its unknown member a projection of no cursor. A position in
+/// a hole is the tile's (`line 3, col 1`), where it was a line of the
+/// hole's text (`line 1, col 1`).
 #[test]
 fn a_record_read_whole_by_a_tile_or_a_body_is_refused_by_name() {
     let head = "input cycle: u64\nrec := date_components(cycle)\n";
@@ -721,14 +723,14 @@ fn a_record_read_whole_by_a_tile_or_a_body_is_refused_by_name() {
         (
             "tile t : text := \"${rec}\"",
             format!(
-                "tile 't': hole `rec`: line 1, col 1: `rec` is a record with members {members}, \
+                "tile 't': hole `rec`: line 3, col 1: `rec` is a record with members {members}, \
                  and a tile's hole writes one value; read one of its members, such as `rec.year`"
             ),
         ),
         (
             "tile t : text := \"@if rec { x }\"",
             format!(
-                "tile 't': hole `if rec`: line 1, col 1: `rec` is a record with members {members}, \
+                "tile 't': hole `if rec`: line 3, col 1: `rec` is a record with members {members}, \
                  and the condition of `if` is a truth, and a record has none; read one of its \
                  members, such as `rec.year`"
             ),
@@ -744,7 +746,7 @@ fn a_record_read_whole_by_a_tile_or_a_body_is_refused_by_name() {
         (
             "tile t : text := \"@for k in 1..3 { ${date_components(k)} }\"",
             format!(
-                "tile 't': projection body: hole `date_components(k)`: line 1, col 1: \
+                "tile 't': projection body: hole `date_components(k)`: line 3, col 1: \
                  `date_components(k)` is a record with members {members}, and a tile's hole writes \
                  one value; read one of its members, such as `date_components(k).year`"
             ),
@@ -752,7 +754,7 @@ fn a_record_read_whole_by_a_tile_or_a_body_is_refused_by_name() {
         (
             "tile t : text := \"@for k in 1..3 { ${rec.nope} }\"",
             format!(
-                "tile 't': projection body: hole `rec.nope`: `rec.nope` at line 1, col 1: `rec` \
+                "tile 't': projection body: hole `rec.nope`: `rec.nope` at line 3, col 1: `rec` \
                  has members {members}, and no member `nope`"
             ),
         ),

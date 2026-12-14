@@ -446,11 +446,27 @@ run holding the fields `--timing --report json` prints for a single run. A
 sweep measures and writes no rows, so it refuses `--emit`; one count runs as
 it always did.
 
-On the reference machine both outputs scale linearly with the fibers. A
-fiber runs `lfsr` at about 39 ns per cycle, so 16 fibers give 405 M
-cycles per second, and `feistel` at about 50 ns: native code reads the
-round keys `cycle_walk` derived once for its range and seed, where it
-derived them per call at 229 ns.
+Measured 2026-12-14 on a Xeon Platinum 8375C (two sockets of 32 cores,
+two threads a core) shared with other work at a load average of 5 to 9,
+release build, the default engine (native), the best of three sweeps:
+
+| fibers                      |    1 |    2 |     4 |     8 |    16 |
+|-----------------------------|-----:|-----:|------:|------:|------:|
+| `lfsr`, M cycles per second | 25.4 | 50.7 | 100.8 | 201.0 | 399.3 |
+| `feistel`, M cycles per second | 20.1 | 40.0 | 79.1 | 159.6 | 315.7 |
+
+Both outputs scale linearly with the fibers: every fiber runs `lfsr` in
+39 to 40 ns per cycle at every count, and `feistel` in 50 ns, since each
+fiber's per-cycle state is in cache lines of its own
+([engines.md](../design/engines.md) §3.5).
+Native code reads the round keys `cycle_walk` derived once for its range
+and seed, where it derived them per call at 229 ns. Restricting the
+process to one thread of each of 16 physical cores (`taskset -c 0-15`
+on this machine, whose sibling threads are 64 apart) gives the same
+table, 25.4 to 399.3 and 20.0 to 317.2, because a machine with idle
+cores spreads the fibers over them; two fibers on the two threads of
+one core (`taskset -c 0,64`) run at 94 ns per cycle each, where two on
+two cores (`taskset -c 0,1`) run at 39.
 
 The file also has a statistics mode. `lfsr_stats` and `feistel_stats` are
 records of five measures of how random each order looks: the mean jump
@@ -467,8 +483,10 @@ feistel_stats := measures(cycle_walk(_, range: n, seed: s), n, w)
 
 A run computes only the outputs it pulls, so the statistics run only when
 `--emit-outputs` names them. `--emit-outputs random,lfsr_stats,feistel_stats`
-selects every member of each record. The file's header gives the measured
-numbers and what each measure's ideal is.
+selects every member of each record. On native and pure native the two
+records' folds are one native segment (`polydat explain … engines`), which
+runs whole, so naming either record computes both. The file's header gives
+the measured numbers and what each measure's ideal is.
 
 ## Reading a comparison
 

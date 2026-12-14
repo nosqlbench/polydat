@@ -32,6 +32,7 @@ use crate::library::tile_render::{
 
 use super::ast::{Expr, ForSource, ForSourceKind, Statement, TileDef, TileOptions, TilePiece};
 use super::compile::Compiler;
+use super::lexer::Span;
 use super::records::ScalarRole;
 use super::refs::{ProjectionRef, collect_expr_refs, collect_projection_refs};
 use super::tile::render_template;
@@ -706,7 +707,8 @@ impl TileLowering {
                     self.check_predicates(&comprehension, &source.to_text())?;
                     let stream = StreamerValue::new(source.to_text(), comprehension.tree().clone())
                         .to_json();
-                    let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, None);
+                    let mut probe =
+                        |expr: &str| self.generator_type(compiler, asm, expr, source.span, None);
                     let reference = |name: &str| self.reference_type(asm, name, None);
                     let elements =
                         super::traversal::element_types(&comprehension, &mut probe, &reference)
@@ -757,13 +759,14 @@ impl TileLowering {
                             }
                             continue;
                         }
-                        let expr = super::tile::parse_hole_expr(&expr_text).map_err(|e| {
-                            format!(
-                                "{}: projection `for {}`: generator `{expr_text}`: {e}",
-                                self.shown,
-                                source.to_text()
-                            )
-                        })?;
+                        let expr =
+                            super::tile::parse_hole_expr(&expr_text, source.span).map_err(|e| {
+                                format!(
+                                    "{}: projection `for {}`: generator `{expr_text}`: {e}",
+                                    self.shown,
+                                    source.to_text()
+                                )
+                            })?;
                         let wire = self.next_name("g");
                         compiler
                             .compile_binding(asm, std::slice::from_ref(&wire), &expr)
@@ -906,17 +909,19 @@ impl TileLowering {
     /// The element type of a generator-call source. In a tile the
     /// generator is an expression over the enclosing scope, so it is
     /// typed by the same inference as a hole; the isolated probe the
-    /// `for` construct uses is the fallback when it does not parse.
+    /// `for` construct uses is the fallback when it does not parse. Every
+    /// position in the generator is `at`, the projection's.
     fn generator_type(
         &self,
         compiler: &Compiler,
         asm: &PolydatAssembler,
         expr: &str,
+        at: Span,
         ctx: Option<&BodyContext>,
     ) -> Result<PortType, String> {
-        match super::tile::parse_hole_expr(expr) {
+        match super::tile::parse_hole_expr(expr, at) {
             Ok(e) => Ok(self.infer_type(compiler, asm, &e, ctx)),
-            Err(_) => compiler.probe_element_type(expr),
+            Err(_) => compiler.probe_element_type(expr, at),
         }
     }
 
@@ -1374,7 +1379,8 @@ impl TileLowering {
             .extend(super::traversal::warning_events(source, &warnings));
         self.check_bounded(&comprehension, &source.to_text())?;
         self.check_predicates(&comprehension, &source.to_text())?;
-        let mut probe = |expr: &str| self.generator_type(compiler, asm, expr, Some(&*ctx));
+        let mut probe =
+            |expr: &str| self.generator_type(compiler, asm, expr, source.span, Some(&*ctx));
         let reference = |name: &str| self.reference_type(asm, name, Some(&*ctx));
         let nested_elements =
             super::traversal::element_types(&comprehension, &mut probe, &reference)
@@ -1396,7 +1402,7 @@ impl TileLowering {
             self.cascade_ref(asm, projection.wire(), ctx);
         }
         for clause in generator_clauses(&comprehension) {
-            if let Ok(expr) = super::tile::parse_hole_expr(&clause.expr) {
+            if let Ok(expr) = super::tile::parse_hole_expr(&clause.expr, source.span) {
                 let mut refs = BTreeSet::new();
                 collect_expr_refs(&expr, &mut refs);
                 for r in refs {
@@ -1645,7 +1651,7 @@ fn collect_piece_refs(
                 if let Ok(c) = super::traversal::resolve_source(source, producers) {
                     out.extend(c.source_projections().iter().map(ProjectionRef::wire));
                     for clause in generator_clauses(&c) {
-                        if let Ok(expr) = super::tile::parse_hole_expr(&clause.expr) {
+                        if let Ok(expr) = super::tile::parse_hole_expr(&clause.expr, source.span) {
                             collect_expr_refs(&expr, out);
                         }
                     }

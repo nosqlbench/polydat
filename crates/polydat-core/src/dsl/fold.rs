@@ -428,7 +428,7 @@ impl Compiler {
         fold_bounded(comprehension.tree(), &source.to_text(), &refuse)?;
         let elements = {
             let lookup = |n: &str| type_of(asm, n);
-            let mut probe = |expr: &str| self.probe_element_type_in(expr, &lookup);
+            let mut probe = |expr: &str| self.probe_element_type_in(expr, &lookup, source.span);
             let reference = |n: &str| lookup(n).and_then(super::traversal::reference_element);
             super::traversal::element_types(comprehension.tree(), &mut probe, &reference)
                 .map_err(|e| refuse(format!("its source `for {}`: {e}", source.to_text())))?

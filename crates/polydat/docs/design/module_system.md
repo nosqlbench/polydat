@@ -397,6 +397,18 @@ in its file. A run-time failure of a node of such a body names the node
 the same way (engines.md §3.4): `` `assert_in_range(…)` at chk.polydat
 line 3, col 14, in `chk` called at line 2, col 6 ``.
 
+Text the compiler reads a second time out of a construct has no lines
+of its own in the file: a tile's hole, branch condition and projection
+generator, a string's `{…}` placeholder, and a `for` source's generator,
+which a probe program types. Every position in such text is the
+construct's, in the construct's file (`lexer::lex_at`): the tile's, the
+string's or the source's. A refusal of a library file's tile hole names
+the file and the tile's line, as any position of the body does:
+
+```text
+  tile o := "n=${hash_range(v, [1, 2])}"   # line 3 of holed.polydat, in the body of `holed(v: u64) -> (o: str)`, called as `b := holed(v: cycle)` on line 2 of the program: in `holed` called at line 2, col 6: a nested tile: hole `hash_range(cycle, [1, 2])`: holed.polydat line 3, col 3: hash_range: max expects u64, got a list
+```
+
 ```text
 m := mean_of(for i in 0..4, map: f)   # with `f(i: u64, j: u64) -> (o: f64)`: in `mean_of` called at line …, col 6: reducers.polydat line 170, col 10: `fold`: its map `f` has 2 open parameters, and the source's tuples have 1 element (`i`); the map takes the tuple's elements, one per open parameter (comprehension_forms.md §9.5.5)
 ```

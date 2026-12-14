@@ -198,8 +198,6 @@ fn library_directory_files_are_parsed_once_and_reread_when_modified() {
 /// engine and provenance mode.
 #[test]
 fn a_library_body_refusal_names_each_position_in_its_own_file() {
-    use polydat::dsl::compile::compile;
-    use polydat::{Engine, JitMode, Provenance};
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_positions");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -214,6 +212,84 @@ fn a_library_body_refusal_names_each_position_in_its_own_file() {
          listed := hash_range(v, [1, 2])\n",
     )
     .unwrap();
+    let cases = [
+        (
+            "input cycle: u64\nb := bounded(v: cycle,\n    hi: cycle + 1)\n",
+            "in `bounded` called at line 2, col 6: line 3, col 9: hash_range: max takes a \
+             value fixed for the kernel's life; `(cycle + 1)` reads the input `cycle`, which \
+             changes every cycle",
+        ),
+        (
+            "input cycle: u64\nb := listed(v: cycle)\n",
+            "in `listed` called at line 2, col 6: listed.polydat line 3, col 25: hash_range: \
+             max expects u64, got a list",
+        ),
+    ];
+    refused_on_every_engine(&dir, &cases);
+}
+
+/// A position in text the compiler reads a second time, a tile's hole
+/// or a `for` source's generator, is the position of the tile or the
+/// source that holds it, in that construct's file. Through 0.15.0's
+/// first cut such a position was a line of the re-read text with no
+/// file (`line 1, col 15`, or `line 2, col 30` of the probe that types
+/// a generator), so a refusal in a library file's tile or `for` named
+/// neither the file nor the line. The same on every engine and
+/// provenance mode.
+#[test]
+fn a_library_tile_hole_or_for_source_refusal_names_the_file() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("library_reread_positions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("holed.polydat"),
+        "// a tile whose hole is refused\n\
+         holed(v: u64) -> (o: str) := {\n  tile o := \"n=${hash_range(v, [1, 2])}\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("projected.polydat"),
+        "// a tile whose projection's source is refused\n\
+         projected(v: u64) -> (o: str) := {\n\
+         \x20 tile o := \"@for k in hash_range(v, [1, 2]) { ${k} }\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("folded.polydat"),
+        "// a fold whose `for` source is refused\n\
+         folded(v: u64) -> (o: u64) := {\n\
+         \x20 o := fold(for k in hash_range(v, [1, 2]), folded_step, 0)\n}\n\
+         folded_step(acc: u64, x: u64) -> (o: u64) := { o := acc + x }\n",
+    )
+    .unwrap();
+    let cases = [
+        (
+            "input cycle: u64\nb := holed(v: cycle)\n",
+            "in `holed` called at line 2, col 6: a nested tile: hole `hash_range(cycle, [1, 2])`: \
+             holed.polydat line 3, col 3: hash_range: max expects u64, got a list",
+        ),
+        (
+            "input cycle: u64\nb := projected(v: cycle)\n",
+            "in `projected` called at line 2, col 6: a nested tile: projection \
+             `for k in hash_range(cycle, [1, 2])`: generator `hash_range(cycle, [1, 2])`: \
+             projected.polydat line 3, col 3: hash_range: max expects u64, got a list",
+        ),
+        (
+            "input cycle: u64\nb := folded(v: cycle)\n",
+            "in `folded` called at line 2, col 6: folded.polydat line 3, col 8: `fold`: its \
+             source `for k in hash_range(cycle, [1, 2])`: element 'k': cannot type generator \
+             `hash_range(cycle, [1, 2])`: folded.polydat line 3, col 13: hash_range: max \
+             expects u64, got a list",
+        ),
+    ];
+    refused_on_every_engine(&dir, &cases);
+}
+
+/// Compile each `(program, refusal)` of `cases` against the library
+/// directory `dir` on every engine and provenance mode, and check that
+/// each is refused with an error that begins with its refusal.
+fn refused_on_every_engine(dir: &std::path::Path, cases: &[(&str, &str)]) {
+    use polydat::dsl::compile::compile;
+    use polydat::{Engine, JitMode, Provenance};
     let mut engines = vec![
         Engine::Interpreter(JitMode::Off),
         Engine::Interpreter(JitMode::Auto),
@@ -232,23 +308,10 @@ fn a_library_body_refusal_names_each_position_in_its_own_file() {
             engines.push(Engine::PureNative(p));
         }
     }
-    let cases = [
-        (
-            "input cycle: u64\nb := bounded(v: cycle,\n    hi: cycle + 1)\n",
-            "in `bounded` called at line 2, col 6: line 3, col 9: hash_range: max takes a \
-             value fixed for the kernel's life; `(cycle + 1)` reads the input `cycle`, which \
-             changes every cycle",
-        ),
-        (
-            "input cycle: u64\nb := listed(v: cycle)\n",
-            "in `listed` called at line 2, col 6: listed.polydat line 3, col 25: hash_range: \
-             max expects u64, got a list",
-        ),
-    ];
     for (program, want) in cases {
         for engine in &engines {
             let options = CompileOptions::default()
-                .lib_paths(vec![dir.clone()])
+                .lib_paths(vec![dir.to_path_buf()])
                 .engine(*engine);
             match compile(program, &options) {
                 Ok(_) => panic!("{engine}: built\n{program}"),

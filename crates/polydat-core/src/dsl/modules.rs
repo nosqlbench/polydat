@@ -1477,7 +1477,7 @@ impl Compiler {
                 // The rewrite renames the wires a source references, so
                 // the text is the rewritten tree's own, not the one the
                 // module body wrote (comprehension_forms.md §8).
-                let c = self.rewrite_generators(c, prefix, module_inputs, arg_map)?;
+                let c = self.rewrite_generators(c, prefix, module_inputs, arg_map, source.span)?;
                 ForSource::comprehension(c, source.span).ok_or_else(|| {
                     format!(
                         "producer inside module '{prefix}': the rewritten comprehension \
@@ -1533,13 +1533,15 @@ impl Compiler {
 
     /// Rewrite the generator-call expressions of a comprehension against
     /// the caller's arguments, as [`Self::rewrite_module_expr`] does for
-    /// a binding.
+    /// a binding. `at` is the source's position, which every position
+    /// of a generator it reads again takes ([`super::lexer::lex_at`]).
     fn rewrite_generators(
         &self,
         c: &crate::iteration::comprehension::Comprehension,
         prefix: &str,
         module_inputs: &[String],
         arg_map: &std::collections::HashMap<String, Arg>,
+        at: crate::dsl::lexer::Span,
     ) -> Result<crate::iteration::comprehension::Comprehension, String> {
         use crate::iteration::comprehension::Comprehension as K;
         use crate::iteration::comprehension::source::Source;
@@ -1556,7 +1558,7 @@ impl Compiler {
                 // placeholder bound (`0..{n}`), reads the scope only
                 // through its placeholders, which the source's text has
                 // already renamed.
-                let parsed = match super::tile::parse_hole_expr(expr) {
+                let parsed = match super::tile::parse_hole_expr(expr, at) {
                     Ok(parsed) => parsed,
                     Err(_) if expr.contains('{') => return Ok(c.clone()),
                     Err(e) => {
@@ -1578,24 +1580,30 @@ impl Compiler {
             K::Cartesian { children } => K::Cartesian {
                 children: children
                     .iter()
-                    .map(|ch| self.rewrite_generators(ch, prefix, module_inputs, arg_map))
+                    .map(|ch| self.rewrite_generators(ch, prefix, module_inputs, arg_map, at))
                     .collect::<Result<_, _>>()?,
             },
             K::Zip { children, mode } => K::Zip {
                 children: children
                     .iter()
-                    .map(|ch| self.rewrite_generators(ch, prefix, module_inputs, arg_map))
+                    .map(|ch| self.rewrite_generators(ch, prefix, module_inputs, arg_map, at))
                     .collect::<Result<_, _>>()?,
                 mode: *mode,
             },
             K::Union { children } => K::Union {
                 children: children
                     .iter()
-                    .map(|ch| self.rewrite_generators(ch, prefix, module_inputs, arg_map))
+                    .map(|ch| self.rewrite_generators(ch, prefix, module_inputs, arg_map, at))
                     .collect::<Result<_, _>>()?,
             },
             K::Filter { child, predicate } => K::Filter {
-                child: Box::new(self.rewrite_generators(child, prefix, module_inputs, arg_map)?),
+                child: Box::new(self.rewrite_generators(
+                    child,
+                    prefix,
+                    module_inputs,
+                    arg_map,
+                    at,
+                )?),
                 predicate: predicate.clone(),
             },
             K::Order {
@@ -1604,7 +1612,13 @@ impl Compiler {
                 truncation,
                 seed,
             } => K::Order {
-                child: Box::new(self.rewrite_generators(child, prefix, module_inputs, arg_map)?),
+                child: Box::new(self.rewrite_generators(
+                    child,
+                    prefix,
+                    module_inputs,
+                    arg_map,
+                    at,
+                )?),
                 strategy: *strategy,
                 truncation: *truncation,
                 seed: *seed,
