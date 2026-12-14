@@ -942,3 +942,87 @@ fn a_body_that_does_not_compile_is_refused_in_the_programs_names() {
     );
     assert!(!got.contains("__"), "{got}");
 }
+
+/// The rounds function carries the values a round computes between its
+/// steps in registers, and keeps in the buffer only what the round's
+/// caller reads and what a helper may read (comprehension_forms.md
+/// §9.5.5, "Rounds"). A body that calls helpers between its steps (a
+/// hash and a sine), reads a value computed before a call after it,
+/// and passes an accumulator member through unchanged answers on every
+/// engine, bit for bit, what the interpreter's typed fold answers; so
+/// does a body that does not read its element.
+#[test]
+fn a_round_that_calls_helpers_between_its_steps_answers_the_typed_fold() {
+    let src = "input cycle: u64\nextern n: u64 = 4\n\
+               type Mix := {h: u64, s: f64, n: u64}\n\
+               mix(h: u64, s: f64, n: u64) -> (h: u64, s: f64, n: u64) := {\n    \
+               h := h\n    s := s\n    n := n\n}\n\
+               stir(m: Mix, i: u64) -> (m: Mix) := {\n    \
+               a := m.h + i\n    b := hash(a)\n    c := a * 3 + b % 7\n    \
+               t := sin(to_f64(i))\n    m := mix(c, m.s + t * to_f64(a % 5), m.n)\n}\n\
+               tick(acc: u64, i: u64) -> (acc: u64) := {\n    acc := acc + 2\n}\n\
+               w := fold(for i in 0..{n}, stir, mix(cycle, 0.5, cycle * 2))\n\
+               ticks := fold(for i in 0..{n}, tick, cycle)\n";
+    let names = ["w.h", "w.s", "w.n", "ticks"];
+    let cases = [(1u64, 3u64), (4, 0), (37, 5), (1000, 2)];
+    let mut typed = kernel(src, Engine::Interpreter(JitMode::Off));
+    let want: Vec<Vec<Value>> = cases
+        .iter()
+        .map(|&(n, cycle)| {
+            typed.set_input("n", Value::U64(n)).expect("n");
+            read(typed.as_mut(), cycle, &names)
+        })
+        .collect();
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        for (&(n, cycle), want) in cases.iter().zip(&want) {
+            k.set_input("n", Value::U64(n)).expect("n");
+            assert_eq!(
+                &read(k.as_mut(), cycle, &names),
+                want,
+                "{engine}, n = {n}, cycle = {cycle}"
+            );
+        }
+    }
+}
+
+/// `printf`'s compiled form reads a string, a number and a `bool`
+/// from its slots and renders into its own string entry, and any other
+/// argument as the node's body reads it, so a string accumulator built
+/// by `printf` is the same text on every engine as the hand
+/// computation: each specifier (a zero fill, hex, a precision, a width
+/// on a string) and each bare form (a `bool`, an `i64`, an `f64`).
+#[test]
+fn a_string_accumulator_built_by_printf_is_the_same_text_on_every_engine() {
+    let src = "input cycle: u64\nextern n: u64 = 4\n\
+               line(acc: str, i: u64) -> (acc: str) := {\n    \
+               acc := printf(\"{}|{:03}{:x}.{}~{:.2}{:5}\", acc, i, i * 7, i % 2 == 0, \
+               to_f64(i) / 3.0, \"ab\")\n}\n\
+               wide(acc: str, i: u64) -> (acc: str) := {\n    \
+               acc := printf(\"{}:{}:{}\", acc, to_i64(i) - 3, to_f64(i) * 0.5)\n}\n\
+               s := fold(for i in 0..{n}, line, \"x{cycle}\")\n\
+               t := fold(for i in 0..{n}, wide, \"y\")\n";
+    for engine in engines() {
+        let mut k = kernel(src, engine);
+        for (n, cycle) in [(0u64, 1u64), (1, 3), (5, 0), (40, 2)] {
+            k.set_input("n", Value::U64(n)).expect("n");
+            let s = (0..n).fold(format!("x{cycle}"), |acc, i| {
+                format!(
+                    "{acc}|{i:03}{:x}.{}~{:.2}{:>5}",
+                    i * 7,
+                    i % 2 == 0,
+                    i as f64 / 3.0,
+                    "ab"
+                )
+            });
+            let t = (0..n).fold("y".to_string(), |acc, i| {
+                format!("{acc}:{}:{:?}", i as i64 - 3, i as f64 * 0.5)
+            });
+            assert_eq!(
+                read(k.as_mut(), cycle, &["s", "t"]),
+                vec![Value::Str(s.into()), Value::Str(t.into())],
+                "{engine}, n = {n}, cycle = {cycle}"
+            );
+        }
+    }
+}

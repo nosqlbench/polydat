@@ -97,13 +97,112 @@ impl PolydatSetup for ParsedFormat {}
 /// be None so the binding doesn't shadow upstream defaults. The
 /// canonical end-to-end coverage for this lives in
 /// `tests/scope_composition.rs::const_with_unbound_interpolation_*`.
-#[crate::polydat_node(category = Formatting)]
+#[crate::polydat_node(category = Formatting, compiled_slot = printf_compiled)]
 fn printf(
     format: Const<&str>,
     #[poly_const(ParsedFormat::from_format_str, from = format)] parsed: &ParsedFormat,
     parts: &[crate::derive_support::DeclaredValue],
 ) -> String {
     parsed.render_with(parts.len(), |i| FmtArg::from(&parts[i]))
+}
+
+/// The compiled form of `printf`: each argument read from its slots as
+/// the formatter takes it, a string by reference to the bytes its pair
+/// names and a number or a `bool` from its bits, and the text rendered
+/// into the step's own string entry, whose allocation every run after
+/// the first reuses. When an argument is of any other type, every
+/// argument is read as the macro's kit reads it
+/// (`derive_support::read_poly`), by the type of its wire, and
+/// formatted as the node's body formats it; so every engine writes the
+/// same text.
+fn printf_compiled(
+    node: &Printf,
+    wire_types: &[crate::ast::PortType],
+    _engine: crate::Engine,
+) -> crate::ast::CompiledSlotKit {
+    use crate::ast::SlotShape;
+    let parsed = node.parsed.clone();
+    // Each argument's first slot and its wire's type.
+    let mut at = 0usize;
+    let parts: Vec<(usize, crate::ast::PortType)> = wire_types
+        .iter()
+        .map(|&ty| {
+            let first = at;
+            at += ty.slot_width();
+            (first, ty)
+        })
+        .collect();
+    let direct = parts.iter().all(|&(_, ty)| {
+        use crate::ast::PortType;
+        matches!(
+            ty,
+            PortType::U64 | PortType::F64 | PortType::Bool | PortType::Str
+        )
+    });
+    crate::ast::CompiledSlotKit::new(
+        vec![crate::ast::ScratchElem::Str],
+        move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [crate::ast::ScratchBuf]| {
+            let mut text = Utf8Sink(scratch[0].str_bytes_mut());
+            text.0.clear();
+            if direct {
+                let arg = |i: usize| {
+                    let (first, ty) = parts[i];
+                    slot_arg(ty, &inputs[first..]).expect("an argument read from its slots")
+                };
+                parsed.render_into(parts.len(), arg, &mut text);
+            } else {
+                let values: Vec<crate::derive_support::DeclaredValue> = parts
+                    .iter()
+                    .map(|&(first, ty)| {
+                        crate::derive_support::DeclaredValue::new(
+                            crate::derive_support::read_poly(ty, &inputs[first..]),
+                            ty,
+                        )
+                    })
+                    .collect();
+                parsed.render_into(parts.len(), |i| FmtArg::from(&values[i]), &mut text);
+            }
+            let (ptr, len) = scratch[0].ptr_len();
+            outputs[0] = ptr;
+            outputs[1] = len;
+        },
+    )
+}
+
+/// An argument of `printf`'s compiled form read from `slots`, its
+/// wire's slots, by the wire's type `ty`: what [`FmtArg::from`] makes
+/// of the value the macro's kit would decode there, for a `u64`, an
+/// `f64`, a `bool` or a `str` (the types the kit reads `direct`);
+/// `None` for any other type.
+fn slot_arg(ty: crate::ast::PortType, slots: &[u64]) -> Option<FmtArg<'_>> {
+    use crate::ast::PortType;
+    Some(match ty {
+        PortType::U64 => FmtArg::U64(slots[0]),
+        PortType::F64 => FmtArg::F64(f64::from_bits(slots[0])),
+        PortType::Bool => FmtArg::Bool(slots[0] != 0),
+        // SAFETY: the pair was published by the producing step into
+        // storage with a proven owner (its own scratch, an extern's
+        // stored value, an interned constant), which keeps it alive and
+        // unchanged until that producer runs again, after this step
+        // (axioms S3, S4).
+        PortType::Str => match unsafe { crate::compile::marshal::arg_ref(ty, slots) } {
+            crate::ast::ValueRef::Str(s) => FmtArg::Str(s),
+            _ => unreachable!("a str wire's slots are a string's pair"),
+        },
+        _ => return None,
+    })
+}
+
+/// A string entry's bytes as a text sink: what `printf`'s compiled form
+/// renders into. Only `str`s are written, so the bytes stay UTF-8.
+struct Utf8Sink<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for Utf8Sink<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
 }
 
 /// One argument to a format, as the formatter needs it: a scalar by
@@ -208,10 +307,47 @@ impl ParsedFormat {
                             spec.index,
                         );
                     }
-                    let _ = out.write_str(&format_arg(&arg(spec.index), spec));
+                    let _ = write_arg(&arg(spec.index), spec, out);
                 }
             }
         }
+    }
+}
+
+/// Write `arg` as `spec` formats it into `out`: what [`format_arg`]
+/// answers, with no string of its own where no width pads it.
+fn write_arg<W: std::fmt::Write>(
+    arg: &FmtArg<'_>,
+    spec: &FormatSpec,
+    out: &mut W,
+) -> std::fmt::Result {
+    if spec.width.is_some() {
+        return out.write_str(&format_arg(arg, spec));
+    }
+    match arg {
+        FmtArg::U64(v) => match spec.conversion {
+            'x' => write!(out, "{v:x}"),
+            'X' => write!(out, "{v:X}"),
+            'b' => write!(out, "{v:b}"),
+            'o' => write!(out, "{v:o}"),
+            _ => write!(out, "{v}"),
+        },
+        FmtArg::F64(v) => write_f64(*v, spec, out),
+        FmtArg::Narrow { exact, text } => match spec.precision {
+            Some(_) => write_f64(*exact, spec, out),
+            None => out.write_str(text),
+        },
+        FmtArg::Bool(v) => write!(out, "{v}"),
+        FmtArg::Str(v) => out.write_str(v),
+        FmtArg::Value(val) => out.write_str(&val.to_display_string()),
+    }
+}
+
+/// [`format_f64`] with no width, written into `out`.
+fn write_f64<W: std::fmt::Write>(v: f64, spec: &FormatSpec, out: &mut W) -> std::fmt::Result {
+    match spec.precision {
+        Some(prec) => write!(out, "{v:.prec$}"),
+        None => write!(out, "{v:?}"),
     }
 }
 

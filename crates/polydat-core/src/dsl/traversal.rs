@@ -123,39 +123,44 @@ impl BodySource {
         &self,
         engine: crate::Engine,
     ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
-        self.program_built(engine, false)
+        self.program_built(engine, None)
     }
 
     /// The body's program on `engine` built to run as rounds over its
     /// slots, as a `fold` runs its body (comprehension_forms.md
     /// §9.5.5): the program [`Self::program_on`] builds, whose raw pure
     /// native kernel also holds a function that runs every unit of a
-    /// run as one. Compiled on the first call for that engine, and
-    /// folded once with every other program of the body.
+    /// run as one, and keeps in its slots of a round only what the
+    /// round reads after it, `reads`, the body's outputs the fold takes
+    /// as its accumulator. Compiled on the first call for that engine,
+    /// and folded once with every other program of the body; a body is
+    /// one fold's, so every call names the same `reads`.
     pub(crate) fn rounds_program_on(
         &self,
         engine: crate::Engine,
+        reads: &[String],
     ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
-        self.program_built(engine, true)
+        self.program_built(engine, Some(reads))
     }
 
-    /// The body's program on `engine`, built for rounds or not, on the
-    /// first call and shared after.
+    /// The body's program on `engine`, built for rounds that read
+    /// `rounds` or not for rounds, on the first call and shared after.
     fn program_built(
         &self,
         engine: crate::Engine,
-        rounds: bool,
+        rounds: Option<&[String]>,
     ) -> Result<Arc<dyn crate::kernel::KernelProgram>, crate::KernelError> {
+        let key = (engine, rounds.is_some());
         let mut programs = self
             .programs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(program) = programs.get(&(engine, rounds)) {
+        if let Some(program) = programs.get(&key) {
             return Ok(program.clone());
         }
         let program =
             super::compile::Compiler::compile_body_on(self, engine, rounds)?.into_program();
-        programs.insert((engine, rounds), program.clone());
+        programs.insert(key, program.clone());
         Ok(program)
     }
 

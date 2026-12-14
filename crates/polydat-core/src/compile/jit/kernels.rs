@@ -203,7 +203,9 @@ pub(super) struct JitCore {
     pub(super) entry: super::codegen::NativeDispatchFn,
     /// For a raw program built to run as rounds, the same code with
     /// every step a run runs in one straight function, which a round
-    /// enters once ([`JitKernelRaw::as_slot_rounds`]).
+    /// enters once ([`JitKernelRaw::as_slot_rounds`]), and which leaves
+    /// in the buffer only the outputs the rounds read
+    /// (`codegen::forward_round_slots`).
     pub(super) rounds_entry: Option<super::codegen::NativeFn>,
     /// Each output by index, as the host names it: its slot and type,
     /// filled on the first pull by index so a pull does not look an
@@ -875,7 +877,10 @@ impl JitCore {
     /// Run the rounds of one range through `entry`, the program's
     /// rounds function
     /// ([`SlotRounds::range_rounds`](crate::kernel::SlotRounds::range_rounds)):
-    /// where the code left at a step's `None`, the round's number.
+    /// where the code left at a step's `None`, the round's number. The
+    /// slots a round writes and copies are checked to be in the buffer
+    /// once, before the first round, and written through the buffer's
+    /// pointer per round.
     ///
     /// # Safety
     ///
@@ -893,19 +898,30 @@ impl JitCore {
         for &(member, _, to) in carry {
             self.buffer[to] = out[member];
         }
+        // Every slot a round writes or copies is in the buffer, checked
+        // once here rather than per round.
+        let len = self.buffer.len();
+        assert!(
+            carry.iter().all(|&(_, from, to)| from < len && to < len)
+                && range.element.is_none_or(|slot| slot < len),
+            "a round's slot outside the buffer"
+        );
+        let buffer = self.buffer.as_mut_ptr();
+        let scratch = self.scratch.as_mut_ptr();
         for round in 0..range.count {
             if round > 0 {
                 for &(_, from, to) in carry {
-                    self.buffer[to] = self.buffer[from];
+                    // SAFETY: both are in the buffer (above).
+                    unsafe { *buffer.add(to) = *buffer.add(from) };
                 }
             }
             if let Some(slot) = range.element {
-                self.buffer[slot] = value;
+                // SAFETY: in the buffer (above).
+                unsafe { *buffer.add(slot) = value };
             }
             value = value.wrapping_add(range.step);
-            let buffer = self.buffer.as_mut_ptr();
             // SAFETY: as for `run_rounds`.
-            if unsafe { (entry)(buffer, buffer, self.scratch.as_mut_ptr()) } != 0 {
+            if unsafe { (entry)(buffer, buffer, scratch) } != 0 {
                 // What the body reads of the accumulator, as the round
                 // that left read it.
                 for &(member, _, to) in carry {

@@ -2445,6 +2445,17 @@ impl ScratchBuf {
         }
     }
 
+    /// The bytes of the string this entry holds, for a producer that
+    /// writes its text in place, reusing the entry's allocation; it
+    /// writes UTF-8 only. The entry must be a `Str` entry.
+    #[inline]
+    pub(crate) fn str_bytes_mut(&mut self) -> &mut Vec<u8> {
+        match self {
+            ScratchBuf::Str(v) => v,
+            other => panic!("scratch entry holds {other:?}, not a string"),
+        }
+    }
+
     /// Replace the byte string this entry holds, reusing its
     /// allocation. The entry must be a `Bytes` entry.
     #[inline]

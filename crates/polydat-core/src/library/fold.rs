@@ -30,10 +30,13 @@
 //! slots, every step runs, and the new accumulator's bits are read
 //! back, with no `Value` made and nothing looked up. Native and pure
 //! native run the body's pure native program, whose rounds enter one
-//! straight function per tuple; the closure tier runs its raw closure
-//! program. A tuple a round cannot carry (a `None` the body meets, an
+//! straight function per tuple, which carries the values between its
+//! steps in registers and stores only the accumulator's outputs; the
+//! closure tier runs its raw closure program. A tuple a round cannot carry (a `None` the body meets, an
 //! element not of its one-slot type) and every tuple after it is
 //! folded over typed values as above, so every engine answers alike.
+//! A typed fold over one integer range makes each tuple's value from
+//! its position (`IndexedTuples::range_values`).
 //!
 //! The node's kit carries an accumulator of any type: a by-reference
 //! member (a string, a list) is written into a scratch entry of the
@@ -248,16 +251,18 @@ impl FoldProgram {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let program = rounds
             .entry(on)
-            .or_insert_with(|| match self.body.rounds_program_on(on) {
-                Ok(program) => Some(program),
-                Err(e) => {
-                    crate::library::support::audit::debug(&format!(
-                        "{}: the body is not run as rounds on {on}: {e}",
-                        self.label
-                    ));
-                    None
-                }
-            })
+            .or_insert_with(
+                || match self.body.rounds_program_on(on, &self.acc_outputs) {
+                    Ok(program) => Some(program),
+                    Err(e) => {
+                        crate::library::support::audit::debug(&format!(
+                            "{}: the body is not run as rounds on {on}: {e}",
+                            self.label
+                        ));
+                        None
+                    }
+                },
+            )
             .clone()?;
         Some((program, on))
     }
@@ -433,14 +438,30 @@ impl FoldProgram {
         let (acc_in, rest) = rest.split_at(self.acc_len());
         let acc_out = &rest[self.cascade.len()..];
         let initializes = Self::initializes(kernel);
+        // One range's values, one element: each tuple's value made from
+        // its position, with no buffer and no walk of the comprehension.
+        let range = match (self.elements.as_slice(), elements) {
+            ([name], &[index]) => tuples.range_values().map(|range| (name, index, range)),
+            _ => None,
+        };
         let mut values: Vec<Value> = Vec::with_capacity(self.elements.len());
         for position in from..tuples.len() {
-            tuples.values_at(position, &mut values);
-            for ((name, index), value) in self.elements.iter().zip(elements).zip(values.drain(..)) {
+            if let Some((name, index, range)) = &range {
                 if let Some(i) = *index {
                     kernel
-                        .set_input_at(SEAL, i, value)
+                        .set_input_at(SEAL, i, range.at(position))
                         .unwrap_or_else(|e| self.refused(name, e));
+                }
+            } else {
+                tuples.values_at(position, &mut values);
+                for ((name, index), value) in
+                    self.elements.iter().zip(elements).zip(values.drain(..))
+                {
+                    if let Some(i) = *index {
+                        kernel
+                            .set_input_at(SEAL, i, value)
+                            .unwrap_or_else(|e| self.refused(name, e));
+                    }
                 }
             }
             for ((name, index), value) in self.acc_inputs.iter().zip(acc_in).zip(&*out) {

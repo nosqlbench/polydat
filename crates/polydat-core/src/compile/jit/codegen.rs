@@ -2609,7 +2609,7 @@ pub fn compile_jit_raw(
         Vec::new(),
         alone,
         constant,
-        false,
+        None,
     )
 }
 
@@ -2756,7 +2756,9 @@ fn unit_dependents(
 /// kernel keeps of it only what a write clears on this mode, the side
 /// channels (`alone`). A step `constant` marks is compile-constant: it
 /// is a unit of its own that no run list holds, since the build folds
-/// it and seeds its slots (`JitCore::fold_constants`).
+/// it and seeds its slots (`JitCore::fold_constants`). With `rounds`,
+/// the program also holds a rounds function ([`RoundsFunction`]) that
+/// keeps in the buffer the outputs `rounds` names, those a round reads.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_jit_raw_with(
     coord_count: usize,
@@ -2770,7 +2772,7 @@ pub(crate) fn compile_jit_raw_with(
     volatile: Vec<usize>,
     alone: Vec<bool>,
     constant: Vec<bool>,
-    rounds: bool,
+    rounds: Option<&[String]>,
 ) -> Result<JitKernelRaw, String> {
     // The dispatched entry, as push-pull has: raw differs in what a
     // write dirties (every unit, a new round) and not in how a pull runs.
@@ -2795,9 +2797,18 @@ pub(crate) fn compile_jit_raw_with(
         let op = &steps[i].0;
         op.says_none() && !op.leaves_on_none()
     });
-    let mut functions: Vec<JitFunctionSpec> = vec![(&steps, Some(&emitted), false)];
-    if rounds && !kit_none {
-        functions.push((&steps, Some(&merged), true));
+    let kept: Vec<usize> = rounds
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| output_map.get(name).copied())
+        .collect();
+    let mut functions: Vec<JitFunctionSpec> = vec![(&steps, Some(&emitted), None)];
+    if rounds.is_some() && !kit_none {
+        let rounds = RoundsFunction {
+            kept: &kept,
+            slots: total_slots,
+        };
+        functions.push((&steps, Some(&merged), Some(rounds)));
     }
     let (entries, code) = compile_jit_module(&functions, Some(total_slots))?;
     let entry = entries[0].1;
@@ -2942,13 +2953,28 @@ type JitCompiled = (NativeFn, NativeDispatchFn, super::kernels::JitCode);
 type JitEntry = (NativeFn, NativeDispatchFn, bool);
 
 /// The steps of one function to compile; for the dispatched form, its
-/// units; and whether those units are instead run straight, in order,
-/// as a [`NativeFn`] runs every step (a raw program's rounds entry).
+/// units; and, for a raw program's rounds entry, the slots its rounds
+/// read back ([`RoundsFunction`]), whose units the function runs
+/// straight, in order, as a [`NativeFn`] runs every step.
 type JitFunctionSpec<'a> = (
     &'a [(JitOp, Vec<usize>, Vec<usize>)],
     Option<&'a [Vec<usize>]>,
-    bool,
+    Option<RoundsFunction<'a>>,
 );
+
+/// What a raw program's rounds function
+/// ([`JitKernelRaw::as_slot_rounds`](super::kernels::JitKernelRaw))
+/// keeps in the buffer: `kept`, the slots a round's caller reads after
+/// it, each output's first slot (the whole of a one-slot output, the
+/// only kind a round reads), of a buffer of `slots` slots. A value
+/// the function computes into any other slot lives only in a register
+/// from the step that computes it to the last step that reads it
+/// ([`forward_round_slots`]).
+#[derive(Clone, Copy)]
+struct RoundsFunction<'a> {
+    kept: &'a [usize],
+    slots: usize,
+}
 
 /// Core JIT compilation of one function. With `dispatch`, the function
 /// takes a list of the given units to run; without, it runs every step
@@ -2958,7 +2984,7 @@ fn compile_jit_impl(
     dispatch: Option<&[Vec<usize>]>,
     tracker: Option<usize>,
 ) -> Result<JitCompiled, String> {
-    let (entries, code) = compile_jit_module(&[(steps, dispatch, false)], tracker)?;
+    let (entries, code) = compile_jit_module(&[(steps, dispatch, None)], tracker)?;
     let (straight_fn, dispatch_fn, _) = entries[0];
     Ok((straight_fn, dispatch_fn, code))
 }
@@ -2973,7 +2999,7 @@ pub(crate) fn compile_jit_entries(
     batches: &[&[JitStep]],
     tracker: Option<usize>,
 ) -> Result<(Vec<(NativeFn, bool)>, super::kernels::JitCode), String> {
-    let specs: Vec<JitFunctionSpec> = batches.iter().map(|&b| (b, None, false)).collect();
+    let specs: Vec<JitFunctionSpec> = batches.iter().map(|&b| (b, None, None)).collect();
     let (entries, code) = compile_jit_module(&specs, tracker)?;
     Ok((
         entries
@@ -3496,7 +3522,8 @@ fn compile_jit_module(
     // together, so a kernel that runs many of them per cycle does not
     // walk a code region per function.
     let mut defined: Vec<(cranelift_module::FuncId, bool)> = Vec::with_capacity(functions.len());
-    for (function_idx, &(steps, dispatch, straight)) in functions.iter().enumerate() {
+    for (function_idx, &(steps, dispatch, rounds)) in functions.iter().enumerate() {
+        let straight = rounds.is_some();
         // Straight: fn(coords: *const u64, buffer: *mut u64, scratch: *mut ScratchBuf)
         // Dispatched: fn(coords, buffer, scratch, units: *const u32, count: u64,
         // clean: *mut u8)
@@ -5246,6 +5273,9 @@ fn compile_jit_module(
             }
             builder.finalize();
         }
+        if let Some(rounds) = rounds {
+            forward_round_slots(&mut ctx.func, rounds);
+        }
         // Code that calls nothing cannot fail: no helper, no longjmp, no
         // panic. The kernel that runs it skips the catch.
         let fallible = ctx.func.layout.blocks().any(|block| {
@@ -5649,6 +5679,250 @@ fn load_slot(builder: &mut FunctionBuilder, buffer_ptr: ir::Value, slot: usize) 
         .load(types::I64, ir::MemFlags::trusted(), buffer_ptr, offset)
 }
 
+/// How one instruction of a rounds function touches the slot buffer
+/// ([`forward_round_slots`]).
+#[derive(Clone, Copy)]
+enum SlotAccess {
+    /// Nothing of the buffer.
+    None,
+    /// A load of one whole slot, as [`load_slot`] makes, and its result.
+    Load(usize, ir::Value),
+    /// A store of one whole slot, as [`store_slot`] makes, and the value.
+    Store(usize, ir::Value),
+    /// A read of memory that may be any slot: a helper's call, or a load
+    /// of another width or through another address.
+    Unknown,
+    /// A write of memory that may be any slot, and reads nothing.
+    UnknownStore,
+}
+
+/// What `inst` does to the slot buffer `buffer`, given `scratch`, the
+/// scratch pointer, which never points into it.
+fn slot_access(
+    func: &ir::Function,
+    inst: ir::Inst,
+    buffer: ir::Value,
+    scratch: ir::Value,
+) -> SlotAccess {
+    let dfg = &func.dfg;
+    let slot_at = |base: ir::Value, offset: ir::immediates::Offset32| {
+        let offset = i64::from(offset);
+        (dfg.resolve_aliases(base) == buffer && offset >= 0 && offset % 8 == 0)
+            .then_some((offset / 8) as usize)
+    };
+    let elsewhere = |base: ir::Value| dfg.resolve_aliases(base) == scratch;
+    match dfg.insts[inst] {
+        ir::InstructionData::Load {
+            opcode: ir::Opcode::Load,
+            arg,
+            offset,
+            ..
+        } => {
+            let result = dfg.first_result(inst);
+            match slot_at(arg, offset) {
+                Some(slot) if dfg.value_type(result) == types::I64 => {
+                    SlotAccess::Load(slot, result)
+                }
+                _ if elsewhere(arg) => SlotAccess::None,
+                _ => SlotAccess::Unknown,
+            }
+        }
+        ir::InstructionData::Store {
+            opcode: ir::Opcode::Store,
+            args: [value, addr],
+            offset,
+            ..
+        } => match slot_at(addr, offset) {
+            Some(slot) if dfg.value_type(value) == types::I64 => SlotAccess::Store(slot, value),
+            _ if elsewhere(addr) => SlotAccess::None,
+            _ => SlotAccess::UnknownStore,
+        },
+        _ => {
+            let opcode = dfg.insts[inst].opcode();
+            if opcode.is_call() || opcode.can_load() {
+                SlotAccess::Unknown
+            } else if opcode.can_store() {
+                SlotAccess::UnknownStore
+            } else {
+                SlotAccess::None
+            }
+        }
+    }
+}
+
+/// Carry the values a rounds function computes between its steps in
+/// registers ([`RoundsFunction`]): every step's code stores its result
+/// in the step's output slot and loads its inputs from theirs, and of a
+/// round only the inputs, written before it, and `kept`, read after it,
+/// are of use in the buffer.
+///
+/// - **Forwarding.** A load of a slot whose value the code already holds,
+///   from a store or a load before it in the same block or in the one
+///   block that leads to it, is that value. A helper's call, or a write
+///   of memory the pass does not place, forgets every value held.
+/// - **Dead stores.** A store is removed when nothing reads its slot
+///   after it: no load the forwarding left, before the function ends or
+///   a later store replaces it. At a return the buffer must hold `kept`
+///   and every slot the code still loads anywhere (a value a round reads
+///   from the round before it); a helper's call, or a read the pass
+///   does not place, may read any slot.
+///
+/// The function runs every step as before, over the same values in the
+/// same order, so its results are the same bits; only buffer traffic of
+/// slots no one reads goes. A failing round is run again through the
+/// program's dispatched function, which recomputes every slot from the
+/// inputs, and the kernel marks every unit stale after rounds, so no
+/// slot the pass leaves unwritten is ever read as a result.
+fn forward_round_slots(func: &mut ir::Function, rounds: RoundsFunction<'_>) {
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let (buffer, scratch) = (
+        func.dfg.block_params(entry)[1],
+        func.dfg.block_params(entry)[2],
+    );
+    let blocks: Vec<ir::Block> = func.layout.blocks().collect();
+    let cfg = ControlFlowGraph::with_function(func);
+    // Forwarding, block by block in layout order.
+    let mut ends: HashMap<ir::Block, HashMap<usize, ir::Value>> = HashMap::new();
+    for &block in &blocks {
+        let mut preds = cfg.pred_iter(block).map(|p| p.block);
+        let mut held = match (preds.next(), preds.next()) {
+            (Some(pred), None) => ends.get(&pred).cloned().unwrap_or_default(),
+            _ => HashMap::new(),
+        };
+        let insts: Vec<ir::Inst> = func.layout.block_insts(block).collect();
+        for inst in insts {
+            match slot_access(func, inst, buffer, scratch) {
+                SlotAccess::Load(slot, result) => match held.get(&slot) {
+                    Some(&value) => {
+                        func.layout.remove_inst(inst);
+                        func.dfg.clear_results(inst);
+                        func.dfg.change_to_alias(result, value);
+                    }
+                    None => {
+                        held.insert(slot, result);
+                    }
+                },
+                SlotAccess::Store(slot, value) => {
+                    held.insert(slot, value);
+                }
+                SlotAccess::Unknown | SlotAccess::UnknownStore => held.clear(),
+                SlotAccess::None => {}
+            }
+        }
+        ends.insert(block, held);
+    }
+    // A forwarded value read as the type it was stored from: a float a
+    // step stored as its bits and the next reads as a float is the float
+    // itself, not two moves between register files.
+    for &block in &blocks {
+        let insts: Vec<ir::Inst> = func.layout.block_insts(block).collect();
+        for inst in insts {
+            if func.dfg.insts[inst].opcode() != ir::Opcode::Bitcast {
+                continue;
+            }
+            let result = func.dfg.first_result(inst);
+            let arg = func.dfg.resolve_aliases(func.dfg.inst_args(inst)[0]);
+            let ir::ValueDef::Result(from, _) = func.dfg.value_def(arg) else {
+                continue;
+            };
+            if func.dfg.insts[from].opcode() != ir::Opcode::Bitcast {
+                continue;
+            }
+            let original = func.dfg.resolve_aliases(func.dfg.inst_args(from)[0]);
+            let ty = func.dfg.value_type(result);
+            if ty.is_vector() || func.dfg.value_type(original) != ty {
+                continue;
+            }
+            func.layout.remove_inst(inst);
+            func.dfg.clear_results(inst);
+            func.dfg.change_to_alias(result, original);
+        }
+    }
+    // What the buffer must hold at a return: `kept`, and every slot a
+    // load the forwarding left reads.
+    let width = rounds.slots + 1;
+    let mut at_return = vec![false; width];
+    let mark = |live: &mut [bool], slot: usize| match live.get_mut(slot) {
+        Some(l) => *l = true,
+        None => live.iter_mut().for_each(|l| *l = true),
+    };
+    for &slot in rounds.kept {
+        mark(&mut at_return, slot);
+    }
+    for &block in &blocks {
+        for inst in func.layout.block_insts(block) {
+            if let SlotAccess::Load(slot, _) = slot_access(func, inst, buffer, scratch) {
+                mark(&mut at_return, slot);
+            }
+        }
+    }
+    // The slots read after each instruction, block by block from the
+    // end, to a fixed point; then the stores nothing reads.
+    let mut live_in: HashMap<ir::Block, Vec<bool>> = HashMap::new();
+    let mut dead: Vec<ir::Inst> = Vec::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        dead.clear();
+        for &block in blocks.iter().rev() {
+            let mut live = vec![false; width];
+            let mut any_succ = false;
+            for succ in cfg.succ_iter(block) {
+                any_succ = true;
+                if let Some(theirs) = live_in.get(&succ) {
+                    live.iter_mut().zip(theirs).for_each(|(l, &t)| *l |= t);
+                }
+            }
+            if !any_succ {
+                live.copy_from_slice(&at_return);
+            }
+            let insts: Vec<ir::Inst> = func.layout.block_insts(block).collect();
+            for &inst in insts.iter().rev() {
+                match slot_access(func, inst, buffer, scratch) {
+                    SlotAccess::Store(slot, _) => match live.get_mut(slot) {
+                        Some(l) if !*l => dead.push(inst),
+                        Some(l) => *l = false,
+                        None => {}
+                    },
+                    SlotAccess::Load(slot, _) => mark(&mut live, slot),
+                    SlotAccess::Unknown => live.iter_mut().for_each(|l| *l = true),
+                    SlotAccess::UnknownStore | SlotAccess::None => {}
+                }
+            }
+            if live_in.get(&block) != Some(&live) {
+                live_in.insert(block, live);
+                changed = true;
+            }
+        }
+    }
+    for inst in dead {
+        func.layout.remove_inst(inst);
+    }
+    // A load of a slot whose value nothing uses any more, its readers
+    // forwarded and the stores of it gone.
+    let mut used: std::collections::HashSet<ir::Value> = std::collections::HashSet::new();
+    for &block in &blocks {
+        for inst in func.layout.block_insts(block) {
+            for v in func.dfg.inst_values(inst) {
+                used.insert(func.dfg.resolve_aliases(v));
+            }
+        }
+    }
+    for &block in &blocks {
+        let insts: Vec<ir::Inst> = func.layout.block_insts(block).collect();
+        for inst in insts {
+            if let SlotAccess::Load(_, result) = slot_access(func, inst, buffer, scratch)
+                && !used.contains(&result)
+            {
+                func.layout.remove_inst(inst);
+            }
+        }
+    }
+}
+
 /// Store a u64 to buffer[slot].
 fn store_slot(
     builder: &mut FunctionBuilder,
@@ -5862,7 +6136,7 @@ mod tests {
                 Vec::new(),
                 vec![false, false],
                 vec![constant, false],
-                false,
+                None,
             )
             .unwrap()
         };
@@ -6481,5 +6755,129 @@ mod tests {
             unit_counts(&shape.replace("MODE", "extern mode: u64 = 3")),
             (2, 2)
         );
+    }
+
+    /// A rounds function built by `body` over the buffer pointer, the
+    /// way [`compile_jit_module`] builds one: three pointer parameters
+    /// and a return of `0`.
+    fn rounds_ir(body: impl FnOnce(&mut FunctionBuilder, ir::Value)) -> ir::Function {
+        let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+        for _ in 0..3 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = ir::Function::with_name_signature(ir::UserFuncName::default(), sig);
+        let mut fctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut fctx);
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        let buffer = builder.block_params(block)[1];
+        body(&mut builder, buffer);
+        let done = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[done]);
+        builder.finalize();
+        func
+    }
+
+    /// The slots `func` still loads and stores, in order.
+    fn slot_traffic(func: &ir::Function) -> (Vec<usize>, Vec<usize>) {
+        let entry = func.layout.entry_block().expect("an entry block");
+        let (buffer, scratch) = (
+            func.dfg.block_params(entry)[1],
+            func.dfg.block_params(entry)[2],
+        );
+        let (mut loads, mut stores) = (Vec::new(), Vec::new());
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                match slot_access(func, inst, buffer, scratch) {
+                    SlotAccess::Load(slot, _) => loads.push(slot),
+                    SlotAccess::Store(slot, _) => stores.push(slot),
+                    _ => {}
+                }
+            }
+        }
+        (loads, stores)
+    }
+
+    /// A call of a helper at an address, which may read and write any
+    /// slot, as the kits and string producers do.
+    fn helper_call(builder: &mut FunctionBuilder, buffer: ir::Value) {
+        let mut sig = ir::Signature::new(cranelift_codegen::isa::CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        let sig = builder.import_signature(sig);
+        let callee = builder.ins().iconst(types::I64, 0x1000);
+        builder.ins().call_indirect(sig, callee, &[buffer]);
+    }
+
+    /// A rounds function carries a value between its steps in a
+    /// register: a slot only the round's own steps read is neither
+    /// stored nor loaded again, and a slot the round's caller reads
+    /// (`kept`) is stored once, with its last value.
+    #[test]
+    fn a_rounds_function_carries_values_between_steps_in_registers() {
+        let mut func = rounds_ir(|b, buffer| {
+            let x = load_slot(b, buffer, 0);
+            store_slot(b, buffer, 5, x);
+            let y = load_slot(b, buffer, 5);
+            let z = b.ins().iadd(x, y);
+            store_slot(b, buffer, 6, z);
+            store_slot(b, buffer, 7, z);
+            let w = load_slot(b, buffer, 7);
+            let v = b.ins().imul(w, z);
+            store_slot(b, buffer, 7, v);
+        });
+        forward_round_slots(
+            &mut func,
+            RoundsFunction {
+                kept: &[7],
+                slots: 8,
+            },
+        );
+        assert_eq!(slot_traffic(&func), (vec![0], vec![7]));
+    }
+
+    /// A helper's call may read any slot and write any slot: every store
+    /// before it stays, and no value held before it is used after it.
+    #[test]
+    fn a_helper_call_keeps_the_stores_before_it_and_reloads_after_it() {
+        let mut func = rounds_ir(|b, buffer| {
+            let x = load_slot(b, buffer, 0);
+            store_slot(b, buffer, 5, x);
+            helper_call(b, buffer);
+            let y = load_slot(b, buffer, 5);
+            let z = b.ins().iadd(x, y);
+            store_slot(b, buffer, 6, z);
+        });
+        forward_round_slots(
+            &mut func,
+            RoundsFunction {
+                kept: &[6],
+                slots: 8,
+            },
+        );
+        assert_eq!(slot_traffic(&func), (vec![0, 5], vec![5, 6]));
+    }
+
+    /// A slot the function loads before it stores it reads what the
+    /// round before left there, so its store stays though no step after
+    /// it reads it.
+    #[test]
+    fn a_slot_read_from_the_round_before_keeps_its_store() {
+        let mut func = rounds_ir(|b, buffer| {
+            let x = load_slot(b, buffer, 3);
+            let y = b.ins().iadd_imm(x, 1);
+            store_slot(b, buffer, 3, y);
+            store_slot(b, buffer, 4, y);
+        });
+        forward_round_slots(
+            &mut func,
+            RoundsFunction {
+                kept: &[],
+                slots: 8,
+            },
+        );
+        assert_eq!(slot_traffic(&func), (vec![3], vec![3]));
     }
 }

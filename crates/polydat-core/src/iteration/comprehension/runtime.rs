@@ -419,11 +419,28 @@ impl IndexedTuples {
     /// 64-bit arithmetic, as [`Self::carrier_bits_at`] gives it. `None`
     /// for any other comprehension.
     pub(crate) fn range_bits(&self) -> Option<(u64, u64)> {
+        self.range_values()
+            .map(|range| (range.lo as u64, range.step as u64))
+    }
+
+    /// When the tuples are one integer range's values, one element
+    /// each: the range, whose [`RangeValues::at`] is the value
+    /// [`Self::values_at`] gives at a position, with no buffer and no
+    /// walk of the comprehension per position. `None` for any other
+    /// comprehension.
+    pub(crate) fn range_values(&self) -> Option<RangeValues> {
         match &self.node {
             Indexed::Clause {
-                values: ClauseValues::Range { lo, step, .. },
+                values: ClauseValues::Range { lo, step, kind, .. },
                 ..
-            } => Some((*lo as u64, *step as u64)),
+            } => Some(RangeValues {
+                lo: *lo,
+                step: *step,
+                signed: matches!(
+                    kind,
+                    Some(crate::iteration::comprehension::source::LiteralKind::I64)
+                ),
+            }),
             _ => None,
         }
     }
@@ -504,6 +521,31 @@ enum ClauseValues {
     },
     /// Any other source's evaluated values.
     List(Vec<Value>),
+}
+
+/// The values of one integer range, as [`IndexedTuples::range_values`]
+/// gives them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RangeValues {
+    lo: i64,
+    step: i64,
+    /// An `i64` range, whose values are `i64`; a `u64` one otherwise.
+    signed: bool,
+}
+
+impl RangeValues {
+    /// The value at position `i`, below the range's length: `lo + i *
+    /// step` in wrapping 64-bit arithmetic, which is the exact value
+    /// (`eval_source::int_range_value`), of the range's kind.
+    #[inline]
+    pub(crate) fn at(&self, i: u64) -> Value {
+        let v = self.lo.wrapping_add((i as i64).wrapping_mul(self.step));
+        if self.signed {
+            Value::I64(v)
+        } else {
+            Value::U64(v as u64)
+        }
+    }
 }
 
 impl ClauseValues {
