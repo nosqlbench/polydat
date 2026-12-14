@@ -177,6 +177,8 @@ mod polydat_files_test;
 mod predicate_analyzer_soundness;
 #[path = "program_identity.rs"]
 mod program_identity;
+#[path = "range_bounds.rs"]
+mod range_bounds;
 #[path = "records.rs"]
 mod records;
 #[path = "register_coordinates.rs"]

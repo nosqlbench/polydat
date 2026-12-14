@@ -596,8 +596,9 @@ fn json_escaped(text: &str) -> String {
 }
 
 /// Whether header text so far already forms a whole directive header.
-/// A `for` header must parse as a source and not end mid-expression; an
-/// `if` header must parse as an expression.
+/// A `for` header must parse as a source and not end mid-expression or
+/// at a keyword that takes what follows it (`where`, `order`, `in`, a
+/// range's `step`); an `if` header must parse as an expression.
 fn header_complete(kind: HeaderKind, header: &str) -> bool {
     let h = header.trim();
     if h.is_empty() {
@@ -609,7 +610,10 @@ fn header_complete(kind: HeaderKind, header: &str) -> bool {
             let dangling = h.ends_with(|c: char| "<>=!+-*/%&|,(".contains(c))
                 || ["where", "order", "in", "&&", "||"]
                     .iter()
-                    .any(|kw| h.ends_with(kw));
+                    .any(|kw| h.ends_with(kw))
+                // A range's ` step` takes the step after it, a
+                // placeholder among them: `0..{n} step {s} {`.
+                || h.ends_with(" step");
             if dangling {
                 return false;
             }

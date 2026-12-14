@@ -786,7 +786,11 @@ that is a whole source and names a wire of the scope (`k in {words}`)
 is read the same way, and one that names nothing in the scope reads
 `None`. A source that is one name an earlier clause of the same product
 binds, bare or as a placeholder (`a in 1..3, b in a`), reads that
-element, as it does in a `for`. A composed name (`k in {a_{b}}`,
+element, as it does in a `for`. A range whose bounds or step read
+names, as placeholders (`k in 0..{n}`) or bare (`k in 0..n`, `j in
+k..=n step s`), reads each name the scope has as the render node's
+input, by its name at each render, and each one an earlier clause binds
+from the tuple, as a `for` does. A composed name (`k in {a_{b}}`,
 [comprehension_forms.md](comprehension_forms.md) §3.1.5) reads its
 leaves and then the wire they compose to, as a `for` does: each leaf
 that is a wire of the scope, and every wire of the scope the
@@ -803,8 +807,10 @@ declared in the body as that `const` instead, so a constant parameter in
 the body takes it: `${shuffle(i, size: n)}` under `const n := 1000`.
 Render-node inputs are bound into the body as typed values, not display
 text. A filter predicate sees the comprehension's
-elements; a `{name}` that names a wire outside it, and a composed name,
-which names one, are compile errors. (A
+elements; a `{name}` that names a wire outside it, a composed name,
+which names one, and a bare word, which is a name nothing supplies to a
+predicate ([comprehension_forms.md](comprehension_forms.md) §5 V3), are
+compile errors, under `pragma strict` or not. (A
 `for` predicate differs: a name its tuple does not bind resolves in the
 scope the traversal opens in.) A continuous source has no finite tuple set of its own; it
 projects when its order names a sampling strategy (`halton`, `sobol`,
@@ -842,6 +848,7 @@ The refusals this section states, as the compiler words them:
 ```text
 tile t := "@for k in 0.0..1.0 {${k}}"    # tile 't': projection `for k in 0.0..1.0` ranges over a continuous source, which has no finite tuple set; add `order <strategy>/<count>` (halton, sobol, lhs, or shuffle) to sample that many points
 tile t := "@for k in 1..9 where {k} > {lim} {${k}}"    # tile 't': projection `for k in 1..9 where {k} > {lim}`: predicate placeholder `{lim}` names a wire outside the comprehension; a projection's predicate sees only its elements
+tile t := "@for k in 0..4 where {k} > nosuch {${k}}"    # tile 't': projection `for k in 0..4 where {k} > nosuch`: predicate `{k} > nosuch` reads the bare word `nosuch`, a name nothing supplies; a projection's predicate sees only its elements, each read as `{k}`, and a string in a predicate is quoted, as in `"nosuch"`
 tile t := "@for [for k in 1..3, for k in ys] {${k}}"    # tile 't': projection `for [ for k in 1..3, for k in ys ]`: element 'k' is u64, the type the union's first arm gives it, and arm 2 yields i64 values, which a u64 element never takes; a `for` over this comprehension fails every activation of that arm, so give the arms one element type
 ```
 

@@ -685,9 +685,10 @@ fn source_type(
             // the operator families of its bounds and step: any float
             // makes every value a float, a signed integer makes the
             // values `i64`, and they are `u64` otherwise.
-            if let Some(parts) = range_parts(&typed) {
+            if let Some(spans) = polydat_grammar::comprehension::source::range_operand_spans(&typed)
+            {
                 let mut signed = false;
-                for part in parts {
+                for part in spans.into_iter().map(|span| &typed[span]) {
                     // A bound that is one name reads that name's wire.
                     let ty = match Some(part.trim()).filter(|p| is_plain_name(p)) {
                         Some(n) => reference(n).map_or_else(|| probe(n), Ok),
@@ -817,37 +818,6 @@ fn literal_kind_type(kind: polydat_grammar::comprehension::source::LiteralKind) 
     }
 }
 
-/// The bounds and step of a range source, `a..b`, `a..=b`, `a..b..s`,
-/// when `text` is one: the parts between its `..` operators that stand
-/// outside every bracket and string literal, read by the comprehension
-/// text's one rule for strings (`polydat_grammar::comprehension::scan`).
-/// `None` for text with no such operator. A step written ` step s`
-/// after the end is a part of its own, as `..s` is.
-fn range_parts(text: &str) -> Option<Vec<&str>> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let scan = polydat_grammar::comprehension::scan::scan(text);
-    for at in scan.top_level_matches("..") {
-        parts.push(text[start..at].trim());
-        start = at + 2;
-        if text[start..].starts_with('=') {
-            start += 1;
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let rest = &text[start..];
-    match polydat_grammar::comprehension::scan::scan(rest).find_top_level(" step ") {
-        Some(at) => {
-            parts.push(rest[..at].trim());
-            parts.push(rest[at + 6..].trim());
-        }
-        None => parts.push(rest.trim()),
-    }
-    Some(parts)
-}
-
 /// Visit every expression of `body` a binding, a tile's hole or branch
 /// condition, or a nested traversal's body holds, in statement order.
 fn visit_body_exprs(body: &[Statement], visit: &mut dyn FnMut(&Expr)) {
@@ -956,7 +926,10 @@ fn tile_references(pieces: &[super::ast::TilePiece], out: &mut BTreeSet<String>)
         match piece {
             TilePiece::Static(_) => {}
             TilePiece::Hole(h) => collect_expr_refs(&h.expr, out),
-            TilePiece::Projection { body, .. } => tile_references(body, out),
+            TilePiece::Projection { source, body, .. } => {
+                source_reads(source, out);
+                tile_references(body, out);
+            }
             TilePiece::Branch {
                 cond,
                 then,
@@ -973,17 +946,68 @@ fn tile_references(pieces: &[super::ast::TilePiece], out: &mut BTreeSet<String>)
     }
 }
 
+/// The names a comprehension written in a body reads and does not bind,
+/// which the body's scope supplies when the comprehension is evaluated
+/// there: a nested `for` statement's, a tile projection's, and a
+/// producer's or a `fold`'s source. A projection among them is cascaded
+/// by its wire ([`outer_projections`]), not by this name.
+fn source_reads(source: &ForSource, out: &mut BTreeSet<String>) {
+    if let ForSourceKind::Comprehension(c) = &source.kind {
+        let wires: BTreeSet<String> = c
+            .source_projections()
+            .iter()
+            .map(ProjectionRef::wire)
+            .collect();
+        out.extend(
+            crate::iteration::comprehension::outer_reads(c)
+                .into_iter()
+                .filter(|r| !r.bare && !wires.contains(&r.name))
+                .map(|r| r.name),
+        );
+    }
+}
+
+/// [`source_reads`] of every comprehension `expr` holds, a producer's
+/// value or a call's argument (`fold(for k in 0..b, step, 0)`), at any
+/// depth of calls and operators.
+fn expression_source_reads(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::For(source) => source_reads(source, out),
+        Expr::Call(call) => {
+            for arg in &call.args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                expression_source_reads(e, out);
+            }
+        }
+        Expr::BinOp(l, _, r) => {
+            expression_source_reads(l, out);
+            expression_source_reads(r, out);
+        }
+        Expr::UnaryNeg(e, _)
+        | Expr::UnaryBitNot(e, _)
+        | Expr::Cast(e, _, _)
+        | Expr::Member { base: e, .. } => expression_source_reads(e, out),
+        Expr::ArrayLit(items, _) => items.iter().for_each(|e| expression_source_reads(e, out)),
+        _ => {}
+    }
+}
+
 /// Names a body references, gathered from binding expressions, cursor
-/// constructors and `over` clauses, extern defaults, and nested `for`
-/// statements. A nested statement contributes its body's outer
+/// constructors and `over` clauses, extern defaults, nested `for`
+/// statements, and tiles. A nested statement contributes its body's outer
 /// references and the names its own sources and predicates read and do
 /// not bind, so the cascade reaches through every level and a nested
-/// traversal finds what it reads in the body it opens from.
+/// traversal finds what it reads in the body it opens from; so do a
+/// producer, a `fold`'s source and a tile's projection written in the
+/// body ([`source_reads`]), which are evaluated in it.
 fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
     use super::refs::collect_expr_refs;
     for stmt in body {
         match stmt {
-            Statement::Binding(b) => collect_expr_refs(&b.value, out),
+            Statement::Binding(b) => {
+                collect_expr_refs(&b.value, out);
+                expression_source_reads(&b.value, out);
+            }
             Statement::ExternPort(p) => {
                 if let Some(d) = &p.default {
                     collect_expr_refs(d, out);
@@ -1007,21 +1031,8 @@ fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
                 }
                 // The nested traversal opens in this body, so the names
                 // its sources and predicates read and do not bind are
-                // read here. A projection among them is cascaded by its
-                // wire ([`outer_projections`]), not by this name.
-                if let ForSourceKind::Comprehension(c) = &f.source.kind {
-                    let wires: BTreeSet<String> = c
-                        .source_projections()
-                        .iter()
-                        .map(ProjectionRef::wire)
-                        .collect();
-                    out.extend(
-                        crate::iteration::comprehension::outer_reads(c)
-                            .into_iter()
-                            .filter(|r| !r.bare && !wires.contains(&r.name))
-                            .map(|r| r.name),
-                    );
-                }
+                // read here.
+                source_reads(&f.source, out);
             }
             Statement::Tile(t) => tile_references(&t.pieces, out),
             Statement::InputDecl(_)

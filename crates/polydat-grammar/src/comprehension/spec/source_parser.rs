@@ -346,10 +346,12 @@ fn looks_like_bare_value_list(text: &str) -> bool {
 
 /// Detect dynamic-placeholder text like `{a_{b}_c}` (nested
 /// braces). Returns the contained text as the name; the runtime
-/// interpolator handles the nesting at lookup time.
+/// interpolator handles the nesting at lookup time. The brace that opens
+/// the text closes at its end, so `{a}..{b}`, two placeholders, is no
+/// placeholder.
 fn strip_dynamic_curly(s: &str) -> Option<String> {
     let s = s.trim();
-    if !s.starts_with('{') || !s.ends_with('}') {
+    if !scan(s).is_one_group('{') {
         return None;
     }
     let inner = &s[1..s.len() - 1];
@@ -764,6 +766,30 @@ mod tests {
                 step: 1
             }
         ));
+    }
+
+    /// A placeholder at each end of a range is a range with computed
+    /// bounds, not one composed placeholder, and a composed name is
+    /// still one.
+    #[test]
+    fn placeholders_at_both_ends_are_a_range() {
+        for text in ["{lo}..{hi}", "{lo}..={hi}", "{lo}..{hi}..{s}", "lo..hi"] {
+            assert_eq!(
+                parse_source(text).unwrap(),
+                Source::Generator {
+                    expr: text.into(),
+                    cardinality_hint: None,
+                },
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_source("{a_{b}_c}").unwrap(),
+            Source::WorkloadParamList {
+                name: "a_{b}_c".into(),
+                len_hint: None,
+            }
+        );
     }
 
     #[test]

@@ -325,10 +325,12 @@ impl Source {
 
 impl Source {
     /// The names this source references (comprehension_forms.md §10.7.0): a generator
-    /// expression's parsed free identifiers (`concat(foo)`) and its
-    /// `{name}` interpolation placeholders, and a workload parameter
-    /// list's own name. Literals, ranges, and intervals reference
-    /// nothing. A source with no references is context-free.
+    /// expression's parsed free identifiers (`concat(foo)`), those of each
+    /// bound and the step of a range with computed bounds (`b` in `0..b`,
+    /// [`range_operand_spans`]), and its `{name}` interpolation
+    /// placeholders, and a workload parameter list's own name. Literals,
+    /// ranges of literals, and intervals reference nothing. A source with
+    /// no references is context-free.
     pub fn referenced_names(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match self {
@@ -336,7 +338,28 @@ impl Source {
                 out.insert(name.clone());
             }
             Source::Generator { expr, .. } => {
-                out.extend(crate::refs::referenced_names(expr));
+                // A range is no expression of the language: each of its
+                // operands is one.
+                match range_operand_spans(expr) {
+                    Some(spans) => {
+                        for span in spans {
+                            let operand = &expr[span];
+                            // A number reads nothing and a name reads
+                            // itself, with no expression parsed: a
+                            // source's names are asked for each time it
+                            // is evaluated.
+                            if crate::comprehension::spec::read_number(operand).is_some() {
+                                continue;
+                            }
+                            if is_name(operand) {
+                                out.insert(operand.to_string());
+                                continue;
+                            }
+                            out.extend(crate::refs::referenced_names(operand));
+                        }
+                    }
+                    None => out.extend(crate::refs::referenced_names(expr)),
+                }
                 crate::refs::collect_string_interpolation_refs(expr, &mut out);
             }
             Source::Literal { .. }
@@ -481,6 +504,62 @@ pub fn split_string_comprehension(s: &str) -> Vec<&str> {
         .collect()
 }
 
+// ── a range's operands (comprehension_forms.md §3.1.3) ──
+
+/// The byte spans in `text` of the bounds and the step of a range,
+/// `a..b`, `a..=b`, `a..b..s` or `a..b step s`, when `text` is one: the
+/// parts between its `..` operators that stand outside every bracket and
+/// string literal, read by the comprehension text's one rule for strings
+/// ([`scan`](super::scan::scan)), each with the whitespace around it
+/// left out. A step written ` step s` after the end is a part of its
+/// own, as `..s` is. `None` for text with no such operator.
+///
+/// Each operand is an expression of the language, a bare name a
+/// reference to the wire it names (§3.1.4): `0..b` reads `b` as
+/// `0..{b}` does.
+pub fn range_operand_spans(text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    // Text with no `..` anywhere is no range, and is not scanned: a
+    // source's names are asked for each time it is evaluated.
+    if !text.contains("..") {
+        return None;
+    }
+    let trimmed = |start: usize, end: usize| {
+        let part = &text[start..end];
+        let lead = part.len() - part.trim_start().len();
+        start + lead..start + lead + part.trim().len()
+    };
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for at in super::scan::scan(text).top_level_matches("..") {
+        spans.push(trimmed(start, at));
+        start = at + 2;
+        if text[start..].starts_with('=') {
+            start += 1;
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    match super::scan::scan(&text[start..]).find_top_level(" step ") {
+        Some(at) => {
+            spans.push(trimmed(start, start + at));
+            spans.push(trimmed(start + at + 6, text.len()));
+        }
+        None => spans.push(trimmed(start, text.len())),
+    }
+    Some(spans)
+}
+
+/// Whether `text` is one identifier, and no keyword literal.
+fn is_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(text, "true" | "false")
+}
+
 // ── the cursor form `all(<cursor>)` (comprehension_forms.md §10.9.1) ──
 
 /// The cursor `text` enumerates when it is the source form
@@ -566,6 +645,48 @@ mod tests {
         assert_eq!(bare, LiteralValue::String("x".into()));
         let obj: LiteralValue = serde_json::from_str("{\"k\": 1}").unwrap();
         assert_eq!(obj, LiteralValue::Json(json!({"k": 1})));
+    }
+
+    /// A range's operands are the parts between its top-level `..`s and
+    /// after its ` step `, trimmed; a `..` inside brackets or a string
+    /// splits nothing, and text with none is no range.
+    #[test]
+    fn range_operand_spans_are_the_bounds_and_the_step() {
+        let parts = |text: &'static str| {
+            range_operand_spans(text)
+                .map(|spans| spans.into_iter().map(|s| &text[s]).collect::<Vec<_>>())
+        };
+        assert_eq!(parts("0..b"), Some(vec!["0", "b"]));
+        assert_eq!(parts(" lo ..= hi "), Some(vec!["lo", "hi"]));
+        assert_eq!(parts("0..c..s"), Some(vec!["0", "c", "s"]));
+        assert_eq!(parts("b..c step s"), Some(vec!["b", "c", "s"]));
+        assert_eq!(parts("0..(b + 1)"), Some(vec!["0", "(b + 1)"]));
+        assert_eq!(parts("{lo}..{hi}"), Some(vec!["{lo}", "{hi}"]));
+        assert_eq!(parts("concat(1..3, 7..9)"), None);
+        assert_eq!(parts("\"a..b\""), None);
+        assert_eq!(parts("fib(n)"), None);
+    }
+
+    /// A bare name a range's bound or step reads is a name the source
+    /// reads, as the placeholder is, alone and in an expression.
+    #[test]
+    fn a_range_reads_the_bare_names_of_its_operands() {
+        let names = |expr: &str| {
+            Source::Generator {
+                expr: expr.into(),
+                cardinality_hint: None,
+            }
+            .names_read()
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(names("0..b"), ["b"]);
+        assert_eq!(names("0..{b}"), ["b"]);
+        assert_eq!(names("lo..=hi step s"), ["hi", "lo", "s"]);
+        assert_eq!(names("1..(2 * k)"), ["k"]);
+        assert_eq!(names("1..(2 * {k}) step n"), ["k", "n"]);
+        assert_eq!(names("0..f(x, 1)"), ["x"]);
+        assert_eq!(names("0..10"), Vec::<String>::new());
     }
 
     /// A composed name reads its leaves, and the cursor form reads the

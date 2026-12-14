@@ -743,13 +743,28 @@ impl TileLowering {
                             continue;
                         }
                         // A source with `{name}` placeholders in it
-                        // (`0..{n}`) is comprehension text, as in a
-                        // `for`: the evaluator reads each name from the
-                        // scope, so each reaches the render node as an
-                        // input it reads by name.
-                        if expr_text.contains('{') {
+                        // (`0..{n}`), and a range with computed bounds,
+                        // bare (`0..n`) or not, is comprehension text, as
+                        // in a `for`: the evaluator reads each name from
+                        // the scope, so each reaches the render node as
+                        // an input it reads by name.
+                        let range =
+                            polydat_grammar::comprehension::source::range_operand_spans(&expr_text)
+                                .is_some();
+                        if expr_text.contains('{') || range {
                             let elements = comprehension.coordinate_names();
-                            for leaf in placeholder_names(&expr_text) {
+                            let leaves: Vec<String> = if range {
+                                crate::iteration::comprehension::source::Source::Generator {
+                                    expr: expr_text.clone(),
+                                    cardinality_hint: None,
+                                }
+                                .names_read()
+                                .into_iter()
+                                .collect()
+                            } else {
+                                placeholder_names(&expr_text)
+                            };
+                            for leaf in leaves {
                                 if !elements.contains(&leaf)
                                     && scope_wire_type(asm, &leaf).is_some()
                                     && !placeholder_reads.contains(&leaf)
@@ -1322,7 +1337,9 @@ impl TileLowering {
     }
 
     /// A filter predicate may name the comprehension's own elements;
-    /// a `{name}` for a wire outside it has no value at render time.
+    /// a `{name}` for a wire outside it has no value at render time, and
+    /// neither has a bare word, which is a name nothing supplies to a
+    /// predicate, so each is refused, under `pragma strict` or not.
     fn check_predicates(
         &self,
         c: &crate::iteration::comprehension::Comprehension,
@@ -1345,6 +1362,18 @@ impl TileLowering {
                         self.shown
                     ));
                 }
+            }
+            // A bare word in a predicate is a name that nothing supplies
+            // (comprehension_forms.md §5 V3), here as in a `for`.
+            let reads = polydat_grammar::comprehension::predicate::predicate_reads(&pred);
+            if let Some(name) = reads.bare.first() {
+                let element = elements.first().map_or("k", String::as_str);
+                return Err(format!(
+                    "{}: projection `for {text}`: predicate `{pred}` reads the bare word `{name}`, a name nothing supplies; \
+                     a projection's predicate sees only its elements, each read as `{{{element}}}`, and a string in a \
+                     predicate is quoted, as in `\"{name}\"`",
+                    self.shown
+                ));
             }
         }
         Ok(())

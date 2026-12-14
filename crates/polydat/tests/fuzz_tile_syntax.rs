@@ -27,7 +27,8 @@
 //! generator, wire, continuous and producer sources, with filters and
 //! orders, unions, products and repeated names whose clauses read
 //! wires of the scope, and quoted strings of multi-byte text holding
-//! keywords, commas, brackets and escaped quotes, and a composed name),
+//! keywords, commas, brackets and escaped quotes, a composed name, and
+//! ranges whose bounds and step are bare names),
 //! a separator or none, an else or none, the hole expressions
 //! of [`EXPRS`] (coordinates, computed wires, literal constants, a
 //! `const`, externs with no value, members of a record binding and of
@@ -45,7 +46,7 @@
 //! keep the escape out of a block body whose open delimiter holds a
 //! bracket, since a block body must balance. Each combination's
 //! program goes through the well-formed invariants, the engine sweep,
-//! and one mutation, and through four checks of its own:
+//! and one mutation, and through five checks of its own:
 //!
 //! - **A declared wire is known.** Every wire the program declares is
 //!   a wire of the tile's scope, which a hole reads wherever it
@@ -81,10 +82,16 @@
 //!   call over a per-cycle wire, which only a projection reads) is not
 //!   compared; `every_comprehension_projects_the_tuples_a_for_yields`
 //!   requires the ones whose clauses read wires to be.
+//! - **A predicate's unknown name** (comprehension_forms.md §5 V3). When
+//!   the program holds a projection, the combination's comprehension
+//!   with `where {k} > fznosuch` added, a bare word nothing supplies,
+//!   must be refused by a tile's projection, naming the word, and by a
+//!   `for` statement over the same text under `pragma strict`, on the
+//!   interpreter and, under the sweep, on every engine.
 //!
 //! The combinations run in the stratified order of `common::superfuzz`,
 //! which reaches every value of every dimension, depths included,
-//! within the first 23 combinations, the count of projection
+//! within the first 26 combinations, the count of projection
 //! comprehensions. The run stops at 1000 combinations or 60 seconds,
 //! whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
 //! `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default, a
@@ -266,6 +273,13 @@ const COMPREHENSIONS: &[(&str, &str)] = &[
     ("k in a, j in b", "${k}, ${j}"),
     ("k in a, j in 1..3, k in b, j in 5..7", "${k}, ${j}"),
     ("(k, j) in (0..2, 3..5), i in b", "${k}, ${j}, ${i}"),
+    // Ranges whose bounds and step are bare names, which read the wire
+    // or the earlier element they name as a placeholder does
+    // (comprehension_forms.md §3.1.4): a wire, an earlier element, a
+    // step, and a name in an expression.
+    ("k in 0..b, j in k..=b", "${k}, ${j}"),
+    ("k in a..{n} step s", "${k}"),
+    ("k in 0..(b + 1), j in {k}..b", "${k}, ${j}"),
 ];
 /// How the planned pieces are laid out: as free text, or, under the
 /// `json` encoding, as the members of a JSON object with each hole at
@@ -1606,6 +1620,54 @@ fn check_for_tuples(kind: usize, seed: u64, sweep: bool, tag: &str) -> Option<Ve
     compared.then_some(failures)
 }
 
+/// The planned comprehension with a `where` that reads `fznosuch`, a
+/// bare word nothing supplies (comprehension_forms.md §5 V3): the tile's
+/// projection refuses it, since its predicate sees only its elements,
+/// and so does a `for` statement over the same text under `pragma
+/// strict`, each naming the word. Each failure starts with `tag`.
+fn check_unknown_predicate(kind: usize, seed: u64, sweep: bool, tag: &str) -> Vec<String> {
+    let (comprehension, cells) = COMPREHENSIONS[kind];
+    let comprehension = comprehension.replace("{n}", &(2 + seed % 5).to_string());
+    // The first element the cells read, which every tuple binds.
+    let element = cells
+        .trim_start_matches("${")
+        .split('}')
+        .next()
+        .unwrap_or("k");
+    // The read joins the comprehension's last `where`, which a
+    // derivation takes one of, or stands before its `order`; no list
+    // string of [`COMPREHENSIONS`] holds ` where ` after the last
+    // predicate, nor ` order ` in a comprehension with no `where`.
+    let unknown = format!("{{{element}}} > fznosuch");
+    let filtered = if let Some(at) = comprehension.rfind(" where ") {
+        format!(
+            "{} where {unknown} && {}",
+            &comprehension[..at],
+            &comprehension[at + 7..]
+        )
+    } else if let Some(at) = comprehension.find(" order ") {
+        format!(
+            "{} where {unknown}{}",
+            &comprehension[..at],
+            &comprehension[at..]
+        )
+    } else {
+        format!("{comprehension} where {unknown}")
+    };
+    let tile = format!("{PREAMBLE}tile t : json := [@for {filtered} {{ [{cells}] }}]\n{FOLLOWING}");
+    let traversal = format!(
+        "pragma strict\n{PREAMBLE}for {filtered} {{\n  tile cell : json := [{cells}]\n}}\n{FOLLOWING}"
+    );
+    let mut failures = check_refusal(&tile, "reads the bare word `fznosuch`", sweep, tag);
+    failures.extend(check_refusal(
+        &traversal,
+        "V3: `fznosuch` read by predicate",
+        sweep,
+        tag,
+    ));
+    failures
+}
+
 /// A program holding a refused hole is refused with the message the
 /// hole earns: by the interpreter's front end, without a panic, and
 /// under `sweep` by every other engine's build too. Each failure
@@ -1999,6 +2061,17 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
         checked
             .checks
             .push("for tuples: the projection's tuples are the `for` statement's");
+    }
+    if projection {
+        checked.failures.extend(check_unknown_predicate(
+            plan.comprehension,
+            seed,
+            sweep,
+            &tag,
+        ));
+        checked.checks.push(
+            "unknown predicate name: refused by the tile, and by a strict `for` over the same text",
+        );
     }
     // The refused hole goes into a program that otherwise renders, so
     // the refusal is the hole's.

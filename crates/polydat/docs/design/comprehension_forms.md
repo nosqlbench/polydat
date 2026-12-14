@@ -372,16 +372,29 @@ when the traversal opens, by the same rules over the bounds' types: a
 float makes it `f64`, a signed integer `i64`, and it is `u64`
 otherwise; a float bound or step that is not finite is refused.
 
+Each bound and the step is an expression of the language, so a bare
+name in one is the reference it is anywhere in a source (§3.1.4), the
+wire, constant, parameter or earlier element it names, alone or in an
+expression: `0..n` is `0..{n}`, `k..=n step s` is `{k}..={n} step {s}`,
+and `1..(2 * k)` is `1..(2 * {k})`. It is read wherever a comprehension
+is written, a `for` statement and its body, a producer, a `fold`'s
+source, a module's `for` argument, a tile's `@for`, and a module body,
+where a bare bound naming a parameter reads the caller's argument as
+the placeholder does. A bare bound that names nothing the scope has
+reads None, as such a placeholder does, and V3 reports it (§5).
+
 Each range form, with literals the expression lexer reads, a bound read
-from the scope, and bounds read from an earlier clause:
+from the scope, and bounds read from an earlier clause, as placeholders
+and bare:
 
 ```polydat compile
 input cycle: u64
 extern n: u64 = 6
-for a in 1..10, b in 1..=10, c in 0..20..5, d in 10..0 step -3, e in -2..1, f in 0..{n}, g in 0x10..1K {
+extern s: u64 = 2
+for a in 1..10, b in 1..=10, c in 0..20..5, d in 10..0 step -3, e in -2..1, f in 0..{n}, g in 0x10..1K, h in 0..n step s {
     y := hash(a)
 }
-for k in 1..4, j in 0..{k}, r in 1..(2 * {k}) {
+for k in 1..4, j in 0..{k}, r in 1..(2 * {k}), q in k..=n, p in 0..(k + 1) {
     z := u64_add(k, j)
 }
 ```
@@ -649,8 +662,9 @@ for k in k_values, limit in {k_{k}_limits} {
 }
 ```
 
-So `x in {name}` and `x in name` are the same source, and `[{name}]`
-and `[name]` the same list. A source value is peeled or wrapped by
+So `x in {name}` and `x in name` are the same source, `[{name}]`
+and `[name]` the same list, and `0..{name}` and `0..name` the same
+range. A source value is peeled or wrapped by
 `iteration_interior` (§3.1.2) either way, so a string still yields its
 tokens as a source and stays whole as a list element. A value that
 holds source syntax is not expanded: with `spec` bound to the string

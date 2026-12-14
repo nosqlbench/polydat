@@ -207,6 +207,23 @@ impl Comprehension {
         out
     }
 
+    /// The names the bounds and steps of this subtree's ranges with
+    /// computed bounds read ([`range_operand_spans`]), bare (`b` in
+    /// `0..b`) or as a placeholder (`n` in `0..{n}`).
+    ///
+    /// [`range_operand_spans`]: super::source::range_operand_spans
+    pub fn range_operand_names(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        self.walk_sources(&mut |source| {
+            if let super::source::Source::Generator { expr, .. } = source
+                && super::source::range_operand_spans(expr).is_some()
+            {
+                out.extend(source.referenced_names());
+            }
+        });
+        out
+    }
+
     /// The projections that are whole sources in this subtree
     /// ([`Source::projection`]), in tree order: `rows.partitions` in
     /// `p in rows.partitions`. Each reads the wire its levels flatten

@@ -756,9 +756,12 @@ u(a: u64) -> (o: for) := { o := for i in 0..3 }       # module 'u' (line …): o
 ```
 
 A body whose own comprehension reads a parameter through a placeholder
-(`for i in 0..{n}`) reads it by name, so an argument the caller wrote as
-an expression (`cycle + 1`) is computed once, where the module is
-inlined, onto the wire the placeholder names.
+(`for i in 0..{n}`), or as a range's bare bound or step (`for i in
+0..n`), reads it by name, so an argument the caller wrote as an
+expression (`cycle + 1`) is computed once, where the module is
+inlined, onto the wire the placeholder or the bound names. A range's
+bound or step that is an expression over a parameter (`0..(n + 1)`)
+reads the caller's argument in its place.
 
 **Bodies inside a module.** A tile's projection body and a `fold`'s
 per-tuple body are programs of their own, compiled apart from the

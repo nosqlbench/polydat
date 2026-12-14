@@ -512,9 +512,10 @@ impl Compiler {
         }
 
         // A parameter a comprehension of the body reads through a
-        // placeholder (`for i in 0..{n}`) is read by name when the
-        // comprehension is evaluated, so its argument is a wire: one the
-        // caller wrote as an expression is computed here, once.
+        // placeholder (`for i in 0..{n}`), or as a range's bare bound
+        // (`for i in 0..n`), is read by name when the comprehension is
+        // evaluated, so its argument is a wire: one the caller wrote as an
+        // expression is computed here, once.
         let mut placeheld = std::collections::BTreeSet::new();
         for stmt in &module_stmts {
             if let Statement::Binding(b) = stmt {
@@ -1554,10 +1555,58 @@ impl Compiler {
                         cardinality_hint,
                     },
             } => {
-                // A source that is no expression, a range with a
-                // placeholder bound (`0..{n}`), reads the scope only
-                // through its placeholders, which the source's text has
+                // A range with computed bounds is no expression, and each
+                // of its operands is one: each is rewritten as an
+                // expression, `0..v` reading the caller's argument for
+                // `v`. An operand with a placeholder in it (`{n}`) reads
+                // the scope through it, which the source's text has
                 // already renamed.
+                if let Some(spans) =
+                    polydat_grammar::comprehension::source::range_operand_spans(expr)
+                {
+                    let mut text = String::with_capacity(expr.len());
+                    let mut end = 0;
+                    for span in spans {
+                        let operand = &expr[span.clone()];
+                        text.push_str(&expr[end..span.start]);
+                        if operand.contains('{') {
+                            text.push_str(operand);
+                        } else {
+                            let parsed = super::tile::parse_hole_expr(operand, at).map_err(|e| {
+                                format!(
+                                    "range operand `{operand}` of `{expr}` in projection element \
+                                     '{name}': {e}"
+                                )
+                            })?;
+                            let rewritten =
+                                self.rewrite_module_expr(&parsed, prefix, module_inputs, arg_map);
+                            // A name or a number is read as itself; any
+                            // other expression is kept whole, whatever
+                            // its operators.
+                            let written = super::pprint::pp_expr(&rewritten);
+                            if super::traversal::is_plain_name(&written)
+                                || polydat_grammar::comprehension::spec::read_number(&written)
+                                    .is_some()
+                            {
+                                text.push_str(&written);
+                            } else {
+                                text.push_str(&format!("({written})"));
+                            }
+                        }
+                        end = span.end;
+                    }
+                    text.push_str(&expr[end..]);
+                    return Ok(K::Clause {
+                        name: name.clone(),
+                        source: Source::Generator {
+                            expr: text,
+                            cardinality_hint: *cardinality_hint,
+                        },
+                    });
+                }
+                // Any other source that is no expression reads the scope
+                // only through its placeholders, which the source's text
+                // has already renamed.
                 let parsed = match super::tile::parse_hole_expr(expr, at) {
                     Ok(parsed) => parsed,
                     Err(_) if expr.contains('{') => return Ok(c.clone()),
@@ -2099,10 +2148,16 @@ fn producer_elements(name: &str, module_stmts: &[Statement]) -> Vec<String> {
 }
 
 /// The names the comprehensions `expr` holds read through a placeholder
-/// (`{n}`), at any depth of calls and operators, into `out`.
+/// (`{n}`) or as a range's bare bound or step (`n` in `0..n`), at any
+/// depth of calls and operators, into `out`.
 fn comprehension_placeholders(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
     match expr {
-        Expr::For(source) => out.extend(placeholder_names(&source.to_text())),
+        Expr::For(source) => {
+            out.extend(placeholder_names(&source.to_text()));
+            if let crate::dsl::ast::ForSourceKind::Comprehension(c) = &source.kind {
+                out.extend(c.range_operand_names());
+            }
+        }
         Expr::Call(call) => {
             for a in &call.args {
                 match a {

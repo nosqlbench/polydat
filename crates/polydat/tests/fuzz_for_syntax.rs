@@ -14,7 +14,8 @@
 //!   `/n` and keyword forms, chains of `where` and `order`, zip groups,
 //!   unions written in brackets and as repeated names, and every
 //!   source kind: literal ranges and lists, generator calls, ranges
-//!   with computed bounds, names of the enclosing scope bare and as
+//!   with computed bounds and steps written as placeholders and as bare
+//!   names, alone and in an expression, names of the enclosing scope bare and as
 //!   placeholders, composed names, a cursor's `partitions` projection,
 //!   and continuous intervals and measures. Invariants: lex and parse
 //!   succeed, the element names match what was emitted, the
@@ -350,6 +351,8 @@ const SOURCES: &[&str] = &[
     "a measure with parameters, some restricted with `on`",
     "a range whose bound reads the clause before it",
     "a list of quoted strings: multi-byte text, keywords, commas, brackets, escaped quotes",
+    "a range whose bounds and step are bare names of the enclosing scope, fzlo..fzhi",
+    "a range whose bare bound reads the clause before it",
 ];
 
 /// Strings a quoted source and a predicate's literal write, as the
@@ -573,6 +576,24 @@ const REFUSALS: &[(&str, &str)] = &[
     (
         "fzbad := for fzr in 1..9 order shuffle(count=3, sed=7)",
         "order shuffle: takes no 'sed' argument; it takes count, seed",
+    ),
+    // A predicate's bare word is a name nothing supplies, which
+    // `pragma strict` refuses in a traversal, a producer and a `fold`'s
+    // source alike (comprehension_forms.md §5 V3).
+    (
+        "pragma strict\nfor fzr in 1..9 where {fzr} > fznosuch {\n    fzq := hash(fzr)\n}",
+        "V3: `fznosuch` read by predicate `{fzr} > fznosuch` is bound neither by the \
+         comprehension nor by the scope it is evaluated in",
+    ),
+    (
+        "pragma strict\nfzbad := for fzr in 1..9 where {fzr} > fznosuch",
+        "V3: `fznosuch` read by predicate `{fzr} > fznosuch` is bound neither by the \
+         comprehension nor by the scope it is evaluated in",
+    ),
+    (
+        "pragma strict\nfzq := fold(for fzi in 0..3 where {fzi} > fznosuch, u64_add(_, _), 0)",
+        "V3: `fznosuch` read by predicate `{fzi} > fznosuch` is bound neither by the \
+         comprehension nor by the scope it is evaluated in",
     ),
     // A doubled `where` has no predicate.
     (
@@ -1023,10 +1044,28 @@ impl Gen {
                     .join(", ");
                 (format!("[{list}]"), Kind::Str, n)
             }
+            // A bare name in a range is the reference its placeholder
+            // is (comprehension_forms.md §3.1.4): the same ranges as 7
+            // and 8, alone and in an expression.
+            23 => {
+                self.needs |= NEED_RANGE;
+                let forms = [
+                    ("fzlo..fzhi", 5),
+                    ("0..12..fzstep", 6),
+                    ("fzlo..fzhi step fzstep", 3),
+                    ("fzlo..=(fzhi + 1)", 7),
+                ];
+                let (src, size) = forms[self.rng.range(forms.len())];
+                (src.to_string(), Kind::U64, size)
+            }
             _ => {
                 let bound = given(1).unwrap_or_else(|| self.name("k"));
                 let hi = 2 + self.rng.range(3);
-                let src = format!("0..(1 + {{{v}}})");
+                let src = if kind == 24 {
+                    format!("0..(1 + {v})")
+                } else {
+                    format!("0..(1 + {{{v}}})")
+                };
                 lead = Some((
                     format!("1..{hi}"),
                     Elem {
@@ -2695,6 +2734,8 @@ fn generator_smoke() {
         ("cursor projection", ".partitions", 5),
         ("measure", "uniform01()", 3),
         ("dependent range", "..(1 + {", 3),
+        ("computed range, bare", " in fzlo..", 3),
+        ("dependent range, bare", "..(1 + k", 3),
         ("outer wire in a predicate", "{fzcap}", 3),
     ];
     let mut seen = vec![0usize; markers.len()];

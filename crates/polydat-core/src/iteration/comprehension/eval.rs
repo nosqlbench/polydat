@@ -613,18 +613,114 @@ fn eval_expr(text: &str, env: &Env<'_>) -> Result<Value, SpecError> {
             )
         });
     }
-    let operands: Vec<(String, Value)> = env
+    let mut operands: Vec<(String, Value)> = env
         .operands
         .iter()
         .filter(|(name, _)| names_token(t, name))
         .cloned()
         .collect();
+    // A bare name is a reference (§3.1.4), in an expression as alone:
+    // `0..(b + 1)` reads `b` as `0..({b} + 1)` does.
+    for name in bare_names(t) {
+        match env.scope.lookup(name) {
+            Some(Value::None) => {
+                return Err(SpecError::ReadsNone {
+                    reads: vec![NoneRead::BoundNone(name.to_string())],
+                    message: format!("`{name}` is None"),
+                });
+            }
+            Some(value) if !operands.iter().any(|(n, _)| n == name) => {
+                operands.push((name.to_string(), value));
+            }
+            _ => {}
+        }
+    }
     let bound = BoundOperands {
         text: t.to_string(),
         operands,
     };
     eval_bound_expr_for(&bound, env.scope.ledger(), env.kernels)
         .map_err(|e| failure_reading(t, env.scope, e.to_string()))
+}
+
+/// The bare names the expression `text` reads, each once, in order: the
+/// identifiers outside its strings that are no callee (`f` in `f(x)`), no
+/// named argument's name (`size` in `size: n`), no cast's `as` or type,
+/// no keyword literal, no part of a number (`1K`, `0x10`) or of a member
+/// path after its first level, and no bound operand (`__operand_0`).
+/// A byte scan, with no expression parsed, since an expression of a
+/// source is evaluated on every evaluation of the source.
+fn bare_names(text: &str) -> Vec<&str> {
+    use crate::kernel::interp::OPERAND_PREFIX;
+    let bytes = text.as_bytes();
+    if !has_word(bytes) {
+        return Vec::new();
+    }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out: Vec<&str> = Vec::new();
+    let mut after_as = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i += polydat_grammar::comprehension::scan::string_literal_len(&text[i..])
+                .unwrap_or(bytes.len() - i);
+            continue;
+        }
+        if !(b.is_ascii_alphabetic() || b == b'_') {
+            if !b.is_ascii_whitespace() {
+                after_as = false;
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && ident(bytes[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        let joined = start > 0 && (ident(bytes[start - 1]) || bytes[start - 1] == b'.');
+        let next = text[i..].trim_start().as_bytes();
+        let callee_or_key = next.first() == Some(&b'(')
+            || (next.first() == Some(&b':') && next.get(1) != Some(&b':'));
+        let typed = after_as;
+        after_as = word == "as";
+        if joined
+            || typed
+            || callee_or_key
+            || matches!(word, "as" | "true" | "false")
+            || word.starts_with(OPERAND_PREFIX)
+            || out.contains(&word)
+        {
+            continue;
+        }
+        out.push(word);
+    }
+    out
+}
+
+/// Whether `bytes` holds a letter outside its bound operands
+/// (`__operand_0`): the one pass that decides most expressions of a
+/// source, `{i} + 1` among them, hold no bare name, before
+/// [`bare_names`] reads one by one the words of those that may.
+fn has_word(bytes: &[u8]) -> bool {
+    let prefix = crate::kernel::interp::OPERAND_PREFIX.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'_' && bytes[i..].starts_with(prefix) {
+            i += prefix.len();
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The names of the bound operands ([`bind_operands`]) `text` holds,
@@ -3550,6 +3646,36 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("step delimiter cannot be `..=`"), "{err}");
+    }
+
+    /// The bare names an expression reads: no callee, named argument's
+    /// name, cast type, keyword literal, number suffix, member level,
+    /// string body or bound operand.
+    #[test]
+    fn bare_names_are_the_references_of_an_expression() {
+        assert_eq!(
+            bare_names("__operand_0 + b * f(x, size: n) as f64 + 1K + p.q + \"s t\" + true + b"),
+            ["b", "x", "n", "p"]
+        );
+        assert_eq!(bare_names("(2 * __operand_1)"), Vec::<&str>::new());
+        assert_eq!(bare_names("0x1F + 5m"), Vec::<&str>::new());
+    }
+
+    /// A range's bound read bare is the wire's value, as the placeholder
+    /// is, alone and in an expression.
+    #[test]
+    fn range_with_bare_kernel_referenced_bounds() {
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "const lo := 5\nconst hi := 8\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
+        let five_to_eight = vec![Value::U64(5), Value::U64(6), Value::U64(7)];
+        assert_eq!(evaluate_spec("lo..hi", &kernel).unwrap(), five_to_eight);
+        assert_eq!(
+            evaluate_spec("lo..(hi + 1)", &kernel).unwrap(),
+            [five_to_eight, vec![Value::U64(8)]].concat()
+        );
     }
 
     #[test]
