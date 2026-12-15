@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "polydat"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "clap",
  "criterion",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "polydat-core"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "polydat-derive"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "polydat-grammar"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "layout-rs",
  "serde",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "polydat-nodes"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -3229,7 +3229,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "serde_json",
 ]
