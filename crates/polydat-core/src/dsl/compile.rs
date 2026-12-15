@@ -652,6 +652,14 @@ pub struct CompileOptions {
     /// A program compiled from source has no result bindings and does
     /// not read it.
     pub kernel_opt: crate::kernel::KernelOptLevel,
+    /// The scope the program is built under, when a scope builder builds
+    /// it as a module of a parent (`SubcontextBuilder::finalize`): the
+    /// names a module body may read without declaring them, the parent's
+    /// projection wires it cascades, and the cursors a refusal names
+    /// (polydat_grammar.md §4). `None` for a program, whose undeclared
+    /// names are inputs the host writes. The builder sets it from the
+    /// parent it was given; no host sets it.
+    pub(crate) enclosing: Option<std::sync::Arc<super::enclosing::EnclosingScope>>,
 }
 
 impl CompileOptions {
@@ -2128,7 +2136,31 @@ pub(super) fn in_read_order(statements: &[Statement]) -> Result<Vec<Statement>, 
 /// and that are not among `inputs`, in name order: the inputs a host
 /// writes that the program does not declare (polydat_grammar.md §4).
 fn undeclared_names(file: &PolydatFile, inputs: &[String]) -> Vec<String> {
-    let mut defined: HashSet<String> = inputs.iter().cloned().collect();
+    let defined = declared_names(file, inputs);
+    let mut referenced: HashSet<String> = HashSet::new();
+    for stmt in &file.statements {
+        match stmt {
+            // A producer's comprehension, which the compiler carries as
+            // a `streamer` of its text, reads its names when it opens:
+            // its parent's, or None (comprehension_forms.md §5 V3).
+            Statement::Binding(b) if matches!(&b.value, crate::dsl::ast::Expr::Call(c) if c.func == "streamer") =>
+                {}
+            Statement::Binding(b) => collect_references(&b.value, &mut referenced),
+            _ => {}
+        }
+    }
+    let mut undeclared: Vec<String> = referenced
+        .into_iter()
+        .filter(|name| !defined.contains(name))
+        .collect();
+    undeclared.sort();
+    undeclared
+}
+
+/// The names `file` declares, with `inputs`: binding targets, modules,
+/// externs, tiles, cursors and `input` declarations.
+fn declared_names(file: &PolydatFile, inputs: &[String]) -> std::collections::BTreeSet<String> {
+    let mut defined: std::collections::BTreeSet<String> = inputs.iter().cloned().collect();
     for stmt in &file.statements {
         match stmt {
             Statement::Binding(b) => defined.extend(b.targets.iter().cloned()),
@@ -2150,24 +2182,7 @@ fn undeclared_names(file: &PolydatFile, inputs: &[String]) -> Vec<String> {
             Statement::Pragma { .. } | Statement::For(_) | Statement::TypeDef(_) => {}
         }
     }
-    let mut referenced: HashSet<String> = HashSet::new();
-    for stmt in &file.statements {
-        match stmt {
-            // A producer's comprehension, which the compiler carries as
-            // a `streamer` of its text, reads its names when it opens:
-            // its parent's, or None (comprehension_forms.md §5 V3).
-            Statement::Binding(b) if matches!(&b.value, crate::dsl::ast::Expr::Call(c) if c.func == "streamer") =>
-                {}
-            Statement::Binding(b) => collect_references(&b.value, &mut referenced),
-            _ => {}
-        }
-    }
-    let mut undeclared: Vec<String> = referenced
-        .into_iter()
-        .filter(|name| !defined.contains(name))
-        .collect();
-    undeclared.sort();
-    undeclared
+    defined
 }
 
 /// Extract an integer literal from a positional argument. Returns None
@@ -2349,6 +2364,18 @@ pub(super) struct Compiler {
     /// undeclared names are inputs the host writes
     /// (polydat_grammar.md §4).
     pub(super) nested: bool,
+    /// The scope around the one this compiler assembles, when it has one
+    /// it knows: a module's parent ([`CompileOptions`]'s `enclosing`), or
+    /// the scope a `for` body opens in. A module's parent decides what
+    /// the module reads without declaring it; every enclosing scope names
+    /// the cursors a projection refusal looks for
+    /// ([`Self::projection_refusal`]).
+    pub(super) enclosing: Option<std::sync::Arc<super::enclosing::EnclosingScope>>,
+    /// The wires of the projections the program reads of cursors it does
+    /// not declare (`q__ordinal` for `q.ordinal`), its `for` forms'
+    /// included ([`outer_projection_wires`](super::traversal::outer_projection_wires)):
+    /// those a module's parent has are cascaded into the module.
+    pub(super) outer_projection_wires: Vec<String>,
     /// The `type` aliases this scope sees, by name: each one's record
     /// members (type_system.md §8). A scope's own declarations, over
     /// those of the scopes around it.
@@ -2545,14 +2572,46 @@ impl Compiler {
     }
 
     /// Why the scope this compiler assembles has no wire for the
-    /// projection `p`: its base is not a cursor here, or the cursor has
-    /// no such projection.
+    /// projection `p`: its base is a cursor neither here nor in any
+    /// scope around it ([`Self::enclosing`]), or the cursor has no such
+    /// projection, named with the scope it was found in when that is a
+    /// scope around this one. A scope around a module that carries some
+    /// projections of a cursor further out is named with the ones it
+    /// carries.
     pub(super) fn projection_refusal(&self, p: &super::refs::ProjectionRef) -> String {
-        let Some(schema) = self.cursor_schemas.iter().find(|c| c.name == p.base) else {
-            return format!(
-                "`{}` is not a cursor in this scope, so it has no `{}` projection",
-                p.base, p.path
-            );
+        use super::enclosing::CursorFound;
+        let (schema, cursor) = match self.cursor_schemas.iter().find(|c| c.name == p.base) {
+            Some(schema) => (schema, format!("cursor `{}`", p.base)),
+            None => match self.enclosing.as_ref().and_then(|e| e.find_cursor(&p.base)) {
+                Some(CursorFound::Declared { schema, scope }) => {
+                    (schema, format!("cursor `{}` of {scope}", p.base))
+                }
+                Some(CursorFound::Carried { paths, scope }) => {
+                    return format!(
+                        "`{}` reaches {scope} as a cursor of a scope around it, which carries only {} of it, the projections its own body reads, and not `{}`; read `{}` in {scope} too, so it is carried",
+                        p.base,
+                        paths
+                            .iter()
+                            .map(|path| format!("`{}.{path}`", p.base))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        p.dotted(),
+                        p.dotted(),
+                    );
+                }
+                None if self.enclosing.is_some() => {
+                    return format!(
+                        "`{}` is not a cursor in this scope, so it has no `{}` projection, and no scope around it declares a cursor `{}`",
+                        p.base, p.path, p.base
+                    );
+                }
+                None => {
+                    return format!(
+                        "`{}` is not a cursor in this scope, so it has no `{}` projection",
+                        p.base, p.path
+                    );
+                }
+            },
         };
         if p.path == "partitions" {
             return if matches!(
@@ -2560,13 +2619,11 @@ impl Compiler {
                 crate::iteration::source::CursorKind::Range
             ) {
                 format!(
-                    "cursor `{}` has no extent the compiler can read, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`",
-                    p.base
+                    "{cursor} has no extent the compiler can read, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`"
                 )
             } else {
                 format!(
-                    "cursor `{}` is an extending cursor, whose extent grows as it runs, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`",
-                    p.base
+                    "{cursor} is an extending cursor, whose extent grows as it runs, so it has no partition list; `partitions` is a projection of a cursor over `range(start, end)`"
                 )
             };
         }
@@ -2583,8 +2640,7 @@ impl Compiler {
             "; a cursor declared `over` a partition also has `cursor`"
         };
         format!(
-            "cursor `{}` has no projection `{}`; its projections are {}{narrowed}",
-            p.base,
+            "{cursor} has no projection `{}`; its projections are {}{narrowed}",
             p.path,
             has.join(", ")
         )
@@ -2681,6 +2737,8 @@ impl Compiler {
             late_ok: false,
             target_engine: None,
             nested: false,
+            enclosing: None,
+            outer_projection_wires: Vec::new(),
             type_aliases: std::collections::HashMap::new(),
             records: std::collections::HashMap::new(),
             record_outputs: std::collections::HashMap::new(),
@@ -3500,6 +3558,19 @@ impl Compiler {
                 f.span,
             );
             child_compiler.cursor_limit = self.cursor_limit;
+            // The body's projections of a cursor it does not declare are
+            // this scope's, or a scope's around it.
+            child_compiler.enclosing = Some(std::sync::Arc::new(
+                super::enclosing::EnclosingScope::traversal(
+                    format!(
+                        "the scope `for {}` at {} opens in",
+                        f.source.to_text(),
+                        f.span
+                    ),
+                    self.cursor_schemas.clone(),
+                    self.enclosing.clone(),
+                ),
+            ));
             // The body is a pragma scope (polydat_grammar.md §14): it
             // compiles under this program's set plus its own pragmas.
             child_compiler.pragmas = self.pragmas.nested(&f.body);
@@ -3893,32 +3964,11 @@ impl Compiler {
         self.register_local_modules(file)?;
         // A function argument written by name is a function, not a wire
         // the scope reads (module_system.md §8).
-        let canonical = PolydatFile {
+        let mut canonical = PolydatFile {
             statements: self.canonical_function_args(&file.statements, &[]),
         };
-        let file = &canonical;
-        self.records.clear();
-        self.record_outputs.clear();
-        self.shared_outputs.clear();
-        self.const_exprs = scope_consts(&file.statements);
-        self.scope_externs = file
-            .statements
-            .iter()
-            .filter_map(|stmt| match stmt {
-                Statement::ExternPort(p) => Some(p.name.clone()),
-                _ => None,
-            })
-            .collect();
-        self.fixed_externs = file
-            .statements
-            .iter()
-            .filter_map(|stmt| match stmt {
-                Statement::ExternPort(p) if p.default.is_none() => Some(p.name.clone()),
-                _ => None,
-            })
-            .collect();
         // First pass: collect explicit `input` declarations, dedup by name.
-        for stmt in &file.statements {
+        for stmt in &canonical.statements {
             if let Statement::InputDecl(d) = stmt
                 && !self.input_names.iter().any(|n| n == &d.name)
             {
@@ -3942,7 +3992,7 @@ impl Compiler {
         // is refused, naming it. A body's names are its parent's, and
         // one its parent does not have is refused as an unknown wire.
         if !self.nested {
-            let undeclared = undeclared_names(file, &self.input_names);
+            let undeclared = undeclared_names(&canonical, &self.input_names);
             if self.strict && !undeclared.is_empty() {
                 return Err(format!(
                     "strict mode: {} {} read and not declared; declare each \
@@ -3956,8 +4006,61 @@ impl Compiler {
                     undeclared[0]
                 ));
             }
-            self.input_names.extend(undeclared);
+            match self.enclosing.clone().filter(|e| e.resolves_names()) {
+                // A module built under a parent reads the names the
+                // parent has, as a `for` body does: each through an
+                // extern the binder fills, and a coordinate of the parent
+                // as its own coordinate. One the parent lacks too is
+                // refused, naming where it is read. A projection of the
+                // parent's cursor is the parent's wire, through an extern
+                // too.
+                Some(enclosing) => {
+                    let unknown: Vec<String> = undeclared
+                        .iter()
+                        .filter(|n| !enclosing.has(n))
+                        .cloned()
+                        .collect();
+                    if !unknown.is_empty() {
+                        let known = declared_names(&canonical, &self.input_names);
+                        return Err(enclosing.undeclared_refusal(&canonical, &unknown, &known));
+                    }
+                    let cascade = enclosing.cascade(&undeclared, &self.outer_projection_wires);
+                    let cascaded: HashSet<String> = cascade
+                        .iter()
+                        .filter_map(|s| match s {
+                            Statement::ExternPort(p) => Some(p.name.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    self.input_names
+                        .extend(undeclared.into_iter().filter(|n| !cascaded.contains(n)));
+                    canonical.statements.splice(0..0, cascade);
+                }
+                None => self.input_names.extend(undeclared),
+            }
         }
+
+        let file = &canonical;
+        self.records.clear();
+        self.record_outputs.clear();
+        self.shared_outputs.clear();
+        self.const_exprs = scope_consts(&file.statements);
+        self.scope_externs = file
+            .statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Statement::ExternPort(p) => Some(p.name.clone()),
+                _ => None,
+            })
+            .collect();
+        self.fixed_externs = file
+            .statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Statement::ExternPort(p) if p.default.is_none() => Some(p.name.clone()),
+                _ => None,
+            })
+            .collect();
 
         // Zero inferred inputs means all bindings are constants — valid.
 
@@ -4322,6 +4425,7 @@ impl Prepared {
         compiler.input_variance = options.input_variance;
         compiler.inferred_externs = options.inferred_externs.clone();
         compiler.cell_externs = options.cell_externs.clone();
+        compiler.enclosing = options.enclosing.clone();
         compiler.pragmas = pragmas;
         if let Some(ledger) = &options.ledger {
             compiler.ledger = ledger.clone();
@@ -4368,6 +4472,13 @@ fn compile_file_with<K: Built>(
     ) -> Result<K, crate::KernelError>,
 ) -> Result<(K, PolydatFile), crate::KernelError> {
     use crate::KernelError;
+    // The projections of cursors it does not declare that the program
+    // reads, its `for` forms' included: a module built under a parent
+    // reads the parent's wires for them, as a `for` body does.
+    compiler.outer_projection_wires = super::traversal::outer_projection_wires(
+        &file.statements,
+        &super::traversal::body_declared(&file.statements, &[]),
+    );
     let (parent_file, for_stmts, producers) = super::traversal::strip_for_forms(
         file,
         compiler.validation_mode(),

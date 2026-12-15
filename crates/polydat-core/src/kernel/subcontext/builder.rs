@@ -35,8 +35,11 @@ const WRITE_THROUGH_PREFIX: &str = "__write_";
 
 /// Everything a builder reads of the scope it builds under: the names
 /// the parent declares, the modifier on each output, the ledger the
-/// child's compile is charged to, and the cells in scope there — each
-/// a live handle rather than a copy.
+/// child's compile is charged to, the cells in scope there — each
+/// a live handle rather than a copy — and the scope the child's body
+/// compiles under: the parent's names with their types and its cursors,
+/// which decide what the body may read without declaring it
+/// (polydat_grammar.md §4).
 ///
 /// That is the whole parent surface `finalize` touches. The view holds
 /// the answers rather than a kernel or a `PolydatProgram`, which a
@@ -50,6 +53,7 @@ pub struct ParentView {
     ledger: Arc<crate::kernel::CompileLedger>,
     resources: crate::resource::ResourceScope,
     shared_cells: Vec<SharedCellEntry>,
+    enclosing: Arc<crate::dsl::enclosing::EnclosingScope>,
 }
 
 impl ParentView {
@@ -68,6 +72,7 @@ impl ParentView {
             ledger: crate::kernel::Kernel::ledger(parent).clone(),
             resources: crate::kernel::Kernel::resources(parent).clone(),
             shared_cells: Self::cells_of(parent.cells_in_scope()),
+            enclosing: Arc::new(crate::dsl::enclosing::EnclosingScope::of_kernel(parent)),
         }
     }
 
@@ -189,11 +194,12 @@ impl<P> SubcontextBuilder<P> {
     /// What belongs to the scope rather than the host is `finalize`'s:
     /// the body is charged to the parent's ledger and joins its resource
     /// scope, gets a fold record of its own, has the externs this builder
-    /// synthesized added to `inferred_externs` and `cell_externs`, and is
-    /// labelled with the builder's [`SourceContext`] when the options
-    /// name no context. The options' engine is not read: a module is
-    /// compiled for the interpreter here and for each engine a parent
-    /// instantiates it under
+    /// synthesized added to `inferred_externs` and `cell_externs`, reads
+    /// what it does not declare from the parent's scope (see
+    /// [`Self::finalize`]), and is labelled with the builder's
+    /// [`SourceContext`] when the options name no context. The options'
+    /// engine is not read: a module is compiled for the interpreter here
+    /// and for each engine a parent instantiates it under
     /// ([`ScopeModule::program_on`](super::ScopeModule::program_on)).
     pub fn with_compile_options(&mut self, options: CompileOptions) -> &mut Self {
         self.compile_options = options;
@@ -273,9 +279,10 @@ impl<P> SubcontextBuilder<P> {
     ///    pre-bound name (`body`, `count`, `ok`) the source
     ///    references but doesn't already declare locally,
     ///    prepends an `extern <name>: <type>` declaration so
-    ///    finalize compiles cleanly. Names not in the magic set
-    ///    fall through to the standard import / cascade /
-    ///    auto-extern path.
+    ///    finalize compiles cleanly. A name not in the magic set is
+    ///    read as any name of a module body is: the module's own, the
+    ///    parent's, or refused at finalize (subcontext_construction.md
+    ///    §2.5).
     /// 3. Records each `<name> := <expr>` LHS as an export, so
     ///    Rule 2 fires when the parent has a matching `shared`
     ///    export. The body fragment is appended; finalize's
@@ -428,8 +435,20 @@ impl<P> SubcontextBuilder<P> {
     ///
     /// The body compiles under one options value, which names the
     /// externs this builder synthesized as inferred
-    /// (input_variance.md §3): the interpreter's program is built under
-    /// it here, and the module keeps it for every other engine.
+    /// (input_variance.md §3) and carries the parent's scope: the
+    /// interpreter's program is built under it here, and the module
+    /// keeps it for every other engine.
+    ///
+    /// The body is a scope of the parent's (subcontext_construction.md
+    /// §2.5, polydat_grammar.md §4). A name it reads and does not
+    /// declare is the parent's, through an extern typed as the parent
+    /// has it, or, for a coordinate of the parent, the module's own
+    /// coordinate of the name; a projection of a cursor it does not
+    /// declare (`q.ordinal`) is the parent's projection wire, through an
+    /// extern too. A name neither the body nor the parent declares is
+    /// refused as [`ContractViolation::Compile`], naming the name, the
+    /// binding that reads it and the nearest known name, and so is a
+    /// projection of no cursor around the body, or one the cursor lacks.
     ///
     /// Rule 2 (write-through rewrite, subcontext_construction.md
     /// §3.1): when a
@@ -648,6 +667,12 @@ impl<P> SubcontextBuilder<P> {
         }
         dsl_options.ledger = Some(ledger);
         dsl_options.resources = Some(parent.resources().clone());
+        // The body is a scope of the parent's: a name it reads and
+        // declares nowhere is the parent's or refused, and a projection
+        // of the parent's cursor is the parent's wire (polydat_grammar.md
+        // §4). The module keeps the scope with its options, so its
+        // program on every engine is built under the same rule.
+        dsl_options.enclosing = Some(parent.enclosing.clone());
         // The module is one source built once per engine: the
         // interpreter's program, compiled below, folds its
         // compile-constant steps into this record, and the program

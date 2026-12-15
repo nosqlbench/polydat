@@ -193,6 +193,8 @@ mod rustdoc_examples;
 mod sampling_test;
 #[path = "scope_composition.rs"]
 mod scope_composition;
+#[path = "scope_module_names.rs"]
+mod scope_module_names;
 #[path = "scope_trees.rs"]
 mod scope_trees;
 #[path = "scoped_expr.rs"]

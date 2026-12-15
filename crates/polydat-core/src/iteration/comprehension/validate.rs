@@ -505,17 +505,26 @@ pub fn suggest_nearest<'a>(
     known: impl IntoIterator<Item = &'a str> + Clone,
 ) {
     for read in reads {
-        let len = read.name.chars().count();
-        let limit = (len / 3).max(1);
-        read.nearest = known
-            .clone()
-            .into_iter()
-            .filter(|k| *k != read.name && !k.starts_with("__"))
-            .map(|k| (crate::dsl::registry::edit_distance(&read.name, k), k))
-            .filter(|(d, _)| *d <= limit && *d < len)
-            .min_by_key(|(d, _)| *d)
-            .map(|(_, k)| k.to_string());
+        read.nearest = nearest_name(&read.name, known.clone());
     }
+}
+
+/// The name of `known` nearest to `name`, by the rule
+/// [`suggest_nearest`] applies to each read: within a third of its
+/// length in single-character edits (at least one, and fewer than its
+/// length), the first of equally near names winning, and never `name`
+/// itself or a compiler-internal `__` name. `None` where no known name
+/// is that near.
+pub fn nearest_name<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let len = name.chars().count();
+    let limit = (len / 3).max(1);
+    known
+        .into_iter()
+        .filter(|k| *k != name && !k.starts_with("__"))
+        .map(|k| (crate::dsl::registry::edit_distance(name, k), k))
+        .filter(|(d, _)| *d <= limit && *d < len)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k.to_string())
 }
 
 /// What a consumption surface supplies to the names a comprehension's

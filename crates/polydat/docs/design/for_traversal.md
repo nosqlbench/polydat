@@ -488,6 +488,18 @@ or does not have, and the error says which:
 `rows.partitions` at line 2, col 6: `rows` is not a cursor in this scope, so it has no `partitions` projection
 ```
 
+Inside a body, a projection of a cursor the body does not declare is
+looked for in the scopes around it, and the error names the scope the
+cursor was found in, or says no scope around the body declares it. A
+scope module built under a parent reads its parent's cursor projections
+the same way, through the same cascade
+([subcontext_construction.md](subcontext_construction.md) §2.5):
+
+```text
+`q.bogus` at line 5, col 12: cursor `q` of the scope `for x in 0..3` at line 4, col 1 opens in has no projection `bogus`; its projections are `ordinal`, `partitions`; a cursor declared `over` a partition also has `cursor`
+`r.ordinal` at line 3, col 12: `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r`
+```
+
 A source reads a projection only as the whole source. One inside a
 source expression, `p in subdivide(rows.cursor, 2)`, is refused with a
 message that says to bind it to a name first (`c := rows.cursor`) and

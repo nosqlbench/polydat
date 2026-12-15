@@ -866,7 +866,10 @@ pub(super) fn outer_dotted_reads(
 /// Names a body declares itself, so they are not cascaded from the
 /// parent: binding targets, element names, declared inputs and externs,
 /// module names, and cursors with their projection sources.
-fn body_declared(body: &[Statement], elements: &[(String, PortType)]) -> BTreeSet<String> {
+pub(super) fn body_declared(
+    body: &[Statement],
+    elements: &[(String, PortType)],
+) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = elements.iter().map(|(n, _)| n.clone()).collect();
     names.insert("cycle".to_string());
     for stmt in body {
@@ -1161,6 +1164,36 @@ fn outer_projections(body: &[Statement], declared: &BTreeSet<String>) -> Vec<Pro
         .collect()
 }
 
+/// The wires of the projections `body` reads from the scope around it
+/// ([`outer_projections`]), in source order: what a `for` body
+/// ([`child_file`]) and a module built under a parent
+/// ([`EnclosingScope::cascade`](super::enclosing::EnclosingScope::cascade))
+/// each cascade from the enclosing scope, under the wire's name
+/// (`q__ordinal` for `q.ordinal`), so the body reads an enclosing
+/// cursor's projection as its own.
+pub(super) fn outer_projection_wires(
+    body: &[Statement],
+    declared: &BTreeSet<String>,
+) -> Vec<String> {
+    outer_projections(body, declared)
+        .iter()
+        .map(ProjectionRef::wire)
+        .collect()
+}
+
+/// The extern a body declares for a wire `name` of the scope around it,
+/// typed `ty` as that scope has it: one of a `for` body's cascade
+/// ([`child_file`]), or a name or projection a module body reads of its parent
+/// ([`EnclosingScope::cascade`](super::enclosing::EnclosingScope::cascade)).
+pub(super) fn cascade_extern(name: &str, ty: PortType, span: Span) -> Statement {
+    Statement::ExternPort(ExternPort {
+        name: name.to_string(),
+        typ: ty.to_keyword().to_string(),
+        default: None,
+        span,
+    })
+}
+
 /// The projection wires the `for` forms of a program read from its top
 /// scope, at any depth ([`for_form_projections`]). The compiler keeps
 /// each as an output of the program, so the traversal that reads it
@@ -1212,11 +1245,7 @@ pub fn child_file(
     // A projection of a name outside the body cascades by its wire, so
     // the body reads an enclosing cursor's `partitions` as its own
     // expressions and nested traversals name it.
-    referenced.extend(
-        outer_projections(&f.body, &declared)
-            .iter()
-            .map(ProjectionRef::wire),
-    );
+    referenced.extend(outer_projection_wires(&f.body, &declared));
 
     // A projection the comprehension reads of a name the body declares
     // again, as a body may declare a cursor its parent has, is the
@@ -1264,12 +1293,7 @@ pub fn child_file(
         }));
     }
     for (name, ty) in &cascade {
-        statements.push(Statement::ExternPort(ExternPort {
-            name: name.clone(),
-            typ: ty.to_keyword().to_string(),
-            default: None,
-            span,
-        }));
+        statements.push(cascade_extern(name, *ty, span));
     }
     for (name, value) in constants {
         statements.push(Statement::Binding(Binding {

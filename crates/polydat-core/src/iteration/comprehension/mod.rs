@@ -97,7 +97,7 @@ pub use source::Source;
 pub use strategy::{StrategyName, ZipMode};
 pub use validate::{
     Mode, NameRead, ReadSite, Surface, Validated, ValidationError, ValidationReport,
-    ValidationWarning, check_dispensable, check_names, check_names_in, outer_reads,
+    ValidationWarning, check_dispensable, check_names, check_names_in, nearest_name, outer_reads,
     suggest_nearest, unresolved_names, validate,
 };
 

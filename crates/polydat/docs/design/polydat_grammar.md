@@ -459,9 +459,30 @@ or the type matters to a reader. In both cases the host boundary applies
 the same check: a host that fails to supply an inferred slot gets a
 reported mismatch, not a default. Under `pragma strict` (the strict
 compile flag) a program declares every input, and a name read and
-declared nowhere is refused, naming it. A body (§[16](#sec-for)) has a
-parent scope: a name it reads is the parent's (§[18.3](#sec-axiom-statements),
-G1), and one the parent does not have is refused as an unknown wire.
+declared nowhere is refused, naming it.
+
+That holds for a top-level program, which has no parent. A body
+(§[16](#sec-for)) has a parent scope: a name it reads is the parent's
+(§[18.3](#sec-axiom-statements), G1), and one the parent does not have is
+refused as an unknown wire. A scope module built under a parent
+(`SubcontextBuilder::under`, `ScopeKernel::subcontext_builder`,
+`PolydatMatter::build_under`, an op template's result bindings;
+[subcontext_construction.md](subcontext_construction.md) §2.5) has a
+parent too, and reads by the same rule. A name it reads and does not
+declare is the parent's value, through an extern of the name typed as
+the parent has it, which the binder fills when the module is
+instantiated; a coordinate of the parent (`cycle`) is the module's own
+coordinate of that name, which `put_coordinates` positions, as a `for`
+body has its own `cycle`. A name neither the module nor the parent
+declares is refused when the module is built, naming the name, the
+binding that reads it and where, and the nearest known name:
+
+```text
+compile error: `sede` read by `y` at line 1, col 1 is declared neither by this module nor by the scope this module is built under; did you mean `seed`?; a module built under a scope reads only the names that scope or the module declares, so declare it in the module (`input`, `extern`, or a binding) if the module is to supply it
+```
+
+A module that is to supply a name itself declares it, with an `input`,
+an `extern`, or a binding, and reads it as its own.
 
 The compiler treats `cycle` like any other name. It is the
 conventional name of the primary coordinate, the one a host advances,
@@ -1444,6 +1465,22 @@ parenthesized name is the name (`(p).a` is `p.a`). **Chained** dots are
 accepted and flattened with `__`: `q.cursor.idx` becomes
 `FieldAccess { source: "q__cursor", field: "idx" }`, reading wire
 `q__cursor__idx`.
+
+A projection of a cursor the scope does not declare is the projection of
+an enclosing scope's cursor: a `for` body (§[16](#sec-for)) and a scope
+module built under a parent (§[4](#sec-inputs)) each read `q.ordinal` of
+a cursor `q` around them as they read a plain name of that scope, through
+an extern of the projection's wire (`q__ordinal`), at any depth where each
+scope between carries it. A scope carries every projection of a cursor it
+declares, read or not, and a projection of an enclosing cursor that its
+own body reads. A projection of a name that is a cursor in no scope
+around the body, and one the cursor lacks, are refused, naming the scope
+the cursor was found in:
+
+```text
+`r.ordinal` at line 1, col 6: `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r`
+`q.bogus` at line 1, col 6: cursor `q` of the scope this module is built under has no projection `bogus`; its projections are `ordinal`, `partitions`; a cursor declared `over` a partition also has `cursor`
+```
 
 <a id="sec-cursors"></a>
 ### 11.2 Cursors

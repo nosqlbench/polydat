@@ -17,6 +17,7 @@ pub use polydat_grammar::{
 pub mod compile;
 pub mod const_constraints;
 pub mod cursor_sugar;
+pub(crate) mod enclosing;
 pub mod events;
 pub mod factories;
 /// External-facing factory module. Made `pub` (was `pub(crate)`) so

@@ -123,8 +123,9 @@ Every option set, the default one included, compiles through the ordinary
 Polydat compiler the same way. `finalize` completes the options with what
 belongs to the scope: it adds to `inferred_externs` the externs the builder
 synthesized as inferred, names its write-through externs as cell externs
-([input_variance.md](input_variance.md) §3, §7), and charges the compile to
-the parent's ledger. The interpreter's program compiles under it at
+([input_variance.md](input_variance.md) §3, §7), charges the compile to
+the parent's ledger, and gives the compile the parent's scope, which
+decides the names the body reads without declaring them (§2.5). The interpreter's program compiles under it at
 `finalize`, from the (possibly rewritten) statements, or from the re-joined
 source when no rewrite fired and every fragment is source. The module keeps
 the same options and compiles the same statements under them for every other
@@ -156,6 +157,48 @@ ordered list of output names. Resolving those names into a host pull plan is
 the consumer layer's job; this protocol only collects the registrations and
 passes them on.
 
+<a id="sec-body-names"></a>
+### 2.5 The names a body reads
+
+A module built under a parent is a scope of the parent's, and its body
+reads by the rule a `for` body reads by
+([polydat_grammar.md](polydat_grammar.md) §4): the names the module
+declares are its own, and every other name it reads is the parent's. The
+builder takes the parent's scope from its `ParentView`: every output and
+input the parent has, with its type, which of the inputs are coordinates,
+and the cursors the parent declares. Every path that builds a module
+under a parent goes through `finalize`, so every one reads the same way:
+`SubcontextBuilder::under`, `ScopeKernel::subcontext_builder` and
+`spawn`, `PolydatMatter::build_under` (and `PolydatKernel::build_subscope`
+and `ScopedExpr::bind` over it) from source or statements, and an op
+template's `add_result_bindings`. `ScopeModule::instantiate_under`
+instantiates a module so built.
+
+- A name the body reads, declares nowhere, and the parent has is the
+  parent's value: the compile declares an extern of the name, typed as the
+  parent has it, which the binder fills when the module is instantiated
+  (a parent `const` and an input by value, a computed output through its
+  cell). A coordinate of the parent is the module's own coordinate of the
+  name, positioned with `put_coordinates`.
+- A name the body reads and neither declares nor finds in the parent is
+  refused at `finalize`, as `ContractViolation::Compile`, naming the name,
+  the binding that reads it and where, and the nearest name the module or
+  the parent has.
+- A dotted projection of a cursor the body does not declare (`q.ordinal`)
+  is the parent's projection wire (`q__ordinal`), through an extern of the
+  wire, as a `for` body reads it. A parent has every projection of a
+  cursor it declares and each projection of an enclosing cursor its own
+  body reads, so a projection reaches a module any number of levels down
+  where each scope between reads it. A projection of no cursor in the
+  parent's scope, and one the cursor lacks, are refused naming the scope
+  the cursor was found in.
+
+`strict` refuses, as it does for a program, every name the body reads and
+does not declare, the parent's included. A program compiled on its own and
+bound under a parent (`bind_under`, `PolydatMatter::builder().program(…)`)
+was compiled with no parent: its undeclared names are its own inputs, as
+any program's are.
+
 ---
 
 ## 3. Finalization
@@ -170,8 +213,9 @@ passes them on.
 5. Parse every source body fragment and concatenate all statements.
 6. Rewrite shared export collisions into explicit write-through form.
 7. Compile the rewritten statements with the requested compile options,
-   charging the compile to the parent's `CompileLedger`; the module's
-   program carries that ledger.
+   charging the compile to the parent's `CompileLedger`, under the
+   parent's scope (§2.5): a name the body reads undeclared is the parent's
+   or refused. The module's program carries that ledger.
 8. Apply inherited-output marking before the program `Arc` is shared.
 9. Bake write-through metadata into the compiled program.
 10. Record a warning in the module's compile log for each declared import

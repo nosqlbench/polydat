@@ -1323,7 +1323,10 @@ pub fn lookup_registered(name: &str) -> Option<&'static FuncSig> {
     factories().find_map(|factory| factory.signatures().iter().find(|sig| sig.name == name))
 }
 
-/// The Levenshtein distance between `a` and `b`, in characters: what
+/// The edit distance between `a` and `b`, in characters: the fewest
+/// insertions, deletions, substitutions and swaps of two adjacent
+/// characters that make one the other (the optimal string alignment
+/// distance), so a transposed pair, `sede` for `seed`, is one edit. What
 /// [`suggest_function`] and a refused name's suggestion
 /// (`iteration::comprehension::suggest_nearest`) rank by.
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
@@ -1339,9 +1342,13 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     for i in 1..=a.len() {
         for j in 1..=b.len() {
             let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            matrix[i][j] = (matrix[i - 1][j] + 1)
+            let mut best = (matrix[i - 1][j] + 1)
                 .min(matrix[i][j - 1] + 1)
                 .min(matrix[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(matrix[i - 2][j - 2] + 1);
+            }
+            matrix[i][j] = best;
         }
     }
     matrix[a.len()][b.len()]
@@ -1350,6 +1357,19 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A swap of two adjacent characters is one edit, as an insertion, a
+    /// deletion and a substitution are.
+    #[test]
+    fn edit_distance_counts_a_transposition_as_one_edit() {
+        assert_eq!(edit_distance("sede", "seed"), 1);
+        assert_eq!(edit_distance("cycel", "cycle"), 1);
+        assert_eq!(edit_distance("seed", "seed"), 0);
+        assert_eq!(edit_distance("seed", "sed"), 1);
+        assert_eq!(edit_distance("seed", "send"), 1);
+        assert_eq!(edit_distance("abcd", "badc"), 2);
+        assert_eq!(edit_distance("", "abc"), 3);
+    }
 
     #[test]
     fn suggest_no_match() {
