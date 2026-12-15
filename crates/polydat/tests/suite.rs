@@ -28,6 +28,8 @@ mod adversarial_polydat;
 mod api_consistency;
 #[path = "argv_assignment.rs"]
 mod argv_assignment;
+#[path = "audit_routing.rs"]
+mod audit_routing;
 #[path = "bench_graphs.rs"]
 mod bench_graphs;
 #[cfg(feature = "cli")]

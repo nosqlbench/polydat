@@ -206,6 +206,35 @@ impl<P> SubcontextBuilder<P> {
         self
     }
 
+    /// Whether the body infers coordinates as a top-level program does
+    /// (subcontext_construction.md §2.5): the options'
+    /// [`CompileOptions::infer_coordinates`](crate::dsl::CompileOptions#structfield.infer_coordinates),
+    /// which this sets on the options the builder holds, so a later
+    /// [`Self::with_compile_options`] replaces it with that value's own.
+    ///
+    /// Off, the default, a name the body reads that neither the body nor
+    /// the parent declares is refused at [`Self::finalize`]. On, such a
+    /// name is the module's own `u64` coordinate, by the rule and the
+    /// code a top-level program's undeclared names take
+    /// (polydat_grammar.md §4): the names in name order, after the
+    /// inputs the body declares, whether or not it declares any. So a
+    /// body with `input a: u64` that reads `a + b`, with `b` declared
+    /// nowhere, has the coordinates `a` and `b`, which `put_coordinates`
+    /// positions. A name the parent declares still reads the parent's
+    /// value, and under `strict` every name read and not declared is
+    /// still refused.
+    ///
+    /// It applies to every name the body reads, whatever the parent is
+    /// and whatever coordinates the parent has. A host that wants
+    /// inference only for the first scope that takes coordinates checks
+    /// `coord_count() == 0` on the parent itself, and a host leaves it
+    /// off where a typo must be refused, as for a predicate whose every
+    /// name must be the parent's.
+    pub fn infer_coordinates(&mut self, infer: bool) -> &mut Self {
+        self.compile_options.infer_coordinates = infer;
+        self
+    }
+
     /// Declare names whose outputs
     /// the body emits purely to cascade values from an outer
     /// scope to descendants (so they don't double up the parent's
@@ -447,8 +476,10 @@ impl<P> SubcontextBuilder<P> {
     /// declare (`q.ordinal`) is the parent's projection wire, through an
     /// extern too. A name neither the body nor the parent declares is
     /// refused as [`ContractViolation::Compile`], naming the name, the
-    /// binding that reads it and the nearest known name, and so is a
-    /// projection of no cursor around the body, or one the cursor lacks.
+    /// binding that reads it and the nearest known name, unless the
+    /// builder infers coordinates ([`Self::infer_coordinates`]), when it
+    /// is the module's own `u64` coordinate; a projection of no cursor
+    /// around the body, or one the cursor lacks, is refused either way.
     ///
     /// Rule 2 (write-through rewrite, subcontext_construction.md
     /// §3.1): when a

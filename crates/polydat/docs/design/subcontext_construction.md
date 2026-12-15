@@ -117,7 +117,12 @@ context
 cursor_limit
 kernel_opt
 input_variance
+infer_coordinates
 ```
+
+`infer_coordinates` is also set by `SubcontextBuilder::infer_coordinates`,
+which writes the same field of the options the builder holds, so the last
+of the two calls decides (§2.5).
 
 Every option set, the default one included, compiles through the ordinary
 Polydat compiler the same way. `finalize` completes the options with what
@@ -183,7 +188,7 @@ instantiates a module so built.
 - A name the body reads and neither declares nor finds in the parent is
   refused at `finalize`, as `ContractViolation::Compile`, naming the name,
   the binding that reads it and where, and the nearest name the module or
-  the parent has.
+  the parent has, unless the builder infers coordinates (below).
 - A dotted projection of a cursor the body does not declare (`q.ordinal`)
   is the parent's projection wire (`q__ordinal`), through an extern of the
   wire, as a `for` body reads it. A parent has every projection of a
@@ -192,6 +197,28 @@ instantiates a module so built.
   where each scope between reads it. A projection of no cursor in the
   parent's scope, and one the cursor lacks, are refused naming the scope
   the cursor was found in.
+
+`SubcontextBuilder::infer_coordinates(true)` (the options'
+`infer_coordinates`, §2.3) makes a name the body reads that neither the
+body nor the parent declares the module's own `u64` coordinate, where it
+is refused, by the rule and the code a top-level program's undeclared
+names take ([polydat_grammar.md](polydat_grammar.md) §4): the names in
+name order, after the inputs the body declares, whether or not the body
+declares any. So a body with `input a: u64` that reads `a + b`, with `b`
+declared nowhere, has the coordinates `a` and `b` with the option on, and
+is refused naming `b` with it off, its default. A name the parent declares
+is still the parent's value, and a coordinate of the parent is still the
+module's own coordinate of the name, among the others in name order.
+Under a workload root of `extern seed: u64 = 0` and `root_x := seed + 1`,
+which has no coordinates, the body `id := hash(cycle + seed)` has the
+inputs `cycle` and `seed`: `cycle` its one coordinate, which
+`put_coordinates` positions, and `seed` the root's value. The option
+applies to every name the body reads, whatever the parent is and whatever
+coordinates the parent has: a host that wants inference only for the first
+scope that takes coordinates checks `coord_count() == 0` on the parent
+itself, and a host leaves it off for a body whose every name must be
+found, such as a predicate where a typo is to be refused. `strict` refuses
+the name with the option on too.
 
 `strict` refuses, as it does for a program, every name the body reads and
 does not declare, the parent's included. A program compiled on its own and
@@ -214,8 +241,9 @@ any program's are.
 6. Rewrite shared export collisions into explicit write-through form.
 7. Compile the rewritten statements with the requested compile options,
    charging the compile to the parent's `CompileLedger`, under the
-   parent's scope (§2.5): a name the body reads undeclared is the parent's
-   or refused. The module's program carries that ledger.
+   parent's scope (§2.5): a name the body reads undeclared is the parent's,
+   or refused, or, where the builder infers coordinates, the module's own
+   coordinate. The module's program carries that ledger.
 8. Apply inherited-output marking before the program `Arc` is shared.
 9. Bake write-through metadata into the compiled program.
 10. Record a warning in the module's compile log for each declared import
@@ -287,7 +315,11 @@ the call consumes the module and returns the new `ScopeKernel<Child<P>>`, or a
 2. It records the child name.
 3. It creates a kernel for the closed child program on the parent's engine
    and binds it under the parent (`ScopeModule::instantiate_under`, through
-   `kernel::bind_under`). The child is a separate kernel that owns its
+   `kernel::bind_under`). The program on that engine is compiled from the
+   module's statements under the module's options, so it has the inputs
+   the interpreter's program has, the coordinates an `infer_coordinates`
+   build inferred included (§2.5), and the host positions them with
+   `put_coordinates` on the child. The child is a separate kernel that owns its
    outputs and their storage ([Runtime Model](runtime_model.md) R4). Shared
    cells visible at the parent attach to matching child slots and remain
    available for transitive descendant wiring. A binding failure releases

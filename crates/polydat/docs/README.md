@@ -93,10 +93,13 @@ How the parts work and how to use them from a host program.
   of a release, including raising the internal dependency requirements so a host's
   lockfile picks up every crate the release publishes.
 - [Porting to 0.17.0](guides/porting_to_0_17_0.md): every change a host
-  sees from 0.16.0 to 0.17.0: a cursor's schema carries its range,
-  start included, and a cursor walks from it; a cursor bound that folds
-  to None is refused; and a malformed placeholder in a string literal is
-  text, not an inferred input.
+  sees from 0.16.0 to 0.17.0, most of it shipped in 0.16.1: a cursor's
+  schema carries its range, start included, and a cursor walks from it;
+  a cursor bound that folds to None is refused; a malformed placeholder
+  in a string literal is text, not an inferred input; a scope module
+  reads its parent's names and, where the builder asks, infers its own
+  coordinates; and the audit channel with no sink goes to the `log`
+  crate, not stderr.
 - [Porting to 0.15.0](guides/porting_to_0_15_0.md): every change a host
   sees from 0.14.0 to 0.15.0: a constant of the wrong kind is refused
   when the program is built, and a missing value (`json_text` of no

@@ -25,7 +25,8 @@
 //! Diag emission routes through [`crate::library::support::audit`] so the
 //! host's installed audit sink forwards every line to its own logger
 //! alongside the rest of the run trace. With no sink installed (unit
-//! tests, dryrun, pre-init) lines fall back to stderr.
+//! tests, dryrun, pre-init) each line is a `log` crate record at its
+//! level, which the host's `log` logger shows or drops.
 
 use crate::ast::Value;
 use crate::derive_support::DeclaredValue;

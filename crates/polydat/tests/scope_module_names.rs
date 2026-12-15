@@ -9,7 +9,10 @@
 //! declared nowhere is refused at build, naming the name, the binding
 //! that reads it, and the nearest known name. A dotted projection of an
 //! enclosing scope's cursor (`q.ordinal`) resolves in the module as a
-//! plain name of the parent does, to the parent's projection wire. Each
+//! plain name of the parent does, to the parent's projection wire. A
+//! builder that infers coordinates (`SubcontextBuilder::infer_coordinates`)
+//! takes a name declared nowhere as the module's own `u64` coordinate, as
+//! a program does, and `strict` still refuses it. Each
 //! rule is checked on every path that builds a module under a parent and
 //! on every engine and provenance mode, parent and child.
 
@@ -345,4 +348,200 @@ fn a_for_body_names_the_scope_of_an_enclosing_cursor() {
         ),
         "{err}"
     );
+}
+
+/// [`build`] with [`SubcontextBuilder::infer_coordinates`] set to
+/// `infer`, under `options`.
+fn build_inferring(
+    parent: &dyn Kernel,
+    source: &str,
+    infer: bool,
+    options: CompileOptions,
+) -> Result<ScopeModule<Child<RootMarker>>, ContractViolation> {
+    let mut b = SubcontextBuilder::under(parent);
+    b.context(SourceContext::new("child"))
+        .with_compile_options(options)
+        .infer_coordinates(infer)
+        .body(BodyFragment::PolydatSource(source.to_string()));
+    b.finalize()
+}
+
+/// [`build_inferring`] with the option on, instantiated under `parent`
+/// on `engine`.
+fn inferring_child(parent: &dyn Kernel, source: &str, engine: Engine) -> Box<dyn Kernel> {
+    build_inferring(parent, source, true, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("{engine}: {e}"))
+        .instantiate_under(parent, engine, &[])
+        .unwrap_or_else(|e| panic!("{engine}: {e}"))
+}
+
+/// The nmbrs workload root: an extern and no coordinates.
+const ROOT: &str = "extern seed: u64 = 0\nroot_x := seed + 1\n";
+/// The nmbrs phase: reads `cycle`, which nothing declares, and the
+/// root's `seed`.
+const PHASE: &str = "id := hash(cycle + seed)\n";
+
+/// The nmbrs report: a phase built under a root with no coordinates
+/// infers `cycle` as its own coordinate when the builder infers
+/// coordinates, and reads the root's `seed`; the value is the one a
+/// program of the phase gives with both written.
+#[test]
+fn a_module_that_infers_coordinates_takes_an_undeclared_name_as_one() {
+    for parent_engine in engines() {
+        for child_engine in engines() {
+            let pair = format!("{parent_engine} → {child_engine}");
+            let mut parent = compile(ROOT, parent_engine);
+            assert_eq!(parent.coord_count(), 0, "{pair}");
+            parent
+                .set_input("seed", Value::U64(9))
+                .unwrap_or_else(|e| panic!("{pair}: {e}"));
+            let mut c = inferring_child(parent.as_ref(), PHASE, child_engine);
+            assert_eq!(
+                c.input_names(),
+                vec!["cycle".to_string(), "seed".to_string()],
+                "{pair}"
+            );
+            assert_eq!(c.coord_count(), 1, "{pair}: `cycle` is the coordinate");
+            c.put_coordinates(&[4]);
+            let mut top = compile(PHASE, child_engine);
+            top.put_coordinates(&[4, 9]);
+            assert_eq!(c.pull("id"), top.pull("id"), "{pair}: the root's `seed`");
+            c.put_coordinates(&[5]);
+            top.put_coordinates(&[5, 9]);
+            assert_eq!(
+                c.pull("id"),
+                top.pull("id"),
+                "{pair}: the host positions `cycle`"
+            );
+        }
+    }
+}
+
+/// Without the option the phase is refused, as since 0.16.1; under
+/// `strict` it is refused with the option too.
+#[test]
+fn without_the_option_or_under_strict_the_name_is_refused() {
+    for engine in engines() {
+        let parent = compile(ROOT, engine);
+        assert_eq!(
+            refusal(build_inferring(
+                parent.as_ref(),
+                PHASE,
+                false,
+                CompileOptions::default()
+            )),
+            "compile error: `cycle` read by `id` at line 1, col 1 is declared neither by this module nor by the scope this module is built under; a module built under a scope reads only the names that scope or the module declares, so declare it in the module (`input`, `extern`, or a binding) if the module is to supply it",
+            "{engine}: off"
+        );
+        let strict = CompileOptions::default().strict(true);
+        assert_eq!(
+            refusal(build_inferring(
+                parent.as_ref(),
+                "input a: u64\nx := a + b\n",
+                true,
+                strict.clone()
+            )),
+            "compile error: strict mode: `b` is read and not declared; declare each (`input b: u64`, an `extern`, or a binding)",
+            "{engine}: strict"
+        );
+        assert!(
+            refusal(build_inferring(parent.as_ref(), PHASE, true, strict)).contains("strict mode"),
+            "{engine}: strict, no input"
+        );
+    }
+}
+
+/// The option is a compile option: the builder's setter and the
+/// options' field are one value, the last one set.
+#[test]
+fn the_option_set_on_the_compile_options_is_the_builder_s() {
+    let engine = Engine::Interpreter(JitMode::Auto);
+    let parent = compile(ROOT, engine);
+    let module = build_inferring(
+        parent.as_ref(),
+        PHASE,
+        false,
+        CompileOptions::default().infer_coordinates(true),
+    );
+    assert!(module.is_err(), "the builder's `false`, set last");
+    let mut b = SubcontextBuilder::under(parent.as_ref());
+    b.infer_coordinates(false)
+        .with_compile_options(CompileOptions::default().infer_coordinates(true))
+        .body(BodyFragment::PolydatSource(PHASE.into()));
+    let c = b
+        .finalize()
+        .expect("the options' `true`, set last")
+        .instantiate_under(parent.as_ref(), engine, &[])
+        .expect("instantiates");
+    assert_eq!(
+        c.input_names(),
+        vec!["cycle".to_string(), "seed".to_string()]
+    );
+}
+
+/// Under a parent that has coordinates, a coordinate of the parent is
+/// the module's own coordinate of the name, and a name declared nowhere
+/// is a coordinate beside it, in name order, as a program's are.
+#[test]
+fn the_option_under_a_parent_with_coordinates() {
+    for parent_engine in engines() {
+        for child_engine in engines() {
+            let pair = format!("{parent_engine} → {child_engine}");
+            let mut parent = compile(PARENT, parent_engine);
+            parent.put_coordinates(&[4]);
+            // A computed output reaches the child through the cell the
+            // parent writes when it computes it.
+            assert_eq!(parent.pull("seed"), Value::U64(12), "{pair}");
+            let mut c = inferring_child(parent.as_ref(), "y := cycle + seed + zzz\n", child_engine);
+            assert_eq!(c.coord_count(), 2, "{pair}");
+            assert_eq!(
+                c.input_names()[..2],
+                ["cycle".to_string(), "zzz".to_string()],
+                "{pair}"
+            );
+            c.put_coordinates(&[4, 5]);
+            assert_eq!(c.pull("y"), Value::U64(21), "{pair}");
+        }
+    }
+}
+
+/// A body that declares one `input` and reads another name nothing
+/// declares infers that name too, as a program does whether or not it
+/// declares others: `input a: u64` and `a + b` has the coordinates `a`
+/// and `b`, those of the same program compiled on its own. Without the
+/// option `b` is refused.
+#[test]
+fn the_option_with_a_body_that_declares_an_input_matches_a_program() {
+    const BODY: &str = "input a: u64\nx := a + b + seed\n";
+    for parent_engine in engines() {
+        for child_engine in engines() {
+            let pair = format!("{parent_engine} → {child_engine}");
+            let mut parent = compile(ROOT, parent_engine);
+            parent
+                .set_input("seed", Value::U64(9))
+                .unwrap_or_else(|e| panic!("{pair}: {e}"));
+            let mut c = inferring_child(parent.as_ref(), BODY, child_engine);
+            let top = compile("input a: u64\nx := a + b\n", child_engine);
+            assert_eq!(c.coord_count(), 2, "{pair}");
+            assert_eq!(c.coord_count(), top.coord_count(), "{pair}");
+            assert_eq!(
+                c.input_names()[..2],
+                top.input_names()[..],
+                "{pair}: `a` then `b`"
+            );
+            c.put_coordinates(&[2, 3]);
+            assert_eq!(c.pull("x"), Value::U64(14), "{pair}");
+        }
+        let parent = compile(ROOT, parent_engine);
+        let text = refusal(build_inferring(
+            parent.as_ref(),
+            BODY,
+            false,
+            CompileOptions::default(),
+        ));
+        assert!(
+            text.starts_with("compile error: `b` read by `x` at line 2, col 1 is declared neither"),
+            "{parent_engine}: {text}"
+        );
+    }
 }

@@ -13,9 +13,10 @@
 //!
 //! Output is routed through [`set_log_fn`] when the caller (the
 //! activity runner, the test harness, …) installs a sink. With no
-//! sink installed, lines go to stderr — preserves visibility from
-//! contexts that don't carry an `observer::log` plumbing path
-//! (unit tests, the `dryrun=` paths).
+//! sink installed, each line is a record of the [`log`](mod@log)
+//! crate at the matching level, with this module's path as its target,
+//! so the host's logger, or its absence, decides what shows: a library
+//! prints nothing of its own.
 
 use std::sync::OnceLock;
 
@@ -50,21 +51,30 @@ where
     let _ = LOG_FN.set(Box::new(f));
 }
 
-/// Emit a leveled message through the configured sink, falling
-/// back to stderr when no sink is installed (unit tests, dryrun
-/// paths, pre-init).
+/// Emit a leveled message through the configured sink. With no sink
+/// installed (unit tests, dryrun paths, pre-init, a host that never
+/// installs one) it is a [`log`](mod@log) record at the matching
+/// level, targeted at this module, which the process's `log` logger
+/// shows or drops as it is configured; with no logger it is dropped.
+/// [`LogBridge`] forwards only vectordata's records, so it never takes
+/// one of these back into this channel.
 pub fn log(level: LogLevel, msg: &str) {
     if let Some(f) = LOG_FN.get() {
         f(level, msg);
     } else {
-        let tag = match level {
-            LogLevel::Trace => "TRC",
-            LogLevel::Debug => "DBG",
-            LogLevel::Info => "INF",
-            LogLevel::Warn => "WRN",
-            LogLevel::Error => "ERR",
-        };
-        eprintln!("{tag} {msg}");
+        log::log!(log::Level::from(level), "{msg}");
+    }
+}
+
+impl From<LogLevel> for log::Level {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => log::Level::Error,
+            LogLevel::Warn => log::Level::Warn,
+            LogLevel::Info => log::Level::Info,
+            LogLevel::Debug => log::Level::Debug,
+            LogLevel::Trace => log::Level::Trace,
+        }
     }
 }
 
@@ -88,8 +98,11 @@ impl From<log::Level> for LogLevel {
 ///
 /// polydat never installs it: a process has one `log` logger, and
 /// choosing it is the host's call. A host with no logger of its own
-/// installs this one with [`LogBridge::install`]; a host that has one
-/// already receives vectordata's records through it.
+/// installs this one with [`LogBridge::install`], beside a sink
+/// ([`set_log_fn`]) the records reach; a host that has a logger
+/// already receives vectordata's records through it. With the bridge
+/// installed and no sink, the channel's lines are records the bridge
+/// does not forward, so they are dropped, as vectordata's are.
 pub struct LogBridge;
 
 impl LogBridge {

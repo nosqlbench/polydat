@@ -482,7 +482,13 @@ compile error: `sede` read by `y` at line 1, col 1 is declared neither by this m
 ```
 
 A module that is to supply a name itself declares it, with an `input`,
-an `extern`, or a binding, and reads it as its own.
+an `extern`, or a binding, and reads it as its own. A host whose module
+is to take such names as a program does builds it with
+`SubcontextBuilder::infer_coordinates(true)` (`CompileOptions`'s
+`infer_coordinates`): a name neither the module nor the parent declares
+is then the module's own `u64` coordinate, by this section's rule for a
+program, whether or not the module declares other inputs, and a name the
+parent declares is still the parent's. `strict` refuses it either way.
 
 The compiler treats `cycle` like any other name. It is the
 conventional name of the primary coordinate, the one a host advances,

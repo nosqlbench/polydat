@@ -858,8 +858,9 @@ mod jit_impl {
                             why[m] = None;
                         }
                         // Formation is diagnosable state too: cone-aware
-                        // bench reporting keys on this line to verify
-                        // extraction actually ran.
+                        // reporting keys on this line, through its audit
+                        // sink or its `log` logger, to verify extraction
+                        // actually ran.
                         crate::library::support::audit::debug(&format!(
                             "jit cone: fused {} members ({} boundary in, {} out): {}",
                             plan.members.len(),

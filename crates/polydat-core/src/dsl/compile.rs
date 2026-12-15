@@ -652,6 +652,28 @@ pub struct CompileOptions {
     /// A program compiled from source has no result bindings and does
     /// not read it.
     pub kernel_opt: crate::kernel::KernelOptLevel,
+    /// Whether a module built under a parent infers coordinates as a
+    /// program does (subcontext_construction.md §2.5): a name the module
+    /// reads that neither the module nor the parent declares becomes the
+    /// module's own `u64` coordinate, by the rule and the code a
+    /// top-level program's undeclared names take (polydat_grammar.md §4).
+    /// That rule holds whether or not the module declares inputs of its
+    /// own: a body with `input a: u64` that reads `a + b`, with `b`
+    /// declared nowhere, has the coordinates `a` and `b`. A name the
+    /// parent declares still reads the parent's value, and `strict`
+    /// still refuses every name read and not declared.
+    ///
+    /// `false`, the default, refuses such a name, naming it and the
+    /// nearest known name. It applies to every name the module reads,
+    /// whatever the parent is and whatever coordinates the parent has: a
+    /// host that wants inference only for the first scope that takes
+    /// coordinates checks `coord_count() == 0` on the parent itself, and
+    /// a host leaves it off where a typo must be refused. A program
+    /// compiled on its own has no parent and infers whatever this says.
+    /// A scope builder sets it with
+    /// [`SubcontextBuilder::infer_coordinates`](crate::kernel::subcontext::SubcontextBuilder::infer_coordinates),
+    /// and the module keeps it with its options for every engine.
+    pub infer_coordinates: bool,
     /// The scope the program is built under, when a scope builder builds
     /// it as a module of a parent (`SubcontextBuilder::finalize`): the
     /// names a module body may read without declaring them, the parent's
@@ -758,6 +780,12 @@ impl CompileOptions {
     /// Set [`Self::kernel_opt`](#structfield.kernel_opt).
     pub fn kernel_opt(mut self, level: crate::kernel::KernelOptLevel) -> Self {
         self.kernel_opt = level;
+        self
+    }
+
+    /// Set [`Self::infer_coordinates`](#structfield.infer_coordinates).
+    pub fn infer_coordinates(mut self, infer: bool) -> Self {
+        self.infer_coordinates = infer;
         self
     }
 
@@ -2371,6 +2399,11 @@ pub(super) struct Compiler {
     /// the cursors a projection refusal looks for
     /// ([`Self::projection_refusal`]).
     pub(super) enclosing: Option<std::sync::Arc<super::enclosing::EnclosingScope>>,
+    /// Whether a name a module reads that neither it nor its parent
+    /// ([`Self::enclosing`]) declares is the module's own coordinate,
+    /// as a program's is, rather than refused: [`CompileOptions`]'s
+    /// `infer_coordinates`.
+    pub(super) infer_coordinates: bool,
     /// The wires of the projections the program reads of cursors it does
     /// not declare (`q__ordinal` for `q.ordinal`), its `for` forms'
     /// included ([`outer_projection_wires`](super::traversal::outer_projection_wires)):
@@ -2738,6 +2771,7 @@ impl Compiler {
             target_engine: None,
             nested: false,
             enclosing: None,
+            infer_coordinates: false,
             outer_projection_wires: Vec::new(),
             type_aliases: std::collections::HashMap::new(),
             records: std::collections::HashMap::new(),
@@ -3951,6 +3985,32 @@ impl Compiler {
         Ok(())
     }
 
+    /// The names `file` reads that it declares nowhere and that are not
+    /// among the inputs it declares, in name order: the coordinates a
+    /// program infers, after the inputs it declares, whether or not it
+    /// declares any (polydat_grammar.md §4). A module built under a
+    /// parent takes the same names, less those the parent supplies, and
+    /// keeps the rest as its coordinates where it infers them
+    /// ([`CompileOptions`]'s `infer_coordinates`). Under `strict` any
+    /// such name is refused, naming each.
+    fn undeclared_inputs(&self, file: &PolydatFile) -> Result<Vec<String>, String> {
+        let undeclared = undeclared_names(file, &self.input_names);
+        if self.strict && !undeclared.is_empty() {
+            return Err(format!(
+                "strict mode: {} {} read and not declared; declare each \
+                 (`input {}: u64`, an `extern`, or a binding)",
+                undeclared
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if undeclared.len() == 1 { "is" } else { "are" },
+                undeclared[0]
+            ));
+        }
+        Ok(undeclared)
+    }
+
     /// Assemble the parent program: inputs and their passthroughs,
     /// externs, bindings, cursors, tiles, and the output set. Every
     /// entry point builds its assembler here, so a kernel and an
@@ -3992,37 +4052,28 @@ impl Compiler {
         // is refused, naming it. A body's names are its parent's, and
         // one its parent does not have is refused as an unknown wire.
         if !self.nested {
-            let undeclared = undeclared_names(&canonical, &self.input_names);
-            if self.strict && !undeclared.is_empty() {
-                return Err(format!(
-                    "strict mode: {} {} read and not declared; declare each \
-                     (`input {}: u64`, an `extern`, or a binding)",
-                    undeclared
-                        .iter()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if undeclared.len() == 1 { "is" } else { "are" },
-                    undeclared[0]
-                ));
-            }
-            match self.enclosing.clone().filter(|e| e.resolves_names()) {
+            let undeclared = self.undeclared_inputs(&canonical)?;
+            let inferred = match self.enclosing.clone().filter(|e| e.resolves_names()) {
                 // A module built under a parent reads the names the
                 // parent has, as a `for` body does: each through an
                 // extern the binder fills, and a coordinate of the parent
                 // as its own coordinate. One the parent lacks too is
-                // refused, naming where it is read. A projection of the
+                // refused, naming where it is read, unless the module
+                // infers coordinates, when it is the module's own
+                // coordinate as a program's is. A projection of the
                 // parent's cursor is the parent's wire, through an extern
                 // too.
                 Some(enclosing) => {
-                    let unknown: Vec<String> = undeclared
-                        .iter()
-                        .filter(|n| !enclosing.has(n))
-                        .cloned()
-                        .collect();
-                    if !unknown.is_empty() {
-                        let known = declared_names(&canonical, &self.input_names);
-                        return Err(enclosing.undeclared_refusal(&canonical, &unknown, &known));
+                    if !self.infer_coordinates {
+                        let unknown: Vec<String> = undeclared
+                            .iter()
+                            .filter(|n| !enclosing.has(n))
+                            .cloned()
+                            .collect();
+                        if !unknown.is_empty() {
+                            let known = declared_names(&canonical, &self.input_names);
+                            return Err(enclosing.undeclared_refusal(&canonical, &unknown, &known));
+                        }
                     }
                     let cascade = enclosing.cascade(&undeclared, &self.outer_projection_wires);
                     let cascaded: HashSet<String> = cascade
@@ -4032,12 +4083,15 @@ impl Compiler {
                             _ => None,
                         })
                         .collect();
-                    self.input_names
-                        .extend(undeclared.into_iter().filter(|n| !cascaded.contains(n)));
                     canonical.statements.splice(0..0, cascade);
+                    undeclared
+                        .into_iter()
+                        .filter(|n| !cascaded.contains(n))
+                        .collect()
                 }
-                None => self.input_names.extend(undeclared),
-            }
+                None => undeclared,
+            };
+            self.input_names.extend(inferred);
         }
 
         let file = &canonical;
@@ -4426,6 +4480,7 @@ impl Prepared {
         compiler.inferred_externs = options.inferred_externs.clone();
         compiler.cell_externs = options.cell_externs.clone();
         compiler.enclosing = options.enclosing.clone();
+        compiler.infer_coordinates = options.infer_coordinates;
         compiler.pragmas = pragmas;
         if let Some(ledger) = &options.ledger {
             compiler.ledger = ledger.clone();

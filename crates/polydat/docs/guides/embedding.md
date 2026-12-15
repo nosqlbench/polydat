@@ -1380,11 +1380,15 @@ such as a wall clock or a true random source; a host should check it
 before relying on replay. Side-channel nodes such as `emit_row` do not
 make it false: they write outward but read nothing that varies.
 
-The compiler and the data-source nodes also write an audit log. With no
-sink installed it goes to stderr, which is where the `DBG jit cone`
-lines come from when the example above runs. A host that has its own
-logger installs it once with `library::support::audit::set_log_fn`,
-which receives a severity and a line and is called from every thread.
+The compiler and the data-source nodes also write an audit log, such as
+the `jit cone: fused …` line at `Debug` for each cone the example
+above builds. A host that has its own logger installs it once with
+`library::support::audit::set_log_fn`, which receives a severity and a
+line and is called from every thread. With no sink installed each line
+is a record of the `log` crate at its level, targeted at
+`polydat_core::library::support::audit`, so a host's `log` logger
+shows or filters it as it does any other crate's, and a host with
+neither prints nothing.
 
 ## 14. Where to go next
 

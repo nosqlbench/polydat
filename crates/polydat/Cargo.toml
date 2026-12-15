@@ -82,6 +82,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 half = "2"
 inventory = "0.3.24"
 trybuild = "1.0.121"
+# The audit channel's records with no sink installed (tests/audit_routing.rs).
+log = "0.4"
 
 [lib]
 # The suite runs under nextest, which runs no doctests; the rustdoc

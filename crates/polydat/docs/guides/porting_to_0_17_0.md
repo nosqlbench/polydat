@@ -2,7 +2,7 @@
 type: guide
 title: Porting to 0.17.0
 timestamp: 2026-12-15
-description: "The 0.17.0 release notes as a host reads them, covering every change since 0.16.0: a cursor carries its known start, a bound that folds to None is refused, only a string's placeholders that parse are interpolated, and a scope module built under a parent reads the parent's names and cursor projections and refuses a name declared nowhere; what stops compiling and its fix, the behavior that changes quietly, the new capabilities and the known issues."
+description: "The 0.17.0 release notes as a host reads them, covering every change since 0.16.0, most of which shipped in 0.16.1: a cursor carries its known start, a bound that folds to None is refused, only a string's placeholders that parse are interpolated, and a scope module built under a parent reads the parent's names and cursor projections and refuses a name declared nowhere, unless it infers coordinates as a program does; the audit channel with no sink goes to the `log` crate rather than stderr; what stops compiling and its fix, the behavior that changes quietly, the new capabilities and the known issues."
 tags: [release, host]
 ---
 
@@ -11,6 +11,14 @@ tags: [release, host]
 This guide covers porting a host from polydat 0.16.0 to 0.17.0. The
 changes in 0.15.0 are in [Porting to 0.15.0](porting_to_0_15_0.md); 0.16.0 shipped
 without a guide of its own.
+
+0.16.1 shipped most of what follows: a cursor's known range and the
+refusal of a cursor bound that folds to None, the string literal
+placeholders, the module-names rule (a scope module built under a parent
+reads the parent's names and cursor projections and refuses a name
+declared nowhere) and the edit distance of a suggestion. A host already
+on 0.16.1 reads only the entries marked **(0.17.0)**, which are new
+since it.
 
 ## Part 1: what stops compiling
 
@@ -38,6 +46,7 @@ without a guide of its own.
 | A placeholder in a string literal whose body does not parse as an expression is text, braces included, and reads nothing ([polydat_grammar.md](../design/polydat_grammar.md) §9). `s := "sum(increase(attempt_failure{phase=\"healthy\"}[1s]))"` is that text and adds no input, where `phase="healthy"` became an inferred coordinate (`Kernel::input_names`, `coord_count`) and the string rendered `attempt_failure0`. The parse left such a literal plain, and the compiler then interpolated it a second time with a scan of its own; it no longer interpolates a string literal, and no collector of free names (the compiler's, a module's or a body's, `refs::referenced_names`) reads one. Beside a placeholder that parses, a malformed one is text in the interpolated string: `"{:05} {x}"` is `{:05} ` and `x`. A literal none of whose placeholders parses is its text as written, as a hand-written printf format needs | a program with a label matcher, a JSON or CQL map, or a printf spec in a string literal, whose output had a coordinate's value in place of the braces, or whose host wrote a coordinate it did not mean to | nothing; drop the write of the stray coordinate |
 | A string literal with no placeholder at all reads `{{` and `}}` as one brace, as §9 says: `"a{{b}}c"` is `a{b}c`, where it stayed `a{{b}}c`. In a literal with a placeholder that parses they were braces already; in one whose placeholders all fail to parse, the text is as written. A literal prints back (`pprint`) with its braces doubled where the parser would read a placeholder or an escape in it, and reads back the same | a program that wrote `{{` in a plain string and read two braces; a hand-written `printf("{{x}}")` with no hole, whose format is now `{x}` | write `{{{{` for two braces; give the printf format a hole, or write `"{x}"` as `"{{x}}"` outside printf |
 | A name a scope module reads and does not declare, which the parent has, is the parent's value ([subcontext_construction.md](../design/subcontext_construction.md) §2.5): the compile declares an extern of the name typed as the parent has it, which the binder fills when the module is instantiated, a parent `const` and an input by value and a computed output through its cell, as a `for` body's cascade does. Under a parent of `input cycle: u64` and `seed := cycle * 3` at `cycle` 4, the body `y := cycle + seed` reads 16, where through 0.16.0 `seed` was an inferred `u64` coordinate of the module that nothing wrote and `y` read 4. A coordinate of the parent (`cycle`) is still the module's own coordinate, which `put_coordinates` positions, and a module whose `input` or `extern` declares the name reads its own | a host that positioned such a name as a coordinate of the module with `put_coordinates` | declare it in the module with `input <name>: u64` to keep it a coordinate of the module |
+| **(0.17.0)** The audit channel (`polydat::audit`) with no sink installed (`audit::set_log_fn`) writes each line as a record of the `log` crate at its level, targeted at `polydat_core::library::support::audit`, where it wrote `DBG <line>` (or `TRC`, `INF`, `WRN`, `ERR`) to stderr. A host with neither a sink nor a `log` logger prints nothing of polydat's: a cone build no longer writes `DBG jit cone: fused 2 members (2 boundary in, 2 out): jit_cone[u64_add+hash]`, and a program's `log_warn` and a build's warnings reach the host's logger instead. A host with a sink sees what it saw; `polydat` the binary installs its own sink, so its warnings show as before. With `audit::LogBridge` as the process's logger and no sink, the channel's lines are dropped, as the bridge forwards vectordata's records only | a host, a test or a tool that read polydat's lines on stderr, such as a check for `jit cone: fused` | install a sink with `audit::set_log_fn`, or a `log` logger that shows `polydat_core` at the level wanted (`RUST_LOG=polydat_core=debug` with `env_logger`) |
 | A projection a `for` body reads of a cursor of the scope it opens in, and that the cursor lacks, is refused naming that scope: ``cursor `q` of the scope `for x in 0..3` at line 4, col 1 opens in has no projection `bogus`; its projections are `ordinal`, `partitions`; …``, where it read `` `q` is not a cursor in this scope, so it has no `bogus` projection ``. A projection of a name that is a cursor in no scope around a body or a module reads `` `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r` ``; a top-level program's refusal is unchanged | a tool that matched the old refusal for a body | match the new messages |
 
 ## Part 3: new capabilities
@@ -74,6 +83,31 @@ without a guide of its own.
   `q.bogus`; … ``). A `for` body and a module cascade the projections
   through the same code, and every engine and provenance mode reads the
   same value.
+
+- **(0.17.0) A scope module infers its coordinates as a program does.**
+  `SubcontextBuilder::infer_coordinates(true)`, the builder's setter
+  of `CompileOptions::infer_coordinates`, makes a name the module reads
+  that neither the module nor the parent declares the module's own
+  `u64` coordinate, where the build refuses it, by the rule and the
+  code a top-level program's undeclared names take
+  ([polydat_grammar.md](../design/polydat_grammar.md) §4,
+  [subcontext_construction.md](../design/subcontext_construction.md)
+  §2.5): in name order, after the inputs the module declares, whether or
+  not it declares any, so a body with `input a: u64` that reads
+  `a + b` has the coordinates `a` and `b`. Under a root of
+  `extern seed: u64 = 0` and `root_x := seed + 1`, which has no
+  coordinates, the phase `id := hash(cycle + seed)` has the inputs
+  `cycle` and `seed`: `cycle` its one coordinate, which
+  `put_coordinates` positions, and `seed` the root's value. A name
+  the parent declares still reads the parent's value, `strict` still
+  refuses the name, and the option travels with the module's options to
+  every engine. It applies to every name the module reads, whatever
+  coordinates the parent has: a host that wants it only for the first
+  scope that takes coordinates checks `coord_count() == 0` on the
+  parent, and a host keeps it off where a typo must be refused, as in a
+  predicate. It replaces copying `undeclared_names` into the host and
+  prepending `input <name>: u64` to the module's source for each name
+  it returns.
 
 ## Part 4: known issues
 

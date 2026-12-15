@@ -1556,6 +1556,7 @@ dependencies = [
  "half",
  "inventory",
  "libc",
+ "log",
  "polydat-core",
  "polydat-grammar",
  "polydat-nodes",
