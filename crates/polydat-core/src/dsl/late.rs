@@ -492,8 +492,9 @@ impl Compiler {
             )
         };
         Some(match expr {
-            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) => expr.clone(),
-            Expr::StringLit(s, _) if !s.contains('{') => expr.clone(),
+            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StringLit(..) => {
+                expr.clone()
+            }
             Expr::Ident(name, span) => {
                 if let Some(bound) = self.const_exprs.get(name) {
                     if let Through::Read(asm) = through {

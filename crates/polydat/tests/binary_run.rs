@@ -1155,7 +1155,8 @@ fn a_for_over_a_cursors_partitions_activates_once_per_partition_on_every_engine(
 
 /// A cursor with no `over` clause has one partition, the whole of its
 /// extent, `[0, extent)`: a `for` over its `partitions` activates once
-/// and walks every ordinal.
+/// and walks every ordinal of the range, from its start, `range(5, 25)`
+/// 5 to 24.
 #[test]
 fn a_cursor_with_no_over_clause_has_one_partition_on_every_engine() {
     let path = write_temp(
@@ -1182,10 +1183,49 @@ fn a_cursor_with_no_over_clause_has_one_partition_on_every_engine() {
                     field(row, "e"),
                     field(row, "n")
                 ),
-                (i as u64, 0, 20, 1),
+                (5 + i as u64, 0, 20, 1),
                 "{engine}"
             );
         }
+    }
+}
+
+/// A body's cursor walks its range from its start, on every engine,
+/// whether the bounds are literals, constants the build folds, or an
+/// extern the host sets: `range(500, 504)` is 500 to 503, never 0 to 3.
+/// A partition is positions in the extent, so the second half of
+/// `range(500, 508) over "*/2"` is 504 to 507.
+#[test]
+fn a_body_cursor_walks_its_range_from_its_start_on_every_engine() {
+    let literal = write_temp(
+        "range_start_literal",
+        "input cycle: u64\nfor k in 1..2 {\n  cursor b = range(500, 504)\n  y := b.ordinal\n}\n",
+    );
+    let folded = write_temp(
+        "range_start_folded",
+        "input cycle: u64\nconst lo := 500\nfor k in 1..2 {\n  cursor b = range(lo, lo + 4)\n  y := b.ordinal\n}\n",
+    );
+    let runtime = write_temp(
+        "range_start_runtime",
+        "input cycle: u64\nextern lo: u64 = 500\nfor k in 1..2 {\n  cursor b = range(lo, lo + 4)\n  y := b.ordinal\n}\n",
+    );
+    let partitioned = write_temp(
+        "range_start_partitioned",
+        "input cycle: u64\ncursor rows = range(500, 508) over \"*/2\"\n\
+         for p in rows.partitions {\n  cursor b = range(500, 508) over p\n  y := b.ordinal\n}\n",
+    );
+    for engine in run_engines() {
+        for file in [&literal, &folded, &runtime] {
+            let (got, _) = traverse_on(file.to_str().unwrap(), engine, "y", &["--cycles", "10"]);
+            let walked: Vec<u64> = got.iter().map(|r| field(r, "y")).collect();
+            assert_eq!(walked, [500, 501, 502, 503], "{engine}: {file:?}");
+        }
+        let (got, _) = traverse_on(runtime.to_str().unwrap(), engine, "y", &["lo=7"]);
+        let walked: Vec<u64> = got.iter().map(|r| field(r, "y")).collect();
+        assert_eq!(walked, [7, 8, 9, 10], "{engine}");
+        let (got, _) = traverse_on(partitioned.to_str().unwrap(), engine, "y", &[]);
+        let walked: Vec<u64> = got.iter().map(|r| field(r, "y")).collect();
+        assert_eq!(walked, (500..508).collect::<Vec<u64>>(), "{engine}");
     }
 }
 

@@ -1830,8 +1830,13 @@ macro_rules! impl_kernel_trait {
                 let ty = *self.core.output_types.get(name)?;
                 Some(self.core.slot_value(slot, ty))
             }
-            fn set_cursor_extent(&mut self, _: crate::kernel::Seal, index: usize, extent: u64) {
-                self.core.externs.set_cursor_extent(index, extent);
+            fn set_cursor_range(
+                &mut self,
+                _: crate::kernel::Seal,
+                index: usize,
+                range: std::ops::Range<u64>,
+            ) {
+                self.core.externs.set_cursor_range(index, range);
             }
             fn reset_to_program(&mut self, _: crate::kernel::Seal) {
                 // The coordinates start at zero, as the interpreter's

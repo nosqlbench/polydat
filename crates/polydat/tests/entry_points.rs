@@ -458,7 +458,7 @@ fn deferred_cursor_extents_resolve_on_every_engine() {
     let want = compile_interpreter(src, &CompileOptions::default())
         .unwrap()
         .cursor_schemas()[0]
-        .extent;
+        .extent();
     assert_eq!(want, Some(15));
     for engine in engines() {
         let k = match compile(src, &CompileOptions::default().engine(engine)) {
@@ -466,7 +466,7 @@ fn deferred_cursor_extents_resolve_on_every_engine() {
             Err(KernelError::Refused { .. }) => continue,
             Err(e) => panic!("{engine}: {e}"),
         };
-        assert_eq!(k.cursor_schemas()[0].extent, want, "{engine}");
+        assert_eq!(k.cursor_schemas()[0].extent(), want, "{engine}");
     }
 }
 

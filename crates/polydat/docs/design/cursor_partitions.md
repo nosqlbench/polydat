@@ -267,6 +267,28 @@ partition_index := q.cursor.idx
 partition_start := q.cursor.start_ordinal
 ```
 
+A cursor's ordinals are its range, `[start, end)`, from its start:
+`range(500, 504)` walks 500 to 503. The schema carries the range as
+`SourceSchema::range` whenever the build knows both bounds, as literals
+or as constants it folds (`range(lo, lo + 4)` over `const lo := 500`),
+clamped by the cursor limit (`CompileOptions::cursor_limit`) to at most
+that many ordinals from the start. A bound only known at run time, one
+that reads an extern, leaves `range` empty and is pulled through the
+outputs `SourceSchema::extent_outputs` names; `cursor_range_on(kernel,
+schema)` gives the range either way, and
+`RangeSourceFactory::for_cursor_on(kernel, schema)` is the range source
+over it. A bound the build folds to None, or to a value that is no
+unsigned integer, refuses the program, naming the cursor, the bound and
+the value: ``cursor `q`: its range end `(n * 10)` folds to None``,
+``cursor `q`: its until_count base `s` folds to str "abc", which is not
+an unsigned integer``.
+
+A cursor's partitions are resolved against its extent, so their
+ordinals are positions in `[0, extent)`, and the ordinals a partition
+covers are those positions after the range's start: the second half of
+`range(500, 508) over "*/2"` is the partition `[4, 8)`, and the cursor
+narrowed to it walks 504 to 507.
+
 Narrowing a cursor to one partition writes the partition into the cursor's
 `Ext` slot and its scalar projections into six more, all of them externs of
 the program. The partition remains fixed for that scope activation (CP8).

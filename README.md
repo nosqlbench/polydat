@@ -36,7 +36,7 @@ Add Polydat to a Rust 2024 project:
 
 ```toml
 [dependencies]
-polydat = "0.15"
+polydat = "0.17"
 ```
 
 Compile a graph from DSL source and pull named results:
@@ -416,7 +416,7 @@ For an interpreter-and-closures library build without Cranelift or the binary:
 
 ```toml
 [dependencies]
-polydat = { version = "0.15", default-features = false }
+polydat = { version = "0.17", default-features = false }
 ```
 
 ## Workspace and development

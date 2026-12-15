@@ -1337,8 +1337,22 @@ function parameters ([module_system.md](module_system.md) §8).
 
 A string literal containing `{…}` placeholders is **desugared at parse
 time** into a `printf` call. The placeholder body is parsed as a full
-expression; `{{`/`}}` are literal braces; a malformed placeholder (e.g. a
-printf format spec like `{:05}`) silently stays a plain `StringLit`.
+expression; `{{`/`}}` are literal braces. A malformed placeholder, one
+whose body does not parse as an expression (a printf format spec like
+`{:05}`, a PromQL label matcher like `{phase="healthy"}`), is text,
+braces included, and reads nothing, so it adds no input (§4):
+
+- beside a placeholder that parses, it is text in the interpolated
+  string: `"{:05} {x}"` is `{:05} ` followed by `x`;
+- in a literal none of whose placeholders parses, the literal silently
+  stays a plain `StringLit`, exactly as written, `{{` included, so a
+  printf format written by hand (`printf("{:05} {{x}}", v)`) reaches
+  `printf` unchanged;
+- a literal with no placeholder at all is its text with each `{{` and
+  `}}` read as one brace: `"a{{b}}c"` is `a{b}c`.
+
+A string literal that survives the parse is a constant: the compiler
+reads no name in it.
 
 ```polydat compile
 input cycle: u64
@@ -1347,7 +1361,15 @@ tenant_code := mod(hash(tenant), 10000)
 device_seq := mod(hash(interleave(tenant, device)), 100000)
 device_id := "{tenant_code}-{device_seq}"
 label := "sensor_reading"
+query := "sum(increase(attempt_failure{phase=\"healthy\"}[1s]))"
+braces := "a{{b}}c"
 ```
+
+`query` is its text and `braces` is `a{b}c`; neither reads a name, so
+the program's one input is `cycle`. Printing a plain literal back
+doubles its braces where the parser would read a placeholder or an
+escape in them, so `a{b}c` prints as `"a{{b}}c"` and reads back the
+same.
 
 > **Projection note (important).** `device_id := "{tenant_code}-{device_seq}"`
 > parses to a `printf` call, so it **projects back as**

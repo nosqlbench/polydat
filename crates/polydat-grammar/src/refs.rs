@@ -18,9 +18,10 @@
 //! [`crate::parser::parse_expression`]) so a reference is
 //! recognised exactly when the compiler would treat it as one.
 //! `FieldAccess` (`base.vector`) contributes its `source` name;
-//! `StringLit` contributes the `{name}` interpolation references
-//! it carries; function callee names are NOT references (they
-//! resolve in the function registry, not the wire scope).
+//! an interpolated string contributes the names its placeholders
+//! read, as the `printf` call the parser desugars it to, and a
+//! plain `StringLit` none; function callee names are NOT references
+//! (they resolve in the function registry, not the wire scope).
 
 use std::collections::BTreeSet;
 
@@ -28,8 +29,8 @@ use crate::ast::{Arg, Expr};
 
 /// Parse `text` as a single Polydat expression and return the
 /// set of free names it references — wire/param/coordinate
-/// identifiers, `FieldAccess` source names, and `{name}`
-/// interpolation references inside string literals. Function
+/// identifiers, `FieldAccess` source names, and the names an
+/// interpolated string's placeholders read. Function
 /// callee names are excluded (they resolve in the function
 /// registry).
 ///
@@ -99,11 +100,15 @@ pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
         // A member of a record expression reads what the expression
         // reads.
         Expr::Member { base, .. } => collect_expr_refs(base, out),
-        Expr::StringLit(s, _) => {
-            collect_string_interpolation_refs(s, out);
-        }
-        // A hole is no value, and reads nothing.
-        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::Hole { .. } => {}
+        // A string literal reads nothing: the parser desugared every
+        // placeholder that parses into a `printf` call, whose arguments
+        // are walked above (polydat_grammar.md §9). A hole is no value,
+        // and reads nothing.
+        Expr::StringLit(..)
+        | Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::Hole { .. } => {}
     }
 }
 
@@ -298,6 +303,15 @@ mod tests {
     fn string_literal_interpolation_refs() {
         let got = names(r#""fknn_oat_{sm_lc}_m{mnc}""#);
         assert_eq!(got, vec!["mnc", "sm_lc"]);
+    }
+
+    #[test]
+    fn a_malformed_placeholder_reads_nothing() {
+        // A body that is no expression is text: alone it reads nothing,
+        // and beside a valid placeholder only that one is read.
+        assert!(names(r#""attempt_failure{phase=\"healthy\"}[1s]""#).is_empty());
+        assert!(names(r#""{x:05}""#).is_empty());
+        assert_eq!(names(r#""{:05} {x} {phase=\"h\"}""#), vec!["x"]);
     }
 
     #[test]

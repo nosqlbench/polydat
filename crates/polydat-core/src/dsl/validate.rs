@@ -277,34 +277,10 @@ pub(crate) fn validate_expr(
                 validate_expr(e, modules, functions, referenced, report);
             }
         }
-        Expr::StringLit(s, _) => {
-            // Extract {name} references from string interpolation.
-            // Only valid identifiers (alpha/underscore start) — skip
-            // format specifiers like {:05} or {:.2}.
-            let chars: Vec<char> = s.chars().collect();
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i] == '{' {
-                    i += 1;
-                    let start = i;
-                    while i < chars.len() && chars[i] != '}' {
-                        i += 1;
-                    }
-                    let name: String = chars[start..i].iter().collect();
-                    let is_ident = name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_alphabetic() || c == '_')
-                        .unwrap_or(false);
-                    if is_ident {
-                        referenced.insert(name);
-                    }
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-        }
+        // A string literal reads nothing: the parser desugared every
+        // placeholder that parses into a `printf` call, whose arguments
+        // are walked (polydat_grammar.md §9).
+        Expr::StringLit(..) => {}
         _ => {}
     }
 }
@@ -339,34 +315,10 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
                 collect_references(e, referenced);
             }
         }
-        Expr::StringLit(s, _) => {
-            // Extract {name} references, but only valid identifiers
-            // (starts with alpha/underscore). Skips format specifiers
-            // like {:05} or {:.2} which start with ':' or '.'.
-            let chars: Vec<char> = s.chars().collect();
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i] == '{' {
-                    i += 1;
-                    let start = i;
-                    while i < chars.len() && chars[i] != '}' {
-                        i += 1;
-                    }
-                    let name: String = chars[start..i].iter().collect();
-                    let is_ident = name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_alphabetic() || c == '_')
-                        .unwrap_or(false);
-                    if is_ident {
-                        referenced.insert(name);
-                    }
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-        }
+        // A string literal reads nothing: the parser desugared every
+        // placeholder that parses into a `printf` call, whose arguments
+        // are walked (polydat_grammar.md §9).
+        Expr::StringLit(..) => {}
         _ => {}
     }
 }

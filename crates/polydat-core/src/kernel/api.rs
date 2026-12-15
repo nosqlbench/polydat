@@ -2205,9 +2205,9 @@ pub(crate) mod internals {
         /// computed from constants, on every engine.
         fn folded_value(&self, _: Seal, name: &str) -> Option<Value>;
 
-        /// Record the extent of cursor `index` once the compile path
+        /// Record the range of cursor `index` once the compile path
         /// has resolved it from the folded constants.
-        fn set_cursor_extent(&mut self, _: Seal, index: usize, extent: u64);
+        fn set_cursor_range(&mut self, _: Seal, index: usize, range: std::ops::Range<u64>);
 
         /// Start over from the program: every input at its declared
         /// default, every `shared` binding with a cell of its own,

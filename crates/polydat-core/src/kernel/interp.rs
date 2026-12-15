@@ -698,10 +698,10 @@ pub fn unbrace_operands(text: &str) -> String {
 ///
 /// Used by the synthesiser to discover names the body
 /// references via `{name}` interpolation that don't appear as
-/// bare identifiers in the Polydat source. The detection is
-/// quote-aware: leading non-identifier chars (`'`, `"`) skip
-/// the placeholder, matching the binding compiler's
-/// `string_lit_has_real_placeholder` disambiguation.
+/// bare identifiers in the Polydat source. Only a placeholder whose
+/// body is a plain name is collected, which is one the parser reads
+/// as an expression (polydat_grammar.md §9): a body that does not
+/// parse (`{phase="healthy"}`, `{:05}`) is text, and reads nothing.
 pub fn collect_string_interp_refs(src: &str, refs: &mut HashSet<String>) {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;

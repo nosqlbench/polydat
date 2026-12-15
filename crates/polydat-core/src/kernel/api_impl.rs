@@ -480,12 +480,17 @@ impl crate::kernel::KernelInternals for PolydatKernel {
         if !self.program().is_fixed_output(name) {
             return None;
         }
-        self.get_constant(name).cloned()
+        self.constant_value(name).cloned()
     }
-    fn set_cursor_extent(&mut self, _: crate::kernel::Seal, index: usize, extent: u64) {
+    fn set_cursor_range(
+        &mut self,
+        _: crate::kernel::Seal,
+        index: usize,
+        range: std::ops::Range<u64>,
+    ) {
         let mut schemas = self.program().cursor_schemas().to_vec();
         if let Some(schema) = schemas.get_mut(index) {
-            schema.extent = Some(extent);
+            schema.range = Some(range);
             self.set_cursor_schemas(schemas);
         }
     }

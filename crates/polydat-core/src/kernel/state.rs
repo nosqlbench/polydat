@@ -985,17 +985,22 @@ impl PolydatKernel {
     /// initialization writes, so its value is there before anything
     /// pulls its output.
     pub fn get_constant(&self, name: &str) -> Option<&Value> {
-        let val = match self.program.const_inits().iter().find(|c| c.name == name) {
-            Some(c) => self.state.core.inputs.get(c.slot_index)?,
+        self.constant_value(name)
+            .filter(|val| !matches!(val, Value::None))
+    }
+
+    /// The value [`Self::get_constant`] reads, `None` among them: a
+    /// constant whose value is `Value::None` is that value, where
+    /// `get_constant` answers no value. What `folded_value` hands the
+    /// compile path, as every compiled engine's does, so a cursor bound
+    /// that folds to None is refused on the interpreter too.
+    pub(crate) fn constant_value(&self, name: &str) -> Option<&Value> {
+        match self.program.const_inits().iter().find(|c| c.name == name) {
+            Some(c) => self.state.core.inputs.get(c.slot_index),
             None => {
                 let (node_idx, port_idx) = self.program.output_map.get(name)?;
-                &self.state.core.buffers[*node_idx][*port_idx]
+                Some(&self.state.core.buffers[*node_idx][*port_idx])
             }
-        };
-        if matches!(val, Value::None) {
-            None
-        } else {
-            Some(val)
         }
     }
 

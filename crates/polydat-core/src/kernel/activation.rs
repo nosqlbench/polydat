@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::ast::Value;
 use crate::dsl::traversal::Traversal;
 use crate::iteration::comprehension::runtime::{IndexedTuples, evaluate_indexed};
-use crate::iteration::cursor_partition::{cursor_extent_on, cursor_over_partitions_on};
+use crate::iteration::cursor_partition::{cursor_over_partitions_on, cursor_range_on};
 use crate::kernel::Kernel;
 use crate::kernel::interp::Layered;
 
@@ -385,13 +385,16 @@ fn bind_by_name_on(
 }
 
 /// Resolve every `over` clause in the body and narrow its cursor.
-/// Returns the narrowest slice, or the full extent of the first cursor
-/// when none has an `over` clause. One routine for every engine,
-/// through the trait.
+/// Returns the narrowest slice, or the full range of the first cursor
+/// when none has an `over` clause. A slice is the cursor's ordinals:
+/// a partition's positions in the extent after the range's start
+/// ([`cursor_range_on`]), so `range(500, 504)` walks 500 to 503. One
+/// routine for every engine, through the trait.
 fn narrow_cursors_on(kernel: &mut dyn Kernel) -> Result<Option<CursorSlice>, ActivationError> {
     let schemas: Vec<crate::iteration::source::SourceSchema> = kernel.cursor_schemas().to_vec();
     let mut narrowest: Option<CursorSlice> = None;
     for schema in &schemas {
+        let range = cursor_range_on(kernel, schema);
         let slice = if schema.partition_output.is_some() {
             let refused = |reason: String| ActivationError::Cursor {
                 cursor: schema.name.clone(),
@@ -417,15 +420,14 @@ fn narrow_cursors_on(kernel: &mut dyn Kernel) -> Result<Option<CursorSlice>, Act
                 .map_err(ActivationError::Write)?;
             CursorSlice {
                 cursor: schema.name.clone(),
-                start: partition.start_ord,
-                end: partition.end_ord,
+                start: range.start.saturating_add(partition.start_ord),
+                end: range.start.saturating_add(partition.end_ord),
             }
         } else {
-            let extent = cursor_extent_on(kernel, schema);
             CursorSlice {
                 cursor: schema.name.clone(),
-                start: 0,
-                end: extent,
+                start: range.start,
+                end: range.end,
             }
         };
         narrowest = Some(match narrowest {

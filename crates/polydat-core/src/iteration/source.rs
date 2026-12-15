@@ -147,22 +147,31 @@ pub struct SourceSchema {
     pub name: String,
     /// Field names and types available for projection (e.g., `ordinal: U64`, `vector: Json`).
     pub projections: Vec<(String, PortType)>,
-    /// Known extent, if finite. `None` for infinite sources.
+    /// The ordinals the source yields, `[start, end)`, when both bounds
+    /// are known: the cursor `range(500, 504)` is `500..504`, whether its
+    /// bounds are literals or constants the build folded
+    /// (`range(lo, lo + 4)` over `const lo := 500`). The end is clamped
+    /// by [`Self::extent_limit`], so the range holds at most that many
+    /// ordinals from its start. An extending cursor's range is its first
+    /// round, `0..base`.
     ///
-    /// `None` may also mean the extent is computable but only at runtime
-    /// (e.g., the cursor's `range(...)` bounds depend on iteration-variable
-    /// externs). In that case `extent_outputs` carries the kernel output
-    /// names whose values yield `[start, end)` once externs are bound.
-    pub extent: Option<u64>,
+    /// `None` for an infinite source, and for a cursor whose bounds are
+    /// only known at run time (they read an extern or a coordinate): then
+    /// [`Self::extent_outputs`] names the kernel outputs that yield them.
+    /// [`Self::extent`] is the range's length.
+    pub range: Option<std::ops::Range<u64>>,
     /// Optional aux output names `(start, end)` that the runtime can pull
-    /// from the kernel after externs are populated to compute extent. Set
-    /// when `range(...)` bounds are non-literal (e.g., wire-bound dataset
-    /// function calls). The compiler also writes back to `extent` if both
-    /// values fold to constants at compile time.
+    /// from the kernel after externs are populated to compute the range.
+    /// Set when the `range(...)` bounds are not both literals (a constant
+    /// expression, an extern, a dataset function call). When both fold
+    /// to constants at build, [`Self::range`] holds them as well, and a
+    /// pull of these outputs yields the same two values.
     pub extent_outputs: Option<(String, String)>,
     /// Optional cursor limit clamp, taken from
-    /// `CompileOptions::cursor_limit` (a host's `--limit`-style option).
-    /// Applied after runtime extent evaluation.
+    /// `CompileOptions::cursor_limit` (a host's `--limit`-style option):
+    /// the most ordinals the cursor yields from its start. Already
+    /// applied to [`Self::range`]; applied again to a range pulled
+    /// through [`Self::extent_outputs`].
     pub extent_limit: Option<u64>,
     /// What kind of cursor this is. Default `Range`, the bounded
     /// `range(start, end)` cursor; the `Extending*` variants declare a
@@ -191,7 +200,35 @@ pub struct SourceSchema {
     /// without evaluating anything; `cursor_over_partitions_on` returns
     /// them without a pull. `None` when the clause or the extent is
     /// only known at run time, or the cursor has no `over` clause.
+    ///
+    /// A partition's ordinals are positions in the cursor's extent,
+    /// `[0, extent)`: the ordinals it covers are those positions after
+    /// the range's start.
     pub partitions: Option<Vec<crate::iteration::cursor_partition::Partition>>,
+}
+
+impl SourceSchema {
+    /// The number of ordinals [`Self::range`] holds, when it is known.
+    pub fn extent(&self) -> Option<u64> {
+        self.range.as_ref().map(|r| r.end.saturating_sub(r.start))
+    }
+
+    /// The range `[start, end)` a cursor's bounds give, clamped to
+    /// [`Self::extent_limit`]: at most that many ordinals from `start`,
+    /// and none when `end` is below `start`. This is how
+    /// [`Self::range`] is formed, and how a host forms the range from
+    /// bounds it pulls through [`Self::extent_outputs`].
+    pub fn limited_range(&self, start: u64, end: u64) -> std::ops::Range<u64> {
+        limited_range(start, end, self.extent_limit)
+    }
+}
+
+/// `[start, end)` clamped to hold at most `limit` ordinals from `start`,
+/// and empty from `start` when `end` is below it.
+pub(crate) fn limited_range(start: u64, end: u64, limit: Option<u64>) -> std::ops::Range<u64> {
+    let len = end.saturating_sub(start);
+    let len = limit.map_or(len, |l| len.min(l));
+    start..start.saturating_add(len)
 }
 
 /// Cursor-construction discriminator. Set by the Polydat compiler
@@ -365,9 +402,9 @@ pub trait DataSourceFactory: Send + Sync {
     /// Global items consumed across all readers (for progress reporting).
     fn global_consumed(&self) -> u64;
 
-    /// Known extent, if finite. Same as schema().extent but avoids clone.
+    /// Known extent, if finite: the schema's [`SourceSchema::extent`].
     fn global_extent(&self) -> Option<u64> {
-        self.schema().extent
+        self.schema().extent()
     }
 
     /// Replay/addressability capability shared by readers from this factory.
@@ -401,20 +438,24 @@ pub trait DataSourceFactory: Send + Sync {
 /// ordinals across fibers.
 pub struct RangeSourceFactory {
     cursor: Arc<AtomicU64>,
+    start: u64,
     end: u64,
     schema: SourceSchema,
 }
 
 impl RangeSourceFactory {
-    /// Create a range source from `[start, end)`.
+    /// Create a range source from `[start, end)`. An `end` below `start`
+    /// is the empty range at `start`.
     pub fn new(start: u64, end: u64) -> Self {
+        let end = end.max(start);
         Self {
             cursor: Arc::new(AtomicU64::new(start)),
+            start,
             end,
             schema: SourceSchema {
                 name: "_range".into(),
                 projections: vec![("ordinal".into(), PortType::U64)],
-                extent: Some(end.saturating_sub(start)),
+                range: Some(start..end),
                 extent_outputs: None,
                 extent_limit: None,
                 cursor_kind: CursorKind::Range,
@@ -428,6 +469,21 @@ impl RangeSourceFactory {
     pub fn named(name: &str, start: u64, end: u64) -> Self {
         let mut factory = Self::new(start, end);
         factory.schema.name = name.to_string();
+        factory
+    }
+
+    /// The range source for a compiled cursor, `schema`, on `kernel`:
+    /// over the ordinals the cursor's bounds give
+    /// ([`cursor_range_on`](crate::iteration::cursor_partition::cursor_range_on)),
+    /// its start included, so `cursor b = range(500, 504)` yields 500 to
+    /// 503. The factory's schema is the cursor's, with that range.
+    pub fn for_cursor_on(kernel: &mut dyn crate::kernel::Kernel, schema: &SourceSchema) -> Self {
+        let range = crate::iteration::cursor_partition::cursor_range_on(kernel, schema);
+        let mut factory = Self::new(range.start, range.end);
+        factory.schema = SourceSchema {
+            range: Some(range),
+            ..schema.clone()
+        };
         factory
     }
 }
@@ -448,9 +504,8 @@ impl DataSourceFactory for RangeSourceFactory {
 
     fn global_consumed(&self) -> u64 {
         let pos = self.cursor.load(Ordering::Relaxed);
-        let start = self.end.saturating_sub(self.schema.extent.unwrap_or(0));
-        pos.saturating_sub(start)
-            .min(self.schema.extent.unwrap_or(u64::MAX))
+        pos.saturating_sub(self.start)
+            .min(self.end.saturating_sub(self.start))
     }
 
     fn replay_contract(&self) -> SourceReplayContract {
@@ -465,8 +520,7 @@ impl DataSourceFactory for RangeSourceFactory {
         // cursor or a value derived from this store, and no other
         // memory is published with it. Relaxed is therefore the
         // cheapest ordering that is correct under any concurrency.
-        let start = self.end.saturating_sub(self.schema.extent.unwrap_or(0));
-        self.cursor.store(start, Ordering::Relaxed);
+        self.cursor.store(self.start, Ordering::Relaxed);
         true
     }
 }
@@ -496,7 +550,7 @@ impl DataSource for RangeSource {
     }
 
     fn extent(&self) -> Option<u64> {
-        self.schema.extent
+        self.schema.extent()
     }
 
     fn consumed(&self) -> u64 {
@@ -654,7 +708,7 @@ impl ExtendingRangeSourceFactory {
             schema: SourceSchema {
                 name: name.to_string(),
                 projections: vec![("ordinal".into(), PortType::U64)],
-                extent: Some(initial_extent),
+                range: Some(start..end),
                 extent_outputs: None,
                 cursor_kind: CursorKind::Range,
                 extent_limit: None,
@@ -1486,7 +1540,7 @@ mod tests {
     fn range_source_named() {
         let factory = RangeSourceFactory::named("users", 0, 1000);
         assert_eq!(factory.schema().name, "users");
-        assert_eq!(factory.schema().extent, Some(1000));
+        assert_eq!(factory.schema().extent(), Some(1000));
     }
 
     // ── ExtendingRangeSource ─────────────────────────────────

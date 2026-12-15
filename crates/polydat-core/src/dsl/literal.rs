@@ -241,8 +241,7 @@ impl<'a> ListLiteral<'a> {
     pub(super) fn of(elements: &'a [Expr], span: Span) -> Result<Self, String> {
         let mut out = Vec::with_capacity(elements.len());
         for element in elements {
-            let literal = SlotLiteral::of(element)
-                .filter(|l| !matches!(l, SlotLiteral::Str(s) if s.contains('{')));
+            let literal = SlotLiteral::of(element);
             match literal {
                 Some(literal) => out.push(literal),
                 None => {

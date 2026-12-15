@@ -1064,15 +1064,18 @@ impl PolydatProgram {
     }
 
     /// Whether the output's value is fixed for a kernel's life: a
-    /// `const`, captured at initialization, or a value folded at build,
-    /// whose node reads nothing and is not nondeterministic. A computed
+    /// `const`, captured at initialization, or a value folded at build:
+    /// a compile-constant node the build evaluated, `None` included,
+    /// which stays in the graph when no literal holds its value, or a
+    /// node that reads nothing and is not nondeterministic. A computed
     /// output is not, whether or not it has been pulled.
     pub(crate) fn is_fixed_output(&self, name: &str) -> bool {
         if self.const_outputs.contains(name) {
             return true;
         }
         self.output_map.get(name).is_some_and(|(node, _)| {
-            self.wiring[*node].is_empty() && !self.nondet_nodes.contains(node)
+            self.constant_nodes.contains(node)
+                || (self.wiring[*node].is_empty() && !self.nondet_nodes.contains(node))
         })
     }
 
@@ -2083,7 +2086,7 @@ pub(crate) fn program_identity<'a>(
         h.update(b"cursor:");
         h.update(schema.name.as_bytes());
         h.update(b":");
-        h.update(format!("{:?}", schema.extent).as_bytes());
+        h.update(format!("{:?}", schema.range).as_bytes());
         h.update(b"\n");
     }
     // Traversals, in document order: the comprehension as written and

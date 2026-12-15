@@ -2287,9 +2287,9 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
                 }
                 for s in program.cursor_schemas() {
                     println!(
-                        "  cursor {} extent {:?} projections {}",
+                        "  cursor {} range {:?} projections {}",
                         s.name,
-                        s.extent,
+                        s.range,
                         s.projections.len()
                     );
                 }

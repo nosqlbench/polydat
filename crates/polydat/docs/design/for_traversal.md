@@ -986,12 +986,14 @@ At activation, Polydat processes each cursor in the body through the
    enclosing `for p in ...` and the cursor declared `over p`.
 2. Resolve against the cursor's extent as the cursor partition
    specification defines, honoring open-extent cursors, and narrow the
-   cursor through `set_cursor`.
-3. Without an `over` clause: the slice is the cursor's full extent.
+   cursor through `set_cursor`. The slice is the partition's positions
+   after the start of the cursor's range.
+3. Without an `over` clause: the slice is the cursor's full range, from
+   its start (`cursor_range_on`): `range(500, 504)` walks 500 to 503.
 4. Record the narrowest slice on the `Activation`. Each cycle writes the
    cursor's ordinal (`<cursor>__ordinal`) before the pull.
 
-The resolution routines (`cursor_over_partitions_on`, `cursor_extent_on`)
+The resolution routines (`cursor_over_partitions_on`, `cursor_range_on`, `cursor_extent_on`)
 are in `iteration::cursor_partition`; the `polydat` binary resolves its
 cursors with `cursor_over_partitions_on` and narrows them with `set_cursor`
 at fiber setup.

@@ -2819,20 +2819,38 @@ pub fn resolve_over(
     }
 }
 
+/// The ordinals a cursor walks, `[start, end)`, on a kernel of any
+/// engine: its bounds pulled from `kernel` through the schema's
+/// [`extent_outputs`](crate::iteration::source::SourceSchema::extent_outputs)
+/// when it has them, which is what the bounds are now, otherwise the
+/// schema's [`range`](crate::iteration::source::SourceSchema::range),
+/// and the empty range at 0 for a source with neither. A pulled range is
+/// clamped to the cursor limit, as the schema's range is.
+///
+/// # Panics
+///
+/// When a pulled bound is not an unsigned integer, such as an extern
+/// the bound reads that is None until a host sets it.
+pub fn cursor_range_on(
+    kernel: &mut dyn crate::kernel::Kernel,
+    schema: &crate::iteration::source::SourceSchema,
+) -> std::ops::Range<u64> {
+    if let Some((start_out, end_out)) = &schema.extent_outputs {
+        let start = kernel.pull(start_out).as_u64();
+        let end = kernel.pull(end_out).as_u64();
+        return schema.limited_range(start, end);
+    }
+    schema.range.clone().unwrap_or(0..0)
+}
+
 /// The extent a cursor resolves partitions against, on a kernel of any
-/// engine: the schema's static extent when known, otherwise the
-/// difference of its extent outputs pulled from `kernel`.
+/// engine: the length of [`cursor_range_on`].
 pub fn cursor_extent_on(
     kernel: &mut dyn crate::kernel::Kernel,
     schema: &crate::iteration::source::SourceSchema,
 ) -> u64 {
-    if let Some((start_out, end_out)) = &schema.extent_outputs {
-        let start = kernel.pull(start_out).as_u64();
-        let end = kernel.pull(end_out).as_u64();
-        let extent = end.saturating_sub(start);
-        return schema.extent_limit.map(|l| extent.min(l)).unwrap_or(extent);
-    }
-    schema.extent.unwrap_or(0)
+    let range = cursor_range_on(kernel, schema);
+    range.end - range.start
 }
 
 /// Resolve the partitions a cursor's `over` clause denotes, on a kernel

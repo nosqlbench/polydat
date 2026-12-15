@@ -229,7 +229,7 @@ fn chained_dot_access_rejected() {
 #[test]
 fn range_source_exact_extent() {
     let factory = RangeSourceFactory::new(10, 20);
-    assert_eq!(factory.schema().extent, Some(10));
+    assert_eq!(factory.schema().extent(), Some(10));
     let mut reader = factory.create_reader();
     let mut count = 0;
     while reader.next().is_some() {
@@ -242,7 +242,7 @@ fn range_source_exact_extent() {
 #[test]
 fn range_source_empty() {
     let factory = RangeSourceFactory::new(0, 0);
-    assert_eq!(factory.schema().extent, Some(0));
+    assert_eq!(factory.schema().extent(), Some(0));
     let mut reader = factory.create_reader();
     assert!(reader.next().is_none());
     assert_eq!(reader.consumed(), 0);
@@ -444,14 +444,14 @@ fn range_factory_schema_matches_readers() {
     let factory = RangeSourceFactory::named("test_source", 100, 200);
     let schema = factory.schema();
     assert_eq!(schema.name, "test_source");
-    assert_eq!(schema.extent, Some(100));
+    assert_eq!(schema.extent(), Some(100));
     assert_eq!(schema.projections.len(), 1);
     assert_eq!(schema.projections[0].0, "ordinal");
 
     let reader = factory.create_reader();
     let reader_schema = reader.schema();
     assert_eq!(reader_schema.name, schema.name);
-    assert_eq!(reader_schema.extent, schema.extent);
+    assert_eq!(reader_schema.extent(), schema.extent());
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn cursor_compiles_and_produces_schema() {
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, "r");
-    assert_eq!(schemas[0].extent, Some(100));
+    assert_eq!(schemas[0].extent(), Some(100));
     assert_eq!(schemas[0].projections[0].0, "ordinal");
 }
 
@@ -499,7 +499,7 @@ fn cursor_extent_folds_const_function_call() {
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(
-        schemas[0].extent,
+        schemas[0].extent(),
         Some(2),
         "extent should fold mod(100, 7) = 2"
     );
@@ -516,7 +516,7 @@ fn cursor_extent_folds_arithmetic_expression() {
     let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(
-        schemas[0].extent,
+        schemas[0].extent(),
         Some(50),
         "extent should fold (10+50) - 10 = 50"
     );
@@ -551,9 +551,9 @@ fn multiple_cursors_produce_independent_schemas() {
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 2);
     assert_eq!(schemas[0].name, "a");
-    assert_eq!(schemas[0].extent, Some(100));
+    assert_eq!(schemas[0].extent(), Some(100));
     assert_eq!(schemas[1].name, "b");
-    assert_eq!(schemas[1].extent, Some(200));
+    assert_eq!(schemas[1].extent(), Some(200));
 }
 
 #[test]
@@ -565,7 +565,7 @@ fn cursor_with_non_literal_extent() {
     "#;
     let kernel = compile_interpreter(src, &CompileOptions::default()).unwrap();
     let schemas = kernel.program().cursor_schemas();
-    assert_eq!(schemas[0].extent, None);
+    assert_eq!(schemas[0].extent(), None);
 }
 
 #[test]
@@ -730,7 +730,7 @@ fn limit_node_compiles_and_clamps_extent() {
     let schemas = kernel.program().cursor_schemas();
     assert_eq!(schemas.len(), 1);
     // Extent should be clamped to 100 (min of 1000 and limit 100)
-    assert_eq!(schemas[0].extent, Some(100));
+    assert_eq!(schemas[0].extent(), Some(100));
 }
 
 #[test]
@@ -745,7 +745,7 @@ fn limit_node_not_inserted_when_no_limit() {
     let options = CompileOptions::default().context("(test)");
     let kernel = compile_interpreter(src, &options).unwrap();
     let schemas = kernel.program().cursor_schemas();
-    assert_eq!(schemas[0].extent, Some(500)); // unclamped
+    assert_eq!(schemas[0].extent(), Some(500)); // unclamped
 }
 
 #[test]
@@ -763,5 +763,5 @@ fn limit_larger_than_extent_preserves_extent() {
     let kernel = compile_interpreter(src, &options).unwrap();
     let schemas = kernel.program().cursor_schemas();
     // Limit 1000 > extent 50 → extent stays 50
-    assert_eq!(schemas[0].extent, Some(50));
+    assert_eq!(schemas[0].extent(), Some(50));
 }

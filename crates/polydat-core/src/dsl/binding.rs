@@ -22,47 +22,12 @@ use crate::dsl::ast::*;
 use crate::dsl::factory::build_node;
 use crate::dsl::registry;
 use crate::library::fixed::*;
-use crate::library::format::*;
 use crate::library::identity::*;
 
 use super::compile::Compiler;
 use super::family::{Family, family, held_by_i64, is_float, is_signed_word, is_unsigned_word};
 use super::records::ScalarRole;
 use crate::dsl::lexer::Span;
-
-/// Does the string literal contain at least one `{...}` placeholder
-/// whose body is *not* literal content (a quoted JSON / CQL map
-/// fragment)? Used by the binding compiler to decide whether to
-/// desugar a string literal as a printf interpolation node or
-/// emit it as a plain `ConstStr`.
-///
-/// Mirrors the host's literal-content rule so the
-/// compile-time and parse-time disambiguation rules stay aligned:
-/// a `{...}` whose trimmed body starts with `'` or `"` is literal
-/// content (e.g. `{'class': 'SimpleStrategy'}`,
-/// `{"a": 1, "b": 2}`), never a bind point.
-fn string_lit_has_real_placeholder(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            let body_start = i + 1;
-            let mut body_end = body_start;
-            while body_end < chars.len() && chars[body_end] != '}' {
-                body_end += 1;
-            }
-            let body: String = chars[body_start..body_end].iter().collect();
-            let trimmed = body.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('\'') && !trimmed.starts_with('"') {
-                return true;
-            }
-            i = body_end + 1;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
 
 /// Whether `expr` is a literal as a constant parameter reads it: a
 /// number, possibly negated, a string, or `true` or `false`. Any other
@@ -216,12 +181,7 @@ impl Compiler {
             ),
         };
         match expr {
-            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) => None,
-            Expr::StringLit(text, _) if !text.contains('{') => None,
-            Expr::StringLit(..) => Some(format!(
-                "interpolates text{}, which is built per cycle",
-                through(via)
-            )),
+            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StringLit(..) => None,
             Expr::Ident(name, _) => {
                 if let Some(bound) = self.const_exprs.get(name) {
                     via.push(name.clone());
@@ -1015,112 +975,13 @@ impl Compiler {
                 return self.compile_call(asm, targets, call);
             }
             Expr::StringLit(s, _) => {
-                // String interpolation: "{code}-{seq}" desugars to a
-                // string template node. Same disambiguation rule as
-                // `nbrs_workload::bindpoints::is_literal_content` —
-                // a `{...}` whose body starts with a quote (`'` or
-                // `"`) is literal content (e.g. CQL map literal
-                // `{'class': 'SimpleStrategy'}`, JSON object
-                // `{"a": 1}`), not a bind point. When ALL `{...}`
-                // placeholders in the string are literal-content,
-                // emit the whole string as a `ConstStr` — no
-                // interpolation, no wire wiring.
-                let has_braces = s.contains('{') && s.contains('}');
-                let any_real_placeholder = has_braces && string_lit_has_real_placeholder(s);
-                if any_real_placeholder {
-                    // Parse bind points
-                    let mut bind_names = Vec::new();
-                    let mut i = 0;
-                    let chars: Vec<char> = s.chars().collect();
-                    while i < chars.len() {
-                        if chars[i] == '{' {
-                            i += 1;
-                            let start = i;
-                            while i < chars.len() && chars[i] != '}' {
-                                i += 1;
-                            }
-                            let body: String = chars[start..i].iter().collect();
-                            // Skip literal-content `{...}` (matches
-                            // `is_literal_content`); they stay as
-                            // text in the format string.
-                            let trimmed = body.trim();
-                            if !trimmed.starts_with('\'')
-                                && !trimmed.starts_with('"')
-                                && !bind_names.contains(&body)
-                            {
-                                bind_names.push(body);
-                            }
-                            i += 1;
-                        } else {
-                            i += 1;
-                        }
-                    }
-
-                    // For now, use a Printf node with U64ToString adapters
-                    // This is a simplified desugar — a full implementation
-                    // would handle mixed types.
-                    let wire_refs: Vec<WireRef> = bind_names
-                        .iter()
-                        .map(|n| {
-                            if self.input_names.contains(n) {
-                                WireRef::input(n)
-                            } else {
-                                WireRef::node(n)
-                            }
-                        })
-                        .collect();
-
-                    // Build format string. Real placeholders
-                    // collapse to `{}`; literal-content `{...}`
-                    // (CQL map / JSON object) reproduces verbatim
-                    // so the printf output preserves the braces.
-                    let mut fmt_str = String::new();
-                    let mut ci = 0;
-                    while ci < chars.len() {
-                        if chars[ci] == '{' {
-                            let body_start = ci + 1;
-                            let mut body_end = body_start;
-                            while body_end < chars.len() && chars[body_end] != '}' {
-                                body_end += 1;
-                            }
-                            let body: String = chars[body_start..body_end].iter().collect();
-                            let trimmed = body.trim();
-                            if trimmed.starts_with('\'') || trimmed.starts_with('"') {
-                                // Literal content — keep as-is.
-                                fmt_str.push('{');
-                                fmt_str.push_str(&body);
-                                if body_end < chars.len() {
-                                    fmt_str.push('}');
-                                }
-                            } else {
-                                fmt_str.push_str("{}");
-                            }
-                            ci = body_end + 1;
-                        } else {
-                            fmt_str.push(chars[ci]);
-                            ci += 1;
-                        }
-                    }
-
-                    // Each input is read by the type of the wire that
-                    // feeds it (`printf`'s `&[DeclaredValue]` list), so
-                    // the node is built with those types, as the
-                    // registry's build closure builds it.
-                    let parts_types: Vec<PortType> = wire_refs
-                        .iter()
-                        .map(|w| asm.wire_type(w).unwrap_or(PortType::Dyn))
-                        .collect();
-                    let node =
-                        Box::new(Printf::new(fmt_str.clone(), parts_types, bind_names.len()));
-                    let name = &targets[0];
-                    asm.add_node(name, node, wire_refs);
-                    self.all_names.push(name.clone());
-                } else {
-                    // Plain string constant
-                    let name = &targets[0];
-                    asm.add_node(name, Box::new(ConstStr::new(s.clone())), vec![]);
-                    self.all_names.push(name.clone());
-                }
+                // A string literal is its text: the parser desugared
+                // every placeholder that parses into a `printf` call
+                // (polydat_grammar.md §9), so what reaches here reads
+                // nothing, braces and all.
+                let name = &targets[0];
+                asm.add_node(name, Box::new(ConstStr::new(s.clone())), vec![]);
+                self.all_names.push(name.clone());
             }
             Expr::Member { .. } => {
                 // A member of a record expression that is one value: the

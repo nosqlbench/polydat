@@ -55,6 +55,8 @@ mod coordinate_puts;
 mod core_with_library;
 #[path = "count_and_truth_lists.rs"]
 mod count_and_truth_lists;
+#[path = "cursor_starts.rs"]
+mod cursor_starts;
 #[path = "cursor_tiers.rs"]
 mod cursor_tiers;
 #[path = "declared_value_readers.rs"]
@@ -217,6 +219,8 @@ mod stability_profile;
 mod stdlib_modules;
 #[path = "string_lists.rs"]
 mod string_lists;
+#[path = "string_literal_braces.rs"]
+mod string_literal_braces;
 #[path = "surfaces_independence.rs"]
 mod surfaces_independence;
 #[path = "tier_concurrency_bench.rs"]

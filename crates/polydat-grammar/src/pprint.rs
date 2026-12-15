@@ -132,6 +132,12 @@ pub fn pp_expr(expr: &Expr) -> String {
         Expr::Ident(name, _) => name.clone(),
         Expr::IntLit(v, _) => v.to_string(),
         Expr::FloatLit(v, _) => format_float(*v),
+        // Text the parser would read a placeholder or an escaped brace
+        // in is written with its braces doubled, which reads back as
+        // the same text (polydat_grammar.md §9).
+        Expr::StringLit(s, _) if !crate::parser::string_text_round_trips(s) => {
+            format!("\"{}\"", escape_string(&crate::parser::escape_braces(s)))
+        }
         Expr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::ArrayLit(elts, _) => {

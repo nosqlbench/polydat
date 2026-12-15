@@ -1038,36 +1038,32 @@ fn eval_const_expr_uncached(
 ///
 /// A `u64` is an integer literal and an `f64` (an infinity, a NaN and
 /// `-0.0` among them) a float literal holding its bits, wherever they
-/// stand. A string is a string literal in a constant parameter, which
-/// takes the literal as written, and elsewhere only when it holds no
-/// brace, since a string literal in a wire position reads a brace as
-/// interpolation. A `bool`, an `i64`, JSON, a vector, bytes and every
+/// stand. A string is a string literal, which is its text wherever it
+/// stands (polydat_grammar.md §9). A `bool`, an `i64`, JSON, a vector, bytes and every
 /// other value is an `extern` of its type, which a node reads as that
 /// type wherever it stands.
-fn operand_literal(value: &crate::ast::Value, in_const: bool, span: lexer::Span) -> Option<Expr> {
+fn operand_literal(value: &crate::ast::Value, span: lexer::Span) -> Option<Expr> {
     use crate::ast::Value;
     match value {
         Value::U64(n) => Some(Expr::IntLit(*n, span)),
         Value::F64(x) => Some(Expr::FloatLit(*x, span)),
-        Value::Str(s) if in_const || !s.contains('{') => Some(Expr::StringLit(s.to_string(), span)),
+        Value::Str(s) => Some(Expr::StringLit(s.to_string(), span)),
         _ => None,
     }
 }
 
 /// `expr` with each name of `operands` that has a literal where it
 /// stands ([`operand_literal`]) replaced by it, the names replaced
-/// recorded in `replaced`. `in_const` is whether `expr` is an argument
-/// in a constant parameter of the call it is passed to.
+/// recorded in `replaced`.
 fn substitute_operands<'a>(
     expr: &mut Expr,
     operands: &std::collections::HashMap<&'a str, &crate::ast::Value>,
-    in_const: bool,
     replaced: &mut HashSet<&'a str>,
 ) {
     if let Expr::Ident(name, span) = &*expr
         && let Some((&key, value)) = operands.get_key_value(name.as_str())
     {
-        if let Some(literal) = operand_literal(value, in_const, *span) {
+        if let Some(literal) = operand_literal(value, *span) {
             replaced.insert(key);
             *expr = literal;
         }
@@ -1076,30 +1072,26 @@ fn substitute_operands<'a>(
     match expr {
         Expr::ArrayLit(items, _) => {
             for item in items {
-                substitute_operands(item, operands, false, replaced);
+                substitute_operands(item, operands, replaced);
             }
         }
         Expr::Call(call) => {
-            let sig = super::registry::lookup(&call.func);
-            for (i, arg) in call.args.iter_mut().enumerate() {
-                let constant = sig
-                    .and_then(|s| s.params.get(i))
-                    .is_some_and(|p| p.slot_type.is_const());
+            for arg in call.args.iter_mut() {
                 match arg {
                     Arg::Positional(e) | Arg::Named(_, e) => {
-                        substitute_operands(e, operands, constant, replaced)
+                        substitute_operands(e, operands, replaced)
                     }
                 }
             }
         }
         Expr::BinOp(l, _, r) => {
-            substitute_operands(l, operands, false, replaced);
-            substitute_operands(r, operands, false, replaced);
+            substitute_operands(l, operands, replaced);
+            substitute_operands(r, operands, replaced);
         }
         Expr::UnaryNeg(e, _)
         | Expr::UnaryBitNot(e, _)
         | Expr::Cast(e, _, _)
-        | Expr::Member { base: e, .. } => substitute_operands(e, operands, false, replaced),
+        | Expr::Member { base: e, .. } => substitute_operands(e, operands, replaced),
         Expr::Ident(..)
         | Expr::IntLit(..)
         | Expr::FloatLit(..)
@@ -1357,7 +1349,7 @@ fn build_bound_expr(
     let mut replaced = HashSet::new();
     for statement in &mut ast.statements {
         if let Statement::Binding(binding) = statement {
-            substitute_operands(&mut binding.value, &operands, false, &mut replaced);
+            substitute_operands(&mut binding.value, &operands, &mut replaced);
         }
     }
     let externs: Vec<usize> = (0..bound.operands.len())
@@ -2392,15 +2384,63 @@ pub(super) struct Compiler {
 /// Records a cursor whose `range(...)` bounds reference const
 /// expressions (e.g., `vector_count("example:default")`) rather than
 /// integer literals. The expressions are compiled as auxiliary outputs
-/// and the extent is resolved after kernel compilation by querying the
+/// and the range is resolved after kernel compilation by querying the
 /// constant values.
 pub(super) struct DeferredExtent {
-    /// Index into `cursor_schemas` whose extent needs resolution.
+    /// Index into `cursor_schemas` whose range needs resolution.
     pub schema_idx: usize,
-    /// Name of the aux output that, when folded, gives the start value.
-    pub start_output: String,
-    /// Name of the aux output that, when folded, gives the end value.
-    pub end_output: String,
+    /// The cursor's name, as the program wrote it.
+    pub cursor: String,
+    /// The start bound: its aux output and how a refusal names it.
+    pub start: DeferredBound,
+    /// The end bound: its aux output and how a refusal names it.
+    pub end: DeferredBound,
+}
+
+/// One bound of a [`DeferredExtent`].
+pub(super) struct DeferredBound {
+    /// Name of the aux output that, when folded, gives the bound.
+    pub output: String,
+    /// What the bound is to the cursor: `range start`, `range end`,
+    /// `until_count base`.
+    pub role: String,
+    /// The bound's expression as the program wrote it.
+    pub shown: String,
+}
+
+impl DeferredBound {
+    fn new(output: String, role: String, arg: Option<&crate::dsl::ast::Arg>) -> Self {
+        let shown = match arg {
+            Some(crate::dsl::ast::Arg::Positional(e) | crate::dsl::ast::Arg::Named(_, e)) => {
+                super::pprint::pp_expr(e)
+            }
+            None => "0".to_string(),
+        };
+        DeferredBound {
+            output,
+            role,
+            shown,
+        }
+    }
+
+    /// The bound's folded `value` as an unsigned integer, or the refusal
+    /// of cursor `cursor`, naming the bound and what it folded to.
+    fn ordinal(&self, cursor: &str, value: &crate::ast::Value) -> Result<u64, String> {
+        match value {
+            crate::ast::Value::None => Err(format!(
+                "cursor `{cursor}`: its {} `{}` folds to None",
+                self.role, self.shown
+            )),
+            other => other.try_as_u64().ok_or_else(|| {
+                format!(
+                    "cursor `{cursor}`: its {} `{}` folds to {}, which is not an unsigned integer",
+                    self.role,
+                    self.shown,
+                    crate::kernel::engines::format_value_for_diag(other)
+                )
+            }),
+        }
+    }
 }
 
 impl Compiler {
@@ -2703,8 +2743,7 @@ impl Compiler {
         }
         let inline = |e: &Expr| self.with_consts_inlined(e, depth + 1);
         Some(match expr {
-            Expr::IntLit(..) | Expr::FloatLit(..) => expr.clone(),
-            Expr::StringLit(s, _) if !s.contains('{') => expr.clone(),
+            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::StringLit(..) => expr.clone(),
             Expr::BoolLit(..) => expr.clone(),
             Expr::Ident(name, _) => inline(self.const_exprs.get(name)?)?,
             // A call of a node with several outputs is a record, which
@@ -2764,20 +2803,21 @@ impl Compiler {
         // All sources get an "ordinal" projection.
         let mut projections = vec![("ordinal".to_string(), crate::ast::PortType::U64)];
 
-        // Determine extent from constructor args. Three cases per arg:
+        // Determine the range `[start, end)` from constructor args. Three
+        // cases per arg:
         //   1. Integer literal → use directly
         //   2. Other const-foldable expression (e.g. `vector_count("...")`)
         //      → compile as an aux output and resolve after kernel compiles
-        //   3. Arg references runtime state → no extent available
+        //   3. Arg references runtime state → no range available
         //
-        // Immediate-literal cases produce a concrete extent here.
+        // Immediate-literal cases produce a concrete range here.
         // Deferred cases push a DeferredExtent record; the outer compile
         // routine reads the folded values after compilation and updates
-        // the schema's extent in place.
-        let mut deferred: Option<(Option<u64>, String, Option<u64>, String)> = None;
+        // the schema's range in place.
+        let mut deferred: Option<(DeferredBound, DeferredBound)> = None;
         let mut cursor_kind_for_decl: crate::iteration::source::CursorKind =
             crate::iteration::source::CursorKind::Range;
-        let extent = match &effective_constructor {
+        let known_range: Option<std::ops::Range<u64>> = match &effective_constructor {
             // ── until_*(...) — extending cursors ────────────────
             // Recognise every cursor function whose constructor
             // declares an extending policy. The shape of each is:
@@ -2920,8 +2960,11 @@ impl Compiler {
                     }
                     _ => unreachable!(),
                 };
-                deferred = Some((Some(0), start_name, base_literal, base_name));
-                base_literal
+                deferred = Some((
+                    DeferredBound::new(start_name, format!("{family} start"), None),
+                    DeferredBound::new(base_name, format!("{family} base"), call.args.first()),
+                ));
+                base_literal.map(|base| 0..base)
             }
             crate::dsl::ast::Expr::Call(call) if call.func == "range" && call.args.len() >= 2 => {
                 let start_literal = positional_int_lit(&call.args[0]);
@@ -2940,7 +2983,7 @@ impl Compiler {
                         let e_lit = crate::dsl::ast::Expr::IntLit(e, decl.span);
                         let _ = self.compile_binding(asm, &[start_name], &s_lit);
                         let _ = self.compile_binding(asm, &[end_name], &e_lit);
-                        Some(e.saturating_sub(s))
+                        Some(s..e.max(s))
                     }
                     // At least one non-literal — compile as aux outputs.
                     _ => {
@@ -2966,7 +3009,14 @@ impl Compiler {
                                     )
                                 })?;
                         }
-                        deferred = Some((start_literal, start_name, end_literal, end_name));
+                        deferred = Some((
+                            DeferredBound::new(
+                                start_name,
+                                "range start".to_string(),
+                                call.args.first(),
+                            ),
+                            DeferredBound::new(end_name, "range end".to_string(), call.args.get(1)),
+                        ));
                         None
                     }
                 }
@@ -3023,8 +3073,9 @@ impl Compiler {
         }
 
         // If a limit is set, insert a limit() node that shadows the cursor wire.
-        // The limit node is a visible, documented passthrough that clamps extent.
-        let effective_extent = if let Some(limit_val) = self.cursor_limit {
+        // The limit node is a visible, documented passthrough; the range
+        // the schema carries is clamped to the limit from its start.
+        if let Some(limit_val) = self.cursor_limit {
             let limit_node_name = format!("{source_name}__limit");
             let ordinal_wire = format!("{source_name}__ordinal");
             asm.add_node(
@@ -3034,17 +3085,15 @@ impl Compiler {
             );
             // Shadow the ordinal output with the limited version
             asm.add_output(&ordinal_wire, WireRef::node(&limit_node_name));
-
-            // Clamp extent
-            extent.map(|e| e.min(limit_val)).or(Some(limit_val))
-        } else {
-            extent
-        };
+        }
+        let effective_range = known_range
+            .map(|r| crate::iteration::source::limited_range(r.start, r.end, self.cursor_limit));
+        let effective_extent = effective_range.as_ref().map(|r| r.end - r.start);
 
         let schema_idx = self.cursor_schemas.len();
         let extent_outputs = deferred
             .as_ref()
-            .map(|(_, start, _, end)| (start.clone(), end.clone()));
+            .map(|(start, end)| (start.output.clone(), end.output.clone()));
 
         // If the cursor decl carries an `over <expr>` clause
         // (cursor_partitions.md §7.2), set up two pieces of plumbing:
@@ -3220,7 +3269,7 @@ impl Compiler {
             .push(crate::iteration::source::SourceSchema {
                 name: source_name.clone(),
                 projections,
-                extent: effective_extent,
+                range: effective_range,
                 extent_outputs,
                 extent_limit: self.cursor_limit,
                 cursor_kind: cursor_kind_for_decl.clone(),
@@ -3232,11 +3281,12 @@ impl Compiler {
         // both literals. Post-compile, the outer compile routine will
         // query the aux outputs' folded constants and update this
         // schema's extent in place.
-        if let Some((_start_lit, start_output, _end_lit, end_output)) = deferred {
+        if let Some((start, end)) = deferred {
             self.deferred_extents.push(DeferredExtent {
                 schema_idx,
-                start_output,
-                end_output,
+                cursor: source_name.clone(),
+                start,
+                end,
             });
         }
         Ok(())
@@ -4059,14 +4109,14 @@ impl Compiler {
                     }
                 }
                 for deferred in &self.deferred_extents {
-                    if self.all_names.contains(&deferred.start_output) {
+                    if self.all_names.contains(&deferred.start.output) {
                         asm.add_output(
-                            &deferred.start_output,
-                            WireRef::node(&deferred.start_output),
+                            &deferred.start.output,
+                            WireRef::node(&deferred.start.output),
                         );
                     }
-                    if self.all_names.contains(&deferred.end_output) {
-                        asm.add_output(&deferred.end_output, WireRef::node(&deferred.end_output));
+                    if self.all_names.contains(&deferred.end.output) {
+                        asm.add_output(&deferred.end.output, WireRef::node(&deferred.end.output));
                     }
                 }
                 // Always preserve `__cursor_extent_*` auxiliary
@@ -4403,25 +4453,26 @@ fn compile_file_with<K: Built>(
             }
         }
     }
-    // A cursor whose range is computed from constants gets its extent
-    // from the values the build folded, on every engine.
+    // A cursor whose range is computed from constants gets its range
+    // from the values the build folded, on every engine. A bound that
+    // folds to None, or to a value that is no unsigned integer, refuses
+    // the build, naming the cursor and the bound.
     for deferred in &compiler.deferred_extents {
-        let start = kernel
-            .folded_value(crate::kernel::SEAL, &deferred.start_output)
-            .map(|v| v.as_u64());
-        let end = kernel
-            .folded_value(crate::kernel::SEAL, &deferred.end_output)
-            .map(|v| v.as_u64());
+        let folded = |bound: &DeferredBound| {
+            kernel
+                .folded_value(crate::kernel::SEAL, &bound.output)
+                .map(|v| bound.ordinal(&deferred.cursor, &v))
+                .transpose()
+                .map_err(KernelError::Source)
+        };
+        let start = folded(&deferred.start)?;
+        let end = folded(&deferred.end)?;
         if let (Some(s), Some(e)) = (start, end) {
-            let resolved = e.saturating_sub(s);
-            let extent = compiler
-                .cursor_limit
-                .map(|limit| resolved.min(limit))
-                .unwrap_or(resolved);
+            let range = crate::iteration::source::limited_range(s, e, compiler.cursor_limit);
             if let Some(schema) = compiler.cursor_schemas.get_mut(deferred.schema_idx) {
-                schema.extent = Some(extent);
+                schema.range = Some(range.clone());
             }
-            kernel.set_cursor_extent(crate::kernel::SEAL, deferred.schema_idx, extent);
+            kernel.set_cursor_range(crate::kernel::SEAL, deferred.schema_idx, range);
         }
     }
     Ok((built, parent_file))

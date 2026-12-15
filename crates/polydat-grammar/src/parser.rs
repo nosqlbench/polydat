@@ -1414,17 +1414,20 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
 /// | `"{format_u64(hash(cycle), 10)}@example.com"`    | `printf("{}@example.com", format_u64(hash(cycle), 10))` |
 /// | `"x={a + b}"`                                    | `printf("x={}", a + b)`                    |
 /// | `"{x:05}"`                                       | `Expr::StringLit("{x:05}")` (format spec — left to printf) |
-/// | `"{{literal}}"`                                  | `Expr::StringLit("{{literal}}")` (escaped braces) |
+/// | `"{:05} {x}"`                                    | `printf("{{:05}} {}", x)` (the format spec is text) |
+/// | `"{{literal}}"`                                  | `Expr::StringLit("{literal}")` (escaped braces) |
 ///
 /// The placeholder scan is brace- and string-aware: `}` inside
 /// a quoted string or inside nested parentheses doesn't
-/// terminate the placeholder. `{{` and `}}` keep printf's escape
-/// semantics for emitting literal braces in output. A
-/// placeholder body that fails to parse as a complete
-/// expression makes the whole literal stay as `StringLit` — the
-/// user's intent was likely a printf format spec written by
-/// hand, or an unbalanced brace, neither of which we should
-/// interpret further.
+/// terminate the placeholder. `{{` and `}}` are literal braces.
+/// A placeholder whose body does not parse as a complete
+/// expression is literal text, braces included, and reads
+/// nothing: beside a placeholder that parses it is text in the
+/// format string, and a literal none of whose placeholders parses
+/// stays a `StringLit` exactly as written, `{{` included, so a
+/// printf format written by hand reaches `printf` unchanged. A
+/// literal with no placeholder at all is its text with each `{{`
+/// and `}}` read as one brace.
 fn parse_interpolated_string(s: String, span: Span) -> Expr {
     let segments = match scan_interpolation_segments(&s) {
         Some(segs) => segs,
@@ -1435,31 +1438,42 @@ fn parse_interpolated_string(s: String, span: Span) -> Expr {
         .iter()
         .any(|seg| matches!(seg, Segment::Placeholder(_)))
     {
-        return Expr::StringLit(s, span);
+        // Only text and escaped braces: the escapes are the braces.
+        let text = segments
+            .iter()
+            .map(|seg| match seg {
+                Segment::Literal(text) => unescape_braces(text),
+                Segment::Placeholder(_) => String::new(),
+            })
+            .collect();
+        return Expr::StringLit(text, span);
     }
 
     // Build the printf format string and gather the placeholder
     // expressions, parsing each via the standard expression
     // parser so nested calls / arithmetic / field access all
-    // work uniformly.
+    // work uniformly. A body that does not parse is text.
     let mut format_str = String::with_capacity(s.len());
     let mut placeholder_exprs: Vec<Expr> = Vec::new();
     for seg in segments {
         match seg {
             Segment::Literal(text) => format_str.push_str(&text),
-            Segment::Placeholder(body) => {
-                let expr = match parse_placeholder_body(&body, span) {
-                    Ok(e) => e,
-                    // Unparseable body → bail out, keep the
-                    // string literal untouched. The user may
-                    // have written a printf format spec or
-                    // some other content that is not Polydat.
-                    Err(_) => return Expr::StringLit(s, span),
-                };
-                placeholder_exprs.push(expr);
-                format_str.push_str("{}");
-            }
+            Segment::Placeholder(body) => match parse_placeholder_body(&body, span) {
+                Ok(expr) => {
+                    placeholder_exprs.push(expr);
+                    format_str.push_str("{}");
+                }
+                Err(_) => {
+                    format_str.push_str("{{");
+                    format_str.push_str(&escape_braces(&body));
+                    format_str.push_str("}}");
+                }
+            },
         }
+    }
+    if placeholder_exprs.is_empty() {
+        // No placeholder parses: the literal is text, as written.
+        return Expr::StringLit(s, span);
     }
 
     let mut args: Vec<Arg> = Vec::with_capacity(placeholder_exprs.len() + 1);
@@ -1472,6 +1486,29 @@ fn parse_interpolated_string(s: String, span: Span) -> Expr {
         args,
         span,
     })
+}
+
+/// `text` with each `{{` read as `{` and each `}}` as `}`.
+fn unescape_braces(text: &str) -> String {
+    text.replace("{{", "{").replace("}}", "}")
+}
+
+/// `text` with each brace doubled, so a format string or a literal
+/// reads it as that brace.
+pub(crate) fn escape_braces(text: &str) -> String {
+    text.replace('{', "{{").replace('}', "}}")
+}
+
+/// Whether a string literal whose text is `text`, written between
+/// quotes as it stands, parses back to a `StringLit` of the same text:
+/// false for text the parser would read a placeholder or an escaped
+/// brace in, which a printer writes with its braces doubled
+/// ([`escape_braces`]).
+pub(crate) fn string_text_round_trips(text: &str) -> bool {
+    matches!(
+        parse_interpolated_string(text.to_string(), Span::new(0, 0)),
+        Expr::StringLit(ref t, _) if t == text
+    )
 }
 
 /// One piece of an interpolated string after segmentation.
@@ -2239,6 +2276,72 @@ mod tests {
                 other => panic!("expected literal, got {other:?}"),
             },
             _ => panic!("expected binding"),
+        }
+    }
+
+    /// The value of the one binding `src` writes.
+    fn bound(src: &str) -> Expr {
+        match &parse_str(src).statements[0] {
+            Statement::Binding(b) => b.value.clone(),
+            other => panic!("expected binding, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_string_lit_with_only_malformed_placeholders_stays_as_written() {
+        // A body that is no expression is text, and a literal none of
+        // whose placeholders parses keeps its text, `{{` included.
+        for (src, text) in [
+            (
+                r#"s := "sum(increase(attempt_failure{phase=\"healthy\"}[1s]))""#,
+                r#"sum(increase(attempt_failure{phase="healthy"}[1s]))"#,
+            ),
+            (r#"s := "{} {{x}}""#, "{} {{x}}"),
+        ] {
+            match bound(src) {
+                Expr::StringLit(s, _) => assert_eq!(s, text),
+                other => panic!("expected literal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_string_lit_malformed_placeholder_beside_a_valid_one_is_text() {
+        // `{:05}` and `{phase="h"}` are text in the format string; only
+        // `{x}` is a placeholder.
+        let call = match bound(r#"s := "{:05} {x} {phase=\"h\"} {{y}}""#) {
+            Expr::Call(c) => c,
+            other => panic!("expected call, got {other:?}"),
+        };
+        assert_eq!(call.func, "printf");
+        assert_eq!(call.args.len(), 2);
+        match &call.args[0] {
+            Arg::Positional(Expr::StringLit(s, _)) => {
+                assert_eq!(s, r#"{{:05}} {} {{phase="h"}} {{y}}"#)
+            }
+            other => panic!("expected fmt string, got {other:?}"),
+        }
+        assert!(matches!(&call.args[1], Arg::Positional(Expr::Ident(n, _)) if n == "x"));
+    }
+
+    #[test]
+    fn parse_string_lit_with_no_placeholder_reads_escaped_braces_as_braces() {
+        match bound(r#"s := "a{{b}}c""#) {
+            Expr::StringLit(s, _) => assert_eq!(s, "a{b}c"),
+            other => panic!("expected literal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_string_literal_prints_back_to_its_own_text() {
+        // Text the parser would read a placeholder or an escape in is
+        // printed with its braces doubled, and reads back the same.
+        for text in ["a{b}c", "{:05}", "{} {{x}}", "a{{b}}", "{:05} {x}", "plain"] {
+            let printed = crate::pprint::pp_expr(&Expr::StringLit(text.into(), Span::new(1, 1)));
+            match bound(&format!("s := {printed}")) {
+                Expr::StringLit(s, _) => assert_eq!(s, text, "{printed}"),
+                other => panic!("{printed}: expected literal, got {other:?}"),
+            }
         }
     }
 
