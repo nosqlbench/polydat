@@ -4217,10 +4217,38 @@ so are a failing range bound (`0..to_i64(18446744073709551615)`), a
 failing list element (`[1, to_i64(18446744073709551615)]`), and a source
 over a dataset that is not there (`matching_profiles('nope', '')`), each
 with the evaluation's own class (expression_engine.md §6). A generator
-whose names are all `const`s known when the program is built is
-evaluated the same way and refused the same way when it fails; when it
-evaluates, it is kept as written, since the traversal types it by the
-wires it reads, and evaluated again when the traversal opens.
+or a placeholder (`{name}`) whose names all resolve in the scope the
+flatten is given is evaluated the same way and refused the same way when
+it fails. When it evaluates, it keeps its expression, since the
+traversal types it by the wires it reads and evaluates it again when it
+opens, and it gains the evaluated count as its `cardinality_hint` (a
+placeholder as its `len_hint`), so its clause is a bounded axis of known
+length and a non-`Lex` order over a cartesian of such clauses passes V4
+and V6 at compile: `a in a_v, b in {b_v} order extrema/1` over
+`const a_v := "1, 2"` and `const b_v := "x, y"` validates and dispenses
+what `a in [1, 2], b in ["x", "y"] order extrema/1` does, on every
+engine and in every provenance mode. A source the build cannot judge
+gains no count.
+
+**A count is the build's, the values are the traversal's.** The scope a
+`for` lowering flattens in resolves only `const`s whose values are known
+when the program is built, and those cannot change. A host that
+flattens against a scope of its own (`flatten_static_sources(&comp,
+&kernel)`, as a host validates a comprehension before it dispenses one)
+resolves that scope's externs too, and a host can set an extern
+(`Kernel::set_input`) after the flatten and before the traversal opens,
+so the count the build evaluated may not be the count the traversal
+finds. The count is therefore only what the validation judges the shape
+by: whether the cartesian is an independent lattice of bounded discrete
+axes, which every value of a list-valued source keeps. The traversal
+evaluates each such source in the scope it opens in, and the strategy
+selects from the axis lengths it then has (§10.7.8, V4 at strategy
+invocation), never from the count. An extern set from `"1, 2"` to
+`"1, 2, 3"` after validation is traversed as a lattice of three values,
+with the corners and strata of that lattice, exactly as the literal
+`[1, 2, 3]` is; nothing is frozen at build and no tuple set is selected
+from a stale count. 0.17.0 rewrote such a source to the literal of the
+values it had at build, which froze them.
 
 A context-free call the compile cannot judge is left to the traversal,
 whose error it is if that cannot evaluate it either: an expression that
@@ -4233,10 +4261,11 @@ another source call, is reported in the generator's own words as the
 compile error of its statement (`flatten::first_refused_generator`). The
 scope-less compile (`CompiledComprehension::from_ast`) refuses every
 context-free call that fails, named generator or not, with
-`SourceFailed`. A call that reads a coordinate, a wire, an input or an
-extern is untouched: its cardinality is `Unbounded` until the traversal
-evaluates it in the scope that binds its names, exactly as §10.7.0
-describes.
+`SourceFailed`. A call that reads a coordinate, or a name the scope the
+flatten is given does not resolve (in a `for` lowering, a wire, an input
+or an extern), is untouched: its cardinality is `Unbounded` until the
+traversal evaluates it in the scope that binds its names, exactly as
+§10.7.0 describes.
 
 #### 10.7.8 Strategy invocation contract
 

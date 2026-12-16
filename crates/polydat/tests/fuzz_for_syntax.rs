@@ -16,7 +16,8 @@
 //!   source kind: literal ranges and lists, generator calls, ranges
 //!   with computed bounds and steps written as placeholders and as bare
 //!   names, alone and in an expression, names of the enclosing scope bare and as
-//!   placeholders, composed names, a cursor's `partitions` projection,
+//!   placeholders, constants the build knows, which every strategy
+//!   orders, composed names, a cursor's `partitions` projection,
 //!   and continuous intervals and measures. Invariants: lex and parse
 //!   succeed, the element names match what was emitted, the
 //!   pretty-printer round trips to a fixed point, the compiler lowers
@@ -353,6 +354,7 @@ const SOURCES: &[&str] = &[
     "a list of quoted strings: multi-byte text, keywords, commas, brackets, escaped quotes",
     "a range whose bounds and step are bare names of the enclosing scope, fzlo..fzhi",
     "a range whose bare bound reads the clause before it",
+    "a const the build knows, a string of numbers or a range's bound, bare or as {name}",
 ];
 
 /// Strings a quoted source and a predicate's literal write, as the
@@ -390,7 +392,12 @@ const UNION: usize = 5;
 /// The source kinds with a closed-form index function: the literal
 /// ranges and lists, and the continuous sources, which a sampling
 /// order indexes.
-const INDEXED: &[usize] = &[0, 1, 2, 5, 6, 9, 18, 19, 20, 22];
+///
+/// A source over constants the build knows counts as it evaluates
+/// there (comprehension_forms.md §10.7.7), so it is indexed too.
+const INDEXED: &[usize] = &[0, 1, 2, 5, 6, 9, 18, 19, 20, 22, CONST_SOURCE];
+/// The source kind over constants the build knows.
+const CONST_SOURCE: usize = 25;
 
 /// `where` shapes: none, one comparison, two joined by `&&`, two by
 /// `||`, a comparison against a wire of the enclosing scope, and a bare
@@ -535,6 +542,7 @@ const DECLS: &[(u32, &str)] = &[
          cursor fzcomp = range(2, fztotal) over fzspec",
     ),
     (NEED_CAP, "extern fzcap: u64 = 6"),
+    (NEED_CONSTS, "const fzcn := 4\nconst fzcnums := \"3, 1, 2\""),
 ];
 const NEED_RANGE: u32 = 1;
 const NEED_REF: u32 = 1 << 1;
@@ -545,6 +553,7 @@ const NEED_ROWS: u32 = 1 << 5;
 const NEED_ALL: u32 = 1 << 6;
 const NEED_COMPUTED: u32 = 1 << 7;
 const NEED_CAP: u32 = 1 << 8;
+const NEED_CONSTS: u32 = 1 << 9;
 
 /// Statements the compiler refuses, each with a part of the message it
 /// must be refused with. A statement is placed in a traversal body of
@@ -1097,6 +1106,21 @@ impl Gen {
                 ];
                 let (src, size) = forms[self.rng.range(forms.len())];
                 (src.to_string(), Kind::U64, size)
+            }
+            // Constants the build knows, read by name and by
+            // placeholder, as a list and as a range's bound: the build
+            // counts each, so every strategy orders a space of them.
+            CONST_SOURCE => {
+                self.needs |= NEED_CONSTS;
+                let forms = [
+                    ("fzcnums", Kind::DynNum, 3),
+                    ("{fzcnums}", Kind::DynNum, 3),
+                    ("0..fzcn", Kind::U64, 4),
+                    ("1..={fzcn}", Kind::U64, 4),
+                    ("0..(fzcn + 1)", Kind::U64, 5),
+                ];
+                let (src, kind_of, size) = forms[self.rng.range(forms.len())];
+                (src.to_string(), kind_of, size)
             }
             _ => {
                 let bound = given(1).unwrap_or_else(|| self.name("k"));

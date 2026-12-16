@@ -205,6 +205,8 @@ mod sampling_test;
 mod scope_composition;
 #[path = "scope_module_names.rs"]
 mod scope_module_names;
+#[path = "scope_source_orders.rs"]
+mod scope_source_orders;
 #[path = "scope_trees.rs"]
 mod scope_trees;
 #[path = "scoped_expr.rs"]

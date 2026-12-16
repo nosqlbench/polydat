@@ -20,10 +20,16 @@
 //! binds, or a name `scope` does not resolve, is left for the
 //! traversal, where the runtime's scope binds those names.
 //!
-//! A call that reads only names `scope` resolves (the constants a
-//! compile knows) is evaluated here too, to be refused if it fails, and
-//! is kept as written: the traversal evaluates it again in the scope it
-//! opens in, which types it by the wires it reads.
+//! A call or a placeholder (`{name}`) that reads only names `scope`
+//! resolves (the constants a compile knows, or whatever a host's scope
+//! resolves, its externs among them) is evaluated here too, to be
+//! refused if it fails, and keeps its expression with the evaluated
+//! count as its cardinality hint: the traversal evaluates it again in the scope it opens in,
+//! which types it by the wires it reads, and addresses it by the values
+//! it opens with. The count makes the clause a bounded axis for the
+//! validation (V4, V6); it is never what the traversal selects from, so
+//! a name a host sets after this evaluation (an extern written with
+//! `Kernel::set_input`) is traversed with the value it then has.
 //!
 //! A source the compile evaluates whose evaluation fails, by its value
 //! (`to_i64(18446744073709551615)`, a dataset that is not there) or by
@@ -52,9 +58,10 @@ use crate::iteration::comprehension::source::{LiteralValue, Source, int_range_le
 use crate::kernel::interp::Lookup;
 
 /// Flatten the context-free sources of `ast` against `scope`, and
-/// evaluate those that read only names `scope` resolves. Every clause
-/// the compile cannot evaluate is kept as written, for the traversal to
-/// evaluate.
+/// evaluate those that read only names `scope` resolves, which keep
+/// their expression and gain the evaluated count as their
+/// `cardinality_hint`. Every clause the compile cannot evaluate is kept
+/// as written, for the traversal to evaluate.
 ///
 /// # Errors
 ///
@@ -173,8 +180,10 @@ fn left_to_traversal(error: &EmbeddingError) -> bool {
 }
 
 /// The source as the compile leaves it: a generator that reads no name
-/// is evaluated and replaced by what it evaluated to, one that reads
-/// only names `scope` resolves is evaluated and kept, and everything
+/// is evaluated and replaced by what it evaluated to, a generator or a
+/// placeholder (`{name}`, [`Source::WorkloadParamList`]) that reads
+/// only names `scope` resolves is evaluated and kept with the count it
+/// evaluated to as its `cardinality_hint` or `len_hint`, and everything
 /// else is kept unevaluated.
 fn flatten_source(
     name: &str,
@@ -182,23 +191,39 @@ fn flatten_source(
     scope: &dyn Lookup,
     bound: &BTreeSet<String>,
 ) -> Result<Source, EvalError> {
-    let Source::Generator { expr, .. } = source else {
-        return Ok(source.clone());
+    let expr = match source {
+        Source::Generator { expr, .. } => expr.clone(),
+        Source::WorkloadParamList { name, .. } => format!("{{{name}}}"),
+        _ => return Ok(source.clone()),
     };
     if context_required(source, scope, bound) {
         return Ok(source.clone());
     }
-    let evaluated = evaluate_at_build(name, expr, scope)?;
-    // A source over the scope's names is typed by the wires it reads and
-    // evaluated by the traversal in the scope it opens in; the compile
-    // only refuses one that fails.
-    if !source.names_read().is_empty() {
-        return Ok(source.clone());
-    }
-    let counted = |count: u64| Source::Generator {
-        expr: expr.clone(),
-        cardinality_hint: Some(count),
+    let evaluated = evaluate_at_build(name, &expr, scope)?;
+    let counted = |count: u64| match source {
+        Source::WorkloadParamList { name, .. } => Source::WorkloadParamList {
+            name: name.clone(),
+            len_hint: Some(count),
+        },
+        _ => Source::Generator {
+            expr: expr.clone(),
+            cardinality_hint: Some(count),
+        },
     };
+    // A source over the scope's names is typed by the wires it reads and
+    // evaluated again by the traversal in the scope it opens in, so it
+    // keeps its expression; the count it has here makes it a bounded
+    // axis for the validation (V4, V6). The traversal addresses it by
+    // the values it opens with, never by this count, so a name whose
+    // value changes after the build (an extern a host sets) is traversed
+    // as it then is.
+    if !source.names_read().is_empty() {
+        return Ok(match evaluated {
+            Evaluated::Unknown => source.clone(),
+            Evaluated::Range(range) => counted(range.count),
+            Evaluated::Values(values) => counted(values.len() as u64),
+        });
+    }
     Ok(match evaluated {
         Evaluated::Unknown => source.clone(),
         // An empty result is the traversal's empty-clause policy to
@@ -470,6 +495,60 @@ mod tests {
                 expr: "0..(18446744073709551615 + 0)".into(),
                 cardinality_hint: Some(u64::MAX),
             }
+        );
+    }
+
+    /// A source that reads only names the scope resolves keeps its
+    /// expression and gains the count it evaluates to, on every form:
+    /// a list, a range read by its bounds, an empty one, and one whose
+    /// values have no literal form. One the compile cannot judge keeps
+    /// no count.
+    #[test]
+    fn a_source_over_resolved_names_keeps_its_expression_and_gains_its_count() {
+        let empty = NoScope::new();
+        let bindings = [
+            ("n".to_string(), Value::U64(3)),
+            ("list".to_string(), Value::Str("1, 2".into())),
+            ("zero".to_string(), Value::U64(0)),
+        ];
+        let scope = crate::kernel::interp::Layered::new(&bindings, &empty);
+        let flat = |expr: &str| match flatten_static_sources(&generator("k", expr), &scope) {
+            Ok(Comprehension::Clause { source, .. }) => source,
+            other => panic!("{expr}: {other:?}"),
+        };
+        let counted = |expr: &str, count: u64| Source::Generator {
+            expr: expr.into(),
+            cardinality_hint: Some(count),
+        };
+        for (expr, count) in [
+            ("fib({n})", 3),
+            ("fib(n)", 3),
+            ("list", 2),
+            ("{list}", 2),
+            ("0..{n}", 3),
+            ("0..(n + 2)", 5),
+            ("0..{zero}", 0),
+            ("partitions(\"*/4\", 100 + n)", 4),
+        ] {
+            assert_eq!(flat(expr), counted(expr, count), "{expr}");
+        }
+        let placeholder = |len_hint: Option<u64>| {
+            Comprehension::clause(
+                "k",
+                Source::WorkloadParamList {
+                    name: "list".into(),
+                    len_hint,
+                },
+            )
+        };
+        assert_eq!(
+            flatten_static_sources(&placeholder(None), &scope).expect("the placeholder evaluates"),
+            placeholder(Some(2))
+        );
+        let unknown = generator("k", "no_such_function(n)");
+        assert_eq!(
+            flatten_static_sources(&unknown, &scope).expect("left to the traversal"),
+            unknown
         );
     }
 

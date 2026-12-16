@@ -146,18 +146,35 @@ pub fn pp_expr(expr: &Expr) -> String {
         }
         Expr::Call(c) => pp_call(c),
         Expr::BinOp(lhs, op, rhs) => {
-            format!("({} {} {})", pp_expr(lhs), pp_binop(*op), pp_expr(rhs))
+            format!(
+                "({} {} {})",
+                pp_operand(lhs),
+                pp_binop(*op),
+                pp_operand(rhs)
+            )
         }
-        Expr::UnaryNeg(e, _) => format!("(-{})", pp_expr(e)),
-        Expr::UnaryBitNot(e, _) => format!("(!{})", pp_expr(e)),
+        Expr::UnaryNeg(e, _) => format!("(-{})", pp_operand(e)),
+        Expr::UnaryBitNot(e, _) => format!("(!{})", pp_operand(e)),
         Expr::FieldAccess { source, field, .. } => format!("{source}.{field}"),
-        Expr::Cast(e, ty, _) => format!("({} as {})", pp_expr(e), ty.to_keyword()),
+        Expr::Cast(e, ty, _) => format!("({} as {})", pp_operand(e), ty.to_keyword()),
         Expr::For(source) => format!("for {}", source.to_text()),
-        Expr::Member { base, member, .. } => format!("{}.{member}", pp_expr(base)),
+        Expr::Member { base, member, .. } => format!("{}.{member}", pp_operand(base)),
         Expr::Hole { alias: None, .. } => "_".to_string(),
         Expr::Hole {
             alias: Some(alias), ..
         } => format!("_ as {alias}"),
+    }
+}
+
+/// An operand of an operator, a cast or a member access: a `for`
+/// expression in parentheses, since its comprehension text runs to the
+/// end of the line and would take in the rest of the expression
+/// (`(for k in 0..5) / 6` printed bare reads `/ 6` as part of its
+/// order), and any other expression as [`pp_expr`] writes it.
+fn pp_operand(expr: &Expr) -> String {
+    match expr {
+        Expr::For(_) => format!("({})", pp_expr(expr)),
+        _ => pp_expr(expr),
     }
 }
 
@@ -334,6 +351,24 @@ mod tests {
             let ast2 = parse(&printed);
             assert_eq!(pp_file(&ast2), printed, "{item}: {printed}");
             assert!(printed.contains(item), "{item} was lost: {printed}");
+        }
+    }
+
+    /// A `for` expression that is an operand is printed in parentheses,
+    /// so the rest of the expression does not read as its order's count.
+    #[test]
+    fn round_trip_a_for_expression_as_an_operand() {
+        for src in [
+            "s := for k in 0..5 order lex/6\n/6\n",
+            "s := (for k in 0..5 order lex/6) + 1\n",
+            "s := (for k in 0..5) as u64\n",
+        ] {
+            let ast1 = parse(src);
+            let printed = pp_file(&ast1);
+            let ast2 = parse(&printed);
+            assert_eq!(ast2.statements.len(), ast1.statements.len(), "{printed}");
+            assert_eq!(pp_file(&ast2), printed, "{src}");
+            assert!(printed.contains("(for k in 0..5"), "{printed}");
         }
     }
 
