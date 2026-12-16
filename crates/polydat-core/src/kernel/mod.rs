@@ -64,6 +64,7 @@ mod opt;
 mod program;
 mod scope;
 mod state;
+pub mod stream;
 pub mod subcontext;
 mod widened;
 pub use activation::{Activation, ActivationError, CursorSlice, TraversalStream};

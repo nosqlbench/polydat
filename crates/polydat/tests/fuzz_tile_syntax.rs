@@ -175,7 +175,9 @@ const FORMATS: &[&str] = &[".2", "05", ">8", "<4", ".3", "x"];
 /// member of a record binding and of a call, a constant fixed at
 /// initialization (an extern captured by a `const`) feeding a node's
 /// constant parameter, a `fold` with a partial-application step, and a
-/// stdlib reducer over a `for` with a hole in its map.
+/// stdlib reducer over a `for` with a hole in its map; and the forms
+/// 0.19.0 added: a stream's count, a fold carried over a stream, and
+/// the short form of a fold's map.
 const EXPRS: &[&str] = &[
     "cycle",
     "hash(cycle)",
@@ -197,6 +199,9 @@ const EXPRS: &[&str] = &[
     "shuffle(cycle, size: late_n)",
     "fold(for i in 0..3, u64_add(_, _), cycle)",
     "sum_of(for i in 1..4, map: to_f64(_)) + 0.5",
+    "tl_n + cycle",
+    "tl_total + 1",
+    "fold(for i in 0..3, u64_add(_, _), cycle, map: i * 2)",
 ];
 /// The hole that reads a `u64` extern with no value.
 const UNSET: &str = "unset";
@@ -886,6 +891,9 @@ const PREAMBLE: &str = "input cycle: u64\n\
     rec := date_components(cycle * 3600000)\n\
     extern late_e: u64 = 64\n\
     const late_n := late_e\n\
+    extern tl_xs: stream(u64, keep: 4)\n\
+    tl_n := stream_count(tl_xs)\n\
+    tl_total := fold(for x in tl_xs, u64_add(_, _), 0)\n\
     a := mod(cycle, 7)\n\
     b := 3\n\
     s := 2\n\

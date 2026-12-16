@@ -336,6 +336,24 @@ impl FoldProgram {
         bodies: &mut BodyKernels,
         out: &mut [Value],
     ) {
+        self.fold_from(inputs, engine, bodies, out);
+        if out.iter().any(|v| matches!(v, Value::None)) {
+            out.iter_mut().for_each(|v| *v = Value::None);
+        }
+    }
+
+    /// [`Self::fold`], with the accumulator after the last tuple left as
+    /// the step answered it, a member with no value beside members with
+    /// one: what a carried fold keeps between two writes, so the next
+    /// write's first step receives what a fold of the whole history
+    /// would give it (carried_folds.md §3.3).
+    pub(crate) fn fold_from(
+        &self,
+        inputs: &[Value],
+        engine: crate::Engine,
+        bodies: &mut BodyKernels,
+        out: &mut [Value],
+    ) {
         let acc_len = self.acc_len();
         let reads_end = acc_len + self.reads.len();
         let scope = FoldScope {
@@ -368,9 +386,6 @@ impl FoldProgram {
                     self.typed_tuples(kernel, &ports.indices, &tuples, from, true, out);
                 });
             }
-        }
-        if out.iter().any(|v| matches!(v, Value::None)) {
-            out.iter_mut().for_each(|v| *v = Value::None);
         }
     }
 

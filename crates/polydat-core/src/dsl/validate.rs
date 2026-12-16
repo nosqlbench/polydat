@@ -292,12 +292,36 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
             referenced.insert(name.clone());
         }
         Expr::Call(call) => {
+            // A function argument of a call that takes a comprehension
+            // may be written as an expression over the comprehension's
+            // element names, which the comprehension binds, and a
+            // `fold`'s split over its own names (carried_folds.md §3.4.1,
+            // §3.8): those are no names of the scope.
+            let mut bound: HashSet<String> = HashSet::new();
+            for arg in &call.args {
+                if let Arg::Positional(Expr::For(f)) | Arg::Named(_, Expr::For(f)) = arg
+                    && let crate::dsl::ast::ForSourceKind::Comprehension(tree) = &f.kind
+                {
+                    bound.extend(tree.coordinate_names());
+                }
+            }
+            if !bound.is_empty() && call.func == "fold" {
+                for n in ["cur", "prev", "first", "acc", "n", "pos"] {
+                    bound.insert(n.to_string());
+                }
+            }
             for arg in &call.args {
                 let inner = match arg {
                     Arg::Positional(e) => e,
                     Arg::Named(_, e) => e,
                 };
-                collect_references(inner, referenced);
+                if bound.is_empty() || matches!(inner, Expr::For(_)) {
+                    collect_references(inner, referenced);
+                } else {
+                    let mut own = HashSet::new();
+                    collect_references(inner, &mut own);
+                    referenced.extend(own.into_iter().filter(|n| !bound.contains(n)));
+                }
             }
         }
         Expr::BinOp(lhs, _, rhs) => {

@@ -470,7 +470,7 @@ const MAX_DEPTH: usize = 2;
 /// stdlib reducer, whose `source` parameter has the comprehension type
 /// `for`, with a hole in its map. A nested traversal is the depth
 /// dimension.
-const BODY_KINDS: &[usize] = &[0, 2, 3, 4, 5, 6, 8, 9, 10];
+const BODY_KINDS: &[usize] = &[0, 2, 3, 4, 5, 6, 8, 9, 10, 11];
 
 const STRATEGIES: &[&str] = &[
     "lex",
@@ -1586,7 +1586,7 @@ impl Gen {
     /// A random body statement that references the scope's elements.
     /// `depth` bounds nesting of further `for` blocks.
     fn body_statement(&mut self, elems: &[Elem], depth: usize, out: &mut Vec<Expected>) -> String {
-        let kind = self.rng.range(11);
+        let kind = self.rng.range(12);
         self.body_statement_kind(kind, elems, depth, out)
     }
 
@@ -1669,6 +1669,16 @@ impl Gen {
                 format!(
                     "{n} := {reducer}(for fzi in 1..{}, map: to_f64(_)) + to_f64(mod({a}, 5))",
                     2 + self.rng.range(4)
+                )
+            }
+            11 => {
+                // The enclosing scope's stream, read as the list it
+                // keeps (carried_folds.md §5.4), and a fold over it in
+                // the body, which folds the list, not the history.
+                let n = self.name("kept");
+                let a = self.number(elems);
+                format!(
+                    "{n} := vec_len(fz_st) + mod({a}, 7) + fold(for fzk in fz_st, u64_add(_, _), 0)"
                 )
             }
             _ => {
@@ -1943,7 +1953,10 @@ impl Gen {
             let plain = self.name("plain");
             lines.push(format!("{plain} := hash(cycle)"));
         }
-        let mut top = vec!["input cycle: u64".to_string()];
+        let mut top = vec![
+            "input cycle: u64".to_string(),
+            "extern fz_st: stream(u64, keep: 4)".to_string(),
+        ];
         top.extend(self.declarations());
         self.probed = Some(Probed {
             top: top.clone(),
@@ -1984,7 +1997,10 @@ impl Gen {
                 lines.push(format!("{plain} := hash(cycle)"));
             }
         }
-        let mut top = vec!["input cycle: u64".to_string()];
+        let mut top = vec![
+            "input cycle: u64".to_string(),
+            "extern fz_st: stream(u64, keep: 4)".to_string(),
+        ];
         top.extend(self.declarations());
         top.extend(lines);
         (top.join("\n") + "\n", out)

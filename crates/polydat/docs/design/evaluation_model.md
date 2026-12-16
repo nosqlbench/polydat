@@ -597,6 +597,16 @@ cell, and `reset_inputs` leaves a const's slot as initialization left
 it. Rebuilding or invalidating the whole state also restores
 ordinary inputs to their defaults.
 
+A **stream** is an extern of a stream type, `extern rates: stream(f64,
+keep: 150)` ([carried_folds.md](carried_folds.md)): the host appends
+to it with `Kernel::append`, `append_columns` or `append_streams`, never
+`set_input`, which refuses it. Each append is one write: the folds over
+the stream advance over the new elements, in the program's cascade
+order, and every slot the stream and its folds own is put, whatever it
+holds, so what reads one is not current after it. A read evaluates as
+any read does and advances nothing. `close_segment` and `end_stream`
+are writes of the same kind, and `reset_inputs` empties every stream.
+
 Hosts give external writes their own application-level names;
 for example, a host that passes one operation's result into the
 next operation's inputs does so through external-write inputs.

@@ -1828,6 +1828,39 @@ exceeds u8::MAX (255)"). Text the type does not take at all is refused
 at compile with the adapter's words (`d=soon`: "cannot convert str to
 u8: … invalid digit found in string").
 
+<a id="sec-streams"></a>
+### 12.1 Streams: `extern x: stream(T, keep: N)`
+
+An extern of a **stream type** is an input the host appends to
+([carried_folds.md](carried_folds.md) §2, §3.1): `Kernel::append`
+adds the elements that arrived since the last append, as one write, and
+`reset_inputs` empties it. `stream(T, keep: N)` is the one type form
+that writes it, opened by `stream` where a type is written and `(`
+follows, as `fn(…)` opens a function type, so `stream` is a name like
+any other elsewhere. `T` is `u64`, `i64`, `f64`, `bool` or `str`, or a
+record type of those; `keep:`, an integer literal from 1 to 2^24,
+defaults to 1. A stream takes no default.
+
+```polydat compile
+input cycle: u64
+type Sample := {ts: i64, rate: f64}
+extern rates: stream(f64, keep: 150)
+extern samples: stream(Sample, keep: 600)
+newest := vec_last(rates)
+seen := stream_count(rates)
+total := fold(for x in rates, f64_add(_, _), 0.0)
+times := samples.ts
+```
+
+Read as a value, a stream is the list it keeps, its newest `keep`
+elements oldest first (`rates`, `samples.ts`); in a `fold`'s source it
+is its whole history, and the fold carries its accumulator across
+appends. `stream_count(x)` and `stream_ended(x)` read its count and its
+ended flag. The folds over a stream, their `split:`, `keep:`, `last:` and
+`unstep:`, and their product streams are
+[comprehension_forms.md](comprehension_forms.md) §9.5.5, "Carried
+folds"; the examples are `examples/streams_*.polydat`.
+
 ---
 
 <a id="sec-modules"></a>
@@ -3196,7 +3229,8 @@ statement      ::= input_decl
 input_decl     ::= "input" ident (":" type_keyword)?
                 |  "input" "(" (ident (":" type_keyword)?)+ ")"
 
-extern_port    ::= "extern" ident ":" type_keyword ("=" expr)?
+extern_port    ::= "extern" ident ":" (type_keyword | stream_type) ("=" expr)?
+stream_type    ::= "stream" "(" (type_keyword | ident) ("," ("keep" ":" int_lit | "distributed" ":" bool_lit))* ")"
 
 binding        ::= modifier* ident (":" type)? ":=" expr   (* type: `shared` only *)
                 |  "(" ident ("," ident)* ")" ":=" expr

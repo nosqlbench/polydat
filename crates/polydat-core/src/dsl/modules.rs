@@ -442,6 +442,33 @@ impl Compiler {
                 // of the function, under the name the inlining binds it
                 // to.
                 if let Some(Some(Shape::Function(declared))) = input_shapes.get(i) {
+                    // A function written as an expression, the short
+                    // form (carried_folds.md §3.4.1), is the function of
+                    // the names it reads where the body uses it: a
+                    // `fold`'s elements. It is passed on as written, and
+                    // the fold makes it a function or refuses it.
+                    // It reads a name this scope does not have: an
+                    // element's, which only the fold that uses it binds.
+                    let mut reads = std::collections::BTreeSet::new();
+                    polydat_grammar::refs::collect_expr_refs(&expr, &mut reads);
+                    let unbound = reads.iter().any(|n| {
+                        asm.output_type(n).is_none()
+                            && asm.input_type(n).is_none()
+                            && !self.is_function(n)
+                            && !self.has_known_module(n)
+                            && super::registry::lookup(n).is_none()
+                            && !self.const_exprs.contains_key(n)
+                    });
+                    let short = unbound
+                        && match &expr {
+                            Expr::Call(c) => !super::functions::has_hole(c),
+                            Expr::Hole { .. } => false,
+                            _ => true,
+                        };
+                    if short {
+                        arg_map.insert(input_name.clone(), Arg::Positional(expr.clone()));
+                        continue;
+                    }
                     let fun =
                         self.function_argument(asm, func_name, input_name, span, declared, &expr)?;
                     let bound = format!("{prefix}{input_name}");
@@ -573,22 +600,14 @@ impl Compiler {
         if module.origin.is_some() && caller_origin.is_none() {
             self.inlined_call = Some(format!("`{func_name}` called at {}", span));
         }
-        //
-        // A refusal of the body, and a label of a node it places, shows
-        // the body's names as the body writes them
-        // ([`Self::as_written`]).
-        self.inlining_prefixes.push(prefix.clone());
-        let inlined = self
-            .inline_body(
-                asm,
-                func_name,
-                &module_stmts,
-                &prefix,
-                &module_inputs,
-                &arg_map,
-            )
-            .map_err(|e| self.as_written(&e));
-        self.inlining_prefixes.pop();
+        let inlined = self.inline_body(
+            asm,
+            func_name,
+            &module_stmts,
+            &prefix,
+            &module_inputs,
+            &arg_map,
+        );
         self.inlining_origin = caller_origin;
         self.inlined_call = caller_call;
         if let Err(e) = inlined {
@@ -1087,23 +1106,6 @@ fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
-}
-
-impl Compiler {
-    /// `text` with the names the module bodies being inlined are given
-    /// shown as each body writes them: an inlining binds a body's own
-    /// binding `t` and its function parameter `g` under its prefix
-    /// (`__f_0_t`, `__f_0_g`), and a refusal or a node's label names
-    /// them `t` and `g`. The innermost body's prefix is taken off first,
-    /// so a name of a body inlined in another's is its own.
-    pub(super) fn as_written(&self, text: &str) -> String {
-        self.inlining_prefixes
-            .iter()
-            .rev()
-            .fold(text.to_string(), |shown, prefix| {
-                shown.replace(prefix.as_str(), "")
-            })
-    }
 }
 
 /// A refusal `error` raised in the body of the module `module`, which

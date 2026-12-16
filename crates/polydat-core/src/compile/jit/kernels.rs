@@ -1644,6 +1644,14 @@ macro_rules! jit_accessors {
                     slot: name.to_string(),
                 });
             }
+            if self
+                .core
+                .externs
+                .streams_view()
+                .is_some_and(|s| s.defs().owns(name))
+            {
+                return Err(crate::kernel::stream::owned_slot(name));
+            }
             self.core.drive.stale = true;
             self.write_extern(name, value)
         }

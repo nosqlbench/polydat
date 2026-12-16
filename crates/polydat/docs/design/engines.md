@@ -473,7 +473,9 @@ R1):
 
   What counts as a change is defined in runtime_model.md (Terms), and is
   the same on every engine: putting a value is a change, of a coordinate
-  or an extern, whatever the value. `tests/side_channel_parity.rs` holds
+  or an extern, whatever the value, and an append to a stream, a close
+  and an end of one are writes of every slot the stream and its folds
+  own ([carried_folds.md](carried_folds.md) §2.2). `tests/side_channel_parity.rs` holds
   the counts on every engine and mode.
 - `pull` runs the requested output's cone and nothing else; `eval` runs every
   step.

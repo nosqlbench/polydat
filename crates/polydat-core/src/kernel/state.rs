@@ -202,6 +202,9 @@ pub struct PolydatKernel {
     /// `ScopeKernel::shared_cells_in_scope` returns the merged
     /// view.
     transit_cells: Vec<SharedCellEntry>,
+    /// The kernel's streams and carried folds (carried_folds.md §2.4):
+    /// `None` for a program that declares none.
+    streams: Option<Box<crate::kernel::stream::StreamsState>>,
 }
 
 /// Local data shape of a write-through binding
@@ -390,6 +393,7 @@ impl PolydatKernel {
             scope_coords: Vec::new(),
             write_throughs: Vec::new(),
             transit_cells: Vec::new(),
+            streams: None,
         };
         k.refresh_scope_coordinates();
         Ok(k)
@@ -461,6 +465,9 @@ impl PolydatKernel {
         // truth; any kernel built from it inherits the same
         // bindings.
         let write_throughs = program.write_throughs().to_vec();
+        let streams = program
+            .stream_defs()
+            .map(|d| Box::new(crate::kernel::stream::StreamsState::new(d.clone())));
         let mut k = Self {
             program,
             state,
@@ -468,6 +475,7 @@ impl PolydatKernel {
             scope_coords: Vec::new(),
             write_throughs,
             transit_cells: Vec::new(),
+            streams,
         };
         k.refresh_scope_coordinates();
         k
@@ -676,6 +684,25 @@ impl PolydatKernel {
         Arc::get_mut(&mut self.program)
             .expect("set_not_native must be called before program is shared")
             .set_not_native(not_native);
+    }
+
+    /// Record the program's streams, before it is shared, and start
+    /// this kernel's.
+    pub(crate) fn set_stream_defs(&mut self, defs: Arc<crate::kernel::stream::StreamDefs>) {
+        Arc::get_mut(&mut self.program)
+            .expect("set_stream_defs must be called before program is shared")
+            .set_stream_defs(defs.clone());
+        self.streams = Some(Box::new(crate::kernel::stream::StreamsState::new(defs)));
+    }
+
+    /// The kernel's streams.
+    pub(crate) fn streams_slot(&mut self) -> &mut Option<Box<crate::kernel::stream::StreamsState>> {
+        &mut self.streams
+    }
+
+    /// The kernel's streams, to read.
+    pub(crate) fn streams_view(&self) -> Option<&crate::kernel::stream::StreamsState> {
+        self.streams.as_deref()
     }
 
     /// Record the program's late state constants, before it is shared.
@@ -1216,6 +1243,9 @@ impl PolydatKernel {
         }
         fork.scope_coords = self.scope_coords.clone();
         fork.write_throughs = self.write_throughs.clone();
+        // A fork's streams are copies of this kernel's (carried_folds.md
+        // §5.3), its body kernels its own.
+        fork.streams = self.streams.clone();
         fork.constants_folded = self.constants_folded;
         fork
     }

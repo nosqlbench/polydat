@@ -32,6 +32,16 @@
 //!   module parameter of the comprehension type `for`, and folds over
 //!   zipped list wires, a record's members and a list literal beside
 //!   them;
+//! - [`STREAMS`]: stream inputs (`extern x: stream(T, keep: N)`, of
+//!   one value and of records), which the harness appends to before
+//!   each cycle's reads, and the folds over them (carried_folds.md
+//!   §3): a growing carry by a library step and through a reducer with
+//!   the short form of its map, a sliding window refolded and carried
+//!   by its inverse, segments split by count, by the data, by the
+//!   accumulator and over a zip of two streams, a product stream with
+//!   its count and open segment, a cascade over a product stream, a
+//!   stream of records split on one member and accumulating another,
+//!   and the short form of a function argument on a fold over a range;
 //! - [`LATES`]: constants fixed at initialization: an `extern`
 //!   captured by a `const` feeding a node's constant parameter,
 //!   directly, through an expression, through a partial application
@@ -90,6 +100,7 @@
 //! interpreter, so a table entry the compiler does not take fails in
 //! the normal suite.
 
+use polydat::ast::Value;
 use polydat::dsl::ast::PolydatFile;
 use polydat::dsl::pprint::pp_file;
 use polydat::{Engine, JitMode, Kernel, KernelError, Provenance};
@@ -487,6 +498,77 @@ const FOLDS: &[Form] = &[
 
 /// The constants fixed at initialization (polydat_grammar.md §8.1,
 /// late_constants).
+/// The streams the [`STREAMS`] forms read, which [`run_on`] appends to
+/// before each cycle's reads ([`append_streams`]).
+const STREAM_HEAD: &str = "extern st_xs: stream(f64, keep: 16)\n\
+    extern st_ts: stream(u64, keep: 16)\n\
+    type StSample := {a: f64, b: u64}\n\
+    extern st_rec: stream(StSample, keep: 16)\n\
+    st_all := st_xs\n";
+
+/// The stream forms (carried_folds.md §3), each after [`STREAM_HEAD`].
+const STREAMS: &[Form] = &[
+    inlined(
+        "a growing carry by a library step",
+        "st_s := fold(for x in st_xs, f64_add(_, _), 0.0)\n",
+        "st_s := fold(for x in st_all, f64_add(_, _), 0.0)\n",
+        &["st_s"],
+    ),
+    inlined(
+        "a reducer over a stream, its map in the short form",
+        "st_m := mean_of(for x in st_xs, map: x * 2.0)\n",
+        "st_m := mean_of(for x in st_all, map: f64_mul(_, 2.0))\n",
+        &["st_m"],
+    ),
+    inlined(
+        "a sliding window refolded",
+        "st_w := fold(for x in st_xs, welford_step, welford_init(), last: 4)\nst_wm := st_w.mean\n",
+        "st_tail := vec_tail(st_xs, 4)\n\
+         st_w := fold(for x in st_tail, welford_step, welford_init())\nst_wm := st_w.mean\n",
+        &["st_wm"],
+    ),
+    form(
+        "a sliding window carried by its inverse",
+        "st_k := fold(for x in st_xs, kahan_step, kahan(0.0, 0.0), last: 3, unstep: kahan_unstep)\n\
+         st_ks := st_k.sum + (@X@) as f64\n",
+    ),
+    form(
+        "segments by count, their count and open segment",
+        "st_seg := fold(for x in st_xs, f64_add(_, _), 0.0, split: n == 3, keep: 4)\n\
+         st_closed := stream_count(st_seg)\nst_open := stream_open(st_seg)\n",
+    ),
+    form(
+        "segments by the data",
+        "st_dips := fold(for x in st_xs, f64_add(_, _), 0.0, split: x < 1.0, keep: 4)\n",
+    ),
+    form(
+        "segments by the accumulator",
+        "st_runs := fold(for x in st_xs, f64_add(_, _), 0.0, split: acc >= 4.0, keep: 4)\n",
+    ),
+    form(
+        "segments of a zip, by one stream, accumulating the other",
+        "st_z := fold(for (x, t) in (st_xs, st_ts), f64_add(_, _), 0.0, map: x, \
+         split: t / 4 != prev.t / 4, keep: 4)\n",
+    ),
+    form(
+        "a cascade over a product stream",
+        "st_c1 := fold(for x in st_xs, f64_add(_, _), 0.0, split: n == 2, keep: 8)\n\
+         st_c2 := fold(for p in st_c1, f64_add(_, _), 0.0, split: n == 2, keep: 4)\n\
+         st_c2n := stream_count(st_c2)\n",
+    ),
+    form(
+        "a stream of records, split on one member, accumulating another",
+        "st_rs := fold(for r in st_rec, welford_step, welford_init(), map: r.a, \
+         split: r.b != prev.b, keep: 4)\nst_rsm := st_rs.mean\n",
+    ),
+    inlined(
+        "the short form of a map on a fold over a range",
+        "st_q := fold(for i in 0..@N@, u64_add(_, _), @X@, map: i * 3)\n",
+        "st_q := fold(for i in 0..@N@, u64_add(_, _), @X@, map: u64_mul(_, 3))\n",
+        &["st_q"],
+    ),
+];
+
 const LATES: &[Form] = &[
     inlined(
         "an extern captured by a const into a constant parameter",
@@ -832,6 +914,7 @@ fn dimensions() -> Vec<(&'static str, usize)> {
         ("trivia", 2),
         ("scope", SCOPES.len()),
         ("refusal", REFUSALS.len() + 1),
+        ("stream", STREAMS.len()),
     ]
 }
 
@@ -850,6 +933,7 @@ struct Plan {
     /// Index into [`SCOPES`].
     scope: usize,
     refusal: usize,
+    stream: usize,
 }
 
 impl Plan {
@@ -865,11 +949,12 @@ impl Plan {
             trivia: v[7],
             scope: v[8],
             refusal: v[9],
+            stream: v[10],
         }
     }
 
     /// The groups' texts, each with its head, in program order.
-    fn sections(&self) -> [String; 6] {
+    fn sections(&self) -> [String; 7] {
         [
             RECORDS[self.record].text.to_string(),
             format!("{FN_HEAD}{}", FUNCTIONS[self.function].text),
@@ -877,11 +962,12 @@ impl Plan {
             LATES[self.late].text.to_string(),
             LISTS[self.list].text.to_string(),
             format!("{PRED_HEAD}{}", PREDICATES[self.predicate].text),
+            format!("{STREAM_HEAD}{}", STREAMS[self.stream].text),
         ]
     }
 
     /// The form of each group, in the order of [`Plan::sections`].
-    fn forms(&self) -> [&'static Form; 6] {
+    fn forms(&self) -> [&'static Form; 7] {
         [
             &RECORDS[self.record],
             &FUNCTIONS[self.function],
@@ -889,6 +975,7 @@ impl Plan {
             &LATES[self.late],
             &LISTS[self.list],
             &PREDICATES[self.predicate],
+            &STREAMS[self.stream],
         ]
     }
 }
@@ -1039,6 +1126,7 @@ fn run_on(source: &str, engine: Engine) -> Result<Result<Run, String>, String> {
         names.sort();
         let mut trace = Vec::new();
         for cycle in 0..CYCLES {
+            append_streams(k.as_mut(), cycle)?;
             k.put_coordinates(&[cycle]);
             for name in &names {
                 trace.push(format!("{cycle} {name}={:?}", k.pull(name)));
@@ -1049,6 +1137,38 @@ fn run_on(source: &str, engine: Engine) -> Result<Result<Run, String>, String> {
         Ok(Run { names, trace })
     }))
     .map_err(|p| panic_text(&p))
+}
+
+/// Append to the [`STREAM_HEAD`] streams `k` declares the elements of
+/// `cycle`: two each, the same on every engine.
+fn append_streams(k: &mut dyn Kernel, cycle: u64) -> Result<(), String> {
+    use polydat::ast::SliceArc;
+    let has = |k: &dyn Kernel, n: &str| k.streams().iter().any(|s| s.name == n);
+    let xs = vec![cycle as f64 * 1.5 + 0.25, ((cycle * 7) % 5) as f64];
+    if has(k, "st_xs") && has(k, "st_ts") {
+        k.append_streams(&[
+            ("st_xs", Value::VecF64(SliceArc::from_vec(xs.clone()))),
+            (
+                "st_ts",
+                Value::VecU64(SliceArc::from_vec(vec![cycle * 3, cycle * 3 + 1])),
+            ),
+        ])
+        .map_err(|e| e.to_string())?;
+    }
+    if has(k, "st_rec") {
+        k.append_columns(
+            "st_rec",
+            &[
+                ("a", Value::VecF64(SliceArc::from_vec(xs))),
+                (
+                    "b",
+                    Value::VecU64(SliceArc::from_vec(vec![cycle / 2, cycle / 2])),
+                ),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Every activation of every traversal of `k`, a few cycles of each,
@@ -1184,7 +1304,9 @@ fn check_builds(source: &str, sweep: bool, may_be_none: bool) -> (Checked, Optio
     // only for a program whose values may be `None`, which a form says.
     // An output the oracle answers `None` for is one, so a form that
     // answers one and does not say so is the table's mistake.
-    if !may_be_none && want.trace.iter().any(|t| t.contains("None")) {
+    // A trace line is `<cycle> <name>=<value>`: the value is `None`, not
+    // a list whose debug form names its empty first element.
+    if !may_be_none && want.trace.iter().any(|t| t.ends_with("=None")) {
         checked.failures.push(format!(
             "the oracle answers `None`, and no form of the program says it may\n  \
              source:\n{source}"
@@ -1289,7 +1411,7 @@ fn check_refused(source: &str, needle: &str, sweep: bool) -> Vec<String> {
 fn check_inlined(plan: &Plan, n: u64, got: &Run) -> (Vec<String>, bool) {
     let mut failures = Vec::new();
     let mut any = false;
-    let heads = ["", FN_HEAD, FOLD_HEAD, "", "", PRED_HEAD];
+    let heads = ["", FN_HEAD, FOLD_HEAD, "", "", PRED_HEAD, STREAM_HEAD];
     for (i, form) in plan.forms().into_iter().enumerate() {
         let Some((by_hand, outputs)) = form.inlined else {
             continue;

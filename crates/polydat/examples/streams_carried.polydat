@@ -1,0 +1,65 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_carried.polydat — a fold whose accumulator carries across
+// appends (carried_folds.md §3.3, §3.7).
+//
+// A `fold` whose source is a stream folds the stream's whole history,
+// every element appended since the last reset, and is written as any
+// fold is. Its accumulator is not recomputed: each append folds the new
+// elements into it, on the kernel's own engine, and the fold's value is
+// read from slots the append puts. So an append of k elements costs k
+// steps, whatever the history's length, and a read costs what reading
+// an extern costs. The stream keeps one element here (`keep: 1`): a
+// growing fold needs no element kept.
+//
+// `fold` is a left fold, so carrying it is exact: the answer is, bit
+// for bit, what `fold` answers over a list holding the whole history.
+// The standard reducers are folds, so `mean_of` and `sum_of` over a
+// stream carry too. A function argument may be written as an
+// expression over the element's name (`map: x`): the function of the
+// names it reads.
+//
+// A carry's start and its functions read constants alone, so its
+// accumulator is a function of the appends: `scale` is a `const`.
+//
+//: expect total = 0.0
+//: expect w.n = 0
+//: append xs [1.0, 2.0, 3.0]
+//: expect total = 6.0
+//: expect w.n = 3
+//: expect w.mean = 2.0
+//: expect w.m2 = 2.0
+//: expect mean = 2.0
+//: expect scaled = 12.0
+//
+// Two appends with no read between them: both are folded, each at its
+// own write.
+//
+//: append xs [4.0]
+//: append xs [10.0]
+//: expect total = 20.0
+//: expect w.n = 5
+//: expect mean = 4.0
+//: expect biggest = 10.0
+//
+// `reset_inputs` empties the stream and starts every carry again.
+//
+//: reset
+//: expect total = 0.0
+//: append xs [2.5]
+//: expect total = 2.5
+//: expect mean = 2.5
+//: expect biggest = 2.5
+
+input cycle: u64
+extern factor: f64 = 2.0
+const scale := factor
+
+extern xs: stream(f64, keep: 1)
+
+total := fold(for x in xs, f64_add(_, _), 0.0)
+w := fold(for x in xs, welford_step, welford_init())
+mean := mean_of(for x in xs, map: x)
+biggest := max_of(for x in xs, map: x)
+scaled := fold(for x in xs, f64_add(_, _), 0.0, map: x * scale)

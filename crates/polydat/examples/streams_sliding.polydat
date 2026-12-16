@@ -1,0 +1,53 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_sliding.polydat — a sliding window over a stream, `last:`
+// and `unstep:` (carried_folds.md §3.6).
+//
+// `fold(…, last: N)` folds the stream's newest N elements. Without an
+// inverse it folds them from the start at each append: exact, N steps
+// per append. With `unstep:`, a function that removes an element from
+// the accumulator (the standard library's `welford_unstep`,
+// `kahan_unstep`, `count_unstep`), each new element is stepped in and
+// the one that leaves the window is stepped out: two steps per element,
+// whatever N. Every N elements the carry folds the window from the
+// start again (re-anchoring), which bounds the rounding the inverse
+// steps gather. The stream keeps at least N (`keep: 4` here).
+//
+// A window whose start the program computes, per read, is a cut of the
+// kept list instead (`vec_tail(xs, k)`), folded at each read.
+//
+//: append xs [1.0, 2.0, 3.0]
+//: expect exact.n = 3
+//: expect exact.mean = 2.0
+//: expect carried.mean = 2.0
+//
+// Two more: the window holds the last four, 2 to 5.
+//
+//: append xs [4.0, 5.0]
+//: expect exact.n = 4
+//: expect exact.mean = 3.5
+//: expect carried.n = 4
+//: expect carried.mean = 3.5
+//: expect cut_mean = 4.5
+//
+// The window moves on to 5, 6, 100 and 7. The eighth element is a
+// multiple of four, so the carried window is folded from the start
+// again and agrees with the exact one to the bit.
+//
+//: append xs [6.0, 100.0, 7.0]
+//: expect exact.mean = 29.5
+//: expect carried.mean = 29.5
+//: expect window_sum = 118.0
+
+input cycle: u64
+
+extern xs: stream(f64, keep: 4)
+
+exact := fold(for x in xs, welford_step, welford_init(), last: 4)
+carried := fold(for x in xs, welford_step, welford_init(), last: 4, unstep: welford_unstep)
+window_sum := fold(for x in xs, kahan_step, kahan(0.0, 0.0), last: 4, unstep: kahan_unstep).sum
+
+// A cut: the last two kept elements, folded at each read.
+newest_two := vec_tail(xs, 2)
+cut_mean := mean_of(for x in newest_two, map: x)

@@ -641,6 +641,9 @@ pub struct PolydatProgram {
     /// (polydat_grammar.md §8), which every kernel of it sets when it is
     /// initialized.
     late: Option<crate::kernel::late::LateState>,
+    /// The program's streams and carried folds (carried_folds.md §2.4),
+    /// which every kernel of it starts with empty.
+    stream_defs: Option<Arc<crate::kernel::stream::StreamDefs>>,
     /// Per output, the node that computes it as a run-time failure
     /// names it (`kernel::engines::failure_label`): what the program
     /// wrote for it. Empty for a program built without the compiler.
@@ -749,6 +752,7 @@ impl PolydatProgram {
             resources: crate::resource::ResourceScope::new(),
             graph_identity: None,
             late: None,
+            stream_defs: None,
             failure_labels: Default::default(),
             listed_outputs: None,
         }
@@ -1002,6 +1006,16 @@ impl PolydatProgram {
     /// The program's state constants fixed only at initialization.
     pub(crate) fn late_state(&self) -> Option<&crate::kernel::late::LateState> {
         self.late.as_ref()
+    }
+
+    /// The program's streams, when it declares any.
+    pub(crate) fn stream_defs(&self) -> Option<&Arc<crate::kernel::stream::StreamDefs>> {
+        self.stream_defs.as_ref()
+    }
+
+    /// Record the program's streams, before it is shared.
+    pub(crate) fn set_stream_defs(&mut self, defs: Arc<crate::kernel::stream::StreamDefs>) {
+        self.stream_defs = Some(defs);
     }
 
     /// Record the program's late state constants, before it is shared:

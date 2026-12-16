@@ -141,11 +141,8 @@ impl Compiler {
     /// (`Compiler::try_inline_module`): `` `f64_div(…)` at
     /// reducers.polydat line 120, col 5, in `mean_of` called at line 2,
     /// col 6 ``. A part the caller wrote, which the inlining substituted
-    /// into the body, is at its position in the program. A name the
-    /// inlining gives a body's binding or function parameter is shown
-    /// as the body writes it ([`Compiler::as_written`]).
+    /// into the body, is at its position in the program.
     pub(super) fn written_at(&self, shown: &str, span: Span) -> String {
-        let shown = &self.as_written(shown);
         match (span.origin, &self.inlined_call) {
             (Some(_), Some(call)) => format!("{}, in {call}", expr_label(shown, span)),
             _ => expr_label(shown, span),
@@ -172,6 +169,11 @@ impl Compiler {
         // (module_system.md §8).
         if self.is_function(&call.func) {
             return self.compile_function_call(asm, targets, call);
+        }
+        // A stream's count, ended flag or open segment
+        // (carried_folds.md §3.2).
+        if let Some(lowered) = self.compile_stream_intrinsic(asm, targets, call) {
+            return lowered;
         }
         // A fold over a comprehension (comprehension_forms.md §9.5.5).
         if self.is_fold(call) {

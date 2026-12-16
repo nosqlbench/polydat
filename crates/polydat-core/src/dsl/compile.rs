@@ -998,6 +998,7 @@ pub(crate) fn compile_interpreter_ast_with_log(
     compiler.late_ok = true;
     let mut kernel = compiler.compile_interpreter(ast, filter, log, cones)?;
     compiler.mark_late(&mut kernel);
+    compiler.mark_streams(&mut kernel);
     Ok(kernel)
 }
 
@@ -2487,11 +2488,6 @@ pub(super) struct Compiler {
     /// (`` `mean_of` called at line 2, col 6 ``,
     /// [`Compiler::written_at`]). `None` outside such a body.
     pub(super) inlined_call: Option<String>,
-    /// The prefixes of the module bodies being inlined, outermost first
-    /// (`__f_0_`, `Compiler::try_inline_module`), which
-    /// [`Compiler::as_written`] takes off a body's names for a refusal
-    /// or a label. Empty outside any module body.
-    pub(super) inlining_prefixes: Vec<String>,
     /// The resource scope of the tree being compiled: the root's,
     /// handed to every body compiler and every node factory.
     pub(super) resources: crate::resource::ResourceScope,
@@ -2565,6 +2561,14 @@ pub(super) struct Compiler {
     /// initialization, met so far: what the kernel's initialization
     /// sets before anything reads them (polydat_grammar.md §8).
     pub(super) state_sites: Vec<crate::kernel::late::StateSite>,
+    /// The program's streams and the folds over them, lowered so far
+    /// (carried_folds.md §3): what its kernels hold and advance.
+    pub(super) stream_defs: crate::kernel::stream::StreamDefs,
+    /// The type of each slot a carry owns, by its name.
+    pub(super) open_types: std::collections::HashMap<String, crate::ast::PortType>,
+    /// Whether the fold being lowered is a carry, whose functions' filled
+    /// arguments are constants alone (carried_folds.md §3.7).
+    pub(super) lifting_carry: bool,
     /// Whether a constant fixed only at initialization can be taken:
     /// true where an entry point that builds and initializes a kernel
     /// lowers the program, false for an assembler handed to a host.
@@ -2968,7 +2972,6 @@ impl Compiler {
             binding_chain: Vec::new(),
             inlining_origin: None,
             inlined_call: None,
-            inlining_prefixes: Vec::new(),
             resources: crate::resource::ResourceScope::new(),
             tiles: Vec::new(),
             producers_seen: Vec::new(),
@@ -2985,6 +2988,9 @@ impl Compiler {
             scope_externs: HashSet::new(),
             fixed_externs: HashSet::new(),
             state_sites: Vec::new(),
+            stream_defs: crate::kernel::stream::StreamDefs::default(),
+            open_types: std::collections::HashMap::new(),
+            lifting_carry: false,
             late_ok: false,
             target_engine: None,
             nested: false,
@@ -3657,6 +3663,17 @@ impl Compiler {
             }
         }
         src.push_str(&format!("__probe := {expr}\n"));
+        self.probe_source_type(&src, at)
+    }
+
+    /// The type of `__probe` in the program `src`, assembled under this
+    /// compiler's modules and paths and never built.
+    pub(super) fn probe_source_type(
+        &self,
+        src: &str,
+        at: lexer::Span,
+    ) -> Result<crate::ast::PortType, String> {
+        let src = src.to_string();
         let tokens = lexer::lex_at(&src, at)?;
         let ast = parser::parse(tokens)?;
         let mut probe_compiler = Compiler::with_lib_paths(
@@ -3960,6 +3977,7 @@ impl Compiler {
             compile_file_on_engine(&mut compiler, &body.file, None, engine, None)?
         };
         compiler.mark_late(kernel.as_mut());
+        compiler.mark_streams(kernel.as_mut());
         Ok(kernel)
     }
 
@@ -4254,6 +4272,9 @@ impl Compiler {
         let mut canonical = PolydatFile {
             statements: self.canonical_function_args(&file.statements, &[]),
         };
+        // A stream is lowered to the externs it owns before anything
+        // reads the program's names (carried_folds.md §3.1).
+        canonical.statements = self.desugar_streams(std::mem::take(&mut canonical.statements))?;
         // First pass: collect explicit `input` declarations, dedup by name.
         for stmt in &canonical.statements {
             if let Statement::InputDecl(d) = stmt
@@ -4630,6 +4651,7 @@ pub(crate) fn compile_ast_with_log(
     compiler.late_ok = true;
     let mut kernel = compile_file_on_engine(compiler, ast, filter, engine, log)?;
     compiler.mark_late(kernel.as_mut());
+    compiler.mark_streams(kernel.as_mut());
     Ok(kernel)
 }
 
@@ -4649,6 +4671,7 @@ pub(crate) fn compile_template(
     compiler.late_ok = true;
     let mut kernel = compile_file_on_engine(compiler, ast, filter, engine, log)?;
     compiler.mark_late(kernel.as_mut());
+    compiler.mark_streams(kernel.as_mut());
     Ok(kernel)
 }
 

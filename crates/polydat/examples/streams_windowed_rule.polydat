@@ -1,0 +1,66 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_windowed_rule.polydat — issue #3's settle rule, over a stream
+// the host appends to (carried_folds.md §13; the same rule over a list
+// the host re-sends is `tests/windowed_rule.rs`).
+//
+// A host samples a counter every second and appends the per-step rate
+// to `rates` once per 2 s step. The stream keeps 150 rates, 300 s of
+// them: that is the host's cut. The rule is the issue's own module,
+// unchanged; `rates`, read as a value, is the kept list, so the host
+// appends one rate per pulse instead of re-sending the window.
+//
+// `n` is the window the rule takes: enough steps to hold `round` events
+// at the newest rate, at least 6 and at most the rates kept. `ok` is the
+// rule's verdict over the window's six buckets. Beside it, two of the
+// window's aggregates: the mean of the last `n` rates, a cut of the kept
+// list folded at each read, and the sum of every rate appended, a fold
+// carried across appends.
+//
+// Twelve steady rates of 10: the window is 8 rates (150 events at 20
+// per step), and steady.
+//
+//: append rates [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+//: expect n = 8
+//: expect ok = true
+//: expect window_mean = 10.0
+//: expect total = 120.0
+//: expect steady = true
+//
+// A ramp: each rate 5 above the one before. The window shrinks as the
+// rate grows, and a ramp is not steady.
+//
+//: append rates [15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]
+//: expect n = 6
+//: expect ok = false
+//: expect window_mean = 37.5
+//: expect total = 380.0
+//: expect steady = false
+//
+// The rate settles at 50: the window is 6 rates, and steady again.
+//
+//: append rates [50.0, 50.0, 50.0, 50.0, 50.0, 50.0]
+//: expect n = 6
+//: expect ok = true
+//: expect window_mean = 50.0
+//: expect total = 680.0
+//: expect steady = true
+
+input cycle: u64
+extern rates: stream(f64, keep: 150)
+extern step_s: f64 = 2.0
+extern round: f64 = 150.0
+
+settled(rates: vec_f64, step_s: f64, round: f64, margin: f64) -> (ok: bool) := {
+    n  := min(max(ceil_u64(round / (step_s * vec_last(rates))), 6), vec_len(rates))
+    p  := stability_profile(vec_tail(rates, n), [n], buckets: 6, margin: margin)
+    ok := has_value(p.settled_scale)
+}
+ok := settled(rates, step_s, round, 0.05)
+
+n := min(max(ceil_u64(round / (step_s * vec_last(rates))), 6), vec_len(rates))
+window := vec_tail(rates, n)
+window_mean := mean_of(for r in window, map: r)
+total := sum_of(for r in rates, map: r)
+steady := stability(window, 0.05, 6).stable

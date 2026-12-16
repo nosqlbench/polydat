@@ -515,6 +515,9 @@ pub(super) fn infer_expr_type(
         }
         // A fold answers its accumulator (comprehension_forms.md
         // §9.5.5).
+        Expr::Call(call) if compiler.stream_intrinsic_type(call).is_some() => compiler
+            .stream_intrinsic_type(call)
+            .unwrap_or(PortType::U64),
         Expr::Call(call) if compiler.is_fold(call) => compiler.fold_value_type(call, asm),
         // A call of a function parameter answers its declared result
         // (module_system.md §8).

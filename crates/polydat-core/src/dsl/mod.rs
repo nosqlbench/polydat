@@ -46,6 +46,7 @@ pub(crate) mod late;
 mod literal;
 mod modules;
 mod records;
+mod streams;
 mod wrap;
 
 pub use compile::{

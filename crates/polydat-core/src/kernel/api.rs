@@ -199,6 +199,15 @@ pub enum WriteError {
         /// The slot written, or the binding the cell was published for.
         slot: String,
     },
+
+    /// A write to a stream was refused, or a host write to a slot a
+    /// stream owns (carried_folds.md §2.1): nothing was written.
+    Stream {
+        /// The stream, or the slot it owns.
+        stream: String,
+        /// Why.
+        reason: crate::kernel::stream::StreamRefusal,
+    },
 }
 
 impl WriteError {
@@ -429,6 +438,9 @@ impl std::fmt::Display for WriteError {
                      '{slot}' as {expected:?}: declare the child's input with the parent's \
                      type, or convert the value in the parent"
                 )
+            }
+            WriteError::Stream { stream, reason } => {
+                write!(f, "stream `{stream}`: {reason}")
             }
             WriteError::ReadOnly { slot } => {
                 write!(
@@ -1472,7 +1484,11 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
             self.init_input_at(internals::SEAL, slot, value)
                 .map_err(crate::KernelError::Write)?;
         }
-        late.finish(self)
+        late.finish(self)?;
+        // Every carry is seeded from its start, and one whose start or
+        // filled arguments read a `const` starts again from it
+        // (carried_folds.md §5.1).
+        crate::kernel::stream::seed(self, true).map_err(crate::KernelError::Write)
     }
 
     /// The traversals the program declares, in document order.
@@ -1747,6 +1763,68 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// declared it. What a host does at a boundary where values written
     /// for the last stretch must not leak into the next.
     fn reset_inputs(&mut self);
+
+    /// Append `elements` to the stream `name`, a stream of one value
+    /// (`extern name: stream(T, …)`, carried_folds.md §2.1): a list of
+    /// its element type, or one value of it. One write: every fold over
+    /// the stream advances over the new elements, in the program's
+    /// cascade order, and every slot the write reached is put, whatever
+    /// it holds. A failing fold writes nothing
+    /// ([`WriteError::Stream`]). The same on every engine.
+    fn append(&mut self, name: &str, elements: Value) -> Result<(), WriteError> {
+        crate::kernel::stream::append(self, &[(name, &[("", elements)])])
+    }
+
+    /// [`Self::append`] for a stream of a record type: one list per
+    /// member, by the member's name, all of one length.
+    fn append_columns(&mut self, name: &str, columns: &[(&str, Value)]) -> Result<(), WriteError> {
+        crate::kernel::stream::append(self, &[(name, columns)])
+    }
+
+    /// Append to several streams of one value as one write, all or
+    /// nothing: how a host feeds the streams a tuple clause zips
+    /// (carried_folds.md §3.8).
+    fn append_streams(&mut self, batches: &[(&str, Value)]) -> Result<(), WriteError> {
+        let columns: Vec<[(&str, Value); 1]> =
+            batches.iter().map(|(_, v)| [("", v.clone())]).collect();
+        let batches: Vec<(&str, &[(&str, Value)])> = batches
+            .iter()
+            .zip(&columns)
+            .map(|((n, _), c)| (*n, &c[..]))
+            .collect();
+        crate::kernel::stream::append(self, &batches)
+    }
+
+    /// Close the open segment of the product stream `name`, the binding
+    /// of a `fold` with `split:` (carried_folds.md §3.5): its
+    /// accumulator is the stream's next element, even when the segment
+    /// holds no element, and the next segment starts. One write, which
+    /// the folds over the product stream advance in. Answers the
+    /// product stream's count.
+    fn close_segment(&mut self, name: &str) -> Result<u64, WriteError> {
+        crate::kernel::stream::close_segment(self, name)
+    }
+
+    /// End the input stream `name` (carried_folds.md §3.10.1): every
+    /// segmented fold over it closes its open segment, if the segment
+    /// holds an element, as its last product, and a product stream
+    /// ends when the streams its fold reads have ended, down the
+    /// cascade, in one write. An ended stream refuses every write until
+    /// [`Self::reset_inputs`].
+    fn end_stream(&mut self, name: &str) -> Result<(), WriteError> {
+        crate::kernel::stream::end_stream(self, Some(name))
+    }
+
+    /// [`Self::end_stream`] of every input stream not yet ended, as one
+    /// write.
+    fn end_streams(&mut self) -> Result<(), WriteError> {
+        crate::kernel::stream::end_stream(self, None)
+    }
+
+    /// The kernel's streams, input and product, with their counts.
+    fn streams(&self) -> Vec<crate::kernel::stream::StreamInfo> {
+        crate::kernel::stream::streams(self)
+    }
 
     /// A new kernel over the same program with this kernel's state: its
     /// inputs, its current outputs, and its cells, which stay shared
@@ -2266,6 +2344,34 @@ pub(crate) mod internals {
         /// rounds could not be run bare (see each implementation).
         fn slot_rounds(&mut self, _: Seal) -> Option<&mut dyn SlotRounds> {
             None
+        }
+
+        /// The kernel's streams (carried_folds.md §2.4); `None` for a
+        /// program that declares none.
+        fn streams_ref(&self, _: Seal) -> Option<&crate::kernel::stream::StreamsState> {
+            None
+        }
+
+        /// Take the kernel's streams out for a write, which puts them
+        /// back ([`Self::put_streams`]) before it puts any slot.
+        fn take_streams(&mut self, _: Seal) -> Option<Box<crate::kernel::stream::StreamsState>> {
+            None
+        }
+
+        /// Put back the streams [`Self::take_streams`] took.
+        #[allow(clippy::boxed_local)]
+        fn put_streams(&mut self, _: Seal, state: Box<crate::kernel::stream::StreamsState>) {
+            let _ = state;
+        }
+
+        /// Record the program's streams, before the program is shared:
+        /// every kernel of it starts with them empty.
+        fn set_stream_defs(
+            &mut self,
+            _: Seal,
+            defs: std::sync::Arc<crate::kernel::stream::StreamDefs>,
+        ) {
+            let _ = defs;
         }
     }
 }

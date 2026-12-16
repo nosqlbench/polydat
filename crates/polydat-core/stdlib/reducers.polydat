@@ -253,3 +253,36 @@ any_of(source: for, map: fn(...) -> bool) -> (ok: bool) := {
 all_of(source: for, map: fn(...) -> bool) -> (ok: bool) := {
     ok := fold(source, all_step, true, map: map)
 }
+
+// Remove one sample `x` from a Welford accumulator: the inverse of
+// `welford_step`, which a fold over a sliding window of a stream takes
+// as its `unstep:` (carried_folds.md §3.6). The sample is one the
+// accumulator holds; removing the last one leaves the empty
+// accumulator. A `None` sample leaves it as it is.
+//
+// Example:
+//   m := welford_unstep(w: welford(n: 2, mean: 3.0, m2: 2.0), x: 4.0).mean
+welford_unstep(w: Welford, x: f64) -> (w: Welford) := {
+    v := default_or(x, 0.0)
+    n := if(w.n > 0, w.n - 1, 0)
+    mean := if(n > 0, w.mean - (v - w.mean) / (n as f64), 0.0)
+    m2 := if(n > 0, w.m2 - (v - w.mean) * (v - mean), 0.0)
+    w := if(has_value(x), welford(n, mean, m2), w)
+}
+
+// Remove one sample `x` from a compensated sum: the inverse of
+// `kahan_step`, the step of `-x`. A `None` sample leaves it as it is.
+//
+// Example:
+//   s := kahan_unstep(k: kahan(sum: 1.5, c: 0.0), x: 0.5).sum
+kahan_unstep(k: KahanSum, x: f64) -> (k: KahanSum) := {
+    k := kahan_step(k, 0.0 - x)
+}
+
+// Remove one sample `x` from a count: the inverse of `count_step`.
+//
+// Example:
+//   n := count_unstep(n: 2, x: 1.0)
+count_unstep(n: u64, x: f64) -> (n: u64) := {
+    n := if(has_value(x) && n > 0, n - 1, n)
+}

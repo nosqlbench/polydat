@@ -535,6 +535,16 @@ sample with `has_value(x)`, the one test of absence over a value of any
 type, and each reducer answers `None` with `value_if(cond, value)`,
 which is `value` when `cond` holds and `None` otherwise.
 
+Three steps have inverses, which a fold over a sliding window of a
+stream takes as its `unstep:` ([Comprehension Forms](comprehension_forms.md)
+§9.5.6): `welford_unstep` removes a sample from a Welford accumulator,
+`kahan_unstep` from a compensated sum (the step of `-x`), and
+`count_unstep` from a count; each leaves a `None` sample as it is.
+`min_step`, `max_step` and `ewma_step` have none, and a window over them
+is refolded. Every reducer over a stream is a carried fold
+([carried_folds.md](carried_folds.md) §3.3): `mean_of(for x in rates,
+map: x)` folds each appended element once.
+
 The count is `count_of`; a partition's count of partitions is the
 library node `partition_count_of`, named for what it counts, so the
 standard library's reducer takes the plain name.

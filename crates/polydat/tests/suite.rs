@@ -231,6 +231,10 @@ mod spec_surface_parity;
 mod stability_profile;
 #[path = "stdlib_modules.rs"]
 mod stdlib_modules;
+#[path = "stream_examples.rs"]
+mod stream_examples;
+#[path = "streams.rs"]
+mod streams;
 #[path = "string_lists.rs"]
 mod string_lists;
 #[path = "string_literal_braces.rs"]

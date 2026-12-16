@@ -1,0 +1,75 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_basics.polydat — a stream input, and reading it
+// (carried_folds.md §2, §3.1, §3.2, §4.2).
+//
+// A stream is an input the host appends to. It is declared as an
+// `extern` of a stream type, `stream(T, keep: N)`: elements of type
+// `T`, of which the stream keeps its newest `N`. The host never writes
+// the whole list; each `Kernel::append` adds the elements that arrived
+// since the last one, and is one write.
+//
+// Read as a value, `rates` is the list the stream keeps, oldest first:
+// here its last 4 elements. `stream_count(rates)` is how many elements
+// were appended since the last reset, kept or not. A window whose start
+// the program computes is a cut of the kept list, with the list forms
+// (`vec_tail`, `vec_last`, `x[lo..hi]`).
+//
+// The lines that begin `//: ` are the host's script: what it appends,
+// and what each output then holds. The test `stream_examples.rs`
+// replays them on every engine and provenance mode, so each value
+// stated here is checked.
+//
+// Before any append the stream is empty:
+//
+//: expect count = 0
+//: expect rates = []
+//: expect newest_two = []
+//
+// The host appends three rates, then two more. The stream keeps four,
+// so the oldest falls out of the kept list, but the count is of every
+// element appended:
+//
+//: append rates [1.0, 2.0, 3.0]
+//: expect count = 3
+//: expect rates = [1.0, 2.0, 3.0]
+//: append rates [4.0, 5.0]
+//: expect count = 5
+//: expect rates = [2.0, 3.0, 4.0, 5.0]
+//
+// The cuts: the newest element, the newest two, and every kept element
+// from the second on.
+//
+//: expect newest = 5.0
+//: expect newest_two = [4.0, 5.0]
+//: expect from_second = [3.0, 4.0, 5.0]
+//
+// An append of no element is still a write, of the same state:
+//
+//: append rates []
+//: expect count = 5
+//
+// A stream of records keeps one list per member, read with dots as a
+// record's members are, and is appended to by columns:
+//
+//: append_columns samples ts=[0, 2000, 4000] rate=[1.5, 2.5, 3.5]
+//: expect sample_rates = [1.5, 2.5, 3.5]
+//: expect sample_times = [0, 2000, 4000]
+//: expect samples_seen = 3
+
+input cycle: u64
+
+extern rates: stream(f64, keep: 4)
+
+type Sample := {ts: i64, rate: f64}
+extern samples: stream(Sample, keep: 8)
+
+count := stream_count(rates)
+newest := vec_last(rates)
+newest_two := vec_tail(rates, 2)
+from_second := rates[1..]
+
+sample_rates := samples.rate
+sample_times := samples.ts
+samples_seen := stream_count(samples)

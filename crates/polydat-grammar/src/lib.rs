@@ -33,4 +33,6 @@ pub mod tile_structural;
 pub mod viz;
 
 mod port_type;
+mod stream_type;
 pub use port_type::{NumericDomain, PortType};
+pub use stream_type::StreamType;

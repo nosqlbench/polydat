@@ -216,6 +216,84 @@ impl Parser {
         Ok(TypeExpr::Named(name))
     }
 
+    /// Whether a stream type starts here: `stream` followed by `(`
+    /// (carried_folds.md §3.1). `stream` is a type word only there, as
+    /// `fn` is, so a name `stream` anywhere else is an ordinary name.
+    fn at_stream_type(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == "stream")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::LParen)
+            )
+    }
+
+    /// Expect a stream type, `stream(T[, keep: N][, distributed: B])`,
+    /// the parser on `stream`: `T` a type keyword or the name of a
+    /// record type, each named argument at most once, `keep` an integer
+    /// literal and `distributed` `true` or `false`. Answers its canonical
+    /// text, `stream(T, keep: N)` with the arguments in that order and
+    /// each one written, which the compiler reads back
+    /// ([`crate::StreamType::parse`]).
+    fn expect_stream_type(&mut self) -> Result<String, String> {
+        let span = self.span();
+        self.advance(); // consume `stream`
+        self.expect(&TokenKind::LParen)?;
+        let element = self.expect_ident()?;
+        if crate::PortType::from_keyword(&element).is_none()
+            && let Some(message) = crate::PortType::retired_keyword_message(&element)
+        {
+            return Err(format!("{message} (at {span})"));
+        }
+        let mut keep: Option<u64> = None;
+        let mut distributed: Option<bool> = None;
+        while matches!(self.peek(), TokenKind::Comma) {
+            self.advance();
+            let at = self.span();
+            let arg = self.expect_ident()?;
+            self.expect(&TokenKind::Colon)?;
+            match arg.as_str() {
+                "keep" if keep.is_none() => match self.peek().clone() {
+                    TokenKind::IntLit(v) => {
+                        self.advance();
+                        keep = Some(v);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "a stream type's `keep` is an integer literal: how many elements \
+                             the stream keeps (at {at})"
+                        ));
+                    }
+                },
+                "distributed" if distributed.is_none() => match self.peek().clone() {
+                    TokenKind::Ident(b) if b == "true" || b == "false" => {
+                        self.advance();
+                        distributed = Some(b == "true");
+                    }
+                    _ => {
+                        return Err(format!(
+                            "a stream type's `distributed` is `true` or `false` (at {at})"
+                        ));
+                    }
+                },
+                "keep" | "distributed" => {
+                    return Err(format!("a stream type names `{arg}` twice (at {at})"));
+                }
+                other => {
+                    return Err(format!(
+                        "a stream type takes `keep:` and `distributed:`, not `{other}:` (at {at})"
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(crate::StreamType {
+            element,
+            keep: keep.unwrap_or(1),
+            distributed: distributed.unwrap_or(false),
+        }
+        .to_text())
+    }
+
     /// Whether a function type starts here: `fn` followed by `(`.
     fn at_function_type(&self) -> bool {
         matches!(self.peek(), TokenKind::Ident(name) if name == "fn")
@@ -850,7 +928,11 @@ fn parse_extern_port(p: &mut Parser) -> Result<Statement, String> {
 
     let name = p.expect_ident()?;
     p.expect(&TokenKind::Colon)?;
-    let typ = p.expect_type_name()?;
+    let typ = if p.at_stream_type() {
+        p.expect_stream_type()?
+    } else {
+        p.expect_type_name()?
+    };
 
     // Optional default: = expr
     let default = if matches!(p.peek(), TokenKind::Eq) {

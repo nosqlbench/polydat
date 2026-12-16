@@ -106,6 +106,9 @@ impl crate::kernel::Kernel for PolydatKernel {
         self.program().coord_slots()
     }
     fn set_input(&mut self, name: &str, value: Value) -> Result<(), crate::kernel::WriteError> {
+        if self.streams_view().is_some() && crate::kernel::stream::owns(self, name) {
+            return Err(crate::kernel::stream::owned_slot(name));
+        }
         PolydatKernel::write_input(self, name, value)
     }
     fn set_cursor(
@@ -314,6 +317,7 @@ impl crate::kernel::Kernel for PolydatKernel {
                 self.state().put_default(idx);
             }
         }
+        crate::kernel::stream::after_reset(self);
     }
     fn fork(&self) -> Box<dyn crate::kernel::Kernel> {
         Box::new(self.fork_kernel())
@@ -462,6 +466,29 @@ impl crate::kernel::KernelInternals for PolydatKernel {
     }
     fn late_state(&self, _: crate::kernel::Seal) -> Option<&crate::kernel::late::LateState> {
         self.program().late_state()
+    }
+    fn streams_ref(&self, _: crate::kernel::Seal) -> Option<&crate::kernel::stream::StreamsState> {
+        self.streams_view()
+    }
+    fn take_streams(
+        &mut self,
+        _: crate::kernel::Seal,
+    ) -> Option<Box<crate::kernel::stream::StreamsState>> {
+        self.streams_slot().take()
+    }
+    fn put_streams(
+        &mut self,
+        _: crate::kernel::Seal,
+        state: Box<crate::kernel::stream::StreamsState>,
+    ) {
+        *self.streams_slot() = Some(state);
+    }
+    fn set_stream_defs(
+        &mut self,
+        _: crate::kernel::Seal,
+        defs: std::sync::Arc<crate::kernel::stream::StreamDefs>,
+    ) {
+        PolydatKernel::set_stream_defs(self, defs);
     }
     fn set_late_state(&mut self, _: crate::kernel::Seal, late: crate::kernel::late::LateState) {
         PolydatKernel::set_late_state(self, late);

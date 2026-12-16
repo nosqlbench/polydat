@@ -1,0 +1,107 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_segments.polydat — segments of a stream, closed by the data
+// or by the host, and products that cascade (carried_folds.md §3.4,
+// §3.5, §3.8, §3.9, §3.10).
+//
+// A `fold` over a stream with `split:` cuts the stream into segments.
+// Each closed segment's accumulator is one element, a product, of the
+// stream the fold's binding is: `phases` below is a stream of Welford
+// records, read as lists (`phases.mean`) of its last `keep:` products.
+// `stream_count(phases)` counts the segments closed, and
+// `stream_open(phases)` reads the open segment's accumulator.
+//
+// The split is a function of the arriving element, answering a bool.
+// It reads the element by its name (`s`, `x`, or each name of a tuple
+// clause), `prev` (the element before it), `first` (the open segment's
+// first), `acc` (the open segment's accumulator before it), `n` (how
+// many the open segment holds) and `pos` (its position in the stream).
+// Written as an expression it is the function of the names it reads;
+// a module by name is the same function. The element for which the
+// split answers true opens the next segment.
+//
+// `split: false` never closes on the data: only the host does, with
+// `Kernel::close_segment`. Every product stream may be closed by the
+// host. A fold over a product stream is folded in the same write that
+// made the products: a cascade. `end_stream` closes every open segment
+// that holds an element, as its last product, down the cascade.
+//
+// Phases of a record stream: the rate is accumulated, the phase
+// decides. Three samples, the third of phase 2: one phase closed.
+//
+//: append_columns samples ts=[0, 2000, 4000] rate=[1.0, 2.0, 3.0] phase=[1, 1, 2]
+//: expect phases_closed = 1
+//: expect phase_means = [1.5]
+//: expect open_phase = 3.0
+//
+// The host closes a round: the rate of every sample so far.
+//
+//: close rounds
+//: expect round_means = [2.0]
+//
+// Dips of a scalar stream, each dip below 0.5 opening a segment, and
+// segments by count, of three elements (the second is still open):
+//
+//: append xs [1.0, 0.75, 0.25, 1.25, 2.0, 0.375]
+//: expect dips = [1.75, 3.5]
+//: expect threes = [2.0]
+//
+// A segment that closes once its sum reaches `goal`, a `const` (the issue's
+// "at least R events"), and a split by a module:
+//
+//: expect runs = [2.0, 3.25]
+//: expect by_module = [1.75, 3.5]
+//
+// Parallel streams: the rate is accumulated, the time decides, in
+// buckets of ten. And a cascade: pairs of buckets.
+//
+//: append_streams rates=[1.0, 2.0, 3.0, 4.0] times=[1, 5, 12, 25]
+//: expect tens = [3.0, 3.0]
+//: expect pairs = []
+//
+// The end of the streams closes every open segment as its last
+// product.
+//
+//: end rates
+//: end times
+//: expect tens = [3.0, 3.0, 4.0]
+//: expect pairs = [6.0, 4.0]
+//: expect tens_ended = true
+
+input cycle: u64
+extern target: f64 = 2.0
+const goal := target
+
+type Sample := {ts: i64, rate: f64, phase: u64}
+extern samples: stream(Sample, keep: 16)
+extern xs: stream(f64, keep: 16)
+extern rates: stream(f64, keep: 16)
+extern times: stream(i64, keep: 16)
+
+// Phases, by data; rounds, by the host.
+phases := fold(for s in samples, welford_step, welford_init(), map: s.rate,
+               split: s.phase != prev.phase, keep: 8)
+rounds := fold(for s in samples, welford_step, welford_init(), map: s.rate,
+               split: false, keep: 8)
+phases_closed := stream_count(phases)
+phase_means := phases.mean
+open_phase := stream_open(phases).mean
+round_means := rounds.mean
+
+// Dips and threes of a scalar stream.
+dips := fold(for x in xs, f64_add(_, _), 0.0, split: x < 0.5, keep: 8)
+threes := fold(for x in xs, f64_add(_, _), 0.0, split: n == 3, keep: 8)
+runs := fold(for x in xs, f64_add(_, _), 0.0, split: acc >= goal, keep: 8)
+
+// The split as a module, by name: its parameter is the element's name.
+dipped(x: f64) -> (b: bool) := {
+    b := x < 0.5
+}
+by_module := fold(for x in xs, f64_add(_, _), 0.0, split: dipped, keep: 8)
+
+// Buckets of ten, over two streams zipped; and pairs of buckets.
+tens := fold(for (r, t) in (rates, times), f64_add(_, _), 0.0, map: r,
+             split: t / 10 != prev.t / 10, keep: 8)
+pairs := fold(for p in tens, f64_add(_, _), 0.0, split: n == 2, keep: 8)
+tens_ended := stream_ended(tens)

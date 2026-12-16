@@ -126,8 +126,12 @@ fn every_example_runs_the_same_on_every_engine() {
             "{name} has no license header"
         );
         let mut want: Option<Vec<(String, Value)>> = None;
+        // A stream example's host writes come first, so its outputs hold
+        // what its script leaves (`common::stream_script`).
+        let writes = crate::common::stream_script::script(&source);
         for engine in every_engine() {
             let mut k = kernel(&source, engine, &[]);
+            crate::common::stream_script::replay(k.as_mut(), &writes, false, false, &name);
             let got = run(k.as_mut(), 0..4);
             match &want {
                 None => want = Some(got),

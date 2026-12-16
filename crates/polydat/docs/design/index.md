@@ -1,5 +1,6 @@
 # Design specifications
 
+* [Streams and Carried Folds](carried_folds.md) - A design, not yet implemented: stream inputs the host appends to, folds whose accumulator advances at each append, segments closed by the data or by the host, and windows over what a stream keeps.
 * [Compiled By-Reference Slots](compiled_handles.md) - How Str, Bytes, Json, Ext, and Handle values occupy compiled slots as reference pairs into step-owned scratch, and what crosses the interpreter boundary.
 * [The Composition Substrate](composition_substrate.md) - The three pillars of free graph composition (context synthesis, type safety, state layering), their S, T, and L axioms, and the boundary handlers between them.
 * [Comprehension Forms](comprehension_forms.md) - The comprehension algebra: constructors, closure and validity axioms, boundedness, algebraic equivalences, the operator IR, and dispense semantics.

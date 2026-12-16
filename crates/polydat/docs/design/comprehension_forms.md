@@ -3170,6 +3170,92 @@ A refusal raised in the body of a library module, `mean_of`'s `fold`,
 names the program's call of it, and says that the position after it is
 a line of the library's file (module_system.md §5).
 
+**A function as an expression.** A `map:` or a `step:` written as an
+expression with no hole that reads the comprehension's element names is
+the function of those names ([carried_folds.md](carried_folds.md)
+§3.4.1, §3.8): `map: to_f64(i)` is the module `(i: u64) -> (r: f64)`
+answering `to_f64(i)`, its element filled by name; a step reads `acc`
+and the elements. Another name of the scope it reads is a filled
+argument, lifted as any is. Passed to a module's function parameter it
+is passed on as written to the fold that uses it, so
+`mean_of(for x in xs, map: x)` takes the elements themselves. A record
+element of a stream reads its members (`map: s.rate`).
+
+```polydat compile
+input cycle: u64
+extern k: f64 = 0.5
+twice := fold(for i in 0..4, u64_add(_, _), 0, map: i * 2)
+scaled := fold(for i in 0..4, f64_add(_, _), 0.0, map: to_f64(i) * k)
+summed := fold(for i in 0..4, acc + i, 0)
+```
+
+<a id="sec-carried-folds"></a>
+#### 9.5.6 Carried folds: a fold over a stream
+
+A fold whose comprehension reads a stream (polydat_grammar.md §12.1),
+one clause over it or a tuple clause zipping streams, is a **carry**
+([carried_folds.md](carried_folds.md) §2 to §3.10). Its value is the
+fold of the stream's whole history since the last reset, and it is not
+recomputed at a read: each write of the stream (`Kernel::append`,
+`append_columns`, `append_streams`, `close_segment`, `end_stream`)
+folds the new elements into it once, through the body program and rounds
+this section describes, on the kernel's own engine, and puts the
+accumulator into slots of the carry's own. A read is a read of those
+slots, on every engine and in every provenance mode, so a read advances
+nothing, two reads between writes answer alike, and two writes with no
+read between lose nothing. `fold` is a left fold, so the carry answers,
+bit for bit, what `fold` answers over a list holding the whole history.
+
+A carry's start and its functions read constants alone: literals, the
+build's constants and `const`s (which `Kernel::init` may change, and so
+restarts the carries that read one). Four named arguments of `fold`
+belong to a carry:
+
+- `last: N` folds the newest `N` elements (`N` at most what the stream
+  keeps): refolded from the start at each write, or, with
+  `unstep: f`, the inverse of the step (`welford_unstep`, `kahan_unstep`,
+  `count_unstep`), carried two steps per element and refolded every `N`
+  elements.
+- `split: f` cuts the stream into segments. `f` answers a `bool` of the
+  arriving element: its names, `cur`, `prev` (the element before it),
+  `first` (the open segment's first), `acc` (the open segment's
+  accumulator before it), `n` (how many the open segment holds) and
+  `pos` (its position), filled by name, written as an expression over
+  them or as a function. The element it answers `true` for opens the
+  next segment; `split: false` closes none, leaving each close to the
+  host (`Kernel::close_segment`). The fold's binding is then a product
+  stream: each closed segment's accumulator is one element, read as the
+  list of the newest `keep: K` (default 1), a record's members each a
+  list (`phases.mean`), `stream_count(phases)` the segments closed and
+  `stream_open(phases)` the open one. A fold over a product stream
+  advances in the write that made the products. `end_stream` closes
+  every open segment holding an element as its last product, down the
+  cascade.
+
+```polydat compile
+input cycle: u64
+type Sample := {ts: i64, rate: f64, phase: u64}
+extern samples: stream(Sample, keep: 64)
+extern xs: stream(f64, keep: 8)
+w := fold(for x in xs, welford_step, welford_init())
+window := fold(for x in xs, welford_step, welford_init(), last: 4, unstep: welford_unstep)
+phases := fold(for s in samples, welford_step, welford_init(), map: s.rate,
+               split: s.phase != prev.phase, keep: 16)
+blocks := fold(for p in phases, f64_add(_, _), 0.0, map: p.mean, split: n == 4, keep: 8)
+open_mean := stream_open(phases).mean
+closed := stream_count(phases)
+```
+
+Refused, each naming the fold: a carry's start or filled argument that
+reads anything but a constant (``its source reads a stream, so its
+accumulator carries across appends, and its functions may read only
+constants``), a source that is a cartesian, a filter or an order of a
+stream, `unstep:` with no `last:`, `keep:` with no `split:`, `split:`
+and `last:` together, `last:` past what a stream keeps, a split that
+answers no `bool` or reads a per-cycle wire, and any of the four over a
+source that reads no stream. The worked examples, each with the host's
+script and the values it leaves, are `examples/streams_*.polydat`.
+
 ### 9.6 Core invariants
 
 Eleven invariants the implementation keeps, each a consequence of the

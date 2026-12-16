@@ -209,6 +209,10 @@ struct ScopeCells {
     /// (polydat_grammar.md §8), which every kernel of it sets when it is
     /// initialized.
     late: Option<crate::kernel::late::LateState>,
+    /// The kernel's streams and carried folds (carried_folds.md §2.4):
+    /// the program's definitions and this state's data, which a clone
+    /// copies; `None` for a program that declares none.
+    streams: Option<Box<crate::kernel::stream::StreamsState>>,
     /// Keyed by output slot, the broadcast cell a descendant asked for,
     /// made on the first ask and not before (cross_fiber_invalidation.md
     /// §3.1, "compiled kernels, broadcast outputs").
@@ -336,6 +340,7 @@ impl Clone for Externs {
                 output_modifiers: self.scope.output_modifiers.clone(),
                 transit_cells: self.scope.transit_cells.clone(),
                 late: self.scope.late.clone(),
+                streams: self.scope.streams.clone(),
                 output_cells: std::sync::Mutex::new(Vec::new()),
                 write_throughs: self.scope.write_throughs.clone(),
                 origins: self.scope.origins.clone(),
@@ -514,6 +519,16 @@ impl Externs {
     }
 
     /// The program's state constants fixed only at initialization.
+    /// The kernel's streams.
+    pub(crate) fn streams_slot(&mut self) -> &mut Option<Box<crate::kernel::stream::StreamsState>> {
+        &mut self.scope.streams
+    }
+
+    /// The kernel's streams, to read.
+    pub(crate) fn streams_view(&self) -> Option<&crate::kernel::stream::StreamsState> {
+        self.scope.streams.as_deref()
+    }
+
     pub(crate) fn late_state(&self) -> Option<&crate::kernel::late::LateState> {
         self.scope.late.as_ref()
     }
@@ -1310,6 +1325,9 @@ impl Externs {
     /// needs before its first run: its pairs must point into its own
     /// stored values, not the original's.
     pub(crate) fn reset_to_program(&mut self, buffer: &mut [u64]) {
+        if let Some(streams) = self.scope.streams.as_mut() {
+            streams.clear();
+        }
         for s in &mut self.slots {
             s.value = s.default.clone();
             s.seen = None;

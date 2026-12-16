@@ -889,3 +889,17 @@ covers is admissible only when all four of these hold:
 A fold over a materialized traversal, computed once at scope
 init from the tuple set the traversal already holds, is the
 shape most likely to meet all four.
+
+A **stream** ([carried_folds.md](carried_folds.md)) is the one
+accumulation facility that meets them, under one reading of the
+second condition: for a stream, "the same coordinates" is "the same
+writes". A stream is an input whose value is the sequence the host has
+appended to it since the last reset, so a fold over it, carried across
+appends, is a function of a declared input. Its transitions read the
+elements and constants alone, and run at the write, never at a read, so
+its value depends on no pull count and no fiber schedule; it replays
+from the same appends on all four engines and after `invalidate_all`,
+which leaves inputs as they are; its slots are externs, so no wire is
+special-cased; and it is a program transform of `fold`. A count kept
+across reads is still no runtime facility: `stream_count` counts the
+elements written, not the reads.

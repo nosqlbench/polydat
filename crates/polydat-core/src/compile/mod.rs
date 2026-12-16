@@ -442,6 +442,14 @@ macro_rules! kernel_accessors {
                     slot: name.to_string(),
                 });
             }
+            if self
+                .core
+                .externs
+                .streams_view()
+                .is_some_and(|s| s.defs().owns(name))
+            {
+                return Err(crate::kernel::stream::owned_slot(name));
+            }
             self.core.drive.stale = true;
             self.write_extern(name, value)
         }
@@ -1531,6 +1539,7 @@ macro_rules! impl_kernel_trait {
                         unreachable!("a default is held to its slot's type at assembly: {e}");
                     }
                 }
+                crate::kernel::stream::after_reset(self);
             }
             fn fork(&self) -> Box<dyn crate::kernel::Kernel> {
                 // A clone is a new state of the same program with this
@@ -1767,6 +1776,33 @@ macro_rules! impl_kernel_trait {
                 late: crate::kernel::late::LateState,
             ) {
                 self.core.externs.set_late_state(late);
+            }
+            fn streams_ref(
+                &self,
+                _: crate::kernel::Seal,
+            ) -> Option<&crate::kernel::stream::StreamsState> {
+                self.core.externs.streams_view()
+            }
+            fn take_streams(
+                &mut self,
+                _: crate::kernel::Seal,
+            ) -> Option<Box<crate::kernel::stream::StreamsState>> {
+                self.core.externs.streams_slot().take()
+            }
+            fn put_streams(
+                &mut self,
+                _: crate::kernel::Seal,
+                state: Box<crate::kernel::stream::StreamsState>,
+            ) {
+                *self.core.externs.streams_slot() = Some(state);
+            }
+            fn set_stream_defs(
+                &mut self,
+                _: crate::kernel::Seal,
+                defs: std::sync::Arc<crate::kernel::stream::StreamDefs>,
+            ) {
+                *self.core.externs.streams_slot() =
+                    Some(Box::new(crate::kernel::stream::StreamsState::new(defs)));
             }
             /// The steps that run the late node of the slots' number run
             /// the node's own closure from here on, where the engine

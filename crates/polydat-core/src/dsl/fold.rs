@@ -43,14 +43,54 @@ pub(super) fn fold_params() -> Vec<Param<'static>> {
         param("step", true),
         param("init", true),
         param("map", false),
+        param("split", false),
+        param("keep", false),
+        param("last", false),
+        param("unstep", false),
     ]
+}
+
+/// A fold as its lowering built it, before it is bound: the program,
+/// the node's inputs and outputs, and what a carry over a stream reads
+/// of it (carried_folds.md §3).
+pub(super) struct FoldParts {
+    pub(super) program: std::sync::Arc<crate::library::fold::FoldProgram>,
+    pub(super) acc: Shape,
+    pub(super) acc_types: Vec<PortType>,
+    pub(super) wires: Vec<WireRef>,
+    pub(super) wire_types: Vec<PortType>,
+    pub(super) out_names: Vec<String>,
+    pub(super) identity: String,
+    /// The starting accumulator's leaves' wires.
+    pub(super) init_wires: Vec<WireRef>,
+    /// The wires of the functions' filled arguments the body reads.
+    pub(super) cascade: Vec<String>,
+    /// The tuple's elements, by name and type.
+    pub(super) element_names: Vec<String>,
+    pub(super) element_types: Vec<PortType>,
+    /// For a fold over a stream of records written `for s in x`, the
+    /// element's name `s` and its members' element names (`s__m`).
+    pub(super) record_element: Option<(String, Vec<String>)>,
+    /// The first stream the comprehension reads, when it reads one.
+    pub(super) first_stream: usize,
+    /// Whether the comprehension reads a stream: the fold is a carry.
+    pub(super) carried: bool,
+    /// Whether the start or a filled argument reads a `const`.
+    pub(super) reads_const: bool,
+    /// The inverse step's program, for a sliding carry with `unstep:`.
+    pub(super) unstep: Option<std::sync::Arc<crate::library::fold::FoldProgram>>,
+    /// Where the fold is written.
+    pub(super) span: crate::dsl::lexer::Span,
 }
 
 /// A record type as the body's pack modules build it: the module that
 /// answers it from its members, and the record types nested in it.
-struct Packs {
+pub(super) struct Packs {
     /// The pack modules' definitions, as source text.
-    defs: Vec<String>,
+    pub(super) defs: Vec<String>,
+    /// What each pack module's name starts with, which keeps two sets
+    /// of packs that meet in one body apart.
+    pub(super) prefix: String,
 }
 
 impl Packs {
@@ -58,7 +98,7 @@ impl Packs {
     /// the body inputs `leaves` (in `ty`'s leaf order, from `next`),
     /// defining the pack modules it needs. A record of one member has no
     /// pack: a module of one output answers that output, not a record.
-    fn build(
+    pub(super) fn build(
         &mut self,
         ty: &RecordType,
         leaves: &[String],
@@ -85,7 +125,7 @@ impl Packs {
             };
             args.push(format!("{name}: {value}"));
         }
-        let pack = format!("__fold_pack_{}", self.defs.len());
+        let pack = format!("{}{}", self.prefix, self.defs.len());
         let signature: Vec<String> = ty
             .members()
             .iter()
@@ -142,11 +182,18 @@ impl Compiler {
             call.span,
             &fold_params(),
             false,
-            false,
+            true,
             &call.args,
         )
         .ok()?;
-        self.record_type_of(matched[2]?)
+        let ty = self.record_type_of(matched[2]?)?;
+        // A fold with `split:` answers its products' stream, a record of
+        // lists (carried_folds.md §3.4).
+        Some(if super::streams::is_segmented(call) {
+            super::streams::listed(&ty)
+        } else {
+            ty
+        })
     }
 
     /// The type a `fold` of one value answers, for type inference: the
@@ -158,7 +205,7 @@ impl Compiler {
             call.span,
             &fold_params(),
             false,
-            false,
+            true,
             &call.args,
         ) else {
             return PortType::U64;
@@ -168,11 +215,19 @@ impl Compiler {
             Expr::Call(c) => Some(c.func.as_str()),
             _ => None,
         });
+        let segmented = super::streams::is_segmented(call);
+        let listed = |t: PortType| {
+            if segmented {
+                super::streams::listed_value(t)
+            } else {
+                t
+            }
+        };
         if let Some(t) = step.and_then(|s| self.module_output_type(s)) {
-            return t;
+            return listed(t);
         }
         match matched[2] {
-            Some(init) => super::binding::infer_expr_type(init, asm, self),
+            Some(init) => listed(super::binding::infer_expr_type(init, asm, self)),
             None => PortType::U64,
         }
     }
@@ -183,6 +238,17 @@ impl Compiler {
     /// parameters typed by `declared` where its callee does not type
     /// them, and a variadic node `declared`'s function of its fixed
     /// parameters. `role` names the argument in a refusal.
+    pub(super) fn fold_function_pub(
+        &mut self,
+        asm: &PolydatAssembler,
+        expr: &Expr,
+        declared: &FnType,
+        role: &str,
+        refuse: &dyn Fn(String) -> String,
+    ) -> Result<FnArg, String> {
+        self.fold_function(asm, expr, declared, role, refuse)
+    }
+
     fn fold_function(
         &mut self,
         asm: &PolydatAssembler,
@@ -343,6 +409,18 @@ impl Compiler {
                 }
                 continue;
             }
+            if self.lifting_carry
+                && let Some(bad) = self.first_non_constant(inner)
+            {
+                return Err(refuse(format!(
+                    "its source reads a stream, so its accumulator carries across appends, and its \
+                     functions may read only constants; the argument `{}` of `{}` reads `{bad}`, \
+                     which a write could change between two elements; read it through a `const`, \
+                     fixed at initialization (carried_folds.md §3.7)",
+                    super::pprint::pp_expr(inner),
+                    call.func
+                )));
+            }
             if let Some(ty) = self.record_type_of(inner) {
                 return Err(refuse(format!(
                     "the argument `{}` of `{}` is a record {}, and a fold's functions take a \
@@ -383,7 +461,101 @@ impl Compiler {
         let refuse =
             |what: String| format!("{}: `fold`: {what} (comprehension_forms.md §9.5.5)", span);
         let matched =
-            super::call_args::match_args("fold", span, &fold_params(), false, false, &call.args)?;
+            super::call_args::match_args("fold", span, &fold_params(), false, true, &call.args)?;
+        let args = super::streams::StreamArgs {
+            split: matched[4],
+            keep: matched[5],
+            last: matched[6],
+            unstep: matched[7],
+        };
+        let mut parts = self.fold_parts(asm, call)?;
+        if !parts.carried {
+            if args.any() {
+                return Err(refuse(
+                    "its `split:`, `keep:`, `last:` and `unstep:` are a fold over a stream's, and                      its source reads no stream (carried_folds.md §3)"
+                        .into(),
+                ));
+            }
+            return self.bind_fold_node(asm, targets, parts, &refuse);
+        }
+        if let Some(unstep) = args.unstep {
+            // The inverse step folds the same source, by the same map,
+            // into the same accumulator.
+            let mut inverse = call.clone();
+            inverse.args.retain(|a| {
+                !matches!(a, Arg::Named(n, _) if ["split", "keep", "last", "unstep"].contains(&n.as_str()))
+            });
+            let at = inverse
+                .args
+                .iter()
+                .position(|a| matches!(a, Arg::Named(n, _) if n == "step"))
+                .unwrap_or(1);
+            inverse.args[at] = match &inverse.args[at] {
+                Arg::Named(n, _) => Arg::Named(n.clone(), unstep.clone()),
+                Arg::Positional(_) => Arg::Positional(unstep.clone()),
+            };
+            let inverse_parts = self.fold_parts(asm, &inverse)?;
+            parts.unstep = Some(inverse_parts.program);
+        }
+        self.lower_carry(asm, targets, call, parts, &args, &refuse)
+    }
+
+    /// Bind a fold that reads no stream: one node over its program.
+    fn bind_fold_node(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        targets: &[String],
+        parts: FoldParts,
+        refuse: &dyn Fn(String) -> String,
+    ) -> Result<(), String> {
+        let span = parts.span;
+        let FoldParts {
+            program,
+            acc,
+            wires,
+            wire_types,
+            out_names,
+            identity,
+            ..
+        } = parts;
+        let node = crate::library::fold::FoldNode::new(program, &wire_types, &out_names, identity);
+        match &acc {
+            Shape::Record(r) => {
+                let anon = self.anon_name();
+                asm.add_node(&anon, Box::new(node), wires);
+                let value = record_of_ports(&anon, r, &mut 0);
+                if let [target] = targets {
+                    self.bind_record(asm, target, &value)
+                } else {
+                    self.destructure_record(asm, targets, &value, "fold", span)
+                }
+            }
+            _ => {
+                if targets.len() != 1 {
+                    return Err(refuse(format!(
+                        "its accumulator is one value, {}, and {} targets bind it",
+                        acc.described(),
+                        targets.len()
+                    )));
+                }
+                asm.add_node(&targets[0], Box::new(node), wires);
+                self.all_names.push(targets[0].clone());
+                Ok(())
+            }
+        }
+    }
+
+    /// The fold `call` as its lowering builds it, before it is bound.
+    pub(super) fn fold_parts(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        call: &CallExpr,
+    ) -> Result<FoldParts, String> {
+        let span = call.span;
+        let refuse =
+            |what: String| format!("{}: `fold`: {what} (comprehension_forms.md §9.5.5)", span);
+        let matched =
+            super::call_args::match_args("fold", span, &fold_params(), false, true, &call.args)?;
         let (source_expr, step_expr, init) = (
             matched[0].expect("a required parameter is matched"),
             matched[1].expect("a required parameter is matched"),
@@ -405,6 +577,10 @@ impl Compiler {
                 )));
             }
         };
+        // A clause over a stream of records, `s in x`, is the zip of its
+        // members' columns, its elements named `s__m` (carried_folds.md
+        // §3.8): the record is an element with members.
+        let (source, record_element) = self.record_stream_clause(source, &refuse)?;
         let (comprehension, warnings) = super::traversal::resolve_source_with(
             &source,
             &self.producers_seen,
@@ -427,6 +603,27 @@ impl Compiler {
             &self.scope_names(&has),
         )?;
         fold_bounded(comprehension.tree(), &source.to_text(), &refuse)?;
+        // A comprehension that reads a stream makes the fold a carry
+        // (carried_folds.md §3.3): one clause, or a zip of clauses, over
+        // streams alone.
+        let stream_reads: Vec<(usize, usize)> =
+            crate::iteration::comprehension::outer_reads(comprehension.tree())
+                .iter()
+                .filter_map(|r| self.stream_column(&r.name))
+                .collect();
+        if !stream_reads.is_empty()
+            && !matches!(
+                comprehension.tree(),
+                crate::iteration::comprehension::ast::Comprehension::Clause { .. }
+                    | crate::iteration::comprehension::ast::Comprehension::Zip { .. }
+            )
+        {
+            return Err(refuse(format!(
+                "its source `for {}` reads a stream, and a fold over a stream takes one clause, or                  a zip of clauses over streams; a cartesian, a filter or an order of a stream is                  not a carried fold (carried_folds.md §10)",
+                source.to_text()
+            )));
+        }
+        let carried = !stream_reads.is_empty();
         let elements = {
             let lookup = |n: &str| type_of(asm, n);
             let mut probe = |expr: &str| self.probe_element_type_in(expr, &lookup, source.span);
@@ -441,6 +638,24 @@ impl Compiler {
             .collect::<Vec<_>>()
             .join(", ");
         let element_shapes: Vec<Shape> = elements.iter().map(|(_, t)| Shape::Value(*t)).collect();
+        let element_types: Vec<PortType> = elements.iter().map(|(_, t)| *t).collect();
+
+        // The short form of a map: an expression over the tuple's
+        // element names is the function of those names
+        // (carried_folds.md §3.4.1).
+        let short_map = match map_expr {
+            Some(e) => self.short_form(
+                asm,
+                e,
+                &names,
+                &element_types,
+                record_element.as_ref(),
+                None,
+                &refuse,
+            )?,
+            None => None,
+        };
+        let map_expr = short_map.as_ref().or(map_expr);
 
         // The map, when there is one, takes the tuple; the step takes
         // the accumulator and what the map answers, or the tuple.
@@ -473,6 +688,36 @@ impl Compiler {
             Some(r) => Shape::Record(r),
             None => Shape::Value(super::binding::infer_expr_type(init, asm, self)),
         };
+        // A carry's start is a constant (carried_folds.md §3.7).
+        let mut reads_const = false;
+        if carried {
+            if let Some(bad) = self.first_non_constant(init) {
+                return Err(refuse(format!(
+                    "its source reads a stream, so its accumulator carries across appends, and \
+                     its starting accumulator `{}` reads `{bad}`, which is no constant; start it \
+                     from literals and `const`s (carried_folds.md §3.7)",
+                    super::pprint::pp_expr(init)
+                )));
+            }
+            let mut reads = std::collections::BTreeSet::new();
+            polydat_grammar::refs::collect_expr_refs(init, &mut reads);
+            reads_const = reads.iter().any(|r| self.const_exprs.contains_key(r));
+        }
+        // The short form of a step, with no map: an expression over
+        // `acc` and the element names.
+        let short_step = match map_expr {
+            None => self.short_form(
+                asm,
+                step_expr,
+                &names,
+                &element_types,
+                record_element.as_ref(),
+                Some(&start),
+                &refuse,
+            )?,
+            Some(_) => None,
+        };
+        let step_expr = short_step.as_ref().unwrap_or(step_expr);
         let taken: Vec<Shape> = match &map {
             Some(m) => vec![m.result.clone()],
             None => element_shapes.clone(),
@@ -621,14 +866,29 @@ impl Compiler {
             args: fun.args.clone(),
             span,
         };
-        let map_call = match &map {
-            Some(m) => {
-                Some(self.lift_arguments(asm, &call_of(m), &mut consts, &mut cascade, &refuse)?)
-            }
-            None => None,
-        };
-        let step_call =
-            self.lift_arguments(asm, &call_of(&step), &mut consts, &mut cascade, &refuse)?;
+        // A carry's functions read constants alone (carried_folds.md
+        // §3.7): a filled argument is checked as it is lifted.
+        let outer_carry = std::mem::replace(&mut self.lifting_carry, carried);
+        let lifted = (|| -> Result<(Option<CallExpr>, CallExpr), String> {
+            let map_call = match &map {
+                Some(m) => Some(self.lift_arguments(
+                    asm,
+                    &call_of(m),
+                    &mut consts,
+                    &mut cascade,
+                    &refuse,
+                )?),
+                None => None,
+            };
+            let step_call =
+                self.lift_arguments(asm, &call_of(&step), &mut consts, &mut cascade, &refuse)?;
+            Ok((map_call, step_call))
+        })();
+        self.lifting_carry = outer_carry;
+        let (map_call, step_call) = lifted?;
+        if carried && !cascade.is_empty() {
+            reads_const = true;
+        }
         let with_args = |fun: &FnArg, call: CallExpr| FnArg {
             args: call.args,
             ..fun.clone()
@@ -644,7 +904,10 @@ impl Compiler {
         let acc_outputs: Vec<String> = (0..acc_leaves.len())
             .map(|k| format!("__fold_out_{k}"))
             .collect();
-        let mut packs = Packs { defs: Vec::new() };
+        let mut packs = Packs {
+            defs: Vec::new(),
+            prefix: "__fold_pack_".into(),
+        };
         let acc_expr = match &acc {
             Shape::Record(r) => packs.build(r, &acc_inputs, &mut 0, &refuse)?,
             _ => acc_inputs[0].clone(),
@@ -798,31 +1061,27 @@ impl Compiler {
                 }
             })
             .collect();
-        let node = crate::library::fold::FoldNode::new(program, &wire_types, &out_names, identity);
-        match &acc {
-            Shape::Record(r) => {
-                let anon = self.anon_name();
-                asm.add_node(&anon, Box::new(node), wires);
-                let value = record_of_ports(&anon, r, &mut 0);
-                if let [target] = targets {
-                    self.bind_record(asm, target, &value)
-                } else {
-                    self.destructure_record(asm, targets, &value, "fold", span)
-                }
-            }
-            _ => {
-                if targets.len() != 1 {
-                    return Err(refuse(format!(
-                        "its accumulator is one value, {}, and {} targets bind it",
-                        acc.described(),
-                        targets.len()
-                    )));
-                }
-                asm.add_node(&targets[0], Box::new(node), wires);
-                self.all_names.push(targets[0].clone());
-                Ok(())
-            }
-        }
+        let acc_types: Vec<PortType> = acc_leaves.iter().map(|(_, t)| *t).collect();
+        let init_wires: Vec<WireRef> = wires[..acc_types.len()].to_vec();
+        Ok(FoldParts {
+            program,
+            acc,
+            acc_types,
+            wires,
+            wire_types,
+            out_names,
+            identity,
+            init_wires,
+            cascade: cascade.iter().map(|(n, _)| n.clone()).collect(),
+            element_names: names,
+            element_types: elements.iter().map(|(_, t)| *t).collect(),
+            record_element,
+            first_stream: stream_reads.first().map_or(0, |&(s, _)| s),
+            carried: !stream_reads.is_empty(),
+            reads_const,
+            unstep: None,
+            span,
+        })
     }
 }
 
