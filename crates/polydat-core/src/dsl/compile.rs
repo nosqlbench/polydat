@@ -3837,6 +3837,11 @@ impl Compiler {
                     ),
                     self.cursor_schemas.clone(),
                     self.enclosing.clone(),
+                    self.stream_defs
+                        .streams
+                        .iter()
+                        .flat_map(|s| s.columns.iter().map(|c| c.read_name.clone()))
+                        .collect(),
                 ),
             ));
             // The body is a pragma scope (polydat_grammar.md §14): it

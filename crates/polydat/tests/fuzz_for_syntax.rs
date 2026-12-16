@@ -1673,13 +1673,10 @@ impl Gen {
             }
             11 => {
                 // The enclosing scope's stream, read as the list it
-                // keeps (carried_folds.md §5.4), and a fold over it in
-                // the body, which folds the list, not the history.
+                // keeps (carried_folds.md §5.4).
                 let n = self.name("kept");
                 let a = self.number(elems);
-                format!(
-                    "{n} := vec_len(fz_st) + mod({a}, 7) + fold(for fzk in fz_st, u64_add(_, _), 0)"
-                )
+                format!("{n} := vec_len(fz_st) + mod({a}, 7) + vec_sum(fz_st)")
             }
             _ => {
                 let n = self.name("w");

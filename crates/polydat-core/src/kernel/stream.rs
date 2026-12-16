@@ -294,6 +294,57 @@ pub struct StreamsState {
     streams: Vec<StreamData>,
     carries: Vec<CarryData>,
     bodies: BodyKernels,
+    /// The input positions of the slots the streams and carries own,
+    /// resolved on the kernel at its first write: a program's, so a fork
+    /// and a reset keep them.
+    slots: Option<Arc<Slots>>,
+}
+
+/// The input positions of the owned slots, per stream and per carry.
+#[derive(Debug)]
+struct Slots {
+    kept: Vec<Vec<usize>>,
+    count: Vec<usize>,
+    ended: Vec<usize>,
+    acc: Vec<Vec<usize>>,
+}
+
+impl Slots {
+    fn of(k: &(impl Kernel + ?Sized), defs: &StreamDefs) -> Result<Self, WriteError> {
+        let at = |name: &str| {
+            crate::kernel::KernelInternals::input_index(k, SEAL, name).ok_or_else(|| {
+                WriteError::UnknownWire {
+                    name: name.to_string(),
+                    known: Vec::new(),
+                }
+            })
+        };
+        let mut slots = Slots {
+            kept: Vec::new(),
+            count: Vec::new(),
+            ended: Vec::new(),
+            acc: Vec::new(),
+        };
+        for s in &defs.streams {
+            slots.kept.push(
+                s.columns
+                    .iter()
+                    .map(|c| at(&c.kept_input))
+                    .collect::<Result<_, _>>()?,
+            );
+            slots.count.push(at(&s.count_input)?);
+            slots.ended.push(at(&s.ended_input)?);
+        }
+        for c in &defs.carries {
+            slots.acc.push(
+                c.acc_inputs
+                    .iter()
+                    .map(|a| at(a))
+                    .collect::<Result<_, _>>()?,
+            );
+        }
+        Ok(slots)
+    }
 }
 
 impl StreamsState {
@@ -314,6 +365,7 @@ impl StreamsState {
             streams,
             carries,
             bodies: BodyKernels::default(),
+            slots: None,
         }
     }
 
@@ -325,7 +377,9 @@ impl StreamsState {
     /// Back to a new state: what `reset_inputs` and `reset_to_program`
     /// leave.
     pub(crate) fn clear(&mut self) {
+        let slots = self.slots.take();
         *self = Self::new(self.defs.clone());
+        self.slots = slots;
     }
 }
 
@@ -750,22 +804,48 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
     let Some(mut state) = take(k) else {
         return Err(refused("", StreamRefusal::Unknown { known: Vec::new() }));
     };
-    let saved = (state.streams.clone(), state.carries.clone());
+    if state.slots.is_none() {
+        match Slots::of(k, &state.defs) {
+            Ok(slots) => state.slots = Some(Arc::new(slots)),
+            Err(e) => {
+                put_back(k, state);
+                return Err(e);
+            }
+        }
+    }
+    // What a failing write restores: a write only appends to the kept
+    // columns, so each column's length, each stream's count and ended
+    // flag, and the carries' states, which are a few values each.
+    let saved_streams: Vec<(u64, bool, Vec<usize>)> = state
+        .streams
+        .iter()
+        .map(|d| (d.count, d.ended, d.kept.iter().map(Vec::len).collect()))
+        .collect();
+    let saved_carries = state.carries.clone();
     let engine = k.engine();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         apply(k, &mut state, engine, op)
     }));
+    let restore = |state: &mut StreamsState| {
+        for (data, (count, ended, lens)) in state.streams.iter_mut().zip(&saved_streams) {
+            data.count = *count;
+            data.ended = *ended;
+            for (column, &len) in data.kept.iter_mut().zip(lens) {
+                column.truncate(len);
+            }
+        }
+    };
     let touched = match outcome {
         Ok(Ok(touched)) => touched,
         Ok(Err(e)) => {
-            state.streams = saved.0;
-            state.carries = saved.1;
+            restore(&mut state);
+            state.carries = saved_carries;
             put_back(k, state);
             return Err(e);
         }
         Err(payload) => {
-            state.streams = saved.0;
-            state.carries = saved.1;
+            restore(&mut state);
+            state.carries = saved_carries;
             let name = state
                 .defs
                 .streams
@@ -781,35 +861,44 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
             ));
         }
     };
-    // Trim each stream to what it keeps.
+    // Trim each stream to what it keeps, once a column holds twice that,
+    // so a trim moves each element once.
     for (def, data) in state.defs.streams.iter().zip(state.streams.iter_mut()) {
         for column in &mut data.kept {
-            if column.len() > def.keep {
+            if column.len() >= 2 * def.keep + 8 {
                 column.drain(..column.len() - def.keep);
             }
         }
     }
     let defs = state.defs.clone();
-    let mut writes: Vec<(String, Value)> = Vec::new();
+    let slots = state.slots.clone().expect("resolved above");
+    let mut writes: Vec<(usize, Value)> = Vec::new();
     for (s, def) in defs.streams.iter().enumerate() {
         if !touched.streams[s] {
             continue;
         }
         let data = &state.streams[s];
-        for (column, values) in def.columns.iter().zip(&data.kept) {
-            writes.push((column.kept_input.clone(), list_value(values, column.ty)));
+        for ((column, values), &at) in def.columns.iter().zip(&data.kept).zip(&slots.kept[s]) {
+            let lo = values.len().saturating_sub(def.keep);
+            writes.push((at, list_value(&values[lo..], column.ty)));
         }
-        writes.push((def.count_input.clone(), Value::U64(data.count)));
-        writes.push((def.ended_input.clone(), Value::Bool(data.ended)));
+        writes.push((slots.count[s], Value::U64(data.count)));
+        writes.push((slots.ended[s], Value::Bool(data.ended)));
     }
     for (c, def) in defs.carries.iter().enumerate() {
         if touched.carries[c] {
-            writes.extend(acc_writes(def, &state.carries[c]));
+            let values = acc_writes(def, &state.carries[c]);
+            writes.extend(
+                slots.acc[c]
+                    .iter()
+                    .copied()
+                    .zip(values.into_iter().map(|(_, v)| v)),
+            );
         }
     }
     put_back(k, state);
-    for (name, value) in writes {
-        put_named(k, &name, value)?;
+    for (at, value) in writes {
+        crate::kernel::KernelInternals::set_input_at(k, SEAL, at, value)?;
     }
     Ok(())
 }

@@ -51,6 +51,10 @@ pub(crate) struct EnclosingScope {
     carried: BTreeMap<String, Vec<String>>,
     /// The scope around this one, where the compile knows it.
     outer: Option<Arc<EnclosingScope>>,
+    /// The wires the scope's streams are read by (carried_folds.md
+    /// §5.4): a body built under it that folds one is refused, since a
+    /// carry folds a stream only in the scope that declares it.
+    streams: std::collections::BTreeSet<String>,
 }
 
 /// What a name is in the scope a module is built under.
@@ -122,12 +126,26 @@ impl EnclosingScope {
                 .or_default()
                 .push(path.replace("__", "."));
         }
+        let streams = parent
+            .streams()
+            .iter()
+            .flat_map(|s| {
+                s.members.iter().map(|(m, _)| {
+                    if m.is_empty() {
+                        s.name.clone()
+                    } else {
+                        format!("{}__{}", s.name, m.replace('.', "__"))
+                    }
+                })
+            })
+            .collect();
         Self {
             label: "the scope this module is built under".into(),
             names: Some(names),
             cursors,
             carried,
             outer: None,
+            streams,
         }
     }
 
@@ -138,6 +156,7 @@ impl EnclosingScope {
         label: String,
         cursors: Vec<SourceSchema>,
         outer: Option<Arc<EnclosingScope>>,
+        streams: std::collections::BTreeSet<String>,
     ) -> Self {
         Self {
             label,
@@ -145,7 +164,15 @@ impl EnclosingScope {
             cursors,
             carried: BTreeMap::new(),
             outer,
+            streams,
         }
+    }
+
+    /// Whether `name`, a wire read by a member path (`x.m` as `x__m`),
+    /// is a stream's of this scope or of a scope around it.
+    pub(crate) fn is_stream(&self, name: &str) -> bool {
+        let flat = name.replace('.', "__");
+        self.streams.contains(&flat) || self.outer.as_ref().is_some_and(|o| o.is_stream(&flat))
     }
 
     /// Whether this scope decides the names a body built under it reads:

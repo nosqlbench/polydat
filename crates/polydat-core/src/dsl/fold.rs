@@ -624,6 +624,24 @@ impl Compiler {
             )));
         }
         let carried = !stream_reads.is_empty();
+        // A stream of a scope around this one is no source of a carry
+        // here: the body would fold the list the stream keeps, not its
+        // history (carried_folds.md §5.4).
+        if !carried
+            && let Some(enclosing) = &self.enclosing
+            && let Some(read) = crate::iteration::comprehension::outer_reads(comprehension.tree())
+                .into_iter()
+                .find(|r| enclosing.is_stream(&r.name))
+        {
+            return Err(refuse(format!(
+                "its source reads `{0}`, a stream of the scope around this one; a fold over a \
+                 stream carries across its appends only in the scope that declares it, and here \
+                 it would fold the elements `{0}` keeps, not its history; fold it \
+                 there and read the result, or name the kept list (`kept := {0}`) and fold \
+                 that (carried_folds.md §5.4)",
+                read.name
+            )));
+        }
         let elements = {
             let lookup = |n: &str| type_of(asm, n);
             let mut probe = |expr: &str| self.probe_element_type_in(expr, &lookup, source.span);

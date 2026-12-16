@@ -418,6 +418,11 @@ fn what_a_carry_refuses() {
             "reads no stream",
         ),
         ("extern xs: stream(f64) = 3\n", "takes no default"),
+        (
+            "extern xs: stream(f64, keep: 4)\n\
+             for i in 0..2 {\n    s := fold(for x in xs, f64_add(_, _), 0.0)\n}\n",
+            "a stream of the scope around this one",
+        ),
     ];
     for (body, expected) in cases {
         let src = format!("input cycle: u64\n{body}");
