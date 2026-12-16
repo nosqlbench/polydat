@@ -43,6 +43,8 @@ mod body_carrier;
 mod bool_operators;
 #[path = "broadcast_cells.rs"]
 mod broadcast_cells;
+#[path = "build_refused_sources.rs"]
+mod build_refused_sources;
 #[path = "compile_determinism.rs"]
 mod compile_determinism;
 #[path = "compile_events.rs"]

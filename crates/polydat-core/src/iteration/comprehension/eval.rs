@@ -1455,6 +1455,36 @@ pub(crate) fn evaluate_spec_int_range(
     }))
 }
 
+/// What a compile's evaluation of a source's spec text gives
+/// ([`evaluate_spec_at_build`]).
+pub(crate) enum BuildEvaluation {
+    /// An integer range, held by its bounds.
+    Range(IntRangeBounds),
+    /// The values, listed.
+    Values(Vec<Value>),
+}
+
+/// The source `spec_text` evaluated in `kernel` as a traversal opening
+/// it would evaluate it, for a compile to find out whether it fails
+/// (comprehension_forms.md §10.7.7): an integer range by its bounds
+/// alone ([`evaluate_spec_int_range`]), as the traversal holds it, so a
+/// range of any length is never listed, and any other text by its
+/// values ([`evaluate_spec_bound`]). A range whose bounds do not
+/// evaluate fails the listing the same way, before it lists a value, so
+/// its error is [`evaluate_spec_bound`]'s.
+pub(crate) fn evaluate_spec_at_build(
+    spec_text: &str,
+    kernel: &dyn Lookup,
+) -> Result<BuildEvaluation, SpecError> {
+    let kernels = BoundKernels::new();
+    if spec_text.contains("..")
+        && let Ok(Some(range)) = evaluate_spec_int_range(spec_text, kernel, &kernels)
+    {
+        return Ok(BuildEvaluation::Range(range));
+    }
+    evaluate_spec_bound(spec_text, kernel, &kernels).map(BuildEvaluation::Values)
+}
+
 /// [`try_eval_range`]'s reading of the range operator: the evaluated
 /// operands, or `None` when `text` has no top-level `..`.
 fn range_operands(text: &str, env: &Env<'_>) -> Result<Option<RangeOperands>, SpecError> {

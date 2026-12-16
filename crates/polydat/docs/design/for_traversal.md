@@ -738,8 +738,27 @@ body would be a separate position at every call.
    `const name := streamer("<payload>")`, resolving derivations against
    the producers bound before them. The parent compiles without the
    bodies' wires.
-3. **Element typing.** Each clause source is typed per §3.3.
-4. **Body compilation.** The body compiles to a child program exactly as
+3. **Source evaluation.** Every source the build can evaluate is
+   evaluated once, here: a literal, a range, and a generator that reads
+   no name or reads only `const`s whose values are known when the
+   program is built ([Comprehension Forms](comprehension_forms.md)
+   §10.7.0, §10.7.7). A source that reads no name is then traversed as
+   what it evaluated to. A source whose evaluation fails is the
+   compile's error, in the words the traversal would have used, under
+   the statement's head: `for p in to_i64(18446744073709551615) { … }`
+   is refused with ``"`for p in to_i64(18446744073709551615)` at line 2,
+   col 1: for_each clause 'p in to_i64(18446744073709551615)':
+   'to_i64(18446744073709551615)' could not be computed at build:
+   to_i64: value 18446744073709551615 exceeds i64::MAX …"``. The same
+   holds for the source of a producer, a `fold`, a tile's `@for` at any
+   depth, a derivation, and a comprehension in a module body or a `for`
+   body, each under its own head. An integer range is evaluated by its
+   bounds, never listed, so a range of any length costs its bounds. A
+   source that reads a wire, an input, an extern, or an earlier
+   element is evaluated when the traversal opens, as before, and fails
+   there.
+4. **Element typing.** Each clause source is typed per §3.3.
+5. **Body compilation.** The body compiles to a child program exactly as
    a module body does, from a child file that declares an implicit
    `cycle` input, one `IterationExtern` per element, one cascade
    extern per outer wire the body or the comprehension references and
@@ -748,7 +767,7 @@ body would be a separate position at every call.
    `cycle`. This happens once, at parent compile time, on the
    interpreter; the child program is stored on the parent program keyed
    by the `for` statement's lexical position, per §5.1.
-5. **Body source.** Beside the interpreter's program the parent keeps the
+6. **Body source.** Beside the interpreter's program the parent keeps the
    body as it lowered it (`BodySource` in `polydat-core/src/dsl/traversal.rs`): the
    child file, its source text, and the compiler settings the parent
    used, which are the source directory, the library paths, strictness,
@@ -934,7 +953,9 @@ initialization, and each activation bound from it is initialized. It does not re
 write the kernel that opened it except through the cells it attaches.
 
 **Opening cost.** Opening a traversal evaluates every source of its
-comprehension, so every source error surfaces at open, but it holds the
+comprehension, so every source error the build could not find (§4, step
+3) surfaces at open; a source that reads no name was evaluated when the
+program was built and is held as its values or its range. Opening holds the
 tuples by position rather than as a list (`runtime::evaluate_indexed`).
 Each activation computes its own tuple from its position, so `len`,
 `seek`, and `activation(i)` cost the same at any index. A node with a

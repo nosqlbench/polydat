@@ -52,7 +52,18 @@ fn accepted(ast: &Comprehension) -> Result<Validated, ValidationError> {
     let flat = polydat::iteration::comprehension::flatten::flatten_static_sources(
         ast,
         &polydat::kernel::interp::NoScope::new(),
-    );
+    )
+    .map_err(|e| ValidationError::SourceFailed {
+        name: match &e {
+            polydat::iteration::comprehension::eval_source::EvalError::EvalFailed {
+                var, ..
+            } => var.clone(),
+            polydat::iteration::comprehension::eval_source::EvalError::NeedsContext => {
+                String::new()
+            }
+        },
+        message: e.to_string(),
+    })?;
     validate(&flat, Mode::Permissive)
 }
 
@@ -175,10 +186,12 @@ fn compare(ast: &Comprehension, scope: &polydat::kernel::PolydatKernel) -> Compa
     // §5): a tree the validator accepts still validates once the
     // optimizer has rewritten it, and no traversal of it refuses it at
     // its strategy (V4).
+    // `accepted` flattened the shape, so it flattens here.
     let flat = polydat::iteration::comprehension::flatten::flatten_static_sources(
         ast,
         &polydat::kernel::interp::NoScope::new(),
-    );
+    )
+    .unwrap_or_else(|e| panic!("{ast:?} was accepted and does not flatten: {e}"));
     // V3 (§5): a stream supplies no name and a traversal the names of
     // its scope. A shape that reads a name the stream does not bind is
     // refused by the stream compile in either mode.

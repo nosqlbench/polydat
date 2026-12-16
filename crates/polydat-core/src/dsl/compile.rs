@@ -2656,6 +2656,29 @@ impl DeferredBound {
     }
 }
 
+/// The scope a compile evaluates a comprehension's sources in
+/// ([`Compiler::source_scope`]): the constants of the compiler's scope
+/// whose values are known when the program is built, each its folded
+/// value, and nothing else.
+pub(super) struct BuildScope<'a> {
+    compiler: &'a Compiler,
+}
+
+impl crate::kernel::interp::Lookup for BuildScope<'_> {
+    fn lookup_declared(&self, name: &str) -> Option<crate::derive_support::DeclaredValue> {
+        let expr = self.compiler.const_exprs.get(name)?;
+        let value = self.compiler.constant_value(expr)?;
+        Some(crate::derive_support::DeclaredValue::new(
+            value,
+            crate::ast::PortType::Dyn,
+        ))
+    }
+
+    fn ledger(&self) -> &std::sync::Arc<crate::kernel::CompileLedger> {
+        &self.compiler.ledger
+    }
+}
+
 impl Compiler {
     /// The comprehension validation mode of this compile
     /// (comprehension_forms.md §5.8): a strict compile refuses a
@@ -2866,11 +2889,15 @@ impl Compiler {
         Ok(())
     }
 
-    /// The scope a context-free source evaluates in during this
-    /// compile (comprehension_forms.md §10.7.0): no name resolves, and
-    /// what has to compile is charged to the program tree's ledger.
-    pub(super) fn source_scope(&self) -> crate::kernel::interp::NoScope {
-        crate::kernel::interp::NoScope::charged_to(self.ledger.clone())
+    /// The scope a comprehension's sources evaluate in during this
+    /// compile (comprehension_forms.md §10.7.0): a `const` of this scope
+    /// whose value is known when the program is built resolves to that
+    /// value ([`Self::constant_value`]), no other name resolves, and
+    /// what has to compile is charged to the program tree's ledger. A
+    /// source that reads no name, or only such constants, is evaluated
+    /// in it at compile (`comprehension::flatten`).
+    pub(super) fn source_scope(&self) -> BuildScope<'_> {
+        BuildScope { compiler: self }
     }
 
     /// The build context a node factory receives at this point of the
@@ -4687,13 +4714,19 @@ fn compile_file_with<K: Built>(
         &file.statements,
         &super::traversal::body_declared(&file.statements, &[]),
     );
+    // A producer's source is evaluated in the scope of this file's
+    // constants, as a traversal's is; the assembly sets them again from
+    // the canonical file.
+    compiler.const_exprs = scope_consts(&file.statements);
+    let mut events = Vec::new();
     let (parent_file, for_stmts, producers) = super::traversal::strip_for_forms(
         file,
         compiler.validation_mode(),
         &compiler.source_scope(),
-        &mut compiler.pending_events,
+        &mut events,
     )
     .map_err(KernelError::Source)?;
+    compiler.pending_events.append(&mut events);
     compiler.producers_seen = producers.clone();
     // The projection wires the `for` forms read are outputs of the
     // parent, which the statements lifted out of it no longer show.

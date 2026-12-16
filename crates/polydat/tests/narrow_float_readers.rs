@@ -463,7 +463,8 @@ fn scope_read(
     let flat = polydat::iteration::comprehension::flatten::flatten_static_sources(
         &ast,
         &polydat::kernel::interp::NoScope::new(),
-    );
+    )
+    .expect("a literal source flattens");
     polydat::iteration::comprehension::validate::validate(
         &flat,
         polydat::iteration::comprehension::validate::Mode::Permissive,

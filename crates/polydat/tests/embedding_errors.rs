@@ -25,14 +25,14 @@ fn scope() -> polydat::kernel::PolydatKernel {
     compile_interpreter("const unrelated := 1\n", &CompileOptions::default()).expect("compiles")
 }
 
-/// The refusal of opening `src`'s traversals, which compiles.
-fn traverse_failure(src: &str) -> String {
-    let mut kernel = polydat::dsl::compile(src, &CompileOptions::default()).expect("compiles");
-    kernel
-        .traverse_all()
-        .err()
-        .expect("the clause cannot be evaluated")
-        .to_string()
+/// The refusal of compiling `src`, whose traversal's source reads no
+/// name and fails, so the build refuses it (comprehension_forms.md
+/// §10.7.7).
+fn build_failure(src: &str) -> String {
+    match polydat::dsl::compile(src, &CompileOptions::default()) {
+        Ok(_) => panic!("the build accepts a source that cannot be evaluated:\n{src}"),
+        Err(e) => e.to_string(),
+    }
 }
 
 #[test]
@@ -141,11 +141,11 @@ fn a_source_whose_build_value_fails_reports_it_and_no_list_hint() {
 
 /// The same failure in a program's `for` clause reads as the
 /// expression's error, under the clause, with no "parse error" and no
-/// list hint.
+/// list hint, and the build reports it.
 #[test]
 fn a_for_clause_whose_build_value_fails_names_it() {
     let src = "input cycle: u64\nfor p in to_i64(18446744073709551615) {\n    v := u64_add(cycle, 1)\n}\n";
-    let err = traverse_failure(src);
+    let err = build_failure(src);
     assert_eq!(
         err,
         format!(
@@ -238,14 +238,14 @@ mod datasets {
     }
 
     /// A comprehension source over a dataset that is not there reports
-    /// the same error, with no list hint.
+    /// the same error, with no list hint, and the build reports it.
     #[test]
     fn a_source_over_a_missing_dataset_reports_it_and_no_list_hint() {
         let src = "matching_profiles('nope', '')";
         let err = evaluate_spec(src, &scope()).unwrap_err();
         assert_missing_dataset(&err, src, "a `dataset_group_open` with no declared output");
         let program = "input cycle: u64\nfor p in matching_profiles('nope', '') {\n    v := u64_add(cycle, 1)\n}\n";
-        let err = traverse_failure(program);
+        let err = build_failure(program);
         let head = "`for p in matching_profiles('nope', '')` at line 2, col 1: for_each clause \
                     'p in matching_profiles('nope', '')': 'matching_profiles('nope', '')' could \
                     not be computed at build: dataset_group_open: failed to resolve 'nope': ";

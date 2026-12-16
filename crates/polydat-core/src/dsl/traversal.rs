@@ -18,7 +18,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::ast::PortType;
+use crate::iteration::comprehension::eval_source::EvalError;
 use crate::iteration::comprehension::flatten::flatten_static_sources;
+use crate::iteration::comprehension::runtime::RuntimeError;
 use crate::iteration::comprehension::source::{LiteralValue, Source};
 use crate::iteration::comprehension::{
     Comprehension, Mode as ValidationMode, StreamerValue, Validated, ValidationWarning,
@@ -389,7 +391,11 @@ pub(super) fn warning_events(
 ///
 /// The comprehension comes back as the [`Validated`] the validation
 /// produced, which is what an evaluator takes (§9.6); the warnings are
-/// its report's.
+/// its report's. Its sources the compile can evaluate, those that read
+/// no name or only names `scope` resolves, are evaluated here
+/// ([`flatten_static_sources`]), and one that fails is the error, as
+/// the traversal would report it (`RuntimeError::SourceEval`), under
+/// the statement's head (§10.7.7).
 pub fn resolve_source_with(
     source: &ForSource,
     producers: &[Producer],
@@ -451,17 +457,31 @@ pub fn resolve_source_with(
                 .map_err(|e| at(&e))?
         }
     };
-    // Context-free sources are flattened first (comprehension_forms.md
-    // §10.7.0): a generator that references no name is evaluated here,
-    // charged to the program tree, and traversed as a literal.
-    let comprehension = flatten_static_sources(&comprehension, scope);
     // A named generator whose arguments resolve here and which refuses
-    // them is the compile's error (comprehension_forms.md §3.1.3).
+    // them is the compile's error, in the generator's words
+    // (comprehension_forms.md §3.1.3).
     if let Some((_, message)) =
         crate::iteration::comprehension::flatten::first_refused_generator(&comprehension, scope)
     {
         return Err(at(&message));
     }
+    // The sources the compile can evaluate are evaluated here, charged to
+    // the program tree (comprehension_forms.md §10.7.0, §10.7.7): one
+    // that references no name is traversed as what it evaluated to, and
+    // one that fails is the compile's error, as the traversal would
+    // report it.
+    let comprehension = flatten_static_sources(&comprehension, scope).map_err(|e| match e {
+        EvalError::EvalFailed {
+            var,
+            source,
+            message,
+        } => at(&RuntimeError::SourceEval {
+            var,
+            source,
+            message,
+        }),
+        other => at(&other),
+    })?;
     // Validation is a stage of the compile (comprehension_forms.md §5):
     // a comprehension that violates a V-axiom is refused at the
     // statement that names it, whether written inline or derived.

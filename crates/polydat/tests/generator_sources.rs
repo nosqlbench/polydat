@@ -115,7 +115,8 @@ fn traverse_and_stream(ast: &Comprehension) -> Vec<Row> {
     // its context-free sources flattened, then validated
     // (comprehension_forms.md §9.6, §10.7.7).
     let valid = polydat::iteration::comprehension::validate(
-        &polydat::iteration::comprehension::flatten::flatten_static_sources(ast, &scope),
+        &polydat::iteration::comprehension::flatten::flatten_static_sources(ast, &scope)
+            .unwrap_or_else(|e| panic!("{ast:?}: {e}")),
         polydat::iteration::comprehension::Mode::Permissive,
     )
     .unwrap_or_else(|e| panic!("{ast:?}: {e}"));
@@ -147,6 +148,7 @@ fn traverse_and_stream(ast: &Comprehension) -> Vec<Row> {
             ast,
             &polydat::kernel::interp::NoScope::new(),
         )
+        .unwrap_or_else(|e| panic!("{ast:?}: {e}"))
         .metadata()
         .cardinality
     {

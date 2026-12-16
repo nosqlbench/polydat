@@ -62,7 +62,8 @@ impl CompiledComprehension {
     /// the error. Context-free sources are flattened first
     /// (§10.7.0): a generator that references no name is evaluated
     /// here, in the empty scope, and validated as the literal of its
-    /// values.
+    /// values, and one whose evaluation fails is
+    /// `ValidationError::SourceFailed`, naming its clause.
     ///
     /// The comprehension is compiled with no enclosing scope, so a name
     /// it reads and does not bind is resolved nowhere, which is
@@ -94,7 +95,20 @@ impl CompiledComprehension {
         mode: Mode,
         in_scope: &dyn Fn(&str) -> bool,
     ) -> Result<(Self, ValidationReport), ValidationError> {
-        let ast = flatten_static_sources(ast, &NoScope::new());
+        let ast = flatten_static_sources(ast, &NoScope::new()).map_err(|e| match &e {
+            crate::iteration::comprehension::eval_source::EvalError::EvalFailed { var, .. } => {
+                ValidationError::SourceFailed {
+                    name: var.clone(),
+                    message: e.to_string(),
+                }
+            }
+            crate::iteration::comprehension::eval_source::EvalError::NeedsContext => {
+                ValidationError::SourceFailed {
+                    name: String::new(),
+                    message: e.to_string(),
+                }
+            }
+        })?;
         // Resolved nowhere: neither bound nor a name a traversal of it in
         // the enclosing scope would capture.
         check_names(&ast, Surface::Traversal(in_scope))?;
@@ -261,13 +275,15 @@ fn first_unbound_predicate(
     }
 }
 
-/// The first context-free generator the flatten could not evaluate,
+/// The first context-free generator the flatten left to a traversal,
 /// with the evaluator's message. After [`flatten_static_sources`] in
-/// the empty scope, a context-free generator that is still a call with
-/// no cardinality hint is one whose evaluation failed: an empty result
-/// carries a hint of 0 and a non-literal result its count. Nothing
-/// later evaluates it on the scope-less surfaces, so it is evaluated
-/// once more here for its message, and refused.
+/// the empty scope, which returns the failure of a source that fails, a
+/// context-free generator that is still a call with no cardinality hint
+/// is one the flatten could not judge (a function the evaluator does
+/// not have, an expression that does not fold): an empty result carries
+/// a hint of 0 and a non-literal result its count. Nothing later
+/// evaluates it on the scope-less surfaces, so it is evaluated once more
+/// here for its message, and refused.
 fn first_failed_static(ast: &Comprehension) -> Option<(String, String)> {
     use crate::iteration::comprehension::eval_source::EvalContext;
     use crate::iteration::comprehension::source::Source;

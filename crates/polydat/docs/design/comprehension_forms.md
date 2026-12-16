@@ -3835,6 +3835,19 @@ evaluated*. For statically-evaluable sources that is compile time;
 for context-required sources it is strategy-invocation time inside
 the runtime evaluator.
 
+**When a source is computed.** What the build can know, it refuses at
+build. A compile evaluates once every source it can evaluate: a
+statically evaluable source, and a context-required generator whose
+names are all `const`s of the scope whose values are known when the
+program is built (the constant-fold equivalent of `Static`). A source
+whose evaluation fails is the compile's error (§10.7.7), on every
+engine and provenance mode, for every form that builds a
+comprehension: a `for` statement, a producer, a derivation, a `fold`
+source, a tile's `@for` at any depth, and a comprehension in a module
+body or a `for` body. A source that reads a wire, an input, an extern,
+or an earlier axis is computed when the traversal opens, and fails
+there.
+
 A statically-evaluable source whose evaluator returns
 `NeedsContext` is a polydat bug, not a workload-author error.
 A context-required source whose evaluator fails because
@@ -4158,20 +4171,44 @@ Two cases keep the call:
   expression with a count of `0`, so the traversal's empty-clause
   policy decides, not a literal with nothing in it.
 
-A context-free call the compile cannot evaluate (a node call the
-const evaluator does not fold; a tile binds such a call through its
-kernel) is left to the traversal, whose error it is if that cannot
-evaluate it either. A named generator (§3.1.3) is the exception: its
-values depend on its arguments alone, so a context-free call of one
-that refuses its arguments, alone or nested in another source call,
-fails at every evaluation, and the `for` lowering reports the refusal
-as the compile error of its statement
-(`flatten::first_refused_generator`). The scope-less compile
-(`CompiledComprehension::from_ast`) refuses every context-free call
-that fails, named generator or not, with `SourceFailed`. A
-context-required call is untouched: its
-cardinality is `Unbounded` until the traversal evaluates it in the scope that
-binds its names, exactly as §10.7.0 describes.
+An integer range whose bounds are expressions (`0..(n + 0)`,
+`0..to_i64(5)`) is evaluated by its bounds alone, as the traversal holds
+it, and its clause becomes the `IntRange` of them, which binds the
+values and the type the literal of them would; a range with a value past
+`i64::MAX` keeps its expression and gains its count. No range is listed
+at compile, so a range of any length costs its bounds.
+
+A context-free call whose evaluation fails is the compile's error, in
+the words the traversal would have reported it with, a
+`RuntimeError::SourceEval` under the head of the form that builds the
+comprehension: `for p in to_i64(18446744073709551615) { … }` is refused
+with ``"`for p in to_i64(18446744073709551615)` at line 2, col 1:
+for_each clause 'p in to_i64(18446744073709551615)':
+'to_i64(18446744073709551615)' could not be computed at build: …"``, and
+so are a failing range bound (`0..to_i64(18446744073709551615)`), a
+failing list element (`[1, to_i64(18446744073709551615)]`), and a source
+over a dataset that is not there (`matching_profiles('nope', '')`), each
+with the evaluation's own class (expression_engine.md §6). A generator
+whose names are all `const`s known when the program is built is
+evaluated the same way and refused the same way when it fails; when it
+evaluates, it is kept as written, since the traversal types it by the
+wires it reads, and evaluated again when the traversal opens.
+
+A context-free call the compile cannot judge is left to the traversal,
+whose error it is if that cannot evaluate it either: an expression that
+compiles and does not fold (`EmbeddingError::LifecycleMismatch`), a call
+of a function the compile's evaluator does not have, such as a function
+the program defines, which a tile binds through its kernel
+(`EmbeddingError::UnknownNode`), and a placeholder it cannot resolve. A
+named generator (§3.1.3) that refuses its arguments, alone or nested in
+another source call, is reported in the generator's own words as the
+compile error of its statement (`flatten::first_refused_generator`). The
+scope-less compile (`CompiledComprehension::from_ast`) refuses every
+context-free call that fails, named generator or not, with
+`SourceFailed`. A call that reads a coordinate, a wire, an input or an
+extern is untouched: its cardinality is `Unbounded` until the traversal
+evaluates it in the scope that binds its names, exactly as §10.7.0
+describes.
 
 #### 10.7.8 Strategy invocation contract
 

@@ -1,64 +1,97 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compile-time flattening of context-free sources
-//! (comprehension_forms.md §10.7.0, §10.7.7). Whether a generator
-//! call can be evaluated before traversal is a property of its
-//! expression, not of its name: a call that references no name, and
-//! none that `scope` cannot resolve, is evaluated once here, and its
-//! clause becomes a literal of the values it produced. The values are
-//! then what the runtime binds, computed once instead of on every
+//! Compile-time evaluation of the sources a compile can evaluate
+//! (comprehension_forms.md §10.7.0, §10.7.7). Whether a generator call
+//! can be evaluated before traversal is a property of its expression,
+//! not of its name: a call that references no name is evaluated once
+//! here, and its clause becomes a literal of the values it produced, or,
+//! for an integer range, the range of its evaluated bounds. The values
+//! are then what the runtime binds, computed once instead of on every
 //! activation, and the clause's cardinality is exact, so the V-axioms
 //! that need a bound (V4, V6) fire at compile with the real shape.
 //!
 //! A call whose values are not literal-representable (a partition
 //! list, for one) keeps its call and gains the evaluated count as its
 //! cardinality hint. A call the compile cannot evaluate (a node call
-//! the const evaluator does not fold, one a traversal binds through
-//! its kernel) is kept as well. A call that references a coordinate
-//! the comprehension binds, or a name `scope` does not resolve, is
-//! left for the traversal, where the runtime's scope binds those
-//! names.
+//! the const evaluator does not fold, or a function of the program the
+//! evaluator does not have, which a tile binds through its kernel) is
+//! kept as well. A call that references a coordinate the comprehension
+//! binds, or a name `scope` does not resolve, is left for the
+//! traversal, where the runtime's scope binds those names.
 //!
-//! A named generator's values depend on its arguments alone, so a
-//! context-free call of one that refuses its arguments fails at every
-//! evaluation. [`first_refused_generator`] finds such a call for the
-//! compile to report as its error (comprehension_forms.md §3.1.3).
+//! A call that reads only names `scope` resolves (the constants a
+//! compile knows) is evaluated here too, to be refused if it fails, and
+//! is kept as written: the traversal evaluates it again in the scope it
+//! opens in, which types it by the wires it reads.
+//!
+//! A source the compile evaluates whose evaluation fails, by its value
+//! (`to_i64(18446744073709551615)`, a dataset that is not there) or by
+//! its form (a step of zero), fails the same way at every traversal, so
+//! [`flatten_static_sources`] returns that failure for the compile to
+//! report. A named generator's values depend on its arguments alone, so
+//! a call of one that refuses its arguments fails at every evaluation
+//! too; [`first_refused_generator`] finds such a call, for the compile
+//! to report in the generator's own words (comprehension_forms.md
+//! §3.1.3).
+//!
+//! An integer range is evaluated by its bounds alone, as the traversal
+//! holds it (`eval::evaluate_spec_int_range`), so a range of any length
+//! costs its bounds here and is never listed.
 
 use std::collections::BTreeSet;
 
 use crate::ast::Value;
+use crate::dsl::compile::EmbeddingError;
 use crate::iteration::comprehension::ast::Comprehension;
-use crate::iteration::comprehension::eval_source::{EvalContext, SourceEval};
-use crate::iteration::comprehension::source::{LiteralValue, Source};
+use crate::iteration::comprehension::eval::{
+    BuildEvaluation, IntRangeBounds, SpecError, evaluate_spec_at_build, spec_error,
+};
+use crate::iteration::comprehension::eval_source::EvalError;
+use crate::iteration::comprehension::source::{LiteralValue, Source, int_range_len};
 use crate::kernel::interp::Lookup;
 
-/// Flatten the context-free sources of `ast` against `scope`. Every
-/// clause the compile cannot evaluate is kept as written, so this
-/// never fails: the traversal evaluates what is left.
-pub fn flatten_static_sources(ast: &Comprehension, scope: &dyn Lookup) -> Comprehension {
+/// Flatten the context-free sources of `ast` against `scope`, and
+/// evaluate those that read only names `scope` resolves. Every clause
+/// the compile cannot evaluate is kept as written, for the traversal to
+/// evaluate.
+///
+/// # Errors
+///
+/// [`EvalError::EvalFailed`] for the first source, in clause order,
+/// that the compile evaluates and that fails. Its `message` is the one
+/// the traversal reports for it (`RuntimeError::SourceEval`), so the
+/// compile refuses it in the traversal's words.
+pub fn flatten_static_sources(
+    ast: &Comprehension,
+    scope: &dyn Lookup,
+) -> Result<Comprehension, EvalError> {
     let bound: BTreeSet<String> = ast.coordinate_names().into_iter().collect();
     flatten_node(ast, scope, &bound)
 }
 
-fn flatten_node(c: &Comprehension, scope: &dyn Lookup, bound: &BTreeSet<String>) -> Comprehension {
-    match c {
+fn flatten_node(
+    c: &Comprehension,
+    scope: &dyn Lookup,
+    bound: &BTreeSet<String>,
+) -> Result<Comprehension, EvalError> {
+    Ok(match c {
         Comprehension::Clause { name, source } => Comprehension::Clause {
             name: name.clone(),
-            source: flatten_source(name, source, scope, bound),
+            source: flatten_source(name, source, scope, bound)?,
         },
         Comprehension::Cartesian { children } => Comprehension::Cartesian {
-            children: flatten_all(children, scope, bound),
+            children: flatten_all(children, scope, bound)?,
         },
         Comprehension::Zip { children, mode } => Comprehension::Zip {
-            children: flatten_all(children, scope, bound),
+            children: flatten_all(children, scope, bound)?,
             mode: *mode,
         },
         Comprehension::Union { children } => Comprehension::Union {
-            children: flatten_all(children, scope, bound),
+            children: flatten_all(children, scope, bound)?,
         },
         Comprehension::Filter { child, predicate } => Comprehension::Filter {
-            child: Box::new(flatten_node(child, scope, bound)),
+            child: Box::new(flatten_node(child, scope, bound)?),
             predicate: predicate.clone(),
         },
         Comprehension::Order {
@@ -67,68 +100,138 @@ fn flatten_node(c: &Comprehension, scope: &dyn Lookup, bound: &BTreeSet<String>)
             truncation,
             seed,
         } => Comprehension::Order {
-            child: Box::new(flatten_node(child, scope, bound)),
+            child: Box::new(flatten_node(child, scope, bound)?),
             strategy: *strategy,
             truncation: *truncation,
             seed: *seed,
         },
-    }
+    })
 }
 
 fn flatten_all(
     children: &[Comprehension],
     scope: &dyn Lookup,
     bound: &BTreeSet<String>,
-) -> Vec<Comprehension> {
+) -> Result<Vec<Comprehension>, EvalError> {
     children
         .iter()
         .map(|c| flatten_node(c, scope, bound))
         .collect()
 }
 
-/// The source as the compile leaves it: a generator whose names are
-/// all resolvable here is evaluated, and everything else is kept.
+/// What the compile's evaluation of a generator's text gave.
+enum Evaluated {
+    /// An integer range, by its bounds.
+    Range(IntRangeBounds),
+    /// The values, listed.
+    Values(Vec<Value>),
+    /// Nothing the compile can judge: the text read None, or the
+    /// compile cannot evaluate it ([`left_to_traversal`]).
+    Unknown,
+}
+
+/// The compile's evaluation of the generator `expr` of the clause
+/// `name` in `scope`: an integer range by its bounds, as the traversal
+/// holds it, and any other text by its values, as the traversal lists
+/// them.
+///
+/// # Errors
+///
+/// [`EvalError::EvalFailed`], with the message the traversal reports,
+/// when the evaluation fails and the failure is not one the compile
+/// leaves to the traversal.
+fn evaluate_at_build(name: &str, expr: &str, scope: &dyn Lookup) -> Result<Evaluated, EvalError> {
+    match evaluate_spec_at_build(expr, scope) {
+        Ok(BuildEvaluation::Range(range)) => Ok(Evaluated::Range(range)),
+        Ok(BuildEvaluation::Values(values)) => Ok(Evaluated::Values(values)),
+        Err(SpecError::ReadsNone { .. }) => Ok(Evaluated::Unknown),
+        Err(SpecError::Expression(error)) if left_to_traversal(&error) => Ok(Evaluated::Unknown),
+        Err(failure) => Err(EvalError::EvalFailed {
+            var: name.to_string(),
+            source: expr.to_string(),
+            message: spec_error(expr, failure).to_string(),
+        }),
+    }
+}
+
+/// Whether `error`, an expression's failure at compile, is one the
+/// compile cannot judge, so the traversal evaluates the source and
+/// reports what it finds: an expression that compiled and does not fold
+/// ([`EmbeddingError::LifecycleMismatch`]), a call of a function the
+/// compile's evaluator does not have, such as a function the program
+/// defines, which a tile binds through its kernel
+/// ([`EmbeddingError::UnknownNode`]), and a placeholder it cannot
+/// resolve ([`EmbeddingError::UnresolvedPlaceholder`]). Every other
+/// failure is of the value or the text, the same at every evaluation.
+fn left_to_traversal(error: &EmbeddingError) -> bool {
+    matches!(
+        error,
+        EmbeddingError::LifecycleMismatch { .. }
+            | EmbeddingError::UnknownNode { .. }
+            | EmbeddingError::UnresolvedPlaceholder { .. }
+    )
+}
+
+/// The source as the compile leaves it: a generator that reads no name
+/// is evaluated and replaced by what it evaluated to, one that reads
+/// only names `scope` resolves is evaluated and kept, and everything
+/// else is kept unevaluated.
 fn flatten_source(
     name: &str,
     source: &Source,
     scope: &dyn Lookup,
     bound: &BTreeSet<String>,
-) -> Source {
+) -> Result<Source, EvalError> {
     let Source::Generator { expr, .. } = source else {
-        return source.clone();
+        return Ok(source.clone());
     };
     if context_required(source, scope, bound) {
-        return source.clone();
+        return Ok(source.clone());
     }
-    let ctx = EvalContext {
-        var_name: name,
-        scope,
-        prefix: &[],
+    let evaluated = evaluate_at_build(name, expr, scope)?;
+    // A source over the scope's names is typed by the wires it reads and
+    // evaluated by the traversal in the scope it opens in; the compile
+    // only refuses one that fails.
+    if !source.names_read().is_empty() {
+        return Ok(source.clone());
+    }
+    let counted = |count: u64| Source::Generator {
+        expr: expr.clone(),
+        cardinality_hint: Some(count),
     };
-    // The compile's evaluator folds const expressions; a traversal's
-    // scope can evaluate more (a node call bound through its kernel,
-    // for one), so a call the compile cannot evaluate is left to it,
-    // and is the traversal's error if it cannot either.
-    let Ok(evaluated) = source.evaluate(Some(&ctx)) else {
-        return source.clone();
-    };
-    let count = evaluated.cardinality;
-    if count == 0 {
+    Ok(match evaluated {
+        Evaluated::Unknown => source.clone(),
         // An empty result is the traversal's empty-clause policy to
         // decide, not a literal with nothing in it.
-        return Source::Generator {
-            expr: expr.clone(),
-            cardinality_hint: Some(0),
-        };
-    }
-    let literals: Option<Vec<LiteralValue>> = evaluated.values.iter().map(literal_of).collect();
-    match literals {
-        Some(values) => Source::Literal { values },
-        None => Source::Generator {
-            expr: expr.clone(),
-            cardinality_hint: Some(count),
-        },
-    }
+        Evaluated::Range(IntRangeBounds { count: 0, .. }) => counted(0),
+        Evaluated::Range(range) => int_range_of(range).unwrap_or_else(|| counted(range.count)),
+        Evaluated::Values(values) if values.is_empty() => counted(0),
+        Evaluated::Values(values) => {
+            let literals: Option<Vec<LiteralValue>> = values.iter().map(literal_of).collect();
+            match literals {
+                Some(literals) => Source::Literal { values: literals },
+                None => counted(values.len() as u64),
+            }
+        }
+    })
+}
+
+/// The [`Source::IntRange`] of the values of `range`, a range of at
+/// least one value: the values the literal of them would be, of the
+/// type it would have, since a range and a literal are both `i64` when a
+/// value is negative and `u64` otherwise. `None` for a range with a
+/// value past `i64::MAX`, which no `IntRange` holds.
+fn int_range_of(range: IntRangeBounds) -> Option<Source> {
+    let IntRangeBounds {
+        start, step, count, ..
+    } = range;
+    let last = i64::try_from(i128::from(start) + i128::from(count - 1) * i128::from(step)).ok()?;
+    let hi = last.checked_add(step.signum())?;
+    (int_range_len(start, hi, step) == count).then_some(Source::IntRange {
+        lo: start,
+        hi,
+        step,
+    })
 }
 
 /// Whether `source` reads a coordinate the comprehension binds or a
@@ -143,9 +246,9 @@ fn context_required(source: &Source, scope: &dyn Lookup, bound: &BTreeSet<String
 /// The first clause of `ast` whose source calls a named generator that
 /// refuses its arguments, with the refusal, when every name the source
 /// references resolves in `scope` (comprehension_forms.md §3.1.3). Such
-/// a call fails wherever it is evaluated, so a compile that flattens
-/// against `scope` reports it as its own error rather than keeping the
-/// call for the traversal. A source that references a coordinate the
+/// a call fails wherever it is evaluated, so a compile reports it as its
+/// own error, in the generator's words, rather than keeping the call for
+/// the traversal. A source that references a coordinate the
 /// comprehension binds, or a name `scope` does not resolve, is checked
 /// when the traversal evaluates it.
 pub fn first_refused_generator(
@@ -209,9 +312,13 @@ mod tests {
         )
     }
 
+    fn flatten(ast: &Comprehension) -> Comprehension {
+        flatten_static_sources(ast, &NoScope::new()).expect("the sources evaluate")
+    }
+
     #[test]
     fn a_context_free_generator_becomes_a_literal_of_its_values() {
-        let out = flatten_static_sources(&generator("k", "fib(6)"), &NoScope::new());
+        let out = flatten(&generator("k", "fib(6)"));
         let Comprehension::Clause {
             source: Source::Literal { values },
             ..
@@ -238,7 +345,7 @@ mod tests {
         // at traversal.
         let ast =
             Comprehension::cartesian(vec![generator("k", "fib(3)"), generator("j", "pow2({k})")]);
-        let out = flatten_static_sources(&ast, &NoScope::new());
+        let out = flatten(&ast);
         let Comprehension::Cartesian { children } = &out else {
             panic!("{out:?}");
         };
@@ -257,7 +364,7 @@ mod tests {
             } if expr == "pow2({k})"
         ));
         // A name the scope does not resolve: context-required.
-        let out = flatten_static_sources(&generator("k", "pow2(n)"), &NoScope::new());
+        let out = flatten(&generator("k", "pow2(n)"));
         assert!(matches!(
             out,
             Comprehension::Clause {
@@ -272,8 +379,7 @@ mod tests {
 
     #[test]
     fn values_without_a_literal_form_keep_the_call_and_gain_the_count() {
-        let out =
-            flatten_static_sources(&generator("p", "partitions(\"*/4\", 100)"), &NoScope::new());
+        let out = flatten(&generator("p", "partitions(\"*/4\", 100)"));
         assert!(
             matches!(
                 out,
@@ -289,17 +395,89 @@ mod tests {
         );
     }
 
+    /// A context-free source that fails is the flatten's error, with the
+    /// clause, the source and the evaluator's message, as the traversal
+    /// reports it; one the compile cannot evaluate, a function it does
+    /// not have, is left to the traversal.
     #[test]
-    fn a_call_the_compile_cannot_evaluate_is_left_to_the_traversal() {
-        let out = flatten_static_sources(&generator("k", "fib(-1)"), &NoScope::new());
-        assert_eq!(out, generator("k", "fib(-1)"));
+    fn a_failing_source_is_an_error_and_an_unknown_call_is_left_to_the_traversal() {
+        let failed =
+            |expr: &str| match flatten_static_sources(&generator("k", expr), &NoScope::new()) {
+                Err(EvalError::EvalFailed {
+                    var,
+                    source,
+                    message,
+                }) => (var, source, message),
+                other => panic!("expected the failure of `{expr}`, got {other:?}"),
+            };
+        let (var, source, message) = failed("to_i64(18446744073709551615)");
+        assert_eq!(
+            (var.as_str(), source.as_str()),
+            ("k", "to_i64(18446744073709551615)")
+        );
+        assert!(
+            message.starts_with(
+                "'to_i64(18446744073709551615)' could not be computed at build: to_i64: value \
+                 18446744073709551615 exceeds i64::MAX"
+            ),
+            "{message}"
+        );
+        let (_, _, message) = failed("0..to_i64(18446744073709551615)");
+        assert!(
+            message.contains("could not be computed at build"),
+            "{message}"
+        );
+        let (_, _, message) = failed("[1, to_i64(18446744073709551615)]");
+        assert!(
+            message.contains("could not be computed at build"),
+            "{message}"
+        );
+        let (_, _, message) = failed("fib(-1)");
+        assert!(message.contains("fib.n"), "{message}");
+        let kept = generator("k", "no_such_function(1)");
+        assert_eq!(flatten(&kept), kept);
+    }
+
+    /// A range is evaluated by its bounds: one of any length is the
+    /// range of them, never a list of its values, with the type a
+    /// literal of its values would have.
+    #[test]
+    fn a_computed_range_is_held_by_its_bounds() {
+        let range = |expr: &str| match flatten(&generator("k", expr)) {
+            Comprehension::Clause { source, .. } => source,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            range("0..(100000000000000 + 0)"),
+            Source::IntRange {
+                lo: 0,
+                hi: 100_000_000_000_000,
+                step: 1
+            }
+        );
+        assert_eq!(
+            range("-5..=(10 + 0) step 5"),
+            Source::IntRange {
+                lo: -5,
+                hi: 11,
+                step: 5
+            }
+        );
+        // Past `i64::MAX`: no `IntRange` holds it, and it keeps its count.
+        assert_eq!(
+            range("0..(18446744073709551615 + 0)"),
+            Source::Generator {
+                expr: "0..(18446744073709551615 + 0)".into(),
+                cardinality_hint: Some(u64::MAX),
+            }
+        );
     }
 
     /// A generator value above `i64::MAX` keeps its value as an
     /// unsigned literal, so the clause is a literal like any other.
     #[test]
     fn a_value_above_i64_max_flattens_to_an_unsigned_literal() {
-        let out = flatten_static_sources(&generator("k", "pow2(64)"), &NoScope::new());
+        let out = flatten(&generator("k", "pow2(64)"));
         let Comprehension::Clause {
             source: Source::Literal { values },
             ..
@@ -322,8 +500,7 @@ mod tests {
             generator("a", "fib(3)"),
             generator("b", "binomial(70)"),
         ]);
-        let flat = flatten_static_sources(&ast, &scope);
-        let (name, message) = first_refused_generator(&flat, &scope).unwrap();
+        let (name, message) = first_refused_generator(&ast, &scope).unwrap();
         assert_eq!(name, "b");
         assert!(
             message.starts_with("binomial(70): term C(70, "),
