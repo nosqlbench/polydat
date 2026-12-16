@@ -23,10 +23,11 @@ use crate::iteration::comprehension::flatten::flatten_static_sources;
 use crate::iteration::comprehension::runtime::RuntimeError;
 use crate::iteration::comprehension::source::{LiteralValue, Source};
 use crate::iteration::comprehension::{
-    Comprehension, Mode as ValidationMode, StreamerValue, Validated, ValidationWarning,
+    Comprehension, Mode as ValidationMode, StreamerValue, Validated, ValidationError,
+    ValidationWarning,
 };
-use crate::kernel::PolydatProgram;
 use crate::kernel::interp::{Lookup, NoScope};
+use crate::kernel::{BuildWarning, PolydatProgram};
 
 use super::ast::{
     Arg, Binding, BindingAuthor, BindingModifier, CallExpr, Expr, ExternPort, ForSource,
@@ -99,6 +100,13 @@ pub struct BodySource {
     /// their values here, and every later program takes them from here
     /// and runs none of the steps (engines.md §3.1).
     pub(crate) folds: Arc<crate::kernel::FoldRecord>,
+    /// Where the warnings of the build its programs raise are written,
+    /// for a body the compiler wrote as text (a tile's projection body, a
+    /// `fold`'s body, a function applied), whose own lines and columns
+    /// are the text's and not the program's
+    /// ([`WarningSite`](super::compile::WarningSite)); `None` for a `for`
+    /// body, whose statements keep the program's positions.
+    pub(crate) warning_site: Option<super::compile::WarningSite>,
 }
 
 impl BodySource {
@@ -187,6 +195,7 @@ impl BodySource {
         ledger: Arc<crate::kernel::CompileLedger>,
         resources: crate::resource::ResourceScope,
         folds: Arc<crate::kernel::FoldRecord>,
+        warning_site: Option<super::compile::WarningSite>,
     ) -> Self {
         BodySource {
             file,
@@ -203,6 +212,7 @@ impl BodySource {
             ledger,
             resources,
             folds,
+            warning_site,
         }
     }
 
@@ -250,6 +260,7 @@ impl BodySource {
             ledger,
             resources,
             folds: crate::kernel::FoldRecord::new(),
+            warning_site: None,
         })
     }
 }
@@ -309,7 +320,7 @@ pub fn strip_for_forms(
     file: &PolydatFile,
     mode: ValidationMode,
     scope: &dyn Lookup,
-    events: &mut Vec<super::events::CompileEvent>,
+    warnings: &mut Vec<BuildWarning>,
 ) -> Result<(PolydatFile, Vec<ForStmt>, Vec<Producer>), String> {
     let mut parent = Vec::with_capacity(file.statements.len());
     let mut fors = Vec::new();
@@ -321,9 +332,8 @@ pub fn strip_for_forms(
                 let Expr::For(source) = &b.value else {
                     unreachable!()
                 };
-                let (comprehension, warnings) =
-                    resolve_source_with(source, &producers, mode, scope)?;
-                events.extend(warning_events(source, &warnings));
+                let (comprehension, found) = resolve_source_with(source, &producers, mode, scope)?;
+                warnings.extend(found);
                 let name = b.targets.join(",");
                 let value = StreamerValue::in_scope(
                     source.to_text(),
@@ -368,40 +378,31 @@ pub fn resolve_source(source: &ForSource, producers: &[Producer]) -> Result<Comp
     .map(|(c, _)| c.into_tree())
 }
 
-/// The compile events for the validator's warnings on `source`, each
-/// placed at the statement that names the comprehension.
-pub(super) fn warning_events(
-    source: &ForSource,
-    warnings: &[ValidationWarning],
-) -> Vec<super::events::CompileEvent> {
-    warnings
-        .iter()
-        .map(|w| super::events::CompileEvent::ComprehensionWarning {
-            source: source.to_text(),
-            line: source.span.line,
-            col: source.span.col,
-            warning: w.to_string(),
-        })
-        .collect()
-}
-
 /// [`resolve_source`] under a validation mode (comprehension_forms.md
 /// §5.8): a strict compile refuses a degenerate composition, a
-/// permissive one returns it as a warning for the compile event log.
+/// permissive one returns it as a warning of the build, for the ledger
+/// and the compile event log.
 ///
 /// The comprehension comes back as the [`Validated`] the validation
-/// produced, which is what an evaluator takes (§9.6); the warnings are
-/// its report's. Its sources the compile can evaluate, those that read
-/// no name or only names `scope` resolves, are evaluated here
-/// ([`flatten_static_sources`]), and one that fails is the error, as
-/// the traversal would report it (`RuntimeError::SourceEval`), under
-/// the statement's head (§10.7.7).
+/// produced, which is what an evaluator takes (§9.6), with the build's
+/// warnings on it, each placed at the statement that names it: the
+/// validation report's, and an integer fold that wraps in a source the
+/// build evaluates (polydat_grammar.md §6.2, [`WrappingFold`]), which
+/// a strict compile refuses too. A clause the build counts as empty says
+/// why when it can: a range's start and end, its step when that walks
+/// away from the end, and a bound that wrapped. Its sources the compile
+/// can evaluate, those that read no name or only names `scope`
+/// resolves, are evaluated here ([`flatten_static_sources`]), and one
+/// that fails is the error, as the traversal would report it
+/// (`RuntimeError::SourceEval`), under the statement's head (§10.7.7).
+///
+/// [`WrappingFold`]: crate::kernel::WrappingFold
 pub fn resolve_source_with(
     source: &ForSource,
     producers: &[Producer],
     mode: ValidationMode,
     scope: &dyn Lookup,
-) -> Result<(Validated, Vec<ValidationWarning>), String> {
+) -> Result<(Validated, Vec<BuildWarning>), String> {
     let find = |name: &str| -> Result<Comprehension, String> {
         producers
             .iter()
@@ -470,6 +471,10 @@ pub fn resolve_source_with(
     // that references no name is traversed as what it evaluated to, and
     // one that fails is the compile's error, as the traversal would
     // report it.
+    // The integer folds of the sources the build evaluates, read from
+    // the sources as written, before evaluation replaces them.
+    let wraps = super::wrap::source_wraps(&comprehension, scope, &source.span.to_string());
+    let written = comprehension.clone();
     let comprehension = flatten_static_sources(&comprehension, scope).map_err(|e| match e {
         EvalError::EvalFailed {
             var,
@@ -485,10 +490,118 @@ pub fn resolve_source_with(
     // Validation is a stage of the compile (comprehension_forms.md §5):
     // a comprehension that violates a V-axiom is refused at the
     // statement that names it, whether written inline or derived.
+    // Validated permissively, so each warning can be told with what the
+    // build knows of it before a strict compile refuses the first.
     let validated =
-        crate::iteration::comprehension::validate(&comprehension, mode).map_err(|e| at(&e))?;
-    let warnings = validated.warnings().to_vec();
-    Ok((validated, warnings))
+        crate::iteration::comprehension::validate(&comprehension, ValidationMode::Permissive)
+            .map_err(|e| at(&e))?;
+    let warnings: Vec<ValidationWarning> = validated
+        .warnings()
+        .iter()
+        .map(|w| explain_empty(w.clone(), &written, &wraps, scope))
+        .collect();
+    // A fold is the warning of the statement that writes its source: an
+    // inline comprehension's. A producer's is its binding's, which
+    // reported it where it is written, and a statement over the producer
+    // only reads it, as the reason its source is empty.
+    let inline = matches!(source.kind, ForSourceKind::Comprehension(_));
+    let folds = || wraps.iter().flat_map(|w| w.folds()).filter(move |_| inline);
+    if mode == ValidationMode::Strict {
+        if let Some(first) = warnings.first() {
+            return Err(at(&ValidationError::StrictWarning(first.clone())));
+        }
+        if let Some(fold) = folds().next() {
+            return Err(at(&format!("strict mode: {fold}")));
+        }
+    }
+    let mut out: Vec<BuildWarning> = warnings
+        .into_iter()
+        .map(|warning| BuildWarning::Comprehension {
+            source: source.to_text(),
+            line: source.span.line,
+            col: source.span.col,
+            warning,
+        })
+        .collect();
+    out.extend(folds().cloned().map(BuildWarning::WrappingFold));
+    Ok((validated, out))
+}
+
+/// `warning` with the reason a clause the build evaluated is empty, when
+/// it is an [`ValidationWarning::EmptySource`] that has none yet: for a
+/// range the build computed, its start and end as evaluated, its step
+/// when that walks away from the end, and each bound that wrapped
+/// (`wraps`); for any other source the build evaluated, that it
+/// evaluated to no values. `written` is the comprehension as written,
+/// whose clause names the source; `scope` evaluates its operands.
+fn explain_empty(
+    warning: ValidationWarning,
+    written: &Comprehension,
+    wraps: &[super::wrap::ClauseWraps],
+    scope: &dyn Lookup,
+) -> ValidationWarning {
+    let ValidationWarning::EmptySource {
+        var,
+        source,
+        reason: None,
+    } = warning
+    else {
+        return warning;
+    };
+    let mut reason = None;
+    if let Some(Source::Generator { expr, .. }) = clause_source(written, &var) {
+        let int = |v: &crate::ast::Value| match v {
+            crate::ast::Value::U64(n) => Some(i128::from(*n)),
+            crate::ast::Value::I64(n) => Some(i128::from(*n)),
+            _ => None,
+        };
+        reason = Some("it evaluated to no values when the program was built".to_string());
+        if let Some(range) = crate::iteration::comprehension::eval::range_at_build(expr, scope)
+            && let (Some(start), Some(end)) = (int(&range.start), int(&range.end))
+        {
+            let step = match &range.step {
+                Some(v) => int(v),
+                None => Some(1),
+            };
+            if let Some(step) = step {
+                let mut why = crate::iteration::comprehension::validate::empty_range_reason(
+                    start,
+                    end,
+                    step,
+                    range.inclusive,
+                );
+                if let Some(because) = wraps
+                    .iter()
+                    .find(|w| w.var == var)
+                    .and_then(|w| w.because())
+                {
+                    why.push_str(", because ");
+                    why.push_str(&because);
+                }
+                reason = Some(why);
+            }
+        }
+    }
+    ValidationWarning::EmptySource {
+        var,
+        source,
+        reason,
+    }
+}
+
+/// The source of the clause `var` binds in `c`, as written.
+fn clause_source<'a>(c: &'a Comprehension, var: &str) -> Option<&'a Source> {
+    match c {
+        Comprehension::Clause { name, source } => (name == var).then_some(source),
+        Comprehension::Cartesian { children }
+        | Comprehension::Zip { children, .. }
+        | Comprehension::Union { children } => {
+            children.iter().find_map(|child| clause_source(child, var))
+        }
+        Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
+            clause_source(child, var)
+        }
+    }
 }
 
 /// Type each element name of a comprehension from its source, per

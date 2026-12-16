@@ -362,7 +362,7 @@ fn write_unresolved(f: &mut std::fmt::Formatter<'_>, reads: &[NameRead]) -> std:
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 /// Non-blocking warning for degenerate-but-defined compositions
 /// (comprehension_forms.md §5.8).
 pub enum ValidationWarning {
@@ -406,6 +406,12 @@ pub enum ValidationWarning {
         var: String,
         /// The source's canonical text, when it has one.
         source: Option<String>,
+        /// Why it is empty, when the validation or the build can say:
+        /// an integer range's start and end, and its step when that
+        /// walks away from the end (`it starts at 5, which is not below
+        /// its end 5`), and, for a range the build computed, a bound
+        /// that wrapped. `None` for a source it cannot say it of.
+        reason: Option<String>,
     },
 
     /// Singleton variant of a combinator: `zip([c], _)`,
@@ -437,16 +443,20 @@ impl std::fmt::Display for ValidationWarning {
                 f,
                 "`{combinator}` over one child is that child; the wrapper adds nothing"
             ),
-            Self::EmptySource { var, source } => match source {
-                Some(text) => write!(
-                    f,
-                    "`{var} in {text}` has no values; every composition it takes part in dispenses nothing"
-                ),
-                None => write!(
-                    f,
-                    "`{var}` has no values; every composition it takes part in dispenses nothing"
-                ),
-            },
+            Self::EmptySource {
+                var,
+                source,
+                reason,
+            } => {
+                match source {
+                    Some(text) => write!(f, "`{var} in {text}` has no values")?,
+                    None => write!(f, "`{var}` has no values")?,
+                }
+                if let Some(reason) = reason {
+                    write!(f, ": {reason}")?;
+                }
+                write!(f, "; every composition it takes part in dispenses nothing")
+            }
         }
     }
 }
@@ -749,6 +759,29 @@ fn visit(c: &Comprehension, report: &mut ValidationReport) -> Result<(), Validat
     }
 }
 
+/// Why the integer range from `start` to `end` by `step`, closed when
+/// `inclusive`, holds no value: its start is not short of its end in
+/// the step's direction (comprehension_forms.md §3.1.2). A step other
+/// than 1 is named, with the direction it walks, since a step that runs
+/// away from the end is what empties a range whose start is before its
+/// end.
+pub(crate) fn empty_range_reason(start: i128, end: i128, step: i128, inclusive: bool) -> String {
+    let side = match (step > 0, inclusive) {
+        (true, false) => "not below",
+        (true, true) => "past",
+        (false, false) => "not above",
+        (false, true) => "below",
+    };
+    let mut reason = format!("it starts at {start}, which is {side} its end {end}");
+    if step != 1 {
+        let direction = if step > 0 { "up" } else { "down" };
+        reason.push_str(&format!(
+            ", and its step of {step} walks {direction}, away from it"
+        ));
+    }
+    reason
+}
+
 fn visit_clause(
     name: &str,
     source: &Source,
@@ -763,9 +796,19 @@ fn visit_clause(
         source.cardinality(),
         crate::iteration::comprehension::CardinalityClass::Bounded(0)
     ) {
+        let reason = match source {
+            Source::IntRange { lo, hi, step } => Some(empty_range_reason(
+                i128::from(*lo),
+                i128::from(*hi),
+                i128::from(*step),
+                false,
+            )),
+            _ => None,
+        };
         report.warnings.push(ValidationWarning::EmptySource {
             var: name.to_string(),
             source: source.to_text(),
+            reason,
         });
     }
     // V8, on the interval a continuous source draws from: an end that
@@ -1292,6 +1335,45 @@ mod tests {
                 assert_eq!(var, "x");
             }
             other => panic!("expected the empty source to be the strict error, got {other:?}"),
+        }
+    }
+
+    /// An empty integer range says why it is empty: its start and end,
+    /// and a step other than 1 with the direction it walks; a literal
+    /// list says nothing more than that it is empty.
+    #[test]
+    fn an_empty_range_says_why() {
+        let reason = |lo, hi, step| {
+            let c = Comprehension::clause("x", Source::IntRange { lo, hi, step });
+            match validate(&c, Mode::Permissive).unwrap().warnings() {
+                [ValidationWarning::EmptySource { reason, .. }] => reason.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            reason(5, 5, 1).as_deref(),
+            Some("it starts at 5, which is not below its end 5")
+        );
+        assert_eq!(
+            reason(10, 0, 3).as_deref(),
+            Some(
+                "it starts at 10, which is not below its end 0, and its step of 3 walks up, away from it"
+            )
+        );
+        assert_eq!(
+            reason(0, 10, -1).as_deref(),
+            Some(
+                "it starts at 0, which is not above its end 10, and its step of -1 walks down, \
+                 away from it"
+            )
+        );
+        let empty = clause("x", &[]);
+        match validate(&empty, Mode::Permissive).unwrap().warnings() {
+            [w @ ValidationWarning::EmptySource { reason: None, .. }] => assert_eq!(
+                w.to_string(),
+                "`x in []` has no values; every composition it takes part in dispenses nothing"
+            ),
+            other => panic!("{other:?}"),
         }
     }
 

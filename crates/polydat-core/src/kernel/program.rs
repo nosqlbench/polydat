@@ -182,12 +182,15 @@ enum AuditFinding {
 /// left on the interpreter because the cone could not be built
 /// ([`ConeFallback`], engines.md §2.1), and every module of a source or
 /// library directory that hid a standard-library module of the same
-/// name ([`ModuleShadow`], module_system.md §2).
+/// name ([`ModuleShadow`], module_system.md §2), and every warning of
+/// the build ([`BuildWarning`](super::BuildWarning)): a degenerate comprehension, such as a
+/// clause whose source is empty, and an integer fold that wraps.
 #[derive(Debug, Default)]
 pub struct CompileLedger {
     programs: std::sync::atomic::AtomicU64,
     cone_fallbacks: std::sync::Mutex<Vec<ConeFallback>>,
     module_shadows: std::sync::Mutex<Vec<ModuleShadow>>,
+    build_warnings: std::sync::Mutex<Vec<super::BuildWarning>>,
 }
 
 /// A module a call resolved from a file in the program's source
@@ -313,6 +316,31 @@ impl CompileLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !shadows.contains(&shadow) {
             shadows.push(shadow);
+        }
+    }
+
+    /// The warnings of the build so far ([`BuildWarning`](super::BuildWarning)), in the order
+    /// the compile found them, each once for the place it is written,
+    /// across every program of the tree: what `polydat check` prints. A
+    /// strict compile refuses each instead, so a strict tree records
+    /// none.
+    pub fn build_warnings(&self) -> Vec<super::BuildWarning> {
+        self.build_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Record one warning of the build; one already recorded, by another
+    /// program of the tree or another engine's compile of the same one,
+    /// is not recorded again.
+    pub(crate) fn record_build_warning(&self, warning: super::BuildWarning) {
+        let mut warnings = self
+            .build_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
         }
     }
 }

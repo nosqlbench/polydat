@@ -703,7 +703,13 @@ pub struct CompileOptions {
     /// binding; every binding when empty.
     pub keep_outputs: Vec<String>,
     /// Whether to enforce strict validation, `pragma strict` at the
-    /// program's top scope included.
+    /// program's top scope included. A strict compile also refuses each
+    /// warning of the build
+    /// ([`BuildWarning`](crate::kernel::BuildWarning)) where a lax one
+    /// records it: a degenerate comprehension (comprehension_forms.md
+    /// §5.8) and an integer fold that wraps (polydat_grammar.md §6.2),
+    /// in the program, its `for` bodies and the module bodies it
+    /// inlines.
     pub strict: bool,
     /// The diagnostic context label, such as a file name. `None` keeps
     /// the default: the compiler's own label for a program, and a scope
@@ -797,6 +803,14 @@ pub struct CompileOptions {
     /// names are inputs the host writes. The builder sets it from the
     /// parent it was given; no host sets it.
     pub(crate) enclosing: Option<std::sync::Arc<super::enclosing::EnclosingScope>>,
+    /// Whether the compile only evaluates an expression for another
+    /// compile ([`eval_const_expr_for`], [`eval_bound_expr_for`]): the
+    /// program is the expression's, built to read its value, so the
+    /// integer folds that wrap in it are not reported here; the compile
+    /// that asked reports those it folds itself (polydat_grammar.md
+    /// §6.2), and a wrap at a traversal's evaluation is run-time
+    /// arithmetic, which wraps silently.
+    pub(crate) evaluation: bool,
 }
 
 impl CompileOptions {
@@ -1147,7 +1161,8 @@ fn eval_const_expr_uncached(
 ) -> Result<crate::ast::Value, EmbeddingError> {
     let wrapped = format!("\nout := {source}");
     let source_owned = source.to_string();
-    let options = CompileOptions::default().ledger(ledger.clone());
+    let mut options = CompileOptions::default().ledger(ledger.clone());
+    options.evaluation = true;
     // Constant-folding inside `compile` invokes node `eval`
     // for inputs-free DAGs, so any node that panics on bad data
     // (e.g. `handle_of(&Value::None)` after a failed
@@ -1521,7 +1536,8 @@ fn build_bound_expr(
         })
     });
     ast.statements.splice(0..0, declarations);
-    let options = CompileOptions::default().ledger(ledger.clone());
+    let mut options = CompileOptions::default().ledger(ledger.clone());
+    options.evaluation = true;
     let kernel = compile_interpreter_ast(&ast, &text, &options)
         .map_err(|e| classify_compile_error(&bound.text, e))?;
     if externs.is_empty() {
@@ -2498,6 +2514,19 @@ pub(super) struct Compiler {
     /// a module inlined, an output declared), merged into the log after
     /// the parent assembles.
     pub(super) pending_events: Vec<super::events::CompileEvent>,
+    /// The warnings of the build raised while lowering
+    /// ([`BuildWarning`](crate::kernel::BuildWarning)): a degenerate
+    /// comprehension (comprehension_forms.md §5.8) and an integer fold
+    /// that wraps (polydat_grammar.md §6.2). Each is recorded on the
+    /// ledger and, as its event, in the compile event log, when the
+    /// parent assembles (`flush_pending`).
+    pub(super) pending_warnings: Vec<crate::kernel::BuildWarning>,
+    /// Whether this compile only evaluates an expression for another
+    /// ([`CompileOptions::evaluation`]): it reports no wrapping fold.
+    pub(super) evaluation: bool,
+    /// Where the warnings of a body the compiler wrote as text are
+    /// written ([`WarningSite`]); `None` for a program and a `for` body.
+    pub(super) warning_site: Option<WarningSite>,
     /// The compile ledger of the tree being compiled: the root's, handed
     /// to every body compiler and to the assembler of every program.
     pub(super) ledger: std::sync::Arc<crate::kernel::CompileLedger>,
@@ -2940,6 +2969,9 @@ impl Compiler {
             projection_reads: std::collections::BTreeSet::new(),
             projection_uses: Vec::new(),
             pending_events: Vec::new(),
+            pending_warnings: Vec::new(),
+            evaluation: false,
+            warning_site: None,
             ledger: crate::kernel::CompileLedger::new(),
             folds: crate::kernel::FoldRecord::once(),
             template: false,
@@ -3648,9 +3680,7 @@ impl Compiler {
         producers: &[super::traversal::Producer],
         type_of: &dyn Fn(&str) -> Option<crate::ast::PortType>,
     ) -> Result<Vec<super::traversal::Traversal>, String> {
-        use super::traversal::{
-            Traversal, child_file, element_types, resolve_source_with, warning_events,
-        };
+        use super::traversal::{Traversal, child_file, element_types, resolve_source_with};
         let mut out = Vec::with_capacity(for_stmts.len());
         for f in for_stmts {
             let (comprehension, warnings) = resolve_source_with(
@@ -3659,8 +3689,7 @@ impl Compiler {
                 self.validation_mode(),
                 &self.source_scope(),
             )?;
-            self.pending_events
-                .extend(warning_events(&f.source, &warnings));
+            self.pending_warnings.extend(warnings);
             // A projection the scope has no wire for is refused, before
             // V3 could read it as None.
             self.check_source_projections(
@@ -3751,6 +3780,8 @@ impl Compiler {
             // definitions included, wherever it compiles.
             child_compiler.module_cache = self.module_cache.clone();
             child_compiler.nested = true;
+            child_compiler.evaluation = self.evaluation;
+            child_compiler.warning_site = self.warning_site.clone();
             // The body's program is one of the tree's.
             child_compiler.ledger = self.ledger.clone();
             child_compiler.resources = self.resources.clone();
@@ -3803,6 +3834,8 @@ impl Compiler {
                 })?;
             self.pending_events
                 .append(&mut child_compiler.pending_events);
+            self.pending_warnings
+                .append(&mut child_compiler.pending_warnings);
             let body = super::traversal::BodySource {
                 file: child,
                 source_text: child_compiler.source_text.clone(),
@@ -3818,6 +3851,7 @@ impl Compiler {
                 ledger: self.ledger.clone(),
                 resources: self.resources.clone(),
                 folds: child_compiler.folds.clone(),
+                warning_site: self.warning_site.clone(),
             };
             // A state constant the body's tuple values fix is set in each
             // activation's slots when it is initialized; the program is
@@ -3851,11 +3885,16 @@ impl Compiler {
     /// this source's record of the body at that place, so the body is
     /// folded once however many times, and for however many engines,
     /// the program around it is built (engines.md §3.1).
+    ///
+    /// `warning_site` is where the warnings of the build its programs
+    /// raise are written ([`WarningSite`]); a body lowered inside another
+    /// such body keeps the outer one's.
     pub(super) fn body_source_for(
         &self,
         source: &str,
         context_label: &str,
         place: &str,
+        warning_site: WarningSite,
     ) -> Result<super::traversal::BodySource, String> {
         let file = super::lexer::lex(source).and_then(super::parser::parse)?;
         let pragmas = self.pragmas.nested(&file.statements);
@@ -3873,6 +3912,7 @@ impl Compiler {
             self.ledger.clone(),
             self.resources.clone(),
             self.folds.child(place),
+            Some(self.warning_site.clone().unwrap_or(warning_site)),
         ))
     }
 
@@ -3898,6 +3938,7 @@ impl Compiler {
         compiler.ledger = body.ledger.clone();
         compiler.resources = body.resources.clone();
         compiler.folds = body.folds.clone();
+        compiler.warning_site = body.warning_site.clone();
         compiler.template = true;
         compiler.nested = true;
         compiler.late_ok = true;
@@ -4661,6 +4702,7 @@ impl Prepared {
         compiler.cell_externs = options.cell_externs.clone();
         compiler.enclosing = options.enclosing.clone();
         compiler.infer_coordinates = options.infer_coordinates;
+        compiler.evaluation = options.evaluation;
         compiler.pragmas = pragmas;
         if let Some(ledger) = &options.ledger {
             compiler.ledger = ledger.clone();
@@ -4687,6 +4729,51 @@ impl Prepared {
         };
         (&mut self.compiler, filter)
     }
+}
+
+/// Hand what `compiler` raised while lowering on: each warning of the
+/// build ([`BuildWarning`](crate::kernel::BuildWarning)) is recorded on
+/// the tree's ledger, once for the place it is written, and every event,
+/// each warning's among them, is pushed to `log` when there is one. A
+/// compile with no log keeps its events for the program around it, a
+/// `for` body's for its parent's log.
+///
+/// In a body the compiler wrote as text ([`WarningSite`]), the warnings
+/// of a comprehension source are not recorded, its degenerate
+/// compositions and the folds of its clauses alike: the enclosing
+/// program validated each of the body's sources where it is written,
+/// and reported them there. The body's other folds are placed at the
+/// body's site when they are found (`Compiler::note_wrap`).
+fn flush_pending(compiler: &mut Compiler, log: Option<&mut super::events::CompileEventLog>) {
+    use crate::kernel::{BuildWarning, WrapSite};
+    for warning in std::mem::take(&mut compiler.pending_warnings) {
+        let of_a_source = match &warning {
+            BuildWarning::Comprehension { .. } => true,
+            BuildWarning::WrappingFold(fold) => matches!(fold.site, WrapSite::Clause(_)),
+        };
+        if compiler.warning_site.is_some() && of_a_source {
+            continue;
+        }
+        compiler.ledger.record_build_warning(warning.clone());
+        compiler.pending_events.push(warning.event());
+    }
+    if let Some(log) = log {
+        for e in compiler.pending_events.drain(..) {
+            log.push(e);
+        }
+    }
+}
+
+/// Where the warnings of the build are written for a body the compiler
+/// wrote as text (a tile's projection body, a `fold`'s body, a function
+/// applied), whose lines and columns are the text's: the site in the
+/// program the body belongs to, and where that is written.
+#[derive(Clone, Debug)]
+pub(crate) struct WarningSite {
+    /// The binding or tile the body belongs to.
+    pub(crate) site: crate::kernel::WrapSite,
+    /// Where it is written, with the body it is in.
+    pub(crate) at: String,
 }
 
 /// The one path from a parsed file to a kernel, on every engine: the
@@ -4718,15 +4805,15 @@ fn compile_file_with<K: Built>(
     // constants, as a traversal's is; the assembly sets them again from
     // the canonical file.
     compiler.const_exprs = scope_consts(&file.statements);
-    let mut events = Vec::new();
+    let mut warnings = Vec::new();
     let (parent_file, for_stmts, producers) = super::traversal::strip_for_forms(
         file,
         compiler.validation_mode(),
         &compiler.source_scope(),
-        &mut events,
+        &mut warnings,
     )
     .map_err(KernelError::Source)?;
-    compiler.pending_events.append(&mut events);
+    compiler.pending_warnings.append(&mut warnings);
     compiler.producers_seen = producers.clone();
     // The projection wires the `for` forms read are outputs of the
     // parent, which the statements lifted out of it no longer show.
@@ -4758,11 +4845,7 @@ fn compile_file_with<K: Built>(
             .map_err(KernelError::Source)?;
     }
     // The tiles typed while assembling belong to this program's log.
-    if let Some(log) = log.as_deref_mut() {
-        for e in compiler.pending_events.drain(..) {
-            log.push(e);
-        }
-    }
+    flush_pending(compiler, log.as_deref_mut());
     // A program with a state constant fixed only at initialization is
     // built without initializing it: its kernels set those values before
     // they evaluate any const (polydat_grammar.md §8).
@@ -4799,11 +4882,7 @@ fn compile_file_with<K: Built>(
             producers,
         );
         // Tiles inside the bodies, typed in the child compilers.
-        if let Some(log) = log {
-            for e in compiler.pending_events.drain(..) {
-                log.push(e);
-            }
-        }
+        flush_pending(compiler, log);
     }
     // A cursor whose range is computed from constants gets its range
     // from the values the build folded, on every engine. A bound that

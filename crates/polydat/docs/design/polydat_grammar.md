@@ -728,6 +728,44 @@ toward zero, the remainder taking the dividend's sign, and answer `None`
 for a zero divisor and for `i64::MIN` by `-1`, whose quotient `i64` does
 not hold (none_semantics.md, "Nodes that answer None").
 
+**A fold that wraps is a warning.** The `u64` and `i64` sums,
+differences and products wrap, on every engine, whatever their operands.
+When the build folds one over values it knows when the program is built,
+a literal, a `const`, or an expression of those, and the result wraps,
+the program builds with the wrapped value and the build warns, naming
+where the operation is written, its operands' values where they are not
+what is written, the wrapped result and its type, and either the signed
+form to write, for a `u64` difference below zero, or what the exact
+result is past. The operators `+`, `-`, `*` and unary `-` (§[6.3](#sec-unary)),
+and `sum` and `product`, which take their operands' family as an
+operator does, are reported, in a binding, a `const`, a module body, a
+tile's hole, a `for` body, and a comprehension source the build
+evaluates, a range's bound among them:
+
+```text
+input cycle: u64
+const a := 0
+x := 0 - 5        # warning: binding `x`: `0 - 5` at line 3, col 6 wraps to 18446744073709551611 as u64; write `-5` or `to_i64(0) - 5` for a signed value
+y := a * 2 - 1    # warning: binding `y`: `(a * 2) - 1` at line 4, col 6, which is `0 - 1`, wraps to 18446744073709551615 as u64; write `-1` or `to_i64(a * 2) - 1` for a signed value
+m := 18446744073709551615 + 1    # … wraps to 0 as u64; the sum, 18446744073709551616, is past u64::MAX
+for k in (0 - 5)..10 { v := k }  # warning: clause `k in (0 - 5)..10`: `0 - 5` at line 6, col 1 wraps to …
+```
+
+The warning is on the tree's compile ledger
+(`CompileLedger::build_warnings`, a `BuildWarning::WrappingFold`) and in
+the event log (`CompileEvent::WrappingFold`, at warning level), and the
+binary prints it as it prints a comprehension's warning
+(comprehension_forms.md §5.8). A strict compile (`CompileOptions::strict`,
+`--strict`) refuses the program instead, with the same text after
+`strict mode: `, as it refuses the build's other warnings. An operation
+over a value known only at run time, an input, an extern, a `for`
+element, wraps silently, as it always has, and folds nothing at build.
+The explicit node forms are how a program asks for the wrapping result,
+and are not reported: `u64_sub(0, 5)`, `i64_mul(a, b)`, `sum_u64(…)`
+and `product_i64(…)` are the wrapping operations by name, as the
+checked forms (`checked_sub`, `checked_add`, `checked_mul`) are the
+exact ones that answer `None`.
+
 The bitwise operators (`& | ^`) between two `bool`s are the logic nodes
 `bool_and`, `bool_or` and `bool_xor`, a `bool`. Over a float they
 desugar to the `u64` node, so the float is wired to a `u64` port and the
@@ -791,7 +829,9 @@ decimal value `255` — the projector emits a canonical integer.)
 
 So `-5` is the `i64` `-5`, and `a + -1` over an `i64` `a` is `i64`
 arithmetic. `i64_neg` wraps as `i64_sub` does: the negation of
-`i64::MIN`, which `i64` does not hold, is `i64::MIN`. `cycle + -1` is a
+`i64::MIN`, which `i64` does not hold, is `i64::MIN`, and a build that
+folds it over a value it knows warns as it does for a sum that wraps
+(§[6.2](#sec-arithmetic)). `cycle + -1` is a
 `u64` beside a signed integer, and is refused (§[6.2](#sec-arithmetic));
 write `cycle - 1`. A float's negation flips its sign and nothing else:
 `-0.0` is `-0.0`, the negation of a `0.0` wire is `-0.0`, a NaN's sign

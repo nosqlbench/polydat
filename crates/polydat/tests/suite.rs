@@ -45,6 +45,8 @@ mod bool_operators;
 mod broadcast_cells;
 #[path = "build_refused_sources.rs"]
 mod build_refused_sources;
+#[path = "build_warnings.rs"]
+mod build_warnings;
 #[path = "compile_determinism.rs"]
 mod compile_determinism;
 #[path = "compile_events.rs"]

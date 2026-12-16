@@ -102,8 +102,11 @@ pub enum CompileEvent {
         context: String,
     },
     /// A degenerate composition the comprehension validator warns
-    /// about (comprehension_forms.md §5.8): the comprehension
-    /// compiles and runs; a strict compile refuses it instead.
+    /// about (comprehension_forms.md §5.8), such as a clause whose
+    /// source the build counts and finds empty: the comprehension
+    /// compiles and runs; a strict compile refuses it instead. The
+    /// tree's ledger holds it too
+    /// ([`CompileLedger::build_warnings`](crate::kernel::CompileLedger::build_warnings)).
     ComprehensionWarning {
         /// The comprehension text as written.
         source: String,
@@ -114,6 +117,12 @@ pub enum CompileEvent {
         /// The warning, rendered.
         warning: String,
     },
+    /// An integer operation the build folded over values it knows whose
+    /// result wraps (polydat_grammar.md §6.2): the program builds with
+    /// the wrapped value; a strict compile refuses it instead. The
+    /// tree's ledger holds it too
+    /// ([`CompileLedger::build_warnings`](crate::kernel::CompileLedger::build_warnings)).
+    WrappingFold(crate::kernel::WrappingFold),
     /// Warning during compilation.
     Warning {
         /// The warning text.
@@ -259,12 +268,13 @@ impl CompileEvent {
             } => EventLevel::Advisory,
             CompileEvent::TypeAdapterInserted { .. } => EventLevel::Advisory,
             CompileEvent::TypeWidening { .. } => EventLevel::Advisory,
-            CompileEvent::ComprehensionWarning { .. } => EventLevel::Advisory,
             CompileEvent::PragmaAcknowledged { .. } => EventLevel::Advisory,
             CompileEvent::AssertionInserted { .. } => EventLevel::Advisory,
             CompileEvent::AssertionSkipped { .. } => EventLevel::Advisory,
 
             // Warning: potential issues
+            CompileEvent::ComprehensionWarning { .. } => EventLevel::Warning,
+            CompileEvent::WrappingFold(_) => EventLevel::Warning,
             CompileEvent::ConfigWireCycleWarning { .. } => EventLevel::Warning,
             CompileEvent::Warning { .. } => EventLevel::Warning,
             CompileEvent::ExternWithoutDefault { .. } => EventLevel::Warning,
@@ -349,64 +359,121 @@ impl CompileEventLog {
     /// Format all events as human-readable diagnostic lines.
     /// Each line is prefixed with the severity tag.
     pub fn format(&self) -> String {
-        self.events.iter().map(|e| {
-            let tag = match e.level() {
-                EventLevel::Info => "info",
-                EventLevel::Advisory => "advisory",
-                EventLevel::Warning => "warning",
-            };
-            let msg = match e {
-            CompileEvent::Parsed { statements } =>
-                format!("parsed {statements} statement(s)"),
-            CompileEvent::BindingResolved { name, node_type } =>
-                format!("resolved '{name}' → {node_type}"),
-            CompileEvent::ModuleInlined { name, nodes_added } =>
-                format!("module '{name}' inlined ({nodes_added} nodes)"),
-            CompileEvent::TypeAdapterInserted { from_node, to_node, adapter } =>
-                format!("type adapter {adapter}: {from_node} → {to_node}"),
-            CompileEvent::ConstantFolded { node, value } =>
-                format!("constant folded: {node} → {value}"),
-            CompileEvent::FusionApplied { pattern, nodes_replaced } =>
-                format!("fusion: {pattern} ({nodes_replaced} nodes replaced)"),
-            CompileEvent::OutputDeclared { name } =>
-                format!("output '{name}'"),
-            CompileEvent::CompileLevelSelected { node, level } =>
-                format!("{node} → {level}"),
-            CompileEvent::ConfigWireCycleWarning { node, port } =>
-                format!("config wire '{port}' on '{node}' connected to cycle-time source"),
-            CompileEvent::ComprehensionWarning { source, line, col, warning } =>
-                format!("`for {source}` at line {line}, col {col}: {warning}"),
-            CompileEvent::TypeWidening { from, to, context } =>
-                format!("widening {from} → {to} in {context}"),
-            CompileEvent::Warning { message } =>
-                message.to_string(),
-            CompileEvent::ExternWithoutDefault { name, port_type } =>
-                format!("extern '{name}' ({port_type}) has no default: it is `None` until the host sets it"),
-            CompileEvent::Summary { nodes, outputs, constants_folded } =>
-                format!("{nodes} nodes, {outputs} outputs, {constants_folded} constant(s) folded"),
-            CompileEvent::PragmaAcknowledged { name, line } =>
-                format!("pragma '{name}' acknowledged (line {line})"),
-            CompileEvent::UnknownPragma { name, line } =>
-                format!("unknown pragma '{name}' at line {line}; ignored"),
-            CompileEvent::AssertionInserted { from_node, to_node, kind } =>
-                format!("assertion inserted: {from_node} → {to_node} ({kind})"),
-            CompileEvent::AssertionSkipped { from_node, to_node, reason } =>
-                format!("assertion skipped: {from_node} → {to_node} ({reason})"),
-            CompileEvent::TileHoleTyped { tile, hole, wire_type, declared, expectation, encoder, adapter } =>
-                format!(
-                    "tile '{tile}' hole `{hole}`: wire {wire_type}{} expects {expectation}, encoder {encoder}{}",
-                    declared.as_ref().map(|d| format!(", declared {d},")).unwrap_or_else(|| ",".to_string()),
-                    adapter.as_ref().map(|a| format!(", adapter {a}")).unwrap_or_default()
-                ),
-            CompileEvent::TileCompiled { tile, encoding, statics, static_bytes, holes, branches, projections, .. } =>
-                format!(
-                    "tile '{tile}' ({encoding}): {statics} static run(s), {static_bytes} bytes; {holes} hole(s), {branches} branch(es), {projections} projection(s)"
-                ),
-            CompileEvent::InputConverterInserted { input, to, node, origin, .. } =>
-                format!("input '{input}' ({origin}) takes any value; {node} converts it to {to}"),
-            };
-            format!("polydat[{tag}]: {msg}")
-        }).collect::<Vec<_>>().join("\n")
+        self.events
+            .iter()
+            .map(|e| {
+                let tag = match e.level() {
+                    EventLevel::Info => "info",
+                    EventLevel::Advisory => "advisory",
+                    EventLevel::Warning => "warning",
+                };
+                format!("polydat[{tag}]: {}", e.message())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+impl CompileEvent {
+    /// The event as one readable line, without its severity tag: what
+    /// [`CompileEventLog::format`] writes after the tag, and what the
+    /// binary's `explain` lists under its warnings.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Parsed { statements } => format!("parsed {statements} statement(s)"),
+            Self::BindingResolved { name, node_type } => format!("resolved '{name}' → {node_type}"),
+            Self::ModuleInlined { name, nodes_added } => {
+                format!("module '{name}' inlined ({nodes_added} nodes)")
+            }
+            Self::TypeAdapterInserted {
+                from_node,
+                to_node,
+                adapter,
+            } => format!("type adapter {adapter}: {from_node} → {to_node}"),
+            Self::ConstantFolded { node, value } => format!("constant folded: {node} → {value}"),
+            Self::FusionApplied {
+                pattern,
+                nodes_replaced,
+            } => format!("fusion: {pattern} ({nodes_replaced} nodes replaced)"),
+            Self::OutputDeclared { name } => format!("output '{name}'"),
+            Self::CompileLevelSelected { node, level } => format!("{node} → {level}"),
+            Self::ConfigWireCycleWarning { node, port } => {
+                format!("config wire '{port}' on '{node}' connected to cycle-time source")
+            }
+            Self::ComprehensionWarning {
+                source,
+                line,
+                col,
+                warning,
+            } => format!("`for {source}` at line {line}, col {col}: {warning}"),
+            Self::WrappingFold(fold) => fold.to_string(),
+            Self::TypeWidening { from, to, context } => {
+                format!("widening {from} → {to} in {context}")
+            }
+            Self::Warning { message } => message.to_string(),
+            Self::ExternWithoutDefault { name, port_type } => format!(
+                "extern '{name}' ({port_type}) has no default: it is `None` until the host sets it"
+            ),
+            Self::Summary {
+                nodes,
+                outputs,
+                constants_folded,
+            } => format!("{nodes} nodes, {outputs} outputs, {constants_folded} constant(s) folded"),
+            Self::PragmaAcknowledged { name, line } => {
+                format!("pragma '{name}' acknowledged (line {line})")
+            }
+            Self::UnknownPragma { name, line } => {
+                format!("unknown pragma '{name}' at line {line}; ignored")
+            }
+            Self::AssertionInserted {
+                from_node,
+                to_node,
+                kind,
+            } => format!("assertion inserted: {from_node} → {to_node} ({kind})"),
+            Self::AssertionSkipped {
+                from_node,
+                to_node,
+                reason,
+            } => format!("assertion skipped: {from_node} → {to_node} ({reason})"),
+            Self::TileHoleTyped {
+                tile,
+                hole,
+                wire_type,
+                declared,
+                expectation,
+                encoder,
+                adapter,
+            } => format!(
+                "tile '{tile}' hole `{hole}`: wire {wire_type}{} expects {expectation}, encoder {encoder}{}",
+                declared
+                    .as_ref()
+                    .map(|d| format!(", declared {d},"))
+                    .unwrap_or_else(|| ",".to_string()),
+                adapter
+                    .as_ref()
+                    .map(|a| format!(", adapter {a}"))
+                    .unwrap_or_default()
+            ),
+            Self::TileCompiled {
+                tile,
+                encoding,
+                statics,
+                static_bytes,
+                holes,
+                branches,
+                projections,
+                ..
+            } => format!(
+                "tile '{tile}' ({encoding}): {statics} static run(s), {static_bytes} bytes; {holes} hole(s), {branches} branch(es), {projections} projection(s)"
+            ),
+            Self::InputConverterInserted {
+                input,
+                to,
+                node,
+                origin,
+                ..
+            } => format!("input '{input}' ({origin}) takes any value; {node} converts it to {to}"),
+        }
     }
 }
 

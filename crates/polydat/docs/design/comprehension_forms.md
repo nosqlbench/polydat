@@ -372,7 +372,8 @@ for k in [-1, 18446744073709551615] { … }    # element 'k': the list holds -1 
 `lo..hi..step` or `lo..hi step s`, yields `lo, lo + step, …` while
 the values are short of `hi`, or reach it for `..=`, in the step's
 direction: a negative step walks down (`10..0 step -3` is 10, 7, 4, 1)
-and a step that runs away from the end yields nothing. Its element is
+and a step that runs away from the end yields nothing; a range the build
+counts as empty compiles with a warning that says why (§5.8). Its element is
 `i64` when a value is negative (`-2..1` is −2, −1, 0) and `u64`
 otherwise. A range of float literals is a continuous interval. A step
 of 0 never reaches the end and is refused when the source is parsed,
@@ -1679,10 +1680,18 @@ Two validation modes:
   the location, the degeneracy reason, and a suggested
   alternative if one exists. The comprehension compiles and
   runs. Warnings are reported in the validator's structured
-  output (`from_ast_with`) and, in a compile, as
-  `ComprehensionWarning` events in the compile event log; consumers
-  (workload loader, REPL, tooling) decide
-  whether to print or filter them.
+  output (`from_ast_with`) and, in a compile, for every form that
+  names a comprehension (a `for` statement, a producer and a
+  derivation of one, a `fold` source, a tile's `@for` at the top and
+  nested, a module body and a `for` body), at the statement that
+  names it: on the tree's compile ledger, each once for the place it
+  is written, as `BuildWarning::Comprehension`
+  (`CompileLedger::build_warnings`, which a host reads from
+  `Kernel::ledger`), and as a `ComprehensionWarning` event, at
+  warning level, in the compile event log. The binary prints each on
+  stderr (`warning: …`) for `check`, `run` (unless `-q`) and `viz`,
+  lists it under `explain`'s `== warnings ==`, and counts and lists
+  it in `--stats --report json` (`warnings`, `build_warnings`).
 - **Strict (`polydat::iteration::comprehension::validate::Mode::Strict`).** Promotes
   every `ValidationWarning` to a hard error. Selected by a strict
   compile (`CompileOptions::strict`, the binary's `--strict`) and by
@@ -1698,7 +1707,7 @@ The degenerate-composition catalog:
 | `Lhs` over a 1-axis input | Equivalent to `Shuffle`; two names for one behavior | Use `Shuffle` explicitly |
 | `filter(c, "true")` | The filter keeps every tuple | Remove the `where` |
 | `filter(c, "false")` | Empty dispense sequence | If intentional, use an empty literal source; if not, the predicate is bug-shaped |
-| A clause whose source is provably empty (`x in []`, `x in 5..5`) | It empties every cartesian it takes part in, so the whole traversal dispenses nothing | Usually a typo in the source; fix the source |
+| A clause whose source is provably empty (`x in 5..5`, `x in 10..0 step 3`, a computed range the build evaluates to nothing, `x in (10 + 0)..5`) | It empties every cartesian it takes part in, so the whole traversal dispenses nothing. The warning says why: a range's start and end, its step when that walks away from the end, and, for a computed range, a bound that wrapped (polydat_grammar.md §6.2) | Usually a typo in the source; fix the source |
 | `zip([c], _)` / `cartesian(c)` / `union(c)` | Singleton variant is identity (I1 – I3) | The optimizer's R0 elides these; the warning surfaces the redundancy at the source AST |
 
 Each entry the text form writes compiles with a warning, and a strict
@@ -1709,9 +1718,28 @@ for k in 1..5 order extrema/1 { … }    # strict mode: `Extrema` over a one-axi
 for k in 1..5 order lhs/2 { … }        # strict mode: `Lhs` over a one-axis input is `Shuffle`; say `Shuffle`
 for k in 1..10 where true { … }        # strict mode: the filter is always true; drop it
 for k in 1..10 where false { … }       # strict mode: the filter is always false; the comprehension dispenses nothing
-for k in 5..5 { … }                    # strict mode: `k in 5..5` has no values; every composition it takes part in dispenses nothing
+for k in 5..5 { … }                    # strict mode: `k in 5..5` has no values: it starts at 5, which is not below its end 5; every composition it takes part in dispenses nothing
 for [ for k in 1..4 ] { … }            # strict mode: `union` over one child is that child; the wrapper adds nothing
 ```
+
+A range whose bounds are expressions over no name is evaluated by its
+bounds when the program is built (§10.7.7), so it is counted, and
+warned about, as a literal one is. Its warning gives the bounds as the
+build evaluated them, and names a bound whose integer arithmetic
+wrapped, which is how a range meant to start below zero is usually
+empty: `0 - 5` is the `u64` 18446744073709551611 (polydat_grammar.md
+§6.2). The wrap is a warning of its own beside it:
+
+```text
+for k in (0 - 5)..=(10 + 0) step 5 { v := k }
+# warning: `for k in (0 - 5)..=(10 + 0) step 5` at line 2, col 1: `k in (0 - 5)..=(10 + 0) step 5` has no values: it starts at 18446744073709551611, which is past its end 10, and its step of 5 walks up, away from it, because its start `(0 - 5)` wrapped: `0 - 5` is 18446744073709551611 as u64; every composition it takes part in dispenses nothing
+# warning: clause `k in (0 - 5)..=(10 + 0) step 5`: `0 - 5` at line 2, col 1 wraps to 18446744073709551611 as u64; write `-5` or `to_i64(0) - 5` for a signed value
+```
+
+A strict compile refuses the empty source, as it refuses any entry of
+the catalog, and a source whose emptiness only its traversal finds (an
+extern, a wire) is reported by the traversal's per-clause yields
+(`ClauseYield`), not here.
 
 The empty list is the exception: it has no element to say its
 element's type, so `for k in []` is refused in every mode, as an empty

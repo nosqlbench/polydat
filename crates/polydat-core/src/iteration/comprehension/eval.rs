@@ -1369,6 +1369,61 @@ struct RangeOperands {
     src: String,
 }
 
+/// A range's start, end and step as its source writes them, each
+/// trimmed: `(0 - 5)`, `(10 + 0)`, `5` in `(0 - 5)..=(10 + 0) step 5`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RangeTexts {
+    /// The start.
+    pub(crate) start: String,
+    /// The end.
+    pub(crate) end: String,
+    /// The step, when the range writes one.
+    pub(crate) step: Option<String>,
+}
+
+/// The values of the operands of a range a source the compile evaluates
+/// writes ([`range_at_build`]).
+#[derive(Debug, Clone)]
+pub(crate) struct RangeAtBuild {
+    /// The start's value.
+    pub(crate) start: Value,
+    /// The end's value.
+    pub(crate) end: Value,
+    /// The step's value, when the range writes one.
+    pub(crate) step: Option<Value>,
+    /// Whether the range is closed (`..=`).
+    pub(crate) inclusive: bool,
+}
+
+/// The range `spec_text` writes, its operands evaluated in `kernel` as
+/// a traversal opening it evaluates them: what a compile reads to say
+/// why a range it counted is empty. `None` for text that is no range,
+/// and for one whose operands do not evaluate here.
+pub(crate) fn range_at_build(spec_text: &str, kernel: &dyn Lookup) -> Option<RangeAtBuild> {
+    let kernels = BoundKernels::new();
+    let bound = bind_reading(spec_text, kernel).ok()?;
+    let scope = Layered::new(&bound.operands, kernel);
+    let env = Env {
+        scope: &scope,
+        operands: &bound.operands,
+        kernels: &kernels,
+    };
+    let operands = range_operands(&bound.text, &env).ok()??;
+    Some(RangeAtBuild {
+        start: operands.start,
+        end: operands.end,
+        step: operands.step,
+        inclusive: operands.inclusive,
+    })
+}
+
+/// The start, end and step `text` writes, when it is a range: the
+/// segments [`range_operands`] evaluates.
+pub(crate) fn range_segments_of(text: &str) -> Option<RangeTexts> {
+    let (segments, _) = range_segments(text).ok()??;
+    Some(segments)
+}
+
 /// An integer range a source evaluates to, held by its bounds: `count`
 /// values from `start` by `step`, each an `i64` when `signed` and a
 /// `u64` otherwise, as [`expand_range`] would list them.
@@ -1488,6 +1543,31 @@ pub(crate) fn evaluate_spec_at_build(
 /// [`try_eval_range`]'s reading of the range operator: the evaluated
 /// operands, or `None` when `text` has no top-level `..`.
 fn range_operands(text: &str, env: &Env<'_>) -> Result<Option<RangeOperands>, SpecError> {
+    let Some((written, inclusive)) = range_segments(text)? else {
+        return Ok(None);
+    };
+    let start_val = eval_range_segment(&written.start, "range start", env)?;
+    let end_val = eval_range_segment(&written.end, "range end", env)?;
+    let step_val = match &written.step {
+        Some(s) => Some(eval_range_segment(s, "range step", env)?),
+        None => None,
+    };
+
+    let trimmed = text.trim();
+    let src = with_values(trimmed.to_string(), env);
+    Ok(Some(RangeOperands {
+        start: start_val,
+        end: end_val,
+        step: step_val,
+        inclusive,
+        src,
+    }))
+}
+
+/// The start, end and step `text` writes, each trimmed, and whether the range is closed, or `None` when `text` has no top-level
+/// `..`: the reading [`range_operands`] evaluates. An error for a form
+/// with more than two `..` or with `..=` before the step.
+fn range_segments(text: &str) -> Result<Option<(RangeTexts, bool)>, SpecError> {
     let trimmed = text.trim();
     // ` step s` after the end is the step, as `..s` is.
     let (trimmed, keyword_step) =
@@ -1569,21 +1649,14 @@ fn range_operands(text: &str, env: &Env<'_>) -> Result<Option<RangeOperands>, Sp
         _ => unreachable!(),
     };
 
-    let start_val = eval_range_segment(&start_text, "range start", env)?;
-    let end_val = eval_range_segment(&mid_text, "range end", env)?;
-    let step_val = match step_text {
-        Some(s) => Some(eval_range_segment(&s, "range step", env)?),
-        None => None,
-    };
-
-    let src = with_values(trimmed.to_string(), env);
-    Ok(Some(RangeOperands {
-        start: start_val,
-        end: end_val,
-        step: step_val,
+    Ok(Some((
+        RangeTexts {
+            start: start_text.trim().to_string(),
+            end: mid_text.trim().to_string(),
+            step: step_text.map(|s| s.trim().to_string()),
+        },
         inclusive,
-        src,
-    }))
+    )))
 }
 
 /// One bound or the step of a range, an expression over the source's

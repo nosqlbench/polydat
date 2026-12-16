@@ -965,9 +965,21 @@ impl Compiler {
                     let shown = || super::pprint::pp_expr(value);
                     self.refuse_family(family, &shown, call.span)?;
                     let form = overload.family_form(family);
+                    // `sum` and `product` take the form of their
+                    // operands' family as an operator does, and a fold of
+                    // theirs that wraps is reported as an operator's is.
+                    let wrap_op = match call.func.as_str() {
+                        "sum" => Some(crate::kernel::WrapOp::Sum),
+                        "product" => Some(crate::kernel::WrapOp::Product),
+                        _ => None,
+                    };
+                    let exprs: Vec<&Expr> = operands.iter().map(|(e, _)| *e).collect();
                     let mut wires = Vec::with_capacity(operands.len());
                     for (e, ty) in operands {
                         wires.push(self.family_operand(asm, e, ty, family)?);
+                    }
+                    if let Some(wrap_op) = wrap_op {
+                        self.note_wrap(wrap_op, form, &exprs, call.span)?;
                     }
                     return self.add_builtin(asm, &targets[0], form, wires);
                 }
@@ -1250,6 +1262,19 @@ impl Compiler {
                     BinOpKind::Shl | BinOpKind::Shr => self.compile_binop_operand(asm, rhs)?,
                     _ => self.family_operand(asm, rhs, rhs_type, operand_family)?,
                 };
+                // An integer sum, difference or product the build folds
+                // over values it knows, and that wraps, is reported
+                // (polydat_grammar.md §6.2), after the operations in its
+                // operands.
+                let wrap_op = match op {
+                    BinOpKind::Add => Some(crate::kernel::WrapOp::Add),
+                    BinOpKind::Sub => Some(crate::kernel::WrapOp::Sub),
+                    BinOpKind::Mul => Some(crate::kernel::WrapOp::Mul),
+                    _ => None,
+                };
+                if let Some(wrap_op) = wrap_op {
+                    self.note_wrap(wrap_op, func_name, &[&**lhs, &**rhs], at)?;
+                }
                 self.add_builtin(asm, &targets[0], func_name, vec![lhs_final, rhs_final])?;
             }
             Expr::UnaryNeg(inner, span) => {
@@ -1277,6 +1302,7 @@ impl Compiler {
                         ));
                     };
                     let wire = self.family_operand(asm, inner, ty, family)?;
+                    self.note_wrap(crate::kernel::WrapOp::Neg, "i64_neg", &[&**inner], *span)?;
                     return self.add_builtin(asm, &targets[0], "i64_neg", vec![wire]);
                 }
                 if neg_type(ty) != PortType::F64 {

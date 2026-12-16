@@ -52,6 +52,7 @@ mod api;
 mod api_impl;
 mod assign;
 mod bind;
+mod build_warning;
 pub(crate) mod engines;
 mod fold;
 pub mod intern;
@@ -67,6 +68,7 @@ pub mod subcontext;
 mod widened;
 pub use activation::{Activation, ActivationError, CursorSlice, TraversalStream};
 pub use bind::{bind_under, propagate_inputs};
+pub use build_warning::{BuildWarning, WrapOp, WrapSite, WrappingFold};
 
 pub use access::{Accessor, MemberRef, OutputRef, ReadError};
 pub(crate) use access::{PlannedOutput, ReadPlan, ReadSet, too_many_coordinates, unknown_output};

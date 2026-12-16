@@ -379,7 +379,15 @@ impl Compiler {
         ));
         let label = format!("`{}`, the {param} of `{func}` at {}", fun.text, at);
         let body = self
-            .body_source_for(&src, &label, &format!("{label} ({})", self.anon_counter))
+            .body_source_for(
+                &src,
+                &label,
+                &format!("{label} ({})", self.anon_counter),
+                super::compile::WarningSite {
+                    site: self.wrap_site(),
+                    at: format!("{at}, in `{}`", fun.text),
+                },
+            )
             .map_err(|e| refuse(format!("its body: {e}")))?;
         let program = body
             .program_on(crate::Engine::Interpreter(crate::JitMode::Auto))

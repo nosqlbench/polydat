@@ -723,8 +723,7 @@ impl Compiler {
                             func_name
                         )
                     })?;
-                    self.pending_events
-                        .extend(super::traversal::warning_events(&rewritten, &warnings));
+                    self.pending_warnings.extend(warnings);
                     // V3 (comprehension_forms.md §5) under the module's
                     // pragmas: the module's scope has its inputs, as the
                     // wires the caller passes for them, and its own

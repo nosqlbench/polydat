@@ -46,6 +46,7 @@ pub(crate) mod late;
 mod literal;
 mod modules;
 mod records;
+mod wrap;
 
 pub use compile::{
     CompileOptions, InputVariance, compile, compile_ast, compile_ast_logged, compile_checked,

@@ -700,9 +700,7 @@ impl TileLowering {
                         &compiler.source_scope(),
                     )
                     .map_err(|e| format!("{}: projection: {e}", self.shown))?;
-                    compiler
-                        .pending_events
-                        .extend(super::traversal::warning_events(source, &warnings));
+                    compiler.pending_warnings.extend(warnings);
                     self.check_bounded(&comprehension, &source.to_text())?;
                     self.check_names(compiler, asm, &comprehension, source, None)?;
                     self.check_predicates(&comprehension, &source.to_text())?;
@@ -871,6 +869,10 @@ impl TileLowering {
                             &src,
                             &format!("{} :: projection body", self.shown),
                             &format!("{} projection body {}", self.shown, self.children.len()),
+                            super::compile::WarningSite {
+                                site: crate::kernel::WrapSite::Tile(self.tile_name.clone()),
+                                at: format!("{}, in a projection body", self.span),
+                            },
                         )
                         .map_err(|e| format!("{}: projection body: {e}", self.shown))?;
                     body.program_on(crate::Engine::Interpreter(crate::JitMode::Auto))
@@ -1431,9 +1433,7 @@ impl TileLowering {
             &compiler.source_scope(),
         )
         .map_err(|e| format!("{}: nested projection: {e}", self.shown))?;
-        compiler
-            .pending_events
-            .extend(super::traversal::warning_events(source, &warnings));
+        compiler.pending_warnings.extend(warnings);
         self.check_bounded(&comprehension, &source.to_text())?;
         self.check_names(compiler, asm, &comprehension, source, Some(&*ctx))?;
         self.check_predicates(&comprehension, &source.to_text())?;

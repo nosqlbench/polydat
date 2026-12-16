@@ -186,7 +186,7 @@ embedding host. Each event has a level:
 |---|---|---|
 | Info | `polydat[info]` | A normal step: parsed, bound, folded, sorted. |
 | Advisory | `polydat[advisory]` | An implicit choice the compiler made for the author — an inserted adapter, a widened operand. Worth reviewing for module quality; not a defect. |
-| Warning | `polydat[warning]` | A likely performance or correctness problem, such as a value round-tripped through conversions back to its own type. |
+| Warning | `polydat[warning]` | A likely performance or correctness problem, such as a value round-tripped through conversions back to its own type, a degenerate comprehension such as a clause whose source is empty (`ComprehensionWarning`, comprehension_forms.md §5.8), or an integer fold that wraps (`WrappingFold`, polydat_grammar.md §6.2). The last two are the build's warnings, which the tree's ledger holds too (`CompileLedger::build_warnings`) and a strict compile refuses. |
 
 The advisory level records implicit conversions. Every implicit
 conversion in polydat is silent at runtime by design, because

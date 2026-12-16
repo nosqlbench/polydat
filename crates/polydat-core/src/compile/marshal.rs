@@ -97,6 +97,13 @@ pub(crate) fn encode_slots(v: &Value, ty: PortType, out: &mut [u64]) -> Option<(
 /// The pair was published by a producer whose storage is alive: its
 /// own scratch, an extern's stored value, an interned constant, or a
 /// boundary value alive for the call (axioms S3, S4).
+///
+/// It is kept out of [`decode_slot`], its one caller: inlined there,
+/// its registers are saved and restored on every read, a one-slot
+/// carrier's among them, which is the read a host's pull makes most,
+/// and whether the inliner put it there moved with changes elsewhere in
+/// the crate (performance.md, "The drift guard").
+#[inline(never)]
 pub(crate) unsafe fn decode_pair(ty: PortType, ptr: u64, len: u64) -> Value {
     use crate::ast::SliceArc;
     let (p, n) = (ptr as usize, len as usize);

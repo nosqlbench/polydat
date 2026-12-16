@@ -411,8 +411,7 @@ impl Compiler {
             self.validation_mode(),
             &self.source_scope(),
         )?;
-        self.pending_events
-            .extend(super::traversal::warning_events(&source, &warnings));
+        self.pending_warnings.extend(warnings);
         let type_of =
             |asm: &PolydatAssembler, n: &str| asm.output_type(n).or_else(|| asm.input_type(n));
         let statement = format!("fold(for {}, …)", source.to_text());
@@ -709,7 +708,15 @@ impl Compiler {
         }
         let label = format!("fold at {}", span);
         let body = self
-            .body_source_for(&src, &label, &format!("{label} ({})", self.anon_counter))
+            .body_source_for(
+                &src,
+                &label,
+                &format!("{label} ({})", self.anon_counter),
+                super::compile::WarningSite {
+                    site: self.wrap_site(),
+                    at: format!("{span}, in the fold's body"),
+                },
+            )
             .map_err(|e| refuse(format!("its body: {e}")))?;
         let interpreted = body
             .program_on(crate::Engine::Interpreter(crate::JitMode::Auto))

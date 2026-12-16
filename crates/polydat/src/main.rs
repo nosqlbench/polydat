@@ -32,7 +32,7 @@ use polydat::dsl::transform::{assign_values, declared_wires, parse_assignment};
 use polydat::dsl::{CompileOptions, compile_ast_logged};
 use polydat::iteration::cursor_partition::{Partition, cursor_over_partitions_on};
 use polydat::kernel::activation::Activation;
-use polydat::kernel::{CompileLedger, FoldRecord};
+use polydat::kernel::{BuildWarning, CompileLedger, FoldRecord};
 use polydat::kernel::{PolydatProgram, WireSource, extract_manifest};
 use polydat::library::emit::{self, EmitFormat};
 use polydat::library::support::audit::{self, LogLevel};
@@ -507,6 +507,12 @@ struct Compiled {
     /// channel, a `log_warn` among them, fires once.
     folds: Arc<FoldRecord>,
     events: CompileEventLog,
+    /// The warnings of the build, from the run compile's ledger
+    /// ([`CompileLedger::build_warnings`]): a degenerate comprehension,
+    /// such as a clause whose source is empty, and an integer fold that
+    /// wraps. `check`, `run` and `viz` print them on stderr, `explain`
+    /// under its warnings, and `--stats --report json` lists them.
+    build_warnings: Vec<BuildWarning>,
     audit: Vec<(LogLevel, String)>,
     elapsed: Duration,
 }
@@ -611,12 +617,16 @@ fn compile_options(
 /// Compile the program once, on the run engine. Unless `quiet`, every
 /// standard-library module a module beside the program or under `--lib`
 /// hid ([`ModuleShadow`](polydat::kernel::ModuleShadow)) is a warning on stderr, whether or not the
-/// compile succeeds: the hidden module is often why it fails.
+/// compile succeeds: the hidden module is often why it fails. When
+/// `warnings` is set, so is every warning of the build
+/// ([`BuildWarning`]) the compile recorded, one line each, `warning: `
+/// and its text, whether or not the compile succeeds.
 fn compile_ast(
     ast: &PolydatFile,
     source: &str,
     args: &CompileArgs,
     quiet: bool,
+    warnings: bool,
 ) -> Result<Compiled, String> {
     let engine = args.engines.one()?;
     let folds = FoldRecord::new();
@@ -629,6 +639,12 @@ fn compile_ast(
     if !quiet {
         for shadow in ledger.module_shadows() {
             eprintln!("warning: {shadow}");
+        }
+    }
+    let build_warnings = ledger.build_warnings();
+    if warnings {
+        for warning in &build_warnings {
+            eprintln!("warning: {warning}");
         }
     }
     let kernel = kernel.map_err(|e| e.to_string())?;
@@ -646,6 +662,7 @@ fn compile_ast(
         run_regions,
         folds,
         events,
+        build_warnings,
         audit: take_audit(),
         elapsed,
     })
@@ -964,7 +981,8 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
             ast.statements.push(emit_binding(&selected)?);
         }
     }
-    let mut compiled = compile_ast(&ast, &source, &args.compile, args.quiet || !reports)?;
+    let quiet = args.quiet || !reports;
+    let mut compiled = compile_ast(&ast, &source, &args.compile, quiet, !quiet)?;
 
     if reports && args.events {
         print!("{}", compiled.events.format());
@@ -1600,7 +1618,7 @@ fn check(args: CheckArgs) -> Result<(), String> {
     install_audit(true);
     let source = read_source(&args.compile.file)?;
     let ast = parse_program(&source, &args.compile)?;
-    let mut compiled = compile_ast(&ast, &source, &args.compile, false)?;
+    let mut compiled = compile_ast(&ast, &source, &args.compile, false, true)?;
     let program = describe(&ast, &source, &args.compile, &mut compiled)?;
     let program = &program;
     match args.report {
@@ -1867,6 +1885,11 @@ fn stats_json(program: &PolydatProgram, compiled: &Compiled) -> serde_json::Valu
         "cursors": program.cursor_schemas().len(),
         "events": compiled.events.events().len(),
         "warnings": compiled.events.warnings().len(),
+        "build_warnings": compiled
+            .build_warnings
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -1887,7 +1910,7 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
     // that fails later still explains its front end.
     let tokens = polydat::dsl::lexer::lex(&source)?;
     let ast = parse_program(&source, &args.compile)?;
-    let mut compiled = compile_ast(&ast, &source, &args.compile, false)?;
+    let mut compiled = compile_ast(&ast, &source, &args.compile, false, false)?;
     let program = describe(&ast, &source, &args.compile, &mut compiled)?;
     let program = &program;
     let events = compiled.events.events();
@@ -2386,11 +2409,20 @@ fn explain(args: ExplainArgs) -> Result<(), String> {
         println!();
     }
 
-    let warnings = compiled.events.warnings();
+    // Each warning once, as a line of text: the build's own, an empty
+    // comprehension source and a fold that wraps among them, and the
+    // compile's other warnings (an extern with no default, an unknown
+    // pragma).
+    let mut warnings: Vec<String> = Vec::new();
+    for message in compiled.events.warnings().iter().map(|w| w.message()) {
+        if !warnings.contains(&message) {
+            warnings.push(message);
+        }
+    }
     if !warnings.is_empty() {
         println!("== warnings ==");
         for w in warnings {
-            println!("  {w:?}");
+            println!("  {w}");
         }
     }
     Ok(())
@@ -2478,7 +2510,7 @@ fn viz(args: VizArgs) -> Result<(), String> {
     // flags: read with the same tile defaults, and refused with the same
     // error when it does not compile.
     let ast = parse_program(&source, &args.compile)?;
-    compile_ast(&ast, &source, &args.compile, false)?;
+    compile_ast(&ast, &source, &args.compile, false, true)?;
     let out = match args.format {
         VizFormat::Dot => polydat::viz::ast_to_dot(&ast)?,
         VizFormat::Mermaid => polydat::viz::ast_to_mermaid(&ast)?,
