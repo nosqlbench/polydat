@@ -21,10 +21,14 @@
 //! `u64`, a negated one an `i64` (T-Neg), a float literal an `f64`, a
 //! string a `str`, `true` and `false` a `bool`.
 //!
-//! A list literal `[…]` is a constant typed list ([`ListLiteral`]): a
-//! `vec_f64` when an element is a float, a `vec_i64` of integers, a
-//! `vec_str` of strings, or the list type of the port or slot it
-//! reaches.
+//! A list literal `[…]` of literals is a constant typed list
+//! ([`ListLiteral`]): a `vec_f64` when an element is a float, a
+//! `vec_i64` of integers, a `vec_str` of strings, or the list type of
+//! the port or slot it reaches. One with an element computed per cycle
+//! is no literal: the binding lowers it to the `vec_of_<t>` node over
+//! its elements' wires (`Compiler::computed_list`), and a place that
+//! takes only a constant (a starting value, a constant parameter)
+//! refuses it here.
 
 use crate::ast::{PortType, Value};
 use crate::compile::assembly::{PolydatAssembler, WireRef};
@@ -246,9 +250,10 @@ impl<'a> ListLiteral<'a> {
                 Some(literal) => out.push(literal),
                 None => {
                     return Err(format!(
-                        "{}: a list literal is a constant, and its element `{}` \
-                         is not a literal; build a list of values computed per cycle with a \
-                         node that makes one",
+                        "{}: a list literal here is a constant, fixed when the program is \
+                         built, and its element `{}` is not a literal; a list of values \
+                         computed per cycle is a wire, which a binding, an argument of a \
+                         wire parameter or an operand takes (polydat_grammar.md §2.5)",
                         span,
                         super::pprint::pp_expr(element)
                     ));

@@ -136,6 +136,29 @@ impl<T: 'static> SliceArc<T> {
     }
 }
 
+impl<T: Send + Sync + 'static> SliceArc<T> {
+    /// The elements at positions `lo..hi` as a view of the same
+    /// storage: one atomic increment, no element copied and nothing
+    /// allocated, as a clone is. A sub-list a node answers on the
+    /// interpreter borrows its list so (`vec_slice_<t>`, `vec_tail_<t>`).
+    ///
+    /// # Panics
+    ///
+    /// When `lo > hi` or `hi` is past the end, as indexing a slice does;
+    /// a caller clamps the range to the list first.
+    pub fn slice(&self, lo: usize, hi: usize) -> Self {
+        let _ = &self.as_slice()[lo..hi];
+        Self {
+            _owner: self._owner.clone(),
+            // SAFETY: `lo <= hi <= len`, checked above, so the pointer
+            // stays within, or one past the end of, the storage `_owner`
+            // keeps alive.
+            ptr: unsafe { self.ptr.add(lo) },
+            len: hi - lo,
+        }
+    }
+}
+
 impl<T: Send + Sync + 'static> Clone for SliceArc<T> {
     fn clone(&self) -> Self {
         Self {

@@ -179,8 +179,9 @@ pub enum ValidationError {
         reason: String,
     },
 
-    /// V6 — non-Lex order or Strict/Truncate zip applied to an
-    /// `Unbounded` discrete input.
+    /// V6 — non-Lex order applied to an `Unbounded` discrete input,
+    /// one whose count the build does not know. A zip takes such a
+    /// child in every mode, counting it when the traversal opens.
     V6UnboundedDiscrete {
         /// The operator applied.
         operator: &'static str,
@@ -897,21 +898,13 @@ fn visit_zip(
             .push(ValidationWarning::SingletonCombinator { combinator: "zip" });
     }
 
-    // V6: Strict/Truncate require bounded children, read off each
-    // child's metadata, so a child the optimizer unwraps is judged as
-    // it is judged wrapped.
-    if matches!(mode, ZipMode::Strict | ZipMode::Truncate) {
-        for child in children {
-            let card = child.metadata().cardinality;
-            if matches!(card, CardinalityClass::Unbounded) {
-                return Err(ValidationError::V6UnboundedDiscrete {
-                    operator: "zip",
-                    cardinality: card,
-                });
-            }
-        }
-    }
-
+    // No V6 here: a discrete child whose count the build does not know
+    // (a source over a wire, a placeholder, a generator reading a name)
+    // is a list once the traversal opens, so a Strict or Truncate zip
+    // takes its count then, and a Strict mismatch is the traversal's
+    // `ZipLengthMismatch` (comprehension_forms.md §3.3). A zip's own
+    // count is unknown until then, which an enclosing non-`Lex` order
+    // still refuses (V6, `visit_order`).
     Ok(())
 }
 

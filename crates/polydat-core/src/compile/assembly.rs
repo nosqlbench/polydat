@@ -960,6 +960,47 @@ pub(crate) unsafe fn copy_ref_into(
     entry.ptr_len()
 }
 
+/// The string a producer published as the pair `(ptr, len)`, borrowed
+/// for the call: what a step that copies strings into its own scratch
+/// reads them from (`derive_support::list_of_slot_kit` over `vec_str`).
+///
+/// # Safety
+///
+/// `(ptr, len)` is a pair a step published for a string, UTF-8 bytes
+/// in storage alive for the call (axioms S3, S4).
+#[inline]
+pub(crate) unsafe fn str_of_pair<'a>(ptr: u64, len: u64) -> &'a str {
+    // SAFETY: the caller's contract: the pair names `len` bytes of a
+    // `str` alive for the call.
+    unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+            ptr as usize as *const u8,
+            len as usize,
+        ))
+    }
+}
+
+/// The size in bytes of one element of the list `entry` holds, for a
+/// step that reads a run of a producer's elements from inside its pair
+/// (`derive_support::sub_list_slot_kit`); `None` for an entry that
+/// holds no list.
+pub(crate) fn list_elem_size(entry: &crate::ast::ScratchBuf) -> Option<usize> {
+    use crate::ast::ScratchBuf;
+    Some(match entry {
+        ScratchBuf::F32(_) => std::mem::size_of::<f32>(),
+        ScratchBuf::F64(_) => std::mem::size_of::<f64>(),
+        ScratchBuf::F16(_) => std::mem::size_of::<half::f16>(),
+        ScratchBuf::I8(_) => std::mem::size_of::<i8>(),
+        ScratchBuf::I16(_) => std::mem::size_of::<i16>(),
+        ScratchBuf::I32(_) => std::mem::size_of::<i32>(),
+        ScratchBuf::I64(_) => std::mem::size_of::<i64>(),
+        ScratchBuf::U64(_) => std::mem::size_of::<u64>(),
+        ScratchBuf::Bool(_) => std::mem::size_of::<bool>(),
+        ScratchBuf::VecStr(_) => std::mem::size_of::<std::sync::Arc<str>>(),
+        _ => return None,
+    })
+}
+
 /// The compiled form of `identity`, synthesized by the builder: a slot
 /// copy, for every port color except `Ref2`, which
 /// [`ref_copy_kit`] carries. The node itself is polymorphic over

@@ -508,6 +508,46 @@ as_counts := flags as vec_u64
 wide := v as vec_f64
 ```
 
+### 1.7.3 Lists made and cut per cycle
+
+A list is a value like any other, so a program makes one of values it
+computes and cuts one it reads, each typed by its elements' types and
+its list's lane, never by a conversion:
+
+- **Made** — a list literal with an element computed per cycle,
+  `[n, b + 1, 3]` (polydat_grammar.md §2.5), is the list of its
+  elements' one kind: `vec_bool` of `bool`s, `vec_str` of strings, and
+  of numbers the list of their operator family, `vec_u64`, `vec_i64` or
+  `vec_f64`, each element widened to it as an operator widens its
+  operand. Its node is `vec_of_<t>` for those five lanes; a narrower
+  lane is reached by the list's conversion where a port declares one.
+- **Indexed** — `x[i]` is `vec_at(x, i)` (§6.4 of the grammar), an
+  element of the list's lane read as the lane's wide scalar (`u64`,
+  `i64`, `f64`, `bool` or `str`), and `None` past the end.
+- **Cut** — `x[lo..hi]` is `vec_slice(x, lo, hi)`, `vec_tail(x, n)` the
+  last `n` elements and `vec_last(x)` the last element (`None` for an
+  empty list). A sub-list is of its list's type, `vec_slice` over a
+  `vec_f32` a `vec_f32`, and holds the elements its range has, so it
+  always exists. On the interpreter it is a view of its list's
+  storage, the same `SliceArc` owner with its own range, one atomic
+  increment and no copy; on a compiled engine its step copies the range
+  into storage it keeps, as every `Ref2` producer publishes only its
+  own storage ([Compiled By-Reference Slots](compiled_handles.md) §2).
+
+```polydat compile
+input cycle: u64
+extern xs: vec_f32 = "[1.0, 2.0, 3.0]"
+n := vec_len(xs)
+made := [n, n + 1, 3]
+cut := xs[1..]
+tail := vec_tail(xs, 2)
+newest := vec_last(xs)
+second := xs[1]
+```
+
+`cut` and `tail` are `vec_f32`s, `newest` and `second` are `f64`s, and
+`made` is a `vec_u64`.
+
 ### 1.8 Type-erased — `Ext` / `Handle`
 
 Opaque handles the producer mints and the consumer downcasts;

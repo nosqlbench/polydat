@@ -293,11 +293,10 @@ quote := "she said \"hi\""
 <a id="sec-array-literals"></a>
 ### 2.5 Array literals
 
-`[e_1, …, e_n]` is a constant list, one meaning wherever it is written
-in an expression. Each element is a literal: a number, possibly negated,
-a string, or `true` or `false`; an element that is not one (`[u, 2]`) is
-refused, naming it, since a list literal is a constant. Its type is the
-list of its elements':
+`[e_1, …, e_n]` is a list, one meaning wherever it is written in an
+expression. When each element is a literal (a number, possibly
+negated, a string, or `true` or `false`), the list is a **constant**,
+which the build folds. Its type is the list of its elements':
 
 - `vec_str` when its elements are strings;
 - `vec_bool` when they are `bool`s;
@@ -330,6 +329,55 @@ verdicts := [true, false]
 
 `weights` is a `vec_f64`, `names` a `vec_str` and `counts` a `vec_i64`,
 each a constant the build folds.
+
+**A list of values computed per cycle.** When an element is any other
+expression (a name, a call, an operator, a member, an index), the list
+is computed per cycle: it lowers to the node that makes a list of its
+elements, `vec_of_<t>(e_1, …, e_n)`, over each element's wire, and
+the list is a wire like any other, which a binding, a wire parameter,
+a module's parameter and an operand take. Its type follows the rule of
+a constant list, read over the elements' types: `vec_bool` when every
+element is a `bool`, `vec_str` when every element is a string, and,
+over numbers, the list of their operator family (§[6.2](#sec-arithmetic)),
+as `min` and `+` read them: `vec_f64` beside a float, `vec_i64` when
+one is signed and `i64` holds the others (a constant `u64` among them),
+and `vec_u64` otherwise, each element reaching the node through the
+family's widening (`to_f64`, `to_i64`), which the build folds for a
+literal. A list holds one kind, so `bool`s, strings and numbers do not
+mix, and a `u64` the build does not know beside a signed integer is
+refused as an operator over the two is. An element is one value: a
+list, a record or a JSON value is no element.
+
+A computed list is made into storage of its own node: on a compiled
+engine the step writes the elements into a buffer it keeps, and
+allocates nothing per cycle after its first; on the interpreter it
+allocates the list it hands on. A place that takes only a constant, an
+extern's default, a typed `shared` cell's start or a constant list
+parameter, refuses a computed list, naming its first element that is
+not a literal.
+
+```polydat compile
+input cycle: u64
+extern rates: vec_f64 = [1.0, 1.25, 0.75]
+n := vec_len(rates)
+window := [n, 2]
+mixed := [rates[0], 2]
+truths := [n > 2, true]
+labels := ["n={n}", "b"]
+signed := [to_i64(n), -1]
+p := stability_profile(rates, [n], buckets: 0)
+```
+
+`window` is a `vec_u64` of `n` and `2`, `mixed` a `vec_f64` (the `2`
+widened), `truths` a `vec_bool`, `labels` a `vec_str` and `signed` a
+`vec_i64`; `[n]` is the one scale `stability_profile` takes per cycle.
+
+```text
+w := [n, -1]                    # `[n, (-1)]` is over a u64 and an i64, and no integer type holds every value of both. …
+w := [n, "a"]                   # a list literal holds numbers, strings or bools, one kind
+w := [rates, 1.0]               # an element of a list is a number, a string or a bool, and `rates` is a vec_f64
+extern v: vec_u64 = [n]         # a list literal here is a constant, fixed when the program is built, and its element `n` is not a literal; …
+```
 
 <a id="sec-bool"></a>
 ### 2.6 `true` and `false`
@@ -654,7 +702,9 @@ is bitwise NOT or logical negation by its operand's type
 (§[7.1](#sec-if-block)). The library node each one builds is the
 library's whatever the program names a module: a module called
 `truth`, `bool_and` or `select_u64` does not change what `if`, `&&`,
-`||` or `!` mean.
+`||` or `!` mean. The postfix index and slice (§[6.4](#sec-index)) are
+rewritten by the parser to the calls they spell, `vec_at(x, i)` and
+`vec_slice(x, lo, hi)`, and resolve as those calls written out do.
 
 <a id="sec-precedence"></a>
 ### 6.1 Precedence and associativity
@@ -674,7 +724,8 @@ Loosest to tightest; all left-associative except `**`:
 * / %
 **                     (RIGHT-associative)
 postfix  as <type>     (binds to the operand it follows; chains left-to-right)
-unary - !              (tightest; - = arithmetic negate; ! = NOT by type, §6.3)
+unary - !              (- = arithmetic negate; ! = NOT by type, §6.3)
+postfix  . [i] [a..b]  (tightest: member, index and slice, §8.1, §6.4)
 ```
 
 So `a > b && c > d` parses as `(a > b) && (c > d)`; `a + b < c * d` as
@@ -872,6 +923,82 @@ bits := !0
 
 `delta` projects as `(-100.0)` and `bits` as `(!0)`, the `u64`
 `18446744073709551615`.
+
+---
+
+<a id="sec-index"></a>
+### 6.4 Indexing and slicing
+
+A list-valued expression is indexed by a postfix `[i]` and cut by a
+postfix `[lo..hi]`. Each is sugar for the list node it names, as an
+operator is for its node, and the parser writes the call in its place:
+
+| Written | Is | Answers |
+|---|---|---|
+| `x[i]` | `vec_at(x, i)` | the element at `i`, or `None` past the end |
+| `x[lo..hi]` | `vec_slice(x, lo, hi)` | the elements at `lo` up to, not including, `hi` |
+| `x[lo..=hi]` | `vec_slice(x, lo, hi + 1)` | the elements at `lo` through `hi` |
+| `x[lo..]` | `vec_slice(x, lo, 18446744073709551615)` | the elements from `lo` to the end |
+| `x[..hi]`, `x[..=hi]`, `x[..]` | the same, from `0` | |
+
+`x` is any expression that is a list: a name, a call, a record's
+member (`p.stable[0]`, `stability_profile(w, [6]).center[0]`), a list
+literal (`[a, b][1]`), or an index's or slice's result (`x[1..3][0]`).
+The postfix binds as a member access does, tighter than a unary
+operator (`-x[0]` is `-(x[0])`), and chains left to right with `.`.
+`vec_at` and `vec_slice` resolve by the list's lane, so `x[i]` over a
+`vec_bool` is `vec_at_bool` and answers a `bool`
+([library_catalog.md](library_catalog.md), "One name per operation").
+The rewrite is the call written out, so it resolves as that call does:
+a program that defines a module of its own named `vec_at` or
+`vec_slice` calls that module by `x[i]` or `x[lo..hi]`, as a program's
+module shadows a library node of its name for every call of the name
+([module_system.md](module_system.md) §2), and the pretty-printer
+writes either as the call.
+
+**Out of range.** The two forms keep the list families' one rule: an
+element that does not exist is `None`, and a sub-list holds the
+elements that exist in its range, so it always exists, as a count of
+nothing is `0`. `x[i]` past the end is `None`, which propagates to what
+reads it (`default_or(x[i], d)` names a fallback). A slice's `hi` past
+the end is the end, and a range that starts at or past its end is the
+empty list, so `x[2..10]` of a five-element list is its last three,
+and `vec_len(x[lo..hi])` says how many positions the list had. The
+positions are `u64`s; an `..=` whose last position is `u64::MAX` wraps
+to an empty slice, as `hi + 1` does.
+
+**Statement boundaries.** The lexer gives the parser no line ends, so
+a `[` indexes what precedes it only on the same line, as a call's `(`
+follows its name only on the same line; a `[` that opens a line opens
+a list literal there. Inside the brackets, `..` is a slice's range and
+never a member access: `.` followed by `.` is the range, and `x[a..b]`
+reads `a`, the range, then `b`. A list literal as an argument (`f(a,
+[1, 2])`) follows a comma, which no expression ends with, so it is a
+list; written after an expression on the same line (`f(a [1])`) it is
+that expression's index.
+
+```polydat compile
+input cycle: u64
+extern rates: vec_f64 = [1.0, 1.25, 0.75, 1.5, 1.0]
+p := stability_profile(rates, [2, 4])
+first := rates[0]
+newest := rates[vec_len(rates) - 1]
+past := rates[9]
+middle := rates[1..3]
+through := rates[1..=3]
+rest := rates[3..]
+head := rates[..2]
+short := rates[3..10]
+settled_small := p.stable[0]
+centre := stability_profile(rates, [5]).center[0]
+neg := -rates[1]
+chained := rates[1..4][0]
+pair := [first, newest][1]
+```
+
+`past` is `None`; `short` is the last two elements, `[1.5, 1.0]`. In a
+comprehension's source the same text names the same list: `for x in
+rates[1..3]` binds each of its elements (§[16.3](#sec-for)).
 
 ---
 
@@ -2351,7 +2478,7 @@ Each element name is typed at compile time from its source:
 | String literal list or string comprehension | `str` |
 | Boolean literal list | `bool` |
 | `partitions(...)`, `subdivide(...)`, a cursor's `<cursor>.partitions` | `ext` carrying `Partition` |
-| A generator node call | the node's declared return type |
+| A generator node call, or any other expression (`xs[1..3]`) | what a wire of its type yields: a list's elements, a scalar itself |
 | A bound `Streamer` used as a source | `Streamer` |
 | A wire of the enclosing scope, or an element an earlier clause binds (`for p in xs, q in p`) | what the value yields: a scalar itself, a vector's lanes (`f64` or `i64`), a `json` value's elements as `json`, a string's tokens as `dyn` |
 
@@ -3112,6 +3239,7 @@ expr           ::= ident
                 |  call_expr
                 |  field_access
                 |  member_access
+                |  index_expr                 (* sugar, §6.4 *)
                 |  cast_expr
                 |  for_expr                   (* §16 *)
                 |  bin_op_expr                (* sugar *)
@@ -3128,6 +3256,10 @@ hole           ::= "_" ("as" ident)?          (* the alias renames the open para
 cast_expr      ::= expr "as" type_keyword     (* postfix; binds to the atom *)
 field_access   ::= ident ("." ident)+         (* flattened: the wire a__b__c *)
 member_access  ::= primary ("." ident)+       (* primary: a call or "(" expr ")" *)
+index_expr     ::= postfix_base "[" expr "]"            (* vec_at(base, i) *)
+                |  postfix_base "[" expr? ".." "="? expr? "]"   (* vec_slice(base, lo, hi) *)
+                   (* the "[" on the line of the token before it; "..=" names an end *)
+postfix_base   ::= primary | field_access | member_access | index_expr
 bool_literal   ::= "true" | "false"
 
 bin_op_expr    ::= expr bin_op expr
@@ -3140,7 +3272,7 @@ unary_expr     ::= "-" expr                   (* arithmetic negate *)
                 |  "!" expr                   (* NOT by the operand's type, §6.3 *)
 
 string_literal ::= ("\"" | "'") ( char | "{" expr "}" | "{{" | "}}" )* (matching quote)
-array_literal  ::= "[" (expr ("," expr)*)? "]"
+array_literal  ::= "[" (expr ("," expr)*)? "]"   (* a constant of literals; else vec_of_<t>, §2.5 *)
 ```
 
 Fifteen expression constructors, matching the AST: twelve that survive
@@ -3150,7 +3282,8 @@ and `Hole`, only as a call's argument) and three sugar forms
 (`BinOp`, `UnaryNeg`, `UnaryBitNot`) that desugar to calls. The block
 form of `if` is not a constructor: the parser rewrites it to the
 `if(…)` call before anything else sees it
-(§[18.3](#sec-axiom-statements), G6.i).
+(§[18.3](#sec-axiom-statements), G6.i), and an index or a slice to its
+`vec_at` or `vec_slice` call (§[6.4](#sec-index)).
 
 Three things this appendix deliberately does not cover. Tokenisation,
 whitespace, and escape rules are the lexer's, sketched in

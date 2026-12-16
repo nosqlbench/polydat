@@ -214,17 +214,31 @@ has one more, overloaded on its arguments (polydat_grammar.md §18.1):
   unsigned integers and `bool`s, `i64` over integers `i64` holds with
   one signed, `f64` beside a float. `abs` has no `u64` form.
 - **By lane** (`Overload::by_lane`): every list family, `vec_len`,
-  `vec_at`, `vec_min`, `vec_max`, `vec_contains`, `vec_position`,
-  `vec_count_below`, `vec_intersect_count`, `vec_set_eq` and `vec_eq`,
-  builds the form of its list's lane, `str` included, so a list is
-  never converted to reach a form.
+  `vec_at`, `vec_slice`, `vec_tail`, `vec_last`, `vec_min`, `vec_max`,
+  `vec_contains`, `vec_position`, `vec_count_below`,
+  `vec_intersect_count`, `vec_set_eq` and `vec_eq`, builds the form of
+  its list's lane, `str` included, so a list is never converted to
+  reach a form. `x[i]` and `x[lo..hi]` are `vec_at` and `vec_slice`
+  written as the grammar's postfix (polydat_grammar.md §6.4).
+- **By the literal**: a list literal with an element computed per
+  cycle builds `vec_of_u64`, `vec_of_i64`, `vec_of_f64`, `vec_of_bool`
+  or `vec_of_str` by its elements' kind and family (polydat_grammar.md
+  §2.5). The literal is the operation's name, so the family has no
+  overloaded name of its own; the typed forms stay callable.
 - **By agreement** (`Overload::new`): `vec_add`, `vec_dot` and the other
   float vector families, and `select`.
 
 The conversions from a float to a `u64` are one per rounding:
 `trunc_u64`, `round_u64`, `floor_u64`, `ceil_u64`. A hash has one name
 (`xxhash3`). There is no alias mechanism: a second name for an
-operation is a second thing to read, and is not added.
+operation is a second thing to read, and is not added. So a list's
+length is `vec_len`, its last element `vec_last` and its trailing
+window `vec_tail`, never a bare `len`, `last` or `tail`, and the
+ceiling of a float as a count is `ceil_u64`. A list's first element is
+`x[0]`, `vec_at(x, 0)`, which needs no name of its own; its last has
+one because `x[vec_len(x) - 1]` wraps for an empty list, where
+`vec_last` is `None`. `clamp` takes its bounds as constants; a bound
+computed per cycle is `min(max(x, lo), hi)`, over wires.
 
 ### Branched dispatch and structured-body assertions
 
@@ -387,11 +401,47 @@ Every list member is aligned with `scales`, position `i` describing
   `settled_scale` is the smallest stable scale and `settled_value` its
   center, and both are `None` when no scale is stable, not `0` and NaN.
   A host that needs the verdict alone reads `p.settled_scale > 0`, which
-  is `None` when nothing has settled.
+  is `None` when nothing has settled, or `has_value(p.settled_scale)`,
+  which is `false` then.
 
 With one scale equal to the number of samples, no buckets and the drift
 ignored, `center` is `stability`'s `level` and the spread test is its
 `stable`.
+
+`samples`, `scales` and `timestamps` are wires, and the rest are
+constants of the node. So a window and its scales may be computed per
+cycle: a trailing window cut from a host's samples (`vec_tail(rates,
+n)`, `rates[lo..]`) and a scale list made of values the program computes
+(`[n]`, polydat_grammar.md §2.5) reach it as any list does, and a scale
+list whose values the build does not know is checked when the node
+runs, where one that is empty, not above 0, not ascending or below
+`buckets` makes every member `None`, as any computed argument with no
+answer does. The constants, `unit`, `buckets`, `reducer`, `margin`,
+`min_samples` and `floor`, are fixed when the program is built: a
+module that passes one on takes it as a literal or a `const`. A window
+whose length is computed per cycle, and its one scale:
+
+```text
+settled(rates: vec_f64, step_s: f64, round: f64, margin: f64) -> (ok: bool) := {
+    n  := min(max(ceil_u64(round / (step_s * vec_last(rates))), 6), vec_len(rates))
+    p  := stability_profile(vec_tail(rates, n), [n], buckets: 6, margin: margin)
+    ok := has_value(p.settled_scale)
+}
+```
+
+Each scale qualified by its own condition, folded over the profile's
+members beside the scales they describe (comprehension_forms.md §3.3):
+
+```text
+qualifies(s: bool, c: f64, k: u64, step_s: f64, round: f64) -> (ok: bool) := {
+    ok := s && c * step_s * k >= round
+}
+p  := stability_profile(w, [6, 12, 24, 48, 120], buckets: 6, margin: 0.05)
+ok := any_of(for (s, c, k) in (p.stable, p.center, [6, 12, 24, 48, 120]),
+             map: qualifies(_, _, _, step_s: step_s, round: round))
+```
+
+`tests/windowed_rule.rs` runs both on every engine.
 
 The node is a pure function of the window the host owns, as `stability`
 is: no answer depends on an earlier evaluation, and every member comes
@@ -465,15 +515,22 @@ holds only its accumulator:
 | `variance_of(source, map)` | their sample variance, `m2 / (n - 1)`, by Welford's algorithm | `None` (also for one sample) |
 | `min_of(source, map)`, `max_of(source, map)` | the least and the greatest | `None` |
 | `ewma_of(alpha, source, map)` | the exponentially weighted mean of weight `alpha`, the first sample its start | `None` |
+| `any_of(source, map)` | whether some sample is `true`, the map a `fn(...) -> bool` | `false` |
+| `all_of(source, map)` | whether every sample is `true`, the map a `fn(...) -> bool` | `true` |
 
 A sample that is `None` is skipped, as an SQL aggregate skips a NULL: it
-is not counted and does not move the accumulator. The steps and their
+is not counted and does not move the accumulator. `any_of` and `all_of`
+fold their truths with `any_step` (`b || x`) and `all_step` (`b && x`)
+over every tuple: a fold visits each tuple of its comprehension, so
+neither stops at the first tuple that decides it, and their cost is the
+comprehension's length, as every reducer's is. The steps and their
 accumulators are exported with them, for a program that folds them
 itself: `type Welford := {n: u64, mean: f64, m2: f64}` with `welford`,
 `welford_init()` and `welford_step`; `type KahanSum := {sum: f64, c: f64}`
 with `kahan` and `kahan_step`; `type Extremum := {n: u64, m: f64}` with
 `extremum`, `min_step` and `max_step`; `type Ewma := {n: u64, v: f64}`
-with `ewma` and `ewma_step`; and `count_step`. Each skips a `None`
+with `ewma` and `ewma_step`; `count_step`; and `any_step` and
+`all_step`, over `bool`s. Each skips a `None`
 sample with `has_value(x)`, the one test of absence over a value of any
 type, and each reducer answers `None` with `value_if(cond, value)`,
 which is `value` when `cond` holds and `None` otherwise.

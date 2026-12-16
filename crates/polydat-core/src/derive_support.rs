@@ -1321,6 +1321,161 @@ pub fn select_slot_kit(branch: PortType) -> crate::ast::CompiledSlotKit {
     }
 }
 
+/// The slot kit of a list made of its elements, `vec_of_<t>(e_1, …,
+/// e_n)`, the node a list literal with a computed element lowers to
+/// (polydat_grammar.md §2.5): the inputs are the elements' slots in
+/// order, and the step writes them into its own scratch entry, whose
+/// pair it publishes (axiom S3). The entry keeps its capacity, and a
+/// literal's arity is fixed, so a step allocates nothing after its
+/// first run over a list of numbers or `bool`s. A `vec_str` entry holds
+/// each element as a shared string, made from the bytes its producer
+/// published, one allocation per string per run.
+///
+/// # Panics
+///
+/// When `list` is not `vec_u64`, `vec_i64`, `vec_f64`, `vec_bool` or
+/// `vec_str`, which no `vec_of_<t>` answers.
+pub fn list_of_slot_kit(list: PortType) -> crate::ast::CompiledSlotKit {
+    use crate::ast::{CompiledSlotKit, ScratchBuf};
+    let elem = list
+        .scratch_elem()
+        .expect("every list type has a scratch element");
+    let write: fn(&[u64], &mut ScratchBuf) = match list {
+        PortType::VecU64 => |inputs, entry| {
+            if let ScratchBuf::U64(v) = entry {
+                v.clear();
+                v.extend_from_slice(inputs);
+            }
+        },
+        PortType::VecI64 => |inputs, entry| {
+            if let ScratchBuf::I64(v) = entry {
+                v.clear();
+                v.extend(inputs.iter().map(|&w| w as i64));
+            }
+        },
+        PortType::VecF64 => |inputs, entry| {
+            if let ScratchBuf::F64(v) = entry {
+                v.clear();
+                v.extend(inputs.iter().map(|&w| f64::from_bits(w)));
+            }
+        },
+        PortType::VecBool => |inputs, entry| {
+            if let ScratchBuf::Bool(v) = entry {
+                v.clear();
+                v.extend(inputs.iter().map(|&w| w != 0));
+            }
+        },
+        PortType::VecStr => |inputs, entry| {
+            if let ScratchBuf::VecStr(v) = entry {
+                v.clear();
+                v.extend(inputs.as_chunks::<2>().0.iter().map(|pair| {
+                    // SAFETY: each pair was published by the producing
+                    // step into storage alive until it reruns (axioms
+                    // S3, S4), and the wire is a `str`.
+                    Arc::<str>::from(unsafe {
+                        crate::compile::assembly::str_of_pair(pair[0], pair[1])
+                    })
+                }));
+            }
+        },
+        other => panic!("no list is made of elements of {other:?}"),
+    };
+    CompiledSlotKit::new(
+        vec![elem],
+        move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
+            write(inputs, &mut scratch[0]);
+            let (ptr, len) = scratch[0].ptr_len();
+            outputs[0] = ptr;
+            outputs[1] = len;
+        },
+    )
+}
+
+/// Which positions of a list a sub-list takes, from the wires after the
+/// list: the one rule the interpreter's form and the compiled kit of
+/// each read ([`sub_list_slot_kit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubList {
+    /// `vec_slice_<t>(v, lo, hi)`: the positions from `lo` up to, not
+    /// including, `hi`, those of them the list has
+    /// ([`slice_bounds`]).
+    Slice,
+    /// `vec_tail_<t>(v, n)`: the last `n` positions, or every position
+    /// when the list has fewer ([`tail_bounds`]).
+    Tail,
+}
+
+impl SubList {
+    /// The positions `lo..hi` this sub-list takes of a list of `len`
+    /// elements, given the wires after the list.
+    #[inline]
+    pub fn bounds(self, len: usize, args: &[u64]) -> (usize, usize) {
+        match self {
+            SubList::Slice => slice_bounds(len, args[0], args[1]),
+            SubList::Tail => tail_bounds(len, args[0]),
+        }
+    }
+}
+
+/// The positions of `lo..hi` a list of `len` elements has: `hi` past
+/// the end is the end, and a range that starts at or past its end, or
+/// past the list, is empty, at the end of the list. A sub-list holds
+/// the elements that exist in its range, so it always exists, as a
+/// count of nothing is `0`; an element that does not exist is `None`
+/// (`vec_at_<t>`).
+#[inline]
+pub fn slice_bounds(len: usize, lo: u64, hi: u64) -> (usize, usize) {
+    let hi = usize::try_from(hi).map_or(len, |h| h.min(len));
+    let lo = usize::try_from(lo).map_or(hi, |l| l.min(hi));
+    (lo, hi)
+}
+
+/// The last `n` positions of a list of `len` elements, or all of them
+/// when it has fewer.
+#[inline]
+pub fn tail_bounds(len: usize, n: u64) -> (usize, usize) {
+    let n = usize::try_from(n).map_or(len, |n| n.min(len));
+    (len - n, len)
+}
+
+/// The slot kit of a sub-list of a list of type `list`, `vec_slice_<t>`
+/// or `vec_tail_<t>` by `range`: the inputs are the list's pair and the
+/// wires after it, and the step copies the elements of the range out of
+/// the list's pair into its own scratch entry, whose pair it publishes
+/// (axiom S3: a pair is never forwarded, so a sub-list never points into
+/// its list's storage on a compiled engine). The entry keeps its
+/// capacity, so a step allocates nothing once it has held its longest
+/// sub-list; a `vec_str` sub-list clones each string's `Arc`, no string
+/// copied.
+pub fn sub_list_slot_kit(list: PortType, range: SubList) -> crate::ast::CompiledSlotKit {
+    use crate::ast::{CompiledSlotKit, ScratchBuf};
+    let elem = list
+        .scratch_elem()
+        .expect("every list type has a scratch element");
+    CompiledSlotKit::new(
+        vec![elem],
+        move |inputs: &[u64], outputs: &mut [u64], scratch: &mut [ScratchBuf]| {
+            let (lo, hi) = range.bounds(inputs[1] as usize, &inputs[2..]);
+            let size = crate::compile::assembly::list_elem_size(&scratch[0])
+                .expect("a sub-list's entry holds a list");
+            // SAFETY: the pair was published by the producing step into
+            // storage alive until it reruns (axioms S3, S4), and the
+            // layout typed it as the entry's element, the list's; the
+            // run `lo..hi` is within its `inputs[1]` elements, so its
+            // first element is `lo` elements past the pair's pointer.
+            let (ptr, len) = unsafe {
+                crate::compile::assembly::copy_ref_into(
+                    &mut scratch[0],
+                    inputs[0] + (lo * size) as u64,
+                    (hi - lo) as u64,
+                )
+            };
+            outputs[0] = ptr;
+            outputs[1] = len;
+        },
+    )
+}
+
 /// The slot bits of a one-slot carrier.
 ///
 /// `Value::None` has no slot form on a compiled engine (engines.md

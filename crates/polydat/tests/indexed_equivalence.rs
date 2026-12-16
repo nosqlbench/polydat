@@ -1594,17 +1594,27 @@ fn acceptance_is_decided_on_the_tree_as_written() {
         assert!(validate(c, Mode::Permissive).is_err(), "{c:?}");
         assert!(streamed(c).is_none(), "{c:?}");
     };
-    // V6: a strict zip over an operand of unknown count, bare or under
-    // an untruncated `Lex` order that R0a drops.
+    // A strict zip over an operand whose count is known only once its
+    // tuple is (§3.3), bare or under an untruncated `Lex` order that R0a
+    // drops: accepted alike, and every path counts the operand when it
+    // opens, the mismatch where `a` is 1 failing alike on each.
     let dependent = || generator("d", "0..{a}");
     for operand in [
         dependent(),
         Comprehension::order(dependent(), StrategyName::Lex, None),
     ] {
-        refused(&Comprehension::cartesian(vec![
+        let zip = Comprehension::cartesian(vec![
+            range("a", 2, 3, 1),
+            Comprehension::zip(vec![operand.clone(), ints("z", &[1, 2])], ZipMode::Strict),
+        ]);
+        validate(&zip, Mode::Permissive).unwrap();
+        assert_eq!(assert_equivalent(&zip, &scope), 2, "{zip:?}");
+        let mismatched = Comprehension::cartesian(vec![
             range("a", 1, 3, 1),
             Comprehension::zip(vec![operand, ints("z", &[1, 2])], ZipMode::Strict),
-        ]));
+        ]);
+        validate(&mismatched, Mode::Permissive).unwrap();
+        assert_eq!(assert_equivalent(&mismatched, &scope), 0, "{mismatched:?}");
     }
     // A truncated `Lex` order selects a prefix of its input's positions,
     // which another strategy ranks as one axis, directly or through one

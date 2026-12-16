@@ -822,7 +822,13 @@ fn source_type(
                 }
                 return Ok(if signed { PortType::I64 } else { PortType::U64 });
             }
+            // Any other expression yields what its value yields, as a
+            // wire of its type does: a list's elements (`vec_slice(xs,
+            // 1, 3)`, `p.center[0..2]`), a scalar itself, a string's
+            // tokens; a type the reference leaves alone keeps the
+            // probe's answer.
             probe(&typed)
+                .map(|ty| reference_element(ty).unwrap_or(ty))
                 .map_err(|e| format!("element '{name}': cannot type generator `{head}`: {e}"))
         }
     }

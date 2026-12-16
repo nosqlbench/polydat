@@ -583,9 +583,12 @@ fn default_or_takes_a_literal_of_its_values_type() {
     }
 }
 
-/// A list literal is a constant typed list wherever it is written: a
-/// binding, an argument, an extern's default and a constant list
-/// parameter; an element that is not a literal is refused (L12).
+/// A list literal of literals is a constant typed list wherever it is
+/// written: a binding, an argument, an extern's default and a constant
+/// list parameter (L12). One with an element computed per cycle is the
+/// list of its elements' kind and family, a wire a binding, an argument
+/// and an operand take, and a place that takes only a constant refuses
+/// it, naming the element (polydat_grammar.md §2.5).
 #[test]
 fn a_list_literal_is_a_constant_typed_list() {
     assert_eq!(
@@ -610,7 +613,37 @@ fn a_list_literal_is_a_constant_typed_list() {
         ),
         7
     );
-    refused(&with("r := [u, 2]\n"), "its element `u` is not a literal");
+    assert_eq!(
+        value(&with("r := [u, 2]\n"), 0, "r"),
+        serde_json::json!([7, 2])
+    );
+    assert_eq!(type_of(&with("r := [u, 2]\n"), "r"), "vec_u64");
+    assert_eq!(type_of(&with("r := [u, 2.5]\n"), "r"), "vec_f64");
+    assert_eq!(type_of(&with("r := [i, 2]\n"), "r"), "vec_i64");
+    assert_eq!(type_of(&with("r := [u > 2, true]\n"), "r"), "vec_bool");
+    assert_eq!(type_of(&with("r := [\"{u}\", \"b\"]\n"), "r"), "vec_str");
+    assert_eq!(value(&with("r := vec_len_u64([u, u + 1, 3])\n"), 0, "r"), 3);
+    assert_eq!(value(&with("r := [u, 1] == [7, 1]\n"), 0, "r"), true);
+    refused(
+        &with("r := assert_one_of(u, [u, 7])\n"),
+        "its element `u` is not a literal",
+    );
+    refused(
+        "extern w: vec_u64 = [u]\nextern u: u64 = 7\n",
+        "its element `u` is not a literal",
+    );
+    refused(
+        &with("r := [u, \"a\"]\n"),
+        "holds numbers, strings or bools, one kind",
+    );
+    refused(
+        &with("r := [u, i]\n"),
+        "no integer type holds every value of both",
+    );
+    refused(
+        &with("r := [vi, 1]\n"),
+        "an element of a list is a number, a string or a bool, and `vi` is a vec_i32",
+    );
     refused(
         &with("r := []\n"),
         "an empty list literal has no element to say its type",
@@ -641,7 +674,7 @@ const REFUSALS: &[&str] = &[
     "r := \"7\" == 7\n",
     "r := cycle as u8\n",
     "r := 1.5 as u64\n",
-    "r := [cycle, 2]\n",
+    "r := [cycle, \"a\"]\n",
     "r := if(cycle, 1)\n",
     "m(x: u8) -> (o: u8) := { o := x }\nr := m(cycle)\n",
     "m(x: json) -> (o: json) := { o := x }\nr := m(\"[1]\")\n",

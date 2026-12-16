@@ -18,7 +18,12 @@
 //!   names, alone and in an expression, names of the enclosing scope bare and as
 //!   placeholders, constants the build knows, which every strategy
 //!   orders, composed names, a cursor's `partitions` projection,
-//!   and continuous intervals and measures. Invariants: lex and parse
+//!   a list computed per cycle by a list literal, a slice and a tail of
+//!   a list wire (`xs[1..3]`, `xs[4..]`, `vec_tail(xs, 3)`), a record
+//!   member's list, and continuous intervals and measures. A zip group
+//!   zips ranges, and where the plan's source is a list one, list
+//!   wires, a slice and a list literal beside them
+//!   (comprehension_forms.md §3.3). Invariants: lex and parse
 //!   succeed, the element names match what was emitted, the
 //!   pretty-printer round trips to a fixed point, the compiler lowers
 //!   every form to a child program or producer entry, or errors in a
@@ -248,6 +253,9 @@ struct Unit {
     /// The zip form of a zip group: 0 parenthesized, 1 `zip_truncate`,
     /// 2 `zip_cycle`.
     zip: Option<usize>,
+    /// Whether a zip group zips a list wire, whose count the build does
+    /// not know, so the group has no index function.
+    lists: bool,
 }
 
 struct Gen {
@@ -355,7 +363,13 @@ const SOURCES: &[&str] = &[
     "a range whose bounds and step are bare names of the enclosing scope, fzlo..fzhi",
     "a range whose bare bound reads the clause before it",
     "a const the build knows, a string of numbers or a range's bound, bare or as {name}",
+    "a list computed per cycle by a list literal, bare, as {name} or written in place",
+    "a slice or a tail of a list wire: xs[1..3], xs[4..], xs[..=1], xs[2..99], vec_tail(xs, 3)",
+    "a record member's list, whole and sliced",
 ];
+/// The source kinds over lists ([`SOURCES`] 26 to 28): where the
+/// plan's source is one, a zip group zips list wires too.
+const LIST_SOURCES: std::ops::RangeInclusive<usize> = 26..=28;
 
 /// Strings a quoted source and a predicate's literal write, as the
 /// program text writes them: multi-byte characters, the keywords a
@@ -543,6 +557,13 @@ const DECLS: &[(u32, &str)] = &[
     ),
     (NEED_CAP, "extern fzcap: u64 = 6"),
     (NEED_CONSTS, "const fzcn := 4\nconst fzcnums := \"3, 1, 2\""),
+    (
+        NEED_LISTS,
+        "extern fzvals: vec_u64 = [5, 6, 7, 8, 9, 10]\n\
+         fzlist := [vec_len(fzvals), fzvals[0] + 1, 3]\n\
+         fzpair(xs: vec_u64, n: u64) -> (xs: vec_u64, n: u64) := {\n    xs := xs\n    n := n\n}\n\
+         fzrec := fzpair(fzvals[1..4], 3)",
+    ),
 ];
 const NEED_RANGE: u32 = 1;
 const NEED_REF: u32 = 1 << 1;
@@ -554,6 +575,7 @@ const NEED_ALL: u32 = 1 << 6;
 const NEED_COMPUTED: u32 = 1 << 7;
 const NEED_CAP: u32 = 1 << 8;
 const NEED_CONSTS: u32 = 1 << 9;
+const NEED_LISTS: u32 = 1 << 10;
 
 /// Statements the compiler refuses, each with a part of the message it
 /// must be refused with. A statement is placed in a traversal body of
@@ -1122,6 +1144,39 @@ impl Gen {
                 let (src, kind_of, size) = forms[self.rng.range(forms.len())];
                 (src.to_string(), kind_of, size)
             }
+            // A list a literal makes per cycle (polydat_grammar.md
+            // §2.5), read by name, by placeholder, and written in place.
+            26 => {
+                self.needs |= NEED_LISTS;
+                let forms = [
+                    ("fzlist", 3),
+                    ("{fzlist}", 3),
+                    ("[fzvals[1], vec_len(fzvals), 4]", 3),
+                ];
+                let (src, size) = forms[self.rng.range(forms.len())];
+                (src.to_string(), Kind::U64, size)
+            }
+            // A slice and a tail of a list wire (polydat_grammar.md
+            // §6.4): a slice's end past the list is the end.
+            27 => {
+                self.needs |= NEED_LISTS;
+                let forms = [
+                    ("fzvals[1..3]", 2),
+                    ("fzvals[4..]", 2),
+                    ("fzvals[..=1]", 2),
+                    ("fzvals[2..99]", 4),
+                    ("vec_tail(fzvals, 3)", 3),
+                ];
+                let (src, size) = forms[self.rng.range(forms.len())];
+                (src.to_string(), Kind::U64, size)
+            }
+            // A record member's list, whole and sliced.
+            28 => {
+                self.needs |= NEED_LISTS;
+                let forms = [("fzrec.xs", 3), ("fzrec.xs[1..]", 2)];
+                let (src, size) = forms[self.rng.range(forms.len())];
+                (src.to_string(), Kind::U64, size)
+            }
             _ => {
                 let bound = given(1).unwrap_or_else(|| self.name("k"));
                 let hi = 2 + self.rng.range(3);
@@ -1157,6 +1212,7 @@ impl Gen {
                     continuous,
                     source: kind,
                     zip: None,
+                    lists: false,
                 }
             }
             None => Unit {
@@ -1169,6 +1225,7 @@ impl Gen {
                 continuous,
                 source: kind,
                 zip: None,
+                lists: false,
             },
         }
     }
@@ -1205,7 +1262,32 @@ impl Gen {
             }
         };
         let size = 2 + self.rng.range(4);
-        let srcs: Vec<String> = vars.iter().map(|_| format!("0..{size}")).collect();
+        // Over a list source, the group zips list wires, a slice of one,
+        // a tail of one and a list literal beside ranges, each of
+        // `size` elements, whose counts the build does not know but the
+        // traversal counts when it opens (comprehension_forms.md §3.3).
+        let planned = match (like, self.plan) {
+            (Some(u), _) => u.lists,
+            (None, Some(p)) => LIST_SOURCES.contains(&p.source),
+            (None, None) => self.rng.coin(30),
+        };
+        if planned {
+            self.needs |= NEED_LISTS;
+        }
+        let literal = (1..=size)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let srcs: Vec<String> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, _)| match (planned, i % 4) {
+                (false, _) | (true, 3) => format!("0..{size}"),
+                (true, 0) => format!("fzvals[0..{size}]"),
+                (true, 1) => format!("vec_tail(fzvals, {size})"),
+                _ => format!("[{literal}]"),
+            })
+            .collect();
         let rhs = match form {
             0 => format!("({})", srcs.join(", ")),
             1 => format!("zip_truncate({})", srcs.join(", ")),
@@ -1224,6 +1306,7 @@ impl Gen {
             continuous: false,
             source: 0,
             zip,
+            lists: planned,
         }
     }
 
@@ -1414,7 +1497,7 @@ impl Gen {
         // a literal range or list, or an interval. A zip group has one
         // alone and not beside another clause.
         let mut indexed = units.iter().all(|u| match u.zip {
-            Some(_) => units.len() == 1,
+            Some(_) => units.len() == 1 && !u.lists,
             None => INDEXED.contains(&u.source),
         });
         let spaced = self.trivia(20);

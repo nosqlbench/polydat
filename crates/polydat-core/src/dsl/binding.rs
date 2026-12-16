@@ -678,12 +678,15 @@ pub(super) fn infer_expr_type(
         Expr::UnaryNeg(inner, _) => neg_type(infer_expr_type(inner, asm, compiler)),
         Expr::UnaryBitNot(inner, _) => not_type(infer_expr_type(inner, asm, compiler)),
         // A list literal is the list of its elements' type
-        // (polydat_grammar.md §2.5); one with none is refused when it
+        // (polydat_grammar.md §2.5), a constant one or one with an
+        // element computed per cycle; one with none is refused when it
         // is lowered.
-        Expr::ArrayLit(elements, span) => super::literal::ListLiteral::of(elements, *span)
-            .ok()
-            .and_then(|l| l.natural_type())
-            .unwrap_or(PortType::U64),
+        Expr::ArrayLit(elements, span) => match super::literal::ListLiteral::of(elements, *span) {
+            Ok(list) => list.natural_type().unwrap_or(PortType::U64),
+            Err(_) => compiler
+                .computed_list(elements, *span, asm)
+                .map_or(PortType::U64, |(list, _)| list),
+        },
         Expr::FieldAccess { source, field, .. } => {
             // A member of a record is the type of the wire it is on;
             // any other dotted name the wire it flattens to.
@@ -1385,11 +1388,15 @@ impl Compiler {
                 self.all_names.push(name.clone());
             }
             Expr::ArrayLit(elements, span) => {
-                // A list literal is a constant typed list
+                // A list literal of literals is a constant typed list
                 // (polydat_grammar.md §2.5): a `vec_f64` when an element
                 // is a float, a `vec_i64` of integers, a `vec_str` of
-                // strings, built from its JSON text and folded.
-                let list = super::literal::ListLiteral::of(elements, *span)?;
+                // strings, built from its JSON text and folded. One with
+                // an element computed per cycle is the list its
+                // `vec_of_<t>` node makes of its elements' wires.
+                let Ok(list) = super::literal::ListLiteral::of(elements, *span) else {
+                    return self.compile_computed_list(asm, &targets[0], elements, *span);
+                };
                 let ty = list.natural_type().ok_or_else(|| list.untyped(*span))?;
                 let wire = self.list_wire(asm, &list, ty, *span)?;
                 let name = &targets[0];
@@ -1533,6 +1540,97 @@ impl Compiler {
         asm.add_node(name, node, wires);
         self.all_names.push(name.to_string());
         Ok(())
+    }
+
+    /// The list type a list literal with an element computed per cycle
+    /// makes, and the element family its numbers are taken in, or why it
+    /// has none (polydat_grammar.md §2.5): `vec_bool` of `bool`s,
+    /// `vec_str` of strings, and of numbers the list of their operator
+    /// family (§6.2), as `min` and `+` take them: `vec_f64` beside a
+    /// float, `vec_i64` when one is signed and `i64` holds the rest (a
+    /// constant `u64` among them), `vec_u64` otherwise. A list holds one
+    /// kind, numbers, strings or bools, as a constant one does, and each
+    /// element is one of them: a list, a record or JSON is no element.
+    pub(super) fn computed_list(
+        &self,
+        elements: &[Expr],
+        span: Span,
+        asm: &PolydatAssembler,
+    ) -> Result<(PortType, Family), String> {
+        let typed: Vec<(&Expr, PortType)> = elements
+            .iter()
+            .map(|e| (e, infer_expr_type(e, asm, self)))
+            .collect();
+        for (e, ty) in &typed {
+            self.one_value(e, ScalarRole::Value)?;
+            if !(matches!(ty, PortType::Bool | PortType::Str) || ty.numeric_domain().is_some()) {
+                return Err(format!(
+                    "{}: an element of a list is a number, a string or a bool, and `{}` \
+                     is a {}",
+                    span,
+                    super::pprint::pp_expr(e),
+                    ty.to_keyword()
+                ));
+            }
+        }
+        let all = |want: PortType| typed.iter().all(|(_, t)| *t == want);
+        let any = |want: PortType| typed.iter().any(|(_, t)| *t == want);
+        if all(PortType::Bool) {
+            return Ok((PortType::VecBool, Family::Other));
+        }
+        if all(PortType::Str) {
+            return Ok((PortType::VecStr, Family::Other));
+        }
+        if any(PortType::Bool) || any(PortType::Str) {
+            return Err(format!(
+                "{}: a list literal holds numbers, strings or bools, one kind",
+                span
+            ));
+        }
+        let family = self.family_of_all(&typed);
+        let shown = || super::pprint::pp_expr(&Expr::ArrayLit(elements.to_vec(), span));
+        self.refuse_family(family, &shown, span)?;
+        let list = match family {
+            Family::Float => PortType::VecF64,
+            Family::Signed => PortType::VecI64,
+            _ => PortType::VecU64,
+        };
+        Ok((list, family))
+    }
+
+    /// Bind `name` to the list literal `elements`, written at `span`,
+    /// one of whose elements is computed per cycle: the `vec_of_<t>`
+    /// node of [`Self::computed_list`]'s type over each element's wire,
+    /// a number reaching it in the list's family as an operator's
+    /// operand does (`to_f64` beside a float, `to_i64` beside a signed
+    /// integer, both folded for a literal).
+    fn compile_computed_list(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        name: &str,
+        elements: &[Expr],
+        span: Span,
+    ) -> Result<(), String> {
+        let (list, family) = self.computed_list(elements, span, asm)?;
+        let mut wires = Vec::with_capacity(elements.len());
+        for element in elements {
+            let wire = match list {
+                PortType::VecBool | PortType::VecStr => self.compile_binop_operand(asm, element)?,
+                _ => {
+                    let ty = infer_expr_type(element, asm, self);
+                    self.family_operand(asm, element, ty, family)?
+                }
+            };
+            wires.push(wire);
+        }
+        let func = match list {
+            PortType::VecBool => "vec_of_bool",
+            PortType::VecStr => "vec_of_str",
+            PortType::VecF64 => "vec_of_f64",
+            PortType::VecI64 => "vec_of_i64",
+            _ => "vec_of_u64",
+        };
+        self.add_builtin(asm, name, func, wires)
     }
 
     /// The wire `wire`, a `u64`, widened to `f64` by `to_f64`: the

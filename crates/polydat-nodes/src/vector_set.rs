@@ -24,11 +24,21 @@
 //! §9.1, "No state across pulls").
 //!
 //! Every family has one name a program calls, `vec_len`, `vec_at`,
-//! `vec_min`, `vec_max`, `vec_contains`, `vec_position`,
-//! `vec_count_below`, `vec_intersect_count`, `vec_set_eq` and `vec_eq`,
-//! resolved by the lane of its list (`Overload::by_lane`): `vec_len(v)`
-//! over a `vec_i32` builds `vec_len_i32`. The lane-suffixed forms below
-//! stay callable by name.
+//! `vec_slice`, `vec_tail`, `vec_last`, `vec_min`, `vec_max`,
+//! `vec_contains`, `vec_position`, `vec_count_below`,
+//! `vec_intersect_count`, `vec_set_eq` and `vec_eq`, resolved by the
+//! lane of its list (`Overload::by_lane`): `vec_len(v)` over a `vec_i32`
+//! builds `vec_len_i32`. The lane-suffixed forms below stay callable by
+//! name. `x[i]` and `x[lo..hi]` are `vec_at` and `vec_slice` written as
+//! the grammar's postfix (polydat_grammar.md §6.4).
+//!
+//! A list is also made here: `vec_of_u64`, `vec_of_i64`, `vec_of_f64`,
+//! `vec_of_bool` and `vec_of_str` are the lists a list literal with an
+//! element computed per cycle builds (polydat_grammar.md §2.5), the
+//! literal being their one name. A slice and a tail hold the elements of
+//! their range that the list has, so they always exist; an element that
+//! does not exist, `vec_at` past the end or `vec_last` of an empty list,
+//! is `None`.
 //!
 //! Every family exists for every numeric carrier, `<t>` one of `i8`,
 //! `i16`, `i32`, `i64`, `u64`, `f16`, `f32` and `f64`: `vec_len_<t>`,
@@ -823,6 +833,289 @@ list_overload!(ordered "vec_count_below": Elem);
 list_overload!("vec_intersect_count": List);
 list_overload!("vec_set_eq": List);
 list_overload!("vec_eq": List);
+
+// ── Making a list, and cutting one ──────────────────────────────────
+
+/// The compiled form of `vec_of_<t>`: its elements written into the
+/// step's own scratch entry ([`list_of_slot_kit`]), so a list made per
+/// cycle allocates nothing on a compiled engine once its entry has held
+/// it.
+///
+/// [`list_of_slot_kit`]: polydat::derive_support::list_of_slot_kit
+fn list_of_compiled<N: polydat::ast::PolydatNode>(
+    node: &N,
+    _wire_types: &[PortType],
+    _engine: polydat::Engine,
+) -> polydat::ast::CompiledSlotKit {
+    polydat::derive_support::list_of_slot_kit(node.meta().outs[0].typ)
+}
+
+/// `vec_of_u64(e_1, …, e_n)` — the list of its elements, in order: what
+/// a list literal of unsigned integers with an element computed per
+/// cycle builds (`[a, b + 1, 3]`, polydat_grammar.md §2.5).
+///
+/// A list literal of literals only is a constant and builds no node. On
+/// a compiled engine the step writes the elements into storage it keeps,
+/// and allocates nothing per evaluation after its first; the interpreter
+/// allocates the list it hands on.
+#[polydat::polydat_node(category = Arithmetic, variadic_min = 1, compiled_slot = list_of_compiled)]
+fn vec_of_u64(values: polydat::derive_support::Variadic<'_, u64>) -> Vec<u64> {
+    values.to_vec()
+}
+
+/// `vec_of_i64(e_1, …, e_n)` — the list of its elements, in order: what
+/// a list literal of integers, one of them signed, with an element
+/// computed per cycle builds. It allocates as `vec_of_u64` does.
+#[polydat::polydat_node(category = Arithmetic, variadic_min = 1, compiled_slot = list_of_compiled)]
+fn vec_of_i64(values: polydat::derive_support::Variadic<'_, i64>) -> Vec<i64> {
+    values.to_vec()
+}
+
+/// `vec_of_f64(e_1, …, e_n)` — the list of its elements, in order: what
+/// a list literal with a float among its numbers and an element computed
+/// per cycle builds, each integer element widened to `f64` as an
+/// operator widens it. It allocates as `vec_of_u64` does.
+#[polydat::polydat_node(category = Arithmetic, variadic_min = 1, compiled_slot = list_of_compiled)]
+fn vec_of_f64(values: polydat::derive_support::Variadic<'_, f64>) -> Vec<f64> {
+    values.to_vec()
+}
+
+/// `vec_of_bool(e_1, …, e_n)` — the list of its truth values, in order:
+/// what a list literal of `bool`s with an element computed per cycle
+/// builds. It allocates as `vec_of_u64` does.
+#[polydat::polydat_node(category = Arithmetic, variadic_min = 1, compiled_slot = list_of_compiled)]
+fn vec_of_bool(values: polydat::derive_support::Variadic<'_, bool>) -> Vec<bool> {
+    values.to_vec()
+}
+
+/// `vec_of_str(e_1, …, e_n)` — the list of its strings, in order: what a
+/// list literal of strings with an element computed per cycle builds.
+///
+/// A list of strings holds each as a shared string, so a compiled step
+/// makes one per element per evaluation from the bytes it reads, in a
+/// list whose storage it keeps.
+#[polydat::polydat_node(category = Arithmetic, variadic_min = 1, compiled_slot = list_of_compiled)]
+fn vec_of_str(values: &[&str]) -> Vec<Arc<str>> {
+    values.iter().map(|s| Arc::from(*s)).collect()
+}
+
+/// The compiled form of `vec_slice_<t>`: the elements of the range
+/// copied into the step's own scratch entry ([`sub_list_slot_kit`]).
+///
+/// [`sub_list_slot_kit`]: polydat::derive_support::sub_list_slot_kit
+fn slice_compiled<N: polydat::ast::PolydatNode>(
+    node: &N,
+    _wire_types: &[PortType],
+    _engine: polydat::Engine,
+) -> polydat::ast::CompiledSlotKit {
+    polydat::derive_support::sub_list_slot_kit(
+        node.meta().outs[0].typ,
+        polydat::derive_support::SubList::Slice,
+    )
+}
+
+/// The compiled form of `vec_tail_<t>`, as [`slice_compiled`] is of a
+/// slice.
+fn tail_compiled<N: polydat::ast::PolydatNode>(
+    node: &N,
+    _wire_types: &[PortType],
+    _engine: polydat::Engine,
+) -> polydat::ast::CompiledSlotKit {
+    polydat::derive_support::sub_list_slot_kit(
+        node.meta().outs[0].typ,
+        polydat::derive_support::SubList::Tail,
+    )
+}
+
+/// The interpreter's sub-list over the list it reads, a view of the
+/// list's own storage (`SliceArc::slice`): no element is copied and
+/// nothing is allocated. A list or a bound carried otherwise takes the
+/// node's plain evaluation, which copies.
+fn borrow_sub_list<N: polydat::ast::PolydatNode>(
+    range: polydat::derive_support::SubList,
+    node: &N,
+    inputs: &[polydat::ast::Value],
+    outputs: &mut [polydat::ast::Value],
+) {
+    use polydat::ast::Value;
+    let mut args = [0u64; 2];
+    for (arg, input) in args.iter_mut().zip(&inputs[1..]) {
+        let Value::U64(n) = input else {
+            return node.eval(inputs, outputs);
+        };
+        *arg = *n;
+    }
+    macro_rules! cut {
+        ($($variant:ident),+) => {
+            match &inputs[0] {
+                $(Value::$variant(list) => {
+                    let (lo, hi) = range.bounds(list.len(), &args);
+                    Value::$variant(list.slice(lo, hi))
+                })+
+                _ => return node.eval(inputs, outputs),
+            }
+        };
+    }
+    outputs[0] = cut!(
+        VecU64, VecI8, VecI16, VecI32, VecI64, VecF16, VecF32, VecF64, VecBool, VecStr
+    );
+}
+
+/// `vec_slice_<t>`'s state on the interpreter: none, and an evaluation
+/// that answers a view of its list ([`borrow_sub_list`]).
+mod slice_state {
+    use polydat::ast::{PolydatNode, ScratchBuf, ScratchElem, Value};
+
+    pub(super) fn layout<N>(_node: &N) -> Vec<ScratchElem> {
+        Vec::new()
+    }
+
+    pub(super) fn eval<N: PolydatNode>(
+        node: &N,
+        _scratch: &mut [ScratchBuf],
+        inputs: &[Value],
+        outputs: &mut [Value],
+    ) {
+        super::borrow_sub_list(
+            polydat::derive_support::SubList::Slice,
+            node,
+            inputs,
+            outputs,
+        );
+    }
+}
+
+/// `vec_tail_<t>`'s state on the interpreter, as [`slice_state`] is a
+/// slice's.
+mod tail_state {
+    use polydat::ast::{PolydatNode, ScratchBuf, ScratchElem, Value};
+
+    pub(super) fn layout<N>(_node: &N) -> Vec<ScratchElem> {
+        Vec::new()
+    }
+
+    pub(super) fn eval<N: PolydatNode>(
+        node: &N,
+        _scratch: &mut [ScratchBuf],
+        inputs: &[Value],
+        outputs: &mut [Value],
+    ) {
+        super::borrow_sub_list(
+            polydat::derive_support::SubList::Tail,
+            node,
+            inputs,
+            outputs,
+        );
+    }
+}
+
+/// The sub-list and last-element nodes of each carrier `$t`, whose
+/// elements are `$elem` and read as `$wide` (named `$shown`), `$read`
+/// making one of the other.
+macro_rules! sub_list_nodes {
+    ($($t:ident: $elem:ty => $wide:ty as $shown:literal, $read:expr);+ $(;)?) => { paste::paste! { $(
+        #[doc = "`vec_slice_" $t "(v, lo, hi)` — the elements of `v` at positions `lo` up to, not including, `hi`: what `v[lo..hi]` builds."]
+        ///
+        /// The positions are those of the range the list has: `hi` past
+        /// the end is the end, and a range that starts at or past its end
+        /// is empty. So a slice always exists, and `vec_len` of it says
+        /// how many of its positions the list had; an element that does
+        /// not exist is `None` (`vec_at`). On the interpreter the slice
+        /// is a view of the list's storage, copying nothing; on a
+        /// compiled engine the step copies the elements into storage it
+        /// keeps, and allocates nothing once it has held its longest
+        /// slice.
+        #[polydat::polydat_node(
+            category = Arithmetic,
+            state = slice_state,
+            compiled_slot = slice_compiled
+        )]
+        fn [<vec_slice_ $t>](v: &[$elem], lo: u64, hi: u64) -> Vec<$elem> {
+            let (lo, hi) = polydat::derive_support::slice_bounds(v.len(), lo, hi);
+            v[lo..hi].to_vec()
+        }
+
+        #[doc = "`vec_tail_" $t "(v, n)` — the last `n` elements of `v`, oldest first, or all of them when it holds fewer."]
+        ///
+        /// The trailing window of a list of samples a host appends to,
+        /// as `stability_profile` takes a scale's window; `vec_len` of
+        /// it says how many the list had. It borrows on the interpreter
+        /// and copies on a compiled engine, as `vec_slice` does.
+        #[polydat::polydat_node(
+            category = Arithmetic,
+            state = tail_state,
+            compiled_slot = tail_compiled
+        )]
+        fn [<vec_tail_ $t>](v: &[$elem], n: u64) -> Vec<$elem> {
+            let (lo, hi) = polydat::derive_support::tail_bounds(v.len(), n);
+            v[lo..hi].to_vec()
+        }
+
+        #[doc = "`vec_last_" $t "(v)` — the last element of `v`, as an `" $shown "`, or `None` for an empty list, which has none."]
+        ///
+        /// The newest of a list of samples a host appends to: what
+        /// `vec_at(v, vec_len(v) - 1)` reads, without the `u64`
+        /// subtraction that wraps for an empty list.
+        #[polydat::polydat_node(category = Arithmetic)]
+        fn [<vec_last_ $t>](v: &[$elem]) -> Option<$wide> {
+            v.last().map($read)
+        }
+    )+ } };
+}
+
+sub_list_nodes! {
+    u64: u64 => u64 as "u64", |e: &u64| *e;
+    i8: i8 => i64 as "i64", |e: &i8| e.wide();
+    i16: i16 => i64 as "i64", |e: &i16| e.wide();
+    i32: i32 => i64 as "i64", |e: &i32| e.wide();
+    i64: i64 => i64 as "i64", |e: &i64| *e;
+    f16: f16 => f64 as "f64", |e: &f16| e.wide();
+    f32: f32 => f64 as "f64", |e: &f32| e.wide();
+    f64: f64 => f64 as "f64", |e: &f64| *e;
+    bool: bool => bool as "bool", |e: &bool| *e;
+}
+
+// The forms over a list of strings, written out: the node attribute
+// reads a list of strings from the type as written, `&[Arc<str>]`.
+
+/// `vec_slice_str(v, lo, hi)` — the strings of `v` at positions `lo` up
+/// to, not including, `hi`: what `v[lo..hi]` builds over a list of
+/// strings.
+///
+/// The positions are those of the range the list has, as for every
+/// carrier. Each string is shared with the list, never copied.
+#[polydat::polydat_node(
+    category = Arithmetic,
+    state = slice_state,
+    compiled_slot = slice_compiled
+)]
+fn vec_slice_str(v: &[Arc<str>], lo: u64, hi: u64) -> Vec<Arc<str>> {
+    let (lo, hi) = polydat::derive_support::slice_bounds(v.len(), lo, hi);
+    v[lo..hi].to_vec()
+}
+
+/// `vec_tail_str(v, n)` — the last `n` strings of `v`, or all of them
+/// when it holds fewer, each shared with the list.
+#[polydat::polydat_node(
+    category = Arithmetic,
+    state = tail_state,
+    compiled_slot = tail_compiled
+)]
+fn vec_tail_str(v: &[Arc<str>], n: u64) -> Vec<Arc<str>> {
+    let (lo, hi) = polydat::derive_support::tail_bounds(v.len(), n);
+    v[lo..hi].to_vec()
+}
+
+/// `vec_last_str(v)` — the last string of `v`, shared with the list, or
+/// `None` for an empty list, which has none.
+#[polydat::polydat_node(category = Arithmetic)]
+fn vec_last_str(v: &[Arc<str>]) -> Option<Arc<str>> {
+    v.last().cloned()
+}
+
+list_overload!("vec_slice": Index, Index);
+list_overload!("vec_tail": Index);
+list_overload!("vec_last":);
 
 // ── Reading a list from text ────────────────────────────────────────
 

@@ -463,7 +463,11 @@ impl Compiler {
                         source.to_text(),
                     ));
                 }
-                Expr::ArrayLit(elements, span) => {
+                // A list literal of literals is a constant of the type
+                // the port takes; one with an element computed per cycle
+                // is a wire like any other expression (polydat_grammar.md
+                // §2.5).
+                Expr::ArrayLit(elements, span) if ListLiteral::of(elements, *span).is_ok() => {
                     let list = ListLiteral::of(elements, *span)?;
                     wire_types.push(list.natural_type().unwrap_or(PortType::VecI64));
                     wire_refs.push(WireRef::node(format!("__pending_{i}")));

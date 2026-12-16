@@ -28,15 +28,19 @@
 //!   product, a record accumulator, `None` skipped, elements filled by
 //!   name, alias and position, every stdlib reducer (`sum_of`,
 //!   `mean_of`, `variance_of`, `count_of`, `min_of`, `max_of`,
-//!   `ewma_of`, Welford's and Kahan's steps), and a module parameter of
-//!   the comprehension type `for`;
+//!   `ewma_of`, `any_of`, `all_of`, Welford's and Kahan's steps), a
+//!   module parameter of the comprehension type `for`, and folds over
+//!   zipped list wires, a record's members and a list literal beside
+//!   them;
 //! - [`LATES`]: constants fixed at initialization: an `extern`
 //!   captured by a `const` feeding a node's constant parameter,
 //!   directly, through an expression, through a partial application
 //!   and through a fold's map, read as a value too, and a `for`
 //!   element feeding one;
 //! - [`LISTS`]: `vec_u64` and `vec_bool` list literals and externs and
-//!   their families and reductions;
+//!   their families and reductions, list literals of values computed
+//!   per cycle of every kind, the postfix index over a list, a member
+//!   and a literal, every slice form, `vec_tail` and `vec_last`;
 //! - [`PREDICATES`]: the predicate rule (`is_…` and `has_…` answer
 //!   `bool`, read bare, negated, as a condition and combined),
 //!   `stability` and its `stable` member, `stability_profile` with and
@@ -452,6 +456,27 @@ const FOLDS: &[Form] = &[
          fo_positional := fold(for a in 0..{fo_n}, b in 10..12, f64_add(_, _), 0.0, map: fo_mix(b: _ as x, a: _ as y))\n\
          fo_stepped := fold(for a in 0..{fo_n}, b in 10..12, fo_add, (@X@) as f64)\n",
     ),
+    inlined(
+        "`any_of` and `all_of`",
+        "fo_any := any_of(for i in 0..{fo_n}, map: u64_gt(_, @X@))\n\
+         fo_all := all_of(for i in 0..{fo_n}, map: u64_lt(_, @X@ + 3))\n\
+         fo_none := any_of(for i in 0..{fo_n}, map: fo_gap) && all_of(for i in 0..{fo_n}, map: fo_gap)\n\
+         fo_gap(i: u64) -> (b: bool) := {\n    b := value_if(i % 2 == 0, i < 100)\n}\n",
+        "fo_any := @N@ > @X@ + 1\nfo_all := @N@ <= @X@ + 3\nfo_none := @N@ > 0\n",
+        &["fo_any", "fo_all", "fo_none"],
+    ),
+    inlined(
+        "a fold over zipped list wires, a record's members and a list literal",
+        "fo_l := [@X@, 2, 3]\n\
+         fo_zm(a: u64, b: u64) -> (y: f64) := {\n    y := to_f64(a * b)\n}\n\
+         fo_z := sum_of(for (a, b) in (fo_l, [4, 5, 6]), map: fo_zm)\n\
+         fo_pr := stability_profile([1.0, 1.1, 0.9, 1.0, 1.05, 0.95], [2, 4, 6], min_samples: 2, margin: 0.5)\n\
+         fo_q(s: bool, c: f64, k: u64) -> (y: bool) := {\n    y := s && c * k > 1.0\n}\n\
+         fo_zq := any_of(for (s, c, k) in (fo_pr.stable, fo_pr.center, [2, 4, 6]), map: fo_q)\n\
+         fo_zt := count_of(for (a, b) in zip_truncate(fo_l, 0..{fo_n}), map: fo_zm)\n",
+        "fo_z := to_f64(@X@ * 4 + 28)\nfo_zq := true\nfo_zt := min(3, @N@)\n",
+        &["fo_z", "fo_zq", "fo_zt"],
+    ),
     form(
         "a module parameter of the comprehension type `for`",
         "fo_total(src: for, f: fn(...) -> f64) -> (t: f64) := {\n    t := sum_of(src, map: f) + mean_of(src, map: f)\n}\n\
@@ -535,6 +560,36 @@ const LISTS: &[Form] = &[
         "ls_t := str_to_vec_u64(\"[1, 2, @N@]\")\nls_q := str_to_vec_bool(\"[true, false]\")\n\
          ls_ty := type_of([true, false])\nls_p := vec_position(ls_t, @X@)\n",
     ),
+    inlined(
+        "list literals of values computed per cycle",
+        "ls_w := [@X@, @X@ + 1, @N@]\nls_wa := vec_len(ls_w) + vec_at(ls_w, 1)\n\
+         ls_wf := [(@X@) as f64, 2, 0.5]\nls_wb := [@X@ > 2, true]\nls_ws := [\"n{@X@}\", \"b\"]\n\
+         ls_wi := [to_i64(@X@), -1]\nls_wl := vec_len(ls_wf) + vec_len(ls_wb) + vec_len(ls_ws) + vec_len(ls_wi)\n",
+        "ls_wa := 3 + @X@ + 1\nls_wl := 9\n",
+        &["ls_wa", "ls_wl"],
+    ),
+    inlined(
+        "a postfix index over a list, a member and a literal",
+        "ls_u := [3, 1, @N@, @X@]\nls_i := ls_u[@X@ % 4] + [@X@, 9][1]\n\
+         ls_m := stability_profile([1.0, 1.1, 0.9, 1.0], [2, 4], margin: 0.5).covered[1] + @X@\n",
+        "ls_u := [3, 1, @N@, @X@]\nls_i := vec_at(ls_u, @X@ % 4) + 9\nls_m := 4 + @X@\n",
+        &["ls_i", "ls_m"],
+    ),
+    inlined(
+        "every slice form",
+        "ls_u := [3, 1, @N@, @X@, 7]\nls_s := ls_u[1..3]\nls_si := ls_u[1..=3]\nls_so := ls_u[(@X@ % 5)..]\n\
+         ls_sh := ls_u[..2]\nls_sx := ls_u[..=@N@]\nls_sl := vec_len(ls_u[@X@..@X@ + 2]) + vec_len(ls_u[..])\n",
+        "ls_u := [3, 1, @N@, @X@, 7]\nls_s := vec_slice(ls_u, 1, 3)\nls_si := vec_slice(ls_u, 1, 4)\n\
+         ls_so := vec_slice(ls_u, @X@ % 5, 9)\nls_sh := vec_slice(ls_u, 0, 2)\nls_sx := vec_slice(ls_u, 0, @N@ + 1)\n\
+         ls_sl := vec_len(vec_slice(ls_u, @X@, @X@ + 2)) + 5\n",
+        &["ls_s", "ls_si", "ls_so", "ls_sh", "ls_sx", "ls_sl"],
+    ),
+    form(
+        "a tail, a last element and an index past the end",
+        "ls_e := [2, 4, 6, @X@]\nls_t := vec_tail(ls_e, @X@ % 6)\nls_l := vec_last(ls_t)\n\
+         ls_tl := vec_len(ls_t)\nls_past := ls_e[@X@ + 10]\n",
+    )
+    .may_be_none(),
     form(
         "list equality and intersection",
         "ls_a := [1, 2, @N@]\nls_b := [@N@, 2, 1]\nls_same := vec_set_eq(ls_a, ls_b)\nls_eq := vec_eq(ls_a, ls_b)\n\
@@ -685,6 +740,34 @@ const REFUSALS: &[(&str, &str)] = &[
     (
         "rf_a := [1, true]\n",
         "a list literal holds numbers, strings or bools, one kind",
+    ),
+    (
+        "rf_a := [cycle, true]\n",
+        "a list literal holds numbers, strings or bools, one kind",
+    ),
+    (
+        "rf_a := [cycle, -1]\n",
+        "no integer type holds every value of both",
+    ),
+    (
+        "rf_a := [[1, 2], cycle]\n",
+        "an element of a list is a number, a string or a bool",
+    ),
+    (
+        "rf_a := assert_one_of(cycle, [cycle, 1])\n",
+        "its element `cycle` is not a literal",
+    ),
+    (
+        "extern rf_v: vec_u64 = [cycle]\n",
+        "its element `cycle` is not a literal",
+    ),
+    (
+        "rf_a := [1, 2][1..=]\n",
+        "a slice's `..=` names its last position",
+    ),
+    (
+        "rf_a := any_of(for i in 0..3, map: to_f64(_))\n",
+        "fn(...) -> bool",
     ),
     (
         "rf_k(f: fn(f64) -> f64, x: f64) -> (y: f64) := {\n    g := f\n    y := x\n}\nrf_a := rf_k(f64_neg, 1.0)\n",
@@ -1206,7 +1289,7 @@ fn check_refused(source: &str, needle: &str, sweep: bool) -> Vec<String> {
 fn check_inlined(plan: &Plan, n: u64, got: &Run) -> (Vec<String>, bool) {
     let mut failures = Vec::new();
     let mut any = false;
-    let heads = ["", FN_HEAD, "", "", "", PRED_HEAD];
+    let heads = ["", FN_HEAD, FOLD_HEAD, "", "", PRED_HEAD];
     for (i, form) in plan.forms().into_iter().enumerate() {
         let Some((by_hand, outputs)) = form.inlined else {
             continue;

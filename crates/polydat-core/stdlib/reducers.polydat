@@ -213,3 +213,43 @@ ewma_of(alpha: f64, source: for, map: fn(...) -> f64) -> (v: f64) := {
     e := fold(source, ewma_step(alpha: alpha, e: _, x: _), ewma(0, 0.0), map: map)
     v := value_if(e.n > 0, e.v)
 }
+
+// One truth `x` into whether some sample holds: a `None` sample leaves
+// it as it is.
+//
+// Example:
+//   b := any_step(b: false, x: true)
+any_step(b: bool, x: bool) -> (b: bool) := {
+    b := b || default_or(x, false)
+}
+
+// One truth `x` into whether every sample holds: a `None` sample leaves
+// it as it is.
+//
+// Example:
+//   b := all_step(b: true, x: false)
+all_step(b: bool, x: bool) -> (b: bool) := {
+    b := b && default_or(x, true)
+}
+
+// Whether the map, a `fn(...) -> bool`, answers `true` for some tuple
+// of the comprehension; `false` for no sample, and a `None` sample is
+// skipped. The fold visits every tuple: it does not stop at the first
+// that holds.
+//
+// Example:
+//   ok := any_of(source: for i in 0..8, map: u64_gt(_, 6))
+any_of(source: for, map: fn(...) -> bool) -> (ok: bool) := {
+    ok := fold(source, any_step, false, map: map)
+}
+
+// Whether the map, a `fn(...) -> bool`, answers `true` for every tuple
+// of the comprehension; `true` for no sample, and a `None` sample is
+// skipped. The fold visits every tuple: it does not stop at the first
+// that fails.
+//
+// Example:
+//   ok := all_of(source: for i in 0..8, map: u64_lt(_, 8))
+all_of(source: for, map: fn(...) -> bool) -> (ok: bool) := {
+    ok := fold(source, all_step, true, map: map)
+}

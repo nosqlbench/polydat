@@ -69,6 +69,32 @@ impl Parser {
         self.tokens[self.pos].span
     }
 
+    /// The kind of the token after the current one, or the current one
+    /// at the end of the input.
+    fn peek_next(&self) -> &TokenKind {
+        &self.tokens[(self.pos + 1).min(self.tokens.len() - 1)].kind
+    }
+
+    /// Whether the current token is a `.` that begins a member access:
+    /// one not followed by another `.`, which with it is a range's `..`
+    /// (a slice's, `x[a..b]`, polydat_grammar.md §6.4).
+    fn at_member_dot(&self) -> bool {
+        matches!(self.peek(), TokenKind::Dot) && !matches!(self.peek_next(), TokenKind::Dot)
+    }
+
+    /// Whether the current token is the `..` of a range.
+    fn at_range_dots(&self) -> bool {
+        matches!(self.peek(), TokenKind::Dot) && matches!(self.peek_next(), TokenKind::Dot)
+    }
+
+    /// Whether the current token is on the line of the token before it,
+    /// so a `[` there indexes what precedes it rather than opening a list
+    /// on a line of its own; the lexer gives the parser no line ends, as
+    /// for a call's `(` (polydat_grammar.md §6.4).
+    fn on_previous_line(&self) -> bool {
+        self.pos > 0 && self.tokens[self.pos - 1].span.line == self.tokens[self.pos].span.line
+    }
+
     fn advance(&mut self) -> &Token {
         let tok = &self.tokens[self.pos];
         if self.pos < self.tokens.len() - 1 {
@@ -1274,15 +1300,79 @@ fn parse_atom(p: &mut Parser) -> Result<Expr, String> {
         }
         _ => {
             let mut expr = parse_primary(p)?;
-            while matches!(p.peek(), TokenKind::Dot) {
-                let at = p.span();
-                p.advance();
-                let member = p.expect_ident()?;
-                expr = Expr::member(expr, member, at);
+            loop {
+                if p.at_member_dot() {
+                    let at = p.span();
+                    p.advance();
+                    let member = p.expect_ident()?;
+                    expr = Expr::member(expr, member, at);
+                } else if matches!(p.peek(), TokenKind::LBracket) && p.on_previous_line() {
+                    expr = parse_index(p, expr)?;
+                } else {
+                    return Ok(expr);
+                }
             }
-            Ok(expr)
         }
     }
+}
+
+/// Parse the postfix `[…]` after `base`, at its `[`: an index `base[i]`
+/// or a slice `base[lo..hi]`, `base[lo..=hi]`, `base[lo..]`,
+/// `base[..hi]` (polydat_grammar.md §6.4). Each is sugar for the list
+/// node it names, as `a + b` is for an operator's node: `base[i]` is
+/// `vec_at(base, i)`, `base[lo..hi]` is `vec_slice(base, lo, hi)`, an
+/// open start is `0`, an open end is `u64::MAX` (the end of every
+/// list), and `..=hi` is `..hi + 1`.
+fn parse_index(p: &mut Parser, base: Expr) -> Result<Expr, String> {
+    let span = p.span();
+    p.advance(); // consume '['
+    let call = |func: &str, args: Vec<Expr>| {
+        Expr::Call(CallExpr {
+            func: func.to_string(),
+            args: args.into_iter().map(Arg::Positional).collect(),
+            span,
+        })
+    };
+    let lo = if p.at_range_dots() {
+        None
+    } else {
+        Some(parse_expr(p)?)
+    };
+    if !p.at_range_dots() {
+        p.expect(&TokenKind::RBracket)?;
+        let index = lo.expect("an index without a range has its expression");
+        return Ok(call("vec_at", vec![base, index]));
+    }
+    p.advance();
+    p.advance(); // consume `..`
+    let inclusive = matches!(p.peek(), TokenKind::Eq);
+    if inclusive {
+        p.advance();
+    }
+    let hi = if matches!(p.peek(), TokenKind::RBracket) {
+        if inclusive {
+            return Err(format!(
+                "a slice's `..=` names its last position, and `]` follows it at {}; \
+                 write `[lo..]` for the rest of the list",
+                p.span()
+            ));
+        }
+        Expr::IntLit(u64::MAX, span)
+    } else {
+        let end = parse_expr(p)?;
+        if inclusive {
+            Expr::BinOp(
+                Box::new(end),
+                BinOpKind::Add,
+                Box::new(Expr::IntLit(1, span)),
+            )
+        } else {
+            end
+        }
+    };
+    p.expect(&TokenKind::RBracket)?;
+    let lo = lo.unwrap_or(Expr::IntLit(0, span));
+    Ok(call("vec_slice", vec![base, lo, hi]))
 }
 
 /// Parse a primary expression: a literal, a name, a call, a dotted
@@ -1339,7 +1429,7 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
                 // statement (`x := cycle` then `(a, b) := …`), since
                 // the lexer gives the parser no line ends.
                 parse_call(p, name, span)
-            } else if matches!(p.peek(), TokenKind::Dot) {
+            } else if p.at_member_dot() {
                 parse_field_chain(p, name, span)
             } else if name == "true" || name == "false" {
                 // The boolean literals (polydat_grammar.md §2.6): a
@@ -1355,7 +1445,7 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
         TokenKind::Input => {
             p.advance();
             let name = "input".to_string();
-            if matches!(p.peek(), TokenKind::Dot) {
+            if p.at_member_dot() {
                 parse_field_chain(p, name, span)
             } else {
                 Ok(Expr::Ident(name, span))
@@ -1369,7 +1459,7 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
         TokenKind::Cursor => {
             p.advance();
             let name = "cursor".to_string();
-            if matches!(p.peek(), TokenKind::Dot) {
+            if p.at_member_dot() {
                 parse_field_chain(p, name, span)
             } else {
                 Ok(Expr::Ident(name, span))
@@ -1381,7 +1471,7 @@ fn parse_primary(p: &mut Parser) -> Result<Expr, String> {
         TokenKind::Over => {
             p.advance();
             let name = "over".to_string();
-            if matches!(p.peek(), TokenKind::Dot) {
+            if p.at_member_dot() {
                 parse_field_chain(p, name, span)
             } else {
                 Ok(Expr::Ident(name, span))
@@ -1634,7 +1724,7 @@ fn parse_field_chain(p: &mut Parser, base: String, span: Span) -> Result<Expr, S
     p.advance(); // consume the first '.'
     let mut source = base;
     let mut field = p.expect_ident()?;
-    while matches!(p.peek(), TokenKind::Dot) {
+    while p.at_member_dot() {
         p.advance();
         source = format!("{source}__{field}");
         field = p.expect_ident()?;
@@ -2363,6 +2453,92 @@ mod tests {
             Arg::Positional(Expr::Call(inner)) => assert_eq!(inner.func, "abs"),
             other => panic!("expected abs call, got {other:?}"),
         }
+    }
+
+    /// The value of the one binding `src` holds.
+    fn bound_value(src: &str) -> Expr {
+        match &parse_str(src).statements[0] {
+            Statement::Binding(b) => b.value.clone(),
+            other => panic!("expected a binding, got {other:?}"),
+        }
+    }
+
+    /// `func(args…)` as the parser writes it, compared by its printed
+    /// form, which names the call and its arguments.
+    fn printed(e: &Expr) -> String {
+        crate::pprint::pp_expr(e)
+    }
+
+    /// A postfix `[i]` is `vec_at` and a postfix `[lo..hi]` `vec_slice`,
+    /// over any list-valued expression, the open ends `0` and `u64::MAX`
+    /// and `..=hi` the end `hi + 1` (polydat_grammar.md §6.4).
+    #[test]
+    fn a_postfix_index_and_slice_are_their_list_nodes() {
+        let cases = [
+            ("x := a[0]", "vec_at(a, 0)"),
+            ("x := a[i + 1]", "vec_at(a, (i + 1))"),
+            ("x := p.stable[0]", "vec_at(p.stable, 0)"),
+            ("x := f(w).center[2]", "vec_at(f(w).center, 2)"),
+            ("x := [a, b][1]", "vec_at([a, b], 1)"),
+            ("x := a[1..3]", "vec_slice(a, 1, 3)"),
+            ("x := a[lo..hi]", "vec_slice(a, lo, hi)"),
+            ("x := a[lo..=hi]", "vec_slice(a, lo, (hi + 1))"),
+            ("x := a[2..]", "vec_slice(a, 2, 18446744073709551615)"),
+            ("x := a[..n]", "vec_slice(a, 0, n)"),
+            ("x := a[..=n]", "vec_slice(a, 0, (n + 1))"),
+            ("x := a[..]", "vec_slice(a, 0, 18446744073709551615)"),
+            ("x := a[1..3][0]", "vec_at(vec_slice(a, 1, 3), 0)"),
+            ("x := a[0].m", "vec_at(a, 0).m"),
+            ("x := -a[0]", "(-vec_at(a, 0))"),
+            (
+                "x := a[0] + b[1] * 2",
+                "(vec_at(a, 0) + (vec_at(b, 1) * 2))",
+            ),
+            ("x := a[vec_len(a) - 1]", "vec_at(a, (vec_len(a) - 1))"),
+        ];
+        for (src, want) in cases {
+            let e = bound_value(src);
+            assert_eq!(printed(&e), want, "{src}");
+            // The printed call parses back to the same tree.
+            let again = bound_value(&format!("x := {}", printed(&e)));
+            assert_eq!(printed(&again), want, "{src}");
+        }
+    }
+
+    /// A `[` that opens a line is not an index of what ends the line
+    /// before it, as a `(` that opens a line is no call: the lexer gives
+    /// the parser no line ends, and statement boundaries decide. A list
+    /// literal after a comma is a list, and `..` in brackets is a range,
+    /// never a member access.
+    #[test]
+    fn a_postfix_bracket_is_on_its_expressions_line() {
+        let err = parse_str_err("x := a\n[1, 2]\n");
+        assert!(!err.is_empty());
+        // On the same line it indexes; on the next line of a call's
+        // arguments it is the next argument's list.
+        assert_eq!(printed(&bound_value("x := f(a,\n[1, 2])")), "f(a, [1, 2])");
+        assert_eq!(
+            printed(&bound_value("x := f(\n  a\n)[0]")),
+            "vec_at(f(a), 0)"
+        );
+        assert!(!parse_str_err("x := f(a\n[1])").is_empty());
+        // `lo` a name: its `.` and the next are the range, no member.
+        assert_eq!(printed(&bound_value("x := a[b..c]")), "vec_slice(a, b, c)");
+        assert_eq!(
+            printed(&bound_value("x := a[p.q..r.s]")),
+            "vec_slice(a, p.q, r.s)"
+        );
+        // A list literal of lists is no index.
+        assert!(matches!(bound_value("x := [[1], [2]]"), Expr::ArrayLit(..)));
+    }
+
+    /// A slice's `..=` names its last position, so it is not open.
+    #[test]
+    fn an_inclusive_slice_names_its_end() {
+        let err = parse_str_err("x := a[1..=]");
+        assert!(err.contains("`..=` names its last position"), "{err}");
+        let err = parse_str_err("x := a[]");
+        assert!(err.contains("expected expression"), "{err}");
     }
 
     #[test]

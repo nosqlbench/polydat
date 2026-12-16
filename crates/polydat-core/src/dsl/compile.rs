@@ -5005,9 +5005,11 @@ mod tests {
 
     #[test]
     fn array_literal_in_argument_position_is_the_ports_list() {
-        // A list literal in an argument is the same constant list, of the
-        // port's list type where the port has one; an element that is
-        // not a literal is refused, naming it.
+        // A list literal of literals in an argument is the same constant
+        // list, of the port's list type where the port has one. One with
+        // an element computed per cycle is a wire, made by a library node
+        // (`vec_of_<t>`, `tests/language_types.rs`); a constant list
+        // parameter refuses it, naming the element.
         let mut kernel = compile_interpreter(
             "input cycle: u64\nout := printf(\"{}\", [4, -5, 6])",
             &CompileOptions::default(),
@@ -5019,10 +5021,10 @@ mod tests {
             crate::ast::Value::Str("[4,-5,6]".into())
         );
         let err = compile_interpreter(
-            "input cycle: u64\nout := printf(\"{}\", [cycle, 2])",
+            "input cycle: u64\nextern xs: vec_u64 = [cycle, 2]",
             &CompileOptions::default(),
         )
-        .expect_err("a list literal is a constant");
+        .expect_err("a starting value is a constant");
         assert!(
             err.to_string()
                 .contains("its element `cycle` is not a literal"),

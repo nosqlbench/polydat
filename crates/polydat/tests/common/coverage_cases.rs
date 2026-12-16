@@ -483,6 +483,10 @@ fn family_program(name: &str) -> Option<String> {
             format!("{family}_{t}(a)")
         }
         "vec_at" => format!("vec_at_{t}(a, 1)"),
+        "vec_slice" => format!("vec_slice_{t}(a, 1, 3)"),
+        "vec_tail" => format!("vec_tail_{t}(a, 2)"),
+        "vec_last" => format!("vec_last_{t}(a)"),
+        "vec_of" => format!("vec_of_{t}(x, x)"),
         "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_{t}(a, x)"),
         "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_{t}(a, b)"),
         _ => return None,
@@ -513,6 +517,10 @@ fn u64_family_program(family: &str) -> Option<String> {
             format!("{family}_u64(a)")
         }
         "vec_at" => "vec_at_u64(a, 1)".to_string(),
+        "vec_slice" => "vec_slice_u64(a, 1, 3)".to_string(),
+        "vec_tail" => "vec_tail_u64(a, 2)".to_string(),
+        "vec_last" => "vec_last_u64(a)".to_string(),
+        "vec_of" => "vec_of_u64(x, 2, x)".to_string(),
         "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_u64(a, x)"),
         "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_u64(a, b)"),
         _ => return None,
@@ -533,6 +541,10 @@ fn bool_family_program(family: &str) -> Option<String> {
     let call = match family {
         "vec_len" | "vec_count_true" => format!("{family}_bool(a)"),
         "vec_at" => "vec_at_bool(a, 1)".to_string(),
+        "vec_slice" => "vec_slice_bool(a, 1, 3)".to_string(),
+        "vec_tail" => "vec_tail_bool(a, 2)".to_string(),
+        "vec_last" => "vec_last_bool(a)".to_string(),
+        "vec_of" => "vec_of_bool(x, true)".to_string(),
         "vec_contains" | "vec_position" => format!("{family}_bool(a, x)"),
         "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_bool(a, b)"),
         _ => return None,
@@ -553,6 +565,10 @@ fn str_family_program(family: &str) -> Option<String> {
     let call = match family {
         "vec_len" | "vec_min" | "vec_max" => format!("{family}_str(a)"),
         "vec_at" => "vec_at_str(a, 1)".to_string(),
+        "vec_slice" => "vec_slice_str(a, 1, 3)".to_string(),
+        "vec_tail" => "vec_tail_str(a, 2)".to_string(),
+        "vec_last" => "vec_last_str(a)".to_string(),
+        "vec_of" => "vec_of_str(x, \"b\")".to_string(),
         "vec_contains" | "vec_position" | "vec_count_below" => format!("{family}_str(a, x)"),
         "vec_intersect_count" | "vec_set_eq" | "vec_eq" => format!("{family}_str(a, b)"),
         _ => return None,

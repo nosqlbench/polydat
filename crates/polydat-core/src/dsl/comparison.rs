@@ -135,8 +135,9 @@ impl Compiler {
 
 impl Compiler {
     /// The wire of `expr`, an operand of a comparison read as type `ty`:
-    /// a list literal as a constant list of `ty`, any other operand as
-    /// it is.
+    /// a list literal of literals as a constant list of `ty`, any other
+    /// operand, a list literal with an element computed per cycle among
+    /// them, as it is.
     fn comparison_operand(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -144,7 +145,10 @@ impl Compiler {
         ty: PortType,
     ) -> Result<crate::compile::assembly::WireRef, String> {
         match expr {
-            Expr::ArrayLit(elements, span) if super::literal::element_type(ty).is_some() => {
+            Expr::ArrayLit(elements, span)
+                if super::literal::element_type(ty).is_some()
+                    && super::literal::ListLiteral::of(elements, *span).is_ok() =>
+            {
                 let list = super::literal::ListLiteral::of(elements, *span)?;
                 self.list_wire(asm, &list, ty, *span)
             }

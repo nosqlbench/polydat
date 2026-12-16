@@ -172,6 +172,12 @@ path = "tests/variadic_in_place.rs"
 name = "select_in_place"
 path = "tests/select_in_place.rs"
 
+# Installs a counting global allocator, so it runs with nothing else in
+# its binary.
+[[test]]
+name = "windowed_rule"
+path = "tests/windowed_rule.rs"
+
 [[bench]]
 name = "polydat_throughput"
 harness = false

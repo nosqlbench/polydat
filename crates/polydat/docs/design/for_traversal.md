@@ -333,7 +333,7 @@ Element types are determined at compile time from the source:
 | One name of the enclosing scope, bare (`n`) or as a whole placeholder (`{n}`) | The wire's own type for `u64`, `i64`, `u128`, `i128`, `f64` and `bool`; `f64` for a float vector's lanes, `i64` for a signed integer vector's (`vec_i64`), `u64` for a `vec_u64`'s and `bool` for a `vec_bool`'s; `str` for a list of strings (`vec_str`), each string shared with the list; `json` for a `json` wire, each element of an array or the value whole; `dyn` for a string wire and a `dyn` wire |
 | An element an earlier clause of the same comprehension binds, bare (`q in p`) or as a whole placeholder (`{p}`) | What a wire of the earlier element's type yields, by the row above: an `i64` element yields itself, a `json` element `json`, a string element's tokens `dyn`; an element of another type yields its own type |
 | A composed name (`{a_{b}}`) and a name the scope does not have | `dyn` |
-| A generator node call | The node's declared return type |
+| A generator node call, or any other expression (`vec_slice(xs, 1, 3)`, `xs[1..3]`, `p.center`) | What a wire of the expression's type yields, by the row of one name above: a list's elements in its lane's wide scalar, a scalar itself, a string's tokens `dyn`; the expression's own type for any other (`ext`) |
 | A generator expression naming a `Streamer` wire | `ext` (the probe's type) |
 
 Every row of the table, clause by clause (`xs` is a `vec_f64`, `ys` a

@@ -92,6 +92,12 @@ How the parts work and how to use them from a host program.
   version, the porting guide every minor release ships, and the steps
   of a release, including raising the internal dependency requirements so a host's
   lockfile picks up every crate the release publishes.
+- [Porting to 0.19.0](guides/porting_to_0_19_0.md): every change a host
+  sees from 0.18.0 to 0.19.0: a list literal of values computed per
+  cycle (`[n]`), the postfix index and slice of a list (`p.stable[0]`,
+  `rates[lo..]`), a list's tail and last element, the `any_of` and
+  `all_of` reducers, and a zip over list wires and a record's members,
+  which a windowed stability rule is written with (issue #3).
 - [Porting to 0.18.0](guides/porting_to_0_18_0.md): every change a host
   sees from 0.17.0 to 0.18.0: an embedded evaluation's error names its
   cause, so a value the build could not compute (`BuildValue`) and a

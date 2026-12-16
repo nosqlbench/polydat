@@ -1274,8 +1274,13 @@ impl Compiler {
                 )),
             };
         }
-        if let Expr::ArrayLit(elements, list_span) = expr {
-            let list = ListLiteral::of(elements, *list_span)?;
+        // A list literal of literals is a constant of the parameter's
+        // type; one with an element computed per cycle is a wire, typed
+        // and widened below as any expression is (polydat_grammar.md
+        // §2.5).
+        if let Expr::ArrayLit(elements, list_span) = expr
+            && let Ok(list) = ListLiteral::of(elements, *list_span)
+        {
             let wire = self
                 .list_wire(asm, &list, declared, *list_span)
                 .map_err(|e| {

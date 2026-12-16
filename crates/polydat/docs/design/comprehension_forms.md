@@ -802,11 +802,15 @@ pulls it and meets the error rather than reading positions only up to
 the shortest child.
 
 - Children must have **disjoint name sets** (same as cartesian).
-- Children must be **bounded** under `Strict` and `Truncate`
-  (cardinality must be known to compute the diagonal endpoint).
-  `Cycle` permits children whose count is unknown; its
-  cardinality is then `Unbounded`, and the operand plan below
-  says how each such child is held.
+- A child's count may be unknown when the program is built, in every
+  mode: a source over a wire (`({ticks}, 1..10)`, `(p.stable,
+  p.center, [6, 12])`), a placeholder, or a range or generator that
+  reads a name is a list once the traversal opens, and the zip counts it
+  then, so `Strict` checks the lengths and `Truncate` takes the shortest
+  when it opens, as the runtime evaluates every child before it pairs
+  them. Its cardinality is `Unbounded` until then, which a non-`Lex`
+  order over the zip still refuses (V6). The operand plan below says how
+  a `Cycle` child of unknown count is held.
 
 **Empty operands.** Every tuple of a zip binds every name of every
 child, so an empty child leaves no value to bind. Under `Truncate`
@@ -855,13 +859,33 @@ for (t, x, c) in zip_cycle({ticks}, 1..1000, ["a", "b", "c"]) {
 
 The zips refused when they compile, and a Strict mismatch found where
 the shorter child ends (here by a fold evaluated when the program is
-built, §9.5.5):
+built, §9.5.5, and by a traversal when it opens over a wire whose count
+the build does not know):
 
 ```text
 for (x, x) in (1..3, 1..3) { … }                    # V1: `zip` binds the name `x` more than once
 for (x, y) in (0.0..1.0, 1..3) { … }                # V7: zip in Strict mode: zip children must all be discrete; a continuous source was found
-for (t, x) in ({ticks}, 1..10) { … }                # V6: `zip` cannot materialize a Unbounded stream
 s := fold(for (x, y) in (1..4, 1..5), add3, 0)      # a value this program computes at build could not be computed: fold at line …: the source failed: zip strict: child lengths differ ([3, 4])
+for (t, x) in ({ticks}, 1..10) { … }                # builds; the traversal fails when it opens: zip strict: child lengths differ ([4, 9])
+```
+
+Zips over wires, the members of a record among them, and a list
+literal beside them, folded per cycle (§9.5.5):
+
+```polydat compile
+input cycle: u64
+extern ticks: vec_u64 = "[1, 2, 3, 4]"
+extern xs: vec_f64 = "[1.0, 1.5, 0.5, 1.0, 1.25, 0.75]"
+weighted(t: u64, k: u64) -> (y: f64) := {
+    y := to_f64(t * k)
+}
+scaled(s: bool, c: f64, k: u64) -> (y: f64) := {
+    y := if(s, c * k, 0.0)
+}
+p := stability_profile(xs, [2, 4, 6], min_samples: 2)
+w := sum_of(for (t, k) in (ticks, [4, 3, 2, 1]), map: weighted)
+q := sum_of(for (s, c, k) in (p.stable, p.center, [2, 4, 6]), map: scaled)
+r := sum_of(for (t, k) in zip_truncate(ticks, 1..100), map: weighted)
 ```
 
 **Tuple shape:** disjoint union of children's tuple shapes.
@@ -1511,14 +1535,17 @@ satisfy the predicate."
 
 **Axiom V6 (discrete-bounded-required operations on unbounded
 discrete inputs).** `order` with a materializing strategy
-(every strategy except `Lex`) and `zip` under `Strict` or
-`Truncate` mode require their discrete input to have known
-finite cardinality (`Bounded(n)` or `BoundedAtMost(n)`).
-Applying these to an `Unbounded` discrete comprehension is
+(every strategy except `Lex`) requires its discrete input to have
+known finite cardinality (`Bounded(n)` or `BoundedAtMost(n)`).
+Applying it to an `Unbounded` discrete comprehension is
 invalid; validation rejects it with "V6: `<operator>` cannot
 materialize a <cardinality> stream". *Reason:*
 materialization assumes the stream fits in memory, and the
 validator rejects a form that would exhaust memory at runtime.
+A `zip` takes a child of unknown count in every mode: every discrete
+source is a list once the traversal opens (a wire's, a placeholder's,
+a generator's values), so a `Strict` or `Truncate` zip counts its
+children then, and a `Strict` mismatch is V7's runtime error (§3.3).
 
 V6 is the **discrete unboundedness** rejection. The companion
 rejection for `Continuous` / `ContinuousAtMost` inputs is V8 —
@@ -1606,7 +1633,7 @@ class operands.
 
 Forms each axiom accepts: a name of the scope a source and a predicate
 read (V3), an order over one filter (V5, the edge midpoints above), a
-cycle zip of two unknown counts (V6's exception), a hybrid space
+zip of unknown counts in any mode (V6's exception), a hybrid space
 sampled by an order (V8), and a union of sampled continuous spaces
 (V9):
 
@@ -1649,7 +1676,6 @@ for k in 0..zz { … }                                                  # V3: `z
 for k in 1..4, j in 0..{k} order halton/3 { … }                       # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
 for t in {ticks} order shuffle { … }                                  # V4: strategy `Shuffle` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
 for k in 1..10, limit in 1..10 where {k} * {limit} <= 50 order lex/3 order halton/2 { … }   # V4: strategy `Halton` cannot take this input: input has no closed-form index function (a filter's output, a dependent cartesian, or a truncated Lex order over one)
-for (t, x) in zip_truncate({ticks}, 1..10) { … }                      # V6: `zip` cannot materialize a Unbounded stream
 for (x, y) in (0.0..1.0, 1..3) { … }                                  # V7: zip in Strict mode: zip children must all be discrete; a continuous source was found
 for x in 0.0..1.0 { … }                                               # V8: continuous source: it has no tuples to dispense until it is sampled; end it with a sampling order and a count, such as `order halton/16`
 for [ for a in 0.0..1.0, for a in 2.0..3.0 ] order halton/4 { … }     # V9: union children differ in class: union children must all be discrete; a continuous source was found
@@ -1921,15 +1947,16 @@ a compilation eligibility rather than an AST rewrite (§10.2): an
 order's working set does not depend on whether the §10 optimizer
 rewrote the tree (§12 item 5).
 
-**Unbounded input at a barrier is refused, with one exception.**
-A `Strict` or `Truncate` zip with an unbounded child fails V6. A
+**Unbounded input at a barrier is refused, except at a zip.** A
 non-`Lex` order over an unbounded input is a load-time validation
-failure too, regardless of whether push-down would have shrunk the
+failure, regardless of whether push-down would have shrunk the
 working set; it is reported as V4, because an unbounded input has no
-index function and that check runs first. The exception is a `Cycle`
-zip: its operands' counts may be unknown until the traversal opens,
-so one with two unknown-count operands is accepted, and its barrier
-is unbounded until then (§3.3).
+index function and that check runs first. A zip in any mode is
+accepted: its operands' counts may be unknown until the traversal
+opens, when each is a list, so a `Strict` or `Truncate` zip pairs
+them by the counts it then has, and a `Cycle` zip with two
+unknown-count operands has a barrier that is unbounded until then
+(§3.3).
 
 ---
 
