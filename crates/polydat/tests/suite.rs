@@ -67,6 +67,8 @@ mod declared_value_readers;
 mod declared_wires;
 #[path = "doc_examples_test.rs"]
 mod doc_examples_test;
+#[path = "embedding_errors.rs"]
+mod embedding_errors;
 #[path = "end_to_end.rs"]
 mod end_to_end;
 #[path = "engine_ladder_equivalence.rs"]
@@ -169,6 +171,8 @@ mod operator_families;
 mod optimizer_worked_examples;
 #[path = "output_reads.rs"]
 mod output_reads;
+#[path = "panic_reporting.rs"]
+mod panic_reporting;
 #[path = "permutation_compare.rs"]
 mod permutation_compare;
 #[path = "placeholder_operands.rs"]

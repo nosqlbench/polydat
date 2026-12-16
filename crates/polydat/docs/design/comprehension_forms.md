@@ -236,6 +236,18 @@ list-of-vectors peels to *vectors* (each bound as-such); a single
 vector peels to *scalars*. Nothing flattens twice; no form
 flattens more than another.
 
+A source that is none of the forms is one Polydat expression. When
+its evaluation fails, a text that is a bare comma list of literals
+(`1, 10, 100`, `a, b, c`) is read as that list; any other text
+reports the expression's own error, in its class (expression_engine.md
+§6): a source over a dataset that is not there,
+`matching_profiles('nope', '')`, is ``'matching_profiles('nope', '')'
+could not be computed at build: dataset_group_open: failed to resolve
+'nope': …``, with nothing said of lists. Only a text that does not
+parse as an expression and has a comma outside every bracket and string
+(`1, 2 +`), a list its author may have meant, adds what a literal list
+holds to its parse error.
+
 The parser-/resolver-layer **surface** for the source position —
 which syntactic forms exist and how an author selects peel vs.
 no-peel — is the `for` construct's source surface

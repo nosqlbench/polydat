@@ -648,15 +648,30 @@ impl SharedCellEntry {
 }
 
 /// Set by a host runtime that catches worker panics and renders the full
-/// enriched diagnostic itself (the `errors:` block). When set,
-/// the re-raise hook below prints a single first-line notice
-/// instead of the full body; bare polydat consumers never set it
-/// and keep the full print.
+/// enriched diagnostic itself (the `errors:` block). When set, the
+/// re-raise hook below prints nothing for an enriched re-raise: the
+/// host reports the failure, once, from the panic or the error it
+/// receives. Bare polydat consumers never set it and keep the hook's
+/// full print.
 static PANIC_REPORTING_DOWNSTREAM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Declare that a downstream reporter will render eval-panic
-/// diagnostics in full (see `PANIC_REPORTING_DOWNSTREAM`).
+/// Declare that the host reports a node's failure itself, so polydat
+/// prints nothing for it.
+///
+/// A node that fails while a kernel evaluates it panics, and the engine
+/// catches the panic, adds the node as the program wrote it and the
+/// values it was called with, and raises it again: to the host, as a
+/// panic of a pull or as the error of a call that catches it, such as
+/// [`eval_const_expr`](crate::dsl::compile::eval_const_expr)
+/// (`EmbeddingError::BuildValue`) or a build's `KernelError`. With `on`
+/// false, the default, the process's panic hook prints that enriched
+/// re-raise to stderr. With `on` true it prints nothing: the cause
+/// reaches the host once, in the panic or the error it receives, whole,
+/// with the node and its inputs. A resolve failure of a dataset node
+/// (`dataset_open`, `dataset_group_open`) is also an audit record at
+/// `Debug` (`library::support::audit`), which a host's sink receives
+/// and filters as it filters any other.
 pub fn set_panic_reporting_downstream(on: bool) {
     PANIC_REPORTING_DOWNSTREAM.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -673,9 +688,9 @@ thread_local! {
     static EVAL_PANIC_CAPTURE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// One-shot marker armed just before the enriched re-raise
-    /// when a downstream reporter exists: the hook prints a short
-    /// first-line notice for that panic instead of the full body.
-    static RERAISE_SHORT: std::cell::Cell<bool> =
+    /// when a downstream reporter exists: the hook prints nothing for
+    /// that panic, which the host reports.
+    static RERAISE_QUIET: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// The member of a native cone, or the step of a compiled kernel,
     /// whose failure was last enriched (`compile::Attribution`): which
@@ -788,7 +803,9 @@ pub(crate) fn next_failure_id() -> u64 {
 /// Install (once, process-wide) a panic hook that chains to the
 /// previously installed hook unless the current thread is inside
 /// the wrapped node eval, in which case it stays quiet: the panic is
-/// about to be caught and reported, enriched, by the engine.
+/// about to be caught and reported, enriched, by the engine. It is
+/// quiet too for an enriched re-raise ([`reraise_enriched`]) while the
+/// host reports failures itself ([`set_panic_reporting_downstream`]).
 ///
 /// The hook is installed on the first armed eval; every later eval
 /// pays only the inlined "already installed" test, and the install
@@ -810,20 +827,16 @@ fn install_eval_panic_hook_cold() {
     EVAL_PANIC_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // The marker is for this panic alone, so it is taken
+            // whichever way the hook goes: a re-raise a capture
+            // swallows leaves none armed for the next panic.
+            let reraise = RERAISE_QUIET.with(|c| c.replace(false));
             if EVAL_PANIC_CAPTURE.with(|c| c.get()) {
                 // Quiet: the engine that armed the capture reports it.
-            } else if RERAISE_SHORT.with(|c| c.replace(false)) {
-                // The runtime will render the full enriched
-                // diagnostic in the phase error list; one short
-                // line keeps the terminal signal without the
-                // four-fold repeat.
-                let first = info
-                    .payload()
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .and_then(|m| m.lines().next())
-                    .unwrap_or("<non-string panic payload>");
-                eprintln!("op eval panic (detail in phase errors): {first}");
+            } else if reraise {
+                // Quiet: the host renders the enriched diagnostic
+                // from the panic or the error it receives, and a
+                // line here would be a second copy of it.
             } else {
                 prev(info);
             }
@@ -935,11 +948,11 @@ pub(crate) fn enrich_panic(
 }
 
 /// Re-raise an enriched message as the interpreter does: through
-/// `panic_any`, so the hook prints it once, or prints the short notice
-/// when a downstream reporter renders the full body.
+/// `panic_any`, so the hook prints it once, or prints nothing when the
+/// host reports it ([`set_panic_reporting_downstream`]).
 pub(crate) fn reraise_enriched(enriched: String) -> ! {
     if PANIC_REPORTING_DOWNSTREAM.load(std::sync::atomic::Ordering::Relaxed) {
-        RERAISE_SHORT.with(|c| c.set(true));
+        RERAISE_QUIET.with(|c| c.set(true));
     }
     std::panic::panic_any(enriched)
 }

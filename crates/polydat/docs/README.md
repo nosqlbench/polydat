@@ -92,6 +92,13 @@ How the parts work and how to use them from a host program.
   version, the porting guide every minor release ships, and the steps
   of a release, including raising the internal dependency requirements so a host's
   lockfile picks up every crate the release publishes.
+- [Porting to 0.18.0](guides/porting_to_0_18_0.md): every change a host
+  sees from 0.17.0 to 0.18.0: an embedded evaluation's error names its
+  cause, so a value the build could not compute (`BuildValue`) and a
+  call the compiler refuses (`Refused`) no longer read as a parse
+  error; a `for` clause whose expression fails reports that failure
+  without a literal-list hint; and a failure reported downstream
+  reaches the host once, with nothing printed or logged above `Debug`.
 - [Porting to 0.17.0](guides/porting_to_0_17_0.md): every change a host
   sees from 0.16.0 to 0.17.0, most of it shipped in 0.16.1: a cursor's
   schema carries its range, start included, and a cursor walks from it;

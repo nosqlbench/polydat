@@ -194,6 +194,15 @@ reading it costs nothing further.
 Failure modes (returned as typed `Err(EmbeddingError)` per
 §6 Error Ontology):
 - `Parse` — the text does not parse.
+- `BuildValue` — the text parsed, and a value it computes at build
+  could not be computed: `dataset_group_open('nope')` over a catalog
+  without `nope`, `to_i64(18446744073709551615)`.
+- `Refused` — the text parsed, and the compiler refused the program:
+  a call given an argument its function does not take
+  (`hash(1, 2, 3)`), or a constant its node refuses
+  (`clamp(5, 10, 1)`).
+- `UnknownNode` and `TypeMismatch` — an unregistered function, and a
+  wire whose type no adapter heals.
 - `LifecycleMismatch` — the expression's cone contains a
   dynamic input, so it cannot be computed at build.
 - `NodeEvalPanic` — a node's `eval` panicked while the value was
@@ -1129,12 +1138,21 @@ see [Runtime Model §7 (D-axioms)](runtime_model.md).
 
 ## 6. The Error Ontology
 
-The standard embedding entry points return seven classes of
+The standard embedding entry points return nine classes of
 `EmbeddingError`, arising from parsing, compilation, lifecycle
 validation, evaluation, and typed result conversion. Each variant
 has the fields shown below; the shape is normative, and every
 variant is one that some entry point constructs and a host can
 receive.
+
+The class is decided by where the failure happened, not by its
+message. The text is parsed before it is compiled, so `Parse` is a
+failure of the parse alone; a text that parses and fails is
+`BuildValue` when the compiler's error is a value the build could
+not compute (`KernelError::ConstantFold`, `KernelError::ConstInit`),
+`TypeMismatch` for the assembler's wiring mismatch, `UnknownNode` for
+an unregistered function, and `Refused` for any other refusal of the
+compiler.
 
 Each variant's fields are taken from the compiler's own data. A
 wiring type mismatch includes the two node names and the two port
@@ -1153,6 +1171,27 @@ pub enum EmbeddingError {
         source: String,
         message: String,
         position: Option<usize>,
+    },
+
+    /// The text parsed, and a value its program computes at
+    /// build could not be computed: the node's reason, with the
+    /// node as the program wrote it and its inputs.
+    /// Displayed `'<source>' could not be computed at build:
+    /// <message>`.
+    BuildValue {
+        source: String,
+        message: String,
+    },
+
+    /// The text parsed, and the compiler refused the program
+    /// for a reason other than an unknown function or a wiring
+    /// type mismatch: a call's arguments, a constant its node
+    /// refuses, a value written into the program that its slot
+    /// does not hold. Displayed `'<source>' is refused:
+    /// <message>`.
+    Refused {
+        source: String,
+        message: String,
     },
 
     /// A `{name}` placeholder in the text had no matching
@@ -1218,6 +1257,8 @@ pub enum EmbeddingError {
 | Variant | When it fires | Host remediation |
 |---|---|---|
 | `Parse` | Lexer/parser rejects the input; or interpolation does not stabilise. | Surface the parse position to the user; the input is malformed expression text. |
+| `BuildValue` | The text parsed, and a value it computes at build could not be computed: a dataset that is not there, a conversion out of range. | Surface the message: it names the node, its reason and its inputs. The text is right; what it reads is not, and evaluating it again will fail the same way. |
+| `Refused` | The text parsed, and the compiler refused the program: wrong arguments to a call, a constant its node refuses. | Surface the message; the text needs changing. |
 | `UnresolvedPlaceholder` | `{name}` has no binding in the lookup (an unset extern reads as none). | Check the kernel's inputs and outputs; suggest declaring the name as a workload param or fixing the spelling. |
 | `LifecycleMismatch` | `eval_const_expr` was called on text reaching a dynamic input. | Either: (a) use the two-step interpolate-then-eval pattern to resolve dynamic names, or (b) accept the expression must be evaluated per-cycle via a compiled kernel + cycle dispatch. |
 | `UnknownNode` | A node call uses a name not in the registry. | Surface `suggestion` when it is set, and point the user at the node catalog otherwise. Host crates that register custom nodes must link the registration. |

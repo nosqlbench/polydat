@@ -39,7 +39,10 @@ use super::modules::ResolvedModule;
 pub enum EmbeddingError {
     /// Text could not be parsed as polydat expression source.
     /// The lexer or parser rejected the input before any
-    /// semantic analysis.
+    /// semantic analysis. Text that parses and then fails is one of
+    /// the other variants: [`Self::BuildValue`], [`Self::Refused`],
+    /// [`Self::UnknownNode`], [`Self::TypeMismatch`] or
+    /// [`Self::LifecycleMismatch`].
     Parse {
         /// The source text.
         source: String,
@@ -47,6 +50,37 @@ pub enum EmbeddingError {
         message: String,
         /// The byte offset of the error, when known.
         position: Option<usize>,
+    },
+
+    /// The text parsed, and a value its program computes at build
+    /// could not be computed: a step no input reaches runs once while
+    /// the program is built, and that step failed
+    /// ([`KernelError::ConstantFold`](crate::KernelError::ConstantFold),
+    /// or [`KernelError::ConstInit`](crate::KernelError::ConstInit) for
+    /// a `const`). `dataset_group_open('nope')` over a catalog without
+    /// `nope` is this, as is `to_i64(18446744073709551615)`. Nothing a
+    /// later evaluation supplies would make it succeed.
+    BuildValue {
+        /// The source text.
+        source: String,
+        /// Why the value could not be computed, as the node reported
+        /// it, with the node as the program wrote it and the values it
+        /// was called with (`↳ in 'out' (to_i64) …`).
+        message: String,
+    },
+
+    /// The text parsed, and the compiler refused the program it
+    /// describes for a reason other than an unknown function or a
+    /// wiring type mismatch: a call with an argument its function
+    /// does not take or without one it needs (`hash(1, 2, 3)`), a
+    /// constant a node refuses (`clamp(5, 10, 1)`, `u64_div(1, 0)`), a
+    /// cast to no type, or a value written into the program that its
+    /// slot does not hold.
+    Refused {
+        /// The source text.
+        source: String,
+        /// The compiler's message.
+        message: String,
     },
 
     /// A `{name}` placeholder in the text had no matching
@@ -137,6 +171,12 @@ impl std::fmt::Display for EmbeddingError {
                 Some(p) => write!(f, "parse error at position {p} in '{source}': {message}"),
                 None => write!(f, "parse error in '{source}': {message}"),
             },
+            EmbeddingError::BuildValue { source, message } => {
+                write!(f, "'{source}' could not be computed at build: {message}")
+            }
+            EmbeddingError::Refused { source, message } => {
+                write!(f, "'{source}' is refused: {message}")
+            }
             EmbeddingError::UnresolvedPlaceholder { name, source } => write!(
                 f,
                 "unresolved placeholder '{{{name}}}' in '{source}' — \
@@ -198,6 +238,81 @@ impl std::fmt::Display for EmbeddingError {
 }
 
 impl std::error::Error for EmbeddingError {}
+
+impl EmbeddingError {
+    /// The same error with `f` applied to its source text and to its
+    /// message, where it has one: what a comprehension source uses to
+    /// write each bound operand's value in place of the name it was
+    /// bound to, so the error names what the author wrote.
+    pub(crate) fn map_text(self, f: impl Fn(String) -> String) -> Self {
+        use EmbeddingError as E;
+        match self {
+            E::Parse {
+                source,
+                message,
+                position,
+            } => E::Parse {
+                source: f(source),
+                message: f(message),
+                position,
+            },
+            E::BuildValue { source, message } => E::BuildValue {
+                source: f(source),
+                message: f(message),
+            },
+            E::Refused { source, message } => E::Refused {
+                source: f(source),
+                message: f(message),
+            },
+            E::UnresolvedPlaceholder { name, source } => E::UnresolvedPlaceholder {
+                name,
+                source: f(source),
+            },
+            E::LifecycleMismatch {
+                source,
+                dynamic_inputs,
+            } => E::LifecycleMismatch {
+                source: f(source),
+                dynamic_inputs,
+            },
+            E::UnknownNode {
+                name,
+                source,
+                suggestion,
+            } => E::UnknownNode {
+                name,
+                source: f(source),
+                suggestion,
+            },
+            E::TypeMismatch {
+                from_node,
+                from_type,
+                to_node,
+                to_type,
+                source,
+            } => E::TypeMismatch {
+                from_node,
+                from_type,
+                to_node,
+                to_type,
+                source: f(source),
+            },
+            E::NodeEvalPanic {
+                node_name,
+                message,
+                source,
+            } => E::NodeEvalPanic {
+                node_name,
+                message: f(message),
+                source: f(source),
+            },
+            E::NonePropagated { accessor, source } => E::NonePropagated {
+                accessor,
+                source: f(source),
+            },
+        }
+    }
+}
 
 /// Renders the error as its message for callers on the
 /// `Result<_, String>` entry points.
@@ -1044,7 +1159,10 @@ fn eval_const_expr_uncached(
     let source_for_panic = source_owned.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         move || -> Result<crate::ast::Value, EmbeddingError> {
-            let kernel = compile_interpreter(&wrapped, &options)
+            // Parsed apart from the compile, so a failure of each is
+            // told by where it happened and not by its message.
+            let ast = parse_polydat(&wrapped).map_err(|e| parse_error(&source_owned, e))?;
+            let kernel = compile_interpreter_ast(&ast, &wrapped, &options)
                 .map_err(|e| classify_compile_error(&source_owned, e))?;
             kernel.get_constant("out").cloned().ok_or_else(|| {
                 // The expression compiled but did not fold, which
@@ -1315,10 +1433,9 @@ pub fn eval_bound_expr_for(
             for &(i, index) in &externs {
                 kernel
                     .set_input_at(index, bound.operands[i].1.clone())
-                    .map_err(|e| EmbeddingError::Parse {
+                    .map_err(|e| EmbeddingError::Refused {
                         source: bound.text.clone(),
                         message: e.to_string(),
-                        position: None,
                     })?;
             }
             let value = kernel.pull_ref("out").clone();
@@ -1374,9 +1491,7 @@ fn build_bound_expr(
     ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
 ) -> Result<BoundEntry, EmbeddingError> {
     let text = format!("\nout := {}", bound.text);
-    let fail = |e: crate::KernelError| classify_compile_error(&bound.text, e);
-    let tokens = lexer::lex(&text).map_err(|e| fail(crate::KernelError::Source(e)))?;
-    let mut ast = parser::parse(tokens).map_err(|e| fail(crate::KernelError::Source(e)))?;
+    let mut ast = parse_polydat(&text).map_err(|e| parse_error(&bound.text, e))?;
     let operands: std::collections::HashMap<&str, &crate::ast::Value> = bound
         .operands
         .iter()
@@ -1407,7 +1522,8 @@ fn build_bound_expr(
     });
     ast.statements.splice(0..0, declarations);
     let options = CompileOptions::default().ledger(ledger.clone());
-    let kernel = compile_interpreter_ast(&ast, &text, &options).map_err(fail)?;
+    let kernel = compile_interpreter_ast(&ast, &text, &options)
+        .map_err(|e| classify_compile_error(&bound.text, e))?;
     if externs.is_empty() {
         return kernel
             .get_constant("out")
@@ -1424,55 +1540,92 @@ fn build_bound_expr(
     })
 }
 
-/// Classify a compile failure into a typed [`EmbeddingError`].
+/// The [`EmbeddingError::Parse`] of `source`, whose text (as the
+/// program `out := <source>`) the lexer or the parser refused with
+/// `err`.
+fn parse_error(source: &str, err: crate::KernelError) -> EmbeddingError {
+    EmbeddingError::Parse {
+        source: source.to_string(),
+        message: err.to_string(),
+        position: None,
+    }
+}
+
+/// Classify a failure to compile the program of `source`, which parsed,
+/// into a typed [`EmbeddingError`]. A text that does not parse is
+/// [`parse_error`]'s and never reaches here, so nothing here is
+/// [`EmbeddingError::Parse`].
 ///
-/// The assembler's own errors are structured, so the fields are
-/// carried across rather than reconstructed: a wiring type mismatch
-/// keeps the two node names and the two types the assembler already
-/// knows. The DSL front end reports in strings, so the one shape a
-/// host acts on — an unregistered function — is read out of the
-/// message, and its suggestion comes from the registry rather than
-/// being dropped. Anything else keeps the compiler's own message.
+/// The kernel's and the assembler's errors are structured, so the
+/// class is read from the variant and the fields are carried across
+/// rather than reconstructed: a wiring type mismatch keeps the two node
+/// names and the two types the assembler already knows, and a value
+/// the build could not compute
+/// ([`KernelError::ConstantFold`](crate::KernelError::ConstantFold),
+/// [`KernelError::ConstInit`](crate::KernelError::ConstInit)) is
+/// [`EmbeddingError::BuildValue`] with the node's own reason. The DSL
+/// front end reports in strings
+/// ([`KernelError::Source`](crate::KernelError::Source)), so the one
+/// shape of its a host acts on, an unregistered function, is read out
+/// of its message, and its suggestion comes from the registry rather
+/// than being dropped. Any other refusal is
+/// [`EmbeddingError::Refused`], with the compiler's own message.
 fn classify_compile_error(source: &str, err: crate::KernelError) -> EmbeddingError {
     use crate::KernelError;
     use crate::compile::assembly::AssemblyError;
-    if let KernelError::Assembly(AssemblyError::TypeMismatch {
-        from_node,
-        from_type,
-        to_node,
-        to_type,
-        ..
-    }) = err
-    {
-        return EmbeddingError::TypeMismatch {
+    let source = source.to_string();
+    match err {
+        KernelError::Assembly(AssemblyError::TypeMismatch {
             from_node,
             from_type,
             to_node,
             to_type,
-            source: source.to_string(),
-        };
-    }
-    let msg = err.to_string();
-    // The factory and the diagnostic pass both write "unknown
-    // function: '<name>'", the factory with the compiler's context
-    // ahead of it, so the marker is searched for rather than
-    // stripped from the front.
-    const UNKNOWN: &str = "unknown function: '";
-    if let Some(at) = msg.find(UNKNOWN)
-        && let Some(end) = msg[at + UNKNOWN.len()..].find('\'')
-    {
-        let name = msg[at + UNKNOWN.len()..][..end].to_string();
-        let suggestion = crate::dsl::registry::suggest_function(&name).map(str::to_string);
-        return EmbeddingError::UnknownNode {
-            name,
-            source: source.to_string(),
-            suggestion,
-        };
-    }
-    EmbeddingError::Parse {
-        source: source.to_string(),
-        message: msg,
-        position: None,
+            ..
+        }) => EmbeddingError::TypeMismatch {
+            from_node,
+            from_type,
+            to_node,
+            to_type,
+            source,
+        },
+        KernelError::ConstantFold { reason }
+        | KernelError::Assembly(AssemblyError::ConstantFold(reason)) => {
+            EmbeddingError::BuildValue {
+                source,
+                message: reason,
+            }
+        }
+        e @ (KernelError::ConstInit { .. }
+        | KernelError::Assembly(AssemblyError::ConstInit { .. })) => EmbeddingError::BuildValue {
+            source,
+            message: e.to_string(),
+        },
+        KernelError::Source(msg) => {
+            // The factory and the diagnostic pass both write "unknown
+            // function: '<name>'", the factory with the compiler's
+            // context ahead of it, so the marker is searched for rather
+            // than stripped from the front.
+            const UNKNOWN: &str = "unknown function: '";
+            if let Some(at) = msg.find(UNKNOWN)
+                && let Some(end) = msg[at + UNKNOWN.len()..].find('\'')
+            {
+                let name = msg[at + UNKNOWN.len()..][..end].to_string();
+                let suggestion = crate::dsl::registry::suggest_function(&name).map(str::to_string);
+                return EmbeddingError::UnknownNode {
+                    name,
+                    source,
+                    suggestion,
+                };
+            }
+            EmbeddingError::Refused {
+                source,
+                message: msg,
+            }
+        }
+        other => EmbeddingError::Refused {
+            source,
+            message: other.to_string(),
+        },
     }
 }
 
@@ -4800,6 +4953,14 @@ mod tests {
                 source: "x +".into(),
                 message: "unexpected EOF".into(),
                 position: Some(3),
+            },
+            EmbeddingError::BuildValue {
+                source: "to_i64(18446744073709551615)".into(),
+                message: "to_i64: value exceeds i64::MAX".into(),
+            },
+            EmbeddingError::Refused {
+                source: "hash(1, 2)".into(),
+                message: "`hash` takes 1 argument".into(),
             },
             EmbeddingError::UnresolvedPlaceholder {
                 name: "k".into(),

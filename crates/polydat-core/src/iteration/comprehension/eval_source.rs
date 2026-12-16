@@ -316,9 +316,9 @@ fn evaluate_spec_source(
             },
             reads,
         )),
-        Err(SpecError::Failed(message)) => Err(EvalError::EvalFailed {
+        Err(failure) => Err(EvalError::EvalFailed {
             var: var_name.to_string(),
-            message: spec_error(&spec_text, message).to_string(),
+            message: spec_error(&spec_text, failure).to_string(),
             source: spec_text,
         }),
     }

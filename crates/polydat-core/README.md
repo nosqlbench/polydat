@@ -24,8 +24,8 @@ at link time, so a program that calls them needs that crate too:
 
 ```toml
 [dependencies]
-polydat-core = "0.17"
-polydat-nodes = "0.17"
+polydat-core = "0.18"
+polydat-nodes = "0.18"
 ```
 
 ```rust

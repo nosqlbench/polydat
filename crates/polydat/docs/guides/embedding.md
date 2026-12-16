@@ -1390,6 +1390,17 @@ is a record of the `log` crate at its level, targeted at
 shows or filters it as it does any other crate's, and a host with
 neither prints nothing.
 
+A node that fails while a kernel evaluates it panics; the engine adds
+the node and its inputs to the message and raises it again, as the
+panic of a pull or as the error of a call that catches it
+(`EmbeddingError::BuildValue` from `eval_const_expr`, `KernelError` from
+a build). By default the process's panic hook prints that re-raise to
+stderr. A host that reports failures itself calls
+`polydat::set_panic_reporting_downstream(true)` once, and polydat then
+prints nothing for them: the cause reaches the host once, whole, in
+what it receives. A dataset node's failed resolve is also an audit
+record at `Debug`, for a host that follows the data-source trail.
+
 ## 14. Where to go next
 
 - [Illustrations](../tutorials/illustrations.md) runs the DSL and the

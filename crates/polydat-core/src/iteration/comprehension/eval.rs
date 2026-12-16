@@ -84,7 +84,10 @@ use polydat_grammar::comprehension::source::split_string_comprehension;
 /// is such an error here; a name bound to None reads None, and the
 /// source yields nothing (none_semantics.md Rule 1). A clause source
 /// evaluated as part of a comprehension reads an unbound name as None
-/// too (comprehension_forms.md §5 V3).
+/// too (comprehension_forms.md §5 V3). An expression of the source that
+/// fails is the error its evaluation reported, in its class and naming
+/// the expression (comprehension_forms.md §3.1.1): a value its build
+/// could not compute is `EmbeddingError::BuildValue`, never `Parse`.
 pub fn evaluate_spec(
     spec_text: &str,
     kernel: &dyn Lookup,
@@ -96,13 +99,27 @@ pub fn evaluate_spec(
         {
             Ok(Vec::new())
         }
-        Err(e) => Err(spec_error(spec_text, String::from(e))),
+        Err(e) => Err(spec_error(spec_text, e)),
     }
 }
 
 /// The error [`evaluate_spec`] reports for `spec_text` failing with
-/// `message`.
-pub(crate) fn spec_error(spec_text: &str, message: String) -> crate::dsl::compile::EmbeddingError {
+/// `error`. An expression of the source that failed
+/// ([`SpecError::Expression`]) is its own typed error, which names the
+/// expression: a value it computes at build that could not be computed
+/// is [`EmbeddingError::BuildValue`](crate::dsl::compile::EmbeddingError::BuildValue),
+/// an unknown function
+/// [`EmbeddingError::UnknownNode`](crate::dsl::compile::EmbeddingError::UnknownNode),
+/// and text that does not parse
+/// [`EmbeddingError::Parse`](crate::dsl::compile::EmbeddingError::Parse).
+/// A source form's own refusal is `Parse`, naming `spec_text`, and an
+/// unresolved placeholder is
+/// [`EmbeddingError::UnresolvedPlaceholder`](crate::dsl::compile::EmbeddingError::UnresolvedPlaceholder).
+pub(crate) fn spec_error(spec_text: &str, error: SpecError) -> crate::dsl::compile::EmbeddingError {
+    let message = match error {
+        SpecError::Expression(error) => return error,
+        SpecError::ReadsNone { message, .. } | SpecError::Failed(message) => message,
+    };
     if let Some(rest) = message.strip_prefix("interpolation: unresolved placeholder '{")
         && let Some(end) = rest.find('}')
     {
@@ -132,8 +149,15 @@ pub(crate) enum SpecError {
         /// The diagnostic for the first read.
         message: String,
     },
-    /// Evaluating the text failed.
+    /// Evaluating the text failed, by a rule of the source's own forms:
+    /// a range with no bound, a generator given the wrong arguments.
     Failed(String),
+    /// An expression of the source, the whole source or a bound, an
+    /// argument or an element of one, did not parse or could not be
+    /// evaluated, with the error its evaluation reported
+    /// ([`eval_bound_expr_for`]), which names the expression and says
+    /// which of the two it was.
+    Expression(crate::dsl::compile::EmbeddingError),
 }
 
 impl From<String> for SpecError {
@@ -146,6 +170,7 @@ impl From<SpecError> for String {
     fn from(e: SpecError) -> Self {
         match e {
             SpecError::ReadsNone { message, .. } | SpecError::Failed(message) => message,
+            SpecError::Expression(error) => error.to_string(),
         }
     }
 }
@@ -270,18 +295,81 @@ fn try_eval_quoted(text: &str, kernel: &dyn Lookup) -> Result<Option<Vec<Value>>
 /// none. An evaluation of `text` that failed reading such a name failed
 /// because the name reads None.
 fn failure_reading(text: &str, kernel: &dyn Lookup, message: String) -> SpecError {
-    let reads: Vec<NoneRead> = polydat_grammar::refs::referenced_names(text)
+    let reads = none_reads(text, kernel);
+    if reads.is_empty() {
+        SpecError::Failed(message)
+    } else {
+        SpecError::ReadsNone { reads, message }
+    }
+}
+
+/// [`failure_reading`] for the expression `text`, whose evaluation
+/// failed with `error`: [`SpecError::Expression`] with `error` when it
+/// reads no such name.
+fn expression_failure(
+    text: &str,
+    kernel: &dyn Lookup,
+    error: crate::dsl::compile::EmbeddingError,
+) -> SpecError {
+    let reads = none_reads(text, kernel);
+    if reads.is_empty() {
+        SpecError::Expression(error)
+    } else {
+        SpecError::ReadsNone {
+            reads,
+            message: error.to_string(),
+        }
+    }
+}
+
+/// The names `text` reads as free identifiers of the language that
+/// `kernel` does not bind or binds to None.
+fn none_reads(text: &str, kernel: &dyn Lookup) -> Vec<NoneRead> {
+    polydat_grammar::refs::referenced_names(text)
         .into_iter()
         .filter_map(|name| match kernel.lookup(&name) {
             None => Some(NoneRead::Unbound(name)),
             Some(Value::None) => Some(NoneRead::BoundNone(name)),
             Some(_) => None,
         })
-        .collect();
-    if reads.is_empty() {
-        SpecError::Failed(message)
-    } else {
-        SpecError::ReadsNone { reads, message }
+        .collect()
+}
+
+/// The error of the source text `text`, read as one expression, whose
+/// evaluation failed with `error`; the one rule both the traversal
+/// ([`evaluate_spec`]) and pre-evaluation ([`pre_evaluate_clause`])
+/// report such a failure by.
+///
+/// Text that parsed as an expression and could not be evaluated is
+/// `error` as it is: what failed and why, a value its build could not
+/// compute ([`EmbeddingError::BuildValue`](crate::dsl::compile::EmbeddingError::BuildValue)),
+/// an unknown function and so on, and nothing about lists. Text that
+/// did not parse and has a comma outside every bracket and string
+/// (`1, 2 +`, `'a', b c`) is a list the author may have meant, so its
+/// [`EmbeddingError::Parse`](crate::dsl::compile::EmbeddingError::Parse)
+/// says what a literal list holds. A text that is a literal list
+/// ([`looks_like_literal_list`]) never reaches here: its evaluation's
+/// failure falls back to reading it as one.
+fn clause_failure(
+    text: &str,
+    error: crate::dsl::compile::EmbeddingError,
+) -> crate::dsl::compile::EmbeddingError {
+    use crate::dsl::compile::EmbeddingError;
+    match error {
+        EmbeddingError::Parse {
+            source,
+            message,
+            position,
+        } if split_args_top_level(text).len() > 1 => EmbeddingError::Parse {
+            source,
+            message: format!(
+                "{message}\nIf this was meant as a literal list (e.g. `1, 10, 100`), it \
+                 should contain only literal values separated by commas; as an expression, \
+                 it does not parse."
+            ),
+            position,
+        },
+        other => other,
     }
 }
 
@@ -391,6 +479,11 @@ pub(crate) fn evaluate_spec_bound(
         SpecError::Failed(message) => {
             failure_reading(&bound.text, env.scope, with_values(message, &env))
         }
+        SpecError::Expression(error) => expression_failure(
+            &bound.text,
+            env.scope,
+            error.map_text(|text| with_values(text, &env)),
+        ),
         reads_none => reads_none,
     })
 }
@@ -527,7 +620,7 @@ fn evaluate_bound_at(text: &str, env: &Env<'_>, top: bool) -> Result<Vec<Value>,
         // singleton. `iteration_interior` is the single place that
         // decision is made.
         Ok(v) => Ok(peel_or_wrap(v)),
-        Err(SpecError::Failed(eval_err)) => {
+        Err(failure @ (SpecError::Failed(_) | SpecError::Expression(_))) => {
             // Fall back to the literal-list parse only when the text
             // is unambiguously a comma-separated list of literals
             // (e.g. `1, 10, 100` — an expression doesn't accept that
@@ -553,15 +646,17 @@ fn evaluate_bound_at(text: &str, env: &Env<'_>, top: bool) -> Result<Vec<Value>,
                     )
                     .collect())
             } else {
-                Err(format!(
-                    "for_each clause expression failed to evaluate: {eval_err}\n\
-                     spec: {text}\n\
-                     If this was meant as a literal list (e.g. `1, 10, 100`), \
-                     it should contain only literal values separated by commas. \
-                     If it was meant as an expression, fix the underlying \
-                     evaluation error."
-                )
-                .into())
+                // A number literal that does not read is text that
+                // does not parse.
+                let error = match failure {
+                    SpecError::Expression(error) => error,
+                    other => crate::dsl::compile::EmbeddingError::Parse {
+                        source: text.to_string(),
+                        message: String::from(other),
+                        position: None,
+                    },
+                };
+                Err(SpecError::Expression(clause_failure(text, error)))
             }
         }
         Err(reads_none) => Err(reads_none),
@@ -640,7 +735,7 @@ fn eval_expr(text: &str, env: &Env<'_>) -> Result<Value, SpecError> {
         operands,
     };
     eval_bound_expr_for(&bound, env.scope.ledger(), env.kernels)
-        .map_err(|e| failure_reading(t, env.scope, e.to_string()))
+        .map_err(|e| expression_failure(t, env.scope, e))
 }
 
 /// The bare names the expression `text` reads, each once, in order: the
@@ -871,6 +966,9 @@ fn eval_element_value(
             with_values(e.to_string(), &env),
             with_values(message, &env)
         )),
+        SpecError::Expression(error) => {
+            SpecError::Expression(error.map_text(|text| with_values(text, &env)))
+        }
         reads_none => reads_none,
     })
 }
@@ -1077,12 +1175,8 @@ pub fn pre_evaluate_clause(
                     interpolated
                 } else {
                     return Err(format!(
-                        "for_each clause expression failed to evaluate: {eval_err}\n\
-                     spec: {interpolated}\n\
-                     If this was meant as a literal list (e.g. `1, 10, 100`), \
-                     it should contain only literal values separated by commas. \
-                     If it was meant as an expression, fix the underlying \
-                     evaluation error."
+                        "for_each clause expression failed to evaluate: {}\nspec: {interpolated}",
+                        clause_failure(&interpolated, eval_err)
                     ));
                 }
             }
@@ -1474,6 +1568,9 @@ fn eval_range_segment(text: &str, what: &str, env: &Env<'_>) -> Result<Value, Sp
             format!("range expression: {what} '{trimmed}' did not evaluate — {message}"),
             env,
         )),
+        SpecError::Expression(error) => {
+            SpecError::Expression(error.map_text(|text| with_values(text, env)))
+        }
         reads_none => reads_none,
     })
 }
@@ -3347,7 +3444,7 @@ mod tests {
             match evaluate_spec_internal(spec, &scope) {
                 Ok(values) => Ok(values.len()),
                 Err(SpecError::ReadsNone { reads, .. }) => Err(Some(reads)),
-                Err(SpecError::Failed(_)) => Err(None),
+                Err(SpecError::Failed(_) | SpecError::Expression(_)) => Err(None),
             }
         };
         assert_eq!(reads("{k_{k}_limits}", &at(1)), Ok(2));

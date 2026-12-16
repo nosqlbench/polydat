@@ -434,13 +434,19 @@ impl DatasetHandle {
 /// node provenance, `eval_const_expr` traps the panic into
 /// `Result::Err`, and `evaluate_spec` propagates it as a
 /// clause-level diagnostic.
+///
+/// The panic is the failure's report: the host receives it, or the
+/// error it becomes, once. The audit channel records the failed resolve
+/// at `Debug` beside the `vectordata: opened …` lines, for a host that
+/// reads the data-source trail, and does not report it a second time
+/// at `Error`.
 #[crate::polydat_node(category = RealData)]
 fn dataset_open(source: &str, facet: &str) -> Arc<DatasetHandle> {
     match DatasetHandle::open(source, facet) {
         Ok(h) => Arc::new(h),
         Err(e) => {
             let msg = format!("dataset_open: failed to resolve '{source}' facet='{facet}': {e}");
-            crate::library::support::audit::error(&msg);
+            crate::library::support::audit::debug(&msg);
             panic!("{msg}");
         }
     }
@@ -454,14 +460,15 @@ fn dataset_open(source: &str, facet: &str) -> Arc<DatasetHandle> {
 /// before any profile/facet is selected.
 ///
 /// A resolve failure panics, as in `dataset_open` and for the
-/// same reason.
+/// same reason, and is recorded in the audit channel at `Debug`, as
+/// there.
 #[crate::polydat_node(category = RealData)]
 fn dataset_group_open(source: &str) -> Arc<DatasetHandle> {
     match DatasetHandle::open_group(source) {
         Ok(h) => Arc::new(h),
         Err(e) => {
             let msg = format!("dataset_group_open: failed to resolve '{source}': {e}");
-            crate::library::support::audit::error(&msg);
+            crate::library::support::audit::debug(&msg);
             panic!("{msg}");
         }
     }
