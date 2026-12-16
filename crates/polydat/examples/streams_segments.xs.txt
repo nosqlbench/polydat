@@ -1,0 +1,10 @@
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
+# One element per line.
+1.0
+0.75
+0.25
+1.25
+2.0
+0.375

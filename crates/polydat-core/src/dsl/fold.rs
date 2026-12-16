@@ -472,7 +472,7 @@ impl Compiler {
         if !parts.carried {
             if args.any() {
                 return Err(refuse(
-                    "its `split:`, `keep:`, `last:` and `unstep:` are a fold over a stream's, and                      its source reads no stream (carried_folds.md §3)"
+                    "its `split:`, `keep:`, `last:` and `unstep:` are a fold over a stream's, and its source reads no stream (carried_folds.md §3)"
                         .into(),
                 ));
             }
@@ -588,6 +588,25 @@ impl Compiler {
             &self.source_scope(),
         )?;
         self.pending_warnings.extend(warnings);
+        // A stream of a scope around this one is no source of a carry
+        // here: the body would fold the list the stream keeps, not its
+        // history (carried_folds.md §5.4). Refused before the source's
+        // names are checked, which a scope module reads its parent's
+        // stream by neither.
+        if let Some(enclosing) = &self.enclosing
+            && let Some(read) = crate::iteration::comprehension::outer_reads(comprehension.tree())
+                .into_iter()
+                .find(|r| self.stream_column(&r.name).is_none() && enclosing.is_stream(&r.name))
+        {
+            return Err(refuse(format!(
+                "its source reads `{0}`, a stream of the scope around this one; a fold over a \
+                 stream carries across its appends only in the scope that declares it, and here \
+                 it would fold the elements `{0}` keeps, not its history; fold it \
+                 there and read the result, or name the kept list (`kept := {0}`) and fold \
+                 that (carried_folds.md §5.4)",
+                read.name.replace("__", ".")
+            )));
+        }
         let type_of =
             |asm: &PolydatAssembler, n: &str| asm.output_type(n).or_else(|| asm.input_type(n));
         let statement = format!("fold(for {}, …)", source.to_text());
@@ -619,29 +638,11 @@ impl Compiler {
             )
         {
             return Err(refuse(format!(
-                "its source `for {}` reads a stream, and a fold over a stream takes one clause, or                  a zip of clauses over streams; a cartesian, a filter or an order of a stream is                  not a carried fold (carried_folds.md §10)",
+                "its source `for {}` reads a stream, and a fold over a stream takes one clause, or a zip of clauses over streams; a cartesian, a filter or an order of a stream is not a carried fold (carried_folds.md §10)",
                 source.to_text()
             )));
         }
         let carried = !stream_reads.is_empty();
-        // A stream of a scope around this one is no source of a carry
-        // here: the body would fold the list the stream keeps, not its
-        // history (carried_folds.md §5.4).
-        if !carried
-            && let Some(enclosing) = &self.enclosing
-            && let Some(read) = crate::iteration::comprehension::outer_reads(comprehension.tree())
-                .into_iter()
-                .find(|r| enclosing.is_stream(&r.name))
-        {
-            return Err(refuse(format!(
-                "its source reads `{0}`, a stream of the scope around this one; a fold over a \
-                 stream carries across its appends only in the scope that declares it, and here \
-                 it would fold the elements `{0}` keeps, not its history; fold it \
-                 there and read the result, or name the kept list (`kept := {0}`) and fold \
-                 that (carried_folds.md §5.4)",
-                read.name
-            )));
-        }
         let elements = {
             let lookup = |n: &str| type_of(asm, n);
             let mut probe = |expr: &str| self.probe_element_type_in(expr, &lookup, source.span);
@@ -658,6 +659,23 @@ impl Compiler {
         let element_shapes: Vec<Shape> = elements.iter().map(|(_, t)| Shape::Value(*t)).collect();
         let element_types: Vec<PortType> = elements.iter().map(|(_, t)| *t).collect();
 
+        // A map written as a function of one open parameter, over a
+        // clause whose element is a record (a stream of records, or a
+        // tuple clause read as `cur`), takes the record: it is the short
+        // form of its call on the element (carried_folds.md §3.4.1).
+        let record_map = match map_expr {
+            Some(e) => self.record_element_call(
+                asm,
+                e,
+                0,
+                &names,
+                record_element.as_ref(),
+                "map",
+                &refuse,
+            )?,
+            None => None,
+        };
+        let map_expr = record_map.as_ref().or(map_expr);
         // The short form of a map: an expression over the tuple's
         // element names is the function of those names
         // (carried_folds.md §3.4.1).
@@ -721,6 +739,22 @@ impl Compiler {
             polydat_grammar::refs::collect_expr_refs(init, &mut reads);
             reads_const = reads.iter().any(|r| self.const_exprs.contains_key(r));
         }
+        // A step of the accumulator and one more open parameter, with no
+        // map, over a clause whose element is a record, takes the
+        // record, as a map does.
+        let record_step = match map_expr {
+            None => self.record_element_call(
+                asm,
+                step_expr,
+                1,
+                &names,
+                record_element.as_ref(),
+                "step",
+                &refuse,
+            )?,
+            Some(_) => None,
+        };
+        let step_expr = record_step.as_ref().unwrap_or(step_expr);
         // The short form of a step, with no map: an expression over
         // `acc` and the element names.
         let short_step = match map_expr {

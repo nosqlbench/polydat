@@ -305,6 +305,23 @@ fn the_lists_convert_as_their_scalars_do() {
     );
 }
 
+/// A list a binding or an extern holds, passed where its type does not
+/// go, is refused naming the binding or the extern as the program
+/// writes it, never the passthrough it is read through (`__port_ls_u`):
+/// the statement superfuzzer's mutant `vec_le>(ls_u)`, a comparison of
+/// a coordinate with a sum of a list.
+#[test]
+fn a_list_of_the_wrong_type_is_refused_by_its_written_name() {
+    let tail = "+ vec_max(ls_u) + vec_min(ls_u)\n";
+    let want = "type mismatch: cannot connect vec_u64 output to f64 input\n\n  'ls_u'  \
+                ──(vec_u64)──▶  input 0 of `(ls_u + vec_max(ls_u))` at line 3, col 17, which \
+                expects f64\n\n";
+    for declared in ["ls_u := [3, 1, 3]", "extern ls_u: vec_u64 = [3, 1]"] {
+        let src = format!("input cycle: u64\n{declared}\nls_a := vec_le>(ls_u) {tail}");
+        assert_eq!(refused(&src), want, "{src}");
+    }
+}
+
 /// A host writes a `vec_u64` and a `vec_bool` by value, and is refused
 /// a list of another lane, which is no widening of either.
 #[test]

@@ -1,0 +1,8 @@
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
+# One rate per line, zipped with streams_segments.times.txt.
+1.0
+2.0
+3.0
+4.0

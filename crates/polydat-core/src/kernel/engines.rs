@@ -893,7 +893,9 @@ const ENRICHED_INPUTS: &str = "\n  ↳ inputs: [";
 /// parts, is named by the outputs the program names,
 /// `'r' (hash)`, else as one the compiler placed, and a node with no
 /// output at all as "a `hash` with no declared output". Never a name
-/// the compiler made up (`n__anon_0`, `__str_to_u64`'s node).
+/// the compiler made up (`n__anon_0`, `__str_to_u64`'s node), of a node
+/// or of its function (`__port_x`, a passthrough: `'x'`, or "a value the
+/// compiler placed").
 pub(crate) fn failure_label(
     function: &str,
     outputs: &[impl AsRef<str>],
@@ -907,8 +909,15 @@ pub(crate) fn failure_label(
         .map(AsRef::as_ref)
         .filter(|n| super::is_written_name(n))
         .collect();
-    if !written.is_empty() {
+    // A function the compiler names (`__port_x`, a passthrough) is no
+    // function the program wrote, and is not shown.
+    let shown_function = super::is_written_name(function);
+    if !written.is_empty() && shown_function {
         format!("'{}' ({function})", written.join(", "))
+    } else if !written.is_empty() {
+        format!("'{}'", written.join(", "))
+    } else if !shown_function {
+        "a value the compiler placed".to_string()
     } else if outputs.is_empty() {
         format!("a `{function}` with no declared output")
     } else {

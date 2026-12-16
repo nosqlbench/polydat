@@ -46,6 +46,16 @@
 //: expect window_mean = 50.0
 //: expect total = 680.0
 //: expect steady = true
+//
+// From the command line, in `crates/polydat`, one rate per cycle, a 2 s
+// step each, from a file (`--append`); the lines that begin `// > ` are
+// rows the run emits, by cycle, which `tests/binary_run.rs` checks: the
+// three points of the script above.
+//
+// $ polydat run examples/streams_windowed_rule.polydat --append rates=examples/streams_windowed_rule.rates.txt --cycles 26 --emit jsonl --emit-outputs n,ok,window_mean,total,steady -q
+// > 11 {"n":8,"ok":true,"window_mean":10.0,"total":120.0,"steady":true}
+// > 19 {"n":6,"ok":false,"window_mean":37.5,"total":380.0,"steady":false}
+// > 25 {"n":6,"ok":true,"window_mean":50.0,"total":680.0,"steady":true}
 
 input cycle: u64
 extern rates: stream(f64, keep: 150)

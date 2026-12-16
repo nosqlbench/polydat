@@ -286,3 +286,70 @@ kahan_unstep(k: KahanSum, x: f64) -> (k: KahanSum) := {
 count_unstep(n: u64, x: f64) -> (n: u64) := {
     n := if(has_value(x) && n > 0, n - 1, n)
 }
+
+// The segments of a stream (carried_folds.md §3.4, §3.6.1): the stream
+// of the Welford accumulators of the samples the map answers over each
+// segment of the comprehension, a clause over a stream. The split, a
+// `fn(...) -> bool` of the split's names (the element's, `cur`, `prev`,
+// `first`, `acc`, `n`, `pos`), answers `true` for the element that opens
+// the next segment, and `false` leaves every close to the host. The
+// stream keeps the newest `keep` products, a constant.
+//
+// Example:
+//   w := welford_segments(source: for x in xs, map: x, split: n == 30, keep: 8)
+welford_segments(source: for, map: fn(...) -> f64, split: fn(...) -> bool, keep: u64)
+    -> (w: stream(Welford)) := {
+    w := fold(source, welford_step, welford_init(), map: map, split: split, keep: keep)
+}
+
+// The segments of a stream, as `welford_segments` makes them, each
+// product the compensated sum of its segment's samples.
+//
+// Example:
+//   k := kahan_segments(source: for x in xs, map: x, split: x < 0.5, keep: 8)
+kahan_segments(source: for, map: fn(...) -> f64, split: fn(...) -> bool, keep: u64)
+    -> (k: stream(KahanSum)) := {
+    k := fold(source, kahan_step, kahan(0.0, 0.0), map: map, split: split, keep: keep)
+}
+
+// The segments of a stream, as `welford_segments` makes them, each
+// product the count of its segment's samples that are not `None`.
+//
+// Example:
+//   n := count_segments(source: for x in xs, map: x, split: n == 30, keep: 8)
+count_segments(source: for, map: fn(...) -> f64, split: fn(...) -> bool, keep: u64)
+    -> (n: stream(u64)) := {
+    n := fold(source, count_step, 0, map: map, split: split, keep: keep)
+}
+
+// The segments of a stream, as `welford_segments` makes them, each
+// product the running minimum of its segment's samples.
+//
+// Example:
+//   e := min_segments(source: for x in xs, map: x, split: n == 30, keep: 8)
+min_segments(source: for, map: fn(...) -> f64, split: fn(...) -> bool, keep: u64)
+    -> (e: stream(Extremum)) := {
+    e := fold(source, min_step, extremum(0, 0.0), map: map, split: split, keep: keep)
+}
+
+// The segments of a stream, as `welford_segments` makes them, each
+// product the running maximum of its segment's samples.
+//
+// Example:
+//   e := max_segments(source: for x in xs, map: x, split: n == 30, keep: 8)
+max_segments(source: for, map: fn(...) -> f64, split: fn(...) -> bool, keep: u64)
+    -> (e: stream(Extremum)) := {
+    e := fold(source, max_step, extremum(0, 0.0), map: map, split: split, keep: keep)
+}
+
+// The segments of a stream, as `welford_segments` makes them, each
+// product the exponentially weighted mean, of weight `alpha`, a
+// constant, of its segment's samples.
+//
+// Example:
+//   e := ewma_segments(alpha: 0.25, source: for x in xs, map: x, split: n == 30, keep: 8)
+ewma_segments(alpha: f64, source: for, map: fn(...) -> f64, split: fn(...) -> bool, keep: u64)
+    -> (e: stream(Ewma)) := {
+    e := fold(source, ewma_step(alpha: alpha, e: _, x: _), ewma(0, 0.0), map: map,
+              split: split, keep: keep)
+}

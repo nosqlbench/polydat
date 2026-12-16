@@ -294,9 +294,11 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
         Expr::Call(call) => {
             // A function argument of a call that takes a comprehension
             // may be written as an expression over the comprehension's
-            // element names, which the comprehension binds, and a
-            // `fold`'s split over its own names (carried_folds.md §3.4.1,
-            // §3.8): those are no names of the scope.
+            // element names, which the comprehension binds, and `cur`,
+            // the element under a fixed name; a `fold`'s functions, and a
+            // `split:` passed to a module's function parameter, also over
+            // the split's names (carried_folds.md §3.4.1, §3.8): those
+            // are no names of the scope.
             let mut bound: HashSet<String> = HashSet::new();
             for arg in &call.args {
                 if let Arg::Positional(Expr::For(f)) | Arg::Named(_, Expr::For(f)) = arg
@@ -305,22 +307,23 @@ pub(crate) fn collect_references(expr: &Expr, referenced: &mut HashSet<String>) 
                     bound.extend(tree.coordinate_names());
                 }
             }
-            if !bound.is_empty() && call.func == "fold" {
-                for n in ["cur", "prev", "first", "acc", "n", "pos"] {
-                    bound.insert(n.to_string());
-                }
+            if !bound.is_empty() {
+                bound.insert("cur".to_string());
             }
+            let split_names = ["prev", "first", "acc", "n", "pos"];
             for arg in &call.args {
-                let inner = match arg {
-                    Arg::Positional(e) => e,
-                    Arg::Named(_, e) => e,
+                let (inner, split) = match arg {
+                    Arg::Positional(e) => (e, call.func == "fold"),
+                    Arg::Named(name, e) => (e, call.func == "fold" || name == "split"),
                 };
                 if bound.is_empty() || matches!(inner, Expr::For(_)) {
                     collect_references(inner, referenced);
                 } else {
                     let mut own = HashSet::new();
                     collect_references(inner, &mut own);
-                    referenced.extend(own.into_iter().filter(|n| !bound.contains(n)));
+                    referenced.extend(own.into_iter().filter(|n| {
+                        !bound.contains(n) && !(split && split_names.contains(&n.as_str()))
+                    }));
                 }
             }
         }

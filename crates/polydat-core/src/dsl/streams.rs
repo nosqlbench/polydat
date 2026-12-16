@@ -64,17 +64,6 @@ impl StreamArgs<'_> {
     }
 }
 
-/// An integer literal argument, or a refusal naming it.
-fn int_arg(expr: &Expr, what: &str, refuse: &dyn Fn(String) -> String) -> Result<u64, String> {
-    match expr {
-        Expr::IntLit(v, _) => Ok(*v),
-        other => Err(refuse(format!(
-            "its `{what}:` is `{}`, and it is an integer literal",
-            super::pprint::pp_expr(other)
-        ))),
-    }
-}
-
 /// Whether `call` is a `fold` with a `split:` argument: a segmented
 /// fold, whose value is a product stream.
 pub(super) fn is_segmented(call: &CallExpr) -> bool {
@@ -84,6 +73,26 @@ pub(super) fn is_segmented(call: &CallExpr) -> bool {
 }
 
 impl Compiler {
+    /// An integer argument the build knows (`keep:`, `last:`): a literal,
+    /// or a `const` or a module's parameter given one; or a refusal
+    /// naming it.
+    fn int_arg(
+        &self,
+        expr: &Expr,
+        what: &str,
+        refuse: &dyn Fn(String) -> String,
+    ) -> Result<u64, String> {
+        match self.constant_value(expr) {
+            Some(Value::U64(v)) => Ok(v),
+            Some(Value::I64(v)) if v >= 0 => Ok(v as u64),
+            _ => Err(refuse(format!(
+                "its `{what}:` is `{}`, and it is an integer the build knows: a literal, or a \
+                 constant of one",
+                super::pprint::pp_expr(expr)
+            ))),
+        }
+    }
+
     /// The stream `name` names, by its index among the program's
     /// streams.
     pub(super) fn stream_named(&self, name: &str) -> Option<usize> {
@@ -452,7 +461,7 @@ impl Compiler {
                 ));
             }
             (None, Some(last)) => {
-                let n = int_arg(last, "last", refuse)? as usize;
+                let n = self.int_arg(last, "last", refuse)? as usize;
                 if n == 0 {
                     return Err(refuse("its `last: 0` holds no element".into()));
                 }
@@ -493,7 +502,7 @@ impl Compiler {
                     }
                     Some(split) => {
                         let keep = match args.keep {
-                            Some(e) => int_arg(e, "keep", refuse)? as usize,
+                            Some(e) => self.int_arg(e, "keep", refuse)? as usize,
                             None => 1,
                         };
                         if keep == 0 || keep > 1 << 24 {
@@ -663,10 +672,8 @@ impl Compiler {
         parts: &super::fold::FoldParts,
         refuse: &dyn Fn(String) -> String,
     ) -> Result<Split, String> {
-        if let Expr::Ident(b, _) = split
-            && (b == "true" || b == "false")
-        {
-            return Ok(Split::Constant(b == "true"));
+        if let Expr::BoolLit(b, _) = split {
+            return Ok(Split::Constant(*b));
         }
         let span = super::binding::expr_span(split);
         let elements = &parts.element_names;
@@ -1043,6 +1050,72 @@ impl Compiler {
         Ok((rewritten, Some((name.clone(), elements))))
     }
 
+    /// A `fold`'s map (`skip` 0) or step (`skip` 1, its first open
+    /// parameter the accumulator) written as a function, applied to the
+    /// clause's element as a record, when the clause's element is one
+    /// and the function takes it (carried_folds.md §3.4.1, §3.8): the
+    /// short form of that call, which [`Self::short_form`] makes the
+    /// function of the element. The element is a record over a stream of
+    /// records (`for s in samples`), where a function of one open
+    /// parameter takes `s`, by any name; and over a tuple clause, where
+    /// one open parameter named `cur`, or of a record type, takes `cur`,
+    /// the record of the clause's elements by their names. `None` for any
+    /// other argument, which `fold` fills as it fills every function.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_element_call(
+        &mut self,
+        asm: &PolydatAssembler,
+        expr: &Expr,
+        skip: usize,
+        names: &[String],
+        record: Option<&(String, Vec<String>)>,
+        role: &str,
+        refuse: &dyn Fn(String) -> String,
+    ) -> Result<Option<Expr>, String> {
+        if record.is_none() && names.len() < 2 {
+            return Ok(None);
+        }
+        let written_as_function = match expr {
+            Expr::Ident(name, _) => {
+                !names.contains(name)
+                    && record.is_none_or(|(base, _)| base != name)
+                    && name != "cur"
+                    && (self.is_function(name)
+                        || self.has_known_module(name)
+                        || super::registry::lookup(name).is_some())
+            }
+            Expr::Call(c) => super::functions::has_hole(c),
+            _ => false,
+        };
+        if !written_as_function {
+            return Ok(None);
+        }
+        let declared = super::records::FnType {
+            params: Vec::new(),
+            variadic: false,
+            result: Box::new(Shape::Value(PortType::Dyn)),
+        };
+        let fun = self.fold_function_pub(asm, expr, &declared, role, refuse)?;
+        let [open] = &fun.open[skip.min(fun.open.len())..] else {
+            return Ok(None);
+        };
+        if fun.open.len() != skip + 1 {
+            return Ok(None);
+        }
+        let element = match record {
+            Some((base, _)) => base.clone(),
+            None if open.name == "cur" || matches!(open.shape, Shape::Record(_)) => "cur".into(),
+            None => return Ok(None),
+        };
+        let span = super::binding::expr_span(expr);
+        let mut values = Vec::new();
+        if skip == 1 {
+            values.push(Expr::Ident("acc".into(), span));
+        }
+        values.push(Expr::Ident(element, span));
+        Ok(Some(super::functions::apply_function(&fun, &values, span)))
+    }
+
     /// The function a short form of a `fold`'s function argument is
     /// (carried_folds.md §3.4.1, §3.8): an expression with no hole over
     /// the element names (and `acc`, for a step) is the module whose
@@ -1062,6 +1135,13 @@ impl Compiler {
         let mut set: Vec<String> = names.to_vec();
         if let Some((base, _)) = record {
             set.push(base.clone());
+        }
+        // `cur`, the arriving element under a fixed name, for a clause
+        // whose element is a record: a record element, or the record of
+        // a tuple clause's elements by their names (§3.4.1).
+        let has_cur = (record.is_some() || names.len() > 1) && !names.iter().any(|n| n == "cur");
+        if has_cur {
+            set.push("cur".into());
         }
         if acc.is_some() {
             set.push("acc".into());
@@ -1130,6 +1210,19 @@ impl Compiler {
             let ty = RecordType::new(members);
             let packed = packs.build(&ty, elements, &mut 0, refuse)?;
             prelude.push_str(&format!("    {base} := {packed}\n"));
+            if has_cur && reads.contains("cur") {
+                prelude.push_str(&format!("    cur := {packed}\n"));
+            }
+        } else if has_cur && reads.contains("cur") {
+            let ty = RecordType::new(
+                names
+                    .iter()
+                    .zip(types)
+                    .map(|(n, t)| (n.clone(), Shape::Value(*t)))
+                    .collect(),
+            );
+            let packed = packs.build(&ty, names, &mut 0, refuse)?;
+            prelude.push_str(&format!("    cur := {packed}\n"));
         }
         let mut params: Vec<String> = Vec::new();
         if let Some(acc) = acc {
@@ -1169,7 +1262,7 @@ impl Compiler {
             src.push_str(def);
         }
         src.push_str(&format!(
-            "{fname}({}) -> (r: {result}) := {{\n{prelude}    r := {text}\n}}\n",
+            "{fname}({}) -> (__fold_fn_r: {result}) := {{\n{prelude}    __fold_fn_r := {text}\n}}\n",
             params.join(", ")
         ));
         let file = super::lexer::lex(&src)

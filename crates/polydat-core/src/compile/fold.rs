@@ -199,7 +199,13 @@ impl FoldSites {
                 if (first..first + ty.slot_width()).contains(&slot) {
                     let meta = nodes[node].meta();
                     let label = shown.sites.get(node).map_or_else(
-                        || format!("a `{}` the compiler placed", meta.name),
+                        || {
+                            if crate::kernel::is_written_name(&meta.name) {
+                                format!("a `{}` the compiler placed", meta.name)
+                            } else {
+                                "a value the compiler placed".to_string()
+                            }
+                        },
                         |s| s.shown.clone(),
                     );
                     return if meta.outs.len() > 1 {

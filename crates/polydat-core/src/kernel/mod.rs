@@ -92,6 +92,7 @@ pub use opt::KernelOptLevel;
 pub use program::*;
 pub use scope::{ScopeCoord, format_scope_coordinate_path};
 pub use state::*;
+pub use stream::StreamRef;
 
 use crate::ast::Value;
 

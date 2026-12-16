@@ -1826,6 +1826,49 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
         crate::kernel::stream::streams(self)
     }
 
+    /// The stream `name`, input or product, resolved once into a
+    /// reference the `_at` writes take ([`Self::append_at`],
+    /// carried_folds.md §5.5). The reference carries this kernel's
+    /// program's identity: it writes on every kernel of the program,
+    /// and is refused on a kernel of another.
+    fn stream_ref(&self, name: &str) -> Result<crate::kernel::stream::StreamRef, WriteError> {
+        crate::kernel::stream::stream_ref(self, name)
+    }
+
+    /// [`Self::append`] to the stream `stream` names.
+    fn append_at(
+        &mut self,
+        stream: &crate::kernel::stream::StreamRef,
+        elements: Value,
+    ) -> Result<(), WriteError> {
+        crate::kernel::stream::append_at(self, stream, &[("", elements)])
+    }
+
+    /// [`Self::append_columns`] to the stream `stream` names.
+    fn append_columns_at(
+        &mut self,
+        stream: &crate::kernel::stream::StreamRef,
+        columns: &[(&str, Value)],
+    ) -> Result<(), WriteError> {
+        crate::kernel::stream::append_at(self, stream, columns)
+    }
+
+    /// [`Self::close_segment`] of the product stream `stream` names.
+    fn close_segment_at(
+        &mut self,
+        stream: &crate::kernel::stream::StreamRef,
+    ) -> Result<u64, WriteError> {
+        crate::kernel::stream::close_segment_at(self, stream)
+    }
+
+    /// [`Self::end_stream`] of the input stream `stream` names.
+    fn end_stream_at(
+        &mut self,
+        stream: &crate::kernel::stream::StreamRef,
+    ) -> Result<(), WriteError> {
+        crate::kernel::stream::end_stream_at(self, stream)
+    }
+
     /// A new kernel over the same program with this kernel's state: its
     /// inputs, its current outputs, and its cells, which stay shared
     /// (a cell is the scope's register, not a value it holds), transit

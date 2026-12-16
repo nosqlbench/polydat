@@ -3232,6 +3232,23 @@ belong to a carry:
   every open segment holding an element as its last product, down the
   cascade.
 
+Over a stream of records (`for s in samples`), the element is a record,
+`s`, read with dots; over a tuple clause (`for (r, t) in (rates,
+times)`), `cur`, `prev` and `first` are the record of the clause's
+elements by their names (`prev.t`). A function passed by name or as a
+partial application takes them as the short form reads them: a map of
+one open parameter takes the element's record (`rate_of(s: Sample)`,
+`rate_of(cur: RT)` over a tuple clause), a step of two the accumulator
+and that record, and a split's open parameters named `cur`, `prev`,
+`first` or the element's name their records
+(`phase_changed(cur: Sample, prev: Sample)`). The function form and the
+short form of one function compile to the same body and answer the same
+on every engine. The standard library's segmenting reducers,
+`welford_segments`, `kahan_segments`, `count_segments`, `min_segments`,
+`max_segments` and `ewma_segments`, each a module whose output is a
+stream (polydat_grammar.md §12.1), take the source, the map, the split
+and `keep` and answer the product stream of their accumulator.
+
 ```polydat compile
 input cycle: u64
 type Sample := {ts: i64, rate: f64, phase: u64}
@@ -3252,9 +3269,13 @@ accumulator carries across appends, and its functions may read only
 constants``), a source that is a cartesian, a filter or an order of a
 stream, `unstep:` with no `last:`, `keep:` with no `split:`, `split:`
 and `last:` together, `last:` past what a stream keeps, a split that
-answers no `bool` or reads a per-cycle wire, and any of the four over a
-source that reads no stream. The worked examples, each with the host's
-script and the values it leaves, are `examples/streams_*.polydat`.
+answers no `bool` or reads a per-cycle wire, any of the four over a
+source that reads no stream, and, in a `for` body or a scope module, a
+fold over a stream of the scope around it (``its source reads `xs`, a
+stream of the scope around this one``), which would fold only the
+elements the stream keeps. The worked examples, each with the host's
+script and the values it leaves and the `polydat run --append` command
+that feeds it from files, are `examples/streams_*.polydat`.
 
 ### 9.6 Core invariants
 

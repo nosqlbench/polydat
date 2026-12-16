@@ -53,8 +53,10 @@ fn plan_seal() {
 /// nothing by itself. No public method of a kernel takes one, a binding
 /// resolves its own and takes none from outside, and only polydat's own
 /// forms hold a binding's kernel, so a reference resolved on a kernel
-/// of one program cannot be used on a kernel of another. Seven
-/// compiles, so this one runs by default.
+/// of one program cannot be used on a kernel of another. A stream's
+/// reference, which the `_at` writes take, is made only by a kernel, and
+/// no other reference stands for one. Nine compiles, so this one runs
+/// by default.
 #[test]
 fn reference_seal() {
     let t = trybuild::TestCases::new();

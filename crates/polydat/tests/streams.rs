@@ -434,6 +434,166 @@ fn what_a_carry_refuses() {
     }
 }
 
+/// A stream's reference (carried_folds.md §5.5) is resolved once on a
+/// kernel and writes as its name does, on that kernel, a fork of it and
+/// another kernel of its program; on a kernel of another program, a
+/// compile of the same source among them, every `_at` write is refused
+/// by the program's identity and writes nothing.
+#[test]
+fn a_stream_reference_writes_on_its_program_alone() {
+    let src = "input cycle: u64\n\
+               type Sample := {ts: i64, rate: f64}\n\
+               extern xs: stream(f64, keep: 4)\n\
+               extern samples: stream(Sample, keep: 4)\n\
+               seg := fold(for x in xs, f64_add(_, _), 0.0, split: false, keep: 4)\n\
+               total := fold(for s in samples, acc + s.rate, 0.0)\n";
+    for engine in engines() {
+        let mut k = build(src, engine);
+        let xs = k.stream_ref("xs").unwrap();
+        let samples = k.stream_ref("samples").unwrap();
+        let seg = k.stream_ref("seg").unwrap();
+        assert_eq!(xs.name(), "xs", "{engine}");
+        assert!(seg.is_product() && !xs.is_product(), "{engine}");
+        assert_eq!(xs.program_id(), k.program_id(), "{engine}");
+        assert!(k.stream_ref("nope").is_err(), "{engine}");
+
+        k.append_at(&xs, f64s(&[1.0, 2.0])).unwrap();
+        k.append_columns_at(
+            &samples,
+            &[("ts", i64s(&[1, 2])), ("rate", f64s(&[0.5, 0.25]))],
+        )
+        .unwrap();
+        assert_eq!(k.close_segment_at(&seg).unwrap(), 1, "{engine}");
+        assert_eq!(k.pull("seg"), f64s(&[3.0]), "{engine}");
+        assert_eq!(k.pull("total"), Value::F64(0.75), "{engine}");
+        // An append to a product stream, and a close of an input stream,
+        // are refused as by name.
+        assert!(k.append_at(&seg, Value::F64(1.0)).is_err(), "{engine}");
+        assert!(k.close_segment_at(&xs).is_err(), "{engine}");
+
+        let mut fork = k.fork();
+        fork.append_at(&xs, Value::F64(4.0)).unwrap();
+        fork.end_stream_at(&xs).unwrap();
+        assert_eq!(fork.pull("seg"), f64s(&[3.0, 4.0]), "{engine}: fork");
+        let mut sibling = k.fork().into_program().create_kernel();
+        sibling.append_at(&xs, Value::F64(5.0)).unwrap();
+        assert_eq!(sibling.pull("__stream_count_xs"), Value::U64(1), "{engine}");
+
+        let mut other = build(src, engine);
+        assert_ne!(other.program_id(), k.program_id(), "{engine}");
+        for refusal in [
+            other.append_at(&xs, Value::F64(1.0)).map(|_| 0),
+            other
+                .append_columns_at(&samples, &[("ts", i64s(&[1])), ("rate", f64s(&[1.0]))])
+                .map(|_| 0),
+            other.close_segment_at(&seg),
+            other.end_stream_at(&xs).map(|_| 0),
+        ] {
+            let text = refusal.unwrap_err().to_string();
+            assert!(
+                text.contains("the reference was resolved on a kernel of another program"),
+                "{engine}: {text}"
+            );
+        }
+        assert_eq!(other.pull("__stream_count_xs"), Value::U64(0), "{engine}");
+        assert_eq!(
+            other.pull("__stream_ended_xs"),
+            Value::Bool(false),
+            "{engine}"
+        );
+    }
+}
+
+/// A scope module built under a kernel with streams refuses a fold over
+/// one of them (carried_folds.md §5.4): it would fold the elements the
+/// stream keeps, not its history. Every path that builds a module under
+/// a parent refuses it alike, on every engine: the source builder and
+/// statements through `SubcontextBuilder::under`, the module it would
+/// instantiate (`instantiate_under`), `PolydatMatter::build_under` from
+/// source and from statements, and a typed root's builder; a member of
+/// a record stream is refused as the stream is, and a fold over a kept
+/// list the module names is not.
+#[test]
+fn a_scope_module_refuses_a_fold_over_its_parents_stream() {
+    use polydat::kernel::subcontext::{
+        BodyFragment, PolydatMatter, SourceContext, SubcontextBuilder, wrap_root_kernel,
+    };
+    let parent_src = "input cycle: u64\n\
+                      type Sample := {ts: i64, rate: f64}\n\
+                      extern xs: stream(f64, keep: 4)\n\
+                      extern samples: stream(Sample, keep: 4)\n";
+    let refused = |text: &str, name: &str| {
+        text.contains(&format!(
+            "its source reads `{name}`, a stream of the scope around this one; a fold over a \
+             stream carries across its appends only in the scope that declares it"
+        ))
+    };
+    let cases = [
+        ("s := fold(for x in xs, f64_add(_, _), 0.0)\n", "xs"),
+        ("s := sum_of(for x in xs, map: x)\n", "xs"),
+        (
+            "s := fold(for r in samples.rate, f64_add(_, _), 0.0)\n",
+            "samples.rate",
+        ),
+    ];
+    for engine in engines() {
+        let parent = build(parent_src, engine);
+        for (body, name) in cases {
+            let what = format!("{engine}: {body}");
+            let mut b = SubcontextBuilder::under(parent.as_ref());
+            b.context(SourceContext::new("child"));
+            b.body(BodyFragment::PolydatSource(body.to_string()));
+            let built = b.finalize();
+            let text = built.as_ref().map(|_| ()).unwrap_err().to_string();
+            assert!(refused(&text, name), "{what}: source: {text}");
+            // Nothing to instantiate: the module is refused before any
+            // instance of it exists.
+            assert!(built.is_err(), "{what}: instantiate_under");
+
+            let statements = polydat::dsl::parse_polydat(body)
+                .expect("parses")
+                .statements;
+            let mut b = SubcontextBuilder::under(parent.as_ref());
+            b.body(BodyFragment::Statements(statements.clone()));
+            let text = b.finalize().map(|_| ()).unwrap_err().to_string();
+            assert!(refused(&text, name), "{what}: statements: {text}");
+
+            for matter in [
+                PolydatMatter::builder().label("child").source(body),
+                PolydatMatter::builder()
+                    .label("child")
+                    .statements(statements.clone()),
+            ] {
+                let text = matter
+                    .build()
+                    .expect("matter")
+                    .build_under(parent.as_ref())
+                    .map(|_| ())
+                    .unwrap_err()
+                    .to_string();
+                assert!(refused(&text, name), "{what}: build_under: {text}");
+            }
+
+            let root = wrap_root_kernel(build(parent_src, engine), "root");
+            let mut b = root.subcontext_builder();
+            b.body(BodyFragment::PolydatSource(body.to_string()));
+            let text = b.finalize().map(|_| ()).unwrap_err().to_string();
+            assert!(refused(&text, name), "{what}: typed root: {text}");
+        }
+        // The kept list, named in the module, is a list like any other:
+        // a fold over it folds what it holds when the module is built.
+        let mut b = SubcontextBuilder::under(parent.as_ref());
+        b.body(BodyFragment::PolydatSource(
+            "kept := xs\ns := fold(for x in kept, f64_add(_, _), 0.0)\n".into(),
+        ));
+        let module = b.finalize().unwrap_or_else(|e| panic!("{engine}: {e}"));
+        let mut child = module
+            .instantiate_under(parent.as_ref(), engine, &[])
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(child.pull("s"), Value::F64(0.0), "{engine}: kept list");
+    }
+}
+
 /// A step that fails partway through an append writes nothing: the
 /// stream and every carry are as they were before it.
 #[test]

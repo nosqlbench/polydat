@@ -1861,6 +1861,27 @@ ended flag. The folds over a stream, their `split:`, `keep:`, `last:` and
 [comprehension_forms.md](comprehension_forms.md) §9.5.5, "Carried
 folds"; the examples are `examples/streams_*.polydat`.
 
+A module's output may be of a stream type, `-> (w: stream(T))`, written
+with no `keep:` (carried_folds.md §3.4.1, "Passing a rule once"). It is
+the module's one output, and the body binds it to a `fold` with
+`split:` whose products are of type `T`: the call's one target is then
+that product stream, kept as the fold's `keep:` says, read, closed and
+counted by the target's name. The standard library's `*_segments`
+modules are of this form:
+
+```polydat compile
+input cycle: u64
+extern xs: stream(f64, keep: 16)
+phases := welford_segments(for x in xs, map: x, split: x < 0.5, keep: 8)
+means := phases.mean
+closed := stream_count(phases)
+```
+
+The split, passed to the module's `fn(...) -> bool` parameter, is a
+`bool` constant, a function by name or a partial application whose open
+parameters are the split's names, or the short form, an expression over
+them, read at the fold that uses it.
+
 ---
 
 <a id="sec-modules"></a>
@@ -3237,8 +3258,9 @@ binding        ::= modifier* ident (":" type)? ":=" expr   (* type: `shared` onl
 modifier       ::= "const" | "shared" | "volatile"
 
 module_def     ::= ident "(" typed_param_list? ")"   (* a module may have no parameters *)
-                   "->" "(" typed_param_list ")"
+                   "->" "(" (typed_param_list | ident ":" output_stream) ")"
                    ":=" "{" statement* "}"
+output_stream  ::= "stream" "(" (type_keyword | ident) ")"   (* the module's one output, §12.1 *)
 typed_param_list ::= typed_param ("," typed_param)*
 typed_param    ::= ident ":" type             (* a function type and `for`: parameters only *)
 

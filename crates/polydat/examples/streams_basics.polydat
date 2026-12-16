@@ -57,6 +57,16 @@
 //: expect sample_rates = [1.5, 2.5, 3.5]
 //: expect sample_times = [0, 2000, 4000]
 //: expect samples_seen = 3
+//
+// From the command line, in `crates/polydat`, `--append` feeds a stream
+// from a file as the run proceeds: one element per line, a record's
+// members in the order its type declares them, one element per cycle
+// here. The lines that begin `// > ` are rows the run emits, by cycle,
+// and `tests/binary_run.rs` runs the command and checks them:
+//
+// $ polydat run examples/streams_basics.polydat --append rates=examples/streams_basics.rates.txt --append samples=examples/streams_basics.samples.txt --cycles 5 --emit jsonl --emit-outputs count,rates,newest,from_second,samples_seen,sample_rates -q
+// > 0 {"count":1,"rates":[1.0],"newest":1.0,"from_second":[],"samples_seen":1,"sample_rates":[1.5]}
+// > 4 {"count":5,"rates":[2.0,3.0,4.0,5.0],"newest":5.0,"from_second":[3.0,4.0,5.0],"samples_seen":3,"sample_rates":[1.5,2.5,3.5]}
 
 input cycle: u64
 

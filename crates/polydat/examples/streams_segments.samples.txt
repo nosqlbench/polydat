@@ -1,0 +1,8 @@
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
+# One Sample per line, its members in the order the type declares them:
+# ts, rate, phase.
+0 1.0 1
+2000 2.0 1
+4000 3.0 2

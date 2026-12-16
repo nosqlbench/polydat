@@ -1,0 +1,11 @@
+error: cannot construct `StreamRef` with struct literal syntax due to private fields
+  --> tests/ui/reference_seal/a_stream_reference_is_made_only_by_a_kernel.rs:16:13
+   |
+16 |     let _ = StreamRef {
+   |             ^^^^^^^^^
+17 |         index: 0,
+   |         -------- private field
+18 |         program: k.program_id(),
+   |         ----------------------- private field
+   |
+   = note: ...and other private fields `name` and `product` that were not provided

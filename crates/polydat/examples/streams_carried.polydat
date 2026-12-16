@@ -51,6 +51,15 @@
 //: expect total = 2.5
 //: expect mean = 2.5
 //: expect biggest = 2.5
+//
+// From the command line, in `crates/polydat`, the appends are a file of
+// one element per line, one per cycle (`--append`); the lines that begin
+// `// > ` are rows the run emits, by cycle, which `tests/binary_run.rs`
+// checks:
+//
+// $ polydat run examples/streams_carried.polydat --append xs=examples/streams_carried.xs.txt --cycles 5 --emit jsonl --emit-outputs total,mean,biggest,scaled -q
+// > 2 {"total":6.0,"mean":2.0,"biggest":3.0,"scaled":12.0}
+// > 4 {"total":20.0,"mean":4.0,"biggest":10.0,"scaled":40.0}
 
 input cycle: u64
 extern factor: f64 = 2.0

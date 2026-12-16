@@ -63,6 +63,9 @@ pub enum StreamRefusal {
     },
     /// The slot is one a stream owns, which only its writes put.
     OwnedSlot,
+    /// The write names the stream by a [`StreamRef`] resolved on a
+    /// kernel of another program.
+    OtherProgram,
 }
 
 impl std::fmt::Display for StreamRefusal {
@@ -95,6 +98,11 @@ impl std::fmt::Display for StreamRefusal {
                 f,
                 "it is a slot a stream owns, which only the stream's writes put; append to the \
                  stream with `Kernel::append`"
+            ),
+            StreamRefusal::OtherProgram => write!(
+                f,
+                "the reference was resolved on a kernel of another program; resolve it on this \
+                 kernel (`Kernel::stream_ref`)"
             ),
         }
     }
@@ -567,21 +575,111 @@ fn resolve(k: &(impl Kernel + ?Sized), name: &str) -> Result<usize, WriteError> 
     })
 }
 
+/// A stream of a kernel, resolved once by its name
+/// ([`Kernel::stream_ref`]), which the `_at` writes take
+/// ([`Kernel::append_at`], [`Kernel::append_columns_at`],
+/// [`Kernel::close_segment_at`], [`Kernel::end_stream_at`],
+/// carried_folds.md §5.5).
+///
+/// A reference describes a stream of the kernel that resolved it and
+/// carries that kernel's program's identity ([`crate::ProgramId`]): it
+/// writes on every kernel of the program, a fork or another kernel
+/// created from it, and a write through it on a kernel of another
+/// program is refused ([`StreamRefusal::OtherProgram`]) and writes
+/// nothing. Only a kernel makes one: it has no public constructor and
+/// no public field.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StreamRef {
+    index: u32,
+    program: crate::kernel::ProgramId,
+    name: Arc<str>,
+    product: bool,
+}
+
+impl StreamRef {
+    /// The stream's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it is the product stream of a segmented fold, which the
+    /// host closes and never appends to.
+    pub fn is_product(&self) -> bool {
+        self.product
+    }
+
+    /// The identity of the program of the kernel that resolved it.
+    pub fn program_id(&self) -> crate::kernel::ProgramId {
+        self.program
+    }
+}
+
+/// The reference to the stream `name` of `k`.
+pub(crate) fn stream_ref(k: &(impl Kernel + ?Sized), name: &str) -> Result<StreamRef, WriteError> {
+    let index = resolve(k, name)?;
+    let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
+    let def = &state.defs.streams[index];
+    Ok(StreamRef {
+        index: index as u32,
+        program: k.program_id(),
+        name: Arc::from(def.name.as_str()),
+        product: def.producer.is_some(),
+    })
+}
+
+/// The stream `r` names on `k`, refused when `r` was resolved on a
+/// kernel of another program.
+fn resolve_ref(k: &(impl Kernel + ?Sized), r: &StreamRef) -> Result<usize, WriteError> {
+    if r.program != k.program_id() {
+        return Err(refused(&r.name, StreamRefusal::OtherProgram));
+    }
+    Ok(r.index as usize)
+}
+
 /// Append `columns`, one list per member by name (`""` for a stream of
 /// one value), to the stream `name`, as one write.
 pub(crate) fn append(
     k: &mut (impl Kernel + ?Sized),
     batches: &[(&str, &[(&str, Value)])],
 ) -> Result<(), WriteError> {
+    let mut indices = Vec::with_capacity(batches.len());
+    for (name, _) in batches {
+        indices.push(resolve(k, name)?);
+    }
+    append_resolved(
+        k,
+        &indices
+            .iter()
+            .zip(batches)
+            .map(|(&i, (_, columns))| (i, *columns))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// [`append`] to the stream `r` names.
+pub(crate) fn append_at(
+    k: &mut (impl Kernel + ?Sized),
+    r: &StreamRef,
+    columns: &[(&str, Value)],
+) -> Result<(), WriteError> {
+    let index = resolve_ref(k, r)?;
+    append_resolved(k, &[(index, columns)])
+}
+
+/// Append each batch `(stream, columns)` to the stream of that index, as
+/// one write.
+fn append_resolved(
+    k: &mut (impl Kernel + ?Sized),
+    batches: &[(usize, &[(&str, Value)])],
+) -> Result<(), WriteError> {
     let mut resolved = Vec::with_capacity(batches.len());
     {
         let Some(state) = crate::kernel::KernelInternals::streams_ref(k, SEAL) else {
-            let name = batches.first().map_or("", |b| b.0);
-            return Err(refused(name, StreamRefusal::Unknown { known: Vec::new() }));
+            return Err(refused("", StreamRefusal::Unknown { known: Vec::new() }));
         };
-        for (name, columns) in batches {
-            let index = resolve(k, name)?;
+        for &(index, columns) in batches {
             let def = &state.defs.streams[index];
+            let name = def.name.as_str();
             if def.producer.is_some() {
                 return Err(refused(
                     name,
@@ -668,7 +766,22 @@ pub(crate) fn append(
 /// Close the open segment of the product stream `name`, as one write.
 pub(crate) fn close_segment(k: &mut (impl Kernel + ?Sized), name: &str) -> Result<u64, WriteError> {
     let index = resolve(k, name)?;
+    close_resolved(k, index)
+}
+
+/// [`close_segment`] of the stream `r` names.
+pub(crate) fn close_segment_at(
+    k: &mut (impl Kernel + ?Sized),
+    r: &StreamRef,
+) -> Result<u64, WriteError> {
+    let index = resolve_ref(k, r)?;
+    close_resolved(k, index)
+}
+
+/// Close the open segment of the product stream of that index.
+fn close_resolved(k: &mut (impl Kernel + ?Sized), index: usize) -> Result<u64, WriteError> {
     let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
+    let name = state.defs.streams[index].name.as_str();
     if state.defs.streams[index].producer.is_none() {
         return Err(refused(
             name,
@@ -693,10 +806,29 @@ pub(crate) fn end_stream(
     k: &mut (impl Kernel + ?Sized),
     name: Option<&str>,
 ) -> Result<(), WriteError> {
-    let indices: Vec<usize> = match name {
-        Some(name) => {
-            let index = resolve(k, name)?;
+    let index = match name {
+        Some(name) => Some(resolve(k, name)?),
+        None => None,
+    };
+    end_resolved(k, index)
+}
+
+/// [`end_stream`] of the stream `r` names.
+pub(crate) fn end_stream_at(
+    k: &mut (impl Kernel + ?Sized),
+    r: &StreamRef,
+) -> Result<(), WriteError> {
+    let index = resolve_ref(k, r)?;
+    end_resolved(k, Some(index))
+}
+
+/// End the input stream of that index (every input stream not yet
+/// ended, for `None`), as one write.
+fn end_resolved(k: &mut (impl Kernel + ?Sized), index: Option<usize>) -> Result<(), WriteError> {
+    let indices: Vec<usize> = match index {
+        Some(index) => {
             let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
+            let name = state.defs.streams[index].name.as_str();
             if state.defs.streams[index].producer.is_some() {
                 return Err(refused(
                     name,

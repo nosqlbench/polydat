@@ -233,6 +233,8 @@ mod stability_profile;
 mod stdlib_modules;
 #[path = "stream_examples.rs"]
 mod stream_examples;
+#[path = "stream_functions.rs"]
+mod stream_functions;
 #[path = "streams.rs"]
 mod streams;
 #[path = "string_lists.rs"]

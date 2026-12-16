@@ -73,13 +73,22 @@ struct PendingNode {
 /// node names it. A node the assembler or a compiler placed with no
 /// label, whose name begins `__` or holds `__anon_`, is named by its
 /// function alone (`` a `to_f64` the compiler placed ``): its name is
-/// no name the program wrote.
+/// no name the program wrote. A function the compiler names in the same
+/// way (`__port_x`, the passthrough a binding or an input is read
+/// through) is no function the program wrote either: a node of it is
+/// its name alone, `'ls_u'`, an input's passthrough the input, `'e'`, and
+/// one of a name the compiler made `a value the compiler placed`.
 fn sink_shown(labels: &HashMap<String, String>, name: &str, func: &str) -> String {
+    let written = crate::kernel::is_written_name;
+    // An input's passthrough, `__port_x` of function `__port_x`, is the
+    // input `x`.
+    let input = func.strip_prefix("__port_").filter(|_| name == func);
     match labels.get(name) {
         Some(label) => label.clone(),
-        None if !crate::kernel::is_written_name(name) => {
-            format!("a `{func}` the compiler placed")
-        }
+        None if input.is_some_and(written) => format!("'{}'", input.unwrap_or_default()),
+        None if !written(name) && !written(func) => "a value the compiler placed".to_string(),
+        None if !written(name) => format!("a `{func}` the compiler placed"),
+        None if !written(func) => format!("'{name}'"),
         None => format!("'{name}' ({func})"),
     }
 }

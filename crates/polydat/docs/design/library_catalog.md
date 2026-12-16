@@ -545,6 +545,28 @@ is refolded. Every reducer over a stream is a carried fold
 ([carried_folds.md](carried_folds.md) §3.3): `mean_of(for x in rates,
 map: x)` folds each appended element once.
 
+The segmenting reducers cut a stream into segments and answer the
+stream of their products ([carried_folds.md](carried_folds.md) §3.4,
+§3.6.1): each is a module whose output is a stream, taking the source,
+a clause over a stream, the map, the split, a `fn(...) -> bool` of the
+split's names (or `false`, which leaves every close to the host), and
+`keep`, a constant, the products kept:
+
+| Segmenting reducer | Each product |
+|---|---|
+| `welford_segments(source, map, split, keep)` | the segment's `Welford` |
+| `kahan_segments(source, map, split, keep)` | its compensated sum, a `KahanSum` |
+| `count_segments(source, map, split, keep)` | its count of samples, a `u64` |
+| `min_segments(source, map, split, keep)`, `max_segments(source, map, split, keep)` | its least and greatest, an `Extremum` |
+| `ewma_segments(alpha, source, map, split, keep)` | its exponentially weighted mean, an `Ewma` |
+
+`phases := welford_segments(for s in samples, map: s.rate, split: s.phase
+!= prev.phase, keep: 16)` is the stream of the phases' accumulators,
+read as lists (`phases.mean`), counted (`stream_count(phases)`) and
+closed by the host by its name (`Kernel::close_segment("phases")`). A
+segment's mean as `mean_of` answers it is `value_if(w.n > 0, w.mean)`
+per product.
+
 The count is `count_of`; a partition's count of partitions is the
 library node `partition_count_of`, named for what it counts, so the
 standard library's reducer takes the plain name.

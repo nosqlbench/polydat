@@ -294,6 +294,30 @@ impl Parser {
         .to_text())
     }
 
+    /// Expect a module output's stream type, `stream(T)`, the parser on
+    /// `stream` (carried_folds.md §3.4.1): `T` a type keyword or the
+    /// name of a record type. It names no `keep:`, which is the `keep:`
+    /// of the fold the body binds the output to. Answers
+    /// [`TypeExpr::Named`] of its text, `stream(T)`, which
+    /// [`crate::StreamType::parse`] reads back.
+    fn expect_output_stream_type(&mut self) -> Result<TypeExpr, String> {
+        let span = self.span();
+        let start = self.pos;
+        let text = self.expect_stream_type()?;
+        let parsed = crate::StreamType::parse(&text).expect("the canonical text reads back");
+        // `stream`, `(`, the element and `)`: anything more is a named
+        // argument.
+        if self.pos - start > 4 {
+            return Err(format!(
+                "a module output of a stream type is `stream({})`: the stream it answers keeps \
+                 what the `keep:` of the fold that binds it says, and is the module's own \
+                 (at {span})",
+                parsed.element
+            ));
+        }
+        Ok(TypeExpr::Named(format!("stream({})", parsed.element)))
+    }
+
     /// Whether a function type starts here: `fn` followed by `(`.
     fn at_function_type(&self) -> bool {
         matches!(self.peek(), TokenKind::Ident(name) if name == "fn")
@@ -891,7 +915,14 @@ fn parse_module_def(p: &mut Parser) -> Result<Statement, String> {
     while !matches!(p.peek(), TokenKind::RParen) {
         let oname = p.expect_ident()?;
         p.expect(&TokenKind::Colon)?;
-        let otype = p.expect_type()?;
+        // An output of a stream type answers the product stream of the
+        // segmented fold its body binds to it (carried_folds.md §3.4.1),
+        // which keeps what that fold's `keep:` says.
+        let otype = if p.at_stream_type() {
+            p.expect_output_stream_type()?
+        } else {
+            p.expect_type()?
+        };
         outputs.push(TypedParam {
             name: oname,
             typ: otype,

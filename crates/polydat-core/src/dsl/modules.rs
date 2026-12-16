@@ -103,11 +103,15 @@ impl Compiler {
                 .cloned()
                 .or_else(|| self.alias_type(name))
         };
+        // An output of a stream type has no shape of a value: the call
+        // binds the product stream its body's fold makes
+        // ([`stream_output`]).
         let resolve = |types: &[Option<TypeExpr>]| {
             types
                 .iter()
                 .map(|t| {
                     t.as_ref()
+                        .filter(|t| stream_output(t).is_none())
                         .map(|t| super::records::resolve_type(t, &aliases))
                         .transpose()
                 })
@@ -429,6 +433,35 @@ impl Compiler {
         let prefix = format!("__{func_name}_{}_", self.anon_counter);
         self.anon_counter += 1;
 
+        // An output of a stream type (carried_folds.md §3.4.1) is the
+        // module's one output, bound by one target: the body's fold
+        // binds that target, which is then the product stream.
+        let streamed: Vec<(usize, polydat_grammar::StreamType)> = module_output_types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.as_ref().and_then(stream_output).map(|s| (i, s)))
+            .collect();
+        let stream_out = match (streamed.as_slice(), targets) {
+            ([], _) => None,
+            ([(0, st)], [target]) if module_outputs.len() == 1 => Some((
+                format!("{prefix}{}", module_outputs[0]),
+                target.clone(),
+                st.element.clone(),
+            )),
+            _ => {
+                return Err(format!(
+                    "{}: module `{func_name}` answers a stream, `{}: {}`, and a stream is a \
+                     module's one output, which one target binds (carried_folds.md §3.4.1)",
+                    span,
+                    module_outputs[streamed[0].0],
+                    module_output_types[streamed[0].0]
+                        .as_ref()
+                        .map(TypeExpr::to_text)
+                        .unwrap_or_default()
+                ));
+            }
+        };
+
         // A formal module's parameter is a typed slot
         // (module_system.md §4): each argument reaches it as a value of
         // the declared type, or is refused.
@@ -459,12 +492,17 @@ impl Compiler {
                             && super::registry::lookup(n).is_none()
                             && !self.const_exprs.contains_key(n)
                     });
-                    let short = unbound
-                        && match &expr {
-                            Expr::Call(c) => !super::functions::has_hole(c),
-                            Expr::Hole { .. } => false,
-                            _ => true,
-                        };
+                    // A `bool` constant passed for a split is the function
+                    // that answers it, which the fold makes it (§3.4.1).
+                    let constant_split = matches!(&expr, Expr::BoolLit(..))
+                        && matches!(*declared.result, Shape::Value(crate::ast::PortType::Bool));
+                    let short = constant_split
+                        || unbound
+                            && match &expr {
+                                Expr::Call(c) => !super::functions::has_hole(c),
+                                Expr::Hole { .. } => false,
+                                _ => true,
+                            };
                     if short {
                         arg_map.insert(input_name.clone(), Arg::Positional(expr.clone()));
                         continue;
@@ -600,14 +638,29 @@ impl Compiler {
         if module.origin.is_some() && caller_origin.is_none() {
             self.inlined_call = Some(format!("`{func_name}` called at {}", span));
         }
-        let inlined = self.inline_body(
-            asm,
-            func_name,
-            &module_stmts,
-            &prefix,
-            &module_inputs,
-            &arg_map,
+        //
+        // A refusal of the body, and a label of a node it places, shows
+        // the body's names as the body writes them
+        // ([`Self::as_written`]).
+        self.inlining_prefixes.push(prefix.clone());
+        let outer_stream_output = std::mem::replace(
+            &mut self.stream_output,
+            stream_out
+                .as_ref()
+                .map(|(prefixed, target, _)| (prefixed.clone(), target.clone())),
         );
+        let inlined = self
+            .inline_body(
+                asm,
+                func_name,
+                &module_stmts,
+                &prefix,
+                &module_inputs,
+                &arg_map,
+            )
+            .map_err(|e| self.as_written(&e));
+        self.stream_output = outer_stream_output;
+        self.inlining_prefixes.pop();
         self.inlining_origin = caller_origin;
         self.inlined_call = caller_call;
         if let Err(e) = inlined {
@@ -622,6 +675,18 @@ impl Compiler {
         asm.set_scope_strict_values(host_mark);
         self.pragmas = host_pragmas;
         self.const_exprs = host_consts;
+
+        // A call that answers a stream: the target is the product stream
+        // of the body's fold, of the declared element type.
+        if let Some((_, target, element)) = &stream_out {
+            self.check_stream_output(func_name, module, &module_outputs[0], target, element)?;
+            self.pending_events
+                .push(super::events::CompileEvent::ModuleInlined {
+                    name: func_name.to_string(),
+                    nodes_added: asm.node_count().saturating_sub(nodes_before),
+                });
+            return Ok(true);
+        }
 
         // A call that answers a record (type_system.md §8): one target
         // binds it, several destructure it by position.
@@ -834,8 +899,19 @@ impl Compiler {
                     });
                 }
                 Statement::Binding(b) => {
-                    let prefixed_targets: Vec<String> =
-                        b.targets.iter().map(|t| format!("{prefix}{t}")).collect();
+                    // The output of a stream type is bound under the
+                    // caller's target ([`Compiler::stream_output`]).
+                    let prefixed_targets: Vec<String> = b
+                        .targets
+                        .iter()
+                        .map(|t| {
+                            let prefixed = format!("{prefix}{t}");
+                            match &self.stream_output {
+                                Some((output, target)) if *output == prefixed => target.clone(),
+                                _ => prefixed,
+                            }
+                        })
+                        .collect();
                     // A comprehension the body writes as a call's argument
                     // (`fold(for i in 0..{n}, …)`) reads the body's names,
                     // rewritten as a producer's are; one a parameter takes
@@ -886,6 +962,63 @@ impl Compiler {
 }
 
 impl Compiler {
+    /// Check the output `output` of the module `module_name`, declared
+    /// `stream(element)`, once its body is inlined with the output bound
+    /// under the caller's `target` (carried_folds.md §3.4.1): the body
+    /// binds it to a fold with `split:`, whose products are of the
+    /// element type, a type keyword or a record type the module's file
+    /// or this scope names.
+    fn check_stream_output(
+        &self,
+        module_name: &str,
+        module: &ResolvedModule,
+        output: &str,
+        target: &str,
+        element: &str,
+    ) -> Result<(), String> {
+        let at = module
+            .line
+            .map(|l| format!(" (line {l})"))
+            .unwrap_or_default();
+        let declared = format!("stream({element})");
+        let Some(stream) = self
+            .stream_named(target)
+            .filter(|&s| self.stream_defs.streams[s].producer.is_some())
+        else {
+            return Err(format!(
+                "module '{module_name}'{at}: output '{output}' is declared {declared}, and its \
+                 body binds it to no fold with `split:`; a stream a module answers is the \
+                 product stream of a segmented fold (carried_folds.md §3.4.1)"
+            ));
+        };
+        let answered = match self.record_named(&format!("__open_{target}")) {
+            Some(open) => Shape::Record(open.ty.clone()),
+            None => Shape::Value(self.stream_defs.streams[stream].columns[0].ty),
+        };
+        let wanted = match crate::ast::PortType::from_keyword(element) {
+            Some(ty) => Shape::Value(ty),
+            None => {
+                let aliases = |name: &str| {
+                    module
+                        .aliases
+                        .get(name)
+                        .cloned()
+                        .or_else(|| self.alias_type(name))
+                };
+                super::records::resolve_type(&TypeExpr::Named(element.to_string()), &aliases)
+                    .map_err(|e| format!("module '{module_name}'{at}: output '{output}': {e}"))?
+            }
+        };
+        if answered != wanted {
+            return Err(format!(
+                "module '{module_name}'{at}: output '{output}' is declared {declared}, and its \
+                 body's fold answers products of {}",
+                answered.described()
+            ));
+        }
+        Ok(())
+    }
+
     /// The argument `expr` of the record parameter `param` of the module
     /// `module`, declared `declared` (type_system.md §8): a record of the
     /// same type, compiled once and read by the body under the name the
@@ -1021,6 +1154,15 @@ impl Compiler {
     }
 }
 
+/// The stream type a module's output is declared, `-> (w: stream(T))`
+/// (carried_folds.md §3.4.1); `None` for an output of any other type.
+pub(super) fn stream_output(ty: &TypeExpr) -> Option<polydat_grammar::StreamType> {
+    match ty {
+        TypeExpr::Named(text) => polydat_grammar::StreamType::parse(text),
+        _ => None,
+    }
+}
+
 /// The refusal of a module whose body binds no wire of the output
 /// `output` it declares: the body's statements must bind every output by
 /// name.
@@ -1106,6 +1248,23 @@ fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+impl Compiler {
+    /// `text` with the names the module bodies being inlined are given
+    /// shown as each body writes them: an inlining binds a body's own
+    /// binding `t` and its function parameter `g` under its prefix
+    /// (`__f_0_t`, `__f_0_g`), and a refusal or a node's label names
+    /// them `t` and `g`. The innermost body's prefix is taken off first,
+    /// so a name of a body inlined in another's is its own.
+    pub(super) fn as_written(&self, text: &str) -> String {
+        self.inlining_prefixes
+            .iter()
+            .rev()
+            .fold(text.to_string(), |shown, prefix| {
+                shown.replace(prefix.as_str(), "")
+            })
+    }
 }
 
 /// A refusal `error` raised in the body of the module `module`, which
@@ -1774,20 +1933,35 @@ impl Compiler {
                     }
                     _ => call.func.clone(),
                 };
+                // A `fold`'s function, written in the body as an expression
+                // over the split's names, reads them as the fold's own
+                // (carried_folds.md §3.4.1): they shadow the body's names
+                // and its parameters there, and stay as written.
+                let split_names = ["cur", "prev", "first", "acc", "n", "pos"];
+                let shadowed = (call.func == "fold" && !self.has_known_module("fold")).then(|| {
+                    let inputs: Vec<String> = module_inputs
+                        .iter()
+                        .cloned()
+                        .chain(split_names.iter().map(|n| n.to_string()))
+                        .collect();
+                    let mut args = arg_map.clone();
+                    for n in split_names {
+                        args.remove(n);
+                    }
+                    (inputs, args)
+                });
+                let rewrite = |name: Option<&str>, e: &Expr| match (&shadowed, name) {
+                    (Some((inputs, args)), Some("split" | "map" | "step" | "unstep")) => {
+                        self.rewrite_module_expr(e, prefix, inputs, args)
+                    }
+                    _ => self.rewrite_module_expr(e, prefix, module_inputs, arg_map),
+                };
                 let rewritten_args: Vec<Arg> = call
                     .args
                     .iter()
                     .map(|arg| match arg {
-                        Arg::Positional(e) => Arg::Positional(self.rewrite_module_expr(
-                            e,
-                            prefix,
-                            module_inputs,
-                            arg_map,
-                        )),
-                        Arg::Named(n, e) => Arg::Named(
-                            n.clone(),
-                            self.rewrite_module_expr(e, prefix, module_inputs, arg_map),
-                        ),
+                        Arg::Positional(e) => Arg::Positional(rewrite(None, e)),
+                        Arg::Named(n, e) => Arg::Named(n.clone(), rewrite(Some(n), e)),
                     })
                     .collect();
                 Expr::Call(CallExpr {
@@ -2253,6 +2427,57 @@ fn comprehension_placeholders(expr: &Expr, out: &mut std::collections::BTreeSet<
 /// (module_system.md §4): a module reads only what its call passes it,
 /// so the same call means the same thing wherever it is written. A
 /// producer's names are checked where it is lowered.
+/// The names `expr` reads ([`super::refs::collect_expr_refs`]), where a
+/// `fold`'s function arguments, its step, map, split and unstep, read
+/// the split's names (`cur`, `prev`, `first`, `acc`, `n`, `pos`) as the
+/// fold's own, which the fold binds per element (carried_folds.md
+/// §3.4.1): those are no reads of the body.
+fn closed_reads(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    const SPLIT_NAMES: [&str; 6] = ["cur", "prev", "first", "acc", "n", "pos"];
+    match expr {
+        Expr::Call(call) if call.func == "fold" => {
+            for (i, arg) in call.args.iter().enumerate() {
+                let (inner, function) = match arg {
+                    Arg::Positional(e) => (e, i == 1 || i == 3),
+                    Arg::Named(n, e) => {
+                        (e, ["step", "map", "split", "unstep"].contains(&n.as_str()))
+                    }
+                };
+                if function {
+                    let mut own = std::collections::BTreeSet::new();
+                    closed_reads(inner, &mut own);
+                    out.extend(
+                        own.into_iter()
+                            .filter(|n| !SPLIT_NAMES.contains(&n.as_str())),
+                    );
+                } else {
+                    closed_reads(inner, out);
+                }
+            }
+        }
+        Expr::Call(call) => {
+            for arg in &call.args {
+                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                closed_reads(e, out);
+            }
+        }
+        Expr::BinOp(lhs, _, rhs) => {
+            closed_reads(lhs, out);
+            closed_reads(rhs, out);
+        }
+        Expr::UnaryNeg(inner, _)
+        | Expr::UnaryBitNot(inner, _)
+        | Expr::Cast(inner, _, _)
+        | Expr::Member { base: inner, .. } => closed_reads(inner, out),
+        Expr::ArrayLit(elems, _) => {
+            for e in elems {
+                closed_reads(e, out);
+            }
+        }
+        other => super::refs::collect_expr_refs(other, out),
+    }
+}
+
 fn closed_body_check(
     func_name: &str,
     module_line: Option<usize>,
@@ -2274,7 +2499,7 @@ fn closed_body_check(
         let mut reads = BTreeSet::new();
         match stmt {
             Statement::Binding(b) if !matches!(b.value, Expr::For(_)) => {
-                super::refs::collect_expr_refs(&b.value, &mut reads);
+                closed_reads(&b.value, &mut reads);
             }
             Statement::Tile(t) => {
                 tile_reads(&t.pieces, &BTreeSet::new(), module_stmts, &mut reads);

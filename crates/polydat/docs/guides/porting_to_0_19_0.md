@@ -56,7 +56,9 @@ Nothing that compiled under 0.18.0 stops compiling.
 | A `fold`'s function argument, its `map:` or its `step:`, written as an expression with no hole that reads the comprehension's element names (`map: x * 2.0`, `map: to_f64(i)`), is the function of those names ([carried_folds.md](../design/carried_folds.md) §3.4.1, §3.8), where it was refused with ``its map `…` is a value, not a function``; passed to a module's function parameter (`mean_of(for x in xs, map: x)`) it is passed on as written to the fold that uses it. An element name read so is no name of the scope: `fold(for i in 0..4, f64_add(_, _), 0.0, map: to_f64(i))` made `i` a `u64` coordinate of the program, read nowhere, and makes none | a program that relied on the refusal, or a host that wrote the stray coordinate | nothing |
 | A `fold` takes the named arguments `split:`, `keep:`, `last:` and `unstep:` of a fold over a stream (Part 3); on a fold whose source reads no stream each is refused with ``its `split:`, `keep:`, `last:` and `unstep:` are a fold over a stream's, and its source reads no stream``, where a name the fold did not take was refused with ``unknown parameter`` | a tool that matched the old text | match the new text |
 | `WriteError` has the variant `Stream { stream, reason: StreamRefusal }`, a refused stream write or a host write to a slot a stream owns; `WriteError` is `#[non_exhaustive]`, so a match with a wildcard arm compiles as before | a host that names every variant | handle `Stream` |
-| The standard library has four modules more, `any_of`, `all_of`, `any_step` and `all_step` (`reducers.polydat`), and the library has the nodes of Part 3. A program's module of one of these names is the one its calls reach, as before; a directory's `any_of.polydat` is now recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
+| A refusal of a module's inlined body, and a label of a node the body places, name the body's names as the body writes them ([module_system.md](../design/module_system.md) §8): ``f_w(g: fn() -> Welford, …) := { m := g().nomem }`` was refused with ``` `__f_w_0_g().nomem` … `__f_w_0_g()` has members ``` and is refused with ``` `g().nomem` … `g()` has members ```, and a body's binding `t` read as `t.nomem`, as `t + 1.0` or as `hash(t)` was ``` `.f_0_t` ``` or ``` `__f_0_t` ``` and is `` `t` ``. A member read of a call of an unknown function, `nosuc(cycle).mean`, was refused with ``` `nosuc(cycle)` is a u64, not a record, so it has no member `mean` ``` and is refused as the unknown function, ``unknown function: 'nosuc'`` with ``Did you mean 'cos'?`` | a tool or a test that matched the old text | match the new text |
+| A type mismatch from a binding's or an extern's value names the binding or the extern alone, `'ls_u'`, where it named the passthrough the compiler reads it through beside it, `'ls_u' (__port_ls_u)`; a run-time failure of such a node, and a refusal of an unlabelled one, name no `__port_` function either | a tool or a test that matched the old text | match the new text |
+| The standard library has ten modules more, `any_of`, `all_of`, `any_step`, `all_step` and the six segmenting reducers of Part 3, `welford_segments` to `ewma_segments` (`reducers.polydat`), and the library has the nodes of Part 3. A program's module of one of these names is the one its calls reach, as before; a directory's `any_of.polydat` is now recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
 
 ## Part 3: new capabilities
 
@@ -146,6 +148,55 @@ Nothing that compiled under 0.18.0 stops compiling.
   `map: x * scale`, `step: acc + x`, `split: x < 0.5`, the function of
   the element names it reads, other names of the scope taken as filled
   arguments.
+- **A carry's functions by name over records**
+  ([carried_folds.md](../design/carried_folds.md) §3.4.1, §3.8). Over a
+  stream of records (`for s in samples`) a map, a step and a split
+  passed as a module or a partial application take the element's
+  record, as the short form reads it: `map: rate_of` with
+  `rate_of(s: Sample)`, `split: phase_changed` with
+  `phase_changed(cur: Sample, prev: Sample)`. Over a tuple clause
+  `for (r, t) in (rates, times)`, `cur`, `prev` and `first` are the
+  record of the elements by their names (`crossed(cur: RT, prev: RT, span:
+  i64)`, `rate_of(cur: RT)`), and the short form reads `cur` too
+  (`map: cur.r`). Each answers what its short form answers, on every
+  engine.
+- **A module output of a stream type and the segmenting reducers**
+  ([polydat_grammar.md](../design/polydat_grammar.md) §12.1,
+  [library_catalog.md](../design/library_catalog.md), "Reducers").
+  `-> (w: stream(Welford))` is a module's one output, bound in its body
+  to a `fold` with `split:`; the call's target is the product stream,
+  read, counted and closed by its name. `welford_segments`,
+  `kahan_segments`, `count_segments`, `min_segments`, `max_segments` and
+  `ewma_segments` (`reducers.polydat`) take a source, a map, a split
+  (`false` leaves every close to the host) and `keep`. A fold's `keep:`
+  and `last:` take any integer the build knows, a `const` or a module
+  parameter given one, where they took a literal alone. A short form of
+  a split written in a module's body (`split: n == 2`) reads the split's
+  names, not the body's.
+- **`StreamRef` and the `_at` writes** ([carried_folds.md](../design/carried_folds.md)
+  §5.5). `Kernel::stream_ref(name)` resolves a stream once, and
+  `append_at`, `append_columns_at`, `close_segment_at` and
+  `end_stream_at` write through it, on its kernel, a fork and every
+  kernel of its program; on a kernel of another program each is refused
+  with ``the reference was resolved on a kernel of another program``
+  (`StreamRefusal::OtherProgram`) and writes nothing. A host cannot make
+  one, and an `ExternRef` or a `CoordinateRef` is no `StreamRef`
+  (`tests/ui/reference_seal/`).
+- **`polydat run --append NAME=FILE`** feeds an input stream from a file
+  as the run proceeds: one element per line (a record's members in the
+  order its type declares them, separated by commas or spaces), the next
+  `--append-per-cycle N` (1 by default) appended before each cycle's
+  pull. `--close NAME=K` closes a product stream after every `K`-th
+  cycle's appends, and `--end-streams` ends every input stream at the
+  first cycle with nothing left to append. Each `examples/streams_*.polydat`
+  states the command that runs it, with its data files beside it, and
+  `tests/binary_run.rs` checks the rows it states.
+- **A fold over an enclosing scope's stream in a scope module** is
+  refused, as in a `for` body, on every path that builds a module under
+  a parent (`SubcontextBuilder::under`, a typed root's builder,
+  `PolydatMatter::build_under` from source and from statements): ``its
+  source reads `xs`, a stream of the scope around this one``, where a
+  scope module was refused with a V3 refusal of the name.
 - **A fold over zipped list wires.** `for (s, c, k) in (p.stable,
   p.center, [6, 12, 24, 48, 120])` zips a record's members and a list
   literal, and `for x in rates[1..3]` and `for x in vec_tail(rates, n)`
@@ -159,7 +210,7 @@ Nothing that compiled under 0.18.0 stops compiling.
   to §3.13) are refused: `distributed: true` with ``a stream shared over
   the scopes built under it … is not built yet``. A `for` body or a scope
   module reads its parent's stream as the list it keeps, and a fold
-  there folds that list.
+  there over the stream is refused (Part 3).
 - **A stream's write copies its kept lists.** Each append puts every
   kept list it reached as a new list value, `O(keep)` per append, on
   every engine; a per-element transition runs its fold's body through
@@ -168,12 +219,10 @@ Nothing that compiled under 0.18.0 stops compiling.
 - **A split, an inverse step and a map of a carry run over typed values
   per element** where they read the accumulator or close segments; a
   growing carry's batch runs through the fold's rounds.
-- **A record element's function form** takes the element's members by
-  their element names (`s__rate`); written as an expression (`map:
-  s.rate`) it reads the record. The `*_segments` modules and a module
-  output of a stream type are not built.
-- **The CLI appends to no stream.** `polydat run` runs a program with
-  its streams empty; the examples run through `tests/stream_examples.rs`.
+- **`polydat run --append` feeds one kernel.** A run that feeds, closes
+  or ends streams runs one fiber over a program with no top-level `for`;
+  a sweep, `--fibers N` and a traversal are refused with ``--append,
+  --close and --end-streams write the streams of one kernel``.
 - **`any_of` and `all_of` visit every tuple.** A fold has no early
   exit, so neither stops at the first tuple that decides it; each costs
   the comprehension's length, as every reducer does.

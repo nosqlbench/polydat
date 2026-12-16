@@ -2488,6 +2488,11 @@ pub(super) struct Compiler {
     /// (`` `mean_of` called at line 2, col 6 ``,
     /// [`Compiler::written_at`]). `None` outside such a body.
     pub(super) inlined_call: Option<String>,
+    /// The prefixes of the module bodies being inlined, outermost first
+    /// (`__f_0_`, `Compiler::try_inline_module`), which
+    /// [`Compiler::as_written`] takes off a body's names for a refusal
+    /// or a label. Empty outside any module body.
+    pub(super) inlining_prefixes: Vec<String>,
     /// The resource scope of the tree being compiled: the root's,
     /// handed to every body compiler and every node factory.
     pub(super) resources: crate::resource::ResourceScope,
@@ -2569,6 +2574,11 @@ pub(super) struct Compiler {
     /// Whether the fold being lowered is a carry, whose functions' filled
     /// arguments are constants alone (carried_folds.md §3.7).
     pub(super) lifting_carry: bool,
+    /// While a module whose output is of a stream type is inlined
+    /// (carried_folds.md §3.4.1): the name the inlining gives that output
+    /// (`__f_0_w`), and the caller's target its body's fold binds in its
+    /// place, so the caller's binding is the product stream.
+    pub(super) stream_output: Option<(String, String)>,
     /// Whether a constant fixed only at initialization can be taken:
     /// true where an entry point that builds and initializes a kernel
     /// lowers the program, false for an assembler handed to a host.
@@ -2972,6 +2982,7 @@ impl Compiler {
             binding_chain: Vec::new(),
             inlining_origin: None,
             inlined_call: None,
+            inlining_prefixes: Vec::new(),
             resources: crate::resource::ResourceScope::new(),
             tiles: Vec::new(),
             producers_seen: Vec::new(),
@@ -2991,6 +3002,7 @@ impl Compiler {
             stream_defs: crate::kernel::stream::StreamDefs::default(),
             open_types: std::collections::HashMap::new(),
             lifting_carry: false,
+            stream_output: None,
             late_ok: false,
             target_engine: None,
             nested: false,

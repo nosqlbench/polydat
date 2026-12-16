@@ -677,6 +677,35 @@ span(lo: f64, hi: f64) -> (lo: f64, hi: f64) := {
     }
 }
 
+/// A member read of a call of an unknown function is refused as the
+/// unknown function, with the name it may be meant for, however deep
+/// the read. Before the fix it was refused as a member of a u64
+/// (`` `nosuc(cycle)` is a u64, not a record ``).
+#[test]
+fn a_member_of_an_unknown_call_is_refused_as_the_unknown_function() {
+    let tail = "\n\n  This function is not registered in the wiring function library.\n  \
+                See the registered wiring functions for the available names.";
+    let cases = [
+        (
+            "a := nosuc(cycle).mean",
+            format!("unknown function: 'nosuc'\n\n  Did you mean 'cos'?{tail}"),
+        ),
+        (
+            "a := nosuch(cycle).mean.x",
+            format!("unknown function: 'nosuch'\n{tail}"),
+        ),
+    ];
+    for (line, want) in cases {
+        let src = format!("input cycle: u64\n{line}\n");
+        for engine in engines() {
+            match compile(&src, &CompileOptions::default().engine(engine)) {
+                Ok(_) => panic!("{engine}: built\n{src}"),
+                Err(e) => assert_eq!(e.to_string(), want, "{engine}: {src}"),
+            }
+        }
+    }
+}
+
 /// A host reads the members of the records the program names, and of no
 /// record the compiler names for a value nested in an expression: an
 /// `if` over records destructured on the spot, and a fold's start.

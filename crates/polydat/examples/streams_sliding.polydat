@@ -39,6 +39,14 @@
 //: expect exact.mean = 29.5
 //: expect carried.mean = 29.5
 //: expect window_sum = 118.0
+//
+// From the command line, in `crates/polydat`, one element per cycle from
+// a file (`--append`); the lines that begin `// > ` are rows the run
+// emits, by cycle, which `tests/binary_run.rs` checks:
+//
+// $ polydat run examples/streams_sliding.polydat --append xs=examples/streams_sliding.xs.txt --cycles 8 --emit jsonl --emit-outputs exact.mean,carried.mean,window_sum,cut_mean -q
+// > 4 {"exact.mean":3.5,"carried.mean":3.5,"window_sum":14.0,"cut_mean":4.5}
+// > 7 {"exact.mean":29.5,"carried.mean":29.5,"window_sum":118.0,"cut_mean":53.5}
 
 input cycle: u64
 

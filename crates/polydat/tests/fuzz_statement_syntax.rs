@@ -41,7 +41,10 @@
 //!   accumulator and over a zip of two streams, a product stream with
 //!   its count and open segment, a cascade over a product stream, a
 //!   stream of records split on one member and accumulating another,
-//!   and the short form of a function argument on a fold over a range;
+//!   the short form of a function argument on a fold over a range, and
+//!   against their short forms a split by name over a stream of records,
+//!   a split and a map by name over a tuple clause, a module whose
+//!   output is a stream, and a stdlib `*_segments` call;
 //! - [`LATES`]: constants fixed at initialization: an `extern`
 //!   captured by a `const` feeding a node's constant parameter,
 //!   directly, through an expression, through a partial application
@@ -566,6 +569,46 @@ const STREAMS: &[Form] = &[
         "st_q := fold(for i in 0..@N@, u64_add(_, _), @X@, map: i * 3)\n",
         "st_q := fold(for i in 0..@N@, u64_add(_, _), @X@, map: u64_mul(_, 3))\n",
         &["st_q"],
+    ),
+    inlined(
+        "a split by name over a stream of records, its parameters the record",
+        "st_chg(cur: StSample, prev: StSample) -> (b: bool) := {\n    b := cur.b != prev.b\n}\n\
+         st_ns := fold(for r in st_rec, welford_step, welford_init(), map: r.a, split: st_chg, \
+         keep: 4)\nst_nsm := st_ns.mean\n",
+        "st_ns := fold(for r in st_rec, welford_step, welford_init(), map: r.a, \
+         split: r.b != prev.b, keep: 4)\nst_nsm := st_ns.mean\n",
+        &["st_nsm"],
+    ),
+    inlined(
+        "a split and a map by name over a tuple clause, `cur` and `prev` its record",
+        "type StPair := {x: f64, t: u64}\n\
+         st_cross(cur: StPair, prev: StPair, span: u64) -> (b: bool) := {\n    \
+         b := cur.t / span != prev.t / span\n}\n\
+         st_xof(cur: StPair) -> (y: f64) := {\n    y := cur.x\n}\n\
+         st_nz := fold(for (x, t) in (st_xs, st_ts), f64_add(_, _), 0.0, map: st_xof, \
+         split: st_cross(cur: _, prev: _, span: 4), keep: 4)\n",
+        "st_nz := fold(for (x, t) in (st_xs, st_ts), f64_add(_, _), 0.0, map: x, \
+         split: t / 4 != prev.t / 4, keep: 4)\n",
+        &["st_nz"],
+    ),
+    inlined(
+        "a module whose output is a stream, its fold's products",
+        "st_seg_of(source: for, map: fn(...) -> f64, split: fn(...) -> bool) \
+         -> (w: stream(Welford)) := {\n    \
+         w := fold(source, welford_step, welford_init(), map: map, split: split, keep: 4)\n}\n\
+         st_mo := st_seg_of(for x in st_xs, map: x, split: n == 3)\n\
+         st_mom := st_mo.mean\nst_mon := stream_count(st_mo)\n",
+        "st_mo := fold(for x in st_xs, welford_step, welford_init(), map: x, split: n == 3, \
+         keep: 4)\nst_mom := st_mo.mean\nst_mon := stream_count(st_mo)\n",
+        &["st_mom", "st_mon"],
+    ),
+    inlined(
+        "a stdlib segmenting reducer",
+        "st_ks := kahan_segments(for x in st_xs, map: x, split: x < 1.0, keep: 4)\n\
+         st_kss := st_ks.sum\n",
+        "st_ks := fold(for x in st_xs, kahan_step, kahan(0.0, 0.0), map: x, split: x < 1.0, \
+         keep: 4)\nst_kss := st_ks.sum\n",
+        &["st_kss"],
     ),
 ];
 

@@ -2141,26 +2141,34 @@ The worked examples are in these sections:
 What 0.19.0 builds of §2 to §3.10, and how it differs from the text
 above:
 
-- **A fold over a parent's stream** in a scope module or a `for` body
-  folds the kept list it reads, where §5.4 refused it. The body's
-  compiler sees the parent's stream as the list wire it is, and a
-  refusal would need the enclosing scope's stream table in every body
-  build.
 - **A clause over a stream of records** (`for s in samples`) is lowered
-  to the zip of its members' columns, its elements named `s__m`. The
-  short form reads the record (`map: s.rate`, `split: s.phase !=
-  prev.phase`). A function written by name that takes the record
-  (`phase_changed(cur: Sample, prev: Sample)`) is not packed for it: a
-  split by name takes the element's names (`dipped(x: f64)`).
+  to the zip of its members' columns, its elements named `s__m`, and the
+  record is packed from them wherever a function reads it: the short
+  form (`map: s.rate`), and a map, a step or a split written by name or
+  as a partial application, which is the short form of its call on the
+  record (`map: rate_of` is `map: rate_of(s)`). A map of one open
+  parameter over a tuple clause takes `cur` when that parameter is named
+  `cur` or is of a record type; any other is filled by the tuple's
+  element names, as `fold` fills every function.
 - **A split's function form** is filled by name from the split's set, as
   §3.4.1 says; a split that reads a `const` takes it at each write,
   pulled from the kernel, and makes the carry one that `Kernel::init`
   restarts.
-- **The `*_segments` modules** (§3.6.1) and a module output of a stream
-  type are not built: a module's output types are type keywords and
-  records. A product stream is a binding of the fold itself.
-- **`StreamRef` and the `_at` writes** are not built: a host writes a
-  stream by name. Every write resolves the stream once.
+- **A module output of a stream type** is written `stream(T)`, with no
+  `keep:` (its stream keeps what its fold's `keep:` says), and is the
+  module's one output, bound by one target. `keep:` and `last:` take a
+  module parameter given a constant, as any integer the build knows.
+- **The segmenting reducers** (§3.6.1) are `welford_segments`,
+  `kahan_segments`, `count_segments`, `min_segments`, `max_segments`
+  and `ewma_segments`: a minimum and a maximum are two modules over the
+  one `Extremum` record, where §3.6.1 names one `extremum_segments`.
+- **`StreamRef`** carries its program's identity
+  (`ProgramId`), and an `_at` write through one
+  resolved on a kernel of another program is refused when it is made
+  (`StreamRefusal::OtherProgram`), not when it is compiled: the
+  reference seal holds the other half, that no other reference stands
+  for one and a host cannot make one (`tests/ui/reference_seal/`). The
+  writes answer `()`, and `close_segment_at` the product stream's count.
 - **The kept lists** are put as a new list value at every write that
   reaches them, `O(keep)`, on every engine; §4.1's in-place publication
   into a scratch entry is not built.

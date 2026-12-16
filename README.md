@@ -371,6 +371,15 @@ or every declared output. A cycle emits its row whether or not a value in it
 changed, so a program whose outputs are all constants, or read only an
 `extern`, emits `--cycles` identical rows, on every engine.
 
+`run --append rates=rates.txt` feeds the input stream `rates`
+(`extern rates: stream(f64, keep: N)`) from a file as the run proceeds: one
+element per line, a record's members in the order its type declares them,
+`--append-per-cycle` of them (1 by default) appended before each cycle's pull.
+`--close NAME=K` closes a product stream after every `K`-th cycle's appends, and
+`--end-streams` ends the streams at the first cycle with nothing left to append.
+Each `crates/polydat/examples/streams_*.polydat` states the command that runs
+it.
+
 `viz` renders the program's graph as DOT, Mermaid, or SVG. Coordinates share
 one `INPUTS` register, and each `extern` port is drawn as its own port node
 labeled with its kind, name, type, and default, wired to every node that reads

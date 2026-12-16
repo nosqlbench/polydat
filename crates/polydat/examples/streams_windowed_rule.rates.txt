@@ -1,0 +1,31 @@
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
+# One rate per 2 s step: twelve steady at 10, a ramp of eight, six
+# settled at 50.
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+10.0
+15.0
+20.0
+25.0
+30.0
+35.0
+40.0
+45.0
+50.0
+50.0
+50.0
+50.0
+50.0
+50.0
+50.0

@@ -68,6 +68,19 @@
 //: expect tens = [3.0, 3.0, 4.0]
 //: expect pairs = [6.0, 4.0]
 //: expect tens_ended = true
+//
+// From the command line, in `crates/polydat`, each stream is fed from a
+// file (`--append`), three elements per cycle; `--close rounds=2` closes
+// a round after every second cycle's appends, and `--end-streams` ends
+// every stream at the first cycle with nothing left to append. The
+// lines that begin `// > ` are rows the run emits, by cycle, which
+// `tests/binary_run.rs` checks: the last is the end, every open segment
+// that held an element closed as its last product.
+//
+// $ polydat run examples/streams_segments.polydat --append samples=examples/streams_segments.samples.txt --append xs=examples/streams_segments.xs.txt --append rates=examples/streams_segments.rates.txt --append times=examples/streams_segments.times.txt --append-per-cycle 3 --close rounds=2 --end-streams --cycles 3 --emit jsonl --emit-outputs phase_means,round_means,dips,threes,runs,by_module,tens,pairs,tens_ended -q
+// > 0 {"phase_means":[1.5],"round_means":[],"dips":[1.75],"threes":[],"runs":[],"by_module":[1.75],"tens":[3.0],"pairs":[],"tens_ended":false}
+// > 1 {"phase_means":[1.5],"round_means":[2.0],"dips":[1.75,3.5],"threes":[2.0],"runs":[2.0,3.25],"by_module":[1.75,3.5],"tens":[3.0,3.0],"pairs":[],"tens_ended":false}
+// > 2 {"phase_means":[1.5,3.0],"round_means":[2.0],"dips":[1.75,3.5,0.375],"threes":[2.0,3.625],"runs":[2.0,3.25,0.375],"by_module":[1.75,3.5,0.375],"tens":[3.0,3.0,4.0],"pairs":[6.0,4.0],"tens_ended":true}
 
 input cycle: u64
 extern target: f64 = 2.0

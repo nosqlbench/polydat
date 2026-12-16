@@ -11,6 +11,7 @@
 //! per cycle whether or not any selected value changed. Timing and statistics wrap the run from outside, since they
 //! measure the kernel rather than participate in it.
 
+mod feed;
 mod instructions;
 mod perf;
 mod placement;
@@ -52,7 +53,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Compile a program and run cycles through it.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Compile a program and report diagnostics without running it.
     Check(CheckArgs),
     /// Narrate how the compiler realizes a program, phase by phase.
@@ -297,6 +298,30 @@ struct RunArgs {
     /// `name=value` argument. Repeatable.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     sets: Vec<String>,
+    /// Feed the input stream NAME (`extern NAME: stream(T, …)`) from
+    /// FILE as the run proceeds: one element per line, or for a stream
+    /// of records one record per line, its members' values in the
+    /// order the record type declares them, separated by commas or
+    /// spaces. Blank lines and lines that begin with `#` are skipped.
+    /// Before each cycle's pull the run appends the next
+    /// `--append-per-cycle` elements of each file, one write per
+    /// stream, in the order given. Repeatable; one fiber.
+    #[arg(long = "append", value_name = "NAME=FILE")]
+    appends: Vec<String>,
+    /// How many elements of each `--append` file a cycle appends.
+    #[arg(long = "append-per-cycle", value_name = "N", default_value_t = 1)]
+    append_per_cycle: usize,
+    /// Close the open segment of the product stream NAME (the binding
+    /// of a `fold` with `split:`) after every K-th cycle's appends,
+    /// before that cycle's pull. Repeatable.
+    #[arg(long = "close", value_name = "NAME=K")]
+    closes: Vec<String>,
+    /// End every input stream (`Kernel::end_streams`) at the first
+    /// cycle after every `--append` file is spent, before that cycle's
+    /// pull: every open segment that holds an element closes as its
+    /// last product, and the rows from then on read the ended streams.
+    #[arg(long = "end-streams")]
+    end_streams: bool,
     /// When a cursor's `over` spec yields several partitions, run this one.
     /// Without it, a run with as many fibers as partitions gives each
     /// fiber its own partition and every fiber walks the full cycle range.
@@ -456,7 +481,7 @@ const ALL_PHASES: [Phase; 14] = [
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Run(args) => run(args),
+        Command::Run(args) => run(*args),
         Command::Check(args) => check(args),
         Command::Explain(args) => explain(args),
         Command::Viz(args) => viz(args),
@@ -992,12 +1017,30 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
         print_stats(&program, &compiled, args.report);
     }
 
+    let feeds_streams = !args.appends.is_empty() || !args.closes.is_empty() || args.end_streams;
+    if feeds_streams && (traversal_mode || fibers > 1) {
+        return Err(
+            "--append, --close and --end-streams write the streams of one kernel: a run of one \
+             fiber over a program with no top-level `for`"
+                .into(),
+        );
+    }
     if traversal_mode {
         return run_traversals(args, fibers, &mut compiled, emit_format, &selected);
     }
     // The kernel the compile built: the shape, the `__emit` output and
     // the cursors are read from it, and it runs as the first fiber.
     let mut first = compiled.kernel.take().expect("the compile's kernel");
+    // The streams the run feeds, which the first fiber writes before
+    // each cycle's pull.
+    let mut feed = feed::StreamFeed::plan(
+        first.as_ref(),
+        &args.appends,
+        args.append_per_cycle,
+        &args.closes,
+        args.end_streams,
+    )?;
+    let feed_error: Mutex<Option<String>> = Mutex::new(None);
 
     // Cursor narrowing. Each cursor declared `over <spec>` resolves to a
     // list of partitions; this run either represents one of them or, when
@@ -1130,6 +1173,8 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
             let emitting = emit_format.is_some();
             let plan = &plan;
             let placement = &placement;
+            let mut feed = feed.take();
+            let feed_error = &feed_error;
             s.spawn(move || {
                 if let Some(placement) = placement {
                     placement.pin(fiber);
@@ -1145,7 +1190,7 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
                 // its own partition, and its rows sort after the
                 // previous fiber's.
                 let mut local = 0u64;
-                loop {
+                'chunks: loop {
                     let local_seq = if per_fiber {
                         let s = local;
                         local += 1;
@@ -1165,6 +1210,12 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
                     let n = chunk.min(total - local_seq * chunk);
                     let t = Instant::now();
                     for i in 0..n {
+                        if let Some(feed) = feed.as_mut()
+                            && let Err(e) = feed.before_cycle(pulls.kernel(), local_seq * chunk + i)
+                        {
+                            *feed_error.lock().unwrap() = Some(e);
+                            break 'chunks;
+                        }
                         coords.fill(lo.wrapping_add(i));
                         run_cycle(&mut pulls, &coords);
                     }
@@ -1203,6 +1254,9 @@ fn run_at(args: &RunArgs, fibers: usize, reports: bool) -> Result<Timed, String>
         let _ = out.flush();
     });
     let wall = run_start.elapsed();
+    if let Some(e) = feed_error.into_inner().unwrap() {
+        return Err(e);
+    }
 
     Ok(Timed {
         compile: compiled.elapsed,

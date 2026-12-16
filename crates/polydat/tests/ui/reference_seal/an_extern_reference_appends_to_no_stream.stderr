@@ -1,0 +1,31 @@
+error[E0308]: mismatched types
+  --> tests/ui/reference_seal/an_extern_reference_appends_to_no_stream.rs:16:17
+   |
+16 |     k.append_at(&e, polydat::ast::Value::F64(2.0)).unwrap();
+   |       --------- ^^ expected `&StreamRef`, found `&ExternRef`
+   |       |
+   |       arguments to this method are incorrect
+   |
+   = note: expected reference `&StreamRef`
+              found reference `&ExternRef`
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |     fn append_at(
+   |        ^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/reference_seal/an_extern_reference_appends_to_no_stream.rs:17:24
+   |
+17 |     k.close_segment_at(&c).unwrap();
+   |       ---------------- ^^ expected `&StreamRef`, found `&CoordinateRef`
+   |       |
+   |       arguments to this method are incorrect
+   |
+   = note: expected reference `&StreamRef`
+              found reference `&CoordinateRef`
+note: method defined here
+  --> $WORKSPACE/crates/polydat-core/src/kernel/api.rs
+   |
+   |     fn close_segment_at(
+   |        ^^^^^^^^^^^^^^^^

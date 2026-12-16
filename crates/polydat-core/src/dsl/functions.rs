@@ -1188,8 +1188,8 @@ impl Compiler {
     /// any other callee, and for a call whose arguments do not match,
     /// which its compile refuses.
     pub(super) fn function_positions(&mut self, call: &CallExpr) -> Vec<usize> {
-        // `fold`'s step and map are functions (comprehension_forms.md
-        // §9.5.5).
+        // `fold`'s step, map, split and unstep are functions
+        // (comprehension_forms.md §9.5.5, carried_folds.md §3.4.1).
         if self.is_fold(call) {
             let params = super::fold::fold_params();
             let Ok(matched) =
@@ -1203,7 +1203,7 @@ impl Compiler {
                 .enumerate()
                 .filter(|(_, a)| {
                     let e = arg_expr(a);
-                    [1, 3]
+                    [1, 3, 4, 7]
                         .iter()
                         .any(|&p| matched[p].is_some_and(|m| std::ptr::eq(m, e)))
                 })

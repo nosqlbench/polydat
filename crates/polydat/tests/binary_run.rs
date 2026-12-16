@@ -1745,6 +1745,165 @@ fn pinned_fibers_take_a_physical_core_each_and_emit_the_same_rows() {
 
 /// A directory under the test target's temporary directory, named for
 /// the test that uses it; a rerun overwrites the files it writes.
+/// The stream example `name` (`examples/<name>.polydat`) run by the
+/// command its header states (`// $ polydat run …`), in the crate's
+/// directory, emits each row its header states (`// > <cycle> <row>`),
+/// at that cycle: the host's appends fed from the example's data files
+/// (`--append`), its closes (`--close`) and the end of its streams
+/// (`--end-streams`).
+fn stream_example_runs_as_its_header_states(name: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(root.join(format!("examples/{name}.polydat")))
+        .expect("the example is readable");
+    let command: Vec<&str> = source
+        .lines()
+        .find_map(|l| l.strip_prefix("// $ polydat "))
+        .unwrap_or_else(|| panic!("{name} states no command"))
+        .split_whitespace()
+        .collect();
+    let expected: Vec<(usize, &str)> = source
+        .lines()
+        .filter_map(|l| l.strip_prefix("// > "))
+        .map(|l| {
+            let (cycle, row) = l.split_once(' ').expect("`<cycle> <row>`");
+            (cycle.parse().expect("a cycle"), row)
+        })
+        .collect();
+    assert!(!expected.is_empty(), "{name} states no row");
+    let out = Command::new(env!("CARGO_BIN_EXE_polydat"))
+        .current_dir(root)
+        .args(&command)
+        .output()
+        .expect("polydat binary runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows = rows(&stdout);
+    for (cycle, row) in expected {
+        assert_eq!(
+            rows.get(cycle).map(String::as_str),
+            Some(row),
+            "{name}: cycle {cycle}"
+        );
+    }
+}
+
+#[test]
+fn streams_basics_runs_from_the_command_line() {
+    stream_example_runs_as_its_header_states("streams_basics");
+}
+
+#[test]
+fn streams_carried_runs_from_the_command_line() {
+    stream_example_runs_as_its_header_states("streams_carried");
+}
+
+#[test]
+fn streams_sliding_runs_from_the_command_line() {
+    stream_example_runs_as_its_header_states("streams_sliding");
+}
+
+#[test]
+fn streams_segments_runs_from_the_command_line() {
+    stream_example_runs_as_its_header_states("streams_segments");
+}
+
+#[test]
+fn streams_windowed_rule_runs_from_the_command_line() {
+    stream_example_runs_as_its_header_states("streams_windowed_rule");
+}
+
+/// What `--append`, `--close` and `--end-streams` refuse, each before
+/// the first cycle: a name that is no stream, a product stream fed or an
+/// input stream closed, a line of the wrong number of values or one
+/// that is no value of its member's type, and a run of several fibers.
+#[test]
+fn a_stream_feed_refuses_what_it_cannot_write() {
+    let dir = target_dir("stream-feed");
+    let program = dir.join("program.polydat");
+    std::fs::write(
+        &program,
+        "input cycle: u64\ntype S := {a: f64, b: u64}\nextern xs: stream(f64, keep: 4)\n\
+         extern ss: stream(S, keep: 4)\nseg := fold(for x in xs, f64_add(_, _), 0.0, split: n == 2, keep: 4)\n",
+    )
+    .unwrap();
+    let data = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let good = data("good.txt", "1.0\n2.0\n");
+    let short = data("short.txt", "1.0\n2.0 3\n");
+    let wrong = data("wrong.txt", "1.0 x\n");
+    let file = program.to_str().unwrap();
+    let cases: Vec<(Vec<String>, String)> = vec![
+        (
+            vec!["--append".into(), format!("nope={good}")],
+            "`nope` is no stream of the program; its streams are: xs, ss, seg".into(),
+        ),
+        (
+            vec!["--append".into(), format!("seg={good}")],
+            "`seg` is the product stream of a fold with `split:`".into(),
+        ),
+        (
+            vec!["--append".into(), format!("ss={short}")],
+            format!(
+                "{short} line 1: `ss` takes 2 values per element (a: f64, b: u64), and the line has 1"
+            ),
+        ),
+        (
+            vec!["--append".into(), format!("ss={wrong}")],
+            format!("{wrong} line 1: `x` is no u64"),
+        ),
+        (
+            vec!["--close".into(), "xs=2".into()],
+            "`xs` is an input stream, which has no segments".into(),
+        ),
+        (
+            vec![
+                "--append".into(),
+                format!("xs={good}"),
+                "--fibers".into(),
+                "2".into(),
+            ],
+            "write the streams of one kernel".into(),
+        ),
+    ];
+    for (extra, want) in cases {
+        let mut args: Vec<&str> = vec!["run", file, "--cycles", "2", "-q"];
+        args.extend(extra.iter().map(String::as_str));
+        let (ok, _, stderr) = run_binary(&args);
+        assert!(!ok && stderr.contains(&want), "{extra:?}: {stderr}");
+    }
+    // Fed, closed and ended: two elements per cycle, segments of two,
+    // and the end at the first cycle with nothing left.
+    let (ok, stdout, stderr) = run_binary(&[
+        "run",
+        file,
+        "--cycles",
+        "3",
+        "--append",
+        &format!("xs={good}"),
+        "--append-per-cycle",
+        "2",
+        "--end-streams",
+        "--emit",
+        "jsonl",
+        "--emit-outputs",
+        "seg",
+        "-q",
+    ]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        rows(&stdout),
+        vec![r#"{"seg":[]}"#, r#"{"seg":[3.0]}"#, r#"{"seg":[3.0]}"#],
+        "{stdout}"
+    );
+}
+
 fn target_dir(name: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("binary-run-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
