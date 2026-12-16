@@ -1815,6 +1815,7 @@ These are refused, each naming the expression and the members it has:
 | --- | --- |
 | an unknown member, `stability(xs).nope` | `` `stability(xs)` has members `level`, `stable`, and no member `nope` `` |
 | `.m` on a value that is not a record, `cycle.m` | `` `cycle` is a u64, not a record, so it has no member `m` `` |
+| `.m` on a call that is itself refused, `nosuc(cycle).m` | the call's own refusal, `` unknown function: 'nosuc' `` with `` Did you mean 'cos'? `` |
 | a record as an operand, `p + 1` | `` `p` is a record with members `level`, `stable`, and an operand of `+` is one value; read one of its members, such as `p.level` `` |
 | a record compared, `p == p` | `…, and records are not compared with ``==``; …` |
 | a record's truth, `!p`, `p && q`, `if(p, …)` | `…, and ``!`` negates a truth, and a record has none; …` (and the same for `&&`, `\|\|` and `if`'s condition) |

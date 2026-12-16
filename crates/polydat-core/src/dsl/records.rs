@@ -812,8 +812,9 @@ impl Compiler {
         span: Span,
     ) -> Result<WireRef, String> {
         // The name the member is read of, as written: `p`, or `p.a` for
-        // the source `p__a`.
-        let base = || source.replace("__", ".");
+        // the source `p__a`, and `t` for a module body's binding
+        // `__f_0_t` ([`Self::as_written`]).
+        let base = || self.as_written(source).replace("__", ".");
         if let Some(record) = self.records.get(source) {
             return match record.member(field) {
                 Some(MemberValue::Wire(w)) => Ok(w.clone()),
@@ -917,7 +918,9 @@ impl Compiler {
 
     /// The record `base` is, compiled, for reading its member `member`;
     /// refused, naming `base`, when it is not a record or has no such
-    /// member.
+    /// member. A base that is a call or a member read, and is no record,
+    /// is compiled first, so a refusal of its own (a call of an unknown
+    /// function, with the name it may be meant for) is the one given.
     fn compile_member_base(
         &mut self,
         asm: &mut PolydatAssembler,
@@ -928,6 +931,10 @@ impl Compiler {
         let shown = super::pprint::pp_expr(base);
         self.resolve_called_module(base)?;
         let Some(ty) = self.record_type_of(base) else {
+            if matches!(base, Expr::Call(_) | Expr::Member { .. }) {
+                let anon = self.anon_name();
+                self.compile_binding(asm, std::slice::from_ref(&anon), base)?;
+            }
             let what = super::binding::infer_expr_type(base, asm, self);
             return Err(self.member_refusal(&shown, member, None, Some(what), span));
         };

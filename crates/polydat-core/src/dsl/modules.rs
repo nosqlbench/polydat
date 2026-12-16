@@ -573,14 +573,22 @@ impl Compiler {
         if module.origin.is_some() && caller_origin.is_none() {
             self.inlined_call = Some(format!("`{func_name}` called at {}", span));
         }
-        let inlined = self.inline_body(
-            asm,
-            func_name,
-            &module_stmts,
-            &prefix,
-            &module_inputs,
-            &arg_map,
-        );
+        //
+        // A refusal of the body, and a label of a node it places, shows
+        // the body's names as the body writes them
+        // ([`Self::as_written`]).
+        self.inlining_prefixes.push(prefix.clone());
+        let inlined = self
+            .inline_body(
+                asm,
+                func_name,
+                &module_stmts,
+                &prefix,
+                &module_inputs,
+                &arg_map,
+            )
+            .map_err(|e| self.as_written(&e));
+        self.inlining_prefixes.pop();
         self.inlining_origin = caller_origin;
         self.inlined_call = caller_call;
         if let Err(e) = inlined {
@@ -1079,6 +1087,23 @@ fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+impl Compiler {
+    /// `text` with the names the module bodies being inlined are given
+    /// shown as each body writes them: an inlining binds a body's own
+    /// binding `t` and its function parameter `g` under its prefix
+    /// (`__f_0_t`, `__f_0_g`), and a refusal or a node's label names
+    /// them `t` and `g`. The innermost body's prefix is taken off first,
+    /// so a name of a body inlined in another's is its own.
+    pub(super) fn as_written(&self, text: &str) -> String {
+        self.inlining_prefixes
+            .iter()
+            .rev()
+            .fold(text.to_string(), |shown, prefix| {
+                shown.replace(prefix.as_str(), "")
+            })
+    }
 }
 
 /// A refusal `error` raised in the body of the module `module`, which

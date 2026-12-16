@@ -2487,6 +2487,11 @@ pub(super) struct Compiler {
     /// (`` `mean_of` called at line 2, col 6 ``,
     /// [`Compiler::written_at`]). `None` outside such a body.
     pub(super) inlined_call: Option<String>,
+    /// The prefixes of the module bodies being inlined, outermost first
+    /// (`__f_0_`, `Compiler::try_inline_module`), which
+    /// [`Compiler::as_written`] takes off a body's names for a refusal
+    /// or a label. Empty outside any module body.
+    pub(super) inlining_prefixes: Vec<String>,
     /// The resource scope of the tree being compiled: the root's,
     /// handed to every body compiler and every node factory.
     pub(super) resources: crate::resource::ResourceScope,
@@ -2963,6 +2968,7 @@ impl Compiler {
             binding_chain: Vec::new(),
             inlining_origin: None,
             inlined_call: None,
+            inlining_prefixes: Vec::new(),
             resources: crate::resource::ResourceScope::new(),
             tiles: Vec::new(),
             producers_seen: Vec::new(),
