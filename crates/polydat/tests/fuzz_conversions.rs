@@ -49,13 +49,13 @@
 //!   setting, or a declared extern the chain is read over before the
 //!   host first writes it. What the chain reads over the input must
 //!   be what it reads over the wire, on every engine. The
-//!   combinations run in the stratified order of
-//!   `common::superfuzz`, which reaches every anchor and every depth
-//!   within the first round, as many combinations as the table has
-//!   reachable entries. The run stops at 1000 combinations or 60
-//!   seconds, whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
-//!   `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default,
-//!   a large number lifts the limit). `SUPERFUZZ_SEEDS` is the number
+//!   combinations are the covering set of `common::superfuzz`: every
+//!   pair of an anchor, a tail length and an entry, the pairs of an
+//!   anchor no input reads with an entry over an input excluded
+//!   ([`read_over_an_input`]), and a neighbour of each sole cover.
+//!   `SUPERFUZZ_MODE=deep` adds random combinations after it, and
+//!   `SUPERFUZZ_FOCUS=entry=<n>` or `conversion=<node>` runs one value
+//!   against the covering set of the rest. `SUPERFUZZ_SEEDS` is the number
 //!   of seeds, each a different tail and input set, run per
 //!   combination (default 1), and `FUZZ_SEED` is the base seed.
 
@@ -982,18 +982,32 @@ converter_shards!(
     a_converter_agrees_with_to_port_5 = 5,
 );
 
+/// Whether a conversion `from -> to` anchors a chain whose value an
+/// entry other than the computed wire reads over the input `d`: as
+/// measured by the covering set, none out of a list or JSON (but JSON
+/// into text), into a list from a string, or out of bytes into
+/// anything but text and JSON ever does, under any tail or entry.
+fn read_over_an_input((from, to): (PortType, PortType)) -> bool {
+    let list = |t: PortType| format!("{t:?}").starts_with("Vec");
+    !(list(from)
+        || (from == PortType::Json && to != PortType::Str)
+        || (from == PortType::Str && list(to))
+        || (from == PortType::Bytes && to != PortType::Str && to != PortType::Json))
+}
+
 /// The longest walk, in conversions, the superfuzz takes past the
 /// anchor; the chain pass above takes two to six steps in all.
 const SUPERFUZZ_MAX_TAIL: usize = 5;
 
-/// MANUAL — the deep run of the chains over every anchor conversion
-/// and every depth, under the shared budget:
+/// MANUAL — the chains over every anchor conversion
+/// and every depth, by design (the covering set, or with
+/// `SUPERFUZZ_MODE=deep` that set and random combinations after it):
 ///
 /// ```text
 /// cargo nextest run -p polydat --run-ignored only -E 'test(/conversion_superfuzz/)' --no-capture
 /// ```
 #[test]
-#[ignore = "manual superfuzz — up to a minute by default; run with `--run-ignored only`"]
+#[ignore = "manual superfuzz — the covering set by default; run with `--run-ignored only`"]
 fn conversion_superfuzz() {
     use super::common::superfuzz;
     let base: u64 = std::env::var("FUZZ_SEED")
@@ -1014,75 +1028,99 @@ fn conversion_superfuzz() {
         anchors.len(),
         table.len()
     );
-    superfuzz::run_effective(
+    let types: Vec<(PortType, PortType)> = anchors.iter().map(|c| (c.from, c.to)).collect();
+    // Every anchor, tail length and entry is valid beside every other.
+    // The three are all the dimensions there are, so covering them three
+    // ways would be the whole product (24,732 combinations, about 23
+    // minutes of one thread): the covering set takes every pair, the
+    // deep tier draws the rest.
+    let space = superfuzz::Space::new(
         "conversion_superfuzz",
         &[
             ("conversion", anchors.len()),
             ("tail", SUPERFUZZ_MAX_TAIL + 1),
             ("entry", ENTRIES.len()),
         ],
-        |v, index| {
-            let anchor = anchors[v[0]];
-            let tail = v[1];
-            let entry = v[2];
-            let mut findings = Vec::new();
-            let mut read_over_input = entry == 0;
-            for k in 0..seeds {
-                let seed = superfuzz::seed_for(base, index, k);
-                let mut rng = Rng(seed);
-                let prefix = &paths[&anchor.from];
-                let mut chain = prefix.clone();
-                chain.push(anchor.into());
-                let mut at = anchor.to;
-                for _ in 0..tail {
-                    let next: Vec<&Conversion> = table.iter().filter(|c| c.from == at).collect();
-                    if next.is_empty() {
-                        break;
-                    }
-                    let c = next[rng.below(next.len())];
-                    at = c.to;
-                    chain.push(c.into());
+    )
+    .names(
+        "conversion",
+        anchors
+            .iter()
+            .map(|c| format!("{} {:?} -> {:?}", c.node, c.from, c.to)),
+    )
+    .names("entry", ENTRIES)
+    .exclude(move |p| match p.of(0, 2) {
+        Some((anchor, entry)) if entry != 0 && entry != 5 && !read_over_an_input(types[anchor]) => {
+            Some(
+                "an anchor out of a list or JSON, into a list from a string, or out of bytes \
+                 into anything but text reads no value over an input",
+            )
+        }
+        _ => None,
+    })
+    .seeded(base);
+    superfuzz::cover(space, |c| {
+        let v = &c.values;
+        let anchor = anchors[v[0]];
+        let tail = v[1];
+        let entry = v[2];
+        let mut findings = Vec::new();
+        let mut read_over_input = entry == 0;
+        for k in 0..seeds {
+            let seed = superfuzz::seed_for(base, c.key, k);
+            let mut rng = Rng(seed);
+            let prefix = &paths[&anchor.from];
+            let mut chain = prefix.clone();
+            chain.push(anchor.into());
+            let mut at = anchor.to;
+            for _ in 0..tail {
+                let next: Vec<&Conversion> = table.iter().filter(|c| c.from == at).collect();
+                if next.is_empty() {
+                    break;
                 }
-                let mut inputs = EDGES.to_vec();
-                inputs.extend((0..8).map(|_| rng.input()));
-                let src = program(&chain);
-                for d in disagreements(&src, &inputs) {
-                    findings.push(format!(
-                        "{} ({:?} -> {:?}) then {tail} step(s), seed {seed:#x}: {d}\n    \
+                let c = next[rng.below(next.len())];
+                at = c.to;
+                chain.push(c.into());
+            }
+            let mut inputs = EDGES.to_vec();
+            inputs.extend((0..8).map(|_| rng.input()));
+            let src = program(&chain);
+            for d in disagreements(&src, &inputs) {
+                findings.push(format!(
+                    "{} ({:?} -> {:?}) then {tail} step(s), seed {seed:#x}: {d}\n    \
                          source:\n{src}",
+                    anchor.node, anchor.from, anchor.to
+                ));
+            }
+            if entry > 0 {
+                let second = (entry == 3)
+                    .then(|| second_reader(&table, anchor, &mut rng))
+                    .flatten();
+                let (found, read) = through_an_input(
+                    prefix,
+                    &chain[prefix.len()..],
+                    anchor.from,
+                    entry,
+                    second,
+                    &inputs,
+                );
+                read_over_input |= read;
+                findings.extend(found.into_iter().map(|d| {
+                    format!(
+                        "{} ({:?} -> {:?}) then {tail} step(s), seed {seed:#x}: {d}",
                         anchor.node, anchor.from, anchor.to
-                    ));
-                }
-                if entry > 0 {
-                    let second = (entry == 3)
-                        .then(|| second_reader(&table, anchor, &mut rng))
-                        .flatten();
-                    let (found, read) = through_an_input(
-                        prefix,
-                        &chain[prefix.len()..],
-                        anchor.from,
-                        entry,
-                        second,
-                        &inputs,
-                    );
-                    read_over_input |= read;
-                    findings.extend(found.into_iter().map(|d| {
-                        format!(
-                            "{} ({:?} -> {:?}) then {tail} step(s), seed {seed:#x}: {d}",
-                            anchor.node, anchor.from, anchor.to
-                        )
-                    }));
-                }
+                    )
+                }));
             }
-            superfuzz::Outcome {
-                violations: findings,
-                // The wire's sweep exercises the anchor and the tail
-                // whatever the entry; the entry (dimension 2) is
-                // exercised when a value was read over the input.
-                effective: true,
-                idle: if read_over_input { Vec::new() } else { vec![2] },
-                checks: vec![ENTRIES[entry]],
-            }
-        },
-    );
+        }
+        superfuzz::Outcome {
+            violations: findings,
+            // The wire's sweep exercises the anchor and the tail
+            // whatever the entry; the entry (dimension 2) is
+            // exercised when a value was read over the input.
+            effective: true,
+            idle: if read_over_input { Vec::new() } else { vec![2] },
+            checks: vec![ENTRIES[entry]],
+        }
+    });
 }

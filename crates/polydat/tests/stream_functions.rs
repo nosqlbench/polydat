@@ -316,3 +316,44 @@ fn a_stream_output_refuses_what_is_no_product_stream() {
         assert!(err.contains(expected), "{src}\n{err}");
     }
 }
+
+/// A fold over a stream of records whose element is no name (`_ as xr`)
+/// is refused as written, never naming the member columns the clause
+/// would have become (`xr__a`): what the statement superfuzzer's deep
+/// tier found in a mutant.
+#[test]
+fn a_record_stream_clause_whose_element_is_no_name_is_refused_as_written() {
+    let src = "input cycle: u64\ntype S := {a: f64, b: u64}\nextern rs: stream(S, keep: 4)\n\
+               q := fold(for _ as xr in rs, f64_add(_, _), 0.0, map: xr.a)\n";
+    let err = match polydat::dsl::compile::compile(
+        src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    ) {
+        Ok(_) => panic!("built: {src}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(!err.contains("__"), "{err}");
+}
+
+/// A fold whose map, written as an expression, answers a type its step
+/// does not take is refused naming the expression the program wrote,
+/// `i * 3`, never the function the compiler defined for it
+/// (`__fold_fn_0(i: i)`): what the statement superfuzzer's covering
+/// tier found in a mutant whose range had become the float `0.5`.
+#[test]
+fn a_short_form_in_a_refused_fold_body_is_shown_as_written() {
+    let src = "input cycle: u64\nq := fold(for i in 0.5, u64_add(_, _), cycle, map: i * 3)\n";
+    let err = match polydat::dsl::compile::compile(
+        src,
+        &polydat::dsl::compile::CompileOptions::default(),
+    ) {
+        Ok(_) => panic!("built: {src}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("its body does not compile"), "{err}");
+    assert!(
+        err.contains("`(i * 3)`") || err.contains("`i * 3`"),
+        "{err}"
+    );
+    assert!(!err.contains("__fold_fn"), "{err}");
+}

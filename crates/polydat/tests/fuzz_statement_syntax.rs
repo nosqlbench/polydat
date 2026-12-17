@@ -94,11 +94,15 @@
 //! - **No panic.** No stage panics, on the program, its refusal and a
 //!   mutant of it, and every error of the mutant is a sentence.
 //!
-//! The `#[ignore]`d `superfuzz_statement_syntax` walks the dimensions
-//! of [`dimensions`] in the stratified order of `common::superfuzz`,
-//! under the shared `SUPERFUZZ_MAX_COMBINATIONS` and
-//! `SUPERFUZZ_MAX_SECONDS` budget; `FUZZ_SEED` is the base seed and
-//! `SUPERFUZZ_SEEDS` the seeds per combination. The quick tests below
+//! The `#[ignore]`d `superfuzz_statement_syntax` runs the covering set
+//! of `common::superfuzz` over the dimensions of [`dimensions`]
+//! ([`space`]): every pair of forms of two groups (and of the operand,
+//! layout, scope and refusal), the triples of the groups marked as
+//! interacting, and a neighbour of each sole cover.
+//! `SUPERFUZZ_FOCUS=stream=<a new form's name>` runs one new form
+//! against all of that, and `SUPERFUZZ_MODE=deep` adds random
+//! combinations; `FUZZ_SEED` is the base seed and `SUPERFUZZ_SEEDS`
+//! the seeds per combination. The quick tests below
 //! hold each form and each refusal to the same checks on the
 //! interpreter, so a table entry the compiler does not take fails in
 //! the normal suite.
@@ -1730,13 +1734,52 @@ fn every_form_and_refusal_holds_on_the_interpreter() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-/// MANUAL — every dimension of the generator under the shared budget:
+/// The superfuzz's space: [`dimensions`] with each value named by its
+/// form, operand or refusal. Every combination builds (each form reads
+/// only the planned operand and its own names), so the space has no
+/// rule and no predictor: every value is exercised wherever it is
+/// placed. The groups interact through the one scope they share, and
+/// the ones found interacting are covered three ways: a fold over a
+/// stream beside a function passed by name and the fold group's own
+/// forms (`function`, `fold`, `stream`, where a name passed by one
+/// group reached a refusal of another's written names), and the
+/// predicates and lists over the same records (`record`, `list`,
+/// `predicate`).
+fn space() -> super::common::superfuzz::Space {
+    use super::common::superfuzz::Space;
+    let names = |forms: &[Form]| forms.iter().map(|f| f.name).collect::<Vec<_>>();
+    Space::new("superfuzz_statement_syntax", &dimensions())
+        .names("record", names(RECORDS))
+        .names("function", names(FUNCTIONS))
+        .names("fold", names(FOLDS))
+        .names("late", names(LATES))
+        .names("list", names(LISTS))
+        .names("predicate", names(PREDICATES))
+        .names("operand", OPERANDS.iter().map(|o| o.0))
+        .names("trivia", ["plain", "commented"])
+        .names(
+            "scope",
+            ["none", "records in a body", "functions in a body"],
+        )
+        .names(
+            "refusal",
+            std::iter::once("none").chain(REFUSALS.iter().map(|r| r.1)),
+        )
+        .names("stream", names(STREAMS))
+        .interacting(&["function", "fold", "stream"])
+        .interacting(&["record", "list", "predicate"])
+}
+
+/// MANUAL — every dimension of the generator, by design: the covering
+/// set of `common::superfuzz` (every pair, the interacting triples, and
+/// the neighbours of each sole cover), or with `SUPERFUZZ_MODE=deep`
+/// that set and random combinations after it:
 ///
 /// ```text
 /// cargo nextest run -p polydat --run-ignored only -E 'test(/superfuzz_statement_syntax/)' --no-capture
 /// ```
 #[test]
-#[ignore = "manual superfuzz — up to a minute by default; run with `--run-ignored only`"]
+#[ignore = "manual superfuzz — the covering set by default; run with `--run-ignored only`"]
 fn superfuzz_statement_syntax() {
     use super::common::superfuzz;
     let base = env_u64("FUZZ_SEED", 0x57A7_5EED);
@@ -1744,12 +1787,12 @@ fn superfuzz_statement_syntax() {
     // Every combination sweeps the engines unless `FUZZ_ENGINE_SWEEP`
     // sets a stride over combinations; 0 turns the sweep off.
     let stride = env_u64("FUZZ_ENGINE_SWEEP", 1);
-    superfuzz::run_effective("superfuzz_statement_syntax", &dimensions(), |v, index| {
-        let plan = Plan::of(v);
-        let sweep = stride != 0 && index % stride == 0;
+    superfuzz::cover(space().seeded(base), |c| {
+        let plan = Plan::of(&c.values);
+        let sweep = stride != 0 && c.index % stride == 0;
         let mut outcome = superfuzz::Outcome::default();
         for k in 0..seeds {
-            let seed = superfuzz::seed_for(base, index, k);
+            let seed = superfuzz::seed_for(base, c.key, k);
             let checked = check_plan(plan, seed, sweep);
             outcome.effective |= checked.ran;
             outcome.violations.extend(

@@ -1308,7 +1308,7 @@ impl Compiler {
     /// A clause over a stream of records, `s in x`, as the zip of the
     /// stream's member columns, `(s__a, s__b) in (x.a, x.b)`, and the
     /// element's name with its members' element names; the source as it
-    /// is for any other.
+    /// is for any other, and for an element that is no name.
     pub(super) fn record_stream_clause(
         &self,
         source: crate::dsl::ast::ForSource,
@@ -1334,6 +1334,17 @@ impl Compiler {
         };
         let def = &self.stream_defs.streams[s];
         if def.columns.len() == 1 && def.columns[0].member.is_empty() {
+            return Ok((source, None));
+        }
+        // An element that is no name (`_ as r`) is left as written, for
+        // the clause's own refusal of it, which names what the program
+        // wrote and not the member columns it would have become.
+        let is_name = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !is_name {
             return Ok((source, None));
         }
         let elements: Vec<String> = def
@@ -1418,6 +1429,44 @@ impl Compiler {
         }
         values.push(Expr::Ident(element, span));
         Ok(Some(super::functions::apply_function(&fun, &values, span)))
+    }
+
+    /// `text` with each call of a function a short form defined
+    /// ([`Compiler::short_form`]), `__fold_fn_0(i: i)`, shown as the
+    /// expression the argument wrote, `i * 3`: a refusal of a fold's body
+    /// names what the program wrote, never the function the compiler made
+    /// of it. A bare name of one is shown the same way.
+    pub(super) fn short_forms_as_written(&self, text: &str) -> String {
+        let mut shown = text.to_string();
+        // Longest name first, so `__fold_fn_1` never matches inside
+        // `__fold_fn_12`.
+        let mut forms: Vec<&(String, String)> = self.short_forms.iter().collect();
+        forms.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+        for (name, written) in forms {
+            while let Some(at) = shown.find(name.as_str()) {
+                let after = at + name.len();
+                let end = if shown[after..].starts_with('(') {
+                    // The call's arguments, to the parenthesis that
+                    // closes them.
+                    let mut depth = 0usize;
+                    shown[after..]
+                        .char_indices()
+                        .find_map(|(i, c)| {
+                            match c {
+                                '(' => depth += 1,
+                                ')' => depth -= 1,
+                                _ => {}
+                            }
+                            (depth == 0).then_some(after + i + 1)
+                        })
+                        .unwrap_or(shown.len())
+                } else {
+                    after
+                };
+                shown.replace_range(at..end, written);
+            }
+        }
+        shown
     }
 
     /// The function a short form of a `fold`'s function argument is
@@ -1577,6 +1626,7 @@ impl Compiler {
             .map_err(|e| refuse(format!("its function `{text}`: {e}")))?;
         self.register_local_modules(&file)
             .map_err(|e| refuse(format!("its function `{text}`: {e}")))?;
+        self.short_forms.push((fname.clone(), text.clone()));
         if extras.is_empty() {
             return Ok(Some(Expr::Ident(fname, span)));
         }

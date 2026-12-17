@@ -90,15 +90,17 @@
 //!   pragma, with the one V3 refusal naming the name, on the
 //!   interpreter and, under the sweep, on every engine.
 //!
-//! The combinations run in the stratified order of `common::superfuzz`,
-//! which reaches every value of every dimension, depths included,
-//! within the first 28 combinations, the count of projection
-//! comprehensions. The run stops at 1000 combinations or 60 seconds,
-//! whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
-//! `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default, a
-//! large number lifts the limit). A run whose combination limit allows
-//! a full first round fails when it leaves a dimension value unreached
-//! or reaches one only in programs that did not compile and render.
+//! The combinations are chosen by design ([`tile_space`] and
+//! `common::superfuzz`): every pair of values of two dimensions in a
+//! tile that exercises both (a directive's values need a depth, a
+//! projection's a projection, an `else` a branch, and a JSON layout the
+//! `json` encoding, so those pairs are excluded by rule and the tile's
+//! shapes say which a combination exercises), the triples of the groups
+//! marked as interacting, and a neighbour of each sole cover. That
+//! covering set is the default run, and fails on what it could not make
+//! render, by name; `SUPERFUZZ_MODE=deep` adds random combinations, and
+//! `SUPERFUZZ_FOCUS=expr=<a new hole>` runs one value against the
+//! covering set of the rest.
 //! `SUPERFUZZ_SEEDS` is the number of seeds run per combination
 //! (default 1), `FUZZ_SEED` is the base seed, and `FUZZ_ENGINE_SWEEP`
 //! is the stride over combinations of the engine sweep (default 1,
@@ -2015,6 +2017,29 @@ fn directives_in(shapes: &[Shape]) -> (bool, bool) {
     })
 }
 
+/// The dimensions of [`tile_dimensions`] the tile of `plan` whose
+/// generated shapes are `expected` has no construct for: `directive`
+/// (7) at depth 0, `comprehension` (8) and `sep` (9) without a
+/// projection, `else` (10) without a branch, and a JSON `layout` (17)
+/// under another encoding.
+fn idle_of(plan: TilePlan, expected: &[Shape]) -> Vec<usize> {
+    let (projection, branch) = directives_in(expected);
+    let mut idle = Vec::new();
+    if plan.depth == 0 {
+        idle.push(7);
+    }
+    if !projection {
+        idle.extend([8, 9]);
+    }
+    if !branch {
+        idle.push(10);
+    }
+    if plan.layout > 0 && !plan.json_layout() {
+        idle.push(17);
+    }
+    idle
+}
+
 /// Every check of one planned combination under `seed`: the
 /// well-formed invariants, the `None` hole, and the combination's
 /// refusal.
@@ -2029,23 +2054,8 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
             checked.rendered
         );
     }
-    // The dimensions of `tile_dimensions` the tile has no construct
-    // for: `directive` (7) at depth 0, `comprehension` (8) and `sep`
-    // (9) without a projection, `else` (10) without a branch, and a
-    // JSON `layout` (17) under another encoding.
-    let (projection, branch) = directives_in(&expected);
-    if plan.depth == 0 {
-        checked.idle.push(7);
-    }
-    if !projection {
-        checked.idle.extend([8, 9]);
-    }
-    if !branch {
-        checked.idle.push(10);
-    }
-    if plan.layout > 0 && !plan.json_layout() {
-        checked.idle.push(17);
-    }
+    checked.idle = idle_of(plan, &expected);
+    let (projection, _) = directives_in(&expected);
     // Every wire the program declares is a wire of the tile's scope,
     // which a hole sees wherever it stands (polytile.md §5.3, §5.4),
     // so the compiler never calls one unknown.
@@ -2354,13 +2364,133 @@ fn every_refusal_and_none_hole_is_checked_in_a_tile_that_renders() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-/// MANUAL — every dimension of the generator under the shared budget:
+/// Whether a hole reading `expr` takes the declared type `ty`: the
+/// wire's type converts to it. A string converts to no number and to
+/// no `json`, an `i64` only to `f64`, `str`, `bool` and itself, an
+/// `f64` to neither integer nor `json`, and only an `i64` wire is
+/// declared `i64` (the conversions the covering set measured refused).
+fn hole_converts(expr: &str, ty: &str) -> bool {
+    let wire = if expr == UNSET_STR || expr.starts_with('"') {
+        "str"
+    } else if expr.starts_with("to_i64") {
+        "i64"
+    } else if expr.starts_with("sum_of") {
+        "f64"
+    } else {
+        "u64"
+    };
+    match (wire, ty) {
+        (_, "i64") => wire == "i64",
+        ("str", t) => !["u64", "f64", "json"].contains(&t),
+        ("i64", t) => t != "u64",
+        ("f64", t) => !["u64", "json"].contains(&t),
+        _ => true,
+    }
+}
+
+/// The superfuzz's space: [`tile_dimensions`] with their values named,
+/// and the tile's idle dimensions under base seed `base` as its
+/// predictor. The groups covered three ways are the ones the
+/// generator's comments name as meeting in one piece of text: the
+/// encoding, the layout and the hole's expression (where a hole stands
+/// in a JSON document decides what a `None` writes, polytile.md §4.3),
+/// and the delimiters, the escape and the body form (a block body must
+/// balance, so the escape is kept out of one whose delimiter holds a
+/// bracket).
+fn tile_space(base: u64) -> super::common::superfuzz::Space {
+    use super::common::superfuzz::{Space, seed_for};
+    let optional = |names: &[&str]| {
+        std::iter::once("none".to_string())
+            .chain(names.iter().map(|n| n.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let at = |name: &str| {
+        tile_dimensions()
+            .iter()
+            .position(|d| d.0 == name)
+            .expect("a dimension of the tile superfuzz")
+    };
+    let (depth, directive, comprehension, sep, has_else, encoding, layout) = (
+        at("depth"),
+        at("directive"),
+        at("comprehension"),
+        at("sep"),
+        at("else"),
+        at("encoding"),
+        at("layout"),
+    );
+    let (strict, expr, ty) = (at("strict"), at("expr"), at("type"));
+    Space::new("superfuzz_tile_syntax", &tile_dimensions())
+        .seeded(base)
+        .forbid(move |p| {
+            let (e, t) = p.of(expr, ty)?;
+            (t > 0 && !hole_converts(EXPRS[e], TYPES[t - 1])).then_some(
+                "the hole's wire has no conversion to the declared type, so the tile is refused",
+            )
+        })
+        .forbid(move |p| {
+            (p.of(strict, ty) == Some((1, 1 + TYPES.iter().position(|t| *t == "json")?)))
+                .then_some("strict mode rejects the implicit adapter into a declared json")
+        })
+        .names("delims", DELIMS.iter().map(|(o, c)| format!("{o} {c}")))
+        .names("sigil", SIGILS)
+        .names("encoding", ENCODINGS.iter().map(|e| e.unwrap_or("none")))
+        .names("body_form", BODY_FORMS)
+        .names("directive", DIRECTIVES)
+        .names("comprehension", COMPREHENSIONS.iter().map(|c| c.0))
+        .names("expr", EXPRS)
+        .names("type", optional(TYPES))
+        .names("format", optional(FORMATS))
+        .names("word", STATIC_WORDS)
+        .names("layout", LAYOUTS)
+        .names(
+            "refusal",
+            std::iter::once("none").chain(REFUSALS.iter().map(|r| r.1)),
+        )
+        .exclude(move |p| match p.of(encoding, layout) {
+            Some((e, l)) if l > 0 && ENCODINGS[e] != Some("json") => {
+                Some("a JSON layout applies only under the json encoding")
+            }
+            _ => None,
+        })
+        .exclude(move |p| {
+            (p.get(depth) == Some(0)
+                && [directive, comprehension, sep, has_else]
+                    .iter()
+                    .any(|&d| p.get(d).is_some()))
+            .then_some("a tile of depth 0 holds no directive")
+        })
+        .exclude(move |p| {
+            (p.get(directive) == Some(1)
+                && (p.get(comprehension).is_some() || p.get(sep).is_some()))
+            .then_some("a comprehension and a separator belong to a projection, not a branch")
+        })
+        .exclude(move |p| {
+            (p.get(has_else).is_some()
+                && (p.get(directive) == Some(0)
+                    || p.get(comprehension).is_some()
+                    || p.get(sep).is_some()))
+            .then_some("an else belongs to a branch, and the nesting directive is one or the other")
+        })
+        .interacting(&["encoding", "layout", "expr"])
+        .interacting(&["delims", "escape", "body_form"])
+        .predict(move |v, key| {
+            let plan = plan_of(v);
+            let (_, expected) = Gen::planned(seed_for(base, key, 0), plan).program();
+            idle_of(plan, &expected)
+        })
+}
+
+/// MANUAL — every dimension of the generator, by design: the covering
+/// set of `common::superfuzz` (every pair, the interacting triples, and
+/// the neighbours of each sole cover), or with `SUPERFUZZ_MODE=deep`
+/// that set and random combinations after it:
 ///
 /// ```text
 /// cargo nextest run -p polydat --run-ignored only -E 'test(/superfuzz_tile_syntax/)' --no-capture
 /// ```
 #[test]
-#[ignore = "manual superfuzz — up to a minute by default; run with `--run-ignored only`"]
+#[ignore = "manual superfuzz — the covering set by default; run with `--run-ignored only`"]
 fn superfuzz_tile_syntax() {
     use super::common::superfuzz;
     let base = env_u64("FUZZ_SEED", 0x7113_5EED);
@@ -2368,12 +2498,12 @@ fn superfuzz_tile_syntax() {
     // Every combination sweeps the engines unless `FUZZ_ENGINE_SWEEP`
     // sets a stride over combinations; 0 turns the sweep off.
     let stride = env_u64("FUZZ_ENGINE_SWEEP", 1);
-    superfuzz::run_effective("superfuzz_tile_syntax", &tile_dimensions(), |v, index| {
-        let plan = plan_of(v);
-        let sweep = stride != 0 && index % stride == 0;
+    superfuzz::cover(tile_space(base), |c| {
+        let plan = plan_of(&c.values);
+        let sweep = stride != 0 && c.index % stride == 0;
         let mut outcome = superfuzz::Outcome::default();
         for k in 0..seeds {
-            let seed = superfuzz::seed_for(base, index, k);
+            let seed = superfuzz::seed_for(base, c.key, k);
             let checked = check_planned(plan, seed, sweep);
             outcome.effective |= checked.rendered.is_ok();
             outcome.idle = checked.idle;

@@ -1699,10 +1699,17 @@ impl PolydatAssembler {
                     .iter()
                     .any(|d| &d.name == *i && d.kind == InputKind::Coordinate)
             }) {
-                let what = if register {
-                    format!("the starting value of shared '{name}'")
+                // A member of a record cell or const is held under
+                // `r__m`, and the program writes it `r.m`.
+                let shown = if name.starts_with("__") {
+                    name.clone()
                 } else {
-                    format!("const '{name}'")
+                    name.replace("__", ".")
+                };
+                let what = if register {
+                    format!("the starting value of shared '{shown}'")
+                } else {
+                    format!("const '{shown}'")
                 };
                 return Err(AssemblyError::Other(format!(
                     "{what} reads the coordinate '{coord}': it is evaluated once when the \

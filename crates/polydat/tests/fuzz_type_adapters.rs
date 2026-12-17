@@ -55,14 +55,13 @@
 //!    float, where a division, a checked operation, a conversion to an
 //!    integer or a round number has no answer.
 //!
-//!    The combinations run in the stratified order of
-//!    `common::superfuzz`, which reaches every value of every
-//!    dimension, module sizes included, within the first round, as
-//!    many combinations as there are fuzzable nodes. The run stops at
-//!    1000 combinations or 60 seconds, whichever comes first;
-//!    `SUPERFUZZ_MAX_COMBINATIONS` and `SUPERFUZZ_MAX_SECONDS` change
-//!    the limits (0 keeps the default, a large number lifts the
-//!    limit). `SUPERFUZZ_SEEDS` is the number of seeds run per
+//!    The combinations are the covering set of `common::superfuzz`:
+//!    every node beside every value of the other dimensions, every
+//!    triple of module size, optionals, extra repetitions and wires,
+//!    and a neighbour of each sole cover. `SUPERFUZZ_MODE=deep` adds
+//!    random combinations after it, and `SUPERFUZZ_FOCUS=node=<name>`
+//!    runs one node against the covering set of the rest, which is what
+//!    a new node should run. `SUPERFUZZ_SEEDS` is the number of seeds run per
 //!    combination (default 1), `FUZZ_SEED` is the base seed, and
 //!    `FUZZ_ENGINE_SWEEP` is the stride over combinations of the
 //!    engine sweep (default 1; 0 turns it off).
@@ -1480,7 +1479,8 @@ fn every_constant_of_the_wrong_kind_is_refused_on_every_engine() {
 }
 
 /// MANUAL SUPERFUZZ — every fuzzable node as the anchor of a module,
-/// at every module size, under the shared budget:
+/// at every module size, by design (the covering set, or with
+/// `SUPERFUZZ_MODE=deep` that set and random combinations after it):
 ///
 /// ```text
 /// cargo nextest run -p polydat --run-ignored only -E 'test(/superfuzz_sampler/)' --no-capture
@@ -1489,7 +1489,7 @@ fn every_constant_of_the_wrong_kind_is_refused_on_every_engine() {
 /// Use `--workspace` for the widest registry; a `-p polydat` run
 /// fuzzes a strict subset.
 #[test]
-#[ignore = "manual superfuzz — up to a minute by default; run with `--run-ignored only`"]
+#[ignore = "manual superfuzz — the covering set by default; run with `--run-ignored only`"]
 fn superfuzz_sampler() {
     use super::common::superfuzz;
     let base: u64 = std::env::var("FUZZ_SEED")
@@ -1506,7 +1506,11 @@ fn superfuzz_sampler() {
         !sigs.is_empty(),
         "no fuzzable signatures found — registry wiring broken?"
     );
-    superfuzz::run(
+    // Every value is valid beside every other; the module's size, its
+    // optional parameters, its variadic repetitions and its wires all
+    // shape the anchor's call, so they are covered three ways among
+    // themselves (the anchor itself, 1,021 values, is covered in pairs).
+    let space = superfuzz::Space::new(
         "superfuzz_sampler",
         &[
             ("node", sigs.len()),
@@ -1515,29 +1519,39 @@ fn superfuzz_sampler() {
             ("extra", VARIADIC_EXTRA),
             ("wires", WIRES.len()),
         ],
-        |v, index| {
-            let anchor = &sigs[v[0]];
-            let n = MIN_BINDINGS + v[1];
-            let plan = AnchorPlan {
-                optionals: v[2] == 1,
-                extra: v[3],
-                wires: v[4],
-            };
-            let sweep = stride != 0 && index % stride == 0;
-            let mut failures = Vec::new();
-            for k in 0..seeds {
-                let seed = superfuzz::seed_for(base, index, k);
-                let mut rng = Rng::new(seed);
-                let source = generate_anchored_module(&mut rng, &sigs, anchor, n, plan);
-                let tag = format!(
-                    "[{} anchor, {n} bindings, {plan:?}, seed {seed:#x}]",
-                    anchor.name
-                );
-                failures.extend(check_module(&source, sweep, &tag, ""));
-            }
-            failures
-        },
-    );
+    )
+    .names("node", sigs.iter().map(|s| s.name))
+    .names(
+        "bindings",
+        (MIN_BINDINGS..=MAX_BINDINGS).map(|n| n.to_string()),
+    )
+    .names("optionals", ["without", "with"])
+    .names("wires", WIRES)
+    .interacting(&["bindings", "optionals", "extra", "wires"])
+    .seeded(base);
+    superfuzz::cover_plain(space, |c| {
+        let v = &c.values;
+        let anchor = &sigs[v[0]];
+        let n = MIN_BINDINGS + v[1];
+        let plan = AnchorPlan {
+            optionals: v[2] == 1,
+            extra: v[3],
+            wires: v[4],
+        };
+        let sweep = stride != 0 && c.index % stride == 0;
+        let mut failures = Vec::new();
+        for k in 0..seeds {
+            let seed = superfuzz::seed_for(base, c.key, k);
+            let mut rng = Rng::new(seed);
+            let source = generate_anchored_module(&mut rng, &sigs, anchor, n, plan);
+            let tag = format!(
+                "[{} anchor, {n} bindings, {plan:?}, seed {seed:#x}]",
+                anchor.name
+            );
+            failures.extend(check_module(&source, sweep, &tag, ""));
+        }
+        failures
+    });
 }
 
 /// Whether a `{SrcType:?}→{DstType:?}` label the compiler writes into

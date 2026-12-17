@@ -297,6 +297,38 @@ fn a_shared_record_is_a_cell_per_member() {
     }
 }
 
+/// A shared record's starting value that reads a coordinate is refused
+/// naming the member as the program writes it, `w.level`, never the
+/// cell the compiler holds it in (`w__level`): what the statement
+/// superfuzzer's covering tier found in a mutant whose list extern's
+/// name had been damaged into a name read as a coordinate.
+#[test]
+fn a_shared_records_start_over_a_coordinate_names_the_member_as_written() {
+    let err = refusal(
+        "input cycle: u64\nshared w: {level: f64, stable: bool} := stability(xsx, 0.1, 2)\n\
+         up := w.level + 1.0\n",
+    );
+    assert!(
+        err.contains("the starting value of shared 'w.level' reads the coordinate 'xsx'"),
+        "{err}"
+    );
+    assert!(!err.contains("__"), "{err}");
+}
+
+/// A comprehension source that names nothing, near a record's member,
+/// is refused with the member suggested as the program writes it,
+/// `px.hour`, never as the wire it is held in (`px__hour`): what the
+/// statement superfuzzer's deep tier found in a mutant.
+#[test]
+fn a_name_near_a_records_member_suggests_the_member_as_written() {
+    let err = refusal(
+        "input cycle: u64\npx := date_components(cycle)\n\
+         q := sum_of(for k in pxhour, map: to_f64(_))\n",
+    );
+    assert!(err.contains("V3"), "{err}");
+    assert!(!err.contains("__"), "{err}");
+}
+
 /// Every refusal of a record, with its exact text.
 #[test]
 fn records_are_refused_where_one_value_is_wanted() {

@@ -336,6 +336,12 @@ fn write_unresolved(f: &mut std::fmt::Formatter<'_>, reads: &[NameRead]) -> std:
     let mut nearest: Vec<String> = Vec::new();
     for r in reads {
         let Some(near) = &r.nearest else { continue };
+        // A record's member is held under `r__m` and written `r.m`; a
+        // name the compiler made (`__…`) is no name to suggest.
+        if near.starts_with("__") || near.contains("__anon_") {
+            continue;
+        }
+        let near = near.replace("__", ".");
         let written = match r.site {
             ReadSite::Predicate { .. } => format!("`{{{near}}}`"),
             ReadSite::Source { .. } => format!("`{near}`"),

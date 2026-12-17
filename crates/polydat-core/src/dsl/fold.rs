@@ -1032,10 +1032,20 @@ impl Compiler {
                     at: format!("{span}, in the fold's body"),
                 },
             )
-            .map_err(|e| refuse(format!("its body: {e}")))?;
+            .map_err(|e| {
+                refuse(format!(
+                    "its body: {}",
+                    self.short_forms_as_written(&e.to_string())
+                ))
+            })?;
         let interpreted = body
             .program_on(crate::Engine::Interpreter(crate::JitMode::Auto))
-            .map_err(|e| refuse(format!("its body does not compile: {e}")))?;
+            .map_err(|e| {
+                refuse(format!(
+                    "its body does not compile: {}",
+                    self.short_forms_as_written(&e.to_string())
+                ))
+            })?;
 
         // The node's inputs: the starting accumulator's members, the
         // names the comprehension reads, the wires the body reads.

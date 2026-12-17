@@ -2493,6 +2493,12 @@ pub(super) struct Compiler {
     /// [`Compiler::as_written`] takes off a body's names for a refusal
     /// or a label. Empty outside any module body.
     pub(super) inlining_prefixes: Vec<String>,
+    /// The functions defined for the short forms of a fold's function
+    /// arguments (`__fold_fn_0`, [`Compiler::short_form`]), each with the
+    /// expression its argument wrote, so that a refusal of the fold's
+    /// body shows the expression and not the function it became
+    /// ([`Compiler::short_forms_as_written`]).
+    pub(super) short_forms: Vec<(String, String)>,
     /// The resource scope of the tree being compiled: the root's,
     /// handed to every body compiler and every node factory.
     pub(super) resources: crate::resource::ResourceScope,
@@ -2983,6 +2989,7 @@ impl Compiler {
             inlining_origin: None,
             inlined_call: None,
             inlining_prefixes: Vec::new(),
+            short_forms: Vec::new(),
             resources: crate::resource::ResourceScope::new(),
             tiles: Vec::new(),
             producers_seen: Vec::new(),

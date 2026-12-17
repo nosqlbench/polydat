@@ -77,6 +77,16 @@ their own answer.
   output is real output (`tests/guide_output.rs`), the node reference
   is generated from the registry, and a change to either fails until
   the document is regenerated or corrected.
+- A new form of the language (a source kind, an order, a statement
+  form, a tile hole, a refusal) goes into the generator table of its
+  superfuzzer under `tests/fuzz_*.rs`, and the change runs that
+  superfuzzer focused on it:
+  `SUPERFUZZ_FOCUS=<dimension>=<value> cargo nextest run -p polydat
+  --all-features --run-ignored ignored-only -E 'test(<superfuzz>)'
+  --no-capture` runs the new value against every pair of everything
+  else. With no focus a superfuzzer runs its covering set, every pair
+  of values by design; `SUPERFUZZ_MODE=deep` adds random combinations
+  after it, for a release (`tests/common/superfuzz.rs` says how).
 - `docs/guides/releasing.md` is how a release is made. `cargo ws-check`
   runs every check a release must pass against the tree as it stands,
   and `cargo ws-release` runs the same checks before it publishes.

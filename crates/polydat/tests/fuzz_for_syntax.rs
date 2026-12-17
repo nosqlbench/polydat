@@ -88,15 +88,20 @@
 //!   traversal, and every engine must then refuse the program with the
 //!   message the statement earns.
 //!
-//! The combinations run in the stratified order of `common::superfuzz`,
-//! which reaches every value of every dimension, depths included,
-//! within the first 38 combinations, the size of the `order`
-//! dimension. The run stops at 1000 combinations or 60 seconds,
-//! whichever comes first; `SUPERFUZZ_MAX_COMBINATIONS` and
-//! `SUPERFUZZ_MAX_SECONDS` change the limits (0 keeps the default, a
-//! large number lifts the limit). A run whose combination limit allows
-//! a full first round fails when it leaves a dimension value unreached
-//! or reaches one only in programs that did not compile and run.
+//! The combinations are chosen by design ([`for_space`] and
+//! `common::superfuzz`): every pair of values of two dimensions in a
+//! program that exercises both, every triple of `source`, `order` and
+//! `body` and of `source`, `clause` and `order`, and a neighbour of each
+//! combination that is the only cover of one, with the pairs no program
+//! can hold excluded by rule and the generator's own record of what it
+//! wrote (`cmp`, `order`, `derive`) telling the design what each
+//! program exercises. That covering set is the default run; it fails on
+//! a value, pair or triple it could not make effective, by name.
+//! `SUPERFUZZ_MODE=deep` (or a `SUPERFUZZ_MAX_COMBINATIONS` or
+//! `SUPERFUZZ_MAX_SECONDS` budget) adds random combinations after it,
+//! and `SUPERFUZZ_FOCUS=source=<new kind>` runs one value against the
+//! covering set of everything else, which is what a change adding a
+//! source kind, an order or a refusal should run.
 //! `SUPERFUZZ_SEEDS` is the number of seeds run per combination
 //! (default 1), `FUZZ_SEED` is the base seed, and `FUZZ_ENGINE_SWEEP`
 //! is the stride over combinations of the engine sweep (default 1,
@@ -2979,6 +2984,17 @@ fn plan_of(v: &[usize]) -> ForPlan {
     }
 }
 
+/// The dimensions of [`for_dimensions`] a program whose generator
+/// recorded `used` has no construct for: `cmp` (5), `order` (6) and
+/// `derive` (8).
+fn idle_of(used: u32) -> Vec<usize> {
+    [(USED_CMP, 5), (USED_ORDER, 6), (USED_DERIVE, 8)]
+        .into_iter()
+        .filter(|(bit, _)| used & bit == 0)
+        .map(|(_, dimension)| dimension)
+        .collect()
+}
+
 /// Every check of one planned combination under `seed`: the
 /// well-formed invariants, the probe of the planned traversal, and the
 /// combination's refusal. Returns the failures and whether the program
@@ -2988,13 +3004,7 @@ fn check_planned(plan: ForPlan, seed: u64, sweep: bool) -> Checked {
     let (source, expected) = g.program();
     let tag = format!("seed {seed:#x}: ");
     let mut checked = check_wellformed(&source, &expected, false, &tag, "");
-    // The dimensions of `for_dimensions` the program has no construct
-    // for: `cmp` (5), `order` (6) and `derive` (8).
-    for (bit, dimension) in [(USED_CMP, 5), (USED_ORDER, 6), (USED_DERIVE, 8)] {
-        if g.used & bit == 0 {
-            checked.idle.push(dimension);
-        }
-    }
+    checked.idle = idle_of(g.used);
     // `FUZZ_TRACE` shows each planned program and how it ended.
     if std::env::var_os("FUZZ_TRACE").is_some() {
         eprintln!(
@@ -3098,8 +3108,8 @@ fn every_refusal_is_refused_inside_a_program_that_runs() {
 #[test]
 fn every_continuous_source_is_sampled_to_its_count() {
     // Each continuous source kind under each order, alone and
-    // unfiltered: the combination the sampled-count check needs, which
-    // the stratified order reaches too rarely to rely on. An order
+    // unfiltered: the combination the sampled-count check needs, held
+    // here whatever the superfuzz's design pairs it with. An order
     // that samples to a count must dispense that count; every other
     // order is refused in a sentence, which the invariants judge.
     let mut failures = Vec::new();
@@ -3141,13 +3151,187 @@ fn every_continuous_source_is_sampled_to_its_count() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-/// MANUAL — every dimension of the generator under the shared budget:
+/// The name of each `order` value of [`ForPlan::order`]: none, each
+/// strategy bare and with `/n`, and each keyword form.
+fn order_names() -> Vec<String> {
+    std::iter::once("none".to_string())
+        .chain(STRATEGIES.iter().map(|s| s.to_string()))
+        .chain(STRATEGIES.iter().map(|s| format!("{s}/n")))
+        .chain(KEYWORD_ORDERS.iter().map(|(text, _, _)| text.to_string()))
+        .collect()
+}
+
+/// Whether `order` (an index of [`order_names`]) samples a continuous
+/// space to a count of tuples: `halton`, `sobol`, `lhs` and `shuffle`
+/// with `/n`, and their keyword forms with a count.
+fn samples_to_count(order: usize) -> bool {
+    const SAMPLING: &[&str] = &["halton", "sobol", "lhs", "shuffle", "space_filling"];
+    let bare = STRATEGIES.len();
+    if (bare + 1..=2 * bare).contains(&order) {
+        SAMPLING.contains(&STRATEGIES[order - 1 - bare])
+    } else if order > 2 * bare {
+        let (text, cut, _) = KEYWORD_ORDERS[order - 1 - 2 * bare];
+        cut == Cut::Count && SAMPLING.iter().any(|s| text.starts_with(s))
+    } else {
+        false
+    }
+}
+
+/// The strategy of `order` (an index of [`order_names`]) as its name,
+/// or `None` for no order.
+fn strategy_of(order: usize) -> Option<&'static str> {
+    let bare = STRATEGIES.len();
+    match order {
+        0 => None,
+        o if o <= bare => Some(STRATEGIES[o - 1]),
+        o if o <= 2 * bare => Some(STRATEGIES[o - 1 - bare]),
+        o => {
+            let text = KEYWORD_ORDERS[o - 1 - 2 * bare].0;
+            Some(&text[..text.find('(').unwrap_or(text.len())])
+        }
+    }
+}
+
+/// Whether `order` takes only a cartesian input: `diagonal`,
+/// `antidiagonal`, `extrema` and `shells`, in every form.
+fn cartesian_only(order: usize) -> bool {
+    strategy_of(order)
+        .is_some_and(|s| ["diagonal", "antidiagonal", "extrema", "shells"].contains(&s))
+}
+
+/// Whether `order`, under a second filter, is refused (V5 looks through
+/// one filter layer only): the strategies but `lex`, `reverse_lex` and
+/// `shuffle`, written bare or by keyword with no count, as measured
+/// over the chain `w o w o`; a `/n` or a count truncates and is taken.
+fn refuses_nested_filters(order: usize) -> bool {
+    let bare = STRATEGIES.len();
+    let counted = order > bare && order <= 2 * bare
+        || order > 2 * bare && KEYWORD_ORDERS[order - 1 - 2 * bare].1 != Cut::None;
+    !counted && strategy_of(order).is_some_and(|s| !["lex", "reverse_lex", "shuffle"].contains(&s))
+}
+
+/// The source kind of a record member's list ([`SOURCES`]).
+const RECORD_MEMBER: usize = 28;
+
+/// The superfuzz's space: [`for_dimensions`] with their values named,
+/// the generator's idle dimensions under base seed `base` as its
+/// predictor, and its rules:
+///
+/// - a continuous source (an interval or a measure) has no tuples until
+///   an order samples it to a count, so a program holding one under any
+///   other order is refused (V8) and never runs: those pairs are
+///   forbidden;
+/// - `source`, `order` and `body` interact (whether the source has an
+///   index function decides the order written, and a `fold` or a
+///   reducer body reads the tuples in the order dispensed), as do
+///   `source`, `clause` and `order` (a zip or a union changes which
+///   sources have one, which is how the orders over a cartesian of
+///   scope sources were found wanting): each group is covered three
+///   ways.
+fn for_space(base: u64) -> super::common::superfuzz::Space {
+    use super::common::superfuzz::{Space, seed_for};
+    // The continuous source kinds of `SOURCES`.
+    const CONTINUOUS: std::ops::RangeInclusive<usize> = 18..=20;
+    Space::new("superfuzz_for_syntax", &for_dimensions())
+        .seeded(base)
+        .names("form", FORMS)
+        .names("source", SOURCES)
+        .names("clause", CLAUSES)
+        .names("where", PREDICATES)
+        .names("cmp", CMP)
+        .names("order", order_names())
+        .names("chain", CHAINS)
+        .names("derive", DERIVES)
+        .names("body", BODY_KINDS.iter().map(|k| format!("kind {k}")))
+        .names("trivia", ["plain", "commented"])
+        .names(
+            "refusal",
+            std::iter::once("none").chain(REFUSALS.iter().map(|r| r.1)),
+        )
+        .forbid(|p| match p.of(2, 6) {
+            Some((source, order)) if CONTINUOUS.contains(&source) && !samples_to_count(order) => {
+                Some("a continuous source runs only under an order that samples it to a count")
+            }
+            _ => None,
+        })
+        .forbid(|p| match p.of(3, 6) {
+            Some((clause, order))
+                if [REPEATED, UNION].contains(&clause) && cartesian_only(order) =>
+            {
+                Some(
+                    "repeated names and a bracketed union are unions, and this strategy requires a \
+                     cartesian input",
+                )
+            }
+            _ => None,
+        })
+        .forbid(|p| match p.of(2, 3) {
+            Some((source, REPEATED)) if CONTINUOUS.contains(&source) => {
+                Some("repeated names over a continuous source unite continuous members")
+            }
+            Some((RECORD_MEMBER, clause)) if [0, REPEATED, UNION].contains(&clause) => Some(
+                "a record member's list is refused as a clause's own source (read as a cursor's \
+                 projection); it runs only zipped",
+            ),
+            _ => None,
+        })
+        .forbid(|p| match p.of(6, 7) {
+            Some((order, 4)) if refuses_nested_filters(order) => Some(
+                "the chain `w o w o` puts this strategy over nested filters, which it refuses (V5)",
+            ),
+            _ => None,
+        })
+        .exclude(|p| match p.of(0, 8) {
+            Some((form, _)) if form != 1 && form != 4 => Some(
+                "only the derived forms write the planned derivation; another form meets one \
+                 only in a nested body, by chance",
+            ),
+            _ => None,
+        })
+        .exclude(|p| match p.of(2, 6) {
+            Some((source, order)) if LIST_SOURCES.contains(&source) && order > 0 => Some(
+                "a list source has no index function, so every order over it is written as lex",
+            ),
+            _ => None,
+        })
+        .exclude(|p| match p.of(6, 7) {
+            Some((0, chain)) if [2, 3, 4].contains(&chain) => {
+                Some("a chain that requires an order writes one, so it never holds no order")
+            }
+            _ => None,
+        })
+        .exclude(|p| match p.of3(2, 3, 6) {
+            Some((source, clause, order))
+                if order > 0
+                    && !INDEXED.contains(&source)
+                    && [0, REPEATED, UNION].contains(&clause) =>
+            {
+                Some(
+                    "a source with no index function, in a clause that keeps it, has every order \
+                     written as lex",
+                )
+            }
+            _ => None,
+        })
+        .interacting(&["source", "order", "body"])
+        .interacting(&["source", "clause", "order"])
+        .predict(move |v, key| {
+            let mut g = Gen::planned(seed_for(base, key, 0), plan_of(v));
+            g.program();
+            idle_of(g.used)
+        })
+}
+
+/// MANUAL — every dimension of the generator, by design: the covering
+/// set of `common::superfuzz` (every pair, the interacting triples, and
+/// the neighbours of each sole cover), or with `SUPERFUZZ_MODE=deep`
+/// that set and random combinations after it:
 ///
 /// ```text
 /// cargo nextest run -p polydat --run-ignored only -E 'test(/superfuzz_for_syntax/)' --no-capture
 /// ```
 #[test]
-#[ignore = "manual superfuzz — up to a minute by default; run with `--run-ignored only`"]
+#[ignore = "manual superfuzz — the covering set by default; run with `--run-ignored only`"]
 fn superfuzz_for_syntax() {
     use super::common::superfuzz;
     let base = env_u64("FUZZ_SEED", 0xF0A_5EED);
@@ -3155,12 +3339,12 @@ fn superfuzz_for_syntax() {
     // Every combination sweeps the engines unless `FUZZ_ENGINE_SWEEP`
     // sets a stride over combinations; 0 turns the sweep off.
     let stride = env_u64("FUZZ_ENGINE_SWEEP", 1);
-    superfuzz::run_effective("superfuzz_for_syntax", &for_dimensions(), |v, index| {
-        let plan = plan_of(v);
-        let sweep = stride != 0 && index % stride == 0;
+    superfuzz::cover(for_space(base), |c| {
+        let plan = plan_of(&c.values);
+        let sweep = stride != 0 && c.index % stride == 0;
         let mut outcome = superfuzz::Outcome::default();
         for k in 0..seeds {
-            let seed = superfuzz::seed_for(base, index, k);
+            let seed = superfuzz::seed_for(base, c.key, k);
             let checked = check_planned(plan, seed, sweep);
             outcome.effective |= checked.ran;
             outcome.idle = checked.idle;

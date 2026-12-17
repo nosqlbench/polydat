@@ -108,6 +108,23 @@ CI (`.github/workflows/test.yml`) runs checks 1 to 7 on every push, on
 five platforms. It does not run the drift guard, whose baselines are
 counts on the machines that recorded them, or the packaging check.
 
+The superfuzzers (`superfuzz_for_syntax`, `superfuzz_statement_syntax`,
+`superfuzz_tile_syntax`, `conversion_superfuzz`, `superfuzz_sampler`)
+are ignored tests outside the gate. Run on their own they take their
+covering tier: every value and every pair of values of their
+dimensions, by design, each combination on every engine and provenance
+mode, with no time budget. Before a release, run the deep tier, the
+covering set and then random combinations from a printed seed:
+
+```text
+SUPERFUZZ_MODE=deep SUPERFUZZ_MAX_SECONDS=420 cargo nextest run -p polydat --all-features \
+  --run-ignored ignored-only --no-capture -E 'test(superfuzz) | test(conversion_superfuzz)'
+```
+
+A failing combination prints the `SUPERFUZZ_FOCUS` that replays it
+alone. `tests/common/superfuzz.rs` describes the tiers, the focus mode
+and the rest of the environment.
+
 ## Steps
 
 1. **Write the porting guide** (a minor release only). Write
