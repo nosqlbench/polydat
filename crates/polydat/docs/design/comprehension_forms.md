@@ -622,23 +622,44 @@ it stands:
   `i64`, a `bool`, JSON, a vector, a `vec_str` and bytes each arrive
   unchanged: `fib({b})` over a `bool` is refused naming the `bool`,
   `{i}..2` over the `i64` `-3` is −3 through 1, and `{f}..2.0` over an
-  infinity is refused naming it. A `u64`, an `f64` and a string are
-  known when the expression is built, as the literal each exactly is,
-  so one may stand in a constant parameter (`regex_match("abc",
-  {pattern})`, a pattern holding braces included). Any other value,
-  and a string holding a brace anywhere but a constant parameter, is
-  an input of the expression, written before it is evaluated; a
-  constant parameter refuses such a value as it refuses any value not
-  known when the program is built.
+  infinity is refused naming it.
+
+  How an operand stands in its expression's program depends on who
+  evaluates it. A program that evaluates a source while it runs — a
+  `fold`, a producer, a `for` statement when its traversal opens, a
+  tile's `@for` when it renders — builds the expression's program once,
+  each operand an input of the value's type, a wire as a binding reads
+  it: an operand that moves from cycle to cycle (`vec_tail(vals, 3 +
+  cycle % 2)` reads `cycle`) writes its value into that program and
+  pulls, and builds nothing. Two operands are the literals of their
+  values instead, read from the expression and the nodes' signatures,
+  since a literal and a wire differ there: one a constant parameter of
+  a node reads, inside its argument (`regex_match(s, {pattern})`,
+  `clamp(x, {lo}, 10.0)`, every parameter the node reference lists as a
+  constant), which only a value known when the program is built may
+  fill, and a `u64` negated where it stands (`-{n}`), which is the
+  `i64` its literal writes where the negation of a `u64` wire is
+  refused. Those build a program per value, kept as any other. An
+  operand is otherwise typed as the wire it is: `fib({n} + -1)` over a
+  `u64` is refused as `n + -1` is in a binding. A host's evaluation
+  (`evaluate_spec`, `eval_const_expr` and the evaluators of
+  `iteration::comprehension::runtime`) and the build's evaluation of a
+  source over constants (§10.7.0) write every `u64`, `f64` and string
+  operand as its literal, so they compute and refuse what the build
+  computes and refuses. Any other value, and a string holding a brace
+  anywhere but a constant parameter, is an input in either; a constant
+  parameter refuses such a value as it refuses any value not known when
+  the program is built. §10.7.0 says when each refusal is raised.
 
   A source keeps the kernels its expressions are evaluated in across
   its evaluations, as a predicate does (`dsl::compile::BoundKernels`):
   a source that depends on an earlier axis is evaluated once per tuple
-  of the axes before it, and each evaluation writes its operands into
-  the kernel it built the first time and pulls. An operand that is a
-  whole argument or bound, `fib({n})` and `0..{n}`, is its value with
-  no expression built, and an expression whose operands are all
-  literals is folded once.
+  of the axes before it, and a fold's sources across every evaluation
+  of the fold, and each evaluation writes its operands into the kernel
+  it built the first time and pulls. An operand that is a whole
+  argument or bound, `fib({n})` and `0..{n}`, is its value with no
+  expression built, and an expression whose operands are all literals
+  is folded once.
 - **Anything else substitutes text.** A placeholder that is part of a
   larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
   string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's
@@ -4022,6 +4043,39 @@ source, a tile's `@for` at any depth, and a comprehension in a module
 body or a `for` body. A source that reads a wire, an input, an extern,
 or an earlier axis is computed when the traversal opens, and fails
 there.
+
+**What is refused when.** The build's evaluation writes each operand
+it knows as its literal (§3.1.5), so a value a node refuses, or one
+the build folds and refuses (`10 / {k}` over `const k := 0`), is
+refused at build, as above. A source computed while the program runs
+builds its expression once, its operands wires of their types, and
+then:
+
+- what does not depend on an operand's value — a type a wire of the
+  operand's type does not have (`fib({n} + -1)` over a `u64`), a
+  division by a `0` the expression writes, a call's arguments — is
+  refused when the expression is first built, at the first evaluation
+  (or at build, where the build's probe of the element's type compiles
+  the expression, as a `fold`'s list element and range bound are), and
+  by every evaluation after it;
+- a value a constant parameter of a node refuses, read there from an
+  operand that moves (`clamp(5.0, {x}, 10.0)` at `x` 11), is refused by
+  the evaluation that reads it, which builds the program for that
+  value: `'clamp(5.0, 11.0, 10.0)' is refused: …`, as before;
+- a value a node fails on at run time (`to_i64({n})` past `i64::MAX`)
+  fails that evaluation alone, with `EmbeddingError::RunValue`,
+  ``'to_i64(18446744073709551615)' could not be computed: …``, the
+  expression shown with the values it read;
+- a value a node answers None for at run time (a division by a `0`
+  that reaches it, `10 / {n}` at `n` 0) is None, as the same expression
+  is in a binding: a source whose value is None, and a range whose
+  bound or step is None, yields nothing (none_semantics.md Rule 1), and
+  a list element that is None is that element. The build refuses the
+  same expression over a `const` 0.
+
+Each refusal names the expression with each operand's value written in
+place of its placeholder, under the clause, as the traversal's, the
+fold's and the tile's errors always have.
 
 A statically-evaluable source whose evaluator returns
 `NeedsContext` is a polydat bug, not a workload-author error.

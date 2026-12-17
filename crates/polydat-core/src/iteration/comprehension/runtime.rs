@@ -274,7 +274,7 @@ pub fn evaluate_for_iteration_with_none_reads(
     scope: &dyn Lookup,
 ) -> Result<(EvaluatedIteration, NoneReads), RuntimeError> {
     let comp = comp.tree();
-    let mut state = EvalState::new(comp, scope);
+    let mut state = EvalState::new(comp, scope, KernelForm::Literal);
     let (node, _) = state.index_node(comp, &[])?;
     let tuples = IndexedTuples { node }.to_vec();
     Ok(state.finish(tuples))
@@ -311,14 +311,32 @@ pub fn evaluate_indexed(
     evaluate_indexed_tree(comp.tree(), scope)
 }
 
+/// [`evaluate_indexed`] for a comprehension a program evaluates while it
+/// runs, a `for` statement's traversal when it opens and a tile's
+/// projection when it renders: each source's expression writes its
+/// operands as `extern`s of their types
+/// ([`BoundKernels::per_cycle`](crate::dsl::compile::BoundKernels::per_cycle)),
+/// so an operand that moves from one evaluation to the next builds the
+/// expression's program once per process, not once per value.
+pub(crate) fn evaluate_indexed_per_cycle(
+    comp: &Validated,
+    scope: &dyn Lookup,
+) -> Result<IndexedTuples, RuntimeError> {
+    let comp = comp.tree();
+    let mut state = EvalState::new(comp, scope, KernelForm::PerCycle);
+    let (node, _) = state.index_node(comp, &[])?;
+    Ok(IndexedTuples { node })
+}
+
 /// [`evaluate_indexed`], each leaf clause's source expressions evaluated
 /// in the kernels `kept` holds for it, which the caller keeps across
 /// evaluations of `comp` ([`SourceKernels`]): a source over an
 /// expression (`vals[1..4]`, `vec_tail(xs, n)`) then writes its operands
 /// into a kernel built by an earlier evaluation and pulls, where
 /// [`evaluate_indexed`] builds that kernel again on every evaluation.
-/// The tuples are the same. `kept` made for another tree than `comp`'s
-/// (another count of leaves) is not used.
+/// The tuples are the same as [`evaluate_indexed_per_cycle`]'s. `kept`
+/// made for another tree than `comp`'s (another count of leaves) is not
+/// used.
 pub(crate) fn evaluate_indexed_kept(
     comp: &Validated,
     scope: &dyn Lookup,
@@ -334,16 +352,19 @@ pub(crate) fn evaluate_indexed_kept(
 /// one [`BoundKernels`](crate::dsl::compile::BoundKernels) per leaf
 /// clause in tree order, kept by an owner that evaluates the
 /// comprehension again and again, a fold's program
-/// ([`evaluate_indexed_kept`]). Each evaluation takes a kernel out while
-/// it evaluates, so two threads evaluating through one set each use a
-/// kernel of their own. A clone holds no kernel of the original's.
+/// ([`evaluate_indexed_kept`]). Each writes its operands as `extern`s of
+/// their types
+/// ([`BoundKernels::per_cycle`](crate::dsl::compile::BoundKernels::per_cycle)).
+/// Each evaluation takes a kernel out while it evaluates, so two threads
+/// evaluating through one set each use a kernel of their own. A clone
+/// holds no kernel of the original's.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SourceKernels {
     leaves: Vec<crate::dsl::compile::BoundKernels>,
 }
 
 impl SourceKernels {
-    /// No kernel yet, one set for each leaf clause of `comp`.
+    /// No kernel yet, one per-cycle set for each leaf clause of `comp`.
     pub(crate) fn of(comp: &Validated) -> Self {
         fn count(node: &Comprehension) -> usize {
             match node {
@@ -358,7 +379,7 @@ impl SourceKernels {
         }
         SourceKernels {
             leaves: (0..count(comp.tree()))
-                .map(|_| crate::dsl::compile::BoundKernels::new())
+                .map(|_| crate::dsl::compile::BoundKernels::per_cycle())
                 .collect(),
         }
     }
@@ -373,7 +394,7 @@ pub(in crate::iteration::comprehension) fn evaluate_indexed_tree(
     comp: &Comprehension,
     scope: &dyn Lookup,
 ) -> Result<IndexedTuples, RuntimeError> {
-    let mut state = EvalState::new(comp, scope);
+    let mut state = EvalState::new(comp, scope, KernelForm::Literal);
     let (node, _) = state.index_node(comp, &[])?;
     Ok(IndexedTuples { node })
 }
@@ -400,7 +421,7 @@ pub fn evaluate_for_iteration_materialized_with_none_reads(
     scope: &dyn Lookup,
 ) -> Result<(EvaluatedIteration, NoneReads), RuntimeError> {
     let comp = comp.tree();
-    let mut state = EvalState::new(comp, scope);
+    let mut state = EvalState::new(comp, scope, KernelForm::Literal);
     let tuples = state.evaluate_node(comp, &[])?.tuples;
     Ok(state.finish(tuples))
 }
@@ -1056,10 +1077,35 @@ impl LeafKernels<'_> {
     }
 }
 
+/// How the kernels an evaluation makes for its sources write their
+/// operands ([`BoundKernels`](crate::dsl::compile::BoundKernels)): as the
+/// literals of their values, for an evaluation a host asks for
+/// ([`evaluate_indexed`]), or as `extern`s of their types, for one a
+/// program makes while it runs ([`evaluate_indexed_per_cycle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelForm {
+    /// [`BoundKernels::new`](crate::dsl::compile::BoundKernels::new).
+    Literal,
+    /// [`BoundKernels::per_cycle`](crate::dsl::compile::BoundKernels::per_cycle).
+    PerCycle,
+}
+
+impl KernelForm {
+    /// A set of kernels of this form, holding none yet.
+    fn kernels(self) -> crate::dsl::compile::BoundKernels {
+        match self {
+            KernelForm::Literal => crate::dsl::compile::BoundKernels::new(),
+            KernelForm::PerCycle => crate::dsl::compile::BoundKernels::per_cycle(),
+        }
+    }
+}
+
 struct EvalState<'a> {
     /// Where names resolve: the body's kernel with the parent's cascaded
     /// wires bound; a tuple's own bindings are layered in front per use.
     scope: &'a dyn Lookup,
+    /// How the kernels this evaluation makes write their operands.
+    form: KernelForm,
     /// Per leaf clause, what it yielded. Seeded from the tree before
     /// evaluation so a clause never reached is present with zero
     /// evaluations rather than absent.
@@ -1087,10 +1133,12 @@ struct EvalState<'a> {
 }
 
 impl<'a> EvalState<'a> {
-    /// Seed one entry per leaf clause, in tree order.
-    fn new(comp: &Comprehension, scope: &'a dyn Lookup) -> Self {
+    /// Seed one entry per leaf clause, in tree order, each with kernels
+    /// of `form`.
+    fn new(comp: &Comprehension, scope: &'a dyn Lookup, form: KernelForm) -> Self {
         let mut state = EvalState {
             scope,
+            form,
             yields: Vec::new(),
             none_reads: Vec::new(),
             kernels: LeafKernels::Own(Vec::new()),
@@ -1101,8 +1149,9 @@ impl<'a> EvalState<'a> {
         state
     }
 
-    /// [`Self::new`], each leaf's kernels `kept`'s, in tree order, when
-    /// `kept` holds one set per leaf, and the state's own otherwise.
+    /// [`Self::new`] per cycle, each leaf's kernels `kept`'s, in tree
+    /// order, when `kept` holds one set per leaf, and the state's own
+    /// otherwise.
     fn new_kept(
         comp: &Comprehension,
         scope: &'a dyn Lookup,
@@ -1110,6 +1159,7 @@ impl<'a> EvalState<'a> {
     ) -> Self {
         let mut state = EvalState {
             scope,
+            form: KernelForm::PerCycle,
             yields: Vec::new(),
             none_reads: Vec::new(),
             kernels: LeafKernels::Kept(kept),
@@ -1120,7 +1170,7 @@ impl<'a> EvalState<'a> {
         if kept.len() != state.yields.len() {
             state.kernels = LeafKernels::Own(
                 (0..state.yields.len())
-                    .map(|_| crate::dsl::compile::BoundKernels::new())
+                    .map(|_| KernelForm::PerCycle.kernels())
                     .collect(),
             );
         }
@@ -1154,7 +1204,7 @@ impl<'a> EvalState<'a> {
                 });
                 self.none_reads.push(Vec::new());
                 if let LeafKernels::Own(kernels) = &mut self.kernels {
-                    kernels.push(crate::dsl::compile::BoundKernels::new());
+                    kernels.push(self.form.kernels());
                 }
             }
             Comprehension::Cartesian { children }
@@ -1276,7 +1326,7 @@ impl EvalState<'_> {
         let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
             Some(&i) => self.kernels.leaf(i),
             None => {
-                fresh = crate::dsl::compile::BoundKernels::new();
+                fresh = self.form.kernels();
                 &fresh
             }
         };
@@ -1895,7 +1945,7 @@ impl EvalState<'_> {
         let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
             Some(&i) => self.kernels.leaf(i),
             None => {
-                fresh = crate::dsl::compile::BoundKernels::new();
+                fresh = self.form.kernels();
                 &fresh
             }
         };

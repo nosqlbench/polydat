@@ -1140,10 +1140,13 @@ see [Runtime Model §7 (D-axioms)](runtime_model.md).
 
 The standard embedding entry points return nine classes of
 `EmbeddingError`, arising from parsing, compilation, lifecycle
-validation, evaluation, and typed result conversion. Each variant
-has the fields shown below; the shape is normative, and every
-variant is one that some entry point constructs and a host can
-receive.
+validation, evaluation, and typed result conversion. A tenth,
+`RunValue`, is the error of a comprehension source's expression
+evaluated while a program runs (comprehension_forms.md §3.1.5,
+§10.7.0), which a traversal, a fold or a tile reports inside its own
+error; no embedding entry point returns it. Each variant has the
+fields shown below; the shape is normative, and every variant is one
+that some surface constructs and a host can receive.
 
 The class is decided by where the failure happened, not by its
 message. The text is parsed before it is compiled, so `Parse` is a
@@ -1179,6 +1182,19 @@ pub enum EmbeddingError {
     /// Displayed `'<source>' could not be computed at build:
     /// <message>`.
     BuildValue {
+        source: String,
+        message: String,
+    },
+
+    /// The text built, and the value it computes from the
+    /// values one evaluation wrote into it could not be
+    /// computed: a node failed on a value that reached it
+    /// while the program ran, as a comprehension source over a
+    /// value that moves evaluates it (`to_i64({n})` with `n`
+    /// past `i64::MAX`). Another evaluation, with other values,
+    /// may succeed. Displayed `'<source>' could not be
+    /// computed: <message>`, each operand's value in `source`.
+    RunValue {
         source: String,
         message: String,
     },
@@ -1258,6 +1274,7 @@ pub enum EmbeddingError {
 |---|---|---|
 | `Parse` | Lexer/parser rejects the input; or interpolation does not stabilise. | Surface the parse position to the user; the input is malformed expression text. |
 | `BuildValue` | The text parsed, and a value it computes at build could not be computed: a dataset that is not there, a conversion out of range. | Surface the message: it names the node, its reason and its inputs. The text is right; what it reads is not, and evaluating it again will fail the same way. |
+| `RunValue` | A comprehension source's expression, built once over its operands as wires, met a value a node fails on while the program ran. | Surface the message: it names the expression with the values it read, the node, its reason and its inputs. Another cycle's values may succeed. |
 | `Refused` | The text parsed, and the compiler refused the program: wrong arguments to a call, a constant its node refuses. | Surface the message; the text needs changing. |
 | `UnresolvedPlaceholder` | `{name}` has no binding in the lookup (an unset extern reads as none). | Check the kernel's inputs and outputs; suggest declaring the name as a workload param or fixing the spelling. |
 | `LifecycleMismatch` | `eval_const_expr` was called on text reaching a dynamic input. | Either: (a) use the two-step interpolate-then-eval pattern to resolve dynamic names, or (b) accept the expression must be evaluated per-cycle via a compiled kernel + cycle dispatch. |

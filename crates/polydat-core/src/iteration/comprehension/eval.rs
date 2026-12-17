@@ -1726,9 +1726,10 @@ fn eval_range_segment(text: &str, what: &str, env: &Env<'_>) -> Result<Value, Sp
 /// it must be one `i64` holds), and it is `U64` otherwise. The values
 /// run from the start by the step while they are short of the end, or
 /// at it for an inclusive range, in the step's direction; a step that
-/// runs away from the end yields nothing. A step of zero, a bound or
-/// step that is not a number, and a float that is not finite are
-/// refused, and so is a list too long to hold.
+/// runs away from the end yields nothing, and so does a bound or step
+/// that is None. A step of zero, a bound or step that is not a number,
+/// and a float that is not finite are refused, and so is a list too
+/// long to hold.
 fn expand_range(
     start: Value,
     end: Value,
@@ -1740,6 +1741,13 @@ fn expand_range(
         .into_iter()
         .flatten()
         .collect();
+    // A bound or step that is None, as an expression over a value that
+    // moves at run time may answer (`0..(10 / n)` where `n` is 0), makes
+    // the range None, and a source over None yields nothing
+    // (none_semantics.md Rule 1).
+    if parts.iter().any(|v| matches!(v, Value::None)) {
+        return Ok(Vec::new());
+    }
     for v in &parts {
         if !matches!(v, Value::U64(_) | Value::I64(_) | Value::F64(_)) {
             return Err(format!(

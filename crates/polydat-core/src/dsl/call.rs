@@ -307,48 +307,9 @@ impl Compiler {
     ) -> Result<PlacedCall, String> {
         self.refuse_hole_call(call)?;
         let single = (targets.len() == 1).then(|| targets[0].as_str());
-        let params: Vec<super::call_args::Param<'_>> = sig
-            .params
-            .iter()
-            .map(|p| super::call_args::Param {
-                name: p.name,
-                required: p.required,
-                // An optional constant's example is its declared
-                // default, as program text (`ParamSpec::example`); an
-                // optional wire's is its `wire_default`.
-                default: if p.slot_type.is_const() {
-                    (!p.required && !p.example.is_empty()).then_some(p.example)
-                } else {
-                    p.wire_default
-                },
-            })
-            .collect();
-        let matched = super::call_args::match_args(
-            &call.func,
-            call.span,
-            &params,
-            sig.is_variadic(),
-            false,
-            &call.args,
-        )?;
-        // The slot each matched argument fills: its parameter's, and
-        // past the parameters a variadic signature's repeating one.
-        let group: Vec<SlotType> = match sig.arity {
-            registry::Arity::VariadicGroup { group, .. } => group.to_vec(),
-            _ => Vec::new(),
-        };
-        let slot_of = |i: usize| -> SlotType {
-            if let Some(p) = sig.params.get(i) {
-                return p.slot_type;
-            }
-            match sig.arity {
-                registry::Arity::VariadicWires { .. } => SlotType::Wire,
-                registry::Arity::VariadicGroup { .. } if !group.is_empty() => {
-                    group[(i - sig.params.len()) % group.len()]
-                }
-                _ => sig.params.last().map_or(SlotType::Wire, |p| p.slot_type),
-            }
-        };
+        let params = call_params(sig);
+        let matched = match_call(sig, call, &params)?;
+        let slot_of = |i: usize| slot_at(sig, i);
         let param_name = |i: usize| -> String {
             sig.params
                 .get(i)
@@ -769,6 +730,155 @@ impl Compiler {
         }
         Ok(())
     }
+}
+
+/// The parameters of `sig` as matching reads them
+/// ([`super::call_args::match_args`]).
+fn call_params(sig: &'static registry::FuncSig) -> Vec<super::call_args::Param<'static>> {
+    sig.params
+        .iter()
+        .map(|p| super::call_args::Param {
+            name: p.name,
+            required: p.required,
+            // An optional constant's example is its declared default, as
+            // program text (`ParamSpec::example`); an optional wire's is
+            // its `wire_default`.
+            default: if p.slot_type.is_const() {
+                (!p.required && !p.example.is_empty()).then_some(p.example)
+            } else {
+                p.wire_default
+            },
+        })
+        .collect()
+}
+
+/// The arguments of `call` matched to `params`, the parameters of `sig`
+/// ([`call_params`]): one entry per parameter, then each further
+/// positional argument of a variadic signature.
+fn match_call<'e>(
+    sig: &'static registry::FuncSig,
+    call: &'e CallExpr,
+    params: &[super::call_args::Param<'_>],
+) -> Result<Vec<Option<&'e Expr>>, String> {
+    super::call_args::match_args(
+        &call.func,
+        call.span,
+        params,
+        sig.is_variadic(),
+        false,
+        &call.args,
+    )
+}
+
+/// The slot the `i`-th matched argument of a call of `sig` fills
+/// ([`match_call`]): its parameter's, and past the parameters a
+/// variadic signature's repeating one.
+fn slot_at(sig: &'static registry::FuncSig, i: usize) -> SlotType {
+    if let Some(p) = sig.params.get(i) {
+        return p.slot_type;
+    }
+    match sig.arity {
+        registry::Arity::VariadicWires { .. } => SlotType::Wire,
+        registry::Arity::VariadicGroup { group, .. } if !group.is_empty() => {
+            group[(i - sig.params.len()) % group.len()]
+        }
+        _ => sig.params.last().map_or(SlotType::Wire, |p| p.slot_type),
+    }
+}
+
+/// The operands of an expression that its program must hold as
+/// literals of their values rather than as wires of their types
+/// ([`literal_reads`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LiteralReads {
+    /// The names read inside an argument of a constant parameter of a
+    /// library node, its `Const<…>` port: the bounds of `clamp`, the
+    /// pattern of `regex_match`, the format of `printf`, and every other
+    /// parameter the node reference lists as a constant. A value read
+    /// there must be one the build knows, which a literal is and a wire
+    /// is not.
+    pub(crate) constant: Vec<String>,
+    /// The names negated where they stand, `-n`: the negation of an
+    /// integer literal is the `i64` it writes, and that of a `u64` wire
+    /// is refused, since no integer type holds the negation of every
+    /// `u64`.
+    pub(crate) negated: Vec<String>,
+}
+
+/// The names of `names` that `expr` reads where a literal and a wire of
+/// its type differ ([`LiteralReads`]), each read from the registry's
+/// signature of the call it is an argument of. A call that names no
+/// library node, or whose arguments do not match its signature, reads
+/// its arguments as wires, and its compile refuses it for what it is.
+pub(crate) fn literal_reads(expr: &Expr, names: &[&str]) -> LiteralReads {
+    fn walk(expr: &Expr, constant: bool, names: &[&str], out: &mut LiteralReads) {
+        let push = |list: &mut Vec<String>, name: &String| {
+            if names.contains(&name.as_str()) && !list.contains(name) {
+                list.push(name.clone());
+            }
+        };
+        match expr {
+            Expr::Ident(name, _) => {
+                if constant {
+                    push(&mut out.constant, name);
+                }
+            }
+            Expr::Call(call) => {
+                let matched = registry::lookup(&call.func).and_then(|sig| {
+                    let params = call_params(sig);
+                    match_call(sig, call, &params)
+                        .ok()
+                        .map(|matched| (sig, matched))
+                });
+                match matched {
+                    Some((sig, matched)) => {
+                        for (i, arg) in matched.into_iter().enumerate() {
+                            if let Some(arg) = arg {
+                                walk(arg, constant || slot_at(sig, i).is_const(), names, out);
+                            }
+                        }
+                    }
+                    None => {
+                        for arg in &call.args {
+                            match arg {
+                                Arg::Positional(e) | Arg::Named(_, e) => {
+                                    walk(e, constant, names, out)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::ArrayLit(items, _) => {
+                for item in items {
+                    walk(item, constant, names, out);
+                }
+            }
+            Expr::BinOp(l, _, r) => {
+                walk(l, constant, names, out);
+                walk(r, constant, names, out);
+            }
+            Expr::UnaryNeg(e, _) => {
+                if let Expr::Ident(name, _) = e.as_ref() {
+                    push(&mut out.negated, name);
+                }
+                walk(e, constant, names, out)
+            }
+            Expr::UnaryBitNot(e, _) | Expr::Cast(e, _, _) | Expr::Member { base: e, .. } => {
+                walk(e, constant, names, out)
+            }
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::StringLit(..)
+            | Expr::BoolLit(..)
+            | Expr::FieldAccess { .. }
+            | Expr::For(_)
+            | Expr::Hole { .. } => {}
+        }
+    }
+    let mut out = LiteralReads::default();
+    walk(expr, false, names, &mut out);
+    out
 }
 
 /// The name of the parameter a call's `k`-th wire fills, for a message.

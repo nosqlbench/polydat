@@ -5,17 +5,21 @@
       "cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
       "instructions_per_cycle": {
         "conversions/closures": 1814.0,
-        "conversions/interpreter": 1624.0,
+        "conversions/interpreter": 1626.0,
         "conversions/native": 1288.0,
         "conversions/pure-native": 1698.0,
-        "folds/closures": 32822.1,
-        "folds/interpreter": 39574.1,
-        "folds/native": 31685.0,
-        "folds/pure-native": 31589.4,
+        "folds/closures": 32177.1,
+        "folds/interpreter": 39001.1,
+        "folds/native": 31037.1,
+        "folds/pure-native": 30950.1,
         "ladder/closures": 2141.0,
-        "ladder/interpreter": 1753.0,
+        "ladder/interpreter": 1755.0,
         "ladder/native": 1010.0,
-        "ladder/pure-native": 921.0
+        "ladder/pure-native": 921.0,
+        "moving_folds/closures": 64662.3,
+        "moving_folds/interpreter": 70596.3,
+        "moving_folds/native": 63655.3,
+        "moving_folds/pure-native": 63568.3
       },
       "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
     }

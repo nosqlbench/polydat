@@ -281,6 +281,8 @@ mod ui;
 mod v3_names;
 #[path = "variadic_lowering.rs"]
 mod variadic_lowering;
+#[path = "varying_source_operands.rs"]
+mod varying_source_operands;
 #[path = "vector_overloads.rs"]
 mod vector_overloads;
 #[path = "vector_set_ops.rs"]

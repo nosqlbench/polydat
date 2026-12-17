@@ -80,6 +80,9 @@ the issue's spelling stays apart.
 | A `where` predicate that is neither a predicate nor, its placeholders bound, an expression (`where ({i} <) && ({i} < 3)`) is refused when the program is built, ``the predicate `({i} <) && ({i} < 3)` is no expression: expected expression, got `)` …``, where a source the build could not evaluate failed each time it opened, ``comprehension filter '…': parse error …`` | a program whose predicate never parsed | write the predicate |
 | A module body that binds a name twice is refused naming the binding, ``module 'r_c' (line 2): its body binds `b` twice, at line 4, col 5 and at line 5, col 5; a name is bound once in a scope``, where it was ``duplicate node name: '__r_c_1_b'``, the node of the inlined body | a tool or a test that matched the old text | match the new text |
 | A superfuzzer run turns on downstream panic reporting (`set_panic_reporting_downstream(true)`) and keeps the panic hook quiet while a combination's check runs, so it prints its plan, a progress line every five seconds, its summary and its violations; a panic that escapes a check is a violation of its combination with the panic's message, where it ended the run | a developer reading a superfuzzer's output | nothing |
+| A comprehension source's expression evaluated while a program runs (a `fold`, a producer, a `for` statement when its traversal opens, a tile's `@for` when it renders) is built once, each operand an input of its value's type, and each evaluation writes the operands and pulls ([comprehension_forms.md](../design/comprehension_forms.md) §3.1.5), where each `u64`, `f64` and string operand was written into the program as its literal and the program built again for each value: a fold over `vec_tail(vals, 3 + cycle % 2)` cost about 775,000 instructions per cycle on every engine and costs about 41,600, 38,600, 38,200 and 38,100 on the interpreter, the closure tier, native and pure native. An operand a constant parameter of a node reads (`clamp(5.0, {x}, 10.0)`, `regex_match(s, {pattern})`) and a `u64` negated where it stands (`-{n}`) are the literals of their values as before, so the values are the same; any other operand is typed as its wire, so `fib({n} + -1)` over a `u64` is refused, ``'3 + -1' is refused: line 2, col 8: `(3 + (-1))` is over a u64 and an i64, …``, as `n + -1` is in a binding, where the literal `3` read as the `i64` the sum needed. A host's evaluation (`evaluate_spec`, `eval_const_expr`, `evaluate_for_iteration` and the rest) and the build's evaluation of a source over constants write every such operand as its literal, as before | a program whose source expression mixes a `u64` operand with an `i64` literal | write `fib({n} - 1)`, or convert the operand, `to_i64({n}) - 1` |
+| A division by a `0` that reaches its node while a program runs answers None ([comprehension_forms.md](../design/comprehension_forms.md) §10.7.0): `[10 / {n}]` at `n` 0 has the one element None, and `0..(10 / n)` yields nothing, as a range whose bound or step is None now does, where each cycle `n` was 0 was refused with ``'10 / 0' is refused: line 2, col 13: u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist``. The build still refuses the expression over a `const` 0 | a program that relied on the refusal | guard the divisor, `value_if(n > 0, 10 / n)`, or expect nothing |
+| A node that fails on a value a source's expression read while the program ran fails that evaluation with `EmbeddingError::RunValue`, ``'to_i64(18446744073709551615)' could not be computed: to_i64: value 18446744073709551615 exceeds i64::MAX …``, under the clause, where it was `BuildValue`, ``… could not be computed at build: …``, of the program built for that value. `EmbeddingError` is `#[non_exhaustive]`, so a match with a wildcard arm compiles as before | a tool or a test that matched the old text, or a host that names every variant | match the new text; handle `RunValue` |
 
 ## Part 3: new capabilities
 
@@ -352,13 +355,12 @@ the issue's spelling stays apart.
   that is an expression (`vals[1..4]`, `vec_tail(vals, n)`) is read from
   its text on every evaluation, through the forms a source may take,
   before its expression's kernel is written and pulled: a fold over
-  `vals[1..4]` costs about 26,100, 24,000, 23,700 and 23,700
+  `vals[1..4]` costs about 25,300, 23,500, 23,100 and 23,100
   instructions per cycle, against about 14,700, 10,000, 9,300 and 9,300
-  over `vals`. The fold keeps the kernel across its evaluations; an
-  operand that is a `u64`, an `f64` or a string is written into the
-  expression's program as a literal, so an expression over a value that
-  moves every cycle (`vec_tail(vals, 3 + cycle % 2)` reads `cycle`) is
-  compiled once per value it sees, about 775,000 instructions per cycle.
+  over `vals`. The fold keeps the kernel across its evaluations, and
+  builds it once whatever the values its operands take, so a fold over
+  `vec_tail(vals, 3 + cycle % 2)` costs about 41,600, 38,600, 38,200
+  and 38,100.
 - **`clamp` takes its bounds as constants.** A bound computed per cycle
   is `min(max(x, lo), hi)`, over wires; `clamp(x, 6, vec_len(rates))` is
   refused because `max` reads an extern.

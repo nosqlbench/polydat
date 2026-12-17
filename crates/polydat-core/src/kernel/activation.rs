@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::ast::Value;
 use crate::dsl::traversal::Traversal;
-use crate::iteration::comprehension::runtime::{IndexedTuples, evaluate_indexed};
+use crate::iteration::comprehension::runtime::{IndexedTuples, evaluate_indexed_per_cycle};
 use crate::iteration::cursor_partition::{cursor_over_partitions_on, cursor_range_on};
 use crate::kernel::Kernel;
 use crate::kernel::interp::Layered;
@@ -673,7 +673,7 @@ pub fn open_traversal(
         captured.push((name, value));
     }
     let scope = Layered::new(&captured, &cascaded);
-    let tuples = evaluate_indexed(&traversal.comprehension, &scope).map_err(|error| {
+    let tuples = evaluate_indexed_per_cycle(&traversal.comprehension, &scope).map_err(|error| {
         crate::kernel::TraverseError::Comprehension {
             source: traversal.source_text.clone(),
             line: traversal.span.line,

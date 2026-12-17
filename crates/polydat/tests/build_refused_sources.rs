@@ -227,14 +227,17 @@ fn a_refused_call_and_a_zero_step_are_refused_at_build() {
 }
 
 /// A source that reads an extern, a run-time value, builds, and fails
-/// when its traversal opens, as it did.
+/// when its traversal opens, as it did: its expression is built once,
+/// over the extern as a wire of its type, and the value it computes for
+/// the extern's value could not be computed, which the error says with
+/// the value written in place of the placeholder.
 #[test]
 fn a_failing_run_time_source_still_fails_at_traverse() {
     let src = "input cycle: u64\nextern n: u64 = 18446744073709551615\nfor p in to_i64({n}) {\n    \
                x := u64_add(cycle, 1)\n}\n";
     let expected = format!(
         "`for p in to_i64({{n}})` at line 3, col 1: for_each clause 'p in to_i64({{n}})': \
-         'to_i64(18446744073709551615)' could not be computed at build: {TO_I64_REASON}"
+         'to_i64(18446744073709551615)' could not be computed: {TO_I64_REASON}"
     );
     for engine in every_mode() {
         let mut kernel = match polydat::dsl::compile(src, &CompileOptions::default().engine(engine))

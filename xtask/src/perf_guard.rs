@@ -9,7 +9,8 @@
 //! a toolchain or a change undid one: every engine would still agree,
 //! just more slowly. The guard measures what that would move, the
 //! user-space instructions per cycle of `polydat perf`'s built-in suite
-//! (the engine ladder, the conversions and the folds over list sources,
+//! (the engine ladder, the conversions, the folds over list sources and
+//! the folds over sources that move every cycle,
 //! on every engine), and fails
 //! when one rises above the baseline recorded in [`BASELINE`] by more
 //! than [`TOLERANCE_PERCENT`].

@@ -69,6 +69,23 @@ pub enum EmbeddingError {
         message: String,
     },
 
+    /// The text built, and the value it computes from the values one
+    /// evaluation wrote into it could not be computed: a node failed on
+    /// a value that reached it while the program ran, as a comprehension
+    /// source over a value that moves from cycle to cycle evaluates it
+    /// (`to_i64({n})` with `n` past `i64::MAX`;
+    /// [`eval_bound_expr_for`] over
+    /// [`BoundKernels::per_cycle`](BoundKernels)). Another evaluation,
+    /// with other values, may succeed.
+    RunValue {
+        /// The source text, each operand's value written in place of the
+        /// name it was bound to where the caller writes them.
+        source: String,
+        /// Why the value could not be computed, as the node reported
+        /// it, with the node as the program wrote it and the values it
+        /// was called with (`↳ in 'out' (to_i64) …`).
+        message: String,
+    },
     /// The text parsed, and the compiler refused the program it
     /// describes for a reason other than an unknown function or a
     /// wiring type mismatch: a call with an argument its function
@@ -174,6 +191,9 @@ impl std::fmt::Display for EmbeddingError {
             EmbeddingError::BuildValue { source, message } => {
                 write!(f, "'{source}' could not be computed at build: {message}")
             }
+            EmbeddingError::RunValue { source, message } => {
+                write!(f, "'{source}' could not be computed: {message}")
+            }
             EmbeddingError::Refused { source, message } => {
                 write!(f, "'{source}' is refused: {message}")
             }
@@ -257,6 +277,10 @@ impl EmbeddingError {
                 position,
             },
             E::BuildValue { source, message } => E::BuildValue {
+                source: f(source),
+                message: f(message),
+            },
+            E::RunValue { source, message } => E::RunValue {
                 source: f(source),
                 message: f(message),
             },
@@ -1289,8 +1313,8 @@ enum BoundEntry {
     },
 }
 
-/// An evaluator's own state of [`eval_bound_expr_for`] for one key of
-/// [`BOUND_EXPR_CACHE`]: the folded value of an expression whose
+/// An evaluator's own state of [`eval_bound_expr_for`] for one form of
+/// an expression's program: the folded value of an expression whose
 /// operands are all literals, or a kernel over the program of one with
 /// `extern` operands, held across evaluations so each evaluation only
 /// writes its operands and pulls.
@@ -1309,6 +1333,100 @@ enum BoundLocal {
     Taken,
 }
 
+/// How [`eval_bound_expr_for`] writes an operand into the program of
+/// its expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OperandForm {
+    /// A `u64`, an `f64` and a string operand are each the literal of
+    /// its value, so its program is built and folded once per value,
+    /// and a value a node refuses is refused when that program is
+    /// built; every other operand is an `extern` of its type.
+    #[default]
+    Literal,
+    /// Every operand is an `extern` of its type, so its program is built
+    /// once and each evaluation writes the operands and pulls; but an
+    /// operand that stands where a literal and a wire differ
+    /// ([`literal_reads`](crate::dsl::call::literal_reads)) is the
+    /// literal of its value, as in [`OperandForm::Literal`]: one a
+    /// constant parameter of a node reads, and a `u64` negated where it
+    /// stands (`-{n}`).
+    Extern,
+}
+
+/// How an operand stands in one program of its expression: the literal
+/// of its value, or an `extern` of its type.
+enum OperandTag {
+    /// The literal of this value, compared by its bits.
+    Literal(crate::ast::Value),
+    /// An `extern` of this type.
+    Extern(crate::ast::PortType),
+}
+
+impl OperandTag {
+    /// Whether `value` stands in the program as this tag says, with a
+    /// literal compared exactly (an `f64` by its bits).
+    fn holds(&self, value: &crate::ast::Value) -> bool {
+        use crate::ast::Value;
+        match (self, value) {
+            (OperandTag::Literal(Value::U64(a)), Value::U64(b)) => a == b,
+            (OperandTag::Literal(Value::F64(a)), Value::F64(b)) => a.to_bits() == b.to_bits(),
+            (OperandTag::Literal(Value::Str(a)), Value::Str(b)) => a == b,
+            (OperandTag::Literal(_), _) => false,
+            (OperandTag::Extern(ty), value) => extern_type(value) == *ty,
+        }
+    }
+}
+
+/// The type an operand's `extern` declares: the value's own.
+fn extern_type(value: &crate::ast::Value) -> crate::ast::PortType {
+    value.port_type().unwrap_or(crate::ast::PortType::Dyn)
+}
+
+/// The operands of an expression that stand in its program as literals.
+#[derive(Clone)]
+enum LiteralOperands {
+    /// Every operand that has a literal ([`OperandForm::Literal`]).
+    All,
+    /// Those that stand where a literal and a wire differ
+    /// ([`OperandForm::Extern`]).
+    Read(std::sync::Arc<crate::dsl::call::LiteralReads>),
+}
+
+impl LiteralOperands {
+    /// Whether the operand `name`, of `value`, is the literal of its
+    /// value: it has one ([`operand_literal`]), and this takes every one,
+    /// or a constant parameter reads it, or it is a `u64` negated where
+    /// it stands.
+    fn literal(&self, name: &str, value: &crate::ast::Value) -> bool {
+        use crate::ast::Value;
+        let has_literal = matches!(value, Value::U64(_) | Value::F64(_) | Value::Str(_));
+        has_literal
+            && match self {
+                LiteralOperands::All => true,
+                LiteralOperands::Read(read) => {
+                    read.constant.iter().any(|n| n == name)
+                        || (matches!(value, Value::U64(_))
+                            && read.negated.iter().any(|n| n == name))
+                }
+            }
+    }
+}
+
+/// An evaluator's state of one expression text: which of its operands
+/// are literals, and each program of it the evaluator has built, by
+/// how each operand stands in it.
+struct TextLocal {
+    /// The operands written as literals.
+    literals: LiteralOperands,
+    /// Each program, with how each operand stands in it.
+    programs: Vec<(Box<[OperandTag]>, BoundLocal)>,
+}
+
+/// How many programs of one text an evaluator keeps: an operand a
+/// constant parameter reads makes a program per value, and past this
+/// many the evaluator drops them and starts again.
+const BOUND_PROGRAMS_CAP: usize = 64;
+
 /// The kernels an evaluator of bound expressions keeps between
 /// evaluations ([`eval_bound_expr_for`]): one over each program with
 /// `extern` operands it has evaluated, and the folded value of each
@@ -1317,42 +1435,86 @@ enum BoundLocal {
 /// predicate holds one
 /// ([`CompiledPredicate`](crate::iteration::comprehension::predicate::CompiledPredicate)).
 ///
+/// [`BoundKernels::new`] writes a `u64`, an `f64` and a string operand
+/// as the literal of its value, which a host's evaluation of a constant
+/// expression and the build's evaluation of a source over constants
+/// take: a value a node refuses is refused when the program is built. A
+/// comprehension evaluated per cycle writes every operand as an
+/// `extern` of its type instead (`BoundKernels::per_cycle`), so an
+/// operand that moves every cycle builds its program once.
+///
 /// Its kernels are its own: a clone starts with none, and two threads
 /// evaluating through one share it, each taking a kernel out while it
 /// evaluates. Bounded as the process's caches are.
 #[derive(Default)]
 pub struct BoundKernels {
-    table: std::sync::Mutex<std::collections::HashMap<String, BoundLocal>>,
+    form: OperandForm,
+    table: std::sync::Mutex<std::collections::HashMap<String, TextLocal>>,
 }
 
 impl BoundKernels {
-    /// No kernel yet.
+    /// No kernel yet; each `u64`, `f64` and string operand the literal
+    /// of its value.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// No kernel yet; each operand an `extern` of its type, but one a
+    /// constant parameter of a node reads, which is the literal of its
+    /// value: the kernels of a comprehension evaluated per cycle.
+    pub(crate) fn per_cycle() -> Self {
+        BoundKernels {
+            form: OperandForm::Extern,
+            table: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The kernels a source that reads `form`'s evaluation takes: a
+    /// fresh set of this one's form.
+    pub(crate) fn fresh(&self) -> Self {
+        BoundKernels {
+            form: self.form,
+            table: std::sync::Mutex::default(),
+        }
     }
 }
 
 impl Clone for BoundKernels {
-    /// A clone keeps no kernel of the original's: each evaluator's
-    /// kernels are its own.
+    /// A clone keeps no kernel of the original's, and writes its
+    /// operands as the original does: each evaluator's kernels are its
+    /// own.
     fn clone(&self) -> Self {
-        Self::default()
+        self.fresh()
     }
 }
 
 impl std::fmt::Debug for BoundKernels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let held = self.table.lock().map(|t| t.len()).unwrap_or(0);
-        f.debug_struct("BoundKernels").field("held", &held).finish()
+        f.debug_struct("BoundKernels")
+            .field("form", &self.form)
+            .field("held", &held)
+            .finish()
     }
 }
 
 /// Cache of [`eval_bound_expr_for`]: keyed by the expression's text and
-/// each operand's value where it may be a literal, exactly (an `f64` by
-/// its bits), or its type where it is an `extern`. Bounded as
-/// [`CONST_EXPR_CACHE`] is.
+/// how each operand stands in its program, a literal by its value,
+/// exactly (an `f64` by its bits), or an `extern` by its type. Bounded
+/// as [`CONST_EXPR_CACHE`] is.
 static BOUND_EXPR_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, BoundEntry>>,
+> = std::sync::OnceLock::new();
+
+/// Cache of the operands of an expression that stand where a literal
+/// and a wire differ ([`literal_reads`](crate::dsl::call::literal_reads)),
+/// keyed by the expression's text and its operands' names: an evaluator
+/// that starts with no kernel reads them here rather than parsing the
+/// text again. Bounded as [`CONST_EXPR_CACHE`] is.
+static BOUND_LITERALS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<crate::dsl::call::LiteralReads>>,
+    >,
 > = std::sync::OnceLock::new();
 
 /// Evaluate an expression whose whole operands are bound to values
@@ -1362,71 +1524,99 @@ static BOUND_EXPR_CACHE: std::sync::OnceLock<
 ///
 /// No value is written into the expression's text, so each reaches the
 /// expression as it is (comprehension_forms.md §3.1.5). The expression
-/// is parsed as the program `out := <text>`, and each operand's name in
-/// it is replaced, in the parsed program, by the literal that is
-/// exactly its value where it stands, or, where none is, declared an
-/// `extern` of the value's type and written before the program is
-/// evaluated (`operand_literal`). So an infinity, a NaN, `-0.0`, a
-/// string holding quotes or braces, a `bool`, an `i64`, JSON, a vector
-/// and bytes each reach a call as themselves. A literal operand's value
-/// is known when the program is built, so a `u64`, an `f64` and a
-/// string stand in a constant parameter (`regex_match(s, {pattern})`);
-/// an `extern` operand's is not, and a constant parameter refuses it as
-/// it refuses any value not known then.
+/// is parsed as the program `out := <text>`, and each operand is either
+/// an `extern` of the value's type, written before the program is
+/// evaluated, or the literal that is exactly its value where it stands,
+/// replacing the operand's name in the parsed program. So an infinity,
+/// a NaN, `-0.0`, a string holding quotes or braces, a `bool`, an
+/// `i64`, JSON, a vector and bytes each reach a call as themselves.
+///
+/// Which operands are literals is `kernels`' form ([`BoundKernels`]):
+///
+/// - [`BoundKernels::new`]: each `u64`, `f64` and string operand.
+///   Its value is known when the program is built, so it stands in a
+///   constant parameter (`regex_match(s, {pattern})`), and a value a
+///   node refuses there, or that the build folds and refuses (`10 /
+///   {n}` with `n` 0), is refused when the program is built. A program
+///   is built for each value.
+/// - the kernels of a comprehension a program evaluates while it runs
+///   (`BoundKernels::per_cycle`): only an operand a constant parameter
+///   of a node reads (`regex_match(s, {pattern})`, `clamp(x, {lo},
+///   10)`), read from the nodes' signatures, and a `u64` negated where
+///   it stands (`-{n}`), whose literal is the `i64` its negation is.
+///   Every other operand is an `extern` of its type, as a wire of that
+///   type is in a binding: the program is built once whatever the
+///   values, and a value reaches its nodes at run time, where each
+///   node's own run-time rule applies (a division by a 0 written there
+///   answers None), and a node that fails on it fails this evaluation
+///   with [`EmbeddingError::RunValue`].
 ///
 /// An expression with no operand is [`eval_const_expr_for`]. A program
-/// is built once per process for each text and operand values (each
-/// `extern` by its type), and the result of one with only literal
-/// operands is kept, as [`eval_const_expr_for`] keeps it. `kernels`
-/// holds the evaluator's own kernel over each program with `extern`
-/// operands ([`BoundKernels`]), so a later evaluation writes each
-/// `extern` operand (a write, whatever the value it replaces) and pulls
-/// the result, and builds nothing.
+/// is built once per process for each text and the values of its
+/// literal operands (each `extern` by its type), and the result of one
+/// with only literal operands is kept, as [`eval_const_expr_for`] keeps
+/// it. `kernels` holds the evaluator's own kernel over each program with
+/// `extern` operands, so a later evaluation writes each `extern` operand
+/// (a write, whatever the value it replaces) and pulls the result, and
+/// builds nothing.
 pub fn eval_bound_expr_for(
     bound: &crate::kernel::interp::BoundOperands,
     ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
     kernels: &BoundKernels,
 ) -> Result<crate::ast::Value, EmbeddingError> {
     use crate::ast::Value;
-    use std::fmt::Write as _;
     if bound.operands.is_empty() {
         return eval_const_expr_for(&bound.text, ledger);
     }
-    // Each operand's name is in the text, in order, so its tag follows
-    // the text in the same order.
-    let mut key = String::with_capacity(bound.text.len() + 24 * bound.operands.len());
-    key.push_str(&bound.text);
-    for (_, value) in &bound.operands {
-        key.push('\0');
-        let _ = match value {
-            Value::U64(n) => write!(key, "u{n}"),
-            Value::F64(x) => write!(key, "f{:016x}", x.to_bits()),
-            Value::Str(s) => write!(key, "s{}:{s}", s.len()),
-            other => write!(key, "x{}", other.type_name()),
+    // The evaluator's own program for the operands' values. A kernel is
+    // taken out while it evaluates, so a panic drops it rather than
+    // keeping a kernel in an unknown state, another thread evaluating
+    // the same expression builds its own, and a node that evaluates
+    // another expression finds the table free. It is taken out of its
+    // entry, which stays, so putting it back neither inserts nor
+    // rehashes.
+    let found = kernels.table.lock().ok().map(|mut table| {
+        let Some(text) = table.get_mut(bound.text.as_str()) else {
+            return Found::Miss(None);
         };
-    }
-    // The evaluator's own entry. A kernel is taken out while it
-    // evaluates, so a panic drops it rather than keeping a kernel in an
-    // unknown state, another thread evaluating the same expression
-    // builds its own, and a node that evaluates another expression
-    // finds the table free. It is taken out of its entry, which stays,
-    // so putting it back neither inserts nor rehashes.
-    let local = kernels
-        .table
-        .lock()
-        .ok()
-        .and_then(|mut table| match table.get_mut(&key) {
-            Some(BoundLocal::Folded(value)) => Some(Ok(value.clone())),
-            Some(entry @ BoundLocal::Kernel { .. }) => {
-                Some(Err(std::mem::replace(entry, BoundLocal::Taken)))
-            }
-            Some(BoundLocal::Taken) | None => None,
+        let held = text.programs.iter_mut().enumerate().find(|(_, (tags, _))| {
+            tags.len() == bound.operands.len()
+                && tags
+                    .iter()
+                    .zip(&bound.operands)
+                    .all(|(tag, (_, value))| tag.holds(value))
         });
-    let local = match local {
-        Some(Ok(value)) => return Ok(value),
-        Some(Err(local)) => Some(local),
-        None => None,
+        match held {
+            Some((_, (_, BoundLocal::Folded(value)))) => Found::Value(value.clone()),
+            Some((at, (_, entry @ BoundLocal::Kernel { .. }))) => {
+                Found::Kernel(std::mem::replace(entry, BoundLocal::Taken), at)
+            }
+            Some((_, (_, BoundLocal::Taken))) | None => Found::Miss(Some(text.literals.clone())),
+        }
+    });
+    // A miss reads which operands are literals, and how each stands in
+    // the program it builds; a kept kernel needs neither.
+    let (local, at, missed) = match found {
+        Some(Found::Value(value)) => return Ok(value),
+        Some(Found::Kernel(local, at)) => (Some(local), Some(at), None),
+        Some(Found::Miss(literals)) => (None, None, Some(literals)),
+        None => (None, None, Some(None)),
     };
+    let missed = missed.map(|literals| {
+        let literals = literals.unwrap_or_else(|| literal_operands(bound, kernels.form));
+        let tags: Box<[OperandTag]> = bound
+            .operands
+            .iter()
+            .map(|(name, value)| {
+                if literals.literal(name, value) {
+                    OperandTag::Literal(value.clone())
+                } else {
+                    OperandTag::Extern(extern_type(value))
+                }
+            })
+            .collect();
+        (literals, tags)
+    });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<(Value, BoundLocal), EmbeddingError> {
             let (mut kernel, externs) = match local {
@@ -1434,7 +1624,11 @@ pub fn eval_bound_expr_for(
                 Some(BoundLocal::Folded(_) | BoundLocal::Taken) => {
                     unreachable!("a folded value is returned above, and no taken entry is taken")
                 }
-                None => match bound_entry(&key, bound, ledger)? {
+                None => match bound_entry(
+                    bound,
+                    missed.as_ref().map_or(&[][..], |(_, tags)| tags),
+                    ledger,
+                )? {
                     BoundEntry::Folded(value) => {
                         return Ok((value.clone(), BoundLocal::Folded(value)));
                     }
@@ -1470,54 +1664,184 @@ pub fn eval_bound_expr_for(
     match result {
         Ok(Ok((value, local))) => {
             if let Ok(mut table) = kernels.table.lock() {
-                match table.get_mut(&key) {
-                    Some(entry) => *entry = local,
-                    None => {
-                        if table.len() >= CONST_EXPR_CACHE_CAP {
-                            table.clear();
-                        }
-                        table.insert(key, local);
+                match (at, missed) {
+                    (_, Some((literals, tags))) => {
+                        keep_local(&mut table, bound, literals, tags, local);
                     }
+                    // Back in the entry it was taken from, which stays
+                    // unless the table was cleared since.
+                    (Some(at), None) => {
+                        if let Some((_, entry @ BoundLocal::Taken)) = table
+                            .get_mut(bound.text.as_str())
+                            .and_then(|text| text.programs.get_mut(at))
+                        {
+                            *entry = local;
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
             Ok(value)
         }
         Ok(Err(e)) => Err(e),
-        Err(payload) => Err(EmbeddingError::NodeEvalPanic {
-            node_name: "(unknown)".to_string(),
-            message: panic_payload_message(&payload),
-            source: bound.text.clone(),
+        // A node failed while the program ran. Over `extern` operands
+        // that is the value of this evaluation's operands, which another
+        // may not share.
+        Err(payload) => Err(match kernels.form {
+            OperandForm::Extern => EmbeddingError::RunValue {
+                source: bound.text.clone(),
+                message: panic_payload_message(&payload),
+            },
+            OperandForm::Literal => EmbeddingError::NodeEvalPanic {
+                node_name: "(unknown)".to_string(),
+                message: panic_payload_message(&payload),
+                source: bound.text.clone(),
+            },
         }),
     }
 }
 
-/// The process's [`BoundEntry`] for `key`, built and kept when it has
-/// none.
-fn bound_entry(
-    key: &str,
+/// What an evaluator's table holds for an expression and its operands'
+/// values ([`eval_bound_expr_for`]).
+enum Found {
+    /// The folded value.
+    Value(crate::ast::Value),
+    /// The kernel, taken out of the program at this position.
+    Kernel(BoundLocal, usize),
+    /// No program, and which operands are literals where the table holds
+    /// the text.
+    Miss(Option<LiteralOperands>),
+}
+
+/// Keep `local`, the evaluator's program of `bound`'s text whose
+/// operands stand as `tags`, in its table: in the entry it was taken
+/// from, or as a new one.
+fn keep_local(
+    table: &mut std::collections::HashMap<String, TextLocal>,
     bound: &crate::kernel::interp::BoundOperands,
-    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
-) -> Result<BoundEntry, EmbeddingError> {
-    let cache =
-        BOUND_EXPR_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Some(entry) = cache.lock().ok().and_then(|map| map.get(key).cloned()) {
-        return Ok(entry);
+    literals: LiteralOperands,
+    tags: Box<[OperandTag]>,
+    local: BoundLocal,
+) {
+    let text = match table.get_mut(bound.text.as_str()) {
+        Some(text) => text,
+        None => {
+            if table.len() >= CONST_EXPR_CACHE_CAP {
+                table.clear();
+            }
+            table.entry(bound.text.clone()).or_insert(TextLocal {
+                literals,
+                programs: Vec::new(),
+            })
+        }
+    };
+    let same = |held: &[OperandTag]| {
+        held.len() == tags.len()
+            && held
+                .iter()
+                .zip(&bound.operands)
+                .all(|(tag, (_, value))| tag.holds(value))
+    };
+    match text.programs.iter_mut().find(|(held, _)| same(held)) {
+        Some((_, entry)) => *entry = local,
+        None => {
+            if text.programs.len() >= BOUND_PROGRAMS_CAP {
+                text.programs.clear();
+            }
+            text.programs.push((tags, local));
+        }
     }
-    let entry = build_bound_expr(bound, ledger)?;
+}
+
+/// The operands of `bound` that stand in its program as literals in
+/// `form`: in [`OperandForm::Extern`], those that stand where a literal
+/// and a wire differ, read from the parsed expression once per process
+/// for each text and operand names ([`BOUND_LITERALS_CACHE`]). A text
+/// that does not parse has none; its build refuses it.
+fn literal_operands(
+    bound: &crate::kernel::interp::BoundOperands,
+    form: OperandForm,
+) -> LiteralOperands {
+    if form == OperandForm::Literal {
+        return LiteralOperands::All;
+    }
+    let mut key = bound.text.clone();
+    for (name, _) in &bound.operands {
+        key.push('\0');
+        key.push_str(name);
+    }
+    let cache = BOUND_LITERALS_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(read) = cache.lock().ok().and_then(|map| map.get(&key).cloned()) {
+        return LiteralOperands::Read(read);
+    }
+    let names: Vec<&str> = bound.operands.iter().map(|(n, _)| n.as_str()).collect();
+    let read = std::sync::Arc::new(
+        parse_polydat(&format!("\nout := {}", bound.text))
+            .ok()
+            .and_then(|ast| {
+                ast.statements.iter().find_map(|statement| match statement {
+                    Statement::Binding(binding) => {
+                        Some(crate::dsl::call::literal_reads(&binding.value, &names))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_default(),
+    );
     if let Ok(mut map) = cache.lock() {
         if map.len() >= CONST_EXPR_CACHE_CAP {
             map.clear();
         }
-        map.insert(key.to_string(), entry.clone());
+        map.insert(key, read.clone());
+    }
+    LiteralOperands::Read(read)
+}
+
+/// The process's [`BoundEntry`] for `bound` with its operands standing
+/// as `tags`, built and kept when it has none.
+fn bound_entry(
+    bound: &crate::kernel::interp::BoundOperands,
+    tags: &[OperandTag],
+    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+) -> Result<BoundEntry, EmbeddingError> {
+    use crate::ast::Value;
+    use std::fmt::Write as _;
+    // Each operand's name is in the text, in order, so its tag follows
+    // the text in the same order.
+    let mut key = String::with_capacity(bound.text.len() + 24 * tags.len());
+    key.push_str(&bound.text);
+    for tag in tags {
+        key.push('\0');
+        let _ = match tag {
+            OperandTag::Literal(Value::U64(n)) => write!(key, "u{n}"),
+            OperandTag::Literal(Value::F64(x)) => write!(key, "f{:016x}", x.to_bits()),
+            OperandTag::Literal(Value::Str(s)) => write!(key, "s{}:{s}", s.len()),
+            OperandTag::Literal(other) => write!(key, "x{}", extern_type(other).to_keyword()),
+            OperandTag::Extern(ty) => write!(key, "x{}", ty.to_keyword()),
+        };
+    }
+    let cache =
+        BOUND_EXPR_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(entry) = cache.lock().ok().and_then(|map| map.get(&key).cloned()) {
+        return Ok(entry);
+    }
+    let entry = build_bound_expr(bound, tags, ledger)?;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= CONST_EXPR_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(key, entry.clone());
     }
     Ok(entry)
 }
 
-/// Build the program of [`eval_bound_expr_for`]: the literal operands
-/// substituted in the parsed program, and an `extern` declared for each
-/// other.
+/// Build the program of [`eval_bound_expr_for`]: each operand `tags`
+/// makes a literal substituted in the parsed program, and an `extern`
+/// declared for each other.
 fn build_bound_expr(
     bound: &crate::kernel::interp::BoundOperands,
+    tags: &[OperandTag],
     ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
 ) -> Result<BoundEntry, EmbeddingError> {
     let text = format!("\nout := {}", bound.text);
@@ -1525,7 +1849,9 @@ fn build_bound_expr(
     let operands: std::collections::HashMap<&str, &crate::ast::Value> = bound
         .operands
         .iter()
-        .map(|(n, v)| (n.as_str(), v))
+        .zip(tags)
+        .filter(|(_, tag)| matches!(tag, OperandTag::Literal(_)))
+        .map(|((n, v), _)| (n.as_str(), v))
         .collect();
     let mut replaced = HashSet::new();
     for statement in &mut ast.statements {
@@ -1541,11 +1867,7 @@ fn build_bound_expr(
         let (name, value) = &bound.operands[i];
         Statement::ExternPort(ExternPort {
             name: name.clone(),
-            typ: value
-                .port_type()
-                .unwrap_or(crate::ast::PortType::Dyn)
-                .to_keyword()
-                .to_string(),
+            typ: extern_type(value).to_keyword().to_string(),
             default: None,
             span: at,
         })

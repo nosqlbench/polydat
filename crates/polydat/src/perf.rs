@@ -5,8 +5,9 @@
 //!
 //! A suite is a set of groups, each a program and the engines to run it
 //! on, read from TOML or taken from the built-in suite (the engine
-//! ladder graph, a graph of conversions and a graph of folds over list
-//! sources). Every rung, one group on
+//! ladder graph, a graph of conversions, a graph of folds over list
+//! sources and a graph of folds over sources that move every cycle).
+//! Every rung, one group on
 //! one engine, runs through the surface a host uses: an `Assigner`
 //! bound to the cycle coordinate and the measured outputs on a
 //! `Box<dyn Kernel>`, putting the cycle and reading each output by its
@@ -320,16 +321,29 @@ k := __i64_to_u64(h)
 w := __u32_to_u64(a)
 ";
 
-/// A graph of folds over list sources: a list wire, a slice of it, and a
-/// tail of it as long as the cycle says, each folded with a starting
-/// value that moves every cycle, so each fold runs on every cycle. The
-/// ladder and the conversions hold no fold, so they cannot see what
-/// evaluating a fold's source costs per cycle.
+/// A graph of folds over list sources: a list wire and a slice of it,
+/// each folded with a starting value that moves every cycle, so each
+/// fold runs on every cycle. The ladder and the conversions hold no
+/// fold, so they cannot see what evaluating a fold's source costs per
+/// cycle.
 const FOLDS: &str = "input cycle: u64
 extern vals: vec_f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
 c := to_f64(cycle % 1000)
 whole := fold(for x in vals, f64_add(_, _), c)
 sliced := fold(for x in vals[1..4], f64_add(_, _), c)
+";
+
+/// A graph of folds whose source is an expression over a value that
+/// moves every cycle: a tail and a slice of a list wire as long as the
+/// cycle says, each folded with a starting value that moves every cycle.
+/// Each evaluation writes the cycle into the program of the source's
+/// expression and pulls; one that built the program again for each
+/// value it saw would cost some fifteen times as much.
+const MOVING_FOLDS: &str = "input cycle: u64
+extern vals: vec_f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
+c := to_f64(cycle % 1000)
+tail := fold(for x in vec_tail(vals, 3 + cycle % 2), f64_add(_, _), c)
+slice := fold(for x in vals[(cycle % 2)..4], f64_add(_, _), c)
 ";
 
 /// The suite that runs without `--config`.
@@ -369,6 +383,16 @@ fn builtin_suite() -> Suite {
                 source: Some(FOLDS.into()),
                 engines: default_engines(),
                 outputs: ["whole", "sliced"].map(String::from).to_vec(),
+                inputs: BTreeMap::new(),
+                cycle: default_cycle(),
+            },
+            Group {
+                name: "moving_folds".into(),
+                program: None,
+                generate: None,
+                source: Some(MOVING_FOLDS.into()),
+                engines: default_engines(),
+                outputs: ["tail", "slice"].map(String::from).to_vec(),
                 inputs: BTreeMap::new(),
                 cycle: default_cycle(),
             },
@@ -1193,7 +1217,7 @@ mod tests {
     fn the_builtin_suite_round_trips_through_toml() {
         let text = toml::to_string_pretty(&builtin_suite()).unwrap();
         let back: Suite = toml::from_str(&text).unwrap();
-        assert_eq!(back.groups.len(), 3);
+        assert_eq!(back.groups.len(), 4);
         assert_eq!(back.groups[0].name, "ladder");
         assert_eq!(back.groups[0].inputs.len(), 2);
         assert_eq!(back.settings.rounds, default_rounds());

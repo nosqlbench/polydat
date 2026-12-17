@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::SlotShape;
 use crate::ast::{PortType, Value, ValueRef};
-use crate::iteration::comprehension::runtime::{IndexedTuples, RuntimeTuple, evaluate_indexed};
+use crate::iteration::comprehension::runtime::{
+    IndexedTuples, RuntimeTuple, evaluate_indexed, evaluate_indexed_per_cycle,
+};
 use crate::iteration::comprehension::{Mode, StreamerValue, Validated, validate};
 use crate::kernel::interp::Layered;
 use crate::kernel::{Kernel, KernelProgram, PolydatKernel, PolydatProgram};
@@ -792,7 +794,7 @@ impl TileProgram {
                                 .collect();
                             let scope = Layered::new(&values, &*self.canonicals[*child_idx]);
                             Projection::Indexed(
-                                evaluate_indexed(comprehension, &scope).unwrap_or_else(|e| {
+                                evaluate_indexed_per_cycle(comprehension, &scope).unwrap_or_else(|e| {
                                     panic!(
                                         "tile '{}': projection `for {text}` failed at render: {e}",
                                         self.spec.name
