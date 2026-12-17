@@ -336,8 +336,9 @@ ladder, a graph of conversions, a graph of folds over a list wire
 and a slice of it, a graph of folds over a tail and a slice of it
 as long as the cycle says, and a graph of folds over a list wire
 filtered by a `where` predicate, one reading the element alone and one
-the element and a value that moves every cycle, each on all four
-engines), and fails when
+the element and a value that moves every cycle, and a graph that reads
+one and three of the kernel's own `shared` registers beside the cycle,
+each on all four engines), and fails when
 a rung's instructions per cycle rise more than 0.15% above this host's
 baseline in `xtask/perf_guard_baseline.json`, naming each rung that rose.
 The counts repeat exactly, so the tolerance only absorbs an instruction
@@ -415,6 +416,43 @@ parsed on each evaluation: `vals where {x} > 2.0` costs 19,600, 17,200,
 16,900 and 16,700, where it cost 24,100, 21,600, 21,100 and 20,900,
 about 600 instructions a tuple over the fold with no predicate. The
 `predicate_folds` group of the drift guard holds the first two rows.
+
+### What a read of a `shared` cell costs
+
+Sharing a stream across kernels made every read of a `shared` cell's
+value check whether the cell was a stream's slot with a contribution
+waiting: one more load and branch on the interpreter's read of a
+cell-bound input, and on the compiled engines' refresh of a cell whose
+revision moved. The check now rides in the comparison of the slot's type
+that the read makes anyway (cross_fiber_invalidation.md §5a), so a read
+of a cell with nothing waiting runs no more than it did before streams
+were shared. Measured in instructions per cycle on the interpreter, the
+closure tier, native and pure native, with no stream in the program,
+before streams were shared (`64aa31b`), with the check (`8a25633`), and
+now:
+
+| Each cycle | Before | With the check | Now |
+|---|---|---|---|
+| A child reads its parent's register | 853, 697, 730, 569 | 858, 692, 723, 569 | 842, 692, 724, 575 |
+| The same, the parent writing it each cycle | 1206, 1966, 1953, 1701 | 1212, 1958, 1948, 1703 | 1196, 1936, 1924, 1686 |
+| A kernel reads one of its own registers | 883, 766, 735, 638 | 887, 761, 734, 639 | 872, 760, 733, 643 |
+| A fork reads three of its scope's registers | 1274, 879, 820, 660 | 1280, 874, 819, 661 | 1263, 874, 818, 665 |
+| The same, the scope writing one each cycle | 2809, 2241, 2120, 1803 | 2819, 2233, 2118, 1806 | 2776, 2209, 2096, 1788 |
+
+These were measured by a host program pulling each output by name. A
+compiled kernel's cycle with no cell moved reads no cell's value, only
+its revision, which nothing here changed; the four or five more on pure
+native's rows with no write are on that path, and came with an unrelated
+change to the stream code's layout, so they are the measuring program's
+build, not a cell read: the drift guard's `shared` group, which
+pulls by position, counts 1366, 930, 841, 653 before streams were
+shared, 1374, 924, 841, 653 with the check, and 1341, 924, 841, 653
+now. It holds a kernel reading one and three of its own registers every
+cycle; a group is one program, so the reads across kernels are measured
+by hand. A program whose `shared` stream is read every cycle fell too,
+from 1373, 881, 813, 667 to 1351, 881, 813, 672 (the same pure native
+lookup), and one written by a commit each cycle from 8412, 8045, 7776,
+7436 to 8390, 7938, 7669, 7334.
 
 ### The cone spectrum, 2026-09-24
 

@@ -10,8 +10,8 @@
 //! just more slowly. The guard measures what that would move, the
 //! user-space instructions per cycle of `polydat perf`'s built-in suite
 //! (the engine ladder, the conversions, the folds over list sources,
-//! the folds over sources that move every cycle and the folds that filter
-//! with a `where` predicate,
+//! the folds over sources that move every cycle, the folds that filter
+//! with a `where` predicate and the reads of `shared` registers,
 //! on every engine), and fails
 //! when one rises above the baseline recorded in [`BASELINE`] by more
 //! than [`TOLERANCE_PERCENT`].

@@ -1243,10 +1243,13 @@ another kernel holds.
 #### 3.11.3 Where a contribution is applied, exactly once
 
 1. **The publish moves a writer's outbox onto the cell's inbox**, under
-   the cell's lock, and sets the cell's pending flag. It runs no code.
+   the cell's lock. It runs no code. A publish that no commit applies
+   at once, a drop's or a commit's passed on past the node of a dropped
+   kernel, marks every slot cell of the stream as holding a contribution
+   waiting (`SharedCell::mark_pending`).
    A drop's publish also moves the revision and the intent bit of every
-   slot cell of the stream (`SharedCell::touch`), so every reader's next
-   check sees them moved.
+   slot cell (`SharedCell::touch`), so every reader's next check sees
+   them moved and its read finds the mark.
 2. **The inbox is applied to the cell's state, in inbox order, by the
    first of these to take the lock:**
    - the publishing writer's `commit_write_throughs`, right after its
@@ -1254,10 +1257,14 @@ another kernel holds.
    - the declaring kernel's next write, which applies the inbox before
      its own;
    - any kernel's read of a slot cell of the stream that finds the
-     pending flag set (`SharedCell::settle`): on the compiled engines
-     the refresh a moved revision makes (`refresh_cells`), on the
+     cell marked (`SharedCell::settle`): on the compiled engines the
+     refresh a moved revision makes (`refresh_cells`), on the
      interpreter the read of a cell-bound input (`read_input`), each
-     before the cell's value is taken.
+     before the cell's value is taken. The mark is in the key the read
+     compares with the slot's type anyway
+     ([cross_fiber_invalidation.md](cross_fiber_invalidation.md) §5a),
+     so a read of a cell with nothing waiting costs what it costs in a
+     program with no stream.
 
    Each contribution runs once, as **one write through the owning
    scope's cascade**, on the engine of the kernel that made the cell.
@@ -2167,7 +2174,8 @@ on their own.
      it.
    - Make a read of a slot cell (`SharedCell::settle`, on the compiled
      engines' refresh and the interpreter's read of a cell-bound input)
-     apply a pending inbox, and the declaring kernel's every write too.
+     apply a marked inbox, and the declaring kernel's every write apply
+     the inbox too.
    - The owner's end; `NotOwner` for any other kernel's end or close.
    - `release_child`: the `Weak` handle in `ChildEntry` and the publish.
    - Tests: §8.2 "Shared and distributed streams", on threads.

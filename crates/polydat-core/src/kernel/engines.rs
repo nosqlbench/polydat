@@ -6,7 +6,7 @@
 //! adds ProvScanState, the provenance-scan alternative the dependent
 //! lists are measured against.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::WireSource;
@@ -128,6 +128,20 @@ pub(crate) struct SharedCellInner {
     /// cell publishes (carried_folds.md §3.11): set once, when the
     /// stream cell is made, and read by [`SharedCell::settle`].
     stream: std::sync::OnceLock<crate::kernel::stream::StreamLink>,
+    /// What a read of the value compares before it takes it: `ty`'s
+    /// discriminant ([`type_key`]), with [`PENDING`] set while a
+    /// contribution published to the stream whose slot the cell is
+    /// waits in that stream's inbox.
+    ///
+    /// A slot's read compares the slot's type with it, a comparison it
+    /// makes anyway to decide whether the value is held as the slot's
+    /// type: equal, the value is taken as it stands, so a read of a cell
+    /// with nothing waiting, a stream's slot or not, runs no more than a
+    /// read in a program with no stream; a cell with a contribution
+    /// waiting fails the comparison and settles the stream first
+    /// (cross_fiber_invalidation.md §5a). Set and cleared only under the
+    /// stream's lock ([`SharedCell::mark_pending`]).
+    read_key: AtomicU8,
     /// The type a slot bound to the cell writes it by: `Some(ty)` for a
     /// register, `None` for a broadcast cell, which no slot writes.
     /// Decided from `role` when the cell is made, so a slot's write
@@ -141,6 +155,18 @@ pub(crate) struct SharedCellInner {
     /// is decided under the value's lock, with the revision
     /// ([`Self::is_seeded`]).
     born_seeded: bool,
+}
+
+/// The bit of a cell's read key (`SharedCellInner::read_key`) that says
+/// a contribution waits in the inbox of the `shared` stream whose slot
+/// the cell is: above every [`type_key`].
+const PENDING: u8 = 0x80;
+
+/// A type as a cell's read key holds it, and as a slot's read compares
+/// it: the discriminant, below [`PENDING`].
+#[inline(always)]
+const fn type_key(ty: PortType) -> u8 {
+    ty as u8
 }
 
 /// What a cell is for, fixed when it is made: whether a slot bound to it
@@ -285,6 +311,10 @@ impl SharedCell {
             "a {ty} cell made holding a {} value it does not admit",
             initial.type_name()
         );
+        debug_assert!(
+            type_key(ty) < PENDING,
+            "a {ty} cell's read key would hold the pending bit"
+        );
         let writes = match role {
             CellRole::Register => Some(ty),
             CellRole::Broadcast => None,
@@ -299,12 +329,93 @@ impl SharedCell {
             writes,
             born_seeded,
             stream: std::sync::OnceLock::new(),
+            read_key: AtomicU8::new(type_key(ty)),
         }))
     }
 
     /// Link the cell to the `shared` stream whose slot it is, once.
     pub(crate) fn link_stream(&self, link: crate::kernel::stream::StreamLink) {
         let _ = self.0.stream.set(link);
+    }
+
+    /// Mark, or clear, a contribution waiting in the inbox of the
+    /// stream whose slot the cell is ([`PENDING`]). Called only under
+    /// that stream's lock: set by a writer's publish, before a drop
+    /// moves the cell's revision ([`Self::touch`]), so a reader that
+    /// finds the revision moved finds the mark; cleared when the inbox
+    /// is taken to be applied.
+    pub(crate) fn mark_pending(&self, waiting: bool) {
+        if waiting {
+            self.0.read_key.fetch_or(PENDING, Ordering::Release);
+        } else {
+            self.0.read_key.fetch_and(!PENDING, Ordering::Release);
+        }
+    }
+
+    /// The key a read of the value compares before it takes it
+    /// ([`type_key`] of the cell's type, with [`PENDING`] while a
+    /// contribution waits). A reader that finds the mark clear reads
+    /// the cell as it stands, as one that loads it a moment before the
+    /// publish would.
+    #[inline(always)]
+    fn read_key(&self) -> u8 {
+        self.0.read_key.load(Ordering::Acquire)
+    }
+
+    /// The value, for a reader that loaded `revision` and found it moved
+    /// from the one it holds: [`Self::snapshot`] at that revision. The
+    /// value is read after the revision was loaded, so it is at least as
+    /// new as the revision says, as `snapshot`'s is; with a contribution
+    /// waiting in the inbox of the stream whose slot the cell is, the
+    /// stream is settled first and the revision loaded again. What a
+    /// compiled kernel's refresh of its cell-bound slots takes, which
+    /// loads the revision to compare it.
+    #[inline]
+    pub(crate) fn snapshot_moved(&self, revision: u64) -> CellSnapshot {
+        if self.read_key() & PENDING != 0 {
+            return self.snapshot();
+        }
+        let value = self.0.value.lock().unwrap().clone();
+        CellSnapshot { value, revision }
+    }
+
+    /// The value as a slot of type `slot` reads it: held as the slot's
+    /// type where it differs from the cell's ([`held_as`]), after
+    /// [`Self::settle`] when a contribution waits. The interpreter's
+    /// read of a cell-bound input.
+    ///
+    /// The one comparison of the slot's type with the read key decides
+    /// both: equal, the cell is of the slot's type and nothing waits,
+    /// and the value is taken as it stands, with no more work than a
+    /// program with no stream ever did.
+    #[inline(always)]
+    pub(crate) fn read_as(&self, slot: Option<PortType>) -> Value {
+        let key = self.read_key();
+        match slot {
+            Some(ty) if type_key(ty) == key => self.0.value.lock().unwrap().clone(),
+            _ if key & PENDING != 0 => self.read_settled(slot),
+            Some(ty) => held_as(self.0.value.lock().unwrap().clone(), ty),
+            None => self.0.value.lock().unwrap().clone(),
+        }
+    }
+
+    /// [`Self::read_as`] with a contribution waiting: settle, then read.
+    #[cold]
+    #[inline(never)]
+    fn read_settled(&self, slot: Option<PortType>) -> Value {
+        self.settle();
+        let value = self.0.value.lock().unwrap().clone();
+        match slot {
+            Some(ty) if ty != self.0.ty => held_as(value, ty),
+            _ => value,
+        }
+    }
+
+    /// [`Self::is_seeded`] for a reader that holds a revision it loaded,
+    /// `revision`, in place of loading it again.
+    #[inline]
+    pub(crate) fn is_seeded_at(&self, revision: u64) -> bool {
+        self.0.born_seeded || revision > 0
     }
 
     /// The `shared` stream this cell is a slot of, while a kernel holds
@@ -330,25 +441,23 @@ impl SharedCell {
             .fetch_or(1u64 << self.0.bit, Ordering::Release);
     }
 
-    /// Before a read of the cell's value: when the cell is a slot of a
-    /// `shared` stream with a contribution waiting in its inbox, apply
-    /// the inbox, once, under the stream's lock (carried_folds.md
-    /// §3.11.3). One load for any other cell, and one more for a
-    /// stream's slot with nothing waiting.
+    /// Before a read of the cell's value: when a contribution waits in
+    /// the inbox of the stream whose slot the cell is ([`PENDING`]),
+    /// apply the inbox, once, under the stream's
+    /// lock (carried_folds.md §3.11.3). One load of the read key, the
+    /// load every kernel's read of the cell makes to compare it.
     #[inline]
     pub(crate) fn settle(&self) {
-        if let Some(link) = self.0.stream.get()
-            && link.pending()
-        {
-            Self::settle_cold(link);
+        if self.read_key() & PENDING != 0 {
+            self.settle_cold();
         }
     }
 
-    /// [`Self::settle`] past its checks, out of line.
+    /// [`Self::settle`] past its check, out of line.
     #[cold]
     #[inline(never)]
-    fn settle_cold(link: &crate::kernel::stream::StreamLink) {
-        if let Some(cell) = link.cell() {
+    fn settle_cold(&self) {
+        if let Some(cell) = self.0.stream.get().and_then(|link| link.cell()) {
             let _ = cell.apply_pending();
         }
     }
@@ -1290,12 +1399,7 @@ impl EngineCore {
         idx: usize,
     ) -> Value {
         if let Some(cell) = shared_cells.get(idx).and_then(|c| c.as_ref()) {
-            cell.settle();
-            let value = cell.0.value.lock().unwrap().clone();
-            return match input_types.get(idx) {
-                Some(&slot) if slot != cell.port_type() => held_as(value, slot),
-                _ => value,
-            };
+            return cell.read_as(input_types.get(idx).copied());
         }
         inputs[idx].clone()
     }

@@ -322,6 +322,50 @@ fn a_writer_dropped_without_a_commit_is_applied_at_the_next_read() {
     }
 }
 
+/// What a dropped writer published is applied by the first read of a
+/// slot cell of the stream, whichever reads it, before it takes the
+/// value: a host's read of the cell (`SharedCell::snapshot`) or a fork's
+/// read of the stream. Each drop after an apply is marked again and
+/// applied by the next read, and a commit's contribution is applied by
+/// the commit (cross_fiber_invalidation.md §5a).
+#[test]
+fn the_first_read_of_a_stream_s_cell_applies_a_dropped_writer() {
+    for engine in engines() {
+        let scope = compile(SCOPE, engine);
+        let count = scope
+            .cells_in_scope()
+            .into_iter()
+            .find(|e| e.name == "__stream_count_xs")
+            .unwrap_or_else(|| panic!("{engine}: the count's cell"))
+            .cell;
+        let mut reader = scope.fork();
+        let mut n = 0u64;
+        for round in 0..4u64 {
+            let mut w = scope.fork();
+            let more = vec![1.0; round as usize + 1];
+            w.append("xs", f64s(&more)).unwrap();
+            n += more.len() as u64;
+            if round == 2 {
+                w.commit_write_throughs().unwrap();
+            }
+            drop(w);
+            reader.put_coordinates(&[round]);
+            if round % 2 == 0 {
+                assert_eq!(count.snapshot().value, Value::U64(n), "{engine}: {round}");
+                assert_eq!(reader.pull("n"), Value::U64(n), "{engine}: {round}");
+            } else {
+                assert_eq!(reader.pull("n"), Value::U64(n), "{engine}: {round}");
+                assert_eq!(count.snapshot().value, Value::U64(n), "{engine}: {round}");
+            }
+            assert_eq!(
+                reader.pull("total"),
+                Value::F64(n as f64),
+                "{engine}: {round}"
+            );
+        }
+    }
+}
+
 /// The declaring kernel ends the stream. A writer's commit after the end
 /// is refused, naming the stream, and its drop after the end discards
 /// what it held and counts it, for the declaring kernel to read

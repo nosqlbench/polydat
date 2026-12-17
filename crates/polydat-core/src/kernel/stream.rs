@@ -41,7 +41,6 @@
 //! [`Kernel::commit_write_throughs`]: crate::kernel::Kernel::commit_write_throughs
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::ast::{PortType, SliceArc, Value};
@@ -2852,6 +2851,10 @@ struct CellInner {
     consts: Option<HashMap<String, Value>>,
     /// Contributions published and not yet applied, in publish order.
     inbox: Vec<Contribution>,
+    /// The member cells are marked as holding a contribution waiting
+    /// ([`SharedCell::mark_pending`]): the inbox holds a contribution
+    /// published since it was last taken.
+    marked: bool,
     /// Per stream, the contributions applied, each one write.
     applied: Vec<u64>,
     /// Per stream, the contributions that failed when applied.
@@ -2876,12 +2879,11 @@ struct CellInner {
 pub(crate) struct StreamCell {
     defs: Arc<StreamDefs>,
     engine: crate::Engine,
-    /// Whether the inbox holds a contribution: read without the lock by
-    /// a member cell's read ([`SharedCell::settle`]), which applies the
-    /// inbox when it is set.
-    pending: Arc<AtomicBool>,
     streams: Vec<Option<StreamMembers>>,
     carries: Vec<Option<Vec<SharedCell>>>,
+    /// Every member cell of `streams` and `carries`, in one list: what a
+    /// drop's publish marks and touches and the inbox's take clears.
+    members: Vec<SharedCell>,
     inner: Mutex<CellInner>,
 }
 
@@ -2893,20 +2895,14 @@ impl std::fmt::Debug for StreamCell {
     }
 }
 
-/// How a member cell reaches its stream cell: the pending flag, read
-/// with no lock, and the cell itself, which no member cell keeps alive.
+/// How a member cell reaches its stream cell, which no member cell
+/// keeps alive. Whether a contribution waits is marked on each member
+/// cell itself ([`SharedCell::mark_pending`]), where its read looks.
 pub(crate) struct StreamLink {
-    pending: Arc<AtomicBool>,
     cell: Weak<StreamCell>,
 }
 
 impl StreamLink {
-    /// Whether a contribution waits in the inbox.
-    #[inline]
-    pub(crate) fn pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
-    }
-
     /// The stream cell, while any kernel holds it.
     pub(crate) fn cell(&self) -> Option<Arc<StreamCell>> {
         self.cell.upgrade()
@@ -2916,8 +2912,13 @@ impl StreamLink {
 /// What triggers a publish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
-    /// A commit, which reports a refusal.
+    /// A commit, which reports a refusal, and applies the inbox at once
+    /// where its publish reaches the scope's cell.
     Commit,
+    /// A commit's publish passed on past the node of a dropped kernel
+    /// (`DistNode::publish`): refused as a commit's is, and applied by
+    /// no commit, so the next read or write applies it, as a drop's.
+    Passed,
     /// A drop, or a release, which has nowhere to report one.
     Drop,
 }
@@ -2931,35 +2932,8 @@ impl StreamCell {
         streams: Vec<Option<StreamMembers>>,
         carries: Vec<Option<Vec<SharedCell>>>,
     ) -> Arc<Self> {
-        let pending = Arc::new(AtomicBool::new(false));
         let n = defs.streams.len();
-        let cell = Arc::new(StreamCell {
-            inner: Mutex::new(CellInner {
-                data: Data::new(&defs),
-                consts: None,
-                inbox: Vec::new(),
-                applied: vec![0; n],
-                failed: vec![0; n],
-                dropped: vec![0; n],
-            }),
-            defs,
-            engine,
-            pending: pending.clone(),
-            streams,
-            carries,
-        });
-        for member in cell.members() {
-            member.link_stream(StreamLink {
-                pending: pending.clone(),
-                cell: Arc::downgrade(&cell),
-            });
-        }
-        cell
-    }
-
-    /// Every member cell.
-    fn members(&self) -> impl Iterator<Item = &SharedCell> {
-        self.streams
+        let members = streams
             .iter()
             .flatten()
             .flat_map(|m| {
@@ -2968,7 +2942,36 @@ impl StreamCell {
                     .chain([&m.count, &m.ended])
                     .chain(m.dropped.as_ref())
             })
-            .chain(self.carries.iter().flatten().flatten())
+            .chain(carries.iter().flatten().flatten())
+            .cloned()
+            .collect();
+        let cell = Arc::new(StreamCell {
+            inner: Mutex::new(CellInner {
+                data: Data::new(&defs),
+                consts: None,
+                inbox: Vec::new(),
+                marked: false,
+                applied: vec![0; n],
+                failed: vec![0; n],
+                dropped: vec![0; n],
+            }),
+            defs,
+            engine,
+            streams,
+            carries,
+            members,
+        });
+        for member in cell.members() {
+            member.link_stream(StreamLink {
+                cell: Arc::downgrade(&cell),
+            });
+        }
+        cell
+    }
+
+    /// Every member cell.
+    fn members(&self) -> &[SharedCell] {
+        &self.members
     }
 
     /// The lock, recovered if a holder panicked: no holder leaves the
@@ -3036,7 +3039,11 @@ impl StreamCell {
             return Vec::new();
         }
         let inbox = std::mem::take(&mut inner.inbox);
-        self.pending.store(false, Ordering::Release);
+        if std::mem::take(&mut inner.marked) {
+            for member in self.members() {
+                member.mark_pending(false);
+            }
+        }
         let mut failures = Vec::new();
         for contribution in inbox {
             let s = contribution.stream;
@@ -3247,7 +3254,7 @@ impl StreamCell {
         let mut inner = self.lock();
         if inner.data.streams[s].ended {
             match trigger {
-                Trigger::Commit => {
+                Trigger::Commit | Trigger::Passed => {
                     let e = refused(&self.defs.streams[s].name, StreamRefusal::Ended);
                     return Err((e, body));
                 }
@@ -3261,7 +3268,16 @@ impl StreamCell {
             }
         }
         inner.inbox.push(Contribution { stream: s, body });
-        self.pending.store(true, Ordering::Release);
+        // What no commit applies at once (a drop's, which runs nothing,
+        // and a commit's passed on past a dropped kernel) is applied by
+        // the next read of a member: the members are marked under the
+        // lock, before a drop moves their revisions.
+        if trigger != Trigger::Commit && !inner.marked {
+            inner.marked = true;
+            for member in self.members() {
+                member.mark_pending(true);
+            }
+        }
         drop(inner);
         if trigger == Trigger::Drop {
             for member in self.members() {
@@ -3484,7 +3500,11 @@ impl DistNode {
                 return Ok(());
             }
         }
-        forward(&self.parent, &self.cell, self.stream, accs, trigger)
+        let passed = match trigger {
+            Trigger::Commit => Trigger::Passed,
+            other => other,
+        };
+        forward(&self.parent, &self.cell, self.stream, accs, passed)
     }
 
     /// Close the node, and answer what waited in it.

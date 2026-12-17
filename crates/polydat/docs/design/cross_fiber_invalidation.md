@@ -542,29 +542,46 @@ its revision and intent bit, read by every consumer through §5.1 and
   slot cell the write reached through §4's protocol, each a put
   whatever its value.
 - **A link from each slot cell to the stream cell.** Each slot cell
-  holds, set once when the stream cell is made, the stream cell's
-  pending flag and a `Weak` reference to it (`SharedCell::link_stream`).
-  The flag is set, under the stream's lock, when a contribution enters
-  the inbox, and cleared when the inbox is drained.
+  holds, set once when the stream cell is made, a `Weak` reference to
+  it (`SharedCell::link_stream`).
+- **A mark on each slot cell while a contribution waits.** Every cell
+  holds a read key: its type's discriminant, and a pending bit above
+  every discriminant. A publish that no commit applies at once (a
+  drop's, or a commit's passed on past the node of a dropped kernel)
+  sets the bit on every slot cell of the stream
+  (`SharedCell::mark_pending`), under the stream's lock, after it pushes
+  the contribution and before a drop moves the cells' revisions; the
+  take of the inbox to apply it clears the bits, under the same lock. A
+  commit that applies its own publish at once sets nothing, and a cell
+  that is no stream's slot never has the bit.
 - **A read of a slot cell's value settles the inbox first**
-  (`SharedCell::settle`): when the flag is set, the reader applies the
+  (`SharedCell::settle`): when the bit is set, the reader applies the
   inbox under the stream's lock, publishing the slot cells, before it
-  takes the value. On the compiled engines this is in `snapshot`, which
-  only the refresh of a cell whose revision moved calls; on the
-  interpreter it is in the read of a cell-bound input. The check is one
-  load of the cell's link and, for a stream's slot cell, one load of the
-  flag; the lock is taken only when the flag is set. A reader holds no
-  cell's value lock while it settles, so a settle never waits on a lock
-  its applier holds.
+  takes the value. The interpreter's read of a cell-bound input
+  compares the input's type with the read key, the comparison that
+  decides whether the value is held as the input's type: equal, the
+  cell is of the input's type and nothing waits, and the value is taken
+  as it stands; otherwise the bit decides whether to settle and the
+  types whether to convert. The compiled engines' refresh of a cell
+  whose revision moved (`SharedCell::snapshot_moved`) tests the bit and
+  takes the value at the revision it compared, settling and loading the
+  revision again only when the bit is set. A read of a cell with
+  nothing waiting, a stream's slot or not, thus runs what it ran before
+  streams were shared. A host's `snapshot` settles the same way. A
+  reader holds no cell's value lock while it settles, so a settle never
+  waits on a lock its applier holds.
 - **A drop's publish moves every slot cell** (`SharedCell::touch`): the
   revision is counted and the intent bit set with the value unchanged,
   so every consumer's next check finds the cells moved and its read
-  settles the inbox. A commit's publish needs no touch: the commit
-  applies the inbox at once, and the apply publishes the cells.
+  finds the mark and settles the inbox. A commit's publish needs no
+  touch: the commit applies the inbox at once, and the apply publishes
+  the cells.
 
-The memory ordering is §6's: the flag is stored (Release) under the
-stream's lock after the contribution is pushed, and a reader that loads
-it (Acquire) and finds it set takes the lock, under which it sees the
+The memory ordering is §6's: the bit is set (Release) under the
+stream's lock after the contribution is pushed and before the drop
+moves the cell's revision (Release), so a reader whose revision check
+(Acquire) finds the cell moved finds the bit, and one that loads the key
+(Acquire) and finds the bit set takes the lock, under which it sees the
 inbox. A reader that finds it clear reads the cells as they stand, and
 a contribution published after its load is applied by a later read or
 write.

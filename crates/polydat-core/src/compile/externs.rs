@@ -843,17 +843,21 @@ impl Externs {
             let Some(cell) = &s.cell else {
                 continue;
             };
-            if Some(cell.revision()) == s.seen {
+            let moved = cell.revision();
+            if Some(moved) == s.seen {
                 continue;
             }
-            let crate::kernel::CellSnapshot { value, revision } = cell.snapshot();
+            // The value at the revision just loaded, with no second
+            // load of it; a stream's slot a contribution waits on is
+            // settled first (cross_fiber_invalidation.md §5a).
+            let crate::kernel::CellSnapshot { value, revision } = cell.snapshot_moved(moved);
             let was_counted = s.counted_unset();
             s.value = value;
             s.seen = Some(revision);
             // A cell a host made holds its register's start, and any
             // publication seeds a register; a kernel's own cell at
             // revision 0 holds the binding's default only.
-            if cell.is_seeded() {
+            if cell.is_seeded_at(revision) {
                 s.seeded();
             }
             self.unset_read = track_unset(self.unset_read, was_counted, s);

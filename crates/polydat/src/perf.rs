@@ -6,8 +6,9 @@
 //! A suite is a set of groups, each a program and the engines to run it
 //! on, read from TOML or taken from the built-in suite (the engine
 //! ladder graph, a graph of conversions, a graph of folds over list
-//! sources, a graph of folds over sources that move every cycle and a
-//! graph of folds that filter their tuples with a `where` predicate).
+//! sources, a graph of folds over sources that move every cycle, a
+//! graph of folds that filter their tuples with a `where` predicate and
+//! a graph that reads `shared` registers every cycle).
 //! Every rung, one group on
 //! one engine, runs through the surface a host uses: an `Assigner`
 //! bound to the cycle coordinate and the measured outputs on a
@@ -371,6 +372,21 @@ kept := fold(for x in vals where {x} * 2.0 > 5.0, f64_add(_, _), c)
 moved := fold(for x in vals where {x} - {t} > 0.5, f64_add(_, _), c)
 ";
 
+/// A graph that reads the kernel's own `shared` registers every cycle,
+/// one alone and three together, each beside the cycle, so each output
+/// runs on every cycle and reads its registers through their cells. No
+/// other group holds a `shared` binding, so none sees what a read of a
+/// cell costs (cross_fiber_invalidation.md §5a). The registers are one
+/// kernel's: a group is one program, and a child bound under a parent
+/// is built by a host, not by a program's text.
+const SHARED: &str = "input cycle: u64
+shared a := 3
+shared b := 5
+shared c := 7
+one := u64_add(a, cycle)
+three := u64_add(u64_add(a, b), u64_add(c, cycle))
+";
+
 /// The suite that runs without `--config`.
 fn builtin_suite() -> Suite {
     Suite {
@@ -428,6 +444,16 @@ fn builtin_suite() -> Suite {
                 source: Some(PREDICATE_FOLDS.into()),
                 engines: default_engines(),
                 outputs: ["kept", "moved"].map(String::from).to_vec(),
+                inputs: BTreeMap::new(),
+                cycle: default_cycle(),
+            },
+            Group {
+                name: "shared".into(),
+                program: None,
+                generate: None,
+                source: Some(SHARED.into()),
+                engines: default_engines(),
+                outputs: ["one", "three"].map(String::from).to_vec(),
                 inputs: BTreeMap::new(),
                 cycle: default_cycle(),
             },
@@ -1252,7 +1278,7 @@ mod tests {
     fn the_builtin_suite_round_trips_through_toml() {
         let text = toml::to_string_pretty(&builtin_suite()).unwrap();
         let back: Suite = toml::from_str(&text).unwrap();
-        assert_eq!(back.groups.len(), 5);
+        assert_eq!(back.groups.len(), 6);
         assert_eq!(back.groups[0].name, "ladder");
         assert_eq!(back.groups[0].inputs.len(), 2);
         assert_eq!(back.settings.rounds, default_rounds());
