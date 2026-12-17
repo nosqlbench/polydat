@@ -297,10 +297,17 @@ impl Generate {
     }
 }
 
+/// The engines a suite measures when it names none: every engine this
+/// build has. A build without the `jit` feature has no native code, so
+/// pure native, which refuses every program there, is left out; native
+/// stays, since it runs each node's closure where it has no lowering.
 fn default_engines() -> Vec<String> {
-    ["interpreter", "closures", "native", "pure-native"]
-        .map(String::from)
-        .to_vec()
+    let engines: &[&str] = if cfg!(feature = "jit") {
+        &["interpreter", "closures", "native", "pure-native"]
+    } else {
+        &["interpreter", "closures", "native"]
+    };
+    engines.iter().map(|e| (*e).to_string()).collect()
 }
 fn default_cycle() -> String {
     "cycle".into()

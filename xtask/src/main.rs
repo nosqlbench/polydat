@@ -6,9 +6,12 @@
 //!
 //! `cargo ws-check` runs `xtask gate`: every check a release must pass,
 //! against the tree as it stands, committed or not. Nothing is
-//! versioned or published. `cargo ws-check --quick` runs the same
-//! checks but packs the crates without building them from their
-//! packages, which is the slowest check.
+//! versioned or published. The checks of each feature set, of the
+//! release profile and of the packaging run as lanes at the same time,
+//! each in a build directory of its own, and each check prints its
+//! time, so the gate takes as long as its longest lane.
+//! `cargo ws-check --quick` runs the same checks but packs the crates
+//! without building them from their packages.
 //!
 //! `cargo xtask perf-guard [--update]` runs the per-cycle drift guard
 //! alone ([`perf_guard`]): it builds the release `polydat` binary and
@@ -30,7 +33,9 @@
 mod perf_guard;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// One check of the release gate: what it is called and the cargo
 /// arguments that run it.
@@ -95,128 +100,191 @@ const fn drift_guard(name: &'static str) -> Check {
     }
 }
 
+/// Checks that build in one directory, so cargo's lock on it runs them
+/// one after another. Lanes build in directories of their own and run
+/// at the same time.
+struct Lane {
+    name: &'static str,
+    /// The build directory, relative to the workspace root; `None` is
+    /// the workspace's own `target`.
+    target_dir: Option<&'static str>,
+    checks: &'static [Check],
+}
+
+/// The check every lane waits for: it reads no build, takes a second,
+/// and a tree it refuses is not worth building three ways.
+const FORMAT: Check = check("rustfmt", &["fmt", "--all", "--check"]);
+
 /// The release gate: the steps of `.github/workflows/test.yml`, for
-/// the three feature sets CI covers, the rustdoc examples, and the
-/// packaging of every published crate. Kept in the order a failure is
-/// cheapest to find.
-const GATE: &[Check] = &[
-    check("rustfmt", &["fmt", "--all", "--check"]),
-    check(
-        "clippy (default features)",
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
+/// the three feature sets CI covers, the rustdoc examples, the release
+/// build with the per-cycle drift guard, and the packaging of every
+/// published crate.
+///
+/// Each feature set is a lane with a build directory of its own, since
+/// cargo holds one lock on a build directory and three feature sets in
+/// one directory would wait on each other; the release profile and the
+/// packaging build have directories of their own too. So the gate takes
+/// as long as its longest lane, not the sum of all of them, and no
+/// check is run twice.
+const LANES: &[Lane] = &[
+    Lane {
+        name: "all features",
+        target_dir: None,
+        checks: &[
+            check(
+                "clippy (all features)",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-features",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            rustdoc(
+                "rustdoc (all features)",
+                &["doc", "--workspace", "--no-deps", "--all-features"],
+            ),
+            check(
+                "tests (all features)",
+                &[
+                    "nextest",
+                    "run",
+                    "--workspace",
+                    "--all-features",
+                    "--profile",
+                    "ci",
+                ],
+            ),
+            check(
+                "doc examples",
+                &["test", "--doc", "--workspace", "--all-features"],
+            ),
+            check(
+                "node attribute diagnostics",
+                &[
+                    "nextest",
+                    "run",
+                    "-p",
+                    "polydat",
+                    "--all-features",
+                    "--test",
+                    "suite",
+                    "--run-ignored",
+                    "ignored-only",
+                    "ui::",
+                ],
+            ),
         ],
-    ),
-    check(
-        "clippy (no default features)",
-        &[
-            "clippy",
-            "--workspace",
-            "--no-default-features",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
+    },
+    Lane {
+        name: "default features",
+        target_dir: Some("target/gate-default-features"),
+        checks: &[
+            check(
+                "clippy (default features)",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            rustdoc(
+                "rustdoc (default features)",
+                &["doc", "--workspace", "--no-deps"],
+            ),
+            check(
+                "tests (default features)",
+                &["nextest", "run", "--workspace", "--profile", "ci"],
+            ),
         ],
-    ),
-    check(
-        "clippy (all features)",
-        &[
-            "clippy",
-            "--workspace",
-            "--all-features",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
+    },
+    Lane {
+        name: "no default features",
+        target_dir: Some("target/gate-no-default-features"),
+        checks: &[
+            check(
+                "clippy (no default features)",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--no-default-features",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            rustdoc(
+                "rustdoc (no default features)",
+                &["doc", "--workspace", "--no-deps", "--no-default-features"],
+            ),
+            // With the `cli` feature, so the tests that drive the
+            // `polydat` binary run the interpreter-only one this lane
+            // builds: without it the binary is not built, and they
+            // would find whichever another feature set left behind.
+            check(
+                "tests (no default features)",
+                &[
+                    "nextest",
+                    "run",
+                    "--workspace",
+                    "--no-default-features",
+                    "--features",
+                    "polydat/cli",
+                    "--profile",
+                    "ci",
+                ],
+            ),
         ],
-    ),
-    rustdoc(
-        "rustdoc (default features)",
-        &["doc", "--workspace", "--no-deps"],
-    ),
-    rustdoc(
-        "rustdoc (no default features)",
-        &["doc", "--workspace", "--no-deps", "--no-default-features"],
-    ),
-    rustdoc(
-        "rustdoc (all features)",
-        &["doc", "--workspace", "--no-deps", "--all-features"],
-    ),
-    check(
-        "tests (default features)",
-        &["nextest", "run", "--workspace", "--profile", "ci"],
-    ),
-    check(
-        "tests (no default features)",
-        &[
-            "nextest",
-            "run",
-            "--workspace",
-            "--no-default-features",
-            "--profile",
-            "ci",
+    },
+    // The release profile builds beside the debug one in the workspace's
+    // `target`, under a lock of its own, and the drift guard reads the
+    // binary from there.
+    Lane {
+        name: "release",
+        target_dir: None,
+        checks: &[
+            check(
+                "release build",
+                &[
+                    "check",
+                    "--release",
+                    "--workspace",
+                    "--all-features",
+                    "--all-targets",
+                ],
+            ),
+            drift_guard("per-cycle drift guard"),
         ],
-    ),
-    check(
-        "tests (all features)",
-        &[
-            "nextest",
-            "run",
-            "--workspace",
-            "--all-features",
-            "--profile",
-            "ci",
-        ],
-    ),
-    check(
-        "doc examples",
-        &["test", "--doc", "--workspace", "--all-features"],
-    ),
-    check(
-        "release build",
-        &[
-            "check",
-            "--release",
-            "--workspace",
-            "--all-features",
-            "--all-targets",
-        ],
-    ),
-    check(
-        "node attribute diagnostics",
-        &[
-            "nextest",
-            "run",
-            "-p",
-            "polydat",
-            "--all-features",
-            "--test",
-            "suite",
-            "--run-ignored",
-            "ignored-only",
-            "ui::",
-        ],
-    ),
-    drift_guard("per-cycle drift guard"),
+    },
     // Each published crate, packed as crates.io will receive it and
     // built from that package alone with its own default features: the
     // one check that catches a file missing from a package (the
     // documentation and `AGENTS.md` ship in `polydat`'s), a feature
     // that compiles only because another member turned it on, and a
-    // requirement that does not resolve. The build shares nothing with
-    // the checks above, so it is the slowest; `Depth::Quick` keeps the
+    // requirement that does not resolve. `Depth::Quick` keeps the
     // packing and leaves the build to the full gate.
-    packaging(
-        "packaging",
-        &["package", "--workspace", "--exclude", "xtask"],
-    ),
+    Lane {
+        name: "packaging",
+        target_dir: None,
+        checks: &[packaging(
+            "packaging",
+            &["package", "--workspace", "--exclude", "xtask"],
+        )],
+    },
 ];
+
+/// Where each check's output is kept, relative to the workspace root:
+/// the lanes run at once, so a check writes to a file of its own and
+/// the gate prints one line as it finishes, and the file of one that
+/// fails.
+const LOG_DIR: &str = "target/gate-logs";
 
 /// The crates a release publishes, in dependency order: the members
 /// the packaging check packs.
@@ -305,60 +373,139 @@ enum Depth {
     Quick,
 }
 
-/// Run every check of [`GATE`] in order and stop at the first that
-/// fails. Returns whether all of them passed.
+/// Run [`FORMAT`], then every lane of [`LANES`] at once, each lane's
+/// checks in order. A lane stops at its first failing check, and the
+/// other lanes stop before their next one. Each check's time is
+/// printed as it finishes. Returns whether all of them passed.
 fn gate(root: &Path, tree: Tree, depth: Depth) -> bool {
-    for (index, check) in GATE.iter().enumerate() {
-        eprintln!(
-            "\n==> release gate {}/{}: {}",
-            index + 1,
-            GATE.len(),
-            check.name
-        );
-        if check.guards_per_cycle {
-            if !drift(root, false) {
-                eprintln!("\nthe release gate failed at: {}", check.name);
-                return false;
-            }
-            continue;
-        }
-        let mut command = cargo(root);
-        command.args(check.args);
-        if check.packs_crates {
-            if tree == Tree::AsItStands {
-                command.arg("--allow-dirty");
-            }
-            match depth {
-                Depth::Quick => {
-                    command.arg("--no-verify");
-                }
-                Depth::Full => {
-                    if !discard_packed_member_builds(root) {
-                        eprintln!("\nthe release gate failed at: {}", check.name);
-                        return false;
+    let started = Instant::now();
+    let total = 1 + LANES.iter().map(|lane| lane.checks.len()).sum::<usize>();
+    let logs = root.join(LOG_DIR);
+    if let Err(e) = std::fs::create_dir_all(&logs) {
+        eprintln!("could not create {}: {e}", logs.display());
+        return false;
+    }
+    eprintln!("==> release gate: {total} checks in {} lanes", LANES.len());
+    if !run_check(root, &logs, "format", None, &FORMAT, tree, depth) {
+        eprintln!("\nthe release gate failed at: {}", FORMAT.name);
+        return false;
+    }
+    let failed = AtomicBool::new(false);
+    let failures: Vec<&str> = std::thread::scope(|scope| {
+        let lanes: Vec<_> = LANES
+            .iter()
+            .map(|lane| {
+                let (failed, logs) = (&failed, &logs);
+                scope.spawn(move || {
+                    for check in lane.checks {
+                        if failed.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        if !run_check(root, logs, lane.name, lane.target_dir, check, tree, depth) {
+                            failed.store(true, Ordering::Relaxed);
+                            return Some(check.name);
+                        }
                     }
-                    command
-                        .arg("--target-dir")
-                        .arg(root.join(PACKAGING_TARGET_DIR));
-                }
-            }
-        }
-        if check.rustdoc_warnings_are_errors {
-            command.env("RUSTDOCFLAGS", "-D warnings");
-        }
-        if !succeeds(&mut command) {
-            eprintln!("\nthe release gate failed at: {}", check.name);
-            return false;
-        }
+                    None
+                })
+            })
+            .collect();
+        lanes
+            .into_iter()
+            .filter_map(|lane| lane.join().expect("a lane does not panic"))
+            .collect()
+    });
+    let took = minutes(started.elapsed());
+    if !failures.is_empty() {
+        eprintln!(
+            "\nthe release gate failed at: {} (after {took})",
+            failures.join(", ")
+        );
+        return false;
     }
     match depth {
-        Depth::Full => eprintln!("\n==> release gate passed ({} checks)", GATE.len()),
+        Depth::Full => eprintln!("\n==> release gate passed ({total} checks) in {took}"),
         Depth::Quick => eprintln!(
-            "\n==> release gate passed ({} checks; quick: the packed crates were not built)",
-            GATE.len()
+            "\n==> release gate passed ({total} checks; quick: the packed crates were not built) in {took}"
         ),
     }
     true
+}
+
+/// Run one check with its output in a file of [`LOG_DIR`], print its
+/// outcome and its time on one line, and the file when it fails.
+/// Returns whether it passed.
+fn run_check(
+    root: &Path,
+    logs: &Path,
+    lane: &str,
+    target_dir: Option<&str>,
+    check: &Check,
+    tree: Tree,
+    depth: Depth,
+) -> bool {
+    let started = Instant::now();
+    let log = logs.join(format!("{}.log", check.name.replace([' ', '(', ')'], "-")));
+    let passed = if check.guards_per_cycle {
+        // The guard prints its own table, which is the point of it.
+        drift(root, false)
+    } else {
+        let mut command = cargo(root);
+        command.args(check.args);
+        if let Some(dir) = target_dir {
+            command.env("CARGO_TARGET_DIR", root.join(dir));
+        }
+        let prepared = !check.packs_crates || prepare_packaging(root, &mut command, tree, depth);
+        if check.rustdoc_warnings_are_errors {
+            command.env("RUSTDOCFLAGS", "-D warnings");
+        }
+        prepared && succeeds_quietly(&mut command, &log)
+    };
+    eprintln!(
+        "==> [{lane}] {}: {} in {}",
+        check.name,
+        if passed { "ok" } else { "FAILED" },
+        minutes(started.elapsed())
+    );
+    if !passed && !check.guards_per_cycle {
+        match std::fs::read_to_string(&log) {
+            Ok(output) => eprintln!("{output}\n(the output above is {})", log.display()),
+            Err(e) => eprintln!("could not read {}: {e}", log.display()),
+        }
+    }
+    passed
+}
+
+/// Give the packaging check its options: `--allow-dirty` for a tree as
+/// it stands, `--no-verify` for [`Depth::Quick`], and otherwise the
+/// build directory of its own, cleared of this workspace's crates.
+/// Returns whether the directory was made ready.
+fn prepare_packaging(root: &Path, command: &mut Command, tree: Tree, depth: Depth) -> bool {
+    if tree == Tree::AsItStands {
+        command.arg("--allow-dirty");
+    }
+    match depth {
+        Depth::Quick => {
+            command.arg("--no-verify");
+            true
+        }
+        Depth::Full => {
+            command
+                .arg("--target-dir")
+                .arg(root.join(PACKAGING_TARGET_DIR));
+            discard_packed_member_builds(root)
+        }
+    }
+}
+
+/// A duration as the gate prints it: `1m23s`, or `45s`.
+fn minutes(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 /// The cache directory tag (<https://bford.info/cachedir/>) cargo
@@ -569,6 +716,24 @@ fn succeeds(command: &mut Command) -> bool {
             false
         }
     }
+}
+
+/// Whether `command` ran and exited successfully, with what it wrote
+/// in the file `log`, replacing what was there.
+fn succeeds_quietly(command: &mut Command, log: &Path) -> bool {
+    let files = std::fs::File::create(log).and_then(|out| Ok((out.try_clone()?, out)));
+    let (out, err) = match files {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("could not write {}: {e}", log.display());
+            return false;
+        }
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    succeeds(command)
 }
 
 /// The workspace root: the directory above this crate's.

@@ -1686,6 +1686,9 @@ fn pinned_fibers_take_a_physical_core_each_and_emit_the_same_rows() {
         rows(&stdout)
     };
     for engine in ["interpreter", "closures", "native", "pure-native"] {
+        if !cfg!(feature = "jit") && engine.ends_with("native") {
+            continue;
+        }
         assert_eq!(rows_of(engine, true), rows_of(engine, false), "{engine}");
     }
     let traversal = write_temp(

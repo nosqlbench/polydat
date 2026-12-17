@@ -109,7 +109,11 @@ jobs:
       # feature split changes which deps compile, and rust-cache
       # handles mixed-feature target dirs fine.
       - name: Test (no default features, interpreter only)
-        run: cargo nextest run --workspace --no-default-features --profile ci
+        # With the `cli` feature, so the tests that drive the `polydat`
+        # binary run the interpreter-only one; without it the binary is
+        # not rebuilt and they would run the default-features one the
+        # step above left in the target directory.
+        run: cargo nextest run --workspace --no-default-features --features polydat/cli --profile ci
 
       # The same two feature sets under clippy and rustdoc, with
       # warnings as errors, on every platform: a lint or a doc link
